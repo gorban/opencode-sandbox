@@ -766,6 +766,40 @@ sys.exit(0)
             self.assertEqual(published.lstat().st_mode & 0o7077, 0)
             self.assertEqual((published / "custom").lstat().st_mode & 0o7022, 0)
 
+    def test_omz_stage_wrap_cleaned_up_when_clone_pinned_repo_fails(self):
+        for mode in ("pinned", "host-legacy"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home, state, _, _, env = self._make_env(root, with_host_omz=False)
+                if mode == "host-legacy":
+                    omz = home / ".oh-my-zsh"
+                    (omz / "custom/plugins").mkdir(parents=True, mode=0o700)
+                    (omz / "oh-my-zsh.sh").write_text("# host omz without zsh-vi-mode\n", encoding="utf-8")
+                fake_git = root / "stub" / "git"
+                fake_git.write_text(
+                    """#!/usr/bin/python3
+import sys
+args = sys.argv[1:]
+if "config" in args:
+    sys.exit(0)
+if "init" in args:
+    import pathlib
+    pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)
+    sys.exit(0)
+if "fetch" in args:
+    sys.stderr.write("simulated fetch failure\\n")
+    sys.exit(128)
+sys.exit(0)
+""",
+                    encoding="utf-8",
+                )
+                fake_git.chmod(0o755)
+                res = self._run_launcher(env)
+                self.assertNotEqual(res.returncode, 0, f"expected fetch failure for {mode}")
+                build = state / "build"
+                self.assertEqual(list(build.glob(".omz-*-stage.*")), [], f"leaked stage_wrap in {mode}")
+                self.assertEqual(list(build.glob(".clone.*")), [], f"leaked clone tmp in {mode}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
