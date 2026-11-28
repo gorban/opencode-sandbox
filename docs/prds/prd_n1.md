@@ -152,15 +152,22 @@ columns = ["target_addr", "status", "stall_seconds", "consecutive_errors", "quot
   `independent_stream`).
 - `wait_signal`: durable wait on a cryptographically random `workflow_awakeables` token.
 - `human_gate_async`: posts a **non-blocking** Tier-B Human Inbox item bound to
-  `(expected_commit_sha, workflow_seq)`; only the gated lane pauses while sibling lanes continue.
+  `(expected_repo_id, expected_base_commit_sha, expected_commit_sha, expected_tree_oid,
+  expected_artifact_digest, expected_lane_seq)` (per `(run_id, lane_key)`); only the gated lane
+  pauses while sibling lanes continue.
 - `human_gate_blocking`: routes privilege/spend escalation strictly to `oc_controller` Tier-A
   Approval Inbox.
 
 ### 3. Pure plan compilation, approved materialization & unified migration/restart rule (`oc_plan.py`)
 
 #### Pure compilation (`compile_workflow_plan()` / `workflow_plan_preview`)
-`compile_workflow_plan(store, workflow_id, bindings, model_catalog)` is **strictly
-side-effect-free** (no filesystem writes, no skill staging, no lockfile publication):
+`compile_workflow_plan(store, workflow_id, run_parameters, model_catalog)` is **strictly
+side-effect-free** (no filesystem writes, no skill staging, no lockfile publication).
+`run_parameters` are the instance inputs of one run (`instance_name`, requested target
+addresses). They are not the typed stage bindings proposed under
+[Authoring surface](#authoring-surface-and-authored-deterministic-steps); the name is reserved to
+keep the two apart. They are bound into the `WorkflowRunLease` (`target_scope`), not into
+`workflow_plan_digest`. The compiler:
 1. Validates closed statechart reachability, bounded predicate AST (comparisons and boolean ops over
    host-verified `metric.*`, `event.*`, `lane.*`, `state.*`, `limits.*` only—no loops, calls, or
    unbounded regex), closed action enum, bounded `rubric` length (`<= 2048` bytes), **literal
@@ -222,22 +229,52 @@ Shares `$STATE/registry.sqlite` (same `0o600` WAL, `O_NOFOLLOW`, hash-chained `a
 single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
 
 - **`workflow_spec_snapshots`**: `(spec_digest PRIMARY KEY, workflow_id, workflow_rev, plan_json, created_at)`
-- **`workflow_runs`**: `(run_id PRIMARY KEY, workflow_id, spec_digest, instance_name, mode, status, autonomy, state_json, bindings_json, lease_request_id, grant_generation, last_event_seq, last_tick_at, started_by, started_by_role, created_at, updated_at)` with a **partial unique index** `UNIQUE(instance_name) WHERE status IN ('running', 'paused')` so finished or revoked named workflows can be re-run cleanly.
-- **`workflow_step_log`**: append-only transition/action/decision journal for crash idempotency and audit.
+- **`workflow_runs`**: `(run_id PRIMARY KEY, workflow_id, spec_digest, instance_name, mode, status, pause_reasons, autonomy, state_json, run_parameters_json, lease_request_id, grant_generation, lease_expires_at, effective_target_scope_json, lease_caps_json, owner_principal, last_event_seq, last_tick_at, started_by, started_by_role, created_at, updated_at)` with a **partial unique index** `UNIQUE(instance_name) WHERE status IN ('running', 'paused')` so finished or revoked named workflows can be re-run cleanly.
+  - **Durable lease record.** The run row carries what the live lease is made of: `grant_generation`,
+    `lease_expires_at`, the effective `target_scope`, the nudge, decisions and blind-check caps, and
+    the `owner_principal`. The restart card, a fresh mint and a revocation all read this record.
+    Nothing may depend on process memory.
+  - **Three pause terms, never conflated.**
+    - `lane_paused`: one lane waits at a `human_gate_async` or `human_gate_blocking` stage while
+      sibling lanes continue. The run `status` stays `running`.
+    - `run_paused`: `status = 'paused'` with a non-empty `pause_reasons` set drawn from the closed
+      enum `{lease_reconfirm_required, needs_reconcile, operator_paused}`. The run leaves `paused`
+      only when **every** reason has been cleared by its own authority: the operator's Tier-A
+      approval for `lease_reconfirm_required`, the operator reconcile path for `needs_reconcile`,
+      and the operator or an owning `-o` for `operator_paused`. One cleared reason never clears
+      another. A paused run keeps its lane leases (see the lane-lease bullet below).
+    - `degraded_halt`: the engine-wide stop while `.coord_degraded` or the unclean-shutdown seal is
+      set. It is a property of the store, not of a run, and no run-level approval overrides it.
+- **`workflow_step_log`**: append-only transition/action/decision journal for crash idempotency and
+  audit. The restart spike names its tables differently (`workflow_steps`, `step_idempotency_keys`,
+  `step_reconciliations`, `workflow_event_log`). The production port maps them onto this journal and
+  states the mapping.
 - **`workflow_timers`**: durable `(timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall, kind, payload_json, status)` supporting clean sleep/wake adjustment.
 - **`workflow_awakeables`**: single-use 128-bit cryptographic correlation tokens bound to
-  `(token_hash, run_id, lane_key, step_id, expected_workflow_seq, allowed_resolver_role,
-  expected_commit_sha, expected_tree_oid, expected_artifact_digest, on_timeout, consumed_at,
-  expires_at)`:
+  `(token_hash, run_id, lane_key, step_id, expected_lane_seq, allowed_resolver_role,
+  expected_repo_id, expected_base_commit_sha, expected_commit_sha, expected_tree_oid,
+  expected_artifact_digest, on_timeout, consumed_at, expires_at)` (where `expected_lane_seq` is
+  scoped per `(run_id, lane_key)` so sibling lanes never supersede an open gate):
   - `allowed_resolver_role` is strictly `OPERATOR_ONLY | HOST_INTERNAL | ORCHESTRATOR_SUBTREE`.
   - `OPERATOR_ONLY` tokens are **never** exposed to `-o` and can be consumed only atomically with a
     `Role.OPERATOR` `HumanDecisionReceipt` **while the live lane is still positioned on that exact
-    `(run_id, lane_key, step_id, expected_workflow_seq)` awaiting `token_hash` and
+    `(run_id, lane_key, step_id, expected_lane_seq)` awaiting `token_hash` and
     `now < expires_at`**.
   - Atomic `UPDATE ... WHERE consumed_at IS NULL AND expires_at > :now` enforces single-use and
     live-expiry checks; any lane advance, migration, revocation, or timeout invalidates superseded
     awakeables in the same SQLite transaction (expired tokens execute their declared `on_timeout`
     transition `escalate | fail | cancel`).
+  - **Awakeables and restart.** An open `OPERATOR_ONLY` awakeable is bound to a lane position,
+    not to a `grant_generation`, so it survives an Option A restart: a human gate posted before the
+    restart is still pending afterwards. While its run is `paused`:
+    - expiry and `on_timeout` are suspended; on resume, `expires_at` is extended by the paused
+      duration (preserving the remaining active TTL) before expiry is evaluated, so an overnight
+      restart does not immediately expire an open gate upon resume;
+    - a resolution fails closed with `RUN_PAUSED` and consumes nothing, so the operator resolves
+      the gate after the resume approval, against the pins as they then stand;
+    - nothing else changes the lane position.
+    A live migration to a new `spec_digest` still invalidates every prior awakeable at the
+    quiescent safe-point, as above.
 - **`workflow_lane_leases` vs. nonexclusive `workflow_observer_subscriptions`** *(Trap T9)*:
   - **`workflow_lane_leases`** is keyed by `(sandbox_addr, incarnation_id, owner_workflow_run_id)`
     with `UNIQUE(sandbox_addr, incarnation_id)` enforcing **at most one owning workflow per live
@@ -290,17 +327,26 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
        `paused`), so an auto-admitted observer can never block the operator or an owning workflow
        from claiming that sandbox incarnation.
     4. The executor enforces the exact same effect allowlist and nonexclusive-subscription rule at
-       runtime. Any `observe_only` plan containing a reachable disallowed effect or requesting an
-       exclusive lane lease **fails admission** even with `$0` model spend; all other runs require
-       explicit **Approval Inbox (Tier A)** grant.
+       runtime. **Two-tier `observe_only` enforcement:**
+       - **All `observe_only` runs** (both operator-launched and `-o`-launched) reject
+         non-observational / mutating effects at admission and runtime: sandbox launches, patch
+         staging, `ship_lane`/`scout_lane` spawns, exclusive `workflow_lane_leases`, nudges/sends,
+         `lane_paused = 1` / `human_gate_*` stages, and `factory_id` invocations.
+       - **Auto-admission (`-o`) and Option A auto-resume** require the stricter `$0`-spend
+         `OBSERVE_ONLY_ALLOWED_EFFECTS` subset above (which also excludes `call_decisions_model`
+         and `call_blind_check_model` and requires `excerpt_disclosure == "none"`). Metered
+         `observe_only` runs (e.g., Wave 2 observe-only fleet supervisor using classifier /
+         blind-check calls) require an explicit operator or **Approval Inbox (Tier A)**
+         `WorkflowRunLease` and pause on restart under Option A
+         ([restart decision](#concrete-checkboxes-and-open-decisions)).
   - `-o` can invoke `workflow_pause`, `workflow_resume`, `workflow_stop`, or `workflow_signal`
     **only** on `-o`-owned runs (or signals explicitly listed in
     `WorkflowRunLease.allowed_orchestrator_signals`)—never disabling an operator-launched
     `fleet_supervisor` watching `-o`'s subtree.
-  - `workflow_resume` from `-o` **fails closed** on a run in
-    `paused (lease_reconfirm_required)`, including an `-o`-owned one. After a restart only the
-    operator's Tier A approval resumes such a run
-    ([restart decision](#concrete-checkboxes-and-open-decisions)).
+  - `workflow_resume` from `-o` **fails closed** on a run whose `pause_reasons` contains
+    `lease_reconfirm_required` or `needs_reconcile`, including an `-o`-owned one. After a restart
+    only the operator's Tier A approval clears the first, and only the operator's reconcile path
+    clears the second ([restart decision](#concrete-checkboxes-and-open-decisions)).
 - **Coordinated `oc_coord_contract.py` extensions (`CoordRole.WORKFLOW` & `msg_kind = "nudge"`):**
   Explicitly extends `oc_coord_contract.py` ([prd_m2](prd_m2.md)) with `CoordRole.WORKFLOW` mapping
   to `TrustClass.SYSTEM_ALERT` and `msg_kind = "nudge"`. `SYSTEM_ALERT` / `"nudge"` is strictly
@@ -321,11 +367,14 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
 
 ## Authoring surface and authored deterministic steps
 
-Added on 2026-11-28, after the Gate 1 clearance recorded in [prd_n](prd_n.md). The first wave
-builds the reviewed design above as it stands. Every item below that changes the `workflow@1`
-schema, the compiled plan or what runs returns this PRD to Gate 1 before implementation. That
-includes the typed stage contracts and bindings, which decide which stages receive which data.
-Delivery order: [prd_n](prd_n.md#delivery-order).
+Added on 2026-11-28, after the Gate 1 clearance recorded in [prd_n](prd_n.md). Wave 1 builds a
+minimal closed per-shape schema delta for `deterministic`, `ship_lane`, `human_gate_async`, a
+`launched_targets` scope selector, and lane turn/spawn limits; because that extends the reviewed
+`workflow@1` schema beyond the spike's bare state shape, it goes through Gate 1 as a schema delta
+before implementation. Typed stage contracts, general stage bindings, and authored deterministic
+steps remain deferred to Wave 2 and Wave 3; every item below that changes the `workflow@1` schema,
+the compiled plan or what runs returns this PRD to Gate 1 before implementation. Delivery order:
+[prd_n](prd_n.md#delivery-order).
 
 ### What the operator's `api-agent` workflow format offers
 
@@ -343,16 +392,21 @@ graph. These ideas carry over without its Python node functions or its graph run
       holds the effect manifest today, and bindings add the data each stage is handed. Before
       implementation, Gate 1 reviews:
   - **The binding rules.** Which sources a binding may name, and how each bound value is typed
-    and bounded.
-  - **The permitted recipients.** Which stage kinds may receive which data. In particular, what
-    may reach an LLM lane, a `/decisions/*` or blind-check route, a template or a dashboard
-    surface, and how that fits the `excerpt_disclosure` policy above.
+    and bounded. Every bound value carries a non-upgradeable provenance tag (`host_verified`,
+    `worker_derived`, or `authored_inert`).
+  - **The permitted recipients (default-deny).** Which stage kinds may receive which data. In
+    particular, what may reach an LLM lane, a `/decisions/*` or blind-check route, a template or a
+    dashboard surface, and how that fits the `excerpt_disclosure` policy above. By default,
+    bindings never reach `[templates]`, nudge text, or Tier-A approval card text (template
+    variables stay restricted to host-validated scalars).
   - **The binding to the approved plan.** How every contract and binding enters the effect
     manifest and `workflow_plan_digest`, so the approval covers them, a changed binding raises a
-    security trigger, and a run cannot receive a binding its approved digest does not contain.
+    new `workflow_stage_contract_changed` security trigger, and a run cannot receive a binding its
+    approved digest does not contain.
 
-  The Wave 1 crew pipeline does not wait for this. It uses only the bindings the reviewed
-  design already defines, such as the commit and sequence pins on a human gate.
+  The Wave 1 crew pipeline does not wait for this. It uses only the closed, non-authored per-shape
+  fields and host-derived pins (such as the commit and sequence pins on a human gate) reviewed in
+  the Wave 1 Gate 1 schema delta.
 - [ ] Generate the workflow diagram on the host from the compiled plan. An agent never supplies
       diagram markup. Labels taken from authored fields stay inert, provenance-labelled text
       ([prd_n3](prd_n3.md#4-workflow-views-and-change-review)).
@@ -373,7 +427,7 @@ graph. These ideas carry over without its Python node functions or its graph run
 | Kind of work | Where | Authored code? |
 |---|---|---|
 | Host effects: launch a sandbox, post to the Human Inbox, request an approval, send a templated nudge | The host, as closed built-in actions | Never |
-| Anything that touches a workspace: tests, lint, git | A throwaway `safe_run` container on the worker | The repository's own commands, inside the container |
+| Anything that touches a workspace: tests, lint, git | A throwaway `safe_run` container on the worker | Verification argv/profile pinned from the base ref in the approved plan; results are worker-influenced evidence and never replace the human gate |
 | A pure transform or routing choice over agreed inputs | The workstation, in a runtime with no authority | Only if the option below is adopted |
 
 The first waves use the first two rows only.
@@ -390,9 +444,18 @@ capability.
   time, memory and call limits.
 - The code has no file, network, clock or environment access. It receives only its bound inputs.
 - Its output is untrusted data. It is checked against the schema and bounded, it never gains
-  host or operator provenance, and it is never placed into a message sent to a sandbox.
+  host or operator provenance, and it is never placed into a message sent to a sandbox. Any
+  operator-facing surface (Tier-A card, Human Inbox, dashboard) either forbids authored-step output
+  or renders it strictly as inert, provenance-labelled text.
 - An output can only select among edges and targets the approved workflow already declares.
-  Effects stay closed host actions.
+  Effects stay closed host actions. Outputs that feed transition predicates are restricted to
+  closed enums, bounded integers, or booleans (free text goes only to inert views). Compile-time
+  graph reachability must enforce **gate dominance**: every path to a privileged effect must pass
+  a declared `human_gate_*` or verification stage regardless of authored-step output.
+- Each authored step declares an explicit `on_error` / timeout edge, and its verified outputs are
+  journaled so replay never recomputes step code.
+- Any change to authored step source always changes `workflow_plan_digest` (and therefore requires
+  a fresh Tier-A approval on migration even when the declared envelope is unchanged).
 - Run it in a separate confined process, outside `oc_daemon`.
 - What remains possible inside the envelope: a wrong choice among allowed branches or targets,
   copying its inputs into its outputs (so binding an input is a disclosure decision, like
@@ -442,29 +505,64 @@ for the crew pipeline.
       first slice.** It also covers the crew pipeline's run lease. Option B is not rejected. It
       is a Wave 3 decision in the [delivery order](prd_n.md#wave-3-later), to be taken once
       unattended overnight runs are real, and it still needs its own Gate 1 review.
-  - **Option A (chosen):** `observe_only` runs auto-resume; active/metered runs boot into
-    `paused (lease_reconfirm_required)` and present a **single batched "Resume N paused workflows"
-    card** in `Approval Inbox (Tier A)`. As chosen, it carries these rules:
-    - **Every run that is not `observe_only` pauses**, including one with no model spend, such
-      as the synthetic crew pipeline in Wave 1.
-    - **The approval is bound to what the card shows.** For each run the card lists the
-      `run_id`, the workflow, the pinned `spec_digest` and `workflow_plan_digest`, the owner
-      role, the autonomy level and the limits that remain. Approving resumes exactly that set.
-    - **Each resumed run gets a fresh `grant_generation`.** No grant from before the restart is
-      reused.
-    - **The approval is one-use and does not outlive the daemon.** It is bound to the daemon
-      incarnation that showed the card and to the fresh `grant_generation` values it is about
-      to mint. It can be used once. After another restart it is rejected and a new card is
-      needed, even when the displayed runs are identical.
-    - **Test for that.** Restart the daemon a second time so that the displayed runs do not
-      change, present the earlier approval, and expect it to be refused.
+  - **Option A (chosen):** Effect-allowlisted `$0`-spend `observe_only` runs auto-resume; all
+    other runs boot into `paused` with `lease_reconfirm_required` in `pause_reasons` and present a
+    **single batched "Resume N paused workflows" card** in `Approval Inbox (Tier A)`. As chosen, it
+    carries these rules:
+    - **Effect-set auto-resume predicate (every other run pauses).** A run auto-resumes **only** if
+      its pinned plan still satisfies the `$0`-spend `observe_only` allowlist at boot (compiled
+      reachable effects are a subset of `OBSERVE_ONLY_ALLOWED_EFFECTS`, zero spend caps,
+      `excerpt_disclosure == "none"`, and valid `SubtreeBudget` for `-o` runs)—with
+      non-observational/mutating effects rejected on both operator and `-o` `observe_only`
+      admission per §5. Every other run pauses, including non-spend
+      statechart runs (such as the Wave 1 synthetic crew pipeline) and any metered `observe_only`
+      run *(flagging metered `observe_only` pause for maintainer confirmation alongside the settled
+      Option A rule)*.
+    - **`survives_restart = false` revokes cleanly at boot.** Runs with `survives_restart = false`
+      are not placed on the resume card: boot recovery transitions them to `revoked`, releases
+      their lane leases / observer subscriptions, and cancels their pending outbox rows and
+      awakeables.
+    - **Atomic boot pause before any execution.** Boot recovery commits `status = 'paused'` and
+      `pause_reasons` (combining `lease_reconfirm_required` with `needs_reconcile` where uncertain
+      steps exist) in one SQLite transaction before any engine tick, timer, `/decisions/*` call,
+      blind check, or `oc_hub` outbox dispatch can run. Pre-restart outbox rows and `RoutingEdge`s
+      for paused runs are fenced/cancelled at boot, and overdue timers do not burst-fire while
+      paused or on resume (rescheduled/coalesced with `wake_grace_after_host_sleep_s`). Open
+      `OPERATOR_ONLY` awakeables survive Option A restart with expiry/`on_timeout` suspended while
+      paused and click-time resolution failing closed with `RUN_PAUSED` (see §4).
+    - **Durable monotonic `grant_generation` & cumulative budgets.** Each resumed run gets a fresh
+      `grant_generation` from a durable monotonic allocator in SQLite (shared across Tier-A and
+      auto-resume allocations so generations never collide across restarts). No pre-restart grant
+      is reused. Cumulative per-run nudge/spend counters and retained spend reservations for
+      `uncertain` steps are carried across generations in durable storage (`QuotaLedger`), never
+      reset by a fresh generation.
+    - **The approval is bound to what the card shows.** For each run the card lists and binds
+      `run_id`, workflow ID, pinned `spec_digest` and `workflow_plan_digest`, per-run
+      `state_version` (`last_event_seq` + head hash), owner role, autonomy level, the limits that
+      remain, the reserved fresh `grant_generation`, and a fresh `lease_expires_at`. Approving
+      resumes exactly that set. The card supports per-run exclude/stop and carries a card TTL;
+      runs whose durable `lease_expires_at` expired while paused transition to `revoked` (releasing
+      lane leases) or require a full, non-batched Tier-A re-approval.
+    - **The approval is one-use and does not outlive the daemon.** It is bound to the in-memory
+      128-bit `daemon_incarnation` minted at boot and to the reserved fresh `grant_generation`
+      values. Approval consumes the card and mints the new generations in one atomic SQLite
+      transaction (`WHERE consumed_at IS NULL`). After another restart it is rejected and a new
+      card is needed, even when the displayed runs are identical. If the daemon crashes *after*
+      the approval commits but before the first tick, the next boot pauses the runs again under
+      Option A.
+    - **Tests for that.** Restart the daemon a second time so that the displayed runs do not
+      change, present the earlier approval, and expect refusal; also test double-approve refusal,
+      crash-after-approval re-pause, and monotonic generation allocation across restarts.
     - **Changed or unsettled runs stay paused.** A run stays paused, and is shown apart from
       the batch, if its pinned digests no longer match, if it has outstanding effects that have
-      not settled, or if it changed after the card was shown.
-    - **The degraded-store gate comes first.** While `.coord_degraded` is set the card cannot
-      be approved, and nothing resumes until `confirm_recovery()` has completed.
+      not settled (`needs_reconcile` in `pause_reasons`), or if its `state_version` changed after
+      the card was shown.
+    - **The degraded-store gate comes first.** While `.coord_degraded` is set (`degraded_halt`),
+      the card cannot be approved and nothing resumes (including `observe_only` auto-resume) until
+      `confirm_recovery()` has completed.
     - **Only the operator resumes.** The approval is a `Role.OPERATOR` action in Trusted Chrome.
-      `workflow_resume` from `-o` refuses a run in this state.
+      `workflow_resume` from `-o` refuses any run with `lease_reconfirm_required` or
+      `needs_reconcile` in `pause_reasons`.
     - *Pros:* Preserves `prd_m2`'s strict invariant that controller restarts invalidate prior grant
       generations; one click resumes the whole fleet cleanly.
     - *Cons:* Overnight host reboot requires one morning click before auto-nudges resume.

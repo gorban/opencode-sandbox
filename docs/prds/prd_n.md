@@ -24,11 +24,14 @@ trust-boundary pattern as `sandbox-type@1` and `bundle@1` ([prd_l](prd_l.md)).
 
 It delivers four tightly integrated capabilities layered onto the planned `oc_daemon`,
 `$STATE/registry.sqlite`, `oc_controller`, `oc_broker_http`, `oc_hub`, and Tauri v2 / loopback Web
-control plane ([prd_m](prd_m.md)). *(Baseline evidence boundary: `main` currently qualifies a
-standalone local OpenCode run with a synthetic upstream and a separate fake-worker coordination
-proof; joint hub/transport restart qualification, live LLM providers, SSH remote onboarding, full
-quota telemetry, live `<1s` revocation across real transports, and the desktop UI remain open
-prerequisites in [prd_i](prd_i.md), [prd_l](prd_l.md), and [prd_m](prd_m.md).)*
+control plane ([prd_m](prd_m.md)). *(Baseline evidence boundary at `bdaa26e`: `main` records a
+standalone local OpenCode run with a synthetic upstream, a fake-worker coordination proof, and the
+[joint synthetic proof](spikes/m/local/README.md#joint-coordhub-proof) that attaches the local
+transport to the coordination hub and verifies the restart case. These are spike evidence, not
+production modules. The production ports of the daemon core and the local worker transport, live
+LLM providers, SSH remote onboarding, full quota telemetry, live `<1s` revocation across real
+transports, and the desktop UI remain open prerequisites in [prd_i](prd_i.md),
+[prd_l](prd_l.md), and [prd_m](prd_m.md).)*
 
 1. **Named, durable hybrid workflows (`workflow@1`)** ([prd_n1](prd_n1.md)): declarative hierarchical
    statecharts combining deterministic host guards/steps with bounded LLM turns, Ship/Scout lane
@@ -50,8 +53,9 @@ prerequisites in [prd_i](prd_i.md), [prd_l](prd_l.md), and [prd_m](prd_m.md).)*
    (including `CalibrationReplayGrant`), while introducing a **non-blocking Human Inbox (Tier B)**
    with zero grant-minting authority for async PRD human-review gates, `captain_hold` decisions,
    and persistent stuck-lane escalations (binding operator clicks to exact displayed item revision
-   + content digests + live `safe_run` workspace pins, with partitioned deduplication and
-   corroborated-progress auto-resolve), plus an auto-clearing **Ephemeral Health Ribbon (Tier C)**.
+   + content digests + gate-post `:ro` containerized snapshot pins in immutable `$STATE/inbox-spool/`,
+   with zero container exec at click time, partitioned deduplication, and
+   corroborated-progress auto-resolve for non-`lane_paused` advisories), plus an auto-clearing **Ephemeral Health Ribbon (Tier C)**.
 4. **Declarative dashboard surfaces (`oc-ui@1`) and workflow skills** ([prd_n3](prd_n3.md)):
    workflows ship baked-in `[Deterministic Workflow]` health cards (zero LLM tokens, immutable by
    `-o`) plus a compiled `:ro` `orchestrator_skill` (`SKILL.md`) teaching `-o` how to maintain
@@ -154,8 +158,9 @@ design notes, zero MIT code copied, zero Bash runtime adopted; see the extractio
    digests) remain exclusively in `oc_controller`'s **Approval Inbox (Tier A)**. Tier-B clicks hold
    zero grant-minting authority (at most submitting a Tier-A proposal). Human resolutions verify
    the displayed revision, `action_id` membership, live awaiting lane step + unexpired awakeable,
-   and live `safe_run` fingerprints atomically (emitting zero receipt or forwarded directive on a
-   superseded step), and keep advisory summaries/evidence untrusted on forwarding.
+   and immutable gate-post `$STATE/inbox-spool/` snapshot pins atomically inside one `BEGIN IMMEDIATE`
+   SQLite transaction with zero container exec at click time (emitting zero receipt or forwarded
+   directive on a superseded or paused step), and keep advisory summaries/evidence untrusted on forwarding.
 5. **Per-Record Authorization & Single ACID Fencing Domain:** Every workflow, metric, calibration,
    inbox, and overlay operation enforces current `(caller, run_id, SubtreeBudget,
    target_incarnation)` authorization per record (never `workflow_id` alone). `WorkflowRunLease`,
@@ -164,7 +169,8 @@ design notes, zero MIT code copied, zero Bash runtime adopted; see the extractio
    outbox intents, supervision spend reservations (`prd_m1` durable first-write rule), and
    role-fenced `workflow_awakeables` live in `$STATE/registry.sqlite`, halt automatically whenever
    the store is degraded (`.coord_degraded` / unclean-shutdown seal), and participate in
-   `oc_controller`'s target `<1s` revocation cascade (qualified once joint PRD M transport lands).
+   `oc_controller`'s target `<1s` revocation cascade (qualified across real transports once the
+   production PRD M ports land).
 6. **Host-Internal Supervision Broker & Metrics-Only Disclosure Default:** `/decisions/*` and blind
    real-model verifier requests execute through a dedicated host-internal `oc_daemon`-only broker
    instance (never sharing container-mounted `HostHttpBrokerServer` UDS listeners) and default
@@ -188,13 +194,13 @@ or is a **non-negotiable baseline invariant**:
 | **T4** | **Stale nudge after self-recovery vs. fair classifier scoring** | Score `TP/FP` on the **exact frozen point-in-time snapshot `S1`** System-1 saw, **then** run a deterministic host **freshness guard** requiring independent host-verified progress (never worker `turn_completed` alone) before suppressing an action. Trailing boundary recheck evaluates fresh `S_now` and is kept in its own stratum (excluded from System-1 `TP/FP` unless shadow-scored). | **Mandatory behavioral invariant** (no runtime approval per check). | [prd_n2](prd_n2.md) |
 | **T5** | **"Polite ack" / synthetic `turn_completed` false progress resets** (worker emits fake completion or `"Got it, continuing!"` to suppress supervision) | Record stream frames / `turn_completed` strictly as **transport activity** only. Require **independent, host-verified, task-bound progress** (`safe_run` commit/tree/diff advance, verified test exit transition, broker/workflow state advance) to declare self-recovery, reset stall/nudge counters, or auto-resolve an escalation. | **Mandatory security invariant** (zero opt-out). | [prd_n2](prd_n2.md) |
 | **T6** | **Workstation laptop sleep/suspend thundering herd** (lid closed 8h falsely triggers 8h stall on every lane) | Detect `wall_delta - monotonic_delta > 30s` in `oc_daemon`; enter wake grace window (default `120s`), re-probe worker/SSH liveness first, and exclude host-sleep intervals from dwell-time metrics. | **Mandatory invariant**; grace window duration configurable (default `120s`, no approval needed unless widening limits). | [prd_n2](prd_n2.md) |
-| **T7** | **TOCTOU, superseded-step & stale-tab resolution on async Human Inbox reviews** (card refreshed, lane already advanced/expired, or agent pushes `def456` between display and click) | Every operator click submits `(item_id, displayed_item_revision, action_id, expected_workflow_seq, displayed_content_digest, expected_commit_sha, expected_tree_oid, expected_artifact_digest)`; inside one atomic SQLite transaction `oc_daemon` verifies displayed pins, `action_id` membership in `displayed_item_revision`, that the live lane step still awaits the same live unexpired `OPERATOR_ONLY` awakeable, and an immediate containerized `safe_run` `HEAD`/tree/`:ro` spool check before emitting `HumanDecisionReceipt` or forwarding (`STALE_ITEM_REVISION` / `INVALID_ACTION_FOR_REVISION` / `STEP_SUPERSEDED` / `AWAKEABLE_EXPIRED` / `TARGET_CHANGED` fails closed with zero receipt or forwarded directive), pinning verified SHA/digest into downstream bindings and keeping advisory text untrusted on forwarding. | **Mandatory security invariant** for all review/approval gates. | [prd_n3](prd_n3.md) |
+| **T7** | **TOCTOU, superseded-step & stale-tab resolution on async Human Inbox reviews** (card refreshed, lane already advanced/expired, or agent pushes `def456` between display and click) | At gate-post, a hardened `:ro` containerized probe snapshots the pinned commit/tree and base diff into an immutable host-owned `$STATE/inbox-spool/` entry (the displayed diff is generated only from that spool). Every operator click submits `(item_id, displayed_item_revision, action_id, expected_lane_seq, displayed_content_digest, expected_repo_id, expected_base_commit_sha, expected_commit_sha, expected_tree_oid, expected_artifact_digest, daemon_incarnation, session_generation)`; inside one `BEGIN IMMEDIATE` SQLite transaction, with **zero container exec at click time**, `oc_daemon` verifies displayed pins, `action_id` membership in `displayed_item_revision`, that the run is `running`, that the live lane step (per `(run_id, lane_key)`) still awaits the same live unexpired `OPERATOR_ONLY` awakeable, and the spool `artifact_digest` before emitting `HumanDecisionReceipt` or forwarding (`STALE_ITEM_REVISION` / `INVALID_ACTION_FOR_REVISION` / `STEP_SUPERSEDED` / `AWAKEABLE_EXPIRED` / `RUN_PAUSED` / `SESSION_FENCED` / `TARGET_CHANGED` fails closed with zero receipt or forwarded directive). A moved live `HEAD` is informational: downstream steps consume the pinned SHA/digest and immutable spool, never floating `HEAD`, and advisory text stays untrusted on forwarding. | **Mandatory security invariant** for all review/approval gates. | [prd_n3](prd_n3.md) |
 | **T8** | **Correlated fleet-outage inbox storms & dedup key collisions** | Tier-0 correlated-fault coalescer groups by `(provider_route, remote_worker, error_class)` into one fleet-scoped Tier-B item. Partition `human_inbox_items` deduplication by `(owner_scope, source_kind, source_id, lane_paused, dedupe_key)` so an `-o` advisory post can never collide with an operator gate. | **Mandatory security & anti-spam invariant**. | [prd_n2](prd_n2.md), [prd_n3](prd_n3.md) |
 | **T9** | **Multi-workflow contention, `observe_only` bypass/lane squatting, cross-run scope leaks & supervisor self-disablement** | Compiled effect-allowlist enforcement on `observe_only` auto-admission (fails closed if any launch/patch/nudge/lane-pausing/factory effect is reachable); `observe_only` observers attach via **nonexclusive `workflow_observer_subscriptions`** and can never acquire or retain exclusive `workflow_lane_leases` (leaving the operator free to start an owning workflow on the same incarnation); per-record `(caller, run_id, SubtreeBudget, target_incarnation)` authorization on all calibration/inbox/overlay/metric objects; `-o` cannot pause/stop/signal/migrate operator supervisors; `workflow_awakeables` role-fenced; human `InputLease` auto-suspend. | **Mandatory security invariant**. | [prd_n1](prd_n1.md), [prd_n3](prd_n3.md) |
 | **T10** | **Long-running workflow migration, restart & outstanding-effect settlement** | Running instances pin immutable `spec_digest` (`workflow_spec_snapshots`). **Every** live migration to a new digest unconditionally requires fresh **Tier-A** authority (`WorkflowRunLease`) bound to `(new_spec_digest, new_grant_generation)` (no `observe_only` carve-out on live migration) at a full quiescent safe-point (zero in-flight outbox dispatches, `/decisions/*` or blind-check calls, firing timers, or pending awakeables/decisions), invalidating stale callbacks. Apply `prd_m1` durable first-write & uncertain-outcome settlement to all supervision calls; re-verify lease, incarnation, lane ownership, and `InputLease` before any late tool result acts. | **Mandatory durability & security invariant**; **Runtime Approval Inbox (Tier A)** required for config revision (`config_propose_revision`) and **every** live migration to a new digest. | [prd_n1](prd_n1.md) |
 | **T11** | **Reference-verdict sampling, abstentions & cap-drop bias** | Run scheduled blind audits only on active lanes under a reserved non-starvable fleet audit floor; label blind-model output as **reference verdict** (not infallible ground truth); track actual inclusion rates, cap drops/delays, abstentions, and explicit strata (`triggered_leading`, `triggered_trailing`, `scheduled_audit_uniform`, `scheduled_audit_near_threshold`) before policy tuning. | **Design decision needed** on default audit cadence & optional near-threshold stratification. | [prd_n2](prd_n2.md#concrete-checkboxes-and-open-decisions) |
 | **T12** | **Classifier drift calibration, unapproved outbound replay rubric, unleased replay spend & Tier-B grant escalation** | Default is **human-triggered only**: drift posts a non-blocking **Human Inbox (Tier B)** alert; candidate tuning is prepared **locally offline first** via pure `compile_workflow_plan()` (zero upstream calls); requesting replay creates a **Tier-A `Approval Inbox` proposal** (Tier B has zero grant authority) displaying the exact outbound `rubric`/`choices` and binding `(requesting_principal, run_id, candidate_spec_digest, candidate_rubric_digest, sample_scope, route/model, disclosure policy, call/spend caps, expiry)` in `CalibrationReplayGrant` **before** any paid replay (any rubric/choice edit requires fresh Tier-A approval). Subsequent config edits require a separate **Tier-A** `config_propose_revision` approval. | **Requires Tier-A Approval Inbox grant** (`CalibrationReplayGrant` bound to exact outbound rubric/choices digest) prior to paid replay **plus** separate **Tier-A Approval Inbox** grant for any config mutation. | [prd_n2](prd_n2.md), [prd_n3](prd_n3.md) |
-| **T13** | **Daemon restart re-authorization, degraded-store halt & budget exhaustion** | `observe_only` runs auto-resume (effect-allowlisted, concurrency/rate-capped); active/metered runs pause on restart for a batched **"Resume N paused workflows"** card in **Approval Inbox (Tier A)**. Any `.coord_degraded` / unclean-shutdown state halts `WorkflowEngine` completely until `confirm_recovery()`. Spend exhaustion falls back to Tier-0 deterministic monitoring + Tier-B notice; late results re-verify active lease/incarnation/lane/human-lease regardless of restart UX. | **Runtime Approval Inbox (Tier A)** after restart. Decided 2026-11-28: every run that is not `observe_only` pauses and waits for an operator approval bound to the displayed runs. An opt-in durable lease is a Wave 3 decision. | [prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions) |
+| **T13** | **Daemon restart re-authorization, degraded-store halt & budget exhaustion** | Only `observe_only` runs that are effect-allowlisted, `$0`-capped and concurrency/rate-capped auto-resume; every other run pauses on restart (including a metered `observe_only` run and a pipeline run with no model spend) for a batched **"Resume N paused workflows"** card in **Approval Inbox (Tier A)** bound to the displayed runs, pinned digests and remaining limits, one-use and bound to the daemon incarnation; `-o` cannot resume a paused run. Any `.coord_degraded` / unclean-shutdown state halts `WorkflowEngine` completely until `confirm_recovery()`. Spend exhaustion falls back to Tier-0 deterministic monitoring + Tier-B notice; late results re-verify active lease/incarnation/lane/human-lease regardless of restart UX. | **Runtime Approval Inbox (Tier A)** after restart. Decided 2026-11-28: every run that is not `observe_only` pauses and waits for an operator approval bound to the displayed runs. An opt-in durable lease is a Wave 3 decision. | [prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions) |
 | **T14** | **SQLite metrics write amplification & container-probe thrash** | Aggregate high-frequency telemetry in memory inside `oc_daemon` and flush rolled-up buckets to `metrics_rollups` every `5–10s` (pruned ring). Run containerized `safe_run` git probes lazily/on-demand (per-lane concurrency `1`, hard timeout) rather than every `60s` tick. | **Mandatory implementation invariant**. | [prd_n2](prd_n2.md) |
 
 ---
@@ -207,13 +213,21 @@ the start of the next implementation phase. Every implementation slice must pass
 [implementation review gates](README.md#implementation-review-gates) (Gate 1 walkthrough + Gate 2
 PR diff).
 
-**Upstream prerequisites on `main` (`4ed06c41`):** `main` currently records a standalone local
-OpenCode proof with a synthetic upstream and a separate fake-worker coordination proof
-([prd_m](prd_m.md#first-poc-split)). Offline/synthetic unit and regression proofs for **N1** and
-**N2** can proceed against the merged coordination primitives, while end-to-end live local/remote
-qualification, live `<1s` revocation cascades across real transports, live provider quotas, and
-desktop surfaces explicitly depend on completing the open upstream slices:
-- Joint local OpenCode transport + `oc_hub` restart qualification ([prd_m](prd_m.md#first-poc-split))
+**Upstream prerequisites on `main` (`bdaa26e`):** `main` records spike evidence, not production
+modules: a standalone local OpenCode proof with a synthetic upstream, a fake-worker coordination
+proof, and the [joint synthetic proof](spikes/m/local/README.md#joint-coordhub-proof) that
+attaches the local transport to the coordination hub and verifies the restart case
+([prd_m](prd_m.md#first-poc-split)). Initial Gate 1 external security and PR-style review of this
+PRD cleared at `e155caf2`; the sections the 2026-11-28 delivery plan added to `prd_n`, `prd_n1` and
+`prd_n3` were added after that clearance and are covered by the N0 reciprocal review below.
+Offline/synthetic unit and regression proofs for **N1** and **N2** can proceed against the merged
+coordination primitives, while end-to-end live local/remote qualification, live `<1s` revocation
+cascades across real transports, live provider quotas, and desktop surfaces explicitly depend on
+completing the open upstream slices:
+
+- Production ports of the daemon core and the local worker transport (Wave 1 items reserved to
+  PRD M coordination in [prd_m](prd_m.md#wave-1-thin-live-slice)), plus the module home in
+  [prd_k](prd_k.md#later-runtime-layout)
 - Live provider routes & full `5h`/`7d` `QuotaLedger` telemetry ([prd_m1](prd_m1.md), [prd_i4](prd_i4.md))
 - SSH remote worker onboarding (`REMOTE / NAME`, [prd_i2](prd_i2.md))
 - Trusted Host Chrome, in the shell the
@@ -221,8 +235,16 @@ desktop surfaces explicitly depend on completing the open upstream slices:
   if Tauri qualification passes, [M3a loopback](prd_m3a.md) first if it fails. Either shell needs
   the shared frontend qualification first
 
+Retained PRD N spike evidence (feasibility probes, not production implementation, and not a
+replacement for the Gate 1 and Gate 2 reviews): the `workflow@1` schema, pure plan compile and
+supervision probes in [spikes/n/](spikes/n/WALKTHROUGH.md), the Human Inbox read projection in
+[spikes/n/inbox-read/](spikes/n/inbox-read/WALKTHROUGH.md), and the restart and resume probes in
+[spikes/n/restart/](spikes/n/restart/WALKTHROUGH.md). They are the starting evidence for the
+Wave 1 kernel, inbox and restart items.
+
 Wave 1 of the [delivery order](#delivery-order) is a local, synthetic slice. From the list above
-it needs the joint local transport proof and Trusted Host Chrome. It does not need live provider
+it needs the production ports of the daemon core and local worker transport, and Trusted Host
+Chrome. The joint synthetic proof is already done. It does not need live provider
 routes or SSH onboarding. The operator confirmed the synthetic route on 2026-11-28. One live run
 of the pipeline follows in Wave 2 once a live route is accepted. Full live and remote
 qualification of the same pipeline still depends on every item above.
@@ -430,7 +452,8 @@ Dependencies owned elsewhere:
       `workflow@1` statechart with built-in actions on a minimal kernel. The supervisor follows
       in Wave 2 on the same kernel ([delivery order](#delivery-order)). Option 2 and Option 1
       in its original order were considered and not chosen.
-  - **Option 1 (Recommended):** Build **N1 + N2 + N3** in vertical phased PRs, starting with the
+  - **Option 1 (chosen, sequence reversed; estimates below predate the reversal):** Build
+    **N1 + N2 + N3** in vertical phased PRs, starting with the
     minimal `workflow@1` runner + `builtin/firstmate-supervisor` + `Human Inbox` + `/decisions/*`
     + metrics, then expanding general multi-stage `workflow@1` statecharts (`builtin/prd-delivery-pipeline`)
     and `oc-ui@1` overlays.
