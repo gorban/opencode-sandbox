@@ -25,8 +25,8 @@ Implementing the skeleton and harness is code, so the
   `better-auth` (server-side), `mdsvex` (it compiles Markdown into components, against the inert
   Markdown rule), `paraglide` (translation is not planned) and `enhanced-img`.
 - **Development add-ons.** Take `ai-tools` for Claude Code, and `devtools` if it qualifies, set
-  up as the [decisions below](#open-decisions) record. How OpenCode agents get the same help is
-  still open there.
+  up as the [decisions below](#open-decisions) record. OpenCode agents get the same help only
+  through an example the operator opts in to, which is under review there.
 - **Async Svelte, now.** Enable it for its architectural benefits. The style guide says it is
   experimental. Watch for Svelte 6 and remove the flag then. Reconsider only if a critical issue
   appears. If it fails for one specific case, convert that case to conventional code, record the
@@ -523,30 +523,40 @@ on `devtools`.
     SvelteKit 3: it places the async flag in a config file SvelteKit 3 rejects. Where a bundled
     note and the style guide differ, the style guide applies. Record each such difference in
     the style guide's tooling area.
-- [ ] (decision needed) **How OpenCode agents get the Svelte tooling.** The operator asked on
-      2026-11-28 for OpenCode agents to have it too. How is open, and it is for the owners of
-      the OpenCode runtime ([prd_b](prd_b.md)) and the sandbox configuration
-      ([prd_l](prd_l.md)) to review before anything is committed. Until this closes, no
-      OpenCode configuration is committed and the [allowlist check](#skeleton) enforces that.
-      Time estimates are rough.
-  - Fixed, whichever option is chosen: the managed-tier workspace lockout in
-    [prd_l](prd_l.md) stays. A managed OpenCode ignores a workspace `opencode.json` and
-    `.opencode/` plugins, so a repository cannot change broker routing, MCP permissions or
-    persona rules. Nothing here may weaken that.
+- [ ] **How OpenCode agents get the Svelte tooling.** Operator direction on 2026-11-28: an
+      opt-in example, never a product default. It stays open until the owners of the OpenCode
+      runtime ([prd_b](prd_b.md)) and the sandbox configuration ([prd_l](prd_l.md)) have
+      reviewed it. Until then no OpenCode configuration is committed, and the
+      [allowlist check](#skeleton) enforces that. Time estimates are rough.
+  - **The principle.** Svelte tooling helps develop this repository's dashboard. It is not part
+    of the product, so the product must not choose it, or its version, for anyone. Three
+    layers have three owners:
+    - **The product floor**, which cannot be overridden: only what the orchestrator and the
+      host need to keep authority, such as broker routing, credentials, permissions, persona
+      rules and coordination endpoints.
+    - **What a sandbox has loaded**, which is the operator's choice: every tool, at the version
+      they pick. The product supplies the mechanism, not the content.
+    - **What a repository suggests**: tooling that helps when working on it. It is never
+      applied by itself. The operator accepts it or not.
+  - **So nothing goes in `cfg/builtin/`.** A built-in bundle would put one Svelte tool version
+    in front of every user of `oc-sandbox`, whatever they are building.
+  - **An opt-in example (chosen direction).** The repository carries an example bundle under
+    `examples/` that an operator can enable in their own configuration under
+    `~/.config/oc-sandbox/`, for sandboxes that work on this repository. They pick the version.
+    Nothing loads by default, and the example is not read by anything where it sits, so it is
+    outside the allowlist check. ~0.5 day, plus the review.
+  - **Instruction files only (fallback).** If the review rejects the example, OpenCode agents
+    read the committed instruction file and get no plugin and no documentation lookup. ~0
+    days.
+  - **Not chosen: a repository plugin configuration**, which is what the add-on generates. It
+    would apply by itself wherever workspace configuration is read, which is the opposite of
+    opt-in.
+  - **Not chosen: a product bundle**, for the reason above.
+  - The managed-tier workspace lockout in [prd_l](prd_l.md) is unchanged by this decision.
+    Whether it should be narrowed to the product floor is a separate question recorded for
+    its owners in [prd_l](prd_l.md#open-follow-up--production-port-items).
   - The review also covers what a sandboxed OpenCode agent picks up by itself from committed
     files: `apps/dashboard/AGENTS.md`, and `.claude/skills/` on versions that read it.
-  - **A host-trusted bundle (recommended).** Deliver the tooling as a pinned, reviewed bundle
-    through the sandbox configuration, not through the repository. It works in the managed tier
-    and leaves the lockout untouched. It needs the bundle built and reviewed by those owners.
-    ~1–2 days.
-  - **Instruction files only.** OpenCode agents read the committed instruction file and get no
-    plugin and no documentation lookup. Nothing loads and nothing is fetched. SvelteKit 3 and
-    async Svelte are newer than most models know, so agents work from the style guide alone.
-    ~0 days.
-  - **A repository plugin configuration.** What the add-on generates: a project file that loads
-    `@sveltejs/opencode`. A managed OpenCode ignores it by design, so it would help only an
-    unmanaged run, and it puts an npm plugin named by the repository in front of any OpenCode
-    that does read workspace configuration. Not recommended. ~0.5 day plus review.
 
 Rough estimates for the foundation itself: the skeleton and two-engine harness, 2 to 3 days;
 the first style guide, 1 to 2 days. The conversion lane's size depends on the mockup and is not

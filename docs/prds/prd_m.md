@@ -375,9 +375,11 @@ Decisions:
   and one design for the rest ([prd_m3a1](prd_m3a1.md#design-supplement)).
 - Frontend code home and development add-ons, decided:
   [prd_m3a3](prd_m3a3.md#code-home) and [prd_m3a3](prd_m3a3.md#open-decisions).
-- How OpenCode agents get the Svelte tooling: open, and for the owners of
-  [prd_b](prd_b.md) and [prd_l](prd_l.md) to review
-  ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
+- How OpenCode agents get the Svelte tooling: an opt-in example the operator enables, never a
+  product default. Open until the owners of [prd_b](prd_b.md) and [prd_l](prd_l.md) have
+  reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
+- Whether the managed-tier workspace lockout should cover only the product floor: open, for
+  the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).

@@ -53,7 +53,7 @@ reservation explicitly in this index.
 - [*] Delivery order for the dashboard and workflows: the wave plan in
   [prd_m](prd_m.md#delivery-order) and [prd_n](prd_n.md#delivery-order), the new
   [M3a3](prd_m3a3.md) frontend foundation, and the sections and notes it added to M3, M3a,
-  M3a1, M3a2, M3b, N1, N3, J and K and to the
+  M3a1, M3a2, M3b, N1, N3, J, K and L and to the
   [dashboard design README](spikes/m/dashboard-design/README.md) — **Delivery planning**
   (`spike-prd-n3-workflow-poc`, then `plan-wave0-code-home`).
   This reserves the plan text only. A `[ ]` in a wave list tracks delivery order. It does not
