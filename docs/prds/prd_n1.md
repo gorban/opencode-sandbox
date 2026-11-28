@@ -238,10 +238,11 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
     - `lane_paused`: one lane waits at a `human_gate_async` or `human_gate_blocking` stage while
       sibling lanes continue. The run `status` stays `running`.
     - `run_paused`: `status = 'paused'` with a non-empty `pause_reasons` set drawn from the closed
-      enum `{lease_reconfirm_required, needs_reconcile, operator_paused}`. The run leaves `paused`
+      enum `{lease_reconfirm_required, needs_reconcile, operator_paused, digest_mismatch}`. The run leaves `paused`
       only when **every** reason has been cleared by its own authority: the operator's Tier-A
       approval for `lease_reconfirm_required`, the operator reconcile path for `needs_reconcile`,
-      and the operator or an owning `-o` for `operator_paused`. One cleared reason never clears
+      the operator or an owning `-o` for `operator_paused`, and operator recovery/re-verification
+      for `digest_mismatch`. One cleared reason never clears
       another. A paused run keeps its lane leases (see the lane-lease bullet below).
     - `degraded_halt`: the engine-wide stop while `.coord_degraded` or the unclean-shutdown seal is
       set. It is a property of the store, not of a run, and no run-level approval overrides it.
