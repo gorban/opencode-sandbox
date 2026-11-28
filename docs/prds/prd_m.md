@@ -224,9 +224,10 @@ In order:
       before steps 2 to 5.
 - [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
       `sv create` project in that home with the settled add-ons only, without installing, and
-      with async Svelte on. Record the pinned command sequence and the generator manifest,
-      review the dependency tree under [prd_f](prd_f.md), then commit the base lockfile.
-      Storybook and `devtools` are not in the base. Nothing is built on it yet.
+      with async Svelte on. Record the pinned command sequence and the generator manifest.
+      Resolve the base into a candidate lockfile, review that exact graph under
+      [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
+      not in the base. Nothing is built on it yet.
 - [ ] **Step 3: tech-stack spike** ([prd_m3b](prd_m3b.md#tech-stack-spike)). Under
       `docs/prds/spikes/`, it reruns the generation and checks it against the manifest. It then
       builds scratch variants on a copy of the base, each with its own frozen lockfile: one for
@@ -237,9 +238,10 @@ In order:
       [UI SDK decision](prd_m3a2.md#open-decision).
 - [ ] **Step 4: finish the frontend foundation** ([prd_m3a3](prd_m3a3.md#order-of-work)).
       Promote the winning Storybook framework and each add-on that qualified into the code
-      home, review the promoted dependency tree, and commit the production lockfile. Rerun the
-      shared checks on the promoted project. Add the test harness in two browser engines and
-      the style guide with rule IDs.
+      home. Resolve the promoted set into a candidate lockfile, review that exact graph, and
+      commit it as the production lockfile. Rerun the shared checks on the promoted project,
+      and the full `devtools` isolation checks too if `devtools` was promoted. Add the test
+      harness in two browser engines and the style guide with rule IDs.
 - [ ] **Step 5: join the client to the contract** ([prd_m3a3](prd_m3a3.md#order-of-work)). Build
       the typed client and the session-generation fence on the merged contract and fixtures.
       It needs step 4 and the Gap M3.6 merge below, whichever comes later.
@@ -323,8 +325,9 @@ Wave 3.
 - [ ] One live run of the crew pipeline, as soon as a live route is accepted
       ([prd_i4](prd_i4.md)). It does not hold up the other items in this wave. The route itself
       is reserved to Outside-in integrations. The run has its own security conditions: a
-      freshly compiled live plan, a fresh Tier A lease with limits, a scratch workspace and
-      brokered credentials. They are listed in [prd_n](prd_n.md#wave-2-widen).
+      freshly compiled live plan, a fresh Tier A lease with limits, a scratch workspace, and a
+      job-scoped broker route for the worker in place of any credential. They are listed in
+      [prd_n](prd_n.md#wave-2-widen).
 - [ ] Composer, target picker and message sending
       ([M3 §2](prd_m3.md#2-symmetric-human--root-orchestrator-messaging--full-key-write-ahead-provenance)).
 - [ ] Diff drawer and checkpoints.
@@ -409,10 +412,12 @@ Dependencies owned elsewhere:
       [loopback dashboard](prd_m3a.md) before packaging the shared frontend for
       [Tauri v2](prd_m3b.md). Reuse the documented T3Code architectural patterns.
 - [ ] **Shell order.** The operator chose Tauri only on 2026-11-28, and approved changing the
-      order across these PRDs to match. This item is the one place the order is set. Every
-      other mention of shell order in the PRDs defers to it. Until the
-      [tech-stack spike](prd_m3b.md#tech-stack-spike) reports, the loopback-first order above
-      stands. The spike runs two sets of checks, and they lead to different results:
+      order across these PRDs to match. This item is the one place the order is set, and the
+      table below is the authority. Every other mention of shell order in the PRDs defers to
+      it. That includes the checked item above: its loopback-first order applies only in the
+      row that names it. While the [tech-stack spike](prd_m3b.md#tech-stack-spike) has not
+      reported, no shell is selected. The spike runs two sets of checks, and they lead to
+      different results:
 
       | [Shared frontend qualification](prd_m3a3.md#shared-frontend-qualification) | [Tauri qualification](prd_m3b.md#tauri-qualification) | Result |
       |---|---|---|

@@ -354,9 +354,12 @@ are the same either way.
     approval for the synthetic run does not carry over.
   - **A scratch workspace.** The run works on a workspace made for it, holding no private
     repository content and no secrets.
-  - **Brokered credentials and egress controls.** The worker gets its credential through the
-    broker ([prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md)), and the request controls for that
-    provider apply ([prd_m1](prd_m1.md)).
+  - **The worker gets a route, not a credential.** Under the existing contract in
+    [prd_i4f](prd_i4f.md#common-interface), the worker receives only the admitted model alias
+    and a job-scoped local broker route. Upstream credentials, provider tokens and keyrings
+    stay on the workstation ([prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md)).
+  - **Egress controls.** The request controls for that provider apply
+    ([prd_m1](prd_m1.md)).
 - [ ] The fleet supervisor, observe-only first: host metrics, the classifier route, the
       throttler and the blind check ([prd_n2](prd_n2.md)).
       [Reserved: PRD N workflows & supervision.]

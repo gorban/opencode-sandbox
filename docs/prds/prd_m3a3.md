@@ -191,11 +191,18 @@ The foundation is built in three parts, which are steps 2 to 4 of
    Storybook framework, and one with `devtools`. It runs the
    [shared frontend qualification](#shared-frontend-qualification) on them.
 3. **Finish.** Promote what qualified into the code home: the winning Storybook framework, and
-   each add-on that passed, added with the pinned commands the spike recorded. Review the
-   promoted dependency tree under [prd_f](prd_f.md), resolve once and commit the production
-   lockfile. Rerun the shared frontend qualification's "must pass" checks on the promoted
-   project, because it is not a tree the spike tested. Then add the two-engine harness and
-   finish the style guide, which can be drafted during the first two parts.
+   each add-on that passed, added with the pinned commands the spike recorded. Resolve the
+   promoted set into a candidate lockfile, review that exact graph under [prd_f](prd_f.md),
+   and commit it as the production lockfile. The promoted project is not a tree the spike
+   tested, so before anything is handed on:
+   - rerun the shared frontend qualification's "must pass" checks on it;
+   - if `devtools` was promoted, rerun every check under [`devtools`](#devtools) on it. The
+     scratch variant had no Storybook and a different configuration;
+   - if `devtools` fails there, take it out, resolve and review the lockfile again, and rerun
+     the "must pass" checks on the project that results.
+
+   Then add the two-engine harness and finish the style guide, which can be drafted during
+   the first two parts.
 4. **Join.** Build the typed client on the merged contract and fixtures
    ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)), with the session-generation fence.
    This needs part 3 and that lane's merge, whichever comes later.
@@ -231,10 +238,20 @@ Who may start, and when:
 - [ ] **Apply the recorded departures.** Then make the changes the deviation register lists.
       They include exact version pins in `package.json` and the locally installed MCP package,
       so the lockfile is produced from the project as it will be committed.
-- [ ] **Review, then lock.** Review the base dependency tree under [prd_f](prd_f.md) before
-      anything is committed. Resolve once and commit the base lockfile. From then on every
-      install of the base is a frozen install: the seed's own checks, the spike's copy and CI.
-      Browser binaries come from the locked Playwright version.
+- [ ] **Resolve, review, then install.** A dependency set is reviewed as the exact graph its
+      lockfile records, not as a list of top-level packages. The order is the same each time a
+      set is created or changed:
+  1. Resolve the set into a candidate lockfile, without installing anything and without
+     running any package script.
+  2. Review that exact graph under [prd_f](prd_f.md).
+  3. Commit the reviewed lockfile, or keep it with the spike for a scratch variant.
+  4. Install frozen from that same lockfile, and test.
+
+  A change to the set starts again at 1. This applies to the base, to each scratch variant in
+  the spike and to the production lockfile.
+- [ ] **The base lockfile.** Produced that way and committed. From then on every install of
+      the base is a frozen install: the seed's own checks, the spike's copy and CI. Browser
+      binaries come from the locked Playwright version.
 - [ ] **Storybook and `devtools` join in the finish step, not in the base.** At `sv` 1.7.1 the
       `storybook` add-on takes no version and always runs `create-storybook@latest`, so
       Storybook is initialised by its own command at an exact version, with installation
@@ -242,10 +259,10 @@ Who may start, and when:
       command once for each framework, in scratch. The finish step runs it for the winner in
       the code home. `devtools` is added the same way, and only if it qualified. Drop the direct
       initialiser when the add-on accepts a version.
-- [ ] **One production lockfile.** The finish step reviews the promoted dependency tree under
-      [prd_f](prd_f.md), resolves once and commits the production lockfile, which replaces the
-      base lockfile. It records a second manifest for the files the promoted commands
-      generated. The spike's scratch lockfiles stay in the spike.
+- [ ] **One production lockfile.** The finish step produces it the same way, from the promoted
+      project: resolve, review that exact graph, commit, then install. It replaces the base
+      lockfile. The finish step also records a second manifest for the files the promoted
+      commands generated. The spike's scratch lockfiles stay in the spike.
 - [ ] **Check agent configuration against an allowlist.** The check covers committed files at
       the repository root and in `apps/dashboard/`. It stays in the project, so a later change
       cannot slip past it.
@@ -424,7 +441,8 @@ as much as Tauri ([control-plane decision](prd_m.md#control-plane-decision)).
       3, which dropped the config file, so compare both frameworks the pinned initialiser
       offers, on the pinned SvelteKit 3 and Svelte 5 with the async flag on: "Storybook for
       SvelteKit" and "Storybook for Svelte & Vite". Build one scratch variant for each on a
-      copy of the base. Each is resolved once into its own lockfile and frozen for its tests.
+      copy of the base. Each is resolved into its own lockfile, which is reviewed before its
+      first install and frozen for its tests.
       The rule against SvelteKit modules below routes means the second is enough. Prefer
       whichever shares the app's Vite configuration with the fewest departures from stock.
 - [ ] Run the stories as tests in Chromium and in WebKit under the chosen framework.
@@ -436,8 +454,9 @@ as much as Tauri ([control-plane decision](prd_m.md#control-plane-decision)).
       components.
 - [ ] Lint rules exist for the banned waits, the selector rule and the fixture import rule.
       Record their exact names, or write the rule if none exists.
-- [ ] The dependency tree of the winning variant passes the [prd_f](prd_f.md) review. The base
-      tree passed it before it was locked.
+- [ ] Every lockfile used here was reviewed under [prd_f](prd_f.md) as the exact graph it
+      records, before its first install: the base lockfile and each variant's
+      ([resolve, review, then install](#skeleton)).
 - [ ] **Fixtures stay out of the build.** The development server and the end-to-end tests get
       fixtures through the development and test path only ([code home](#code-home)). The static
       build output contains no fixture data, no fixture module and no fixture transport. Check
@@ -460,12 +479,18 @@ as much as Tauri ([control-plane decision](prd_m.md#control-plane-decision)).
 
 ### `devtools`
 
-`devtools` is qualified on its own scratch variant. It joins the project in the finish step
-only if every check below passes, with the evidence recorded. If any fails, `devtools` is not
-added and that part of the [add-ons decision](#open-decisions) returns to the operator. Nothing
-has to be removed, because the project that goes forward is the one qualified without it. This
-outcome does not fail the shared frontend qualification, because nothing in the product depends
-on `devtools`.
+`devtools` is qualified twice, with the evidence recorded each time.
+
+- **In the spike, on its own scratch variant.** It is promoted in the finish step only if every
+  check below passes there. If any fails, it is not added.
+- **In the finish step, on the promoted project.** That project also has Storybook and a
+  different configuration, so every check below runs again on it. This is a gate before any UI
+  stream starts. If any check fails, `devtools` is taken out, the lockfile is resolved and
+  reviewed again, and the "must pass" checks are rerun on the project that results.
+
+Either failure returns that part of the [add-ons decision](#open-decisions) to the operator.
+Neither fails the shared frontend qualification, because nothing in the product depends on
+`devtools`.
 
 - [ ] **Refuses real daemon state.** A development server with `devtools` active runs on the
       fixture transport only. It refuses to start when pointed at a real `$STATE` or at the real

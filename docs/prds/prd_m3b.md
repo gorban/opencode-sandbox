@@ -28,9 +28,11 @@ are decided and the skeleton is seeded. It has two sets of checks with different
       manifest. Then work on a copy of the base as committed, installed frozen from the base
       lockfile. The OpenCode client is not selected. The probe never edits the seeded base. Its
       findings are applied there afterwards, in step 4.
-- [ ] Build the scratch variants on that copy, each with its own frozen lockfile: one for each
+- [ ] Build the scratch variants on that copy, each with its own lockfile: one for each
       Storybook framework and one with `devtools`
-      ([prd_m3a3](prd_m3a3.md#order-of-work)). They stay in the spike.
+      ([prd_m3a3](prd_m3a3.md#order-of-work)). Each lockfile is reviewed as the exact graph it
+      records before its first install, and is frozen after that
+      ([prd_m3a3](prd_m3a3.md#skeleton)). The variants stay in the spike.
 - [ ] Run the [shared frontend qualification](prd_m3a3.md#shared-frontend-qualification) first.
       It does not depend on the shell, and both shells need it. If one of its must-pass checks
       fails, stop UI work and return to the operator. Do not run the Tauri checks, and do not

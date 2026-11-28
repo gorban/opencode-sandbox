@@ -452,6 +452,12 @@ for the crew pipeline.
       role, the autonomy level and the limits that remain. Approving resumes exactly that set.
     - **Each resumed run gets a fresh `grant_generation`.** No grant from before the restart is
       reused.
+    - **The approval is one-use and does not outlive the daemon.** It is bound to the daemon
+      incarnation that showed the card and to the fresh `grant_generation` values it is about
+      to mint. It can be used once. After another restart it is rejected and a new card is
+      needed, even when the displayed runs are identical.
+    - **Test for that.** Restart the daemon a second time so that the displayed runs do not
+      change, present the earlier approval, and expect it to be refused.
     - **Changed or unsettled runs stay paused.** A run stays paused, and is shown apart from
       the batch, if its pinned digests no longer match, if it has outstanding effects that have
       not settled, or if it changed after the card was shown.
