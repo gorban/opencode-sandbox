@@ -4253,13 +4253,15 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
 
             other_slot_gate = adapter._select_slot_proof_gate("openai--other", fake_job, discovery_only=False)
             disc_slot_gate = adapter._select_slot_proof_gate(TEST_SCOPED, fake_job, discovery_only=True)
+            other_arrival = other_slot_gate.snapshot_arrival()
             with self.assertRaises(RequestRefused):
                 other_slot_gate.validate_and_canonicalize(
-                    b"{}", arrival=other_slot_gate.snapshot_arrival(), job_incarnation=fake_job.incarnation,
+                    b"{}", arrival=other_arrival, job_incarnation=fake_job.incarnation,
                 )
+            disc_arrival = disc_slot_gate.snapshot_arrival()
             with self.assertRaises(RequestRefused):
                 disc_slot_gate.validate_and_canonicalize(
-                    b"{}", arrival=disc_slot_gate.snapshot_arrival(), job_incarnation=fake_job.incarnation,
+                    b"{}", arrival=disc_arrival, job_incarnation=fake_job.incarnation,
                 )
             self.assertEqual(other_slot_gate.refusal_count, 1)
             self.assertEqual(disc_slot_gate.refusal_count, 1)
