@@ -240,7 +240,10 @@ replacement for the Gate 1 and Gate 2 reviews): the `workflow@1` schema, pure pl
 supervision probes in [spikes/n/](spikes/n/WALKTHROUGH.md), the Human Inbox read projection in
 [spikes/n/inbox-read/](spikes/n/inbox-read/WALKTHROUGH.md), and the restart and resume probes in
 [spikes/n/restart/](spikes/n/restart/WALKTHROUGH.md). They are the starting evidence for the
-Wave 1 kernel, inbox and restart items.
+Wave 1 kernel, inbox and restart items. The pre-implementation Wave 1 Gate 1 walkthrough
+(minimal statechart schema delta, crew pipeline and skill, Human Inbox resolve path, Option A
+restart path, and `prd_k` module-home decision flag) is in
+[WAVE1_GATE1_WALKTHROUGH.md](spikes/n/WAVE1_GATE1_WALKTHROUGH.md).
 
 Wave 1 of the [delivery order](#delivery-order) is a local, synthetic slice. From the list above
 it needs the production ports of the daemon core and local worker transport, and Trusted Host
