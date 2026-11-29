@@ -79,6 +79,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   devbox and confirmed removal of the test pods, volumes, and secrets.
   The private guest evidence includes a redacted summary with SHA-256
   `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
+- [ ] Verify the [offline durable handoff fixture](spikes/i4f/tool-continuation/WALKTHROUGH.md)
+  on the exact reviewed head. It records a pending batch before stock OpenCode receives tool
+  frames and requires full submission to the original socket before enabling continuation.
+  Stock OpenCode writes through `patch`, reads through `read`, and executes through `shell`.
 - [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
