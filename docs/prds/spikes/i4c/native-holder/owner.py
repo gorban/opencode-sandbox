@@ -6,24 +6,31 @@ this module does not discover or authenticate them.
 """
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import asdict, dataclass
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import stat
 import threading
 import time
-from typing import Callable, Iterator
+from typing import Iterator
 
 from evidence import AttemptBinding, HEX_256, Unqualified
 
 
 MAX_REQUEST = 65536
 HOST_FENCE_TIMEOUT = 1.0
+_WRITE_SIGNALS = signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP}
+_LIBC_WRITE = ctypes.CDLL(None, use_errno=True).write
+_LIBC_WRITE.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
+_LIBC_WRITE.restype = ctypes.c_ssize_t
 
 
 def _binding_bytes(binding: AttemptBinding) -> str:
@@ -45,8 +52,13 @@ class _Journal:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-        with self.transaction():
-            pass
+        with self.transaction(verify=False) as db:
+            self._verify_binding(db)
+
+    def _verify_binding(self, db: sqlite3.Connection) -> None:
+        actual = db.execute("SELECT id, binding FROM state").fetchall()
+        if actual != [(1, self._binding)]:
+            raise Unqualified("journal identity mismatch")
 
     @contextmanager
     def transaction(self, *, verify: bool = True) -> Iterator[sqlite3.Connection]:
@@ -56,9 +68,7 @@ class _Journal:
             db.execute("PRAGMA synchronous=EXTRA")
             db.execute("BEGIN IMMEDIATE")
             if verify:
-                actual = db.execute("SELECT id, binding FROM state").fetchall()
-                if actual != [(1, self._binding)]:
-                    raise Unqualified("journal identity mismatch")
+                self._verify_binding(db)
             yield db
             db.commit()
         except sqlite3.Error:
@@ -69,7 +79,7 @@ class _Journal:
 
 
 class GuestAttempt:
-    """Single-owner local prompt and physical inference reservations."""
+    """Local reservations bound to an already-verified lineage snapshot."""
 
     _SCHEMA = """CREATE TABLE state (
         id INTEGER PRIMARY KEY CHECK (id = 1), binding TEXT NOT NULL,
@@ -83,33 +93,64 @@ class GuestAttempt:
         path: Path,
         binding: AttemptBinding,
         deadline: float,
-        check_lineage: Callable[[], None],
         *,
         fresh: bool,
     ) -> None:
         self._journal = _Journal(path, binding, self._SCHEMA, fresh)
         self._deadline = deadline
-        self._check_lineage = check_lineage
-        self._fence = threading.Lock()
+        self._fence = threading.RLock()
+        self._active = False
         self._pid = os.getpid()
         self._fresh = fresh
         self._closed = False
 
-    def stop(self) -> None:
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
         with self._fence:
+            if self._active:
+                raise Unqualified("guest owner operation cannot be reentered")
+            self._active = True
+            try:
+                yield
+            finally:
+                self._active = False
+
+    def stop(self) -> None:
+        with self._operation():
             self._closed = True
             with self._journal.transaction() as db:
                 db.execute("UPDATE state SET stopped = 1 WHERE id = 1")
 
+    def revoke_lineage(self) -> None:
+        """Retire this attempt under the same fence as a stop."""
+        self.stop()
+
     def _guard(self) -> None:
         if not self._fresh or os.getpid() != self._pid or self._closed:
             raise Unqualified("guest write authority is closed")
-        self._check_lineage()
-        if not time.monotonic() < self._deadline:
-            raise Unqualified("guest dialogue deadline expired")
+        if time.monotonic() < self._deadline:
+            return
+        raise Unqualified("guest dialogue deadline expired")
+
+    def _write_after_guard(self, fd: int, data: bytes) -> int:
+        # Block kernel signal delivery to the writing thread to avoid a kernel
+        # restart. Python handlers may still run on main and can only notify
+        # the controller. The libc ABI bypasses Python's own EINTR retry.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _WRITE_SIGNALS)
+        try:
+            self._guard()
+            written = _LIBC_WRITE(fd, data, len(data))
+            if written >= 0:
+                return written
+            error = ctypes.get_errno()
+            if error == errno.EINTR:
+                raise Unqualified("fixture write interrupted")
+            raise OSError(error, "fixture write failed")
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     def write_prompt(self, fd: int, frame: bytes) -> None:
-        with self._fence:
+        with self._operation():
             try:
                 self._write_prompt(fd, frame)
             except BaseException:
@@ -133,14 +174,13 @@ class GuestAttempt:
         with self._journal.transaction() as db:
             if db.execute("SELECT stopped, prompt FROM state WHERE id = 1").fetchone() != (0, "reserved"):
                 raise Unqualified("fixture prompt write state unavailable")
-            self._guard()
-            if os.write(fd, frame) != len(frame):
+            if self._write_after_guard(fd, frame) != len(frame):
                 raise Unqualified("partial fixture prompt write")
             db.execute("UPDATE state SET prompt = 'written' WHERE id = 1")
 
     def dispatch_once(self, writer: socket.socket, request: bytes) -> str:
         """Consume a connected fixture socket with exactly one nonblocking send."""
-        with self._fence, writer:
+        with self._operation(), writer:
             try:
                 return self._dispatch(writer, request)
             except OSError:
@@ -163,8 +203,7 @@ class GuestAttempt:
         with self._journal.transaction() as db:
             if db.execute("SELECT stopped, digest FROM state WHERE id = 1").fetchone() != (0, digest):
                 raise Unqualified("fixture inference reservation read-back failed")
-            self._guard()
-            if os.write(writer.fileno(), request) != len(request):
+            if self._write_after_guard(writer.fileno(), request) != len(request):
                 raise Unqualified("partial fixture inference write")
         return digest
 

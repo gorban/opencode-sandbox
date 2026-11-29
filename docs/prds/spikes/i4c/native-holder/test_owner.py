@@ -1,19 +1,25 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import hashlib
+import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from evidence import Unqualified
+import owner
 from owner import FinalHostRecord, GuestAttempt, GuestSeal, HostResult
 from test_evidence import BINDING, DIGEST
 
@@ -31,10 +37,10 @@ class OwnerTests(unittest.TestCase):
         self.seal = GuestSeal(BINDING, DIGEST)
         self.final = FinalHostRecord(BINDING, DIGEST)
 
-    def guest(self, *, fresh=True, deadline=None, lineage=lambda: None):
+    def guest(self, *, fresh=True, deadline=None):
         if deadline is None:
             deadline = time.monotonic() + 15
-        return GuestAttempt(self.guest_path, BINDING, deadline, lineage, fresh=fresh)
+        return GuestAttempt(self.guest_path, BINDING, deadline, fresh=fresh)
 
     def host(self, *, fresh=True):
         return HostResult(self.host_path, BINDING, fresh=fresh)
@@ -83,28 +89,36 @@ class OwnerTests(unittest.TestCase):
         self.assert_no_dispatch(guest)
         self.assertIsNone(guest.spent_digest())
 
+    def after_first_transaction(self, guest, action):
+        transaction = guest._journal.transaction
+        acted = False
+
+        def act_after_commit(exc_type, _exc, _traceback):
+            nonlocal acted
+            if exc_type is None and not acted:
+                action()
+                acted = True
+
+        @contextmanager
+        def transaction_with_action():
+            with ExitStack() as stack:
+                # LIFO order commits the reservation before the next action.
+                stack.push(act_after_commit)
+                yield stack.enter_context(transaction())
+
+        return patch.object(guest._journal, "transaction", transaction_with_action)
+
     def test_reopened_guest_stop_after_reservation_blocks_prompt_bytes(self):
         guest = self.guest()
         stopper = self.guest(fresh=False)
-        transaction = guest._journal.transaction
-        stopped = False
-
-        @contextmanager
-        def stop_after_reservation():
-            nonlocal stopped
-            with transaction() as db:
-                yield db
-            if not stopped:
-                stopper.stop()
-                stopped = True
-
         reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
         self.addCleanup(os.close, reader)
         self.addCleanup(os.close, writer)
-        with patch.object(guest._journal, "transaction", stop_after_reservation):
-            with self.assertRaises(Unqualified):
-                guest.write_prompt(writer, PROMPT)
-        self.assertTrue(stopped)
+        with (
+            self.after_first_transaction(guest, stopper.stop),
+            self.assertRaisesRegex(Unqualified, "fixture prompt write state unavailable"),
+        ):
+            guest.write_prompt(writer, PROMPT)
         with self.assertRaises(BlockingIOError):
             os.read(reader, 4096)
         self.assert_no_dispatch(guest)
@@ -112,27 +126,86 @@ class OwnerTests(unittest.TestCase):
     def test_expired_before_prompt(self):
         guest = self.guest(deadline=time.monotonic() - 1)
         reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(reader, "rb") as read_file, os.fdopen(writer, "wb") as write_file:
-            with self.assertRaisesRegex(Unqualified, "deadline"):
-                guest.write_prompt(write_file.fileno(), PROMPT)
-            with self.assertRaises(BlockingIOError):
-                os.read(read_file.fileno(), 4096)
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        with self.assertRaisesRegex(Unqualified, "deadline"):
+            guest.write_prompt(writer, PROMPT)
+        with self.assertRaises(BlockingIOError):
+            os.read(reader, 4096)
         self.assert_no_dispatch(guest)
 
-    def test_lineage_recheck_after_reservation_holds_spent_attempt(self):
-        lineage_calls = 0
+    def test_interrupted_prompt_has_one_syscall_and_no_bytes(self):
+        self.assert_interrupted_write("prompt", 1)
 
-        def lineage():
-            nonlocal lineage_calls
-            lineage_calls += 1
-            if lineage_calls == 4:
-                raise Unqualified("replaced credential generation")
+    def test_interrupted_inference_has_one_syscall_and_no_bytes(self):
+        self.assert_interrupted_write("inference", 2)
 
-        guest = self.guest(lineage=lineage)
+    def test_signal_notification_orders_controller_revocation_after_fenced_write(self):
+        for stage in ("prompt", "inference"):
+            with self.subTest(stage=stage):
+                result = subprocess.run(
+                    [
+                        sys.executable, "-B", "-c",
+                        "import sys; from test_owner import signal_ordering_probe; "
+                        "signal_ordering_probe(*sys.argv[1:])",
+                        stage, str(self.guest_path.with_name(stage + ".db")),
+                    ],
+                    cwd=Path(__file__).resolve().parent,
+                    capture_output=True, text=True, timeout=12,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def assert_interrupted_write(self, stage, write_number):
+        strace = shutil.which("strace")
+        if strace is None:
+            self.skipTest("Linux strace is required to count interrupted writes")
+        trace = subprocess.run(
+            [
+                strace, "-qq", "-e", "trace=write",
+                "-e", f"inject=write:error=EINTR:signal=SIGUSR1:when={write_number}",
+                sys.executable, "-B", "-c",
+                "import sys; from test_owner import interrupted_write_probe; "
+                "interrupted_write_probe(*sys.argv[1:])",
+                stage, str(self.guest_path),
+            ],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(trace.returncode, 0, trace.stderr)
+        report = json.loads(trace.stdout)
+        writes = [
+            line for line in trace.stderr.splitlines()
+            if line.startswith(f"write({report['fd']},")
+        ]
+        self.assertEqual(len(writes), 1, trace.stderr)
+        self.assertIn("EINTR", writes[0])
+        self.assertIn("(INJECTED)", writes[0])
+        self.assertEqual(report["received"], "")
+        self.assertTrue(report["guard_blocked_signal"])
+        self.assertTrue(report["signal_returned"])
+        self.assertTrue(report["signal_mask_restored"])
+        self.assertEqual(report["failure"], "fixture write interrupted")
+        self.assertEqual(report["replay_failure"], "guest write authority is closed")
+        if stage == "prompt":
+            self.assertEqual(report["prompt_state"], "reserved")
+            self.assertIsNone(report["spent_digest"])
+        else:
+            self.assertEqual(report["prompt_state"], "written")
+            self.assertEqual(report["spent_digest"], REQUEST_DIGEST)
+
+    def test_lineage_revoked_after_reservation_holds_spent_attempt(self):
+        guest = self.guest()
+        revoker = self.guest(fresh=False)
         self.write_prompt(guest)
-        self.assert_no_dispatch(guest)
-        self.assertEqual(guest.spent_digest(), REQUEST_DIGEST)
-        self.assert_no_dispatch(self.guest(fresh=False))
+        writer, fake = self.sockets()
+        with (
+            self.after_first_transaction(guest, revoker.revoke_lineage),
+            self.assertRaisesRegex(Unqualified, "fixture inference reservation read-back failed"),
+        ):
+            guest.dispatch_once(writer, REQUEST)
+        self.assertEqual(fake.recv(4096), b"")
+        self.assertEqual(revoker.spent_digest(), REQUEST_DIGEST)
+        self.assert_no_dispatch(revoker)
 
     def test_inheritable_writer_refused_before_spending(self):
         guest = self.guest()
@@ -173,22 +246,22 @@ class OwnerTests(unittest.TestCase):
             try:
                 os.close(ready)
                 fake.close()
-                real_write = os.write
+                real_write = owner._LIBC_WRITE
 
-                def stop_at_physical_write(fd, body):
+                def stop_at_physical_write(fd, body, size):
                     if fd == writer.fileno():
                         if physical_bytes:
-                            count = real_write(fd, body[:physical_bytes])
+                            count = real_write(fd, body, physical_bytes)
                             if count != physical_bytes:
                                 raise AssertionError("could not inject a partial physical write")
-                        real_write(notify, b"!")
+                        os.write(notify, b"!")
                         signal.pause()
                         raise AssertionError("owner should have been killed")
-                    return real_write(fd, body)
+                    return real_write(fd, body, size)
 
                 guest = self.guest()
                 self.write_prompt(guest)
-                with patch("owner.os.write", side_effect=stop_at_physical_write):
+                with patch("owner._LIBC_WRITE", side_effect=stop_at_physical_write):
                     guest.dispatch_once(writer, REQUEST)
             finally:
                 os._exit(14)
@@ -250,9 +323,8 @@ class OwnerTests(unittest.TestCase):
                 raise OSError("injected stop directory sync failure")
             return real_sync(fd)
 
-        with patch("owner.os.fsync", side_effect=fail_directory_sync):
-            with self.assertRaises(Unqualified):
-                host.stop()
+        with patch("owner.os.fsync", side_effect=fail_directory_sync), self.assertRaises(Unqualified):
+            host.stop()
         reopened = self.host(fresh=False)
         self.assertFalse(reopened.publish(self.seal, self.final))
         self.assertIsNone(reopened.result())
@@ -278,3 +350,150 @@ class OwnerTests(unittest.TestCase):
         with self.assertRaises(Unqualified):
             self.host(fresh=False)
         self.assertFalse(self.host_path.exists())
+
+
+def interrupted_write_probe(stage, journal_path):
+    """Run one fixture in the tracee and report the recipient and journal state."""
+    with ExitStack() as stack:
+        path = Path(journal_path)
+        signal_returned = False
+        guard_blocked_signal = False
+
+        def observe_guard():
+            nonlocal guard_blocked_signal
+            guard()
+            guard_blocked_signal = signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+
+        def note_interrupt(_signum, _frame):
+            nonlocal signal_returned
+            signal_returned = True
+
+        guest = GuestAttempt(path, BINDING, time.monotonic() + 15, fresh=True)
+        reopened = GuestAttempt(path, BINDING, time.monotonic() + 15, fresh=False)
+        guard = guest._guard
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        stack.callback(os.close, reader)
+        stack.callback(os.close, writer)
+        fd = writer
+        if stage == "inference":
+            guest.write_prompt(writer, PROMPT)
+            sender, recipient = socket.socketpair()
+            stack.enter_context(sender)
+            stack.enter_context(recipient)
+            sender.setblocking(False)
+            recipient.settimeout(3)
+            fd = sender.fileno()
+
+        previous_handler = signal.signal(signal.SIGUSR1, note_interrupt)
+        stack.callback(signal.signal, signal.SIGUSR1, previous_handler)
+        stack.enter_context(patch.object(guest, "_guard", observe_guard))
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})
+        stack.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
+        initial_mask = previous_mask | {signal.SIGUSR2}
+        failure = None
+        try:
+            if stage == "inference":
+                guest.dispatch_once(sender, REQUEST)
+            else:
+                guest.write_prompt(writer, PROMPT)
+        except Unqualified as exc:
+            failure = str(exc)
+
+        if stage == "inference":
+            received = recipient.recv(4096)
+        else:
+            try:
+                received = os.read(reader, 4096)
+            except BlockingIOError:
+                received = b""
+        replay_failure = None
+        try:
+            guest.write_prompt(writer, PROMPT)
+        except Unqualified as exc:
+            replay_failure = str(exc)
+        db = sqlite3.connect(path)
+        stack.callback(db.close)
+        prompt_state, = db.execute("SELECT prompt FROM state").fetchone()
+        print(json.dumps({
+            "fd": fd,
+            "failure": failure,
+            "guard_blocked_signal": guard_blocked_signal,
+            "received": received.hex(),
+            "prompt_state": prompt_state,
+            "replay_failure": replay_failure,
+            "signal_returned": signal_returned,
+            "signal_mask_restored": initial_mask == signal.pthread_sigmask(signal.SIG_BLOCK, set()),
+            "spent_digest": reopened.spent_digest(),
+        }))
+
+
+def signal_ordering_probe(stage, journal_path):
+    """Deliver a real signal through an unmasked helper after the final guard."""
+    guest = GuestAttempt(Path(journal_path), BINDING, time.monotonic() + 15, fresh=True)
+    ready = threading.Event()
+    handle_notice = threading.Event()
+    attempting = threading.Event()
+    revoked = threading.Event()
+    notice_received = False
+    rejected_reentry = None
+    libc_write = owner._LIBC_WRITE
+
+    def controller_work():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
+        ready.set()
+        if handle_notice.wait(3):
+            attempting.set()
+            guest.revoke_lineage()
+            revoked.set()
+
+    def note_signal(_signum, _frame):
+        nonlocal notice_received, rejected_reentry
+        assert signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        notice_received = True
+        try:
+            guest.stop()
+        except Unqualified as exc:
+            rejected_reentry = str(exc)
+
+    def notify_before_write(fd, data, size):
+        signal.pthread_kill(controller.ident, signal.SIGUSR1)
+        limit = time.monotonic() + 3
+        while not notice_received and time.monotonic() < limit:
+            time.sleep(0.001)
+        assert notice_received, "Python handler did not run on the masked owner"
+        assert rejected_reentry == "guest owner operation cannot be reentered"
+        handle_notice.set()
+        assert attempting.wait(3)
+        assert not revoked.is_set(), "revocation settled with the write fence still held"
+        return libc_write(fd, data, size)
+
+    with ExitStack() as stack:
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        stack.callback(os.close, reader)
+        stack.callback(os.close, writer)
+        if stage == "inference":
+            guest.write_prompt(writer, PROMPT)
+            sender, recipient = socket.socketpair()
+            stack.enter_context(sender)
+            stack.enter_context(recipient)
+            sender.setblocking(False)
+            recipient.settimeout(3)
+
+        previous_handler = signal.signal(signal.SIGUSR1, note_signal)
+        stack.callback(signal.signal, signal.SIGUSR1, previous_handler)
+        controller = threading.Thread(target=controller_work, daemon=True)
+        controller.start()
+        stack.callback(controller.join, 3)
+        assert ready.wait(3)
+        with patch("owner._LIBC_WRITE", side_effect=notify_before_write):
+            if stage == "prompt":
+                guest.write_prompt(writer, PROMPT)
+                assert os.read(reader, 4096) == PROMPT
+            else:
+                assert guest.dispatch_once(sender, REQUEST) == REQUEST_DIGEST
+                assert recipient.recv(4096) == REQUEST
+        assert revoked.wait(3), "controller did not settle the lineage revocation"
+
+        db = sqlite3.connect(journal_path)
+        stack.callback(db.close)
+        assert db.execute("SELECT stopped FROM state").fetchone() == (1,)

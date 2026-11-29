@@ -34,6 +34,48 @@ exercise parts of the writer contract. Attesting every FD and proving its unique
 the native holder and gate survive is still open. The observer verifier exercises events supplied
 by the tests. Real source coverage, producer watermarks and the bounded drain remain open.
 
+### Owner and revocation ordering
+
+The controller supplies a verified lineage snapshot in the attempt binding and a fixed
+monotonic deadline. The journal rechecks that binding on each transaction. The controller
+must apply changes through `revoke_lineage()` or `stop()` and wait for the durable update before
+acknowledging the change. The same owner and journal fences serialize that update with the
+final reservation read-back and write. A lineage revocation retires the bound attempt.
+If the update returns an error, the controller holds the attempt until it confirms
+the durable stop or abandons the run.
+
+Python can run a handler on the owner thread when another thread receives a signal. These
+handlers may notify the controller, which processes the notification outside the handler.
+If the write already holds the owner fence, it can complete before the controller commits
+the stop. If the controller commits first, the write is refused. Reentering the owner from
+a handler while the same thread holds the fence is rejected. A real cross-thread signal
+test exercises this order for both writes. Native lineage observation and cancellation
+still need their own controller and evidence.
+
+### Interrupted writes
+
+The Linux fixture assumes a trusted loader and libc with a non-retrying
+`write(int, const void *, size_t)` ABI and a signed `ssize_t` result.
+Python's [PEP 475 retry](https://peps.python.org/pep-0475/) would
+otherwise let a returning signal handler lead to another syscall after the final guard.
+The owner thread masks kernel delivery of catchable signals around the final deadline
+check and nonblocking write and restores its previous mask on exit. This prevents a
+catchable signal with `SA_RESTART` from restarting the kernel write in that thread.
+An `EINTR` return closes the owner. The prompt stays reserved or the inference digest
+stays spent, and the owner sends neither a retry nor a remainder.
+
+The traced regression uses Linux `strace` fault injection to make the first target
+`write(2)` return `EINTR` and deliver a signal to a returning notification handler.
+The test counts writes at the syscall boundary and checks the recipient, reservation,
+and reopened owner.
+Its old-code control makes a second write and emits fixture bytes.
+Run the two cases with `strace` on `PATH` and confirm both report `ok` for Gate 2.
+Portable runs without `strace` skip these two cases.
+
+```sh
+python3 -B -m unittest discover -s docs/prds/spikes/i4c/native-holder -p test_owner.py -k interrupted -v
+```
+
 The host controller must use the same protected run directory and publication fence for stop
 and release. If stop returns an error, keep publication quiesced across exporter restart
 until the controller can confirm the durable stop or abandon the run. The marker itself holds

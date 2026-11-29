@@ -32,35 +32,37 @@ class TextEvidenceTests(unittest.TestCase):
         fake.put(RECEIPT)
         inbound.put(CHALLENGE[13:] + " ok")
         receipt = fake.get_nowait()
+        first_event = inbound.get_nowait()
         with self.assertRaisesRegex(Unqualified, "first text event"):
-            evidence.text(inbound.get_nowait(), receipt)
+            evidence.text(first_event, receipt)
+        second_event = inbound.get_nowait()
         with self.assertRaises(Unqualified):
-            evidence.text(inbound.get_nowait(), receipt)
+            evidence.text(second_event, receipt)
         with self.assertRaises(Unqualified):
             evidence.verify_complete()
 
     def test_pre_release_text_or_terminal_cannot_be_recovered(self):
-        for event in ("text", "terminal"):
-            with self.subTest(event=event):
+        for record_event, args in (
+            (TextEvidence.text, (CHALLENGE + " ok", None)),
+            (TextEvidence.terminal, (None,)),
+        ):
+            with self.subTest(event=record_event.__name__):
                 evidence = TextEvidence(BINDING, DIGEST)
                 with self.assertRaisesRegex(Unqualified, "missing or mismatched fake receipt"):
-                    if event == "text":
-                        evidence.text(CHALLENGE + " ok", None)
-                    else:
-                        evidence.terminal(None)
+                    record_event(evidence, *args)
                 with self.assertRaises(Unqualified):
                     evidence.text(CHALLENGE + " ok", RECEIPT)
 
     def test_cross_attempt_receipt_and_stale_text(self):
-        for receipt, chunk in (
-            (replace(RECEIPT, binding=replace(BINDING, generation="old")), CHALLENGE + " ok"),
-            (replace(RECEIPT, request_digest="b" * 64), CHALLENGE + " ok"),
-            (RECEIPT, "e" * 64 + " ok"),
-            (RECEIPT, ""),
+        for case, receipt, chunk in (
+            ("wrong generation", replace(RECEIPT, binding=replace(BINDING, generation="old")), CHALLENGE + " ok"),
+            ("wrong request digest", replace(RECEIPT, request_digest="b" * 64), CHALLENGE + " ok"),
+            ("wrong challenge", RECEIPT, "e" * 64 + " ok"),
+            ("empty text", RECEIPT, ""),
         ):
-            with self.subTest(receipt=receipt):
-                with self.assertRaises(Unqualified):
-                    TextEvidence(BINDING, DIGEST).text(chunk, receipt)
+            evidence = TextEvidence(BINDING, DIGEST)
+            with self.subTest(case=case), self.assertRaises(Unqualified):
+                evidence.text(chunk, receipt)
 
     def test_post_terminal_data_invalidates_completion(self):
         evidence = TextEvidence(BINDING, DIGEST)
@@ -105,8 +107,9 @@ class ToolEvidenceTests(unittest.TestCase):
                     evidence.watermark(mark)
                 with self.assertRaises(Unqualified):
                     evidence.seal()
+        evidence = ToolEvidence(BINDING, frozenset({"native"}))
         with self.assertRaises(Unqualified):
-            ToolEvidence(BINDING, frozenset({"native"})).seal()
+            evidence.seal()
 
     def test_missing_tail_or_internal_gap(self):
         for sequences in ((1, 2), (1, 3)):
