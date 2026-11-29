@@ -15,7 +15,7 @@ import time
 
 from oc_openai.session_protocol import encode_chunk
 from stock_worker_tools_history import (
-    MAX_BATCH, MAX_CONTINUATIONS, MAX_INPUT, MAX_OUTPUT, MAX_TURNS, digest,
+    CaptureDate, MAX_BATCH, MAX_CONTINUATIONS, MAX_INPUT, MAX_OUTPUT, MAX_TURNS, digest,
 )
 from stock_worker_tools_protocol import FixtureMismatch, require
 from stock_worker_tools_stream import terminal_output
@@ -232,7 +232,8 @@ class PinnedLedger:
 class FixtureTurns:
     """One thread-safe synthetic grant. Opening an existing ledger cannot resume it."""
 
-    def __init__(self, path, authority, *, clock=time.monotonic, ledger=None):
+    def __init__(self, path, authority, *, clock=time.monotonic, ledger=None, capture_date=None):
+        self.capture_date = CaptureDate() if capture_date is None else capture_date
         self._ledger = ledger
         if self._ledger is None:
             with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"):
@@ -294,6 +295,27 @@ class FixtureTurns:
                 "Stale or expired stock fixture authority")
         if self._ledger is not None:
             self._ledger.scratch.require_active()
+
+    def _require_date(self):
+        try:
+            self.capture_date.require_current()
+        except FixtureMismatch:
+            self._owner_current = False
+            self._eligible = None
+            raise
+
+    def send_local(self, worker, payload):
+        """A local title or refusal writes no exposure and checks the same date."""
+        with self._lock:
+            self._require_date()
+            worker.sendall(payload)
+
+    @contextmanager
+    def report_link(self):
+        """Check the date after shutdown and report staging, just before the link."""
+        with self._lock:
+            self._require_date()
+            yield
 
     def retire(self):
         with self._lock:
@@ -410,7 +432,9 @@ class FixtureTurns:
             used_output = sum(row[-1] for row in rows)
             require(len(rows) < MAX_WRITES and used_input + MAX_INPUT <= TOTAL_INPUT
                     and used_output + MAX_OUTPUT <= TOTAL_OUTPUT, "Stock fixture write budget exceeded")
-            db.execute("INSERT INTO exposure VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self._claimed_row(request))
+            row = self._claimed_row(request)
+            self._require_date()
+            db.execute("INSERT INTO exposure VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
         self._confirm_publication()
 
     def dispatch(self, authority, session, history, start, *, worker=None):
@@ -442,6 +466,7 @@ class FixtureTurns:
                 if self._ledger is not None:
                     self._ledger.scratch.authorize_first_write(deadline=self._deadline, clock=self._clock,
                                                                verify_ledger=self._ledger.verify_published)
+                self._require_date()
                 return request, start(request)
             except BaseException:
                 self._owner_current = False
@@ -452,10 +477,11 @@ class FixtureTurns:
             db.execute("BEGIN IMMEDIATE")
             rows = self._rows(db)
             self._verify_journal(rows, request=request)
+            self._verify_handoffs(self._handoff_rows(db))
+            self._require_date()
             db.execute("UPDATE exposure SET actual_input = ?, actual_output = ? WHERE sequence = ?",
                        (input_tokens, output_tokens, request.sequence))
             anchor = digest(self._rows(db))
-            self._verify_handoffs(self._handoff_rows(db))
             if self._handoff is not None:
                 db.execute("INSERT INTO handoff VALUES (?, ?, ?, 'pending')",
                            (request.sequence, self._pending.identity, self._handoff.wire_digest))
@@ -531,6 +557,7 @@ class FixtureTurns:
         with self._database(write=True, require_published=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._require_pending_record(db, request, pending)
+            self._require_date()
             db.execute("UPDATE handoff SET state = 'submitted' WHERE sequence = ?", (request.sequence,))
             anchor = digest(self._handoff_rows(db))
         self._handoff_anchor = anchor
@@ -541,7 +568,16 @@ class FixtureTurns:
             self._ledger.scratch.authorize_first_write(deadline=self._deadline, clock=self._clock,
                                                        verify_ledger=self._ledger.verify_published)
 
-    def deliver_handoff(self, authority, request, pending):
+    def _write_handoff(self, authority, request, pending, frame):
+        self._require_delivery(authority, request, pending)
+        with self._database(require_published=True) as db, db:
+            db.execute("BEGIN")
+            self._require_pending_record(db, request, pending)
+        self._require_published_handoff()
+        self._require_date()
+        self._handoff.worker.sendall(frame)
+
+    def deliver_handoff(self, authority, request, pending, *, headers=None):
         """Submit the persisted frames to the original socket before qualifying a continuation."""
         try:
             with self._lock:
@@ -549,24 +585,20 @@ class FixtureTurns:
                 handoff = self._handoff
                 require(handoff is not None and not self._delivering, "Stock handoff missing or already in progress")
                 self._delivering = True
-                with self._database(require_published=True) as db, db:
-                    db.execute("BEGIN")
-                    self._require_pending_record(db, request, pending)
+                if headers is not None:
+                    self._write_handoff(authority, request, pending, headers)
             for frame in handoff.frames[:-1]:
                 with self._lock:
-                    self._require_delivery(authority, request, pending)
-                    self._require_published_handoff()
-                    handoff.worker.sendall(frame)
+                    self._write_handoff(authority, request, pending, frame)
             # A continuation can arrive as soon as the last chunk reaches the
             # worker. Keep the fence through the final write and publication.
             with self._lock:
-                self._require_delivery(authority, request, pending)
-                self._require_published_handoff()
-                handoff.worker.sendall(handoff.frames[-1])
+                self._write_handoff(authority, request, pending, handoff.frames[-1])
                 self._require_current(authority)
                 self._submit_handoff(request, pending)
                 self._require_published_handoff()
                 self._require_current(authority)
+                self._require_date()
                 self._finish_delivery(pending)
         except BaseException:
             self.fail(request)
@@ -588,6 +620,7 @@ class FixtureTurns:
                     self._require_delivery(authority, request, pending)
                     require(self._worker is None, "Use exact worker handoff for a socket-bound dispatch")
                     if not final:
+                        self._require_date()
                         send(frame)
                         sent_payload = True
                         continue
@@ -597,8 +630,10 @@ class FixtureTurns:
                         db.execute("BEGIN IMMEDIATE")
                         self._verify_journal(self._rows(db))
                         self._require_current(authority)
+                        self._require_date()
                         send(frame)
                     self._require_current(authority)
+                    self._require_date()
                     self._finish_delivery(pending)
                     return
             require(False, "Incomplete stock fixture handoff")
