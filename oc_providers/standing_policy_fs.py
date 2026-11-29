@@ -31,7 +31,7 @@ REPAIR_STAGING = {
     PAYLOAD: ".standing-v2-repair-payload.prepare",
     CONTROL: ".standing-v2-repair-control.prepare",
 }
-PREPARATIONS = tuple((*STAGING.values(), *REPAIR_STAGING.values()))
+PREPARATIONS = (*STAGING.values(), *REPAIR_STAGING.values())
 MAX_RECORD_BYTES = 2 * MAX_POLICY_BYTES + 4096
 
 

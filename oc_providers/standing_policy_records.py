@@ -28,7 +28,9 @@ def require(condition: bool, code: str) -> None:
 
 
 def number(value: object, minimum: int = 1) -> bool:
-    return type(value) is int and minimum <= value <= _MAX_NUMBER
+    if type(value) is not int:
+        return False
+    return minimum <= int(value) <= _MAX_NUMBER
 
 
 def _matches(pattern: re.Pattern[str], value: object) -> bool:

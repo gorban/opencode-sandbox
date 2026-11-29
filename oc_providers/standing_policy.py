@@ -394,22 +394,22 @@ class StandingPolicyStore:
         return (_Intent.decode(raw.data, pending.transaction), raw)
 
     def _read_config(self, fence: ConfigFence) -> tuple[ConfigObservation, ConfigSample | None]:
-        sample = None
-        measured = False
+        samples: list[ConfigSample | None] = []
 
         def read():
-            nonlocal sample, measured
-            require(not measured, "policy_config_observed_twice")
-            measured = True
+            require(not samples, "policy_config_observed_twice")
+            samples.append(None)
             try:
                 sample = self._config.read()
             except (OSError, ProviderIntegrityError):
                 return None
+            samples[0] = sample
             return sample.evidence
 
         observed = fence.observe(read)
-        require(measured and (observed.evidence is None
-                or (sample is not None and observed.evidence == sample.evidence)),
+        require(bool(samples), "policy_config_evidence_unverified")
+        sample = samples[0]
+        require(observed.evidence is None or (sample is not None and observed.evidence == sample.evidence),
                 "policy_config_evidence_unverified")
         return observed, sample
 
@@ -742,6 +742,28 @@ class StandingPolicyStore:
             require(transaction is None or pending.transaction == transaction, "policy_pending_disagreement")
             return self._recover(operation, pending)
 
+    def _recover_without_intent(
+        self, operation: _Operation, pending: Pending, records: _Records,
+        preparations: dict[str, _FileSnapshot | None],
+    ) -> Completion:
+        transaction = pending.transaction
+        if not any(preparations.values()):
+            completed = self._recover_terminal(operation, pending)
+            if completed is not None:
+                return completed
+        # Recovery can already have replaced the base payload despite the
+        # original intent never being installed. Only the independently
+        # bound repair payload can authorize continuation in that case.
+        require(pending.repair is not None, "policy_recovery_unresolved")
+        prep = pending.preparation(REPAIR_STAGING[PAYLOAD])
+        require(prep is not None and prep.data_digest == pending.repair.payload_digest,
+                "policy_recovery_unresolved")
+        data = preparations[prep.name]
+        if data is None:
+            self._verify_record(operation.files, PAYLOAD, records.payload, prep.data_digest, prep.identity)
+            data = records.payload
+        return self._commit(operation, transaction, decode_rules(data.data), repaired=True)
+
     def _recover(self, operation: _Operation, pending: Pending) -> Completion:
         transaction = pending.transaction
         entry = self._intent(operation, pending)
@@ -749,22 +771,7 @@ class StandingPolicyStore:
                         for name in PREPARATIONS}
         records, at_base = self._recovery_files(operation, pending)
         if entry is None and not at_base:
-            if not any(preparations.values()):
-                completed = self._recover_terminal(operation, pending)
-                if completed is not None:
-                    return completed
-            # Recovery can already have replaced the base payload despite the
-            # original intent never being installed. Only the independently
-            # bound repair payload can authorize continuation in that case.
-            require(pending.repair is not None, "policy_recovery_unresolved")
-            prep = pending.preparation(REPAIR_STAGING[PAYLOAD])
-            require(prep is not None and prep.data_digest == pending.repair.payload_digest,
-                    "policy_recovery_unresolved")
-            data = preparations[prep.name]
-            if data is None:
-                self._verify_record(operation.files, PAYLOAD, records.payload, prep.data_digest, prep.identity)
-                data = records.payload
-            return self._commit(operation, transaction, decode_rules(data.data), repaired=True)
+            return self._recover_without_intent(operation, pending, records, preparations)
         if entry is None:
             bootstrap = preparations[STAGING[INTENT]]
             base = (_Intent.decode(bootstrap.data, transaction).base if bootstrap is not None

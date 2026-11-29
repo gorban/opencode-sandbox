@@ -36,6 +36,7 @@ _SECRET_PREFIXES = (
 )
 _ERR_UNTRUSTED = "untrusted_provider_config"
 _ERR_INVALID = "invalid_provider_config"
+_ERR_UNKNOWN_SECTION = "unexpected top-level section in providers.toml"
 
 
 class ProviderConfigError(ProviderIntegrityError):
@@ -397,7 +398,7 @@ def _decode_provider_config_bytes(raw: bytes) -> dict:
 def _parse_provider_config_bytes(raw: bytes, *, sandbox: Path) -> ProviderConfig:
     parsed = _decode_provider_config_bytes(raw)
     if type(parsed) is not dict or not set(parsed) <= _TOP_LEVEL_KEYS:
-        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
     instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
     known = {(item.kind, item.label) for item in instances}
     provider_defaults = _parse_provider_defaults(parsed.get("provider_defaults"), known)
@@ -489,7 +490,7 @@ def parse_profile_set_config(
     """
     parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
-        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
     return _profile_sets_from_snapshot(parsed, raw, expected_instances)
 
 
@@ -519,7 +520,7 @@ def _parse_standing_policy_config(
     """Validate instances and selected set from a single protected snapshot."""
     parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
-        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
     instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
     sets = _profile_sets_from_snapshot(parsed, raw, instances)
     selected = sets.selected

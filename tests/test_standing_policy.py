@@ -461,9 +461,10 @@ class StandingPolicyTests(unittest.TestCase):
             self.assertEqual(decode.call_count, 1)
         self.store.accept(transaction, foreground=self.continuity.owner)
         self.deny(rule, model="model-b")
+        disabled_config = (OPENAI_CONFIG + NAMED).replace(b"true", b"false")
+        sandbox = self.root / "sandbox"
         with self.assertRaises(ProviderConfigError):
-            _parse_standing_policy_config((OPENAI_CONFIG + NAMED).replace(b"true", b"false"),
-                                         sandbox=self.root / "sandbox")
+            _parse_standing_policy_config(disabled_config, sandbox=sandbox)
 
     def test_schema_api_key_and_disabled_rules(self):
         self.provision()
@@ -924,8 +925,9 @@ class StandingPolicyTests(unittest.TestCase):
         path.rename(saved)
         path.write_bytes(saved.read_bytes())
         path.chmod(0o600)
+        fresh = self.restart()
         with self.assertRaisesRegex(PolicyError, "policy_unverified_preparation"):
-            self.restart().recover()
+            fresh.recover()
         self.assertTrue(path.exists())
 
     def test_fsync_and_rename_interruption_boundaries_fail_closed_and_recover(self):
@@ -962,9 +964,10 @@ class StandingPolicyTests(unittest.TestCase):
                 raise OSError("repair control write interrupted")
             return install(files, name, staging, *args, **kwargs)
 
+        fresh = self.restart()
         with patch.object(PinnedStore, "install", new=interrupt):
             with self.assertRaises(PolicyError):
-                self.restart().recover()
+                fresh.recover()
         self.assertFalse((self.policy / INTENT).exists())
         self.deny(rule, store=self.restart())
         self.assertTrue(self.restart().recover().repaired)
@@ -993,8 +996,9 @@ class StandingPolicyTests(unittest.TestCase):
         with patch("oc_providers.standing_policy_fs.os.fsync", side_effect=fail_repair_file_sync):
             with patch("oc_providers.standing_policy_fs.os.replace", wraps=os.replace) as rename:
                 for _ in range(2):
+                    fresh = self.restart()
                     with self.assertRaisesRegex(PolicyError, "policy_storage_unavailable"):
-                        self.restart().recover(transaction)
+                        fresh.recover(transaction)
                 rename.assert_not_called()
         self.assertEqual(faults, [staging.stat().st_ino] * 2)
         self.assertEqual((self.policy / PAYLOAD).stat().st_ino, base_inode)
@@ -1095,8 +1099,9 @@ class StandingPolicyTests(unittest.TestCase):
         stat = (self.policy / _LOCK).stat()
         self.continuity.identities[stat.st_dev, stat.st_ino] = "different-incarnation"
         self.deny(rule, store=self.restart())
+        fresh = self.restart()
         with self.assertRaisesRegex(PolicyError, "fake_entry_closed"):
-            self.restart().recover()
+            fresh.recover()
 
     def test_reset_closed_before_flock_or_entry_denies_resumed_callers(self):
         from oc_providers.standing_policy_fs import _flock
@@ -1184,12 +1189,14 @@ class StandingPolicyTests(unittest.TestCase):
         self.assertEqual(self.effects, [rule.key])
         self.deny(rule, store=self.restart())
         self.continuity.hook = self.crash("before_retire")
+        fresh = self.restart()
         with self.assertRaises(OSError):
-            self.restart().retire_reset(marker)
+            fresh.retire_reset(marker)
         self.deny(rule, store=self.restart())
         self.continuity.hook = self.crash("retired")
+        fresh = self.restart()
         with self.assertRaises(OSError):
-            self.restart().retire_reset(marker)
+            fresh.retire_reset(marker)
         self.continuity.hook = no_op
         self.assertTrue(self.restart().retire_reset(marker))
         self.deny(rule, store=self.restart())
