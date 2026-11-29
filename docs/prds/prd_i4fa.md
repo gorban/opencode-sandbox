@@ -68,12 +68,16 @@ configuration and policy. One provider can reach this milestone while the others
 - [x] Validate named subscription sets in the offline [config parser](../../oc_providers/config.py).
   The parser checks model membership against the exact chosen provider instance and produces
   distinct canonical declaration and exact config-byte digests. See `codex/named-provider-set-schema`.
-- [ ] Wire the tested schema into the trusted production config reader and pre-admission checks
-  together. Until then, the production reader refuses named-set settings. At wiring, derive the
-  provider instances and set declaration from one trusted file read. Reject a selected set with
-  a disabled default before provider discovery or resource creation. Bind standing approval
-  to the exact config digest and selected set name as well as the declaration digest, which
-  describes the delegation independent of the set name and member enabled state.
+- [x] Validate named-set declarations during managed pre-admission and prepared broker reads
+  using one trusted config snapshot and its exact byte digest. Dormant declarations leave
+  ordinary launch defaults intact. A selected named set, including one with a disabled default,
+  is refused before provider discovery or setup, even with an explicit provider filter.
+  This carries forward the pre-admission scope of
+  [PR #109](https://github.com/gorban/opencode-sandbox/pull/109)
+  (`codex/named-set-admission-handoff`).
+- [ ] Qualify named-set dispatch before admitting any selected set. Bind standing approval
+  to the exact config digest, selected set name, and declaration digest. The declaration
+  digest describes the delegation independently of the set name and member enabled state.
 
 ### First inference and model switches
 
