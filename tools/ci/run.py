@@ -109,6 +109,7 @@ SUITES = (
     discover('OpenAI interactive session broker', 'test_openai_session_broker.py'),
     discover('OpenAI interactive session admission', 'test_openai_session_admission.py'),
     discover('Named Claude text fixture protocol', 'test_claude_named_text_protocol.py'),
+    discover('Private Claude text turn', 'test_claude_text_turn.py'),
     discover('Named Claude subprocess custody fixture', 'test_claude_named_text_launcher.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
@@ -146,6 +147,10 @@ PYTHON_FILES = (
     'oc_controller.py',
     'oc-openai.py',
     'oc-openai-session.py',
+    'oc_claude/__init__.py',
+    'oc_claude/session_adapter.py',
+    'oc_claude/text_protocol.py',
+    'oc_claude/text_turn.py',
     'oc_google/__init__.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
@@ -239,7 +244,6 @@ PYTHON_FILES = (
     'tests/bridge-staging-isolated.py',
     'tests/e2e/claude_named_text_child.py',
     'tests/e2e/claude_named_text_launcher.py',
-    'tests/e2e/claude_named_text_protocol.py',
     'tests/e2e/live/conftest.py',
     'tests/e2e/live/openai_canary_driver.py',
     'tests/e2e/live/openai_driver.py',
@@ -271,6 +275,7 @@ PYTHON_FILES = (
     'tests/test_ci_toolchain.py',
     'tests/test_claude_named_text_launcher.py',
     'tests/test_claude_named_text_protocol.py',
+    'tests/test_claude_text_turn.py',
     'tests/test_controller_core.py',
     'tests/google_picker_fixture.py',
     'tests/google_picker_guest.py',
@@ -471,7 +476,7 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
+              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
               (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
