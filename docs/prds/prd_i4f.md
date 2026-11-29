@@ -91,6 +91,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-text-envelope-capture`). Nineteen synthetic checks passed, including regressions
   that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
   in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [x] Replay the synthetic [prompt submit witness](spikes/i4f/stock-text-envelope/submit_witness.py)
+  in memory. The checks bind the write and both flow intervals to one generation, reject uncertain
+  order or delayed delivery, and retain a failed state after malformed evidence. The guest
+  controller still has to establish the clock and shutdown evidence used by the witness.
 - [ ] Measure the pinned stock binary in a sealed guest with independently reconciled TCP bytes,
   process attribution and phase timestamps; review the exact observed envelope before using it
   to implement public text admission. Review the exact [split guest controller](spikes/i4f/stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
