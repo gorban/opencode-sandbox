@@ -351,6 +351,19 @@ class StandingApprovalTests(unittest.TestCase):
         self.assertEqual(self.store.observe(), current)
         self.assertEqual(list(self.state_dir.glob(".standing-*")), [])
 
+    def test_interrupted_file_sync_survives_failed_staging_cleanup(self):
+        current = self.commit(self.store.observe())
+        with (
+            patch.object(approval.os, "fsync", side_effect=KeyboardInterrupt),
+            patch.object(approval.os, "unlink", side_effect=OSError("injected unlink failure")),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
+            self.commit(current, CHANGED_DELEGATION)
+
+        self.assertIn("Standing approval staging cleanup failed.", raised.exception.__notes__)
+        self.assertEqual(self.store.observe(), current)
+        self.assertEqual(len(list(self.state_dir.glob(".standing-*.tmp"))), 1)
+
     def test_directory_sync_uncertainty_requires_fresh_durable_verification(self):
         current = self.store.observe()
         real_sync = os.fsync

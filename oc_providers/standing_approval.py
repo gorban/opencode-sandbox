@@ -224,21 +224,33 @@ def _compare(expected: ApprovalSnapshot, current: ApprovalSnapshot) -> None:
         raise StandingApprovalError("approval_snapshot_changed")
 
 
+def _remove_staged(directory: int, name: str, interruption: KeyboardInterrupt | SystemExit | None) -> None:
+    try:
+        os.unlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        if interruption is None:
+            raise
+        interruption.add_note("Standing approval staging cleanup failed.")
+
+
 @contextmanager
 def _prepare(directory: int, data: bytes) -> Iterator[tuple[str, _Identity]]:
     name = ".standing-" + secrets.token_hex(16) + ".tmp"
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_FLAGS, 0o600, dir_fd=directory)
+    interruption = None
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(fd)
             yield name, _regular(os.fstat(fd), private=True).identity
+    except (KeyboardInterrupt, SystemExit) as error:
+        interruption = error
+        raise
     finally:
-        try:
-            os.unlink(name, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        _remove_staged(directory, name, interruption)
 
 
 class _HeldLock(NamedTuple):
