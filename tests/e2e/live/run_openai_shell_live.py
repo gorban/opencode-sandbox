@@ -110,14 +110,21 @@ def capture_manifest(root: Path) -> tuple[str, dict[Path, bytes]]:
     return hasher.hexdigest(), captured
 
 
+def _sandbox_root() -> Path:
+    import pwd
+
+    return (Path(pwd.getpwuid(os.getuid()).pw_dir) / "opencode-sandbox").resolve()
+
+
 def _validate_staging_parent(parent: Path) -> Path:
     """Validate snapshot staging parent ancestry is outside sandbox and protected from non-owners."""
+    if not parent.is_absolute():
+        raise SnapshotError(f"snapshot staging parent must be absolute: {parent}")
     try:
         resolved = parent.resolve(strict=True)
     except OSError:
         raise SnapshotError(f"snapshot staging parent unavailable: {parent}") from None
-    import pwd
-    sandbox = (Path(pwd.getpwuid(os.getuid()).pw_dir) / "opencode-sandbox").resolve()
+    sandbox = _sandbox_root()
     if resolved.is_relative_to(sandbox):
         raise SnapshotError("snapshot staging parent must not be inside agent-writable sandbox")
     uid = os.geteuid()
@@ -176,7 +183,12 @@ def verify_read_only_snapshot(snapshot_root: Path, expected_sha256: str) -> str:
     """Verify complete snapshot tree is owner-only read-only with zero unmeasured files and matches expected_sha256."""
     if not _SHA256_RE.fullmatch(expected_sha256):
         raise SnapshotError("invalid expected source SHA-256 pin")
+    if not snapshot_root.is_absolute():
+        raise SnapshotError("snapshot root must be an absolute path")
+    _validate_staging_parent(snapshot_root.parent)
     _verify_snapshot_dir(snapshot_root, ".")
+    if snapshot_root.resolve(strict=True).is_relative_to(_sandbox_root()):
+        raise SnapshotError("snapshot root must not be inside agent-writable sandbox")
     expected_files = collect_manifest_relpaths(snapshot_root)
     observed_files = _scan_snapshot_tree(snapshot_root)
     extra = sorted(p.as_posix() for p in (observed_files - set(expected_files)))

@@ -23,7 +23,11 @@ verify that the suite's children exited.
 Quality uses Bash syntax checks, in-memory Python compilation, and ShellCheck at error severity.
 The toolchain command requires Linux x86-64, `curl`, and internet access. It verifies a pinned mise
 release and installs **ShellCheck 0.9.0** from the [shared lockfile](../tools/ci/mise.lock) in
-private scratch. It then runs the shared checks through mise. The command uses a fresh toolchain
+private scratch. The locked install verifies the SHA-256 of ShellCheck's public release archive.
+This pin has no published GitHub attestation, so its manifest skips that lookup for this tool
+version and the lock contains only the public download URL. GitHub tokens stay out of the private
+toolchain environment. Recheck provenance and the download policy when updating the pin.
+It then runs the shared checks through mise. The command uses a fresh toolchain
 for each run. The launcher and the portable test command have their existing platform prerequisites.
 The quality checker covers active runtime, tests and CI tool sources. Retained probes and source
 text embedded in test fixtures are outside the top-level lint scope.
@@ -95,9 +99,28 @@ and observed version and fails. Review the tool version, lockfile and policy tog
 updating the pin. Verify the observed versions and check identity on the first hosted run.
 
 [Set up SonarQube Cloud and Codex MCP, find PR issues, and qualify the required check.](sonarqube.md)
-[Run local Python coverage and understand the advisory security scans.](ci-baselines.md)
+[Run local Python coverage and understand the security scans and CodeQL gate.](ci-baselines.md)
 
 CI workflow, runner and policy changes require human review. Changes that install or update tools,
 write hooks or Git state, or enable remote acceptance need separate approval. The
 [future hook plan](prds/prd_k.md#exact-git-snapshots-and-hook-proof) would check the exact content
 selected for the commit by Git. The local commands above check working files when explicitly run.
+
+## Pin refresh cadence
+
+Digest pins and fixed commit SHAs prevent unexpected upstream drift but freeze security updates until
+refreshed. Review and refresh pins on a regular cadence (target: every 14 days, matching the default
+`OC_IMAGE_MAX_AGE_DAYS` warning threshold, or sooner for Chromium/Podman security advisories):
+
+1. Refresh multi-arch OCI digests in `oc-sandbox` (`Containerfile.agent`, `Containerfile.chromium`,
+   `Containerfile.relay`, and default `DIND_IMG`).
+2. Refresh `chrome-devtools-mcp` version, tarball URL, SHA-512/SHA-256 hashes, and `bin` check in
+   `Containerfile.agent`.
+3. Refresh `OHMYZSH_COMMIT` and `ZSH_VI_MODE_COMMIT` in `oc-sandbox`.
+4. Rebuild local images with `oc-sandbox -r` and rerun `bash tests/security.sh` plus
+   `python3 tests/parallel-isolated.py --run`.
+
+**Open residual gate:** `Containerfile.agent` (`apk add`) and `Containerfile.chromium` (`dnf install`)
+install distro-signed packages from live Alpine and Fedora repositories. Two uncached builds from the
+same commit can still diverge over time as upstream distro repositories supersede packages until
+locked or snapshotted distro mirrors are introduced.

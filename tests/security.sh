@@ -31,7 +31,324 @@ host_input_functions() {
   fn inspect_pg_init
   printf 'SB=%q\nH=()\n' "$T/pg-sandbox"
 }
+pg_secret_functions() {
+  fn secret_name_inventory
+  fn secret_ownership
+  fn pg_secret_replace_flag
+  fn preflight_pg_secrets
+  fn create_pg_secret
+}
 SECRET=TOP-SECRET-HOST-DATA
+
+# ================================================================================================
+echo "host Python invocation (source audit)"
+# The launcher inherits the caller's directory and PATH, and an agent can influence both. Every host
+# Python call must name the system interpreter by absolute path and pass isolated mode where it is
+# invoked. Container entry points use the image's interpreter and must be isolated as well. Any other
+# mention of an interpreter has to be a known inert form, so a new form fails until it is classified.
+# The audit reads source text only. It cannot see a helper started through its own shebang line.
+cat > "$T/host-python-audit.py" <<'PYCODE'
+import re, sys
+
+INTERPRETER = "/usr/bin/python3"
+# Only these spellings count as isolated. A grouped option such as -cI is not: -c takes the rest.
+ISOLATED = r"(?:-I|-IB)"
+DISPATCH = '"$HOST_DISPATCH"'
+BINDING = "readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec"
+DISPATCH_PATH = "PATH=/usr/bin:/bin"
+MENTION = re.compile(r"python[0-9.]*(?![\w-])")
+NAME = re.compile(r"python[0-9.]*")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
+FUNCTION = re.compile(r"^(\w+)\(\) \{")
+WORD_BREAK = set(" \t;|&()<>='\"`,[]")
+COMMAND_START = {"", "exec", "then", "else", "do", "if", "elif", "while", "!", "{", "&&", "||", "|"}
+
+
+def logical_lines(text):
+    start, parts = None, []
+    for number, line in enumerate(text.split("\n"), 1):
+        if start is None:
+            start = number
+        if line.endswith("\\"):
+            parts.append(line[:-1])
+            continue
+        parts.append(line)
+        yield start, " ".join(parts)
+        start, parts = None, []
+    if parts:
+        yield start, " ".join(parts)
+
+
+def command_prefix(before):
+    """Return (dispatched, problem) for the words in front of a host interpreter."""
+    words = before.split()
+    dispatched = bool(words) and words[-1] == DISPATCH
+    if dispatched:
+        words.pop()
+        if not words or words[-1] != DISPATCH_PATH:
+            return True, "dispatcher runs without the fixed search path"
+        words.pop()
+    else:
+        while words and ASSIGNMENT.fullmatch(words[-1]):
+            words.pop()
+        if words[-2:] == ["/usr/bin/env", "-i"]:
+            del words[-2:]
+    head = words[-1] if words else ""
+    if head in COMMAND_START or head.endswith((";", "$(", "(")):
+        return dispatched, None
+    return dispatched, "host interpreter runs behind a command the audit does not recognise"
+
+
+def audit(text):
+    findings, counts = [], {"host": 0, "container": 0, "inert": 0}
+    scope, scoped = "", []
+    for number, line in logical_lines(text):
+        opened = FUNCTION.match(line)
+        if opened:
+            scope = opened.group(1)
+        if not line.lstrip().startswith("#"):
+            scoped.append((scope, number, line))
+        if line.startswith("}"):
+            scope = ""
+
+    def report(number, line, message):
+        findings.append(f"{number}: {message}: {line.strip()[:120]}")
+
+    # The dispatcher name is trusted only when its one definition is the installed path.
+    defined, used = [], []
+    for scope, number, line in scoped:
+        if "HOST_DISPATCH" not in line:
+            continue
+        rest = line.replace(DISPATCH, "")
+        if "HOST_DISPATCH" in rest:
+            defined.append((scope, number, line))
+        if DISPATCH in line:
+            used.append((number, line))
+    bound = len(defined) == 1 and defined[0][0] == "" and defined[0][2].strip() == BINDING
+    if (defined or used) and not bound:
+        number, line = (defined[0][1:] if defined else used[0])
+        report(number, line, "dispatcher is not bound once, read-only, to its installed path")
+    approved = re.compile(re.escape(f"{DISPATCH_PATH} {DISPATCH} {INTERPRETER} ") + ISOLATED + r"(\s|$)")
+    for number, line in used:
+        if len(approved.findall(line)) != line.count(DISPATCH):
+            report(number, line, "dispatcher is used for something other than an isolated host Python call")
+
+    for scope, number, line in scoped:
+        for mention in MENTION.finditer(line):
+            begin = mention.start()
+            while begin > 0 and line[begin - 1] not in WORD_BREAK:
+                begin -= 1
+            word, before, after = line[begin:mention.end()], line[:begin], line[mention.end():]
+            if not NAME.fullmatch(word.rsplit("/", 1)[-1]):
+                continue  # a longer name that only contains the word, such as a function
+            if after[:1] in (":", "@"):
+                counts["inert"] += 1  # image reference
+            elif word == "python3" and after.startswith(" >= "):
+                counts["inert"] += 1  # version requirement in a message
+            elif word == "python3" and re.search(r"\bapk add(\s+[\w.+-]+)*\s*$", before):
+                counts["inert"] += 1  # package name
+            elif before.endswith('ENTRYPOINT ["'):
+                if word == "python3" and re.match(r'", "' + ISOLATED + '"', after):
+                    counts["container"] += 1
+                else:
+                    report(number, line, "container entry point is not isolated")
+            elif re.search(r"--entrypoint\s+$", before):
+                if word == "python3" and re.match(r'\s+"\$\w+"\s+' + ISOLATED + r"(\s|$)", after):
+                    counts["container"] += 1
+                else:
+                    report(number, line, "container entry point is not isolated")
+            elif re.search(r"\w=\([^()]*$", before):
+                report(number, line, "interpreter is held in an array instead of being invoked directly")
+            elif word != INTERPRETER:
+                report(number, line, "interpreter is not named by its system path")
+            elif not re.match(r"\s+" + ISOLATED + r"(\s|$)", after):
+                report(number, line, "host interpreter is not isolated where it is invoked")
+            else:
+                dispatched, problem = command_prefix(before)
+                if problem:
+                    report(number, line, problem)
+                elif dispatched and not bound:
+                    pass  # already reported with the binding
+                else:
+                    counts["host"] += 1
+    return findings, counts
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: host-python-audit FILE", file=sys.stderr)
+        return 2
+    try:
+        with open(sys.argv[1], encoding="utf-8") as source:
+            text = source.read()
+    except (OSError, UnicodeError) as error:
+        print(f"audit could not read its input: {error}", file=sys.stderr)
+        return 2
+    findings, counts = audit(text)
+    if findings:
+        print("\n".join(findings))
+        return 1
+    if not counts["host"] and not counts["container"]:
+        print("audit found no interpreter invocation and cannot vouch for this file", file=sys.stderr)
+        return 2
+    print(" ".join(f"{kind}={count}" for kind, count in counts.items()))
+    return 0
+
+
+sys.exit(main())
+PYCODE
+audit_rc() {  # FILE -> exit status of the audit: 0 clean, 1 findings, 2 the audit itself failed
+  local rc=0
+  /usr/bin/python3 -I "$T/host-python-audit.py" "$1" >"$T/audit.out" 2>&1 || rc=$?
+  printf '%s' "$rc"
+}
+rc=$(audit_rc "$SCRIPT")
+check "every launcher Python call is isolated and uses the system interpreter" test "$rc" = 0
+[[ $rc == 0 ]] || sed 's/^/        /' "$T/audit.out"
+check "the audit recognised host calls and container entry points in the launcher" \
+  grep -Eq '^host=[1-9][0-9]* container=[1-9][0-9]* ' "$T/audit.out"
+# Inert fixtures: each file is source text for the audit and is never executed.
+audit_fixture() {  # name, expected status; the fixture text is on stdin
+  local name=$1 expected=$2 rc
+  cat > "$T/fixture-$name.sh"
+  rc=$(audit_rc "$T/fixture-$name.sh")
+  check "audit fixture $name gives status $expected" test "$rc" = "$expected"
+  [[ $rc == "$expected" ]] || sed 's/^/        /' "$T/audit.out"
+}
+audit_fixture accepted-forms 0 <<'EOF'
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
+/usr/bin/python3 -I -c 'pass'
+exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$@"
+host_python() {
+  if (( ${#H[@]} )); then
+    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+  else
+    /usr/bin/python3 -I "$@"
+  fi
+}
+value=$(/usr/bin/python3 -I -c 'pass')
+safe_run --entrypoint python3 "$AGENT_IMG" \
+  -I -c "$PROGRAM"
+ENTRYPOINT ["python3", "-I", "/usr/local/bin/tool"]
+RUN apk add --no-cache git python3 py3-pip
+FROM docker.io/library/python:3.12-alpine
+EOF
+audit_fixture inline-through-path 1 <<'EOF'
+python3 -I -c 'pass'
+EOF
+audit_fixture inline-not-isolated 1 <<'EOF'
+/usr/bin/python3 -c 'pass'
+EOF
+audit_fixture option-group-not-isolating 1 <<'EOF'
+/usr/bin/python3 -cI 'pass'
+EOF
+audit_fixture option-group-unsupported 1 <<'EOF'
+/usr/bin/python3 -BI "$helper"
+EOF
+audit_fixture direct-script-through-path 1 <<'EOF'
+python3 "$helper" "$state"
+EOF
+audit_fixture direct-script-not-isolated 1 <<'EOF'
+/usr/bin/python3 "$helper" "$state"
+EOF
+audit_fixture array-through-path 1 <<'EOF'
+probe() {
+  local command=(python3)
+  "${command[@]}" -I - "$1"
+}
+EOF
+audit_fixture array-system-interpreter 1 <<'EOF'
+probe() {
+  local command=(/usr/bin/python3)
+  "${command[@]}" -I - "$1"
+}
+EOF
+audit_fixture scalar-interpreter 1 <<'EOF'
+interpreter=python3
+"$interpreter" -I "$helper"
+EOF
+audit_fixture dispatcher-from-search-path 1 <<'EOF'
+"${H[@]}" /usr/bin/python3 -I - "$1"
+EOF
+audit_fixture dispatcher-named-inline 1 <<'EOF'
+distrobox-host-exec /usr/bin/python3 -I - "$1"
+EOF
+audit_fixture dispatcher-unbound 1 <<'EOF'
+PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+EOF
+audit_fixture dispatcher-bound-elsewhere 1 <<'EOF'
+readonly HOST_DISPATCH=/opt/tools/distrobox-host-exec
+PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+EOF
+audit_fixture dispatcher-rebound 1 <<'EOF'
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
+HOST_DISPATCH=$(command -v distrobox-host-exec)
+PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+EOF
+audit_fixture dispatcher-open-search-path 1 <<'EOF'
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
+"$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+EOF
+audit_fixture dispatcher-other-command 1 <<'EOF'
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
+PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+PATH=/usr/bin:/bin "$HOST_DISPATCH" podman ps
+EOF
+audit_fixture container-not-isolated 1 <<'EOF'
+safe_run --entrypoint python3 "$AGENT_IMG" -c "$PROGRAM"
+EOF
+audit_fixture no-interpreter 2 <<'EOF'
+printf 'nothing to audit\n'
+EOF
+rc=$(audit_rc "$T/fixture-missing.sh")
+check "audit fails when it cannot read its input" test "$rc" = 2
+
+# Host Python has one route to the host: host_python. In a distrobox it must run the dispatcher named
+# by HOST_DISPATCH with a fixed search path, because the real dispatcher finds its transport through
+# PATH. Nothing may come from the caller's PATH. The PATH stand-ins record that they ran; the stand-in
+# dispatcher records the search path and arguments it was given and then runs the arguments.
+mkdir "$T/probe-path"
+for tool in python3 distrobox-host-exec host-spawn; do
+  printf '#!/usr/bin/bash\nprintf "%s\\n" >>"$OC_TEST_CANARY"\nexit 1\n' "$tool" > "$T/probe-path/$tool"
+  chmod +x "$T/probe-path/$tool"
+done
+printf '#!/usr/bin/bash\nprintf "%%s|%%s\\n" "$PATH" "$*" >>"$OC_TEST_DISPATCHED"\nexec "$@"\n' > "$T/probe-dispatch"
+chmod +x "$T/probe-dispatch"
+{
+  printf 'set -u\nH=()\nif [[ $1 == distrobox ]]; then H=(distrobox-host-exec); fi\nHOST_DISPATCH=%q\n' "$T/probe-dispatch"
+  printf 'STATE=%q BUILD=%q POLDIR=%q BRIDGE_STAGE=%q BIN=%q UNITS=%q INSTALL_DIR=%q\n' \
+    "$T/probe-state" "$T/probe-state" "$T/probe-state" "$T/probe-state" "$T/probe-state" "$T/probe-state" "$T/probe-state"
+  fn host_python
+  fn validate_host_state
+  # shellcheck disable=SC2016  # expanded by the generated script
+  printf 'case $2 in\n  probe) host_python -c "import sys; sys.exit(sys.version_info < (3, 11))" ;;\n'
+  # shellcheck disable=SC2016
+  printf '  state) validate_host_state host "$3" >/dev/null ;;\nesac\n'
+} > "$T/probe.sh"
+mkdir -m 700 "$T/probe-state"
+host_python_rc() {  # local|distrobox probe|state -> exit status under a hostile PATH
+  local rc=0
+  rm -f "$T/probe-canary" "$T/probe-dispatched"
+  PATH="$T/probe-path:$PATH" OC_TEST_CANARY="$T/probe-canary" OC_TEST_DISPATCHED="$T/probe-dispatched" \
+    bash "$T/probe.sh" "$1" "$2" "$T/probe-state" >/dev/null 2>&1 || rc=$?
+  printf '%s' "$rc"
+}
+rc=$(host_python_rc local probe)
+check "bridge probe uses the system interpreter, not PATH" \
+  bash -c '[[ $1 == 0 && ! -e $2 && ! -e $3 ]]' _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
+rc=$(host_python_rc distrobox probe)
+check "bridge probe reaches the host through HOST_DISPATCH with a fixed search path" \
+  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -I -c "* ]]' \
+  _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
+rc=$(host_python_rc local state)
+check "host-state validation uses the system interpreter, not PATH" \
+  bash -c '[[ $1 == 0 && ! -e $2 && ! -e $3 ]]' _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
+rc=$(host_python_rc distrobox state)
+check "host-state validation reaches the host through HOST_DISPATCH with a fixed search path" \
+  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -I - host "* ]]' \
+  _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
+check "HOST_DISPATCH is the installed distrobox dispatcher" \
+  grep -qx 'readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec' "$SCRIPT"
 
 # ================================================================================================
 echo "postgres.env parsing"
@@ -116,6 +433,7 @@ set -euo pipefail
 $(host_input_functions)
 $(fn ensure_postgres)
 PG_INIT=$T/pg-init
+PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
 die() { echo "\$*"; exit 2; }
 pg_sig() { :; }
 pm() { echo unexpected-podman-call; exit 4; }
@@ -135,6 +453,8 @@ PW='S3cr3t-pw:@/#'
 cat > "$T/pg.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
+$(pg_secret_functions)
+$(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
@@ -142,8 +462,32 @@ sleep() { :; }
 pm() {
   printf '%s\0' "\$@" >> $T/argv.log; printf '\n' >> $T/argv.log
   case "\$1 \${2:-}" in
-    "secret create") cat > "$T/secret.\$4" ;;
-    "volume exists"|"container inspect") return 1 ;;
+    "secret ls"|"secret inspect")
+      if [[ \${FAKE_ASSERT_METADATA_STDIN:-0} == 1 ]] && { IFS= read -r unexpected || [[ -n \$unexpected ]]; }; then
+        echo 'metadata received fixture input' >&2
+        return 97
+      fi
+      if [[ \$2 == ls ]]; then printf '%s' "\${FAKE_SECRET_LIST:-}"; else printf '%s' "\${FAKE_SECRET_INSPECT:-}"; fi ;;
+    "secret create")
+      while [[ \$# -gt 2 ]]; do shift; done
+      cat > "$T/secret.\$1" ;;
+    "volume exists")
+      [[ -z \${FAKE_VOLUME_EXISTS_RC:-} ]] || return "\$FAKE_VOLUME_EXISTS_RC"
+      [[ -n \${FAKE_VOLUME_LABEL:-} ]] || return 1 ;;
+    "volume inspect")
+      [[ -z \${FAKE_VOLUME_INSPECT_FAIL:-} ]] || return 125
+      printf '%s\n' "\${FAKE_VOLUME_LABEL:-}" ;;
+    "container exists")
+      [[ -z \${FAKE_PG_EXISTS_RC:-} ]] || return "\$FAKE_PG_EXISTS_RC"
+      [[ -n \${FAKE_PG_LABEL:-} ]] || return 1 ;;
+    "container inspect")
+      [[ -n \${FAKE_PG_LABEL:-} ]] || return 1
+      if [[ \$4 == *oc.pg* && -n \${FAKE_PG_INSPECT_FAIL:-} ]]; then return 125; fi
+      case "\$4" in
+        *State.Status*oc.pg*) printf 'running:%s\n' "\$FAKE_PG_LABEL" ;;
+        *State.Status*) printf '%s\n' running ;;
+        *oc.pg*) printf '%s\n' "\$FAKE_PG_LABEL" ;;
+      esac ;;
   esac
   return 0
 }
@@ -165,11 +509,72 @@ check "postgres gets POSTGRES_PASSWORD_FILE" grep -qa POSTGRES_PASSWORD_FILE "$T
 unkeyed=$(printf '%s|%s|%s|%s' app "$PW" db "" | sha256sum | cut -c1-16)
 check "volume label is not the unkeyed hash" ! grep -qa "$unkeyed" "$T/argv.log"
 check "signature key is private (0600)"    [ "$(stat -c %a "$T/state/pg-sig.key" 2>/dev/null)" = 600 ]
+check 'new Postgres secrets have both ownership labels' \
+  grep -qF 'secret create --label oc.sandbox=1 --label oc.instance=default' <(tr '\000' ' ' < "$T/argv.log")
+check 'new Postgres secrets are created without replace' ! grep -qaF -- --replace "$T/argv.log"
+pg_fixture_id=aaaaaaaaaaaaaaaaaaaaaaaaa
+for pg_ownership in '0 ""' '1 "other"'; do
+  : > "$T/argv.log"
+  FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-hba\"" \
+    FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-hba\" $pg_ownership" bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
+  check "Postgres setup refuses unverified secret ($pg_ownership)" test "$rc" -ne 0
+  check "unverified secret ($pg_ownership) is left intact" \
+    ! grep -qE 'secret create|--replace|--showsecret' <(tr '\000' ' ' < "$T/argv.log")
+done
+: > "$T/argv.log"
+FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-hba\"" \
+  FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-hba\" 1 \"default\"" FAKE_ASSERT_METADATA_STDIN=1 \
+  bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
+check 'Postgres setup refreshes a verified same-name secret' test "$rc" -eq 0
+check 'only the secret writer receives credential stdin' ! grep -q 'metadata received fixture input' "$T/pg.out"
+check 'existing owned Postgres secret is replaced with labels' \
+  grep -qaF -- --replace "$T/argv.log"
+
+pg_fixture_sig=k1:$({ cat "$T/state/pg-sig.key"; printf '|app|%s|db|' "$PW"; } | sha256sum | cut -c1-16)
+for pg_secret in oc-pg-hba oc-pg-passfile oc-pg-password; do
+  : > "$T/argv.log"
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:previous-image" \
+    FAKE_SECRET_LIST="$pg_fixture_id \"$pg_secret\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"$pg_secret\" 0 \"\"" \
+    bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
+  check "Postgres image change refuses unverified $pg_secret" test "$rc" -ne 0
+  check "unverified $pg_secret preserves the running server and every secret" \
+    ! grep -qE '^(rm |stop |run |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
+done
+: > "$T/argv.log"
+FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
+  bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
+check 'unverified password on first start fails before creating the data volume or secrets' \
+  ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
+check 'unverified password on first start prevents setup' test "$rc" -ne 0
+: > "$T/argv.log"
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+  FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
+  bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
+check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
+check 'a matching running Postgres keeps its unused bootstrap password and container' \
+  ! grep -qE '^(rm |stop |run |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
+
+for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
+  : > "$T/argv.log"
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+    bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
+  check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
+  check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
+    ! grep -qE '^(rm |stop |run |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
+  if [[ $fault == FAKE_VOLUME_INSPECT_FAIL=1 ]]; then
+    check 'failed Postgres volume inspection reports a metadata error' \
+      grep -Fqx "Could not verify Postgres volume 'oc-pg' settings." "$T/pg.out"
+    check 'failed Postgres volume inspection does not suggest discarding data' \
+      ! grep -qF 'discard the data' "$T/pg.out"
+  fi
+done
 
 pgmsg() {  # volume-label [init-directory] -> stderr of ensure_postgres with an existing volume
   cat > "$T/pgm.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
+$(pg_secret_functions)
+$(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
@@ -177,7 +582,7 @@ pm() {
   case "\$1 \${2:-}" in
     "volume exists") return 0 ;;
     "volume inspect") echo '$1' ;;
-    "container inspect") return 1 ;;
+    "container exists"|"container inspect") return 1 ;;
   esac
   return 0
 }
@@ -214,7 +619,10 @@ EOF
 cat > "$B/tool" <<EOF
 #!/bin/sh
 # fake VS Code / Beyond Compare: record what it was given, optionally act like the agent or an edit
-for a in "\$@"; do case \$a in --*) ;; *)
+pwd -P > $T/tool.cwd
+for a in "\$@"; do case \$a in --*|-solo) ;; *)
+  printf '%s\n' "\$a" >> $T/tool.relative
+  a=\$(realpath -s -- "\$a")
   printf '%s\n' "\$a" >> $T/tool.args
   if [ -f "\$a" ]; then cat "\$a" >> $T/tool.seen; elif [ -d "\$a" ]; then find "\$a" >> $T/tool.seen; cat \$(find "\$a" -type f) >> $T/tool.seen 2>/dev/null; fi
   [ -n "\${FAKE_AGENT:-}" ] && sh -c "\$FAKE_AGENT"
@@ -230,14 +638,21 @@ export OC_SB=$SB OC_BRIDGE_STAGE=$T/stage OC_CODE_BIN=$B/tool OC_BCOMPARE_BIN=$B
 req() { local id=$1; shift; printf '%s\n' "$@" > "$SB/.bridge/requests/$id.req"; }
 bridge() { timeout 20 python3 -I "$BRIDGE" 2>>"$T/bridge.log"; }
 victim_ok() { [[ "$(cat "$V/secret" "$V/requests/precious" "$V/f")" == "$SECRET"$'\n'"$SECRET"$'\n'"$SECRET" ]]; }
-reset_tool() { rm -f "$T/tool.args" "$T/tool.seen"; }
+reset_tool() { rm -f "$T/tool.args" "$T/tool.seen" "$T/tool.cwd" "$T/tool.relative"; }
+retire_fixture_stages() {
+  # All fixture editors above run synchronously under the scratch launcher.
+  find "$T/stage" -mindepth 1 -depth -delete
+}
 
 reset_tool; req 1 code /sandbox/construct/a.txt; FAKE_EDIT=edited bridge
 check "file opened as a host-owned staged copy" grep -q "^$T/stage/" "$T/tool.args"
+check "editor receives a relative staged operand" grep -Fxq './files/1/a.txt' "$T/tool.relative"
+check "editor starts from the private stage session" grep -q "^$T/stage/" "$T/tool.cwd"
 check "staged copy had the sandbox content" grep -qx hello "$T/tool.seen"
 check "saved edit written back into the sandbox" [ "$(cat "$SB/construct/a.txt")" = edited ]
-check "staging cleaned after the session"   [ -z "$(ls -A "$T/stage")" ]
+check "staging retained after unqualified editor exit" test -s "$(head -1 "$T/tool.args")"
 check "queue drained"                       [ -z "$(ls -A "$SB/.bridge/requests")" ]
+retire_fixture_stages
 
 reset_tool
 echo '{}' > "$SB/construct/test.code-workspace"
@@ -248,7 +663,8 @@ check 'workspace definitions and oversized requests never reach the host editor'
 check 'bridge drains rejected requests' [ -z "$(ls -A "$SB/.bridge/requests")" ]
 req failed-launch code /sandbox/construct/a.txt
 OC_BRIDGE_LAUNCH=/usr/bin/false bridge
-check 'known editor launch failure reclaims its staging directory' [ -z "$(ls -A "$T/stage")" ]
+check 'uncertain session submission keeps the stage private' test -n "$(ls -A "$T/stage")"
+retire_fixture_stages
 
 reset_tool; req 2 code /sandbox/construct/dir /etc/passwd /sandbox/../victim/secret \
   /sandbox/construct/link/secret /sandbox/construct/./a.txt; bridge
@@ -278,8 +694,36 @@ for (( batch=0; batch<6; batch++ )); do bridge; done
 check 'queue backlog drains in bounded batches' [ -z "$(ls -A "$SB/.bridge/requests")" ]
 reset_tool; req after-backlog code /sandbox/construct/a.txt; bridge
 check 'bridge still handles requests after backlog' test -s "$T/tool.args"
-check 'bridge units pace bounded batches without tripping the start limits' bash -c \
-  'grep -qF "ExecStartPre=/usr/bin/sleep 1" "$1" && grep -qF "StartLimitIntervalSec=0" "$1" && grep -qF "TriggerLimitIntervalSec=0" "$1"' _ "$SCRIPT"
+check 'bridge timer starts and rearms without following a sandbox path' bash -c \
+  'grep -qxF "OnActiveSec=2s" "$1" && grep -qxF "OnUnitInactiveSec=2s" "$1" &&
+   grep -qxF "AccuracySec=100ms" "$1" && ! grep -qF "DirectoryNotEmpty=" "$1"' _ "$SCRIPT"
+
+missing_editor_reclaims_slots() {
+  local entry remaining
+  retire_fixture_stages
+  for (( entry=1; entry<=9; entry++ )); do
+    req "missing-editor-$entry" code /sandbox/construct/a.txt
+    OC_CODE_BIN="$B/not-installed" OC_BRIDGE_LAUNCH="$B/submit" bridge
+  done
+  remaining=$(ls -A "$T/stage")
+  if [[ -n $remaining ]]; then
+    find "$T/stage" -type f -delete
+    find "$T/stage" -mindepth 1 -type d -depth -delete
+    return 1
+  fi
+  reset_tool
+  req after-missing-editor code /sandbox/construct/a.txt
+  bridge && test -s "$T/tool.args"
+}
+cat > "$B/submit" <<'EOF'
+#!/bin/sh
+# Simulate successful transient submission regardless of the service's later exit.
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+"$@" || :
+EOF
+chmod +x "$B/submit"
+check 'nine missing editor launches do not retain never-opened slots' missing_editor_reclaims_slots
 
 mv "$SB/.bridge" "$T/bridge.real"; ln -s ../victim "$SB/.bridge"     # $SB/.bridge -> $V (has requests/)
 bridge
@@ -311,20 +755,20 @@ check "staged save symlink refused before write-back" grep -qx replaced "$SB/con
 make_session() {
   local session=$T/stage/$1 fixture_tool=$2 manifest_padding=$3
   mkdir -m 700 "$session"
-  mkdir -m 700 -p "$session/files/construct"
-  printf 'fixture\n' > "$session/files/construct/session.txt"
+  mkdir -m 700 -p "$session/files/1"
+  printf 'fixture\n' > "$session/files/1/session.txt"
   python3 -I - "$session" "$fixture_tool" "$manifest_padding" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 session = Path(sys.argv[1])
-staged = session / "files/construct/session.txt"
+staged = session / "files/1/session.txt"
 st = staged.stat()
-entry = {"kind": "file", "parts": ["construct", "session.txt"], "staged": str(staged),
+entry = {"kind": "file", "parts": ["construct", "session.txt"], "slot": 1,
          "mode": 0o600, "target": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
          "seen": [st.st_ino, st.st_size, st.st_mtime_ns]}
-manifest = json.dumps({"tool": sys.argv[2], "entries": [entry]})
+manifest = json.dumps({"version": 3, "tool": sys.argv[2], "entries": [entry]})
 (session / "manifest.json").write_text(manifest + " " * int(sys.argv[3]), encoding="utf-8")
 PY
 }
@@ -345,7 +789,7 @@ reset_tool; make_session oversized code 262144
 check "oversized session manifest rejected before editor launch" session_refused oversized
 
 reset_tool; make_session non-regular code 0
-ln -sf -- "$T/staged-save-control" "$T/stage/non-regular/files/construct/session.txt"
+ln -sf -- "$T/staged-save-control" "$T/stage/non-regular/files/1/session.txt"
 check "non-regular staged input rejected before editor launch" session_refused non-regular
 
 mkdir "$SB/construct/save-recovery"
@@ -353,7 +797,7 @@ echo original > "$SB/construct/save-recovery/a.txt"; req 7 code /sandbox/constru
 FAKE_AGENT="mv '$SB/construct/save-recovery' '$SB/construct/recovery-original'" FAKE_EDIT=recover-me bridge
 retained_edit() {
   local path
-  for path in "$T/stage"/*/files/construct/save-recovery/a.txt; do
+  for path in "$T/stage"/*/files/1/a.txt; do
     if [[ -f $path ]] && grep -qx recover-me "$path"; then return 0; fi
   done
   return 1
@@ -373,7 +817,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 bridge_path, scratch = sys.argv[1:]
 base, edit = b"before", b"host edit with more bytes"
@@ -387,12 +831,13 @@ class CopyTests(unittest.TestCase):
         sandbox.mkdir()
         self.target = sandbox / "edit.txt"
         self.target.write_bytes(base)
-        self.enterContext(patch.dict(os.environ, OC_SB=str(sandbox), OC_BRIDGE_STAGE=str(stage)))
+        self.enterContext(patch.dict(os.environ, OC_SB=str(sandbox), OC_BRIDGE_STAGE=str(stage),
+                                     OC_BRIDGE_BLOCKING_TOOLS="code,bcompare"))
         self.bridge = runpy.run_path(bridge_path)["run_session"].__globals__
 
     def stage(self):
         session = Path(self.bridge["stage_request"]("code", ["/sandbox/edit.txt"]))
-        staged = session / "files/edit.txt"
+        staged = session / "files/1/edit.txt"
         self.assertEqual(staged.read_bytes(), base)
         return session, staged
 
@@ -503,7 +948,7 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().count("must share a mount"), 1)
         self.assertEqual(errors.getvalue().count(str(session)), 1)
 
-    def test_abandoned_prepared_save_expires_with_session(self):
+    def test_abandoned_prepared_save_is_retained(self):
         session, staged = self.stage()
 
         def editor(*args, **kwargs):
@@ -516,12 +961,79 @@ class CopyTests(unittest.TestCase):
             self.bridge["run_session"](str(session))
         self.assertEqual(len(list(session.glob(".oc-bridge-*"))), 1)
         os.utime(session, (1, 1))
-        self.bridge["expire_stage"]()
-        self.assertEqual(list(session.parent.iterdir()), [])
+        self.bridge["process_queue"]()
+        self.assertEqual(list(session.parent.iterdir()), [session])
 
-    def sync(self, session):
+    def test_exit_at_conventional_editor_path_retains_staged_edits(self):
+        session, staged = self.stage()
+
+        def forward(*_args, **_options):
+            staged.write_bytes(edit)
+            return SimpleNamespace(poll=lambda: 0)
+
+        with patch.dict(self.bridge["TOOLS"], code="/usr/bin/code"), patch("subprocess.Popen", side_effect=forward):
+            self.bridge["run_session"](str(session))
+        self.assertEqual(self.target.read_bytes(), edit)
+        late_save = b"save after launcher exit"
+        staged.write_bytes(late_save)
+        self.assertEqual(staged.read_bytes(), late_save)
+        self.assertFalse((session / "recovery").exists())
+
+    def test_existing_closed_recovery_does_not_consume_active_capacity(self):
+        session, staged = self.stage()
+        staged.write_bytes(edit)
+        (session / "recovery").touch(mode=0o600)
+        with patch.dict(self.bridge, MAX_STAGE_SESSIONS=1, MAX_RETAINED_SESSIONS=2):
+            try:
+                self.stage()
+            except self.bridge["OverBudget"]:
+                self.fail("closed recovery consumed the active staging allowance")
+            with self.assertRaises(self.bridge["OverBudget"]):
+                self.stage()
+        self.assert_preserved(staged)
+
+    def test_unreadable_snapshot_entries_produce_one_batch_diagnostic(self):
+        sandbox = self.target.parent
+        queue = sandbox / ".bridge" / "requests"
+        queue.mkdir(parents=True)
+        (queue / "snapshot.req").write_text("bcompare\n/sandbox/tree\n", encoding="utf-8")
+        tree = sandbox / "tree"
+        tree.mkdir()
+        for number in range(50):
+            (tree / f"unreadable-{number}.txt").write_text("fixture", encoding="utf-8")
+        inspect = os.stat
+
+        def unreadable(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith("unreadable-"):
+                raise PermissionError("fixture")
+            return inspect(path, *args, **kwargs)
+
+        errors = StringIO()
+        with patch.object(os, "stat", side_effect=unreadable), patch("subprocess.run"), patch.object(sys, "stderr", errors):
+            self.bridge["process_queue"]()
+        self.assertEqual(errors.getvalue().splitlines(), ["oc-bridge: bridge batch: 50 snapshot entries"])
+
+    def test_write_back_diagnostics_are_bounded_and_escape_paths(self):
+        original = self.target.rename(self.target.with_name("ordinary\tname.txt"))
+        session = Path(self.bridge["stage_request"]("code", ["/sandbox/" + original.name]))
+        staged = session / "files/1/selection.txt"
+        staged.write_bytes(edit)
+        errors = StringIO()
         with (session / "manifest.json").open() as manifest:
             entry = json.load(manifest)["entries"][0]
+        failure = Mock(side_effect=PermissionError("fixture\tmessage"))
+        with patch.dict(self.bridge, write_back=failure), patch.object(sys, "stderr", errors):
+            for _ in range(30):
+                self.assertFalse(self.sync(session, entry))
+        report = errors.getvalue()
+        self.assertIn(r"ordinary\tname.txt", report)
+        self.assertNotIn("\t", report)
+        self.assertEqual(report.count("write-back of"), 1)
+
+    def sync(self, session, entry=None):
+        if entry is None:
+            with (session / "manifest.json").open() as manifest:
+                entry = json.load(manifest)["entries"][0]
         session_fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY)
         try:
             files_fd = os.open("files", os.O_RDONLY | os.O_DIRECTORY, dir_fd=session_fd)
@@ -576,7 +1088,7 @@ class CopyTests(unittest.TestCase):
         with patch("subprocess.Popen", side_effect=editor), patch("time.sleep"), patch.object(os, "write", side_effect=write):
             self.bridge["run_session"](str(session))
         self.assertEqual(self.target.read_bytes(), edit)
-        self.assertFalse(session.exists())
+        self.assertEqual(staged.read_bytes(), edit)
 
     def test_oversized_save_keeps_recovery(self):
         session, staged = self.stage()
@@ -628,6 +1140,8 @@ unittest.main(argv=[sys.argv[0]])
 PY
 }
 check "bounded bridge copies preserve and retry incomplete saves" bridge_copy_regressions
+check "bridge isolates editor selections and filters staged metadata" \
+  timeout 20 python3 -IB "$REPO/tests/bridge-staging-isolated.py" "$BRIDGE"
 
 # race: a directory on the path flips between a real directory and a symlink to the host, as fast as
 # possible, while requests (with edits) are processed
@@ -642,6 +1156,7 @@ while True:                      # keep flipping even when the code under test r
         except OSError: pass' "$@"
 }
 swap "$SB/construct" d & swapper=$!
+retire_fixture_stages
 reset_tool
 for i in $(seq 1 150); do req "r$i" code /sandbox/construct/d/f; FAKE_EDIT="race-$i" bridge; done
 kill $swapper; wait $swapper 2>/dev/null || true
@@ -659,43 +1174,85 @@ mkdir -p "$T/stub" "$T/dhome"
 cat > "$T/stub/podman" <<EOF
 #!/bin/sh
 echo "\${0##*/} \$*" >> "$T/stub.log"
+list_volume_fixture() {
+  mode=\$1 target=\${2:-}
+  count=\$(grep -c '^podman volume ls -q\$' "$T/stub.log")
+  if [ "\$mode" = names ]; then
+    [ -n "\${STUB_VOLUME_LS_FAIL:-}" ] && return 125
+    [ "\${STUB_VOLUME_LS_FAIL_AT:-}" = "\$count" ] && return 125
+  else
+    [ -n "\${STUB_VOLUME_INSPECT_FAIL:-}" ] && return 125
+  fi
+  printf '%b' "\${STUB_VOLUME_ROWS:-}" | while IFS= read -r row; do
+    name=\${row%% *}
+    if [ "\${STUB_VOLUME_DISAPPEARS:-}" = "\$name" ] && [ "\$count" -gt 1 ]; then continue; fi
+    if [ "\${STUB_STORAGE_STAYS:-}" != "\$name" ] && [ "\${STUB_VOLUME_REMOVE_FAIL:-}" != "\$name" ] &&
+       [ "\${STUB_VOLUME_IN_USE:-}" != "\$name" ] &&
+       grep -Fqx "podman volume rm -- \$name" "$T/stub.log"; then continue; fi
+    case "\$mode:\$target" in
+      names:) printf '%s\n' "\$name" ;;
+      metadata:--all|metadata:\$name) printf '%s\n' "\$row" ;;
+    esac
+  done
+}
+list_secret_fixture() {
+  count=\$(grep -c '^podman secret ls --format {{.ID}} ' "$T/stub.log")
+  [ -n "\${STUB_SECRET_LS_FAIL:-}" ] && return 125
+  [ "\${STUB_SECRET_LS_FAIL_AT:-}" = "\$count" ] && return 125
+  rows=\${STUB_SECRET_ROWS:-}
+  if [ "\$count" -ge 3 ]; then rows=\$rows\${STUB_SECRET_LATE_ROWS:-}; fi
+  printf '%b' "\$rows" | while read -r id name marker owner; do
+    if [ "\${STUB_STORAGE_STAYS:-}" != "\$id" ] && [ "\${STUB_SECRET_REMOVE_FAIL:-}" != "\$id" ] &&
+       grep -Fqx "podman secret rm -- \$id" "$T/stub.log"; then continue; fi
+    printf '%s %s\n' "\$id" "\$name"
+  done
+}
 # Optional lifecycle integration stub: every image/volume/pod operation stays in scratch.
 if [ -n "\${STUB_SETUP:-}" ]; then
+  setup_dir=\${STUB_SETUP_DIR:-"$T/lifecycle"}
   if [ "\$1 \${2:-} \${3:-} \${4:-}" = 'run -d --name oc-headless-chromium' ]; then
-    printf '%s\\n' "\$*" > "$T/lifecycle/headless.args"
+    printf '%s\\n' "\$*" > "\$setup_dir/headless.args"
   fi
   case "\$1 \${2:-}" in
-    "pod ls") [ -s "$T/lifecycle/builds" ] || exit 0;;
+    "pod ls") [ -s "\$setup_dir/builds" ] || exit 0;;
     "image inspect")
       case "\$4" in *RepoTags*) echo 1; exit 0;; esac
-      name=\$5; record="$T/lifecycle/images/\$name"
+      name=\$5; record="\$setup_dir/images/\$name"
       [ -f "\$record" ] || exit 125
       hash=\$(cat "\$record")
+      epoch=""
+      [ -f "\$record.epoch" ] && epoch=\$(cat "\$record.epoch")
       case "\$name" in oc-agent) id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
         *) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
-      case "\$4" in *oc.hash*) printf '%s %s\n' "\$id" "\$hash";; *) echo "\$id";; esac
+      case "\$4" in *oc.hash*) printf '%s %s %s\n' "\$id" "\$hash" "\$epoch";; *) echo "\$id";; esac
       exit 0;;
     "pod exists"|"container inspect") exit 1;;
     "pod create")
       if [ -n "\${STUB_HOLD_POD:-}" ]; then
-        : > "$T/lifecycle/entered"
-        while [ ! -e "$T/lifecycle/release" ]; do sleep .05; done
+        : > "\$setup_dir/entered"
+        while [ ! -e "\$setup_dir/release" ]; do sleep .05; done
       fi
       exit 0;;
-    "pod rm") [ -n "\${STUB_DELETE_SIGNAL:-}" ] && : > "$T/lifecycle/deleted"; exit 0;;
+    "pod rm") [ -n "\${STUB_DELETE_SIGNAL:-}" ] && : > "\$setup_dir/deleted"; exit 0;;
   esac
   if [ "\$1" = build ]; then
-    shift; tag= hash=
+    shift; tag= hash= epoch=
     while [ \$# -gt 0 ]; do
       case "\$1" in
         -t) tag=\$2; shift 2;;
-        --label) case "\$2" in oc.hash=*) hash=\${2#oc.hash=};; esac; shift 2;;
+        --label)
+          case "\$2" in
+            oc.hash=*) hash=\${2#oc.hash=};;
+            oc.built_epoch=*) epoch=\${2#oc.built_epoch=};;
+          esac
+          shift 2;;
         *) shift;;
       esac
     done
-    echo "\$tag" >> "$T/lifecycle/builds"
+    echo "\$tag" >> "\$setup_dir/builds"
     sleep .3
-    printf '%s\n' "\$hash" > "$T/lifecycle/images/\$tag"
+    printf '%s\n' "\$hash" > "\$setup_dir/images/\$tag"
+    printf '%s\n' "\$epoch" > "\$setup_dir/images/\$tag.epoch"
     exit 0
   fi
 fi
@@ -726,23 +1283,53 @@ case "\$1 \$2" in
     if [ -z "\${STUB_POD_REMAINS:-}" ] && grep -Fqx "podman pod rm --ignore -f -- \$3" "$T/stub.log"; then exit 1; fi ;;
   "pod rm") [ -n "\${STUB_POD_REMOVE_FAIL:-}" ] && exit 125 ;;
   "volume exists"|"secret exists")
+    [ "\${STUB_STORAGE_STAYS:-}" = "\$3" ] && exit 0
     if grep -Fqx "podman \$1 rm \$3" "$T/stub.log" || \
        grep -Fqx "podman \$1 rm -f \$3" "$T/stub.log"; then exit 1; fi ;;
-  "volume rm") [ "\${STUB_VOLUME_REMOVE_FAIL:-}" = "\${4:-}" ] && exit 125 ;;
-  "volume ls") [ "\${4:-}" = --filter ] || printf '%b' "\${STUB_LEGACY_VOLUMES:-}" ;;
-  "secret rm") [ "\${STUB_SECRET_REMOVE_FAIL:-}" = "\${3:-}" ] && exit 125 ;;
-  "secret ls") [ -n "\${STUB_SECRET_LS_FAIL:-}" ] && exit 125; printf '%b' "\${STUB_SECRETS:-}" ;;
+  "volume rm")
+    [ "\${STUB_VOLUME_REMOVE_FAIL:-}" = "\${4:-}" ] && exit 125
+    if [ "\${3:-}" = -- ] && [ "\${STUB_VOLUME_IN_USE:-}" = "\${4:-}" ]; then exit 2; fi ;;
+  "volume ls")
+    if [ "\${4:-}" = --filter ]; then
+      [ -n "\${STUB_VOLUME_LS_FAIL:-}" ] && exit 125
+      printf '%b' "\${STUB_VOLUME_ROWS:-}" | awk '\$2 == 1 { print \$1 }'
+    elif [ "\${STUB_VOLUME_ROWS+x}" ]; then list_volume_fixture names; exit \$?
+    else printf '%b' "\${STUB_LEGACY_VOLUMES:-}"; fi ;;
+  "volume inspect")
+    if [ "\${5:-}" = --all ]; then list_volume_fixture metadata --all; else list_volume_fixture metadata "\${6:-}"; fi
+    exit \$? ;;
+  "secret rm") [ "\${STUB_SECRET_REMOVE_FAIL:-}" = "\${4:-\${3:-}}" ] && exit 125 ;;
+  "secret ls")
+    if [ "\${4:-}" = '{{.Name}}' ]; then
+      [ -n "\${STUB_SECRET_LS_FAIL:-}" ] && exit 125; printf '%b' "\${STUB_SECRETS:-}"
+    else list_secret_fixture; exit \$?; fi ;;
+  "secret inspect")
+    [ -n "\${STUB_SECRET_INSPECT_FAIL:-}" ] && exit 125
+    printf '%b' "\${STUB_SECRET_ROWS:-}\${STUB_SECRET_LATE_ROWS:-}" | while read -r id name marker owner; do
+      [ "\$id" = "\${6:-}" ] && printf '%s %s %s %s\n' "\$id" "\$name" "\$marker" "\$owner"
+    done; exit 0 ;;
   "image inspect")  # STUB_IDS="name=id ...": the image each tag points to; images have no tags left
     case "\$*" in *RepoTags*) echo 0; exit 0 ;; esac
     for m in \${STUB_IDS:-}; do [ "\${m%%=*}" = "\$5" ] && { echo "\${m#*=}"; exit 0; }; done; exit 125 ;;
 esac
-if [ "\${0##*/}" = systemctl ] && [ -n "\${STUB_BRIDGE_STAYS_ACTIVE:-}" ]; then
-  case "\$2" in stop) exit 1 ;; show) echo active; exit 0 ;; esac
+if [ "\${0##*/}" = systemctl ]; then
+  OC_TEST_BRIDGE_LOG="$T/stub.log" exec /usr/bin/bash "$REPO/tests/bridge-manager-fixture.sh" "\$@"
 fi
 exit 0
 EOF
 chmod +x "$T/stub/podman"
 for c in systemctl pkexec sudo semodule; do ln -s podman "$T/stub/$c"; done
+cat > "$T/stub/mv" <<EOF
+#!/bin/sh
+if [ -n "\${STUB_BRIDGE_PUBLISH_FAIL:-}" ]; then
+  for arg in "\$@"; do last=\$arg; done
+  case "\$last" in
+    */oc-bridge.service) printf '%s\n' 'fixture bridge publication failed' >> "$T/stub.log"; exit 1 ;;
+  esac
+fi
+exec /usr/bin/mv "\$@"
+EOF
+chmod +x "$T/stub/mv"
 cat > "$T/stub/distrobox-host-exec" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -808,11 +1395,22 @@ check "refuses empty -i (no global -d)"    argfail "-i needs an instance name" -
 
 echo "host state outside the sandbox (stubbed)"
 # The agent controls everything under $SB; host state (the image ledger above all) must not be there.
+# The launcher names the distrobox dispatcher for host Python by its installed path, so a stand-in on
+# PATH cannot replace it. Runs that model a distrobox use a scratch copy of the launcher that differs
+# only in that one binding, which points at the stand-in dispatcher.
+mkdir "$T/fixture-launcher"
+cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$T/fixture-launcher/"
+sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
+  "$SCRIPT" > "$T/fixture-launcher/oc-sandbox"
+chmod +x "$T/fixture-launcher/oc-sandbox"
+check "distrobox fixture launcher differs from the launcher only in the dispatcher binding" \
+  test "$(diff "$SCRIPT" "$T/fixture-launcher/oc-sandbox" | grep -c '^[<>]')" = 2
 pathrun() {  # VAR=value... -- script-args...: stderr+rc of a stubbed run with these variables
-  local envs=() rc=0 out next_setting=$1 default_binding=1 option
+  local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$SCRIPT
   while [[ $next_setting != -- ]]; do
     envs+=("$next_setting")
     case $next_setting in HOME=*|XDG_DATA_HOME=*) default_binding=0 ;; esac
+    case $next_setting in CONTAINER_ID=*) launcher=$T/fixture-launcher/oc-sandbox ;; esac
     shift
     next_setting=$1
   done
@@ -822,7 +1420,7 @@ pathrun() {  # VAR=value... -- script-args...: stderr+rc of a stubbed run with t
   fi
   : > "$T/stub.log"
   out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "${envs[@]}" \
-        "$SCRIPT" "$@" 2>&1 </dev/null) || rc=$?
+        "$launcher" "$@" 2>&1 </dev/null) || rc=$?
   printf '%s\nrc=%s\n' "$out" "$rc"
 }
 DSB=$T/dhome/opencode-sandbox; mkdir -p "$DSB/st/oc-sandbox" "$T/outer/oc-sandbox/h"
@@ -926,15 +1524,140 @@ check "state dir outside the sandbox: accepted"       ! grep -qE 'refusing to us
   <<<"$(pathrun XDG_DATA_HOME="$T/dhome/.local/share" -- -l)"
 
 echo "delete scope (stubbed)"
-out=$(del -i default -d -a -y)
+inst_default_secret=1111111111111111111111111
+inst_other_secret=2222222222222222222222222
+inst_vol_rows=$'oc-pg 1 "default"\noc-dind 1 "default"\noc-dind-run 1 "default"\noc-other-pg 1 "other"\n'
+inst_sec_rows="$inst_default_secret \"oc-pg-password\" 1 \"default\"
+$inst_other_secret \"oc-other-pg-password\" 1 \"other\"
+"
+out=$(STUB_VOLUME_ROWS="$inst_vol_rows" STUB_SECRET_ROWS="$inst_sec_rows" del -i default -d -a -y)
 check "-i default -d -a removes pod oc"                 grep -qx 'podman pod rm --ignore -f -- oc' <<<"$out"
 check "-i default -d -a leaves other instances"         ! grep -q 'oc-other' <<<"$out"
 check "-i default -d -a leaves bridge, images, login"   ! grep -qE '^systemctl|rmi|oc-home|semodule' <<<"$out"
-check "-i default -d -a removes only default volumes"   grep -qx 'podman volume rm -f oc-pg' <<<"$out"
-out=$(del -d)
+check "-i default -d -a removes owned default volume without -f" grep -qx 'podman volume rm -- oc-pg' <<<"$out"
+check "-i default -d -a never force-removes volumes"    ! grep -q '^podman volume rm -f ' <<<"$out"
+check "-i default -d -a removes oc-dind-run before oc-dind" awk '
+  /^podman volume rm -- oc-dind-run$/ {run = NR}
+  /^podman volume rm -- oc-dind$/ {dind = NR}
+  END {exit !(run && dind && run < dind)}
+' <<<"$out"
+check "-i default -d -a removes owned default secret by ID" grep -qx "podman secret rm -- $inst_default_secret" <<<"$out"
+check "-i default -d -a leaves other instance secret"   ! grep -q "$inst_other_secret" <<<"$out"
+out=$(STUB_BRIDGE_LOADED=oc-bridge.service del -d)
 check "bare -d still removes every instance pod"        grep -qx 'podman pod rm --ignore -f -- oc-other' <<<"$out"
 check 'bare -d stops the active bridge service' grep -qx 'systemctl --user stop oc-bridge.service' <<<"$out"
 DSTATE=$T/dhome/.local/share/oc-sandbox
+mkdir -m 700 -p "$DSTATE/bridge-stage/retained"
+printf 'private edit\n' > "$DSTATE/bridge-stage/retained/save.txt"
+out=$(pathrun -- -d)
+check 'global teardown refuses a retained bridge session before removing pods' \
+  grep -q 'staged editor sessions remain' <<<"$out"
+check 'retained session prevents Podman removals' ! grep -q 'podman pod rm' "$T/stub.log"
+check 'global teardown keeps the retained edit' grep -qx 'private edit' "$DSTATE/bridge-stage/retained/save.txt"
+legacy_unit="$T/dhome/.config/systemd/user/oc-bridge.path"
+printf '[Unit]\nDescription=Legacy bridge fixture\n' > "$legacy_unit"
+mkdir -p "$T/bridge-install/images"
+bridge_install_fixture() {
+  pathrun STUB_SETUP=1 STUB_SETUP_DIR="$T/bridge-install" \
+    OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep "$@" -- -n
+}
+out=$(bridge_install_fixture STUB_BRIDGE_LOADED=oc-bridge.service)
+check 'legacy watcher migration refuses while an old stage can have a live runner' \
+  grep -q 'staged editor sessions remain' <<<"$out"
+check 'blocked migration keeps the old unit file' test -f "$legacy_unit"
+check 'blocked migration stops the drain before returning' \
+  grep -qx 'systemctl --user stop oc-bridge.service' "$T/stub.log"
+check 'blocked migration does not activate a new trigger' \
+  ! grep -qE 'systemctl --user (enable --now|start) oc-bridge\.timer' "$T/stub.log"
+unlink "$legacy_unit"
+out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.path oc-bridge.service')
+check 'manager-loaded legacy bridge still requires recovery if its file is missing' \
+  grep -q 'staged editor sessions remain' <<<"$out"
+check 'missing legacy file does not bypass drain stop' \
+  grep -qx 'systemctl --user stop oc-bridge.service' "$T/stub.log"
+check 'unresolved missing-file migration preserves the retained edit' \
+  grep -qx 'private edit' "$DSTATE/bridge-stage/retained/save.txt"
+
+for fault in STUB_BRIDGE_STAYS_ACTIVE=1 STUB_BRIDGE_PENDING=oc-bridge.timer STUB_BRIDGE_MANAGER_FAIL=1; do
+  out=$(bridge_install_fixture "$fault")
+  check "bridge replacement fails closed on $fault" grep -Eq 'could not (quiesce|inspect)' <<<"$out"
+  check "bridge remains disarmed on $fault" \
+    ! grep -qE 'systemctl --user (enable --now|start) oc-bridge\.timer' "$T/stub.log"
+done
+out=$(bridge_install_fixture STUB_BRIDGE_STAYS_ACTIVE=1)
+check 'active not-found record is refused before any stop' \
+  ! grep -q '^systemctl --user stop ' "$T/stub.log"
+
+out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.service' \
+  STUB_BRIDGE_ACTIVE_TIMER=oc-bridge.timer STUB_BRIDGE_PUBLISH_FAIL=1)
+check 'failed bridge publication happens after quiescing the active timer' awk '
+  FNR == 1 {timer = drain = failure = 0}
+  /^systemctl --user stop oc-bridge.timer$/ {timer = FNR}
+  /^systemctl --user stop oc-bridge.service$/ {drain = FNR}
+  /^fixture bridge publication failed$/ {failure = FNR}
+  END {exit !(timer && timer < drain && drain < failure)}
+' "$T/stub.log"
+check 'timer is disabled before failed publication' grep -qx 'systemctl --user disable oc-bridge.timer' "$T/stub.log"
+check 'partial publication does not rearm the timer' \
+  ! grep -qE 'systemctl --user (enable --now|start) oc-bridge\.timer' "$T/stub.log"
+check 'partial publication preserves retained staged bytes' grep -qx 'private edit' "$DSTATE/bridge-stage/retained/save.txt"
+for fault in STUB_BRIDGE_WRONG_FRAGMENT=oc-bridge.service STUB_BRIDGE_DROPIN=oc-bridge.service \
+             STUB_BRIDGE_STOP_HOOK=fixture STUB_BRIDGE_STAGE="$T/foreign-stage"; do
+  out=$(bridge_install_fixture STUB_BRIDGE_LOADED=oc-bridge.service "$fault")
+  check "foreign or modified service refuses setup before stop on $fault" \
+    grep -q 'could not quiesce' <<<"$out"
+  check "unexpected unit is never stopped on $fault" ! grep -q '^systemctl --user stop ' "$T/stub.log"
+done
+ln -s "$DSTATE/bridge-stage" "$DSB/fixture-stage-alias"
+out=$(bridge_install_fixture STUB_BRIDGE_LOADED=oc-bridge.service STUB_BRIDGE_STAGE="$DSB/fixture-stage-alias")
+check 'untrusted alias to the installed stage cannot authorize service stop' grep -q 'could not quiesce' <<<"$out"
+check 'untrusted alias is refused before any stop' ! grep -q '^systemctl --user stop ' "$T/stub.log"
+unlink "$DSB/fixture-stage-alias"
+for enablement in enabled enabled-runtime; do
+  out=$(bridge_install_fixture STUB_BRIDGE_LOADED=oc-bridge.timer \
+    STUB_BRIDGE_STILL_ENABLED=oc-bridge.timer STUB_BRIDGE_ENABLEMENT="$enablement")
+  check "disable is insufficient when the timer remains $enablement" \
+    grep -q 'activation remains enabled' <<<"$out"
+  check "replacement checks fresh enablement after disable for $enablement" \
+    grep -qx 'systemctl --user is-enabled oc-bridge.timer' "$T/stub.log"
+done
+out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.service' \
+  STUB_BRIDGE_UPHOLD_AFTER_DISABLE=oc-bridge.service)
+check 'new drain activation dependency after disable prevents publication' \
+  grep -q 'activation remains enabled' <<<"$out"
+check 'drain activation dependency prevents rearming the timer' \
+  ! grep -q '^systemctl --user enable --now ' "$T/stub.log"
+legacy_pre='STUB_BRIDGE_PRE_HOOK={ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 1 ; ignore_errors=no ; pid=0 }'
+out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.service' \
+  "$legacy_pre" STUB_BRIDGE_PUBLISH_FAIL=1)
+check 'trusted historical pre-start passes the old drain recheck' \
+  grep -qx 'fixture bridge publication failed' "$T/stub.log"
+out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.service' "$legacy_pre")
+check 'replacement with a historical hook is inspected after reload' \
+  grep -qx 'systemctl --user daemon-reload' "$T/stub.log"
+check 'replacement still rejects a pre-start hook' grep -q 'could not install the host bridge' <<<"$out"
+check 'replacement with a pre-start hook is never activated' \
+  ! grep -q '^systemctl --user enable --now ' "$T/stub.log"
+global_units="$T/global-units"
+for relation in wants requires upholds; do
+  directory="$global_units/default.target.$relation"
+  mkdir -p "$directory"
+  ln -s "$T/absent.timer" "$directory/oc-bridge.timer"
+  out=$(bridge_install_fixture STUB_BRIDGE_GLOBAL_UNITS="$global_units")
+  check "dangling global $relation link blocks bridge publication" \
+    grep -q 'activation remains enabled' <<<"$out"
+  unlink "$directory/oc-bridge.timer"
+done
+out=$(pathrun STUB_BRIDGE_LOADED=oc-bridge.timer STUB_BRIDGE_STILL_ENABLED=oc-bridge.timer -- -d)
+check 'global teardown refuses a timer that remains effectively enabled' \
+  grep -q 'activation remains enabled' <<<"$out"
+check 'enabled timer prevents Podman removal during teardown' ! grep -q '^podman pod rm' "$T/stub.log"
+out=$(bridge_install_fixture STUB_BRIDGE_ENABLE_FAIL=1)
+check 'replacement reports failed activation' grep -q 'could not install the host bridge' <<<"$out"
+check 'failed enablement does not fall back to a direct start' \
+  ! grep -qx 'systemctl --user start oc-bridge.timer' "$T/stub.log"
+unlink "$DSTATE/bridge-stage/retained/save.txt"
+rmdir "$DSTATE/bridge-stage/retained"
 for fault in STUB_LIST_PODS_FAIL STUB_POD_REMOVE_FAIL STUB_POD_REMAINS STUB_BRIDGE_STAYS_ACTIVE; do
   mkdir -p "$DSB/.bridge" "$DSTATE/build"
   : > "$DSB/.bridge/keep"
@@ -945,32 +1668,155 @@ for fault in STUB_LIST_PODS_FAIL STUB_POD_REMOVE_FAIL STUB_POD_REMAINS STUB_BRID
 done
 mkdir -m 700 -p "$DSTATE/worktrees"
 (umask 077; printf 'wt/repo/other\nrepo\nother\n' > "$DSTATE/worktrees/other")
-for fault in STUB_VOLUME_REMOVE_FAIL=oc-other-pg STUB_SECRET_REMOVE_FAIL=oc-other-pg-password; do
-  out=$(pathrun "$fault" -- -i other -d -a -y)
+other_vol_rows=$'oc-other-pg 1 "other"\noc-other-dind 1 "other"\noc-other-dind-run 1 "other"\n'
+other_sec_id=3333333333333333333333333
+other_sec_rows="$other_sec_id \"oc-other-pg-password\" 1 \"other\""$'\n'
+for fault in STUB_VOLUME_REMOVE_FAIL=oc-other-pg STUB_VOLUME_IN_USE=oc-other-pg \
+             STUB_SECRET_REMOVE_FAIL="$other_sec_id"; do
+  out=$(pathrun STUB_VOLUME_ROWS="$other_vol_rows" STUB_SECRET_ROWS="$other_sec_rows" \
+    "$fault" -- -i other -d -a -y)
   check "partial instance purge ($fault) reports failure" grep -q 'instance storage cleanup incomplete' <<<"$out"
   check "partial instance purge ($fault) retains selection" test -f "$DSTATE/worktrees/other"
 done
-out=$(pathrun -- -i other -d -a -y)
+for bad_owner in '0 ""' '1 "default"'; do
+  out=$(pathrun STUB_VOLUME_ROWS=$'oc-other-pg '"$bad_owner"$'\n' -- -i other -d -a -y)
+  check "instance -d -a refuses volume with ownership ($bad_owner)" \
+    grep -q 'instance storage cleanup incomplete' <<<"$out"
+  check "instance -d -a leaves unverified volume ($bad_owner) untouched" \
+    ! grep -q '^podman volume rm ' "$T/stub.log"
+  check "instance -d -a retains selection on unverified volume ($bad_owner)" \
+    test -f "$DSTATE/worktrees/other"
+  out=$(pathrun STUB_SECRET_ROWS="$other_sec_id \"oc-other-pg-password\" $bad_owner"$'\n' \
+    -- -i other -d -a -y)
+  check "instance -d -a refuses secret with ownership ($bad_owner)" \
+    grep -q 'instance storage cleanup incomplete' <<<"$out"
+  check "instance -d -a leaves unverified secret ($bad_owner) untouched" \
+    ! grep -q '^podman secret rm ' "$T/stub.log"
+  check "instance -d -a retains selection on unverified secret ($bad_owner)" \
+    test -f "$DSTATE/worktrees/other"
+done
+out=$(pathrun STUB_VOLUME_ROWS=$'oc-other-dind 1 "other"\noc-other-dind-run 0 ""\n' \
+  -- -i other -d -a -y)
+check 'instance -d -a refuses prefix-colliding oc-other-dind when oc-other-dind-run stays' \
+  grep -q 'instance storage cleanup incomplete' <<<"$out"
+check 'instance -d -a never removes oc-other-dind when oc-other-dind-run is unverified' \
+  ! grep -q '^podman volume rm ' "$T/stub.log"
+out=$(pathrun STUB_VOLUME_ROWS="$other_vol_rows" STUB_SECRET_ROWS="$other_sec_rows" -- -i other -d -a -y)
+check 'instance -d -a removes owned other volumes and secrets before clearing selection' \
+  bash -c 'grep -qx "podman volume rm -- oc-other-dind-run" "$1" && grep -qx "podman volume rm -- oc-other-dind" "$1" && grep -qx "podman secret rm -- $2" "$1"' \
+  _ "$T/stub.log" "$other_sec_id"
 check 'instance -d -a clears only the stale selection record' test ! -e "$DSTATE/worktrees/other"
 check 'clearing the selection record succeeds' grep -qx 'rc=0' <<<"$out"
 out=$(pathrun STUB_POD_EXISTS_FAIL=1 -- -l)
 check 'instance listing reports incomplete inventory' grep -q 'could not list instance pods' <<<"$out"
 check 'instance listing prints no successful table on inventory failure' ! grep -q '^INSTANCE' <<<"$out"
-for case in "no Postgres secrets:STUB_SECRETS=" "secret ls fails:STUB_SECRET_LS_FAIL=1" \
-            "secrets present:STUB_SECRETS=oc-pg-password\\nother\\noc-x-pg-password\\n"; do
-  seed_default_binding
-  name=${case%%:*} envset=${case#*:}
-  : > "$T/stub.log"; mkdir -p "$DSTATE/build"; rc=0
-  env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME "$envset" HOME="$T/dhome" PATH="$T/stub:$PATH" \
-    "$SCRIPT" -d -a -y >/dev/null 2>&1 </dev/null || rc=$?
-  check "-d -a ($name) completes"              [ $rc -eq 0 ]
+echo 'global storage teardown (Podman stubbed; scratch HOME)'
+volume_rows=$'oc-home 1 "shared"\noc-dind 1 "default"\noc-dind-run 1 "default"\noc-team-pg 1 "team"\nother 0 ""\n'
+secret_default=aaaaaaaaaaaaaaaaaaaaaaaaa secret_team=bbbbbbbbbbbbbbbbbbbbbbbbb secret_other=ccccccccccccccccccccccccc
+secret_rows="$secret_default \"oc-pg-password\" 1 \"default\"
+$secret_team \"oc-team-pg-passfile\" 1 \"team\"
+$secret_other \"other\" 0 \"\"
+"
+for name in empty owned; do
+  mkdir -p "$DSTATE/build"
+  if [[ $name == owned ]]; then
+    out=$(pathrun STUB_VOLUME_ROWS="$volume_rows" STUB_SECRET_ROWS="$secret_rows" \
+      STUB_SECRETS=$'oc-pg-password\noc-team-pg-passfile\nother\n' -- -d -a -y)
+  else
+    out=$(pathrun -- -d -a -y)
+  fi
+  check "-d -a ($name) completes" grep -qx 'rc=0' <<<"$out"
   check "-d -a ($name) retains the persistent setup lock" [ -f "$DSTATE/setup.lock" ]
   check "-d -a ($name) retains the lifecycle barrier" [ -f "$DSTATE/lifecycle.lock" ]
   check "-d -a ($name) removes other state"    [ ! -e "$DSTATE/build" ]
   check "-d -a ($name) removes SELinux module" grep -q 'semodule -X 400 -r oc_chromium' "$T/stub.log"
 done
-check "-d -a removes only oc Postgres secrets" sh -c "grep -qx 'podman secret rm oc-pg-password' '$T/stub.log' \
-  && grep -qx 'podman secret rm oc-x-pg-password' '$T/stub.log' && ! grep -q 'secret rm other' '$T/stub.log'"
+check 'global purge removes owned volumes by exact name without force, longer names first' \
+  test "$(grep '^podman volume rm ' "$T/stub.log")" = $'podman volume rm -- oc-dind-run\npodman volume rm -- oc-team-pg\npodman volume rm -- oc-dind\npodman volume rm -- oc-home'
+check 'global purge removes only owned secrets and uses full IDs' \
+  test "$(grep '^podman secret rm ' "$T/stub.log")" = "$(printf 'podman secret rm -- %s\n' "$secret_default" "$secret_team")"
+check 'global purge uses metadata only for secrets' ! grep -q -- --showsecret "$T/stub.log"
+# Volumes and secrets hold logins and database passwords. Global -d -a must not report success or
+# clear its records while one may remain: without the installation binding, no later run can remove
+# what was left. The rest of the cleanup still runs, and the same command can be retried.
+volume_one=$'oc-home 1 "shared"\n'
+secret_one="$secret_default \"oc-pg-password\" 1 \"default\""$'\n'
+for fault in STUB_VOLUME_REMOVE_FAIL=oc-home STUB_VOLUME_IN_USE=oc-home STUB_SECRET_REMOVE_FAIL="$secret_default" \
+             STUB_STORAGE_STAYS=oc-home STUB_STORAGE_STAYS="$secret_default" \
+             STUB_VOLUME_LS_FAIL=1 STUB_SECRET_LS_FAIL=1 \
+             STUB_VOLUME_LS_FAIL_AT=3 STUB_SECRET_LS_FAIL_AT=3; do
+  mkdir -p "$DSTATE/build" "$DSB/.bridge"
+  : > "$DSB/.bridge/keep"
+  out=$(pathrun "$fault" STUB_VOLUME_ROWS="$volume_one" STUB_SECRET_ROWS="$secret_one" \
+    STUB_SECRETS=$'oc-pg-password\n' -- -d -a -y)
+  check "global purge ($fault) returns failure" grep -qx 'rc=1' <<<"$out"
+  check "global purge ($fault) reports incomplete cleanup" grep -q 'Cleanup incomplete; state retained' <<<"$out"
+  check "global purge ($fault) retains state for retry" test -d "$DSTATE/build"
+  check "global purge ($fault) retains the installation binding" \
+    test -f "$T/dhome/.config/systemd/user/.oc-sandbox/binding"
+  check "global purge ($fault) keeps the bridge spool" test -f "$DSB/.bridge/keep"
+  check "global purge ($fault) still removes the SELinux module" \
+    grep -q 'semodule -X 400 -r oc_chromium' "$T/stub.log"
+done
+check "a failed volume removal names the volume" \
+  grep -q "could not verify removal of volume 'oc-home'" \
+    <<<"$(pathrun STUB_VOLUME_ROWS="$volume_one" STUB_VOLUME_REMOVE_FAIL=oc-home -- -d -a -y)"
+out=$(pathrun STUB_VOLUME_ROWS="$volume_one" STUB_SECRET_ROWS="$secret_one" -- -d -a -y)
+check "global purge succeeds when retried without the fault" grep -qx 'rc=0' <<<"$out"
+check "the retried purge clears the retained state" test ! -e "$DSTATE/build"
+
+mkdir -p "$DSTATE/build"
+out=$(pathrun STUB_VOLUME_ROWS=$'oc-home 0 ""\noc-pg 1 "team"\noc-team-openai-home 1 "default"\nforeign 1 "shared"\n' \
+  STUB_SECRET_ROWS="$secret_default \"oc-pg-password\" 0 \"\"
+$secret_team \"oc-team-pg-passfile\" 1 \"default\"
+$secret_other \"foreign\" 1 \"shared\"
+" STUB_SECRETS=$'oc-pg-password\noc-team-pg-passfile\nforeign\n' -- -d -a -y)
+check 'global purge preserves legacy, mismatched and unexpected labelled storage' \
+  ! grep -qE '^podman (volume|secret) rm' "$T/stub.log"
+check 'unresolved storage prevents completion' grep -qx 'rc=1' <<<"$out"
+check 'unresolved storage keeps the installation binding and state' \
+  test -d "$DSTATE/build" -a -f "$T/dhome/.config/systemd/user/.oc-sandbox/binding"
+
+secret_alias="$secret_other \"oc-default-pg-password\" 0 \"\""$'\n'
+out=$(pathrun STUB_SECRET_ROWS="$secret_alias" STUB_SECRETS=$'oc-default-pg-password\n' -- -d -a -y)
+check 'a legacy default-alias secret is kept untouched' ! grep -q '^podman secret rm' "$T/stub.log"
+check 'a legacy default-alias secret makes the purge incomplete' grep -qx 'rc=1' <<<"$out"
+check 'a legacy default-alias secret keeps the installation binding' \
+  test -f "$T/dhome/.config/systemd/user/.oc-sandbox/binding"
+mkdir -p "$T/alias-secret-home"
+out=$(pathrun HOME="$T/alias-secret-home" STUB_PODS_ABSENT=1 \
+  STUB_SECRET_ROWS="$secret_alias" STUB_SECRETS=$'oc-default-pg-password\n' -- -d -a -y)
+check 'installation admission recognises the same unbound legacy default-alias secret' \
+  grep -q 'legacy sandbox resources remain without an installation binding' <<<"$out"
+out=$(pathrun STUB_SECRET_ROWS="$secret_one" STUB_SECRET_LATE_ROWS="$secret_alias" -- -d -a -y)
+check 'final inventory detects a legacy alias absent from the initial inventory' grep -qx 'rc=1' <<<"$out"
+check 'a final legacy alias retains binding and is never removed' \
+  bash -c 'test -f "$1" && ! grep -Fxq "podman secret rm -- $2" "$3"' _ \
+  "$T/dhome/.config/systemd/user/.oc-sandbox/binding" "$secret_other" "$T/stub.log"
+
+for disappearance in '' oc-home; do
+  out=$(pathrun STUB_VOLUME_ROWS="$volume_one"$'oc-home-foreign 0 ""\n' \
+    STUB_VOLUME_DISAPPEARS="$disappearance" -- -d -a -y)
+  check "global purge never removes a volume with an ambiguous prefix ($disappearance)" \
+    ! grep -q '^podman volume rm' "$T/stub.log"
+  check "global purge retains state when a prefix cannot be resolved ($disappearance)" grep -qx 'rc=1' <<<"$out"
+done
+
+out=$(pathrun STUB_VOLUME_ROWS="$volume_one"$'malformed\n' \
+  STUB_SECRET_ROWS="$secret_one"$'bad-id "other" 0 ""\n' -- -d -a -y)
+check 'malformed inventories prevent storage removal' ! grep -qE '^podman (volume|secret) rm' "$T/stub.log"
+check 'malformed inventories prevent completion' grep -qx 'rc=1' <<<"$out"
+out=$(pathrun STUB_VOLUME_ROWS="$volume_one" STUB_SECRET_ROWS="$secret_one" \
+  STUB_VOLUME_LS_FAIL=1 STUB_SECRET_INSPECT_FAIL=1 -- -d -a -y)
+check 'failed inventories prevent storage removal' ! grep -qE '^podman (volume|secret) rm' "$T/stub.log"
+check 'failed inventories prevent completion' grep -qx 'rc=1' <<<"$out"
+out=$(pathrun STUB_VOLUME_ROWS="$volume_one" STUB_VOLUME_INSPECT_FAIL=1 -- -d -a -y)
+check 'missing volume inspection prevents removal' ! grep -q '^podman volume rm' "$T/stub.log"
+check 'missing volume inspection prevents completion' grep -qx 'rc=1' <<<"$out"
+out=$(pathrun STUB_SECRET_ROWS="$secret_one$secret_other \"$secret_default\" 0 \"\""$'\n' \
+  STUB_SECRETS=$'oc-pg-password\n' -- -d -a -y)
+check 'a secret naming the target ID blocks deletion' ! grep -q '^podman secret rm' "$T/stub.log"
+check 'ambiguous secret ID retains state for retry' grep -qx 'rc=1' <<<"$out"
 
 echo "shared setup and teardown barrier (Podman stubbed; scratch HOME)"
 LHOME=$T/lifecycle/home LSTATE=$T/lifecycle/home/.local/share/oc-sandbox
@@ -994,6 +1840,17 @@ check "agent image built once across concurrent setups" test "$(grep -c '^oc-age
 check "chromium image built once across concurrent setups" test "$(grep -c '^oc-chromium$' "$T/lifecycle/builds")" = 1
 check "keep skips update containers" ! grep -q 'oc-opencode-update' "$T/stub.log"
 check "waiting setup names the holder" grep -qE 'Waiting for setup \(pid=[0-9]+ instance=(first|second)\)' "$T/lifecycle/first.out" "$T/lifecycle/second.out"
+: > "$T/stub.log"
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
+rc=$?
+check "default baked mode skips update containers" sh -c \
+  "[ '$rc' -eq 0 ] && ! grep -q 'oc-opencode-update' '$T/stub.log' && ! grep -q 'warning: image' '$T/lifecycle/baked.out'"
+printf '%s\n' "$(( $(date -u +%s) - 20 * 86400 ))" > "$T/lifecycle/images/oc-chromium.epoch"
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i stale-chrome -K > "$T/lifecycle/stale.out" 2>&1 </dev/null
+rc=$?
+check "stale Chromium image emits age warning with -r guidance" sh -c \
+  "[ '$rc' -eq 0 ] && grep -q \"warning: image 'oc-chromium' is 20 days old\" '$T/lifecycle/stale.out' && grep -q 'oc-sandbox -r' '$T/lifecycle/stale.out'"
+printf '%s\n' "$(date -u +%s)" > "$T/lifecycle/images/oc-chromium.epoch"
 for mode in '' invalid; do
   : > "$T/stub.log"
   life_run env OC_CHROMIUM_MODE="$mode" "$SCRIPT" -n -i invalid-mode > "$T/lifecycle/chrome-mode.out" 2>&1

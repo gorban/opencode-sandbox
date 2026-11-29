@@ -4,27 +4,37 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
+  # CodeQL also scans trusted main: every merge, and weekly so new queries reach old code.
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 5 * * 3'
 
 permissions: {}
 
+# A newer run replaces an older one for the same pull request. A run on main has its own group,
+# so every commit on main keeps its analysis.
 concurrency:
-  group: ci-baselines-${{ github.event.pull_request.number }}
+  group: ci-baselines-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   coverage:
     name: Python coverage baseline
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - run: python3 -IB tools/ci/core_coverage.py
 
+  # Keep this job in this file with these categories. Code scanning matches a pull request's
+  # results to main's by workflow path, job and category.
   codeql:
     name: CodeQL baseline (${{ matrix.language }})
     runs-on: ubuntu-24.04
@@ -37,7 +47,7 @@ jobs:
       matrix:
         language: [python, actions]
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -52,6 +62,7 @@ jobs:
 
   dependency-review:
     name: Dependency Review baseline
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

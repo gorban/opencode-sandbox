@@ -54,6 +54,25 @@ Git documents [merge tool selection](https://git-scm.com/docs/git-mergetool) and
 
 ## Review record
 
+- [x] Isolate selections in the existing host bridge's private stage and exclude repository and
+      editor metadata before giving paths to a desktop tool. Ordinary file saves still go back
+      to their recorded sandbox paths. Recover legacy staged files manually. Design review
+      cleared walkthrough `efbe9485bdd3f47a90f448d66eef15724c93d3a093831bd2b765bdbfc00d815c`
+      for `codex/audit-bridge-staging`. The editor operand grammar follow-up cleared
+      `6e989f377b6b9f10232c066b01848795020828f7ce06911ccca51fca79aab93e`.
+- [x] Make the existing bridge poll its request spool without following sandbox paths from systemd.
+      Keep uncertain sessions and closed recovery files private, bound staging traffic and quote
+      save diagnostics. Quiesce the bridge and hold global teardown or legacy migration when
+      a retained session needs attention. Design review cleared
+      `5dc97f63f8dec1b85367cb4efb3484f9197773f183376d2515ff278bb84713a2`
+      for `codex/audit-bridge-lifecycle`.
+- [x] Confirm the bridge triggers and drain are quiescent before replacing the runner and units.
+      Keep started editor sessions recoverable until an operator confirms closure.
+      The cutover and recovery walkthrough cleared both design reviews at
+      `5f413a34a5ceeeb53971e27b4bae3f637faa2710befd1defb19cc40bf35aea4e`.
+- [x] Verify the effective bridge unit identity and timer disarm before replacement or teardown.
+      Check fresh enablement and activation links, including runtime and global links. Recheck
+      the replacement units before enabling the timer.
 - `oc-sandbox reviewer` cleared the three-way design and tool selector at SHA-256
   `f302a6ba7f6db3845aaac1ccf9f74637885cd3108693f267577676788fa25c8b`.
 - Independent and external reviewers cleared the offline core at `98b86bf` and the
@@ -79,5 +98,13 @@ Git documents [merge tool selection](https://git-scm.com/docs/git-mergetool) and
       inspired by `api-agent` (field help and live validation, more UI and dependency review,
       roughly 3–5 days). Recommend TOML and validation as the shared core. Review terminal
       libraries, licensing, transitive dependencies and packaging before choosing a TUI.
+  - Added on 2026-11-28: a third option is a **form in the dashboard generated from the declared
+    setting schema**, with secrets entered on a separate operator-only surface
+    ([M3 §7](prd_m3.md#7-settings-proposed-changes-and-operator-only-secret-entry)). The
+    operator never escapes values by hand, and it reuses the dashboard's trusted chrome. It
+    arrives only with the dashboard, in Wave 3 of the
+    [delivery order](prd_m.md#delivery-order), and needs the same validated store underneath.
+    Roughly 4–6 days after the settings view exists. It sits on top of the TOML and validation
+    core and does not replace it.
 
 - [ ] **Human review**: checked only when the user says so

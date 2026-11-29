@@ -6,10 +6,11 @@ ProofGate arming and whole-request canonicalization, lock-safe 12-file exposure 
 pinned image IDs against tag drift, and lifecycle-locked SIGKILL-surviving cleanup ownership.
 """
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
 import json
 import os
+import shlex
 from pathlib import Path
 import secrets
 import signal
@@ -482,6 +483,34 @@ class TestReadOnlySnapshotProvenance(unittest.TestCase):
                 snap_runner.cleanup_snapshot(snapshot)
             self.assertFalse(snapshot.exists())
 
+    def test_verify_read_only_snapshot_rejects_unsafe_parent_and_sandbox(self) -> None:
+        digest, _ = snap_runner.capture_manifest(REPO_ROOT)
+        with tempfile.TemporaryDirectory(prefix="oc-snap-parent-") as td:
+            os.chmod(td, 0o700)
+            base = Path(td)
+            snapshot = snap_runner.build_read_only_snapshot(REPO_ROOT, digest, base_dir=base)
+            try:
+                self.assertEqual(snap_runner.verify_read_only_snapshot(snapshot, digest), digest)
+
+                # Relative snapshot_root must be rejected.
+                with self.assertRaises(snap_runner.SnapshotError):
+                    snap_runner.verify_read_only_snapshot(Path("relative-snapshot"), digest)
+
+                # Non-sticky world-writable parent directory must be rejected even when snapshot is 0o500.
+                os.chmod(base, 0o777)
+                try:
+                    with self.assertRaises(snap_runner.SnapshotError):
+                        snap_runner.verify_read_only_snapshot(snapshot, digest)
+                finally:
+                    os.chmod(base, 0o700)
+
+                # Snapshot located inside ~/opencode-sandbox must be rejected even when 0o500.
+                with patch.object(snap_runner, "_sandbox_root", return_value=base.resolve()):
+                    with self.assertRaises(snap_runner.SnapshotError):
+                        snap_runner.verify_read_only_snapshot(snapshot, digest)
+            finally:
+                snap_runner.cleanup_snapshot(snapshot)
+
 
 class TestAmbientFdImmunity(unittest.TestCase):
     def test_direct_oc_openai_session_ignores_caller_fds_4_and_5(self) -> None:
@@ -541,30 +570,56 @@ class TestAmbientFdImmunity(unittest.TestCase):
             os.chmod(td, 0o700)
             launcher_dir = td / "launcher"
             launcher_dir.mkdir(mode=0o700)
-            for fname in (FILE_OC_SANDBOX, FILE_SETUP_LOCK, "oc-bridge.py",
+            for fname in (FILE_OC_SANDBOX, FILE_SETUP_LOCK, "oc-bridge.py", "oc-bridge-unit.py",
                           "oc-opencode-run.py", "oc-opencode-update.py", "oc-opencode-supervisor.py"):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
 
-            # Stub oc-openai-session.py inside scratch launcher dir to capture exact fd 3 JSON.
+            # Capture both framed launcher requests without using a real supervisor or provider.
             spec_out = td / "emitted_spec.json"
             stub_helper = launcher_dir / "oc-openai-session.py"
             stub_helper.write_text(
-                "import os, sys\n"
-                "from pathlib import Path\n"
-                "data = os.fdopen(3, 'rb').read()\n"
-                f"Path({str(spec_out)!r}).write_bytes(data)\n"
-                "raise SystemExit(0)\n",
+                f"""import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+assert sys.argv[1:] == ["--admission"]
+with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
+    intent = json.loads(requests.readline())
+    replies.write(b"ADMITTED\\n")
+    placement = json.loads(requests.readline())
+    Path({str(spec_out)!r}).write_text(json.dumps([intent, placement]), encoding="utf-8")
+    replies.write(b"CREATED\\n")
+    replies.close()
+    # Keep the coprocess open until Bash consumes the acknowledgement and releases its guard.
+    deadline = time.monotonic() + 3
+    with (Path(intent["lifecycle_dir"]) / "lifecycle.lock").open("rb") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("launcher did not release the lifecycle guard")
+                time.sleep(.02)
+""",
                 encoding="utf-8",
             )
             os.chmod(stub_helper, 0o644)
 
             stub_bin = td / "bin"
             stub_bin.mkdir(mode=0o700)
-            for tool in ("systemctl", FAKE_EDITOR_NAME):
+            manager_fixture = REPO_ROOT / "tests/bridge-manager-fixture.sh"
+            for tool, script in (
+                ("systemctl", shlex.join(("/usr/bin/bash", str(manager_fixture))) + ' "$@"\n'),
+                (FAKE_EDITOR_NAME, "exit 0\n"),
+            ):
                 p = stub_bin / tool
-                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.write_text("#!/bin/sh\n" + script, encoding="utf-8")
                 os.chmod(p, 0o755)
 
             fake_podman = stub_bin / "podman"
@@ -578,7 +633,9 @@ case "$1 $2" in
     echo "{TEST_HEX_A}"; exit 0 ;;
   "volume exists") exit 0 ;;
   "pod exists") exit 1 ;;
+  "pod create") echo "{TEST_HEX_C}"; exit 0 ;;
   "pod inspect")
+    if [[ "$*" == *"{{{{.Id}}}}"* ]]; then echo "{TEST_HEX_C}"; exit 0; fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
     if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
@@ -588,6 +645,7 @@ case "$1 $2" in
     target="${{@: -1}}"
     if [[ "$*" == *".State.Status"* && "$target" == *-chromium ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *".Image"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_A}"; exit 0; fi
+    if [[ "$*" == *"{{{{.Pod}}}}"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_C}"; exit 0; fi
     exit 1 ;;
   *) exit 0 ;;
 esac
@@ -641,7 +699,14 @@ esac
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
-                emitted = json.loads(spec_out.read_text(encoding="utf-8"))
+                intent, placement = json.loads(spec_out.read_text(encoding="utf-8"))
+                self.assertEqual(set(placement), {"spec", "pod_id", "lifecycle_pid"})
+                self.assertEqual(placement["pod_id"], TEST_HEX_C)
+                self.assertGreater(placement["lifecycle_pid"], 1)
+                self.assertEqual(intent["instance"], TEST_INSTANCE)
+                self.assertEqual(intent["provider_filter"], "")
+                self.assertEqual(intent["cli_ui_mode"], want_ui)
+                emitted = placement["spec"]
                 jspec = JournalSpec(
                     run_id=TEST_RUN_ID,
                     instance=TEST_INSTANCE,
@@ -4185,6 +4250,180 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                     clipped_full, (), f"ok\n{stock_footer}", approved_model=TEST_MODEL,
                 ),
             )
+
+    def test_closed_slot_and_discovery_refusals_recorded_and_fail_overall_ok(self) -> None:
+        from oc_openai.session_adapter import OpenAISessionAdapter
+        from oc_openai.session_protocol import RequestRefused
+
+        with tempfile.TemporaryDirectory(prefix="oc-closed-refusal-") as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            exp = td / "exposure"
+            exp.mkdir(mode=0o700)
+            os.chmod(exp, 0o700)
+            ev_dir = td / "evidence"
+            ev_dir.mkdir(mode=0o700)
+            os.chmod(ev_dir, 0o700)
+
+            approval = ProofApproval(
+                run_id=TEST_RUN_ID,
+                instance_label="personal",
+                scoped_provider_id=TEST_SCOPED,
+                approved_model=TEST_MODEL,
+                ui_mode="mini",
+                cwd=TEST_CWD,
+                selection_epoch=1,
+                credential_generation=1,
+                history_digest_all_12_files=compute_exposure_history_digest(exp),
+                profile_directory="/host/profile/personal",
+                client_id="client-personal-1",
+                auth_mode="subscription",
+                route_policy="subscription (no verified spending ceiling)",
+                providers_config_digest=TEST_HEX_A,
+            )
+            gate = ProofGate(approval, evidence_dir=ev_dir, exposure_dir=exp)
+            adapter = OpenAISessionAdapter(SimpleNamespace(), proof_gate=gate)
+            fake_job = SimpleNamespace(incarnation="inc_closed_123456", generation=1)
+
+            other_slot_gate = adapter._select_slot_proof_gate("openai--other", fake_job, discovery_only=False)
+            disc_slot_gate = adapter._select_slot_proof_gate(TEST_SCOPED, fake_job, discovery_only=True)
+            other_arrival = other_slot_gate.snapshot_arrival()
+            with self.assertRaises(RequestRefused):
+                other_slot_gate.validate_and_canonicalize(
+                    b"{}", arrival=other_arrival, job_incarnation=fake_job.incarnation,
+                )
+            disc_arrival = disc_slot_gate.snapshot_arrival()
+            with self.assertRaises(RequestRefused):
+                disc_slot_gate.validate_and_canonicalize(
+                    b"{}", arrival=disc_arrival, job_incarnation=fake_job.incarnation,
+                )
+            self.assertEqual(other_slot_gate.refusal_count, 1)
+            self.assertEqual(disc_slot_gate.refusal_count, 1)
+            self.assertEqual(len(gate.refusals), 2)
+            self.assertEqual(gate.refusals[0]["code"], "proof_slot_not_approved:openai--other")
+            self.assertEqual(gate.refusals[1]["code"], f"proof_gate_not_armed:{TEST_SCOPED}")
+
+            # Verify run_openai_shell_live fails overall_ok when an unexpected refusal occurs on a closed slot.
+            for trigger_closed_refusal in (False, True):
+                with self.subTest(trigger_closed_refusal=trigger_closed_refusal):
+                    cfg = shell_driver.ShellLiveConfig(
+                        ui_mode="mini",
+                        model=TEST_MODEL,
+                        instance_label="personal",
+                        source_sha256=TEST_HEX_C,
+                        snapshot_root=td,
+                        agent_image_id=TEST_HEX_A,
+                        relay_image_id=TEST_HEX_B,
+                    )
+                    admitted = SimpleNamespace(
+                        spec=SimpleNamespace(auth_mode="subscription"),
+                        route_policy="subscription",
+                        handle=SimpleNamespace(
+                            profile=SimpleNamespace(epoch=1, directory=td / "prof", client_id="cid"),
+                            binding=SimpleNamespace(generation=1),
+                        ),
+                    )
+                    fake_owner = SimpleNamespace(
+                        start=lambda: None,
+                        create=lambda **_: {"volume_name": TEST_VOLUME},
+                        register_session_root=lambda *_: None,
+                        prepare_slot=lambda *_: None,
+                        begin_slot_create=lambda *_: None,
+                        finish_slot_create=lambda *_: None,
+                        mark_lease_released=lambda *_: None,
+                        teardown=lambda: {"cleanup_verified": True},
+                    )
+                    ev_run = td / f"ev-{int(trigger_closed_refusal)}"
+                    ev_run.mkdir(mode=0o700)
+                    os.chmod(ev_run, 0o700)
+
+                    def _fake_session(_spec, _term, *, adapters, lock_dir, proof_options):
+                        del lock_dir
+                        pg = proof_options.proof_gate
+                        pg.bind_incarnation("inc_driver_refusal", 1)
+                        pg.arm(observed_row=f"{TEST_SCOPED}/{TEST_MODEL}", observed_screen_digest=TEST_HEX_C)
+                        pg.mark_relay_verified(TEST_HEX_B)
+                        if trigger_closed_refusal:
+                            closed = adapters["openai"]._select_slot_proof_gate(
+                                "openai--other",
+                                SimpleNamespace(incarnation="inc_other_0001", generation=1),
+                                discovery_only=False,
+                            )
+                            with suppress(RequestRefused):
+                                closed.validate_and_canonicalize(
+                                    b"{}", arrival=closed.snapshot_arrival(), job_incarnation="inc_other_0001",
+                                )
+                        arr = pg.snapshot_arrival()
+                        canon = pg.validate_and_canonicalize(
+                            json.dumps(
+                                _valid_proof_payload(
+                                    instructions=FAKE_INSTRUCTIONS_TEMPLATE.replace(TEST_CWD, pg.approval.cwd),
+                                )
+                            ).encode("utf-8"),
+                            arrival=arr,
+                            job_incarnation="inc_driver_refusal",
+                        )
+                        pg.claim_for_write(arr, canon, job_incarnation="inc_driver_refusal")
+                        pg.record_delivery_complete(
+                            usage=(1, 1, 2), completed_text="ok", streamed_text="ok", tool_calls=0,
+                        )
+                        proof_options.agent_runner("agent-id", threading.Event(), lambda *_: None)
+                        return 0
+
+                    def _fake_drive(_aid, _ev, _pg, _arm, *, outcome):
+                        outcome["reply_observed"] = True
+                        return 0
+
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.object(shell_driver, "check_devbox"))
+                        stack.enter_context(patch.object(shell_driver, "check_host"))
+                        stack.enter_context(patch.object(shell_driver, "account_home", return_value=td))
+                        stack.enter_context(patch.object(shell_driver, "read_sb_level", return_value=TEST_LEVEL))
+                        stack.enter_context(patch.object(
+                            shell_driver, "verify_reviewed_role_image", side_effect=lambda **kw: kw["image_id"],
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "load_provider_config_with_digest", return_value=(object(), TEST_HEX_A),
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "make_backend", return_value=SimpleNamespace(_state=exp),
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "_build_preflight_plan", return_value=(object(), admitted, ()),
+                        ))
+                        stack.enter_context(patch.object(shell_driver, "prompt_attended_approval"))
+                        stack.enter_context(patch.object(
+                            shell_driver.tempfile, "mkdtemp", return_value=str(ev_run),
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver.StreamTerminal, "attended", return_value=True,
+                        ))
+                        stack.enter_context(patch.object(shell_driver, "_verify_live_binding_intact"))
+                        stack.enter_context(patch.object(
+                            shell_driver, "ProofGate",
+                            side_effect=lambda *a, **kw: ProofGate(
+                                *a, expected_instructions_sha256=FAKE_INSTRUCTIONS_DIGEST, **kw,
+                            ),
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "DetachedShellCleanupOwner", return_value=fake_owner,
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "run_interactive_session", side_effect=_fake_session,
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "_drive_agent_pty", side_effect=_fake_drive,
+                        ))
+                        stack.enter_context(patch.object(
+                            shell_driver, "inspect_session_export", return_value=True,
+                        ))
+                        res = shell_driver.run_openai_shell_live(cfg)
+                    if trigger_closed_refusal:
+                        self.assertFalse(res.ok)
+                        self.assertEqual(res.unexpected_refusals, 1)
+                    else:
+                        self.assertTrue(res.ok)
+                        self.assertEqual(res.unexpected_refusals, 0)
 
 
 if __name__ == "__main__":

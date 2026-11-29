@@ -368,7 +368,14 @@ class ProviderSessionAdapter(Protocol):
         """Preflight readiness, models, and exposure hold without inference."""
         ...
 
-    def provider_config_entry(self, preflight: InstancePreflight, *, port: int, worker_token: str) -> dict:
+    def provider_config_entry(
+        self,
+        preflight: InstancePreflight,
+        *,
+        port: int,
+        worker_token: str,
+        display_label: str | None = None,
+    ) -> dict:
         """Build the OpenCode `providers[scoped_id]` config dict for this admitted instance."""
         ...
 

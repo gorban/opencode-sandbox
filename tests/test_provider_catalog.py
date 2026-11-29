@@ -419,16 +419,18 @@ class ProviderCatalogTests(unittest.TestCase):
                 preflights={"personal": InstancePreflight(oa_a, ReadinessState.READY, ("gpt-6.2-sol",))},
             ),
         }
+        term_def = _FakeTerminal()
         with self.assertRaises(LaunchRefusedError) as ctx_def:
             plan_interactive_launch(
                 instance_name="default", cwd="construct", provider_filter="",
-                cli_ui_mode="default", config=cfg, adapters=adapters, terminal=_FakeTerminal(),
+                cli_ui_mode="default", config=cfg, adapters=adapters, terminal=term_def,
             )
         self.assertEqual(ctx_def.exception.code, "no_admitted_providers")
+        term_nar = _FakeTerminal()
         with self.assertRaises(LaunchRefusedError) as ctx_nar:
             plan_interactive_launch(
                 instance_name="default", cwd="construct", provider_filter="openai/personal",
-                cli_ui_mode="default", config=cfg, adapters=adapters, terminal=_FakeTerminal(),
+                cli_ui_mode="default", config=cfg, adapters=adapters, terminal=term_nar,
             )
         self.assertEqual(ctx_nar.exception.code, "route_unqualified")
 
@@ -438,24 +440,24 @@ class ProviderCatalogTests(unittest.TestCase):
         self.assertEqual(unqual.discover_instances(), ())
         gg_spec = _spec("google", "personal")
         self.assertEqual(unqual.preflight_instance(gg_spec).readiness, ReadinessState.UNQUALIFIED)
+        unqual_pf = InstancePreflight(gg_spec, ReadinessState.UNQUALIFIED)
+        tmp_root = Path("/tmp")
         with self.assertRaises(ProviderIntegrityError):
-            unqual.provider_config_entry(
-                InstancePreflight(gg_spec, ReadinessState.UNQUALIFIED), port=8401, worker_token="tok",
-            )
+            unqual.provider_config_entry(unqual_pf, port=8401, worker_token="tok")
+        open_cm = unqual.open_slot(
+            unqual_pf,
+            slot_index=0, slot_root=tmp_root, port=8401, worker_token="tok",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+        )
         with self.assertRaises(ProviderIntegrityError):
-            with unqual.open_slot(
-                InstancePreflight(gg_spec, ReadinessState.UNQUALIFIED),
-                slot_index=0, slot_root=Path("/tmp"), port=8401, worker_token="tok",
-                acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ):
-                pass
+            open_cm.__enter__()
+        disc_cm = unqual.open_discovery_slot(
+            unqual_pf,
+            slot_index=0, slot_root=tmp_root, port=8401, worker_token="tok",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+        )
         with self.assertRaises(ProviderIntegrityError):
-            with unqual.open_discovery_slot(
-                InstancePreflight(gg_spec, ReadinessState.UNQUALIFIED),
-                slot_index=0, slot_root=Path("/tmp"), port=8401, worker_token="tok",
-                acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ):
-                pass
+            disc_cm.__enter__()
 
         reg = default_session_adapters(backend_factory=lambda: object())
         self.assertEqual(set(reg), {"openai", "google", "claude"})

@@ -37,7 +37,14 @@ RELAY_IMG=oc-openai-relay
 # inherits them). The role label is informational only.
 IMAGE_LOG="$STATE/built-images"
 OWNER_LABEL=io.github.gorban.opencode-sandbox.image
-DIND_IMG=${OC_DIND_IMAGE:-quay.io/podman/stable:latest}
+DIND_IMG=${OC_DIND_IMAGE:-quay.io/podman/stable:v6.2.0@sha256:6fc7e3c47e3f9f9552f8ae47467297f6e97b3cbb6149cea62b67a5dc65ca15da}
+OHMYZSH_URL=https://github.com/ohmyzsh/ohmyzsh
+OHMYZSH_COMMIT=abfce729ab56543b976b08ef34a54b3dc57601a4
+ZSH_VI_MODE_URL=https://github.com/jeffreytse/zsh-vi-mode
+ZSH_VI_MODE_COMMIT=91cafe4a09b6670cb8e761aa413e5f7b9e00816f
+IMAGE_MAX_AGE_DAYS_MIN=1
+IMAGE_MAX_AGE_DAYS_MAX=3650
+IMAGE_EPOCH_MIN=1577836800
 HOMEVOL=oc-home                        # OpenCode login, sessions, self-updated binary: shared by all instances
 CODE_BIN=${OC_CODE_BIN:-/home/linuxbrew/.linuxbrew/bin/code}   # host VS Code (override with OC_CODE_BIN)
 BC_BIN=${OC_BCOMPARE_BIN:-/usr/bin/bcompare}                         # host Beyond Compare (override with OC_BCOMPARE_BIN)
@@ -240,11 +247,11 @@ IMAGE_LOG="$STATE/built-images"
 # Validate each script-owned leaf before even listing or deleting state. Parent
 # directories must prevent other users replacing entries between checks and use.
 validate_host_state() {
-  local scope=${1:-} command=(python3)
+  local scope=${1:-}
   local paths=("$STATE" "$BUILD" "$POLDIR" "$BRIDGE_STAGE" "$BIN" "$UNITS" "$INSTALL_DIR")
   if [[ -n $scope ]]; then paths=("$2"); fi
-  if [[ $scope == host ]]; then command=("${H[@]}" /usr/bin/python3); fi
-  "${command[@]}" -I - "$scope" "${paths[@]}" <<'PYCODE'
+  if [[ $scope == host ]]; then host_python - "$scope" "${paths[@]}"
+  else /usr/bin/python3 -I - "$scope" "${paths[@]}"; fi <<'PYCODE'
 import os, stat, sys
 scope, *paths = sys.argv[1:]
 uid = os.geteuid()
@@ -286,10 +293,10 @@ try:
     for path in paths: directory(path, True)
     for name in ("sb-level", "built-images", "built-images.lock", "pg-sig.key", "pg-sig.lock"):
         leaf(os.path.join(state, name), name in ("pg-sig.key", "pg-sig.lock"))
-    for name in ("Containerfile.agent", "Containerfile.chromium", "Containerfile.relay", "opencode-sandbox.json", "zshrc", "bridge-open", "gitconfig", "gitignore_global", "oc-opencode-update.py", "oc-opencode-run.py"):
+    for name in ("Containerfile.agent", "Containerfile.chromium", "Containerfile.relay", "opencode-sandbox.json", "zshrc", "bridge-open", "gitconfig", "gitignore_global", "oc-opencode-update.py", "oc-opencode-run.py", "oh-my-zsh-pinned.receipt", "oh-my-zsh-host.receipt"):
         leaf(os.path.join(build, name))
     for name in ("oc_chromium.cil", "installed"): leaf(os.path.join(policy, name))
-    for name in ("oc-bridge.service", "oc-bridge.path"): leaf(os.path.join(units, name))
+    for name in ("oc-bridge.service", "oc-bridge.path", "oc-bridge.timer"): leaf(os.path.join(units, name))
     leaf(os.path.join(install, "binding"), private=True)
     leaf(os.path.join(binary, "oc-bridge"))
 except (OSError, ValueError) as exc:
@@ -489,6 +496,16 @@ if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null 2>&1;
 else
   H=()
 fi
+# Host Python has one route to the host: distrobox's wrapper at its installed path. The wrapper is
+# a shell script that finds its transport through PATH, so it runs with a fixed search path.
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
+host_python() {  # arguments for the host's system Python, which always runs isolated
+  if (( ${#H[@]} )); then
+    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+  else
+    /usr/bin/python3 -I "$@"
+  fi
+}
 pm() { "${H[@]}" podman "$@"; }
 sc() { "${H[@]}" systemctl --user "$@"; }
 
@@ -552,10 +569,10 @@ verify_bridge_stage() {
 safe_run() { pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
   --security-opt=label=disable -v "$SB":/sandbox "$@"; }
 tree_run() {
-  "${H[@]}" timeout -k 5s 70s podman run --rm -i --network=none --http-proxy=false \
+  "${H[@]}" timeout -k 5s 70s podman run --rm --network=none --http-proxy=false \
     --timeout=60 --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
     --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
-    --entrypoint python3 "$AGENT_IMG" -I -c "$SANDBOX_TREE_PY" "$@"
+    --entrypoint python3 "$AGENT_IMG" -I -c "$SANDBOX_TREE_PY" "$@" </dev/null
 }
 
 # These commands execute only in the sandbox-only container. Git receives a clean environment;
@@ -873,7 +890,7 @@ acquire_guard() {  # name, mode; acquire installation, lifecycle, then setup
   if [[ $name == installation ]]; then guard_state=$INSTALL_DIR; fi
   (umask 077; mkdir -p "$guard_state")
   helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || die "missing or unsafe oc-setup-lock.py"
-  coproc OC_LOCK_GUARD { exec python3 -I "$helper" "$guard_state" "$guard_name" "$mode" "$ILABEL" "$$"; }
+  coproc OC_LOCK_GUARD { exec /usr/bin/python3 -I "$helper" "$guard_state" "$guard_name" "$mode" "$ILABEL" "$$"; }
   pid=$OC_LOCK_GUARD_PID rfd=${OC_LOCK_GUARD[0]} wfd=${OC_LOCK_GUARD[1]}
   if ! IFS= read -r -u "$rfd" line || [[ $line != LOCKED ]]; then
     exec {wfd}>&-; exec {rfd}<&-; wait "$pid" || true
@@ -890,10 +907,127 @@ release_setup_lock() { exec {SETUP_LOCK_FD}>&-; wait "$SETUP_LOCK_PID" || die "s
 release_lifecycle_lock() { exec {LIFECYCLE_LOCK_FD}>&-; wait "$LIFECYCLE_LOCK_PID" || die "lifecycle lock helper failed"; }
 release_worktree_lock() { exec {WORKTREE_LOCK_FD}>&-; wait "$WORKTREE_LOCK_PID" || die "worktree lock helper failed"; }
 
+managed_pipe_is_current() {  # Bash can recycle a dead coprocess's descriptor numbers.
+  [[ -n ${MANAGED_PID:-} && ${OC_MANAGED_SESSION_PID:-} == "$MANAGED_PID" &&
+     -n ${MANAGED_READ_FD:-} && ${OC_MANAGED_SESSION[0]:-} == "$MANAGED_READ_FD" &&
+     -n ${MANAGED_WRITE_FD:-} && ${OC_MANAGED_SESSION[1]:-} == "$MANAGED_WRITE_FD" ]]
+}
+
+close_managed_pipes() {
+  if managed_pipe_is_current; then
+    exec {MANAGED_WRITE_FD}>&- {MANAGED_READ_FD}<&-
+  fi
+  MANAGED_WRITE_FD= MANAGED_READ_FD=
+}
+
+wait_for_managed_exit() {
+  local pid=$MANAGED_PID
+  # A pidfd prevents escalation against another process if the numeric PID is reused.
+  /usr/bin/python3 -I -c '
+import os, select, signal, sys
+pid, parent = map(int, sys.argv[1:3])
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+with os.fdopen(fd, "rb", closefd=True) as owner:
+    if select.select([owner], [], [], 0)[0]:
+        sys.exit(0)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as stat_file:
+            observed_parent = int(stat_file.read().rpartition(") ")[2].split()[1])
+        if observed_parent != parent:
+            sys.exit(1)
+        # Allow the in-flight host command (up to 16s) and a fresh 25s cleanup window.
+        if select.select([owner], [], [], 45)[0]:
+            sys.exit(0)
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if select.select([owner], [], [], 2)[0]:
+            sys.exit(0)
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        sys.exit(0 if select.select([owner], [], [], 2)[0] else 1)
+    except ProcessLookupError:
+        sys.exit(0)
+' "$pid" "$$" >/dev/null || return 1
+  wait "$pid"
+} 2>/dev/null
+
+retire_managed_supervisor() {
+  local status=$?
+  trap - EXIT
+  close_managed_pipes
+  if [[ -n ${MANAGED_PID:-} ]]; then wait_for_managed_exit || true; fi
+  exit "$status"
+}
+
+expect_managed_phase() {
+  local expected=$1$'\n' timeout=$2 reply= extra= eof=0
+  if managed_pipe_is_current && LC_ALL=C IFS= read -r -d '' -n "${#expected}" -t "$timeout" \
+      -u "$MANAGED_READ_FD" reply && [[ $reply == "$expected" ]]; then
+    if [[ $1 == ADMITTED ]]; then
+      managed_response_idle && return 0
+    else
+      LC_ALL=C IFS= read -r -d '' -n 1 -t 1 -u "$MANAGED_READ_FD" extra || eof=$?
+      (( eof == 1 )) && return 0
+    fi
+  fi
+  fail_managed_phase "managed provider session did not confirm $1"
+}
+
+fail_managed_phase() {
+  local status=0
+  close_managed_pipes
+  wait_for_managed_exit || status=$?
+  MANAGED_PID=
+  if [[ -n ${LIFECYCLE_LOCK_FD:-} ]]; then
+    exec {LIFECYCLE_LOCK_FD}>&-
+    wait "$LIFECYCLE_LOCK_PID" || true
+  fi
+  if (( status == 0 )); then die "$1"; fi
+  exit "$status"
+}
+
+managed_response_idle() {
+  managed_pipe_is_current && ! IFS= read -r -t 0 -u "$MANAGED_READ_FD"
+}
+
+admit_managed_session() {
+  local helper intent workspace_mode=automatic terminal_in terminal_out
+  helper=$SCRIPT_DIR/oc-openai-session.py
+  verify_openai_helper "$helper"
+  [[ -z $CWD_ARG ]] || workspace_mode=explicit
+  intent=$(/usr/bin/python3 -I -c '
+import json, sys
+keys = ("instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "caller_cwd",
+        "lifecycle_dir", "sandbox", "worktree_repo", "worktree_branch")
+print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
+' "$ILABEL" "$CWD" "$PROVIDER" "$CLI_UI_MODE" "$workspace_mode" "$CALLER_PHYSICAL" \
+  "$STATE" "$SB" "$WT_REPO" "$WT_BRANCH")
+  trap retire_managed_supervisor EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'exit 141' PIPE
+  exec {terminal_in}<&0 {terminal_out}>&1
+  coproc OC_MANAGED_SESSION {
+    cd -- "$SCRIPT_DIR" || exit 2
+    exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
+      /usr/bin/python3 -IB "$helper" --admission \
+      3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
+  }
+  MANAGED_PID=$!
+  MANAGED_READ_FD=${OC_MANAGED_SESSION[0]}
+  MANAGED_WRITE_FD=${OC_MANAGED_SESSION[1]}
+  exec {terminal_in}<&- {terminal_out}>&-
+  managed_pipe_is_current || die "managed provider admission channel disappeared"
+  printf '%s\n' "$intent" >&"$MANAGED_WRITE_FD"
+  expect_managed_phase ADMITTED 300
+}
+
 # Host-owned metadata: directory and records are opened relative to a no-follow
 # directory fd, and never trusted if a symlink, hard link or unsafe mode is found.
 worktree_state() {  # create | read NAME | drop NAME | write NAME CWD REPO BRANCH
-  python3 -I -c '
+  /usr/bin/python3 -I -c '
 import os, re, secrets, stat, sys
 state, mode, *args = sys.argv[1:]
 def checked_dir(fd, private=False):
@@ -1148,25 +1282,31 @@ has_unlabelled_instance_resources() {
   return 1
 }
 
+legacy_pg_secret_name() {
+  [[ $1 =~ ^oc(-[a-z0-9-]+)?-pg-(password|passfile|hba)$ ]]
+}
+
 require_empty_installation() {
-  local managed_pods pods managed_volumes volumes secrets
+  local managed_pods pods managed_volumes volumes secrets name legacy_secret=0
   managed_pods=$(pm pod ls --filter label=oc.sandbox=1 --format '{{.Name}}') \
     || die "could not verify managed pod inventory"
   pods=$(pm pod ls --format '{{.Name}}') || die "could not verify installation pod inventory"
   managed_volumes=$(pm volume ls -q --filter label=oc.sandbox=1) || die "could not verify managed volume inventory"
   volumes=$(pm volume ls -q) || die "could not verify legacy volume inventory"
-  secrets=$(pm secret ls --format '{{.Name}}') || die "could not verify installation secret inventory"
+  secrets=$(secret_name_inventory) || die "could not verify installation secret inventory"
+  while IFS=' ' read -r _ name; do
+    if legacy_pg_secret_name "${name:1:-1}"; then legacy_secret=1; break; fi
+  done <<<"$secrets"
   # Named teardown can also remove these resources when they have no labels.
-  if [[ -n $managed_pods || -n $managed_volumes ]] ||
-      has_unlabelled_instance_resources "$pods" "$volumes" ||
-      grep -qxE 'oc(-[a-z0-9-]+)?-pg-(password|passfile|hba)' <<<"$secrets"; then
+  if [[ -n $managed_pods || -n $managed_volumes ]] || (( legacy_secret )) ||
+      has_unlabelled_instance_resources "$pods" "$volumes"; then
     die "legacy sandbox resources remain without an installation binding; recover the original data root before setup or teardown"
   fi
 }
 
 bind_installation() {
   local installed="$UNITS/oc-bridge.service" receipt="$INSTALL_DIR/binding" host_state current expected
-  shared_host_directory "$UNITS" 'systemd user' "$UNITS_SOURCE" >/dev/null || return 1
+  HOST_UNITS=$(shared_host_directory "$UNITS" 'systemd user' "$UNITS_SOURCE") || return 1
   shared_host_directory "$INSTALL_DIR" 'installation binding' "$UNITS_SOURCE/.oc-sandbox" >/dev/null || return 1
   host_state=$(shared_host_directory "$STATE" 'installation state') || return 1
   expected=$(printf '%s\n%s\n' "$host_state" "$HOST_BRIDGE_STAGE")
@@ -1196,28 +1336,289 @@ remove_pod() {
   pm pod exists "$1" || rc=$?
   (( rc == 1 ))
 }
-remove_instance_storage() {
-  local kind=$1 name=$2 rc=0
-  shift 2
-  pm "$kind" exists "$name" || rc=$?
-  case $rc in
-    1) return 0 ;;
-    0) ;;
+
+storage_instance() {  # expected oc.instance for a name the launcher creates
+  local instance suffix
+  case "$1:$2" in
+    "volume:$HOMEVOL") printf '%s\n' shared; return 0 ;;
+    volume:oc-chrome|volume:oc-pg|volume:oc-dind|volume:oc-dind-run|volume:oc-openai-home|\
+    secret:oc-pg-password|secret:oc-pg-passfile|secret:oc-pg-hba)
+      printf '%s\n' default; return 0 ;;
+  esac
+  case $1 in
+    volume) suffix='chrome|pg|dind|dind-run|openai-home' ;;
+    secret) suffix='pg-password|pg-passfile|pg-hba' ;;
     *) return 1 ;;
   esac
-  pm "$kind" rm "$@" "$name" >/dev/null || return 1
-  rc=0
-  pm "$kind" exists "$name" || rc=$?
-  (( rc == 1 ))
+  [[ $2 =~ ^oc-(.+)-($suffix)$ ]] || return 1
+  instance=${BASH_REMATCH[1]}
+  valid_instance "$instance" || return 1
+  printf '%s\n' "$instance"
+}
+
+volume_name_inventory() {
+  local names name
+  local -A seen=()
+  names=$(pm volume ls -q) || return 1
+  [[ -n $names ]] || return 0
+  while IFS= read -r name; do
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
+    [[ -z ${seen[$name]:-} ]] || return 1
+    seen[$name]=1
+  done <<<"$names"
+  printf '%s\n' "$names"
+}
+
+inspect_volume_metadata() {
+  # `volume ls` formats .Labels as text in Podman 6. The inspect field stays a map.
+  pm volume inspect --format '{{.Name}} {{if eq (index .Labels "oc.sandbox") "1"}}1{{else}}0{{end}} {{printf "%q" (index .Labels "oc.instance")}}' "$@"
+}
+
+volume_inventory() {
+  local names rows row name quoted='"([^"\\[:cntrl:]]|\\.)*"'
+  local -A pending=()
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    [[ -n $name ]] && pending[$name]=1
+  done <<<"$names"
+  rows=$(inspect_volume_metadata --all) || return 1
+  while IFS= read -r row; do
+    [[ -n $rows ]] || break
+    [[ $row =~ ^([A-Za-z0-9][A-Za-z0-9_.-]*)\ [01]\ $quoted$ ]] || return 1
+    name=${BASH_REMATCH[1]}
+    [[ ${pending[$name]:-} == 1 ]] || return 1
+    unset 'pending[$name]'
+  done <<<"$rows"
+  (( ${#pending[@]} == 0 )) || return 1
+  printf '%s' "$rows"
+}
+
+remove_global_volume() {
+  local target=$1 expected=$2 names name metadata found=0
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    if [[ $name == "$target" ]]; then
+      found=1
+    elif [[ $name == "$target"* ]]; then
+      # Podman also accepts unique name prefixes. Leave a possible fallback target alone.
+      return 1
+    fi
+  done <<<"$names"
+  (( found )) || return 1
+  metadata=$(inspect_volume_metadata -- "$target") || return 1
+  [[ $metadata == "$target 1 \"$expected\"" ]] || return 1
+  pm volume rm -- "$target" >/dev/null
+}
+
+remove_instance_volume() {
+  local target=$1 expected=$2 names name found=0
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    if [[ $name == "$target" ]]; then found=1; break; fi
+  done <<<"$names"
+  (( found )) || return 0
+  remove_global_volume "$target" "$expected" || return 1
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    [[ $name != "$target" ]] || return 1
+  done <<<"$names"
+}
+
+purge_global_volumes() {
+  local rows ordered name marker owner expected failed=0
+  local -a by_length=()
+  rows=$(volume_inventory) || { echo 'error: could not verify Podman volume inventory' >&2; return 1; }
+  while IFS=' ' read -r name marker owner; do
+    if expected=$(storage_instance volume "$name"); then
+      if [[ $marker == 1 && $owner == \""$expected"\" ]]; then
+        by_length+=("${#name} $name $expected")
+        continue
+      fi
+    elif [[ $marker != 1 ]]; then
+      continue
+    fi
+    echo "error: could not establish ownership of volume '$name'; kept" >&2
+    failed=1
+  done <<<"$rows"
+  # Remove longer owned names first, so oc-dind-run can be removed before oc-dind.
+  if (( ${#by_length[@]} )); then
+    ordered=$(printf '%s\n' "${by_length[@]}" | LC_ALL=C sort -k1,1nr) || {
+      echo 'error: could not order Podman volume inventory' >&2; return 1;
+    }
+    while IFS=' ' read -r _ name expected; do
+      if ! remove_global_volume "$name" "$expected"; then
+        echo "error: could not verify removal of volume '$name'" >&2
+        failed=1
+      fi
+    done <<<"$ordered"
+  fi
+  rows=$(volume_inventory) || { echo 'error: could not verify final Podman volume inventory' >&2; return 1; }
+  while IFS=' ' read -r name marker _; do
+    if [[ $marker == 1 ]] || storage_instance volume "$name" >/dev/null; then
+      echo "error: volume '$name' remains" >&2
+      failed=1
+    fi
+  done <<<"$rows"
+  (( failed == 0 ))
+}
+
+# Secret names can contain whitespace. Go-quote names and labels before parsing, and use only
+# full IDs (25 hex characters for Podman secrets). These queries never use --showsecret.
+secret_name_inventory() {
+  local rows row id name quoted='"([^"\\[:cntrl:]]|\\.)+"'
+  local -A ids=() names=()
+  rows=$(pm secret ls --format '{{.ID}} {{printf "%q" .Name}}') || return 1
+  [[ -n $rows ]] || return 0
+  while IFS= read -r row; do
+    [[ $row =~ ^([0-9a-f]{25})\ ($quoted)$ ]] || return 1
+    id=${BASH_REMATCH[1]} name=${BASH_REMATCH[2]}
+    [[ -z ${ids[$id]:-} && -z ${names[$name]:-} ]] || return 1
+    ids[$id]=1 names[$name]=1
+  done <<<"$rows"
+  printf '%s\n' "$rows"
+}
+
+secret_ownership() {  # checked ID and quoted name in, marker and quoted instance out
+  local id=$1 name=$2 row prefix="$1 $2 " quoted='"([^"\\[:cntrl:]]|\\.)*"'
+  row=$(pm secret inspect --format '{{.ID}} {{printf "%q" .Spec.Name}} {{if eq (index .Spec.Labels "oc.sandbox") "1"}}1{{else}}0{{end}} {{printf "%q" (index .Spec.Labels "oc.instance")}}' -- "$id") || return 1
+  [[ $row == "$prefix"* ]] || return 1
+  row=${row#"$prefix"}
+  [[ $row =~ ^[01]\ $quoted$ ]] || return 1
+  printf '%s\n' "$row"
+}
+
+secret_inventory() {
+  local rows id name ownership
+  rows=$(secret_name_inventory) || return 1
+  [[ -n $rows ]] || return 0
+  while IFS=' ' read -r id name; do
+    ownership=$(secret_ownership "$id" "$name") || return 1
+    printf '%s\t%s\t%s\n' "$id" "$name" "$ownership"
+  done <<<"$rows"
+}
+
+remove_global_secret() {
+  local id=$1 name=$2 expected=$3 rows current_id current_name ownership found=0
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r current_id current_name; do
+    if [[ $current_id == "$id" && $current_name == "$name" ]]; then
+      found=1
+    elif [[ $current_name == \""$id"\" ]]; then
+      # Podman can also interpret this argument as a name if the ID disappears.
+      return 1
+    fi
+  done <<<"$rows"
+  (( found )) || return 1
+  ownership=$(secret_ownership "$id" "$name") || return 1
+  [[ $ownership == "1 \"$expected\"" ]] || return 1
+  pm secret rm -- "$id" >/dev/null
+}
+
+remove_instance_secret() {
+  local target=$1 expected=$2 rows id name found_id="" found_name=""
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    if [[ $name == \""$target"\" ]]; then
+      found_id=$id found_name=$name
+      break
+    fi
+  done <<<"$rows"
+  [[ -n $found_id ]] || return 0
+  remove_global_secret "$found_id" "$found_name" "$expected" || return 1
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    [[ $id != "$found_id" && $name != "$found_name" ]] || return 1
+  done <<<"$rows"
+}
+
+purge_global_secrets() {
+  local rows id ownership name expected failed=0
+  rows=$(secret_inventory) || { echo 'error: could not verify Podman secret inventory' >&2; return 1; }
+  while IFS=$'\t' read -r id name ownership; do
+    if expected=$(storage_instance secret "${name:1:-1}"); then
+      if [[ $ownership == "1 \"$expected\"" ]]; then
+        if ! remove_global_secret "$id" "$name" "$expected"; then
+          echo "error: could not verify removal of secret $name" >&2
+          failed=1
+        fi
+        continue
+      fi
+    elif [[ $ownership != '1 '* ]] && ! legacy_pg_secret_name "${name:1:-1}"; then
+      continue
+    fi
+    echo "error: could not establish ownership of secret ID '$id'; kept" >&2
+    failed=1
+  done <<<"$rows"
+  rows=$(secret_inventory) || { echo 'error: could not verify final Podman secret inventory' >&2; return 1; }
+  while IFS=$'\t' read -r id name ownership; do
+    if [[ $ownership == '1 '* ]] || legacy_pg_secret_name "${name:1:-1}"; then
+      echo "error: secret ID '$id' remains" >&2
+      failed=1
+    fi
+  done <<<"$rows"
+  (( failed == 0 ))
+}
+bridge_unit_state() {
+  local unit=$1 phase=${2:-existing} helper
+  local fields=Id,LoadState,ActiveState,Job,FragmentPath,DropInPaths,Triggers,TriggeredBy,WantedBy,RequiredBy,UpheldBy
+  if [[ $unit == oc-bridge.service ]]; then
+    fields+=,Type,ExecStart,ExecStartPre,ExecStartPost,ExecStop,ExecStopPost,ExecReload,ExecCondition
+    fields+=,Environment,EnvironmentFiles,PassEnvironment,UnsetEnvironment
+  fi
+  helper=$(trusted_file "$SCRIPT_DIR/oc-bridge-unit.py") || return 1
+  sc show --all --property="$fields" "$unit" |
+    host_python "$helper" unit "$unit" "$HOST_UNITS" "$UNITS_SOURCE" "$BIN/oc-bridge" "$SB" \
+      "$HOST_BRIDGE_STAGE" "$BRIDGE_STAGE" "$phase"
 }
 stop_bridge() {
   local unit state
-  for unit in oc-bridge.path oc-bridge.service; do
-    if ! sc stop "$unit" >/dev/null 2>&1; then
-      state=$(sc show --property=ActiveState --value "$unit") || return 1
-      [[ $state == inactive || $state == failed ]] || return 1
-    fi
+  local -a loaded=()
+  for unit in oc-bridge.timer oc-bridge.path oc-bridge.service; do
+    state=$(bridge_unit_state "$unit") || return 1
+    if [[ $state == $'LoadState=loaded\n'* ]]; then loaded+=("$unit"); fi
   done
+  for unit in "${loaded[@]}"; do
+    sc stop "$unit" >/dev/null 2>&1 || true
+    state=$(bridge_unit_state "$unit") || return 1
+    [[ $state == *$'\nActiveState=inactive\nJob=' || $state == *$'\nActiveState=failed\nJob=' ]] || return 1
+  done
+}
+require_empty_bridge_stage() {
+  local staged
+  [[ -d $BRIDGE_STAGE ]] || return 0
+  staged=$(find "$BRIDGE_STAGE" -mindepth 1 -maxdepth 1 -printf x -quit) \
+    || die "could not inspect staged editor sessions"
+  [[ -z $staged ]] || die "staged editor sessions remain in $BRIDGE_STAGE; close editors or recover their files and retry"
+}
+verify_bridge_disarmed() {
+  local unit=$1 state enablement status=0 helper
+  state=$(bridge_unit_state "$unit" disarmed) || return 1
+  enablement=$(sc is-enabled "$unit" 2>/dev/null) || status=$?
+  case "$status:$enablement" in
+    1:disabled) ;;
+    4:not-found) [[ $state == $'LoadState=not-found\n'* && ! -e $UNITS/$unit ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  helper=$(trusted_file "$SCRIPT_DIR/oc-bridge-unit.py") || return 1
+  sc show --property=UnitPath | host_python "$helper" links "$unit"
+}
+disarm_bridge() {
+  local legacy timer
+  validate_host_state || die "refusing unsafe host bridge installation"
+  legacy=$(bridge_unit_state oc-bridge.path) || die "could not inspect the legacy host bridge"
+  timer=$(bridge_unit_state oc-bridge.timer) || die "could not inspect the host bridge timer"
+  stop_bridge || die "could not quiesce the installed host bridge"
+  if [[ -f $UNITS/oc-bridge.path || $legacy == $'LoadState=loaded\n'* ]]; then
+    require_empty_bridge_stage
+    sc disable oc-bridge.path >/dev/null || die "could not disable the legacy host bridge"
+  fi
+  if [[ -f $UNITS/oc-bridge.timer || -L $UNITS/default.target.wants/oc-bridge.timer ||
+        $timer == $'LoadState=loaded\n'* ]]; then
+    sc disable oc-bridge.timer >/dev/null || die "could not disarm the host bridge timer"
+  fi
+  verify_bridge_disarmed oc-bridge.timer && verify_bridge_disarmed oc-bridge.path &&
+    bridge_unit_state oc-bridge.service disarmed >/dev/null ||
+      die "host bridge activation remains enabled or could not be verified"
 }
 # The module is installed by semodule at its default priority (400). A lower-priority
 # module with the same name belongs to someone else and must not be removed.
@@ -1254,13 +1655,14 @@ if (( DELETE )); then
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
     if (( ALL )); then
-      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDVOL $DINDRUN $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
+      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
         purge_failed=0
-        for v in "$CHROMEVOL" "$PGVOL" "$DINDVOL" "$DINDRUN" "$OPENAI_HOMEVOL"; do
-          remove_instance_storage volume "$v" -f || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
+        # Remove longer owned names first, so oc-dind-run is removed before oc-dind.
+        for v in "$CHROMEVOL" "$PGVOL" "$DINDRUN" "$DINDVOL" "$OPENAI_HOMEVOL"; do
+          remove_instance_volume "$v" "$ILABEL" || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
         done
         for s in "$PGSECRET" "$PGPASSSECRET" "$PGHBASECRET"; do
-          remove_instance_storage secret "$s" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
+          remove_instance_secret "$s" "$ILABEL" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
         done
         (( purge_failed == 0 )) || die "instance storage cleanup incomplete; worktree selection retained"
         worktree_state drop "$ILABEL" || die "could not clear the worktree selection for '$ILABEL'"
@@ -1274,6 +1676,8 @@ if (( DELETE )); then
   if compgen -G "$STATE/opencode-update.*" >/dev/null; then
     die "unresolved OpenCode updater receipts in $STATE; inspect and clean the recorded container IDs before teardown"
   fi
+  disarm_bridge
+  require_empty_bridge_stage
   pods=$(instance_pods) || die "could not list instance pods; teardown stopped"
   while IFS= read -r pod; do
     [[ -n $pod ]] || continue
@@ -1283,18 +1687,11 @@ if (( DELETE )); then
   pods=$(instance_pods) || die "could not verify that all instance pods were removed"
   [[ -z $pods ]] || die "instance pods remain; teardown stopped"
   log "Removing host bridge"
-  stop_bridge || die "could not confirm the host bridge stopped"
-  sc disable oc-bridge.path >/dev/null 2>&1 || true
-  rm -f "$UNITS/oc-bridge.path" "$UNITS/oc-bridge.service" "$BIN/oc-bridge"
-  sc daemon-reload >/dev/null 2>&1 || true
+  rm -f -- "$UNITS/oc-bridge.path" "$UNITS/oc-bridge.timer" "$UNITS/oc-bridge.service" "$BIN/oc-bridge"
+  sc daemon-reload >/dev/null || die "could not reload the user service manager"
   if (( ALL )); then
     if ! confirm "Also delete ALL oc-sandbox volumes (OpenCode login, Chromium profiles, Postgres data, docker storage), images and build files?"; then
       echo "Skipped -a part."; exit 0
-    fi
-    if [[ -d $BRIDGE_STAGE ]]; then
-      staged=$(find "$BRIDGE_STAGE" -mindepth 1 -maxdepth 1 -type d -print -quit) \
-        || die "could not inspect staged editor sessions"
-      [[ -z $staged ]] || die "staged editor sessions remain in $BRIDGE_STAGE; close editors or recover their files and retry"
     fi
     log "Removing images, volumes, secrets, build files"
     # Only images this script built: drop our tag from them (not other tags you gave them), then
@@ -1305,16 +1702,12 @@ if (( DELETE )); then
       elif [[ -n $id ]]; then echo "note: kept image '$img' (${id:0:12}): not built by this oc-sandbox installation" >&2; fi
     done
     prune_images
-    mapfile -t vols < <({ pm volume ls -q --filter label=oc.sandbox=1; printf '%s\n' "$HOMEVOL" oc-chrome oc-pg; } | sort -u)
-    for v in "${vols[@]}"; do pm volume rm -f "$v" >/dev/null 2>&1 || true; done
-    # No matching secret (never used -p) is normal; failing to list them only warns, so the rest of
-    # the cleanup (SELinux module, state, .bridge) still runs.
-    if secrets=$(pm secret ls --format '{{.Name}}' 2>/dev/null); then
-      while read -r s; do
-        if [[ $s =~ ^oc(-[a-z0-9-]+)?-pg-(password|passfile|hba)$ ]]; then pm secret rm "$s" >/dev/null 2>&1 || true; fi
-      done <<<"$secrets"
-    else echo "warning: could not list Podman secrets; remove any oc-*-pg-password secrets by hand" >&2; fi
+    # Volumes and secrets hold logins and database passwords. Confirm each one is gone. If one may
+    # remain, finish the other steps but keep the state and binding: without the binding, a later
+    # run refuses to touch what was left, so the same command could not be retried.
     teardown_status=0
+    purge_global_volumes || teardown_status=1
+    purge_global_secrets || teardown_status=1
     remove_chromium_policy || teardown_status=1
     # We verified that the pods are gone and stopped the bridge path and service above.
     # GNU rm -r unlinks symlinks instead of traversing their targets.
@@ -1325,7 +1718,7 @@ if (( DELETE )); then
       rm -f "$INSTALL_DIR/binding"
     fi
     if (( teardown_status != 0 )); then
-      echo "Cleanup incomplete; state retained at $STATE. Fix the SELinux error and retry." >&2
+      echo "Cleanup incomplete; state retained at $STATE. Fix the errors above and run the same command again." >&2
       exit 1
     fi
   fi
@@ -1338,9 +1731,31 @@ BRIDGE_SRC=$(trusted_file "$SCRIPT_DIR/oc-bridge.py") || die "missing or unsafe 
 CODE_BIN=$(host_input editor "$CODE_BIN") || die "OC_CODE_BIN must be an absolute path outside the sandbox"
 BC_BIN=$(host_input editor "$BC_BIN") || die "OC_BCOMPARE_BIN must be an absolute path outside the sandbox"
 verify_bridge_stage
-OPENCODE_VERSION=${OC_OPENCODE_VERSION:-}
-if [[ -n $OPENCODE_VERSION && $OPENCODE_VERSION != keep && ! $OPENCODE_VERSION =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]]; then
-  die "OC_OPENCODE_VERSION must be keep or a version such as 2.3.0"
+OPENCODE_VERSION=${OC_OPENCODE_VERSION:-baked}
+OPENCODE_SHA256=${OC_OPENCODE_SHA256:-}
+OPENCODE_ARCHIVE_SHA256=${OC_OPENCODE_ARCHIVE_SHA256:-}
+if [[ $OPENCODE_VERSION == baked || $OPENCODE_VERSION == keep ]]; then
+  if [[ -n $OPENCODE_SHA256 || -n $OPENCODE_ARCHIVE_SHA256 ]]; then
+    die "OC_OPENCODE_SHA256 and OC_OPENCODE_ARCHIVE_SHA256 require an explicit OC_OPENCODE_VERSION release"
+  fi
+elif [[ $OPENCODE_VERSION =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([-+][A-Za-z0-9.-]+)?$ ]]; then
+  opencode_major=${OPENCODE_VERSION#v}
+  opencode_major=${opencode_major%%.*}
+  if (( 10#$opencode_major < 2 )); then
+    die "OC_OPENCODE_VERSION opt-in release updates require version 2.x or newer"
+  fi
+  if [[ ! $OPENCODE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+    die "OC_OPENCODE_SHA256 (64-char lowercase hex SHA-256 of the opencode binary) is required when opting into OC_OPENCODE_VERSION updates"
+  fi
+  if [[ -n $OPENCODE_ARCHIVE_SHA256 && ! $OPENCODE_ARCHIVE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+    die "OC_OPENCODE_ARCHIVE_SHA256 must be a 64-char lowercase hex SHA-256 digest"
+  fi
+else
+  die "OC_OPENCODE_VERSION must be baked, keep, or a 2.x version such as 2.3.0"
+fi
+IMAGE_MAX_AGE_DAYS=${OC_IMAGE_MAX_AGE_DAYS:-14}
+if [[ ! $IMAGE_MAX_AGE_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || (( IMAGE_MAX_AGE_DAYS < IMAGE_MAX_AGE_DAYS_MIN || IMAGE_MAX_AGE_DAYS > IMAGE_MAX_AGE_DAYS_MAX )); then
+  die "OC_IMAGE_MAX_AGE_DAYS must be an integer between $IMAGE_MAX_AGE_DAYS_MIN and $IMAGE_MAX_AGE_DAYS_MAX"
 fi
 CHROMIUM_MODE=${OC_CHROMIUM_MODE-wayland}
 case $CHROMIUM_MODE in
@@ -1356,6 +1771,8 @@ if [[ $CHROMIUM_MODE == wayland ]]; then
 fi
 "${H[@]}" test -x "$BC_BIN"   || echo "warning: $BC_BIN not found; 'bcompare' bridge will do nothing" >&2
 "${H[@]}" test -x "$CODE_BIN" || echo "warning: $CODE_BIN not found; 'code' bridge will do nothing" >&2
+
+if (( MANAGED_MODE && !NOLAUNCH )); then admit_managed_session; fi
 
 # ---- directories / config -----------------------------------------------------
 # Hold the shared lifecycle barrier through instance creation; teardown takes it exclusively.
@@ -1447,11 +1864,29 @@ for helper in oc-opencode-update.py oc-opencode-run.py; do
   atomic_host_file "$BUILD/$helper" 0644 < "$helper_path"
 done
 atomic_host_file "$BUILD/Containerfile.agent" 0644 <<'EOF'
-FROM ghcr.io/anomalyco/opencode:2.3.0
+FROM ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652
+ARG OHMYZSH_DIR=oh-my-zsh-pinned
 RUN apk add --no-cache nodejs npm git zsh vim tmux jq curl less ripgrep fd ncurses \
       build-base make perl xz python3 py3-pip postgresql17-client \
       bash tar unzip docker-cli docker-cli-compose
-COPY oh-my-zsh /opt/oh-my-zsh
+RUN curl -fsSL --proto =https --tlsv1.2 \
+      https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-1.14.0.tgz \
+      -o /tmp/chrome-devtools-mcp.tgz \
+ && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
+      'b0eec6626aa7be68d0d25f638aebf0d83c8fc62de70404c56f1bcd53c02b6a960e51713bf73e9f6e280ab836c9f3f8ec8bfe0e0373af1e51aaf379872f07a618' \
+      | sha512sum -c - \
+ && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
+      '6c2eb2bdfc4dd0ed762804fe08689b8dc217bb935a583e0237c9cc347cdecf8a' \
+      | sha256sum -c - \
+ && mkdir -p /opt/chrome-devtools-mcp \
+ && tar --no-same-owner --no-same-permissions -xzf /tmp/chrome-devtools-mcp.tgz \
+      --strip-components=1 -C /opt/chrome-devtools-mcp \
+ && rm -f /tmp/chrome-devtools-mcp.tgz \
+ && /usr/bin/python3 -I -c 'import json, pathlib, subprocess; p = json.loads(pathlib.Path("/opt/chrome-devtools-mcp/package.json").read_text()); assert p["version"] == "1.14.0" and p["bin"]["chrome-devtools-mcp"] == "./out/Default/gen/src/bin/chrome-devtools-mcp.js" and not p.get("dependencies") and not p.get("optionalDependencies"); major, minor = (int(x) for x in subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v").split(".")[:2]); assert (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major >= 23' \
+ && chmod 0755 /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js \
+ && ln -s /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js /usr/local/bin/chrome-devtools-mcp \
+ && /usr/local/bin/chrome-devtools-mcp --version
+COPY ${OHMYZSH_DIR} /opt/oh-my-zsh
 COPY zshrc /opt/zsh/.zshrc
 COPY gitconfig /etc/gitconfig
 COPY gitignore_global /etc/gitignore_global
@@ -1463,12 +1898,13 @@ ENTRYPOINT ["python3", "-I", "/usr/local/bin/oc-opencode-run"]
 RUN chmod +x /usr/local/bin/bridge-open \
  && ln -s bridge-open /usr/local/bin/code \
  && ln -s bridge-open /usr/local/bin/bcompare
-# PATH: self-updating OpenCode lives in the oc-home volume (/root/.opencode) and wins over the baked copy.
-# TAR_OPTIONS: the updater untars as root without CHOWN (we drop all caps), so skip ownership restore.
+# PATH: default execution uses only the digest-pinned baked OpenCode binary; verified opt-in updates
+# are loaded by oc-opencode-run via a kernel-sealed memfd.
+# TAR_OPTIONS: skip ownership restore when extracting without CHOWN.
 # OPENCODE_CONFIG: extra config (Chromium DevTools MCP) merged with your global and project configs.
 ENV OC_SANDBOX=1 ZDOTDIR=/opt/zsh LANG=en_US.UTF-8 TAR_OPTIONS=--no-same-owner \
     OPENCODE_CONFIG=/etc/opencode/oc-sandbox.json \
-    PATH=/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
 
 atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
@@ -1477,7 +1913,7 @@ atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
   "mcp": {
     "chrome-devtools": {
       "type": "local",
-      "command": ["npx", "-y", "chrome-devtools-mcp@latest",
+      "command": ["/usr/local/bin/chrome-devtools-mcp",
                   "--browserUrl", "http://127.0.0.1:9222"]
     }
   }
@@ -1485,7 +1921,7 @@ atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
 EOF
 
 atomic_host_file "$BUILD/Containerfile.chromium" 0644 <<'EOF'
-FROM registry.fedoraproject.org/fedora:latest
+FROM registry.fedoraproject.org/fedora:45@sha256:1bd80cd53c142fe07d25dac925494e02fa7aec33534ea30440e74f85014359a1
 RUN dnf install -y chromium curl && dnf clean all
 # Hide the "unsupported command-line flag: --no-sandbox" bar (the container is the sandbox here).
 # This policy only affects that warning; it does not turn the Chromium sandbox back on.
@@ -1564,27 +2000,198 @@ mv -f -- "$gitconfig_tmp" "$BUILD/gitconfig"
 if [[ -f $HOST_GITIGNORE ]]; then atomic_host_file "$BUILD/gitignore_global" 0644 < "$HOST_GITIGNORE"
 else atomic_host_file "$BUILD/gitignore_global" 0644 </dev/null; fi
 
-# oh-my-zsh: copy from the host if present (without .git), else clone
-if [[ ! -d $BUILD/oh-my-zsh ]]; then
-  log "Preparing oh-my-zsh"
-  if [[ -d $HOST_OHMYZSH ]]; then cp -a "$HOST_OHMYZSH" "$BUILD/oh-my-zsh"
-  else host_git clone -q --depth 1 https://github.com/ohmyzsh/ohmyzsh "$BUILD/oh-my-zsh"; fi
-  if [[ ! -d $BUILD/oh-my-zsh/custom/plugins/zsh-vi-mode ]]; then
-    trusted_path "$BUILD/oh-my-zsh/custom/plugins/zsh-vi-mode" >/dev/null || die "refusing sandbox-controlled plugin path"
-    host_git clone -q --depth 1 https://github.com/jeffreytse/zsh-vi-mode \
-      "$BUILD/oh-my-zsh/custom/plugins/zsh-vi-mode"
+omz_dir_private() {  # path mask_octal
+  local path=$1 mask=$2 owner mode
+  read -r owner mode < <(stat -c '%u %a' -- "$path" 2>/dev/null) || return 1
+  [[ $owner == "$(id -u)" && $mode =~ ^[0-7]{3,4}$ ]] || return 1
+  (( (8#$mode & 8#$mask) == 0 ))
+}
+
+omz_stage_paths_safe() {  # root require_plugin(0|1) require_private(0|1)
+  local root=$1 require_plugin=${2:-0} require_private=${3:-0} p
+  [[ -n $root && ! -L $root && -d $root ]] || return 1
+  if (( require_private )); then
+    omz_dir_private "$root" 7077 || return 1
   fi
-  find "$BUILD/oh-my-zsh" -name .git -prune -exec rm -rf {} +
+  for p in "$root/custom" "$root/custom/plugins"; do
+    if [[ -L $p ]]; then return 1; fi
+    if [[ -e $p ]]; then
+      [[ -d $p ]] || return 1
+      if (( require_private )); then
+        omz_dir_private "$p" 7022 || return 1
+      fi
+    fi
+  done
+  p="$root/custom/plugins/zsh-vi-mode"
+  if [[ -L $p ]]; then return 1; fi
+  if (( require_plugin )); then
+    [[ -d $p ]] || return 1
+  elif [[ -e $p && ! -d $p ]]; then
+    return 1
+  fi
+  if [[ -d $p ]] && (( require_private )); then
+    omz_dir_private "$p" 7022 || return 1
+  fi
+  return 0
+}
+
+clone_pinned_repo() {  # url commit dest
+  local url=$1 commit=$2 dest=$3 tmp resolved build_real dest_parent
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "invalid pinned commit SHA for $url"
+  [[ -n $dest && ! -L $dest ]] || die "refusing unsafe destination for $url"
+  build_real=$(/usr/bin/realpath -e -- "$BUILD") || die "missing build directory"
+  dest_parent=$(/usr/bin/realpath -e -- "$(dirname -- "$dest")") || die "missing destination parent for $url"
+  [[ $dest_parent == "$build_real" || $dest_parent == "$build_real/"* ]] \
+    || die "refusing destination outside private build directory for $url"
+  tmp=$(mktemp -d "$BUILD/.clone.XXXXXXXX") || die "failed to create staging directory for $url"
+  if ! (
+    host_git -c core.hooksPath=/dev/null init -q "$tmp" \
+    && host_git -C "$tmp" -c core.hooksPath=/dev/null -c protocol.file.allow=never \
+         fetch -q --no-tags --depth 1 "$url" "$commit" \
+    && host_git -C "$tmp" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+  ); then
+    rm -rf -- "$tmp"
+    die "failed to fetch pinned commit $commit from $url"
+  fi
+  resolved=$(host_git -C "$tmp" rev-parse --verify HEAD 2>/dev/null || true)
+  if [[ $resolved != "$commit" ]]; then
+    rm -rf -- "$tmp"
+    die "fetched commit '$resolved' did not match pinned '$commit' for $url"
+  fi
+  find "$tmp" -name .git -prune -exec rm -rf {} +
+  chmod 00700 "$tmp"
+  chmod -R go-w,a-s "$tmp"
+  dest_parent=$(/usr/bin/realpath -e -- "$(dirname -- "$dest")") || { rm -rf -- "$tmp"; die "missing destination parent for $url"; }
+  if [[ -L $dest ]] || { [[ $dest_parent != "$build_real" && $dest_parent != "$build_real/"* ]]; }; then
+    rm -rf -- "$tmp"
+    die "refusing changed or unsafe destination for $url"
+  fi
+  rm -rf -- "$dest"
+  mv -f -- "$tmp" "$dest"
+}
+
+# oh-my-zsh: separate pinned upstream checkout vs legacy host copy (with distinct receipts)
+if [[ -d $HOST_OHMYZSH ]]; then
+  omz_stage_paths_safe "$HOST_OHMYZSH" 0 0 \
+    || die "refusing linked or non-directory oh-my-zsh plugin path under $HOST_OHMYZSH"
+  OHMYZSH_BUILD_DIR=oh-my-zsh-host
+  OHMYZSH_RECEIPT=oh-my-zsh-host.receipt
+  host_zvm_source=host
+  host_zvm_commit=host
+  if [[ ! -d $HOST_OHMYZSH/custom/plugins/zsh-vi-mode ]]; then
+    host_zvm_source=upstream-pinned
+    host_zvm_commit=$ZSH_VI_MODE_COMMIT
+  fi
+  want_ohmyzsh_receipt=$(printf 'source=host-legacy\nlayout=physical-private-v2\nzsh_vi_mode_source=%s\nzsh_vi_mode_commit=%s\n' \
+    "$host_zvm_source" "$host_zvm_commit")
+  if ! omz_stage_paths_safe "$BUILD/$OHMYZSH_BUILD_DIR" 1 1 \
+     || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
+     || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
+    log "Preparing legacy host oh-my-zsh copy"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      mkdir -m 0700 "$stage_omz"
+      cp -a "$HOST_OHMYZSH/." "$stage_omz/"
+      if ! omz_stage_paths_safe "$stage_omz" 0 0; then
+        die "refusing linked or non-directory oh-my-zsh path in private stage"
+      fi
+      chmod 00700 "$stage_omz"
+      chmod -R go-w,a-s "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing broadened permissions on oh-my-zsh private stage"
+      fi
+      if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
+        mkdir -p "$stage_omz/custom/plugins"
+        chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+        if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+          die "refusing linked or broadened oh-my-zsh plugin path in private stage"
+        fi
+        clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      fi
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
+      fi
+      find "$stage_omz" -name .git -prune -exec rm -rf {} +
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
+    printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
+  fi
+else
+  OHMYZSH_BUILD_DIR=oh-my-zsh-pinned
+  OHMYZSH_RECEIPT=oh-my-zsh-pinned.receipt
+  want_ohmyzsh_receipt=$(printf 'source=upstream-pinned\nlayout=physical-private-v2\nohmyzsh_url=%s\nohmyzsh_commit=%s\nzsh_vi_mode_url=%s\nzsh_vi_mode_commit=%s\n' \
+    "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT")
+  if ! omz_stage_paths_safe "$BUILD/$OHMYZSH_BUILD_DIR" 1 1 \
+     || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
+     || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
+    log "Preparing pinned oh-my-zsh ($OHMYZSH_COMMIT)"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing linked or broadened oh-my-zsh path in pinned stage"
+      fi
+      mkdir -p "$stage_omz/custom/plugins"
+      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
+      fi
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
+    printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
+  fi
 fi
 
 # ---- images (rebuilt only when inputs change, or with -r) -------------------------
-ensure_image() {  # name containerfile hash role(agent|chromium)
-  local name=$1 file=$2 want=$3 role=$4 cur="" id="" hash="" new
-  cur=$(pm image inspect --format '{{.Id}} {{index .Labels "oc.hash"}}' "$name" 2>/dev/null || true)
-  read -r id hash <<<"$cur" || true
+check_image_age() {  # name built_epoch role
+  local name=$1 built_epoch=$2 role=$3 now_epoch age_secs age_days max_secs extra=""
+  now_epoch=$(date -u +%s)
+  if [[ $role == chromium ]]; then
+    extra=" (Chromium runs without its inner sandbox)"
+  fi
+  # Validate epoch digit width and bounds BEFORE any Bash arithmetic.
+  if [[ ! $built_epoch =~ ^[1-9][0-9]{8,10}$ ]]; then
+    echo "warning: image '$name' has a missing or invalid build timestamp; run 'oc-sandbox -r' to rebuild$extra" >&2
+    return 0
+  fi
+  if (( built_epoch < IMAGE_EPOCH_MIN || built_epoch > now_epoch )); then
+    echo "warning: image '$name' has an out-of-range or future build timestamp ($built_epoch); run 'oc-sandbox -r' to rebuild$extra" >&2
+    return 0
+  fi
+  age_secs=$(( now_epoch - built_epoch ))
+  max_secs=$(( IMAGE_MAX_AGE_DAYS * 86400 ))
+  if (( age_secs >= max_secs )); then
+    age_days=$(( age_secs / 86400 ))
+    echo "warning: image '$name' is ${age_days} days old (threshold: ${IMAGE_MAX_AGE_DAYS} days); run 'oc-sandbox -r' to rebuild with fresh security updates$extra" >&2
+  fi
+}
+
+ensure_image() {  # name containerfile hash role(agent|chromium|relay) [extra build args...]
+  local name=$1 file=$2 want=$3 role=$4 cur="" id="" hash="" built_epoch="" new built_at now_epoch
+  shift 4
+  cur=$(pm image inspect --format '{{.Id}} {{index .Labels "oc.hash"}} {{index .Labels "oc.built_epoch"}}' "$name" 2>/dev/null || true)
+  read -r id hash built_epoch <<<"$cur" || true
   if (( REBUILD )) || [[ $hash != "$want" ]] || ! owned_image "$id"; then
     log "Building $name"
-    pm build "${PULL[@]}" --label "$OWNER_LABEL=$role" --label "oc.hash=$want" -t "$name" \
+    now_epoch=$(date -u +%s)
+    built_at=$(date -u -d "@$now_epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+    pm build "${PULL[@]}" "$@" --label "$OWNER_LABEL=$role" --label "oc.hash=$want" \
+       --label "oc.built_epoch=$now_epoch" --label "oc.built_at=$built_at" -t "$name" \
        -f "$BUILD/$file" "$BUILD"
     new=$(pm image inspect --format '{{.Id}}' "$name")
     # The build moved the tag to the new image and left the previous one untagged. prune_images
@@ -1598,12 +2205,13 @@ ensure_image() {  # name containerfile hash role(agent|chromium)
     prune_images   # a previous build still used by a container (e.g. a running agent) stays for later
   else
     echo "image $name up to date"
+    check_image_age "$name" "$built_epoch" "$role"
   fi
 }
-agent_hash=$(cd "$BUILD" && cat Containerfile.agent zshrc gitconfig gitignore_global bridge-open opencode-sandbox.json oc-opencode-update.py oc-opencode-run.py | sha256sum | cut -d' ' -f1)
+agent_hash=$(cd "$BUILD" && cat Containerfile.agent "$OHMYZSH_RECEIPT" zshrc gitconfig gitignore_global bridge-open opencode-sandbox.json oc-opencode-update.py oc-opencode-run.py | sha256sum | cut -d' ' -f1)
 chrome_hash=$(cd "$BUILD" && sha256sum Containerfile.chromium | cut -d' ' -f1)
 PULL=(); (( REBUILD )) && PULL=(--pull=always)
-ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent
+ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR"
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
   atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'
@@ -1621,25 +2229,34 @@ init_bridge_spool \
   || { echo "could not prepare $SB/.bridge (see above)" >&2; exit 1; }
 relabel_shared || { echo "could not relabel $SB for the agents (see above)" >&2; exit 1; }
 
-# ---- OpenCode self-update -----------------------------------------------------
-# An offline reader hashes the current binary, the networked updater sees no
-# mounts, and an offline writer promotes only a complete candidate. The host-side
-# supervisor verifies each CID-receipted container is gone before the next phase.
+# ---- OpenCode binary selection / verified opt-in update -----------------------
+# Default mode (`baked`) runs only the digest-pinned image-baked binary with no
+# network updater. Explicit compatibility mode (`keep`) skips updates and allows
+# an existing binary in oc-home. Verified opt-in updates require both
+# OC_OPENCODE_VERSION and OC_OPENCODE_SHA256; the offline promoter and the
+# launch wrapper independently verify the expected SHA-256.
+OPENCODE_RUN_ENV=()
 if (( MANAGED_MODE )); then
   : # managed provider mode uses an isolated home volume and baked-in pinned OpenCode binary
+elif [[ $OPENCODE_VERSION == baked ]]; then
+  echo "OpenCode: using baked-in image binary (default)"
 elif [[ $OPENCODE_VERSION == keep ]]; then
-  echo "OpenCode: keeping the installed version (OC_OPENCODE_VERSION=keep)"
+  echo "OpenCode: keeping existing volume binary if present (OC_OPENCODE_VERSION=keep, unverified compatibility mode)"
+  OPENCODE_RUN_ENV=(-e OC_OPENCODE_USE_VOLUME=1)
 else
-  log "Checking OpenCode for updates"
+  log "Verifying opt-in OpenCode release ($OPENCODE_VERSION)"
   supervisor=$(trusted_file "$SCRIPT_DIR/oc-opencode-supervisor.py") || die "missing or unsafe oc-opencode-supervisor.py"
   update_rc=0
-  python3 -I "$supervisor" "$STATE" "$LEVEL" "$HOMEVOL" \
-    "$AGENT_IMG" "$AGENT_MEM" "$OPENCODE_VERSION" "${H[@]}" </dev/null || update_rc=$?
-  if (( update_rc != 0 )); then
+  OC_OPENCODE_ARCHIVE_SHA256=$OPENCODE_ARCHIVE_SHA256 \
+    /usr/bin/python3 -I "$supervisor" "$STATE" "$LEVEL" "$HOMEVOL" \
+      "$AGENT_IMG" "$AGENT_MEM" "$OPENCODE_VERSION" "$OPENCODE_SHA256" "${H[@]}" </dev/null || update_rc=$?
+  if (( update_rc == 0 )); then
+    OPENCODE_RUN_ENV=(-e "OC_OPENCODE_EXPECTED_SHA256=$OPENCODE_SHA256")
+  else
     if compgen -G "$STATE/opencode-update.*" >/dev/null; then
       die "OpenCode updater cleanup is uncertain; inspect receipts in $STATE before retrying"
     fi
-    echo "warning: OpenCode update failed (offline?); keeping the existing copy or baked-in fallback" >&2
+    echo "warning: OpenCode update failed (offline or digest mismatch); falling back to baked-in image binary" >&2
   fi
 fi
 
@@ -1648,30 +2265,49 @@ fi
 # agent-writable tree by name and never hands one to VS Code / Beyond Compare: it copies the requested
 # files with descriptor-relative no-follow opens into a host-owned staging directory, opens the copy,
 # and writes saved edits back the same way. See the header of oc-bridge.py. Shared by all instances.
-"${H[@]}" python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
+# The bridge runs under the host's system Python, so check that interpreter.
+host_python -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
   || echo "warning: the host bridge needs python3 >= 3.11 on the host; 'code'/'bcompare' will do nothing" >&2
-atomic_host_file "$BIN/oc-bridge" 0755 < "$BRIDGE_SRC"
-{
-  # Keep batches bounded without allowing a backlog to put the watcher in a failed state.
-  printf '[Unit]\nDescription=Restricted host bridge for the OpenCode sandbox\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\nExecStartPre=/usr/bin/sleep 1\n'
+bridge_service_file() {
+  # The separate timer paces the bounded request batches.
+  printf '[Unit]\nDescription=Restricted host bridge for the OpenCode sandbox\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\n'
   unit_env OC_SB "$SB"; unit_env OC_BRIDGE_STAGE "$HOST_BRIDGE_STAGE"
   unit_env OC_BRIDGE_SELINUX_LEVEL "$LEVEL"
   unit_env OC_CODE_BIN "$CODE_BIN"; unit_env OC_BCOMPARE_BIN "$BC_BIN"
   printf 'ExecStart=%%h/.local/bin/oc-bridge\n'
-} | atomic_host_file "$UNITS/oc-bridge.service" 0644
-atomic_host_file "$UNITS/oc-bridge.path" 0644 <<'EOF'
+}
+bridge_timer_file() {
+  cat <<'EOF'
 [Unit]
-Description=Watch the OpenCode sandbox bridge queue
-[Path]
-DirectoryNotEmpty=%h/opencode-sandbox/.bridge/requests
-TriggerLimitIntervalSec=0
+Description=Poll the OpenCode sandbox bridge queue
+[Timer]
+OnActiveSec=2s
+OnUnitInactiveSec=2s
+AccuracySec=100ms
 Unit=oc-bridge.service
 [Install]
 WantedBy=default.target
 EOF
-sc daemon-reload
-sc reset-failed oc-bridge.path oc-bridge.service >/dev/null 2>&1 || true
-sc enable --now oc-bridge.path >/dev/null 2>&1 || sc start oc-bridge.path
+}
+install_bridge() (
+  draft=$(mktemp -d "$BUILD/bridge.XXXXXXXX") || exit 1
+  trap 'rm -f -- "$draft/runner" "$draft/service" "$draft/timer"; rmdir -- "$draft"' EXIT
+  cat "$BRIDGE_SRC" > "$draft/runner" || exit 1
+  bridge_service_file > "$draft/service" || exit 1
+  bridge_timer_file > "$draft/timer" || exit 1
+  disarm_bridge
+  rm -f -- "$UNITS/oc-bridge.path" || exit 1
+  atomic_host_file "$BIN/oc-bridge" 0755 < "$draft/runner" || exit 1
+  atomic_host_file "$UNITS/oc-bridge.service" 0644 < "$draft/service" || exit 1
+  atomic_host_file "$UNITS/oc-bridge.timer" 0644 < "$draft/timer" || exit 1
+  sc daemon-reload || exit 1
+  bridge_unit_state oc-bridge.service replacement >/dev/null || exit 1
+  bridge_unit_state oc-bridge.timer replacement >/dev/null || exit 1
+  verify_bridge_disarmed oc-bridge.timer && verify_bridge_disarmed oc-bridge.path || exit 1
+  sc reset-failed oc-bridge.timer oc-bridge.service >/dev/null 2>&1 || true
+  sc enable --now oc-bridge.timer >/dev/null
+)
+install_bridge || die "could not install the host bridge"
 
 # ---- SELinux policy: dedicated type so ONLY the Chromium containers may use the Wayland socket ----
 TPL=/usr/share/udica/templates
@@ -1774,7 +2410,7 @@ fi
 pg_sig() {
   local key=$STATE/pg-sig.key fd old_umask tmp
   (umask 077; mkdir -p "$STATE")
-  python3 -I -c 'import os, sys
+  /usr/bin/python3 -I -c 'import os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 s = os.fstat(fd)
 if s.st_uid != os.geteuid() or s.st_mode & 0o022: sys.exit("unsafe Postgres state directory")' "$STATE" || return 1
@@ -1786,7 +2422,7 @@ if s.st_uid != os.geteuid() or s.st_mode & 0o022: sys.exit("unsafe Postgres stat
   flock "$fd" || { exec {fd}>&-; return 1; }
   if [[ ! -s $key ]]; then
     tmp=$(mktemp "$STATE/.pg-sig.XXXXXXXX") || { exec {fd}>&-; return 1; }
-    if ! python3 -I -c 'import secrets; print(secrets.token_hex(32), end="")' > "$tmp" \
+    if ! /usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(32), end="")' > "$tmp" \
       || ! mv -f -- "$tmp" "$key"; then
       rm -f -- "$tmp"; exec {fd}>&-; return 1
     fi
@@ -1803,15 +2439,62 @@ pgpass_field() {
   field=${field//\\/\\\\}; field=${field//:/\\:}
   printf '%s' "$field"
 }
+pg_secret_replace_flag() {
+  local target=$1 rows=$2 id name ownership
+  while IFS=' ' read -r id name; do
+    [[ $name == \""$target"\" ]] || continue
+    if ! ownership=$(secret_ownership "$id" "$name") || [[ $ownership != "1 \"$ILABEL\"" ]]; then
+      echo "Could not establish ownership of Podman secret '$target'; kept. See the Uninstall guide for recovery." >&2
+      return 1
+    fi
+    printf '%s\n' --replace
+    return 0
+  done <<<"$rows"
+  return 0
+}
+preflight_pg_secrets() {
+  local rows target
+  rows=$(secret_name_inventory) || { echo 'Could not verify Podman secret inventory.' >&2; return 1; }
+  for target in "$@"; do
+    pg_secret_replace_flag "$target" "$rows" >/dev/null || return 1
+  done
+}
+create_pg_secret() {
+  local target=$1 rows replace
+  local -a options=(--label oc.sandbox=1 --label "oc.instance=$ILABEL")
+  rows=$(secret_name_inventory </dev/null) || { echo 'Could not verify Podman secret inventory.' >&2; return 1; }
+  replace=$(pg_secret_replace_flag "$target" "$rows" </dev/null) || return 1
+  [[ -z $replace ]] || options+=("$replace")
+  pm secret create "${options[@]}" -- "$target" - >/dev/null
+}
 create_pg_auth_secrets() {
   printf '%s\n' 'local all all trust' 'host all all 0.0.0.0/0 scram-sha-256' 'host all all ::/0 scram-sha-256' |
-    pm secret create --replace "$PGHBASECRET" - >/dev/null || return 1
+    create_pg_secret "$PGHBASECRET" || return 1
   { printf '127.0.0.1:5432:'; pgpass_field "$PG_DB"; printf ':'; pgpass_field "$PG_USER"; printf ':'; pgpass_field "$PG_PASSWORD"; printf '\n'; } |
-    pm secret create --replace "$PGPASSSECRET" - >/dev/null || return 1
+    create_pg_secret "$PGPASSSECRET" || return 1
+}
+postgres_container_metadata() {
+  local metadata rc=0
+  pm container exists -- "$PGC" >/dev/null 2>&1 || rc=$?
+  case $rc in
+    0) ;;
+    1) printf '%s\n' 'none:'; return 0 ;;
+    *) echo "Could not determine whether Postgres container '$PGC' exists." >&2; return 1 ;;
+  esac
+  # Read state and configuration together. Inspection failure is not a legacy label.
+  if metadata=$(pm container inspect --format '{{.State.Status}}:{{index .Config.Labels "oc.pg"}}' -- "$PGC" 2>/dev/null) &&
+      [[ $metadata == *:* && $metadata != *$'\n'* && $metadata != *$'\r'* ]]; then
+    case ${metadata%%:*} in
+      running|exited|stopped|paused|created|configured|initialized) printf '%s\n' "$metadata"; return 0 ;;
+    esac
+  fi
+  echo "Could not verify Postgres container '$PGC' state and settings." >&2
+  return 1
 }
 ensure_postgres() {
-  local pg_state pg_cfg want_cfg sig legacy vsig init_hash ok=0 p init
+  local pg_metadata pg_state pg_cfg want_cfg sig legacy vsig init_hash ok=0 p init volume_rc=0
   local pgargs=() init_fields=()
+  local -a required_secrets=("$PGHBASECRET" "$PGPASSSECRET")
   init=$(host_input postgres-init "$PG_INIT") || die "could not inspect the host Postgres init directory"
   mapfile -t init_fields <<<"$init"
   init_hash=${init_fields[1]:-}
@@ -1823,8 +2506,14 @@ ensure_postgres() {
   # Postgres only reads user/password/db/init scripts when the data volume is first created, so the
   # volume remembers the settings it was created with; a mismatch is refused instead of silently ignored.
   sig=k1:$(pg_sig "$init_hash")
-  if pm volume exists "$PGVOL" 2>/dev/null; then
-    vsig=$(pm volume inspect "$PGVOL" --format '{{index .Labels "oc.pgcfg"}}' 2>/dev/null || true)
+  pm volume exists -- "$PGVOL" >/dev/null 2>&1 || volume_rc=$?
+  (( volume_rc == 0 || volume_rc == 1 )) || {
+    echo "Could not determine whether Postgres volume '$PGVOL' exists." >&2; return 1;
+  }
+  if (( volume_rc == 0 )); then
+    vsig=$(pm volume inspect "$PGVOL" --format '{{index .Labels "oc.pgcfg"}}' 2>/dev/null) || {
+      echo "Could not verify Postgres volume '$PGVOL' settings." >&2; return 1;
+    }
     # volumes made by earlier versions carry an unkeyed hash: still accepted, with a notice
     legacy=$(printf '%s|%s|%s|%s' "$PG_USER" "$PG_PASSWORD" "$PG_DB" "$init_hash" | sha256sum | cut -c1-16)
     if [[ $vsig == "$legacy" ]]; then
@@ -1842,16 +2531,20 @@ ensure_postgres() {
       echo "    ${0##*/} -i $ILABEL -d && podman volume rm $PGVOL     # then rerun with -p" >&2
       exit 1
     fi
-  else
-    pm volume create --label oc.sandbox=1 --label "oc.instance=$ILABEL" --label "oc.pgcfg=$sig" "$PGVOL" >/dev/null
   fi
 
   want_cfg="v3:scram:$sig:$PG_IMAGE"
-  pg_state=$(cstate "$PGC")
-  pg_cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null || true)
+  pg_metadata=$(postgres_container_metadata) || return 1
+  pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
+  # A fresh server needs all three secrets. A matching running server only refreshes auth files.
+  if [[ $pg_state != running || $pg_cfg != "$want_cfg" ]]; then required_secrets+=("$PGSECRET"); fi
+  preflight_pg_secrets "${required_secrets[@]}" || return 1
+  if (( volume_rc == 1 )); then
+    pm volume create --label oc.sandbox=1 --label "oc.instance=$ILABEL" --label "oc.pgcfg=$sig" "$PGVOL" >/dev/null || return 1
+  fi
   if [[ $pg_state != none && $pg_cfg != "$want_cfg" ]]; then
     log "Postgres container settings changed; recreating it (data volume $PGVOL is kept)"
-    pm rm -f "$PGC" >/dev/null; pg_state=none
+    pm rm -f "$PGC" >/dev/null || return 1; pg_state=none
   fi
   # A stopped container is recreated so every start receives fresh, script-owned
   # secrets. PostgreSQL reads hba_file at process start, before any TCP listener.
@@ -1865,7 +2558,7 @@ ensure_postgres() {
       log "Creating Postgres in pod '$POD' (image $PG_IMAGE, volume $PGVOL)"
       # The password goes over stdin into a Podman secret and is mounted as a file: it never appears
       # in any argv, in the container's environment, or in 'podman inspect'.
-      printf '%s' "$PG_PASSWORD" | pm secret create --replace "$PGSECRET" - >/dev/null
+      printf '%s' "$PG_PASSWORD" | create_pg_secret "$PGSECRET" || return 1
       pm run -d --name "$PGC" --pod "$POD" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
@@ -1976,9 +2669,9 @@ ensure_dind() {
 
 # Stop a legacy Postgres before any pod publishing/recreation can expose it. The
 # versioned label is set only on containers created with the enforced SCRAM HBA.
-if (( PG )) && [[ $(cstate "$PGC") == running ]]; then
-  pg_old_cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null || true)
-  if [[ $pg_old_cfg != v3:scram:* ]]; then
+if (( PG )); then
+  pg_metadata=$(postgres_container_metadata) || exit 1
+  if [[ $pg_metadata == running:* && $pg_metadata != running:v3:scram:* ]]; then
     log "Stopping legacy Postgres before enabling authenticated host access"
     pm stop -t 5 "$PGC" >/dev/null || die "could not stop legacy Postgres; refusing to publish ports"
   fi
@@ -1997,8 +2690,11 @@ pod_exists() {
 }
 # The stored label is not proof of actual bindings. Refuse malformed, hidden,
 # non-loopback or mismatched mappings before reusing or recreating an existing pod.
+# The caller's directory can be inside the sandbox, so run isolated: without -I, Python
+# would import json and re from that directory before the standard library. PATH is the
+# caller's too, so name the system interpreter by absolute path.
 validate_existing_ports() {
-  python3 -c '
+  /usr/bin/python3 -I -c '
 import json, re, sys
 try:
     bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
@@ -2066,25 +2762,47 @@ if [[ -n $recreate ]]; then
     exit 1
   fi
   # keep the sidecars this instance had (their data lives in volumes)
-  if [[ $(cstate "$PGC") != none ]] && (( !PG )); then PG=1; load_pg_config; fi
+  if (( !PG )); then
+    pg_exists_rc=0
+    pm container exists -- "$PGC" || pg_exists_rc=$?
+    case $pg_exists_rc in
+      0) PG=1; load_pg_config ;;
+      1) ;;
+      *) die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
+    esac
+  fi
+  if (( PG )); then
+    preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" ||
+      die "refusing to recreate pod '$POD' without verified Postgres secrets"
+  fi
   [[ $(cstate "$DINDC") != none ]] && DIND=1
   log "Recreating pod '$POD' ($recreate)"
   pm pod rm -f "$POD" >/dev/null
 fi
+prepared_pod_id=
 if ! pod_exists; then
   log "Creating pod '$POD'${PORTS[*]:+ (ports: $(ports_label))}"
   podargs=()
   for p in "${PORTS[@]}"; do podargs+=(-p "127.0.0.1:$p"); done
-  pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+  prepared_pod_id=$(pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
     --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
     --network pasta:--host-lo-to-ns-lo --sysctl net.ipv4.ip_unprivileged_port_start=0 \
-    "${podargs[@]}" >/dev/null
+    "${podargs[@]}")
+elif (( MANAGED_MODE && !NOLAUNCH )); then
+  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || die "could not verify prepared pod '$POD'"
+fi
+if (( MANAGED_MODE && !NOLAUNCH )); then
+  [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete pod ID"
 fi
 
 # ---- Chromium ---------------------------------------------------------------------------------------
 want_id=$(pm image inspect --format '{{.Id}}' "$CHROME_IMG")
 have_id=$(pm container inspect --format '{{.Image}}' "$CHROME" 2>/dev/null || true)
 have_cfg=$(pm container inspect --format '{{index .Config.Labels "oc.cfg"}}' "$CHROME" 2>/dev/null || true)
+if (( MANAGED_MODE && !NOLAUNCH )) && [[ -n $have_id ]]; then
+  [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
+    die "Chromium does not belong to the prepared pod '$POD'"
+fi
 # Security keys: pass only FIDO hidraw nodes to desktop Chromium when enabled.
 display_args=()
 browser_mode=(--headless)
@@ -2192,22 +2910,29 @@ if (( MANAGED_MODE )); then
   if (( agent_pg )); then pg_secret_arg=$PGPASSSECRET pg_container_arg=$PGC; fi
   relay_image_id=$(pm image inspect --format '{{.Id}}' "$RELAY_IMG") || die "missing relay image '$RELAY_IMG'"
   agent_image_id=$(pm image inspect --format '{{.Id}}' "$AGENT_IMG") || die "missing agent image '$AGENT_IMG'"
-  session_helper=$SCRIPT_DIR/oc-openai-session.py
-  verify_openai_helper "$session_helper"
+  [[ $(pm pod inspect --format '{{.Id}}' "$POD") == "$prepared_pod_id" ]] ||
+    die "prepared pod '$POD' changed during setup"
+  [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
+    die "Chromium does not belong to the prepared pod '$POD'"
   session_spec=$(/usr/bin/python3 -I -c '
 import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",
         "provider_filter", "cli_ui_mode")
-print(json.dumps(dict(zip(keys, sys.argv[1:]))))
-' "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
+print(json.dumps({"spec": dict(zip(keys, sys.argv[3:], strict=True)), "pod_id": sys.argv[1],
+                  "lifecycle_pid": int(sys.argv[2])}))
+' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" \
+  "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
   "$LEVEL" "$SB" "$CWD" "$OPENAI_HOMEVOL" "$CHROME" "$pg_container_arg" "$pg_secret_arg" "$dind_container_arg" "$dind_run_arg" \
   "$PROVIDER" "$CLI_UI_MODE")
+  managed_response_idle || fail_managed_phase "managed provider sent an unexpected preparation response"
+  printf '%s\n' "$session_spec" >&"$MANAGED_WRITE_FD"
+  expect_managed_phase CREATED 150
   release_lifecycle_lock
-  cd -- "$SCRIPT_DIR"
-  log "Launching managed OpenCode (instance '$ILABEL') in /sandbox/$CWD"
-  exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
-    /usr/bin/python3 -IB "$session_helper" 3<<<"$session_spec"
+  managed_status=0
+  wait "$MANAGED_PID" || managed_status=$?
+  MANAGED_PID=
+  exit "$managed_status"
 fi
 if any_relay_running "$POD"; then
   release_lifecycle_lock
@@ -2226,7 +2951,7 @@ fi
 agent_pg=0
 if agent_pg_passfile; then agent_pg=1; fi
 pm rm -f "$AGENT" >/dev/null 2>&1 || true
-envargs=(-e "OC_INSTANCE=$ILABEL")
+envargs=(-e "OC_INSTANCE=$ILABEL" "${OPENCODE_RUN_ENV[@]}")
 for v in "${FWD_ENV[@]}"; do [[ -n ${!v:-} ]] && envargs+=(-e "$v"); done
 if (( agent_pg )); then
   envargs+=(--secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 -e PGPASSFILE=/run/secrets/oc-pgpass)

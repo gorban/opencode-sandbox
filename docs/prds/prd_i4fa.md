@@ -83,6 +83,23 @@ configuration and policy. One provider can reach this milestone while the others
   canceled change leaves the binding intact, an approved switch fences in-flight writes
   on the previous route, and `A → B → A` rejects a replay of the original A epoch.
 
+### Standing approval for named subscription profiles
+
+- [x] Implemented and tested the host-only [approval transaction](../../oc_providers/standing_approval.py)
+  against overlapping writers, stale configuration and authority evidence, foreground loss, and
+  publication durability. The inactive helper and its 19 scratch filesystem tests were
+  reviewed at `72e542d25f8633df0db85e24a5f45bfe3278903f` on `codex/named-standing-approval`.
+- [ ] Before launch wiring, add attended revocation under the approval writer lock and
+  verify durable receipt removal or invalidation. Define the recovery path for a cancelled
+  decision reported as published. Block launch and resolve the published approval before
+  retrying or accepting later use of that receipt.
+- [ ] Before exposing configuration writes, validate config bytes before publication and
+  test refusal of invalid TOML. Reconcile stale preparation files under the writer lock.
+  Remove only files with verified ownership and identity, and retain ambiguous files for inspection.
+- [ ] After G1 and placement qualification, wire the transaction into trusted configuration and
+  the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
+  policy under the existing fences, then test admission and cancellation through the public launcher.
+
 ### Provider qualification before live dispatch
 
 - OpenAI shell acceptance uses the normal public launch and reads the operator's

@@ -946,6 +946,7 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         script_copy.chmod(0o755)
         for sibling in (
             "oc-bridge.py",
+            "oc-bridge-unit.py",
             "oc-opencode-run.py",
             "oc-opencode-supervisor.py",
             "oc-opencode-update.py",
@@ -961,10 +962,33 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         helper.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
-            "raw = os.read(3, 65536).decode('utf-8')\n"
             f"out = {str(capture_file)!r}\n"
+            "if sys.argv[1:] == ['--admission']:\n"
+            "    with os.fdopen(3, 'rb', buffering=0) as rd, os.fdopen(4, 'wb', buffering=0) as wr:\n"
+            "        intent_line = b''\n"
+            "        while not intent_line.endswith(b'\\n'):\n"
+            "            chunk = rd.read(1)\n"
+            "            if not chunk:\n"
+            "                break\n"
+            "            intent_line += chunk\n"
+            "        intent = json.loads(intent_line.decode('utf-8'))\n"
+            "        wr.write(b'ADMITTED\\n')\n"
+            "        place_line = b''\n"
+            "        while not place_line.endswith(b'\\n'):\n"
+            "            chunk = rd.read(1)\n"
+            "            if not chunk:\n"
+            "                break\n"
+            "            place_line += chunk\n"
+            "        if not place_line:\n"
+        "            raise SystemExit(1)\n"
+        "        placement = json.loads(place_line.decode('utf-8'))\n"
+            "        wr.write(b'CREATED\\n')\n"
+            "    payload = {'intent': intent, 'spec': placement['spec'], 'env': dict(os.environ)}\n"
+            "else:\n"
+            "    raw = os.read(3, 65536).decode('utf-8')\n"
+            "    payload = {'spec': json.loads(raw), 'env': dict(os.environ)}\n"
             "with open(out, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump({'spec': json.loads(raw), 'env': dict(os.environ)}, fh)\n"
+            "    json.dump(payload, fh)\n"
             "raise SystemExit(0)\n",
             encoding="utf-8",
         )
@@ -973,10 +997,17 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         stub_dir = self.root / "stubs"
         stub_dir.mkdir(mode=0o700)
         podman_log = self.root / "podman.log"
-        for tool in ("systemctl", "fake-editor"):
-            p = stub_dir / tool
-            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            p.chmod(0o755)
+        bridge_log = self.root / "bridge.log"
+        sc_stub = stub_dir / "systemctl"
+        sc_stub.write_text(
+            f"#!/bin/sh\nOC_TEST_BRIDGE_LOG={str(bridge_log)!r} "
+            f"exec /usr/bin/bash {str(REPO_ROOT / 'tests' / 'bridge-manager-fixture.sh')!r} \"$@\"\n",
+            encoding="utf-8",
+        )
+        sc_stub.chmod(0o755)
+        fake_editor = stub_dir / "fake-editor"
+        fake_editor.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_editor.chmod(0o755)
 
         fake_podman = stub_dir / "podman"
         fake_podman.write_text(
@@ -987,14 +1018,18 @@ case "$1 $2" in
   "image inspect")
     if [[ "$*" == *"oc.hash"* ]]; then echo ""; exit 1; fi
     echo "{'d' * 64}"; exit 0 ;;
-  "build "*|"volume exists"|"pod create"|"pod rm"|"pod ls"|"volume ls"|"secret ls") exit 0 ;;
+  "build "*|"volume exists"|"pod rm"|"pod ls"|"volume ls"|"secret ls") exit 0 ;;
+  "pod create") echo "{'f' * 64}"; exit 0 ;;
   "pod exists") exit 1 ;;
   "pod inspect")
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
     if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"{{.Id}}"* ]]; then echo "{'f' * 64}"; exit 0; fi
     exit 0 ;;
   "container exists") exit 1 ;;
-  "container inspect") exit 1 ;;
+  "container inspect")
+    if [[ "$*" == *"{{.Pod}}"* ]]; then echo "{'f' * 64}"; exit 0; fi
+    exit 1 ;;
   "run "*) exit 0 ;;
   "create "*) echo "{'e' * 64}"; exit 0 ;;
   *) exit 0 ;;
@@ -1064,7 +1099,7 @@ esac
         )
         py_stub.chmod(0o755)
         patched_src = script.read_text(encoding="utf-8").replace(
-            "/usr/bin/python3 -I -", f"{py_stub} -", 1,
+            '/usr/bin/python3 -I - "$HOME"', f'{py_stub} - "$HOME"', 1,
         )
         script.write_text(patched_src, encoding="utf-8")
         script.chmod(0o755)
@@ -1344,6 +1379,12 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "incomplete_slot_handle")
 
         # 3. Malformed / non-bool return types fail closed.
+        hook_checks = {
+            "is_revoked": session_broker._slot_is_revoked,
+            "route_state": session_broker._slot_route_state,
+            "has_active_clients": session_broker._slot_has_active_clients,
+            "lease_release_confirmed": session_broker._slot_lease_release_confirmed,
+        }
         for bad_hook, bad_fn in (
             ("is_revoked", lambda: 0),
             ("route_state", lambda: "bogus"),
@@ -1352,15 +1393,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         ):
             with self.subTest(malformed_hook=bad_hook):
                 h_bad, _, _ = self._make_opaque_slot(overrides={bad_hook: bad_fn})
+                check_fn = hook_checks[bad_hook]
                 with self.assertRaises(ProviderIntegrityError):
-                    if bad_hook == "is_revoked":
-                        session_broker._slot_is_revoked(h_bad)
-                    elif bad_hook == "route_state":
-                        session_broker._slot_route_state(h_bad)
-                    elif bad_hook == "has_active_clients":
-                        session_broker._slot_has_active_clients(h_bad)
-                    else:
-                        session_broker._slot_lease_release_confirmed(h_bad)
+                    check_fn(h_bad)
 
     def _run_finalize_case(self, coord: _SessionSlotCoordinator, session_root: Path) -> tuple[bool, dict]:
         cleanup_state = {"clean": False}
@@ -4569,11 +4604,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                             finally:
                                 os.close(fd)
 
+                        disc_args = ("personal",) if disconnect_mode == "targeted" else ()
                         with self.assertRaises(RouteUnavailable) as disc_err:
-                            if disconnect_mode == "targeted":
-                                backend.disconnect("personal")
-                            else:
-                                backend.disconnect()
+                            backend.disconnect(*disc_args)
                         self.assertIs(disc_err.exception.reason, Reason.MANAGED_RETIREMENT)
 
                         after = backend.profiles.snapshot()
@@ -4790,12 +4823,13 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 patch_ctx = patch.object(pg_mod, "_atomic_fsync_json", side_effect=OSError("evidence write failed"))
             else:
                 patch_ctx = patch.object(pg_mod, "_fsync_dir", side_effect=OSError("post-write dir fsync failed"))
-            with patch_ctx:
-                with self.assertRaises(OSError):
-                    if phase == "arm":
-                        pg.arm(observed_row="openai--personal/gpt-6.2-sol", observed_screen_digest="2" * 64)
-                    else:
-                        pg.mark_relay_verified("4" * 64)
+            action = (
+                (lambda: pg.arm(observed_row="openai--personal/gpt-6.2-sol", observed_screen_digest="2" * 64))
+                if phase == "arm"
+                else (lambda: pg.mark_relay_verified("4" * 64))
+            )
+            with patch_ctx, self.assertRaises(OSError):
+                action()
 
             snap = pg.snapshot_arrival()
             self.assertEqual(snap.state, pg_mod.STATE_SPENT, f"{label}: must fail closed to STATE_SPENT")
