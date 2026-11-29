@@ -106,6 +106,7 @@ SUITES = (
     discover('OpenAI interactive session admission', 'test_openai_session_admission.py'),
     discover('Named Claude text fixture protocol', 'test_claude_named_text_protocol.py'),
     discover('Named Claude subprocess custody fixture', 'test_claude_named_text_launcher.py'),
+    discover('Claude offline native holder invariants', 'test_claude_native_holder.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
     script('Offline stock worker tool fixture guards', 'tests/e2e/test_stock_worker_tools_guards.py',
@@ -141,6 +142,9 @@ PYTHON_FILES = (
     'oc_controller.py',
     'oc-openai.py',
     'oc-openai-session.py',
+    'oc_claude/__init__.py',
+    'oc_claude/native_dispatch.py',
+    'oc_claude/native_text.py',
     'oc_google/__init__.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
@@ -256,6 +260,8 @@ PYTHON_FILES = (
     'tests/test_ci.py',
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
+    'tests/e2e/claude_native_holder.py',
+    'tests/test_claude_native_holder.py',
     'tests/test_claude_named_text_launcher.py',
     'tests/test_claude_named_text_protocol.py',
     'tests/test_controller_core.py',
@@ -452,7 +458,7 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
+              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
               (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
