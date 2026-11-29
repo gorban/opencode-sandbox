@@ -983,6 +983,28 @@ class SupervisorRecoveryTest(unittest.TestCase):
 
 
 class LinuxClaudeFixtureTest(unittest.TestCase):
+    def test_memfd_sealing_without_python_seal_constants(self):
+        import fcntl
+        import importlib.util
+
+        kernel_fixture = Path(__file__).with_name("fixtures") / "claude_kernel.py"
+        spec = importlib.util.spec_from_file_location("claude_kernel_no_seal_constants", kernel_fixture)
+        fixture = importlib.util.module_from_spec(spec)
+        data = b"synthetic sealed image"
+        with patch.dict(vars(fcntl)):
+            for name in ("F_ADD_SEALS", "F_GET_SEALS", "F_SEAL_SEAL", "F_SEAL_SHRINK",
+                         "F_SEAL_GROW", "F_SEAL_WRITE"):
+                vars(fcntl).pop(name, None)
+            spec.loader.exec_module(fixture)
+            fd, identity = fixture._seal_image("claude-test-image", data)
+            self.addCleanup(os.close, fd)
+            fixture._verify_image(fd, data, identity)
+            # Check the kernel ABI independently of the fixture's constants.
+            self.assertEqual(fcntl.fcntl(fd, 1034) & 0x000f, 0x000f)
+            with self.assertRaises(PermissionError) as error:
+                os.pwrite(fd, b"X", 0)
+            self.assertEqual(error.exception.errno, errno.EPERM)
+
     def test_linux_owned_unit_retires_descendants(self):
         import json
         import os
@@ -1114,13 +1136,15 @@ class LinuxClaudeFixtureTest(unittest.TestCase):
     def _check_sealing_failure(self, launcher, profile, cancellation, *, binding=None):
         import fcntl
 
+        from fixtures.claude_kernel import _F_ADD_SEALS, _F_GET_SEALS
+
         original = fcntl.fcntl
         children = len(launcher.children)
 
         def refuse(fd, operation, *args):
-            if binding is None and operation == fcntl.F_ADD_SEALS:
+            if binding is None and operation == _F_ADD_SEALS:
                 raise OSError(errno.EPERM, "synthetic sealing fault")
-            if binding is not None and operation == fcntl.F_GET_SEALS:
+            if binding is not None and operation == _F_GET_SEALS:
                 return 0
             return original(fd, operation, *args)
 
