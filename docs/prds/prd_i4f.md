@@ -83,6 +83,33 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
 
+## Offline Google picker acceptance
+
+- [x] Exercise bare `oc-sandbox` and `oc-sandbox --mini` with a sealed synthetic OpenAI and Google
+  catalog and `google/personal` preselected. Both isolated real-Podman runs verified six picker rows,
+  exact search and current-model attribution, one synthetic peer reply, and disposable-engine
+  cleanup. The runs used prerequisite #120 at `7fcf4f03d095dad939da418867c99c82777181d4`.
+  See the [guest evidence](spikes/i4f/google-picker/WALKTHROUGH.md#isolated-guest-results)
+  for the exact tested archives and receipts.
+- [x] Requalify the sealed Full and Mini `google/personal` cases and run the real Podman security
+  suite on `codex/gemini-picker-qualification-main`, starting from merged main at
+  `edc6be84390c475ee8ed5b40c80d494f4e153068`. Both guest cases passed and both disposable engines
+  were emptied after evidence capture. The security suite passed 460 checks with zero failures.
+  See the [merged-main archive and guest receipts](spikes/i4f/google-picker/WALKTHROUGH.md#merged-main-picker-qualification).
+- [x] Repeat the two sealed `google/personal` cases with the broker terminal-delivery receipt and
+  successful stock session export checks (`codex/gemini-picker-qualification-main`). Full and
+  Mini passed on fresh SELinux Enforcing, rootless Podman accounts. Both completed a single
+  synthetic text turn. The guest retained matching peer and broker receipts and verified empty
+  disposable stores. The unadapted source passed all 460 real security checks.
+  See the [terminal-delivery evidence](spikes/i4f/google-picker/WALKTHROUGH.md#sealed-terminal-delivery-qualification).
+- [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
+  preselected in each frontend. Picker-driven authorization, named subscription inference and
+  worker tools retain separate gates.
+- [ ] Resolve the stock Mini model menu shortcut before final human acceptance. The default
+  Ctrl-P, Ctrl-Q detach sequence on `podman start -ai` can hold Mini's Ctrl-P menu input.
+  Choose a deliberate attach-key change or document an alternative for ordinary users. The
+  synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
+
 ## Opt-in live e2e pytest milestones
 
 Keep temporary canary and smoke harnesses out of the public `oc-sandbox` CLI. Automate each
