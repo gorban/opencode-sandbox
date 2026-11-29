@@ -127,3 +127,49 @@ controls and cleanup. Do not publish text or
 secrets from a real user profile. Request exact-head security and general review of the probe
 and evidence before checking the reservation complete or using it to implement the public
 composer, catalog or provider route. Human review stays open.
+
+## Offline picker core
+
+The [reviewed fixture walkthrough](FAKE_PAIR_FIXTURE_PRECODE.md) records the pre-code
+contract for the first no-forward stage. Its SHA-256 is
+`73abd31892ad40c77fe07b00e743bc9007ea83ed486515fef9c06aa4ee4a3aaf`. The initial
+offline core contains [the config and parser](fake_pair_probe.py) and
+[focused checks](check_fake_pair.py). The core never starts a process or opens a
+socket. The sample checker can optionally replay four existing synthetic stock
+panes after checking their exact file hashes.
+
+Run the self-contained checks from this directory with
+`python3 -B check_fake_pair.py`. The only runtime dependency of these two files is
+Python 3.10 or later with its standard library. The config follows the proven
+[stock model-picker spike](../../i4/model-picker/probe.py). Its keyless discovery
+entries intentionally omit the `apiKey` that the existing managed validator
+requires. The prepared offline config targets a single local capture endpoint
+and uses only a fixed synthetic sentinel. The renderer assumptions come from the
+[existing guest picker helper](../../../../../tests/google_picker_guest.py), the
+retained R16 synthetic shapes and the pinned OpenCode source linked in the
+reviewed walkthrough. Full accepts one exact searched row and a separately
+changed unfiltered current marker. Mini additionally requires the exact provider
+footer in search and complete unfiltered viewport coverage for the current
+marker. The parser checks the measured Mini header and footer ending at column
+153, scopes each visible provider heading, and allows only the first group to
+begin above the viewport. It checks the retained Full border glyphs and parses
+only a 155 × 46 pane with a blank final line and no unrendered controls. The
+caller supplies verified process/epoch bindings and pane ordering.
+A successful parse is honest-stock proposal evidence only.
+
+At this checkpoint, the older [sealed terminal-delivery qualification](../google-picker/WALKTHROUGH.md#sealed-terminal-delivery-qualification)
+supplies retained Full and Mini search and current panes. The tests reconstruct
+their layout separately from modeled new-catalog transitions, collisions,
+clipping, stale process/epoch, conflicting viewports and cancellation. None of
+the older panes proves the new keyless catalog or a new-catalog selection.
+Check exact labels on stock before qualifying the parser. In particular the
+longest new label spans 54 cells. The pinned Full medium dialog is 60 cells wide
+before insets and any trailing stock text. A clipped label must fail the probe
+and return to design review. [Pinned Full dialog](https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/tui/src/ui/dialog.tsx#L25-L34)
+
+The follow-up no-forward driver still needs held guest entrypoints, verified
+custody/guard receipts, exact process/PTY evidence, original-FD capture and the
+independent monitor qualification in the reviewed walkthrough. Freeze and review
+the generated per-case config hashes and complete executable guest closure at
+that boundary. The approved-send stage still needs a separate review of the
+observed envelope and writer.
