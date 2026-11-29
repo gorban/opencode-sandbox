@@ -139,8 +139,9 @@ class PrivateClaudeTextTests(unittest.TestCase):
         with self.assertRaisesRegex(TurnRefused, "grant_request_already_bound"):
             self.route.lower_request(raw, grant=original)
         forged = replace(request, text="A different request")
+        original_turn = FixtureTurn(original.workspace, _grant=original)
         with self.assertRaisesRegex(TurnRefused, "grant_request_mismatch"):
-            FixtureTurn(original.workspace, _grant=original).run(forged)
+            original_turn.run(forged)
         self.assertFalse(self.record(original, original.claim_name).exists())
         sibling = ClaudeTextAdapter("work", self.route.model)
         for route in (sibling, self.route):
@@ -148,8 +149,9 @@ class PrivateClaudeTextTests(unittest.TestCase):
                 if route == sibling:
                     with self.assertRaisesRegex(TurnRefused, "grant_binding_mismatch"):
                         self.route.lower_request(raw, grant=other)
+                other_turn = FixtureTurn(other.workspace, _grant=other)
                 with self.assertRaisesRegex(TurnRefused, "grant_request_mismatch"):
-                    FixtureTurn(other.workspace, _grant=other).run(request)
+                    other_turn.run(request)
                 self.assertFalse(self.record(other, other.claim_name).exists())
         result = FixtureTurn(original.workspace, _grant=original).run(request)
         self.assertEqual(result.reply.text, "fixture: Describe a notebook")
