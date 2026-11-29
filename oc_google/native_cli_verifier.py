@@ -18,7 +18,9 @@ from .native_cli_elf import LOADER, dependency_names, object_name
 _ARGV = ["/bin/agy", "acp"]
 _ENTRY = "bin/agy"
 _LOADER_PATH = f"lib64/{LOADER}"
-_RECORDS = ("release.json", "runtime.json", "settings.json", "effective.json")
+_RUNTIME_RECORD = "runtime.json"
+_SETTINGS_RECORD = "settings.json"
+_RECORDS = ("release.json", _RUNTIME_RECORD, _SETTINGS_RECORD, "effective.json")
 _SETTINGS = {
     "externalConfig": False,
     "network": False,
@@ -268,7 +270,7 @@ def _confirm_records(records, members, graph):
     entry = members[_ENTRY].digest
     expected = {
         "release.json": {"schema": "synthetic-release@1", "kind": "synthetic", "entrySha256": entry},
-        "runtime.json": {
+        _RUNTIME_RECORD: {
             "schema": "synthetic-runtime@1",
             "image": "synthetic-google-cli-guest@1",
             "policy": "synthetic-deny-tools-network-credits@1",
@@ -276,12 +278,12 @@ def _confirm_records(records, members, graph):
             "loader": _LOADER_PATH,
             "needed": {path: list(deps) for path, deps in graph.items()},
         },
-        "settings.json": {"schema": "synthetic-settings@1", **_SETTINGS},
+        _SETTINGS_RECORD: {"schema": "synthetic-settings@1", **_SETTINGS},
         "effective.json": {
             "schema": "synthetic-effective@1",
             "entrySha256": entry,
-            "runtimeSha256": members["runtime.json"].digest,
-            "settingsSha256": members["settings.json"].digest,
+            "runtimeSha256": members[_RUNTIME_RECORD].digest,
+            "settingsSha256": members[_SETTINGS_RECORD].digest,
             "configInputs": ["/settings.json"],
             "argv": _ARGV,
             "cwd": "/synthetic/empty",

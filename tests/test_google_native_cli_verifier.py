@@ -366,8 +366,9 @@ class VerifierTests(unittest.TestCase):
                 elif case == "wrong size":
                     bundle.write(LIBRARY, b"short")
                 elif case == "wrong owner":
+                    unexpected_uid = os.getuid() + 1
                     with self.assertRaises(verifier.ArtifactRefusal):
-                        self.verify(bundle, pin, owner=os.getuid() + 1)
+                        self.verify(bundle, pin, owner=unexpected_uid)
                     continue
                 elif case == "wrong member owner":
                     member_inode = member.stat().st_ino

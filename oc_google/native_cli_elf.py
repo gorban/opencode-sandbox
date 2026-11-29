@@ -6,7 +6,7 @@ import struct
 
 INTERPRETER = "/lib64/ld-linux-x86-64.so.2"
 LOADER = INTERPRETER.rsplit("/", 1)[1]
-_OBJECT_NAME = re.compile(r"[a-zA-Z0-9_+.-]+\.so(?:\.[0-9]+)*", re.ASCII)
+_OBJECT_NAME = re.compile(r"[a-zA-Z0-9_+.-]+\.so(?:\.\d+)*", re.ASCII)
 _HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 _SEGMENT = struct.Struct("<IIQQQQQQ")
 _DYNAMIC = struct.Struct("<qQ")
