@@ -178,15 +178,37 @@ routing, exposure or revocation goes through both reviews before use by another 
   proof above observed the Commands palette on lone Ctrl-P with the empty Podman detach sequence.
   The remaining Gate 1 frontend and lifecycle cases stay open above.
 
-## Same-launch provider switching
+## Ordinary GPT and Gemini launch
+
+- [ ] Obtain Gate 1 security and general review of the
+  [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
+  One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
+  The workstation composer accepts arbitrary short text and authorizes one fresh conversation
+  on the displayed route. Each reply appears in stock OpenCode without a trial prompt or
+  recurring confirmation. Keep the workstation owner and workspace across generation replacement,
+  including a new conversation on the same route. A picker proposal has zero lifecycle effects.
+- [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
+  and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
+  default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
+  no grant, bearer or listener. Verify its retirement before the first executable generation.
+- [ ] Obtain separate Gate 1 security and general review of production writer composition before
+  wiring live config, policy, lease, credential and shared exposure paths. Require the deployed
+  credential and egress audit and independent Google wire and usage evidence before live admission.
+- [ ] Qualify the exact synthetic Full path in an enforcing Podman guest, then separately authorized
+  live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
+  record each placement, source revision, route attribution, isolation and verified cleanup.
+
+## Same-worker provider switching
 
 - [ ] Review the [stock Full and Mini switching spike](spikes/i4f/stock-switch/README.md).
   Both frontends refreshed an already-open picker after atomic replacement in a read-only
   directory projection. The single-file control stayed on the old config. Stock restart
   preserved the exact scratch conversation and workspace marker. Both paths forwarded earlier
   synthetic text to the next provider.
-- [ ] Keep Phase 1 route changes on launch retirement and fresh workstation confirmation.
-  A later same-launch provider change requires a fresh conversation and the
+- [ ] Keep Phase 1 route changes on trusted text submission, generation retirement and a fresh
+  generation under current standing approval. A stock picker proposal alone leaves the current
+  generation running. Fixed live proofs retain separate attended authorization.
+  A later same-worker provider change requires a fresh conversation and the
   [reviewed projection and first-send contract](spikes/i4f/stock-switch/WALKTHROUGH.md).
   Require per-launch mount custody under the shared MCS level, durable prior-turn settlement,
   independently authenticated worker and incarnation, workstation-owned empty history and a
@@ -252,8 +274,8 @@ calls, and verified container/scratch cleanup.
   model through the stock picker, and send
   `Reply with exactly: ok` in a fresh conversation. Require exact `ok`, zero tool calls,
   zero upstream requests through the other instances, zero cross-instance credential, token or
-  vault visibility, and verified teardown. Start a new launch for each route until trusted
-  same-launch switching qualifies. Add Antigravity to the same matrix as its sandbox route
+  vault visibility, and verified teardown. Start a new launch for each fixed proof route. Ordinary multi-route
+  launches use independently authorized fresh generations once the applicable route gate qualifies. Add Antigravity to the same matrix as its sandbox route
   qualifies. Exercise overlap in an inference-free fixture with the same model across provider
   kinds and across two instances of one kind. Include live overlap cases when the connected
   subscriptions actually offer a common model.
