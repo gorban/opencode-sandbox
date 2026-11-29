@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from e2e import claude_named_text_launcher as launcher
-from e2e import claude_named_text_protocol as wire
+from oc_claude import text_protocol as wire
 from tools.ci.supervisor import CheckError, PR_GET_CHILD_SUBREAPER, Supervisor, prctl
 
 

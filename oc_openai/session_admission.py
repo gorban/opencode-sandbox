@@ -21,6 +21,7 @@ from oc_providers.catalog import (
     snapshot_launch_selections,
 )
 from oc_providers.config import load_provider_config_with_digest
+from oc_providers.prepared_route import PreparedRouteGrant
 
 from .cli import StreamTerminal
 from .connection_state import decode_json
@@ -390,14 +391,15 @@ def _rollback_disposition(channel, placement):
                 select.select([channel.reader], [], [], 5)
 
 
-def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal) -> int:
+def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None) -> int:
+    """Run the attended owner. The prepared route factory is host code, never a launch intent field."""
     def cancel(_signal, _frame):
         channel.cancelled.set()
 
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     original_signals = [signal.signal(signum, cancel) for signum in signals]
     try:
-        return _run_admission_session(channel, terminal)
+        return _run_admission_session(channel, terminal, prepare_route=prepare_route)
     except (ValueError, OSError):
         terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
         return 1
@@ -409,7 +411,38 @@ def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal) -
             signal.signal(signum, handler)
 
 
-def _run_admission_session(channel, terminal):
+def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
+    config, digest = load_provider_config_with_digest()
+    adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
+    selection = snapshot_launch_selections(intent["provider_filter"], adapters)
+    workspace = (
+        f"/sandbox/{intent['cwd']}" if intent["workspace_mode"] == "explicit"
+        else f"automatic selection for {ascii(intent['caller_cwd'])}"
+    )
+    plan = plan_interactive_launch(
+        instance_name=intent["instance"], cwd=intent["cwd"], provider_filter=intent["provider_filter"],
+        cli_ui_mode=intent["cli_ui_mode"], config=config, adapters=adapters, terminal=terminal,
+        workspace_description=workspace, single_turn=prepare_route is not None,
+        preflight=lambda adapter, spec: preflight_admission_route(
+            adapter, spec, deadline=deadline, cancelled=channel.cancelled,
+        ),
+    )
+    return config, digest, adapters, lock_dir, selection, plan
+
+
+def _verify_admission_snapshot(intent, config, digest, adapters, selection):
+    if load_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
+        intent["provider_filter"], adapters
+    ) != selection:
+        raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
+
+
+def _require_open_admission_window(deadline):
+    if time.monotonic() >= deadline:
+        raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
+
+
+def _run_admission_session(channel, terminal, *, prepare_route=None):
     deadline = time.monotonic() + ADMISSION_SECONDS
     intent = _validate_intent(channel.read_frame(deadline))
     channel.watch_owner()
@@ -422,30 +455,15 @@ def _run_admission_session(channel, terminal):
         return qualification_error
 
     channel.checkpoint()
-    config, digest = load_provider_config_with_digest()
-    adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
-    selection = snapshot_launch_selections(intent["provider_filter"], adapters)
-    workspace = (
-        f"/sandbox/{intent['cwd']}" if intent["workspace_mode"] == "explicit"
-        else f"automatic selection for {ascii(intent['caller_cwd'])}"
+    config, digest, adapters, lock_dir, selection, plan = _plan_admitted_launch(
+        intent, channel, admission_terminal, deadline, prepare_route,
     )
-    plan = plan_interactive_launch(
-        instance_name=intent["instance"], cwd=intent["cwd"], provider_filter=intent["provider_filter"],
-        cli_ui_mode=intent["cli_ui_mode"], config=config, adapters=adapters, terminal=admission_terminal,
-        workspace_description=workspace,
-        preflight=lambda adapter, spec: preflight_admission_route(
-            adapter, spec, deadline=deadline, cancelled=channel.cancelled,
-        ),
-    )
+
     def verify_config_and_selection():
-        if load_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
-            intent["provider_filter"], adapters
-        ) != selection:
-            raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
+        _verify_admission_snapshot(intent, config, digest, adapters, selection)
 
     verify_config_and_selection()
-    if time.monotonic() >= deadline:
-        raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
+    _require_open_admission_window(deadline)
     channel.finish()
     channel.acknowledge(b"ADMITTED\n")
     placement = channel.read_frame(time.monotonic() + SETUP_SECONDS)
@@ -506,9 +524,20 @@ def _run_admission_session(channel, terminal):
                 if guard_held else nullcontext()
             )
 
-        return broker._run_admitted_session(
-            spec, plan, adapters, lock_dir, guarded_terminal, None,
-            stop_event=channel.cancelled,
-            prepared_pod=pod_id, checkpoint=checkpoint, before_lease=before_lease,
-            created=created, cleanup_budget=cleanup_budget,
-        )
+        prepared = None
+        if prepare_route is not None:
+            prepared = prepare_route(plan, digest, spec, channel.cancelled)
+            if type(prepared) is not PreparedRouteGrant:
+                raise LaunchRefusedError("prepared_route_unavailable", "Managed launch could not prepare its approved turn.")
+        try:
+            if prepared is not None:
+                prepared.require_config_digest(digest)
+            return broker._run_admitted_session(
+                spec, plan, adapters, lock_dir, guarded_terminal, None,
+                stop_event=channel.cancelled,
+                prepared_pod=pod_id, checkpoint=checkpoint, before_lease=before_lease,
+                created=created, cleanup_budget=cleanup_budget, prepared_route=prepared,
+            )
+        finally:
+            if prepared is not None:
+                prepared.retire()
