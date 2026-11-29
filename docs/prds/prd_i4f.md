@@ -16,6 +16,8 @@ tools inside its sandbox.
 - [ ] **Codex** — [Antigravity](prd_i4c.md) rootless sign-in and first text. Qualify native
   Claude Code sign-in and pursue the exact [Claude subscription authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
   in parallel. A Claude API-key route has separate policy and billing.
+  See the [Claude live-route Gate 1 walkthrough](spikes/i4f/claude-live-route/GATE1_WALKTHROUGH.md)
+  for the proposed workstation holder, staged acceptance, and launch gates.
 - [ ] **Codex with AGY** — model discovery, selection and broker handoff on one shared integration
   branch when both lanes need the same change. Keep AGY's initial ChatGPT PR independent. Start
   follow-ups from the reviewed merged base or stack them explicitly on their prerequisites.
@@ -42,13 +44,13 @@ routing, exposure or revocation goes through both reviews before use by another 
 ## Testable PR milestones
 
 1. **Connect and list.** On the normal CLI or workstation flow, connect the selected instance and
-   verify readiness from a fresh process. Use inference-free discovery. Enable the available
-   instances in trusted provider configuration, then launch with `oc-sandbox orchestrate` or
-   `oc-sandbox`. Select a model through the
-   [trusted route confirmation](prd_i4fa.md#first-inference-and-model-switches). The
-   [model-first picker](prd_i4d.md#model-first-picker) shows the model name, the configured
+   verify readiness from a fresh process. Discover configured models without inference.
+   The [model-first picker](prd_i4d.md#model-first-picker) shows the model name, the configured
    instance label and billing mode. Discovery leaves account identity and invocation entitlement
-   open until independently verified.
+   open until independently verified. Before any ordinary `oc-sandbox orchestrate` or
+   `oc-sandbox` launch, qualify its exact live placement and publish the
+   [protected standing approval](prd_i4fa.md#standing-approval-for-named-subscription-profiles).
+   Qualification uses the separately authorized fixed proof below.
 2. **Live text.** Qualify and separately authorize a bounded `Reply with exactly: ok` canary on
    the actual orchestrator launch path first, then the same canary on the managed sandbox launch
    path. They may be separate PRs. For each request, review the exact instance, model, placement
@@ -62,6 +64,26 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+### Stock Mini model palette
+
+- [x] Complete security and general review of the
+  [Mini Ctrl-P Gate 1 design](spikes/i4f/mini-model-palette/WALKTHROUGH.md) at
+  `82c3add87c75400499ab02a3ea6622e81bb3d938`.
+- [ ] Complete the remaining attended cases from the
+  [Mini Gate 1 walkthrough](spikes/i4f/mini-model-palette/WALKTHROUGH.md): a trusted Mini
+  config default, stock Full parity, a separately cancelled Mini, and the previous-source
+  PTY control. The verified explicit Mini case below does not close those cases.
+  - [x] Implement supervised Mini attach with Podman's detach sequence disabled.
+    Verify offline both Mini entry points, exact Full argv, and cleanup without retry after
+    rejection or cancellation. See `codex/mini-model-palette-attach`.
+  - [x] In a disposable SELinux-enforcing guest, the public `--mini` launcher reached stock
+    OpenCode v2.3.0; lone Ctrl-P opened Commands, and Switch model showed the scoped synthetic
+    Google row. The attach used empty `--detach-keys` and exited 0. All three synthetic provider
+    peers recorded zero writes. The worker, relays, attach and supervisor retired; only the
+    verified disposable pod infra and three managed volumes remained. The guest stopped with its
+    egress filter active. Evidence SHA-256 `f04fe7105b46107b0d0fb7e0cf6ced19d637dc377f60d2c2ee0b0a0240c1cc8d`
+    (`codex/mini-model-palette-attach`). This proves the explicit Mini picker and observed normal exit, not the remaining attended cases or inference.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
@@ -73,7 +95,25 @@ routing, exposure or revocation goes through both reviews before use by another 
   not registered for production admission. The shared prepared route, live holder, account,
   egress, and native tool gates above remain open.
 
+## Offline Claude holder boundary
+
+- [x] Qualify the synthetic native text holder without a provider login or public adapter
+  (`codex/claude-native-holder`, reviewed core tree `bbf01c30`). The
+  [implementation evidence](spikes/i4f/claude-native-text/IMPLEMENTATION.md) records one-use
+  dispatch, keyring and descendant denial, cancellation, nonzero-exit refusal, eight enforcing
+  guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
+  crash-collector containment, public routing, worker tool calls, and final human review remain
+  open.
+
 ## Offline stock tool proof
+
+- [x] Define and adversarially review the [stock Full tool admission walkthrough](spikes/i4f/stock-tool-admission/WALKTHROUGH.md)
+  (`codex/stock-tool-dispatch-gate1`). It requires durable settlement before the first worker
+  write and holds a common revocation fence across physical submissions.
+- [ ] Obtain external security and general review of the exact walkthrough. Its separately
+  reviewed synthetic public-launch text predecessor must be merged before tool implementation.
+- [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
+  before admitting stock tools on any live subscription route.
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
   earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
@@ -93,6 +133,22 @@ routing, exposure or revocation goes through both reviews before use by another 
   The private guest evidence includes a redacted summary with SHA-256
   `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
 - [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
+- [ ] Land the [synthetic public Full text predecessor](spikes/i4f/public-text-admission/WALKTHROUGH.md)
+  before stock tool admission. Verify one approved zero-tool turn on the original worker
+  descriptor, durable settlement before response delivery, and owned-resource retirement in a
+  sealed enforcing guest. The trusted fixture harness supplies the attended test authorization
+  outside the public CLI. Record the merged revision and acceptance evidence for the tool gate.
+- [ ] Review and implement the configured production path under
+  [I4d's standing subscription policy](prd_i4d.md#default-multi-provider-launch-and---mini-ui-mode)
+  and [I4fa's broker and switch checks](prd_i4fa.md#first-inference-and-model-switches).
+  Acceptance requires one-time workstation connection and protected publication of an approval
+  that binds exact route and billing terms, including any accepted credit or overage risk.
+  Verify broker reservations and independent recovery of unresolved usage holds.
+  Initial, default and replacement launches and successive authorized turns proceed without
+  recurring confirmation. Phase 1 replacement requires owner-attested empty history and
+  independent verification of the first projected body within the original placement and
+  provider narrowing. Fixed live proofs keep their explicit authorization and one-use latch.
+  Paid API-key routes require separate explicit authorization.
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
 
@@ -118,10 +174,9 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
   preselected in each frontend. Picker-driven authorization, named subscription inference and
   worker tools retain separate gates.
-- [ ] Resolve the stock Mini model menu shortcut before final human acceptance. The default
-  Ctrl-P, Ctrl-Q detach sequence on `podman start -ai` can hold Mini's Ctrl-P menu input.
-  Choose a deliberate attach-key change or document an alternative for ordinary users. The
-  synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
+- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch. The attended
+  proof above observed the Commands palette on lone Ctrl-P with the empty Podman detach sequence.
+  The remaining Gate 1 frontend and lifecycle cases stay open above.
 
 ## Same-launch provider switching
 
@@ -186,11 +241,15 @@ calls, and verified container/scratch cleanup.
     the issuance-time deadline governs dispatch and delivery, issuer cancellation is
     visible to the forked holder before it writes, and uncertain settlement stays spent.
     Gate 2 re-review remains open.
+  - [x] Record the [offline fake-upstream admission walkthrough](spikes/i4f/claude-live-route/OFFLINE_UPSTREAM_WALKTHROUGH.md)
+    with one-use request, fenced peer acceptance and private settlement controls
+    (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
   sandbox, test both `oc-sandbox` and `oc-sandbox --mini` using the same trusted provider
-  configuration. Pick a model from each instance through trusted confirmation and send
+  configuration. Use the fixed live proof's attended authorization for each route, select its
+  model through the stock picker, and send
   `Reply with exactly: ok` in a fresh conversation. Require exact `ok`, zero tool calls,
   zero upstream requests through the other instances, zero cross-instance credential, token or
   vault visibility, and verified teardown. Start a new launch for each route until trusted

@@ -154,8 +154,10 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_metadata_ingress.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_metadata_workflow.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_artifacts.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_cli_verifier.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_browser.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_enrollment_acp.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_offline_acp.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_namespace.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_peer.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_proxy.py'),
@@ -164,6 +166,10 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_oauth_exchange.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_registration.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_adapter.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
+             '-p', 'test_evidence.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
+             '-p', 'test_owner.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'bridge_merge_core.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
@@ -200,6 +206,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_picker_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_picker_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_standing_approval.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_standing_policy.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_leases.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_protocol.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_broker.py'),
@@ -207,6 +214,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_protocol.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_turn.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_launcher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_native_holder.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_canary.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-IB', 'tests/e2e/test_stock_worker_tools_guards.py'),
@@ -478,6 +486,21 @@ class RenovateConfigTests(unittest.TestCase):
         for unpinned in ('FROM registry.example.org/base:latest', f'FROM docker.io/library/python@{digest}',
                          'IMAGE=${OC_IMAGE:-quay.io/example/stable:latest}'):
             self.assertIsNone(pattern.search(unpinned), unpinned)
+
+
+class PrdStatusTests(unittest.TestCase):
+    """A single attended Mini case must not close unmeasured frontend cases."""
+
+    def test_mini_proof_keeps_remaining_attended_cases_open(self):
+        text = (ci.ROOT / 'docs/prds/prd_i4f.md').read_text(encoding='utf-8')
+        section = text.split('### Stock Mini model palette', 1)[1].split('## Offline Google delivery core', 1)[0]
+        self.assertIn('- [ ] Complete the remaining attended cases', section)
+        for case in ('trusted Mini', 'stock Full parity', 'separately cancelled Mini', 'previous-source'):
+            self.assertIn(case, section)
+        self.assertIn('- [x] Implement supervised Mini attach', section)
+        self.assertIn('- [x] In a disposable SELinux-enforcing guest', section)
+        self.assertIn('- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch.', text)
+        self.assertNotIn('- [ ] Resolve the stock Mini model menu shortcut', text)
 
 
 if __name__ == '__main__':
