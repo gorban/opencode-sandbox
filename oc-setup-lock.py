@@ -14,6 +14,9 @@ import sys
 import time
 
 
+LOCK_SUFFIX = '.lock'
+
+
 def has_guard_lock(info, inode, pid, mode):
     for line in info:
         fields = line.split()
@@ -98,7 +101,7 @@ def verify_launch_guards(args):
         raise ValueError('invalid launch guard verification')
     parent = int(owner)
     for path, name, pid, mode in ((state, 'lifecycle.lock', lifecycle, 'READ'),
-                                  (worktrees, instance + '.lock', worktree, 'WRITE')):
+                                  (worktrees, instance + LOCK_SUFFIX, worktree, 'WRITE')):
         directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             ds = os.fstat(directory)
@@ -116,6 +119,22 @@ def verify_launch_guards(args):
     return 0
 
 
+def hold_lock(fd, directory, filename, name, mode, parent, instance):
+    validate_lock_file(fd, directory, filename)
+    if not wait_for_lock(fd, name, mode, parent):
+        return 1  # parent exited or explicitly closed the pipe
+    validate_lock_file(fd, directory, filename)
+    if mode == 'exclusive':
+        data = f'pid={parent} instance={instance} guard={os.getpid()}\n'.encode('ascii')
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, data, 0)
+    print('LOCKED', flush=True)
+    while os.getppid() == parent:
+        if select.select([sys.stdin], [], [], 0.2)[0]:
+            return 0
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ['--verify-launch'] and len(sys.argv) == 8:
         return verify_launch_guards(sys.argv[2:])
@@ -129,7 +148,7 @@ def main():
         # These flocks protect catchable-signal cleanup even when the whole group is signalled.
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, signal.SIG_IGN)
-    filename = instance + '.lock' if name == 'worktree' else name + '.lock'
+    filename = instance + LOCK_SUFFIX if name == 'worktree' else name + LOCK_SUFFIX
     directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         ds = os.fstat(directory)
@@ -137,19 +156,7 @@ def main():
             raise ValueError('setup state directory is not owned and protected from other users')
         fd = os.open(filename, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
         try:
-            validate_lock_file(fd, directory, filename)
-            if not wait_for_lock(fd, name, mode, parent):
-                return 1  # parent exited or explicitly closed the pipe
-            validate_lock_file(fd, directory, filename)
-            if mode == 'exclusive':
-                data = f'pid={parent} instance={instance} guard={os.getpid()}\n'.encode('ascii')
-                os.ftruncate(fd, 0)
-                os.pwrite(fd, data, 0)
-            print('LOCKED', flush=True)
-            while os.getppid() == parent:
-                if select.select([sys.stdin], [], [], 0.2)[0]:
-                    return 0
-            return 0
+            return hold_lock(fd, directory, filename, name, mode, parent, instance)
         finally:
             os.close(fd)
     finally:

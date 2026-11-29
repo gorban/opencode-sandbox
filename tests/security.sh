@@ -58,7 +58,6 @@ DISPATCH = '"$HOST_DISPATCH"'
 BINDING = "readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec"
 DISPATCH_PATH = "PATH=/usr/bin:/bin"
 CLIENT_TIMEOUT = "/usr/bin/timeout --kill-after=1s 14s"
-HOST_PODMAN_READ = "/usr/bin/timeout --kill-after=1s 8s /usr/bin/podman --remote=false"
 MENTION = re.compile(r"python[0-9.]*(?![\w-])")
 NAME = re.compile(r"python[0-9.]*")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
@@ -137,11 +136,7 @@ def audit(text):
     approved = re.compile(re.escape(DISPATCH_PATH) + r"\s+(?:" + re.escape(CLIENT_TIMEOUT) +
                           r"\s+)?" + re.escape(DISPATCH) + r"\s+" + re.escape(INTERPRETER) +
                           r"\s+" + ISOLATED + r"(\s|$)")
-    podman_read = re.compile(re.escape(f"{DISPATCH_PATH} {CLIENT_TIMEOUT} {DISPATCH}") + r"\s+" +
-                             re.escape(HOST_PODMAN_READ) + r' "\$@" </dev/null$')
-    for scope, number, line in used:
-        if scope == "cleanup_pm" and line.count(DISPATCH) == 1 and podman_read.fullmatch(line.strip()):
-            continue
+    for _, number, line in used:
         if len(approved.findall(line)) != line.count(DISPATCH):
             report(number, line, "dispatcher is used for something other than an isolated host Python call")
 
@@ -1375,10 +1370,6 @@ if [[ -n ${STUB_ROLLBACK_STUB_PATH:-} ]]; then
     shift 5
     exec podman "$@"
   fi
-  if [[ $1 == /usr/bin/timeout && ${4:-} == /usr/bin/podman ]]; then
-    shift 4
-    exec podman "$@"
-  fi
   if [[ $1 == /usr/bin/python3 && ${3:-} == */oc-launch-recovery.py &&
         ${4:-} == run && ${STUB_ROLLBACK_DELAY_HOST:-} == 1 ]]; then
     (
@@ -1943,12 +1934,13 @@ sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISP
 chmod +x "$MANAGED_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
 if [[ -f $MANAGED_REPO/oc-launch-recovery.py ]]; then
-  python3 -B - "$MANAGED_REPO/oc-launch-recovery.py" <<'PYCODE'
+  python3 -B - "$MANAGED_REPO/oc-launch-recovery.py" "$T/stub/podman" <<'PYCODE'
 from pathlib import Path
 import sys
 
 source = Path(sys.argv[1])
 code = source.read_text()
+pin = f"\ndef _trusted_podman():\n    return {sys.argv[2]!r}\n\n"
 fault = """
 if os.environ.get("STUB_ANCESTOR_SYNC_FAILURE") == "1":
     real_sync = os.fsync
@@ -1961,7 +1953,7 @@ if os.environ.get("STUB_ANCESTOR_SYNC_FAILURE") == "1":
     os.fsync = fixture_sync
 
 """
-source.write_text(code.replace('if __name__ == "__main__":', fault + 'if __name__ == "__main__":'))
+source.write_text(code.replace('if __name__ == "__main__":', pin + fault + 'if __name__ == "__main__":'))
 PYCODE
 fi
 cat > "$MANAGED_REPO/oc-openai-session.py" <<'PYCODE'
@@ -2016,6 +2008,9 @@ PYCODE
 rollback_case() {
   local name=$1 mode=$2 rc=0; shift 2
   local -a transport=()
+  if [[ -n ${STUB_ROLLBACK_PATH_TRAP:-} ]]; then
+    transport=(PATH="$T/rollback-path-trap:$T/stub:$PATH" STUB_SETUP_PODMAN="$T/stub/podman")
+  fi
   if [[ -n ${STUB_ROLLBACK_DELAY_HOST:-} ]]; then
     transport=(CONTAINER_ID=fixture STUB_ROLLBACK_STUB_PATH="$T/stub")
   fi
@@ -2103,6 +2098,21 @@ check 'completed removal failure retains the recovery hold' \
 rollback_case partial safe -i default -d -y
 check 'named teardown respects the partial rollback hold' \
   grep -Fq 'unresolved managed launch recovery' "$partial_home/launch.out"
+
+mkdir "$T/rollback-path-trap"
+cat > "$T/rollback-path-trap/podman" <<'EOF'
+#!/usr/bin/bash
+if [[ ${1:-} == --remote=false ]]; then
+  touch "$HOME/path-cleanup-invoked"
+  exit 87
+fi
+exec "$STUB_SETUP_PODMAN" "$@"
+EOF
+chmod +x "$T/rollback-path-trap/podman"
+STUB_ROLLBACK_PATH_TRAP=1 rollback_case pinned-path retained-pod
+pinned_home=$T/managed-homes/pinned-path
+check 'cleanup uses verified host Podman despite a conflicting PATH entry'   test -s "$pinned_home/placement-arrived" -a -e "$pinned_home/pod-remove-attempted"     -a ! -e "$pinned_home/path-cleanup-invoked"
+check 'pinned Podman reports a surviving full ID and preserves the recovery hold'   test -s "$pinned_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
 
 rollback_case retained retained-pod
 retained_home=$T/managed-homes/retained

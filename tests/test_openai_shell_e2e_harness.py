@@ -669,6 +669,11 @@ esac
                 encoding="utf-8",
             )
             os.chmod(fake_podman, 0o755)
+            recovery = launcher_dir / "oc-launch-recovery.py"
+            pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
+            recovery.write_text(recovery.read_text().replace(
+                'if __name__ == "__main__":', pin + 'if __name__ == "__main__":',
+            ))
 
             home = td / "home"
             home.mkdir(mode=0o700)

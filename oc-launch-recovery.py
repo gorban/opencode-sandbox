@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack, contextmanager
 import os
+from pathlib import Path
 import re
 import secrets
 import stat
@@ -14,6 +15,8 @@ TOKEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 FULL_ID = re.compile(r"[0-9a-f]{64}", re.ASCII)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 RECEIPT_SUFFIX = ".launch-rollback"
+PODMAN = "/usr/bin/podman"
+READ_OPERATIONS = {("pod", "inspect"), ("container", "inspect"), ("ps", "-a")}
 
 
 def _directory_identity(fd, parent, component):
@@ -119,6 +122,26 @@ def _check(directory, instance):
     return 1
 
 
+def _trusted_podman():
+    # Check the physical host path without following links into another tree.
+    for parent in Path(PODMAN).parents:
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("unsafe host Podman directory")
+    info = os.stat(PODMAN, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or info.st_mode & 0o022 or not os.access(PODMAN, os.X_OK)):
+        raise ValueError("unsafe host Podman executable")
+    return PODMAN
+
+
+def _host_podman(args, stdout):
+    return subprocess.run(
+        ["/usr/bin/timeout", "--kill-after=1s", "8s", _trusted_podman(), "--remote=false", *args],
+        stdin=subprocess.DEVNULL, stdout=stdout, check=False, env={**os.environ, "PATH": "/usr/bin:/bin"},
+    )
+
+
 def _podman_result(command, target, token):
     if not FULL_ID.fullmatch(target):
         raise ValueError("invalid cleanup identity")
@@ -130,16 +153,40 @@ def _podman_result(command, target, token):
         selector = ["pod", "exists", "--", target]
     else:
         raise ValueError("invalid cleanup command")
-    result = subprocess.run(
-        ["/usr/bin/timeout", "--kill-after=1s", "8s", "podman", "--remote=false", *selector],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=False,
-    )
+    result = _host_podman(selector, subprocess.DEVNULL)
     code = result.returncode if result.returncode >= 0 else 128 - result.returncode
     print(f"COMPLETE {code}", flush=True)
     return 0
 
 
+def _apply_bound_action(directory, name, intent, token, mode, args):
+    if not args or not FULL_ID.fullmatch(args[0]):
+        raise ValueError("invalid recovery pod identity")
+    pod_id, *rest = args
+    bound = intent[:-1] + f" {pod_id}\n".encode("ascii")
+    if mode == "bind" and not rest:
+        _publish(directory, name, bound, intent)
+    elif mode == "clear" and not rest:
+        _verify_entry(directory, name, bound)
+        os.unlink(name, dir_fd=directory)
+        os.fsync(directory)
+    elif mode == "run" and len(rest) == 2:
+        command, target = rest
+        if command in {"pod", "exists"} and target != pod_id:
+            raise ValueError("pod removal target does not match receipt")
+        _verify_entry(directory, name, bound)
+        return _podman_result(command, target, token)
+    else:
+        raise ValueError("invalid recovery action")
+    return 0
+
+
 def main(args):
+    if args[:1] == ["probe"]:
+        probe = args[1:]
+        if tuple(probe[:2]) not in READ_OPERATIONS:
+            raise ValueError("invalid cleanup probe")
+        return _host_podman(probe, None).returncode
     mode, directory_path, instance, *values = args
     if mode == "check" and not values and (instance == "*" or INSTANCE.fullmatch(instance)):
         with receipt_directory(directory_path) as directory:
@@ -158,25 +205,7 @@ def main(args):
         if mode == "intent" and not rest:
             _publish(directory, name, intent, None)
             return 0
-        if not rest or not FULL_ID.fullmatch(rest[0]):
-            raise ValueError("invalid recovery pod identity")
-        pod_id, *rest = rest
-        bound = intent[:-1] + f" {pod_id}\n".encode("ascii")
-        if mode == "bind" and not rest:
-            _publish(directory, name, bound, intent)
-        elif mode == "clear" and not rest:
-            _verify_entry(directory, name, bound)
-            os.unlink(name, dir_fd=directory)
-            os.fsync(directory)
-        elif mode == "run" and len(rest) == 2:
-            command, target = rest
-            if command in {"pod", "exists"} and target != pod_id:
-                raise ValueError("pod removal target does not match receipt")
-            _verify_entry(directory, name, bound)
-            return _podman_result(command, target, token)
-        else:
-            raise ValueError("invalid recovery action")
-    return 0
+        return _apply_bound_action(directory, name, intent, token, mode, rest)
 
 
 if __name__ == "__main__":

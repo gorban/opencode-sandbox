@@ -1300,24 +1300,20 @@ verify_launch_guards() {
     "$LIFECYCLE_LOCK_PID" "$WORKTREE_LOCK_PID"
 }
 
-cleanup_pm() {  # bounded host-local read probes only
-  if (( ${#H[@]} )); then
-    PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=1s 14s "$HOST_DISPATCH" \
-      /usr/bin/timeout --kill-after=1s 8s /usr/bin/podman --remote=false "$@" </dev/null
-  else
-    /usr/bin/timeout --kill-after=1s 8s podman --remote=false "$@" </dev/null
-  fi
-}
-
-cleanup_host_result() {
+cleanup_host_command() {
   local helper
   helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
   if (( ${#H[@]} )); then
     PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=1s 14s "$HOST_DISPATCH" \
-      /usr/bin/python3 -I "$helper" run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@" </dev/null
+      /usr/bin/python3 -I "$helper" "$@" </dev/null
   else
-    /usr/bin/python3 -I "$helper" run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@" </dev/null
+    /usr/bin/python3 -I "$helper" "$@" </dev/null
   fi
+}
+
+cleanup_pm() { cleanup_host_command probe "$@"; }
+cleanup_host_result() {
+  cleanup_host_command run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@"
 }
 
 fresh_pod_sidecars() {

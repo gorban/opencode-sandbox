@@ -19,6 +19,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+HOST_PODMAN = "/usr/bin/podman"
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('oc_update', ROOT/'oc-opencode-update.py')
 update = importlib.util.module_from_spec(spec); spec.loader.exec_module(update)
@@ -247,6 +248,54 @@ class LaunchRecoveryTests(unittest.TestCase):
                     self.assertEqual(self.recovery.main(["check", str(self.state), "default"]), 1)
                     self.assertEqual(self.recovery.main(["check", str(self.state), "*"]), 1)
 
+    def test_host_cleanup_never_looks_up_podman_in_caller_path(self):
+        self.run_recovery("intent")
+        self.run_recovery("bind", self.pod_id)
+        with (
+            patch.dict(os.environ, {"PATH": "/sandbox"}),
+            patch.object(self.recovery, "_trusted_podman", return_value=HOST_PODMAN, create=True),
+            patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.run_recovery("run", self.pod_id, "exists", self.pod_id)
+        self.assertEqual(run.call_args.args[0][3:5], [HOST_PODMAN, "--remote=false"])
+        self.assertEqual(run.call_args.kwargs["env"]["PATH"], "/usr/bin:/bin")
+        self.assertTrue(self.receipt.exists())
+
+    def test_untrusted_podman_metadata_blocks_cleanup(self):
+        self.run_recovery("intent")
+        self.run_recovery("bind", self.pod_id)
+        directory = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        original_stat = os.stat
+        for executable in (
+            SimpleNamespace(st_uid=1000, st_mode=stat.S_IFREG | 0o755),
+            SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o775),
+            SimpleNamespace(st_uid=0, st_mode=stat.S_IFLNK | 0o777),
+        ):
+            def executable_stat(path, *args, **kwargs):
+                if path == HOST_PODMAN:
+                    return executable
+                return original_stat(path, *args, **kwargs)
+
+            with (
+                self.subTest(executable=executable),
+                patch.object(Path, "lstat", return_value=directory),
+                patch.object(os, "stat", side_effect=executable_stat),
+                patch.object(self.recovery.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "unsafe host Podman executable"):
+                    self.run_recovery("run", self.pod_id, "pod", self.pod_id)
+                run.assert_not_called()
+        symlink = SimpleNamespace(st_uid=0, st_mode=stat.S_IFLNK | 0o777)
+        with (
+            patch.object(Path, "lstat", return_value=symlink),
+            patch.object(self.recovery.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(ValueError, "unsafe host Podman directory"):
+                self.run_recovery("run", self.pod_id, "pod", self.pod_id)
+            run.assert_not_called()
+        self.assertTrue(self.receipt.exists())
+
     def test_host_cleanup_requires_full_exact_receipt(self):
         self.run_recovery("intent")
         with patch.object(self.recovery.subprocess, "run") as run:
@@ -254,7 +303,10 @@ class LaunchRecoveryTests(unittest.TestCase):
                 self.run_recovery("run", self.pod_id, "pod", self.pod_id)
             run.assert_not_called()
         self.run_recovery("bind", self.pod_id)
-        with patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+        with (
+            patch.object(self.recovery, "_trusted_podman", return_value=HOST_PODMAN),
+            patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run,
+        ):
             with patch("sys.stdout", new_callable=io.StringIO) as output:
                 self.assertEqual(self.run_recovery("run", self.pod_id, "exists", self.pod_id), 0)
             self.assertEqual(output.getvalue(), "COMPLETE 1\n")
@@ -268,6 +320,7 @@ class RollbackReviewTests(unittest.TestCase):
         source = (ROOT / "oc-sandbox").read_text()
         waiter = source.split("wait_for_managed_exit() {", 1)[1]
         python = waiter.split("if /usr/bin/python3 -I -c '\n", 1)[1].split("\n' ", 1)[0]
+        probe = compile(python, "managed supervisor wait", "exec")
         for exited, expected in ((True, 0), (False, 1)):
             with self.subTest(exited=exited), io.BytesIO() as pidfd:
                 ready = [pidfd] if exited else []
@@ -278,9 +331,9 @@ class RollbackReviewTests(unittest.TestCase):
                     patch("builtins.open", side_effect=FileNotFoundError("/proc/123/stat")),
                     patch.object(select, "select", side_effect=[([], [], []), (ready, [], [])]),
                     patch.object(signal, "pidfd_send_signal") as send,
-                    self.assertRaises(SystemExit) as result,
                 ):
-                    exec(compile(python, "managed supervisor wait", "exec"), {})
+                    with self.assertRaises(SystemExit) as result:
+                        exec(probe, {})
                 self.assertEqual(result.exception.code, expected)
                 send.assert_not_called()
 

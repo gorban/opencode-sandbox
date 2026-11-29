@@ -2389,6 +2389,12 @@ esac
             "oc-opencode-update.py", "oc-opencode-run.py", "oc-launch-recovery.py",
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
+        recovery = checkout / "oc-launch-recovery.py"
+        fake_podman = self.root / "stubs" / "podman"
+        pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
+        recovery.write_text(recovery.read_text().replace(
+            'if __name__ == "__main__":', pin + 'if __name__ == "__main__":',
+        ))
         (checkout / "oc-openai-session.py").write_text(
             """import fcntl
 import json
