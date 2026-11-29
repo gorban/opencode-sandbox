@@ -570,8 +570,9 @@ class TestAmbientFdImmunity(unittest.TestCase):
             os.chmod(td, 0o700)
             launcher_dir = td / "launcher"
             launcher_dir.mkdir(mode=0o700)
-            for fname in (FILE_OC_SANDBOX, FILE_SETUP_LOCK, "oc-bridge.py", "oc-bridge-unit.py",
-                          "oc-opencode-run.py", "oc-opencode-update.py", "oc-opencode-supervisor.py"):
+            for fname in (FILE_OC_SANDBOX, FILE_SETUP_LOCK, "oc-launch-recovery.py",
+                          "oc-bridge.py", "oc-bridge-unit.py", "oc-opencode-run.py",
+                          "oc-opencode-update.py", "oc-opencode-supervisor.py"):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
@@ -625,6 +626,7 @@ with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
             fake_podman = stub_bin / "podman"
             fake_podman.write_text(
                 f"""#!/usr/bin/bash
+if [[ ${{1:-}} == --remote=false ]]; then shift; fi
 case "$1 $2" in
   "--version "*) echo "podman version 5.0.0"; exit 0 ;;
   "image inspect")
@@ -633,8 +635,22 @@ case "$1 $2" in
     echo "{TEST_HEX_A}"; exit 0 ;;
   "volume exists") exit 0 ;;
   "pod exists") exit 1 ;;
-  "pod create") echo "{TEST_HEX_C}"; exit 0 ;;
+  "pod create")
+    for argument in "$@"; do
+      if [[ $argument == oc.launch=* ]]; then
+        printf '%s' "${{argument#oc.launch=}}" > "$HOME/pod-launch-token"
+      fi
+    done
+    echo "{TEST_HEX_C}"
+    exit 0 ;;
   "pod inspect")
+    if [[ "$*" == *"{{{{json .}}}}"* ]]; then
+      token=$(< "$HOME/pod-launch-token")
+      infra="{('1' * 64)}"
+      printf '{{"Id":"{TEST_HEX_C}","Name":"{TEST_POD}","InfraContainerID":"%s","NumContainers":1,"Labels":{{"oc.sandbox":"1","oc.instance":"{TEST_INSTANCE}","oc.launch":"%s"}},"Containers":[{{"Id":"%s","Name":"infra"}}]}}\n' \
+        "$infra" "$token" "$infra"
+      exit 0
+    fi
     if [[ "$*" == *"{{{{.Id}}}}"* ]]; then echo "{TEST_HEX_C}"; exit 0; fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
@@ -653,6 +669,11 @@ esac
                 encoding="utf-8",
             )
             os.chmod(fake_podman, 0o755)
+            recovery = launcher_dir / "oc-launch-recovery.py"
+            pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
+            recovery.write_text(recovery.read_text().replace(
+                'if __name__ == "__main__":', pin + 'if __name__ == "__main__":',
+            ))
 
             home = td / "home"
             home.mkdir(mode=0o700)
@@ -700,7 +721,8 @@ esac
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
                 intent, placement = json.loads(spec_out.read_text(encoding="utf-8"))
-                self.assertEqual(set(placement), {"spec", "pod_id", "lifecycle_pid"})
+                self.assertEqual(set(placement), {"spec", "pod_id", "lifecycle_pid", "fresh_pod"})
+                self.assertIs(placement["fresh_pod"], True)
                 self.assertEqual(placement["pod_id"], TEST_HEX_C)
                 self.assertGreater(placement["lifecycle_pid"], 1)
                 self.assertEqual(intent["instance"], TEST_INSTANCE)

@@ -1,6 +1,6 @@
 """Private, owner-bound placement handoff for managed interactive launches."""
 
-from contextlib import contextmanager, ExitStack, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import fcntl
 import os
 from pathlib import Path
@@ -333,7 +333,8 @@ def _lifecycle_guard(intent, sandbox, parent, pid, checkpoint):
 
 
 def _validate_placement(raw):
-    if type(raw) is not dict or set(raw) != {"spec", "pod_id", "lifecycle_pid"}:
+    if (type(raw) is not dict or set(raw) - {"fresh_pod"} != {"spec", "pod_id", "lifecycle_pid"}
+            or type(raw.get("fresh_pod", False)) is not bool):
         raise ValueError("Invalid managed launch placement")
     pod_id = raw["pod_id"]
     pid = raw["lifecycle_pid"]
@@ -369,6 +370,24 @@ def _deferred_guard_errors(terminal):
     finally:
         for message in errors:
             terminal.error(message)
+
+
+@contextmanager
+def _rollback_disposition(channel, placement):
+    safe = type(placement) is dict and placement.get("fresh_pod") is True
+
+    def possible_create():
+        nonlocal safe
+        safe = False
+
+    try:
+        yield possible_create
+    finally:
+        if safe:
+            with suppress(LaunchRefusedError, OSError, ValueError):
+                channel.acknowledge(b"FAILED_SAFE\n", final=True)
+                # Keep the coprocess alive until the launcher has read EOF and closed its request pipe.
+                select.select([channel.reader], [], [], 5)
 
 
 def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal) -> int:
@@ -429,9 +448,14 @@ def _run_admission_session(channel, terminal):
         raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
     channel.finish()
     channel.acknowledge(b"ADMITTED\n")
-    spec, pod_id, pid = _validate_placement(channel.read_frame(time.monotonic() + SETUP_SECONDS))
+    placement = channel.read_frame(time.monotonic() + SETUP_SECONDS)
     channel.watch_owner()
-    with _deferred_guard_errors(terminal) as guarded_terminal, ExitStack() as creation:
+    with (
+        _rollback_disposition(channel, placement) as possible_create,
+        _deferred_guard_errors(terminal) as guarded_terminal,
+        ExitStack() as creation,
+    ):
+        spec, pod_id, pid = _validate_placement(placement)
         deadline = time.monotonic() + CREATION_SECONDS
         workspace = None
 
@@ -464,8 +488,13 @@ def _run_admission_session(channel, terminal):
 
         guard_held = True
 
+        def before_lease():
+            verify_approved_routes()
+            possible_create()
+
         def created():
             nonlocal guard_held
+            possible_create()
             verify_approved_routes()
             channel.acknowledge(b"CREATED\n", final=True)
             creation.close()
@@ -480,6 +509,6 @@ def _run_admission_session(channel, terminal):
         return broker._run_admitted_session(
             spec, plan, adapters, lock_dir, guarded_terminal, None,
             stop_event=channel.cancelled,
-            prepared_pod=pod_id, checkpoint=checkpoint, before_lease=verify_approved_routes,
+            prepared_pod=pod_id, checkpoint=checkpoint, before_lease=before_lease,
             created=created, cleanup_budget=cleanup_budget,
         )

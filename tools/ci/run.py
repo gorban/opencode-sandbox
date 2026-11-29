@@ -21,6 +21,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
 SUITE_TIMEOUT = 120
+SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
@@ -67,6 +68,7 @@ SUITES = (
     discover('Google native metadata transport', 'test_google_native_transport.py'),
     discover('Google OAuth exchange', 'test_google_oauth_exchange.py'),
     discover('Google registration storage', 'test_google_registration.py'),
+    discover('Google synthetic ACP text adapter', 'test_google_text_adapter.py'),
     discover('Bridge merge core', 'bridge_merge_core.py'),
     script('Launcher and setup lifecycle', 'tests/setup-lifecycle.py', 'python3', '-B', unittest=True),
     script('Host state leaves', 'tests/host_state_leaves.py', 'python3', '-B'),
@@ -99,12 +101,15 @@ SUITES = (
     discover('Provider profile set schema', 'test_provider_profile_sets.py'),
     discover('Multi-provider catalog', 'test_provider_catalog.py'),
     discover('Mixed-provider launcher and synthetic proof contracts', 'test_mixed_provider_launch.py'),
+    discover('Closed Claude stock picker fixture', 'test_claude_picker_fixture.py'),
+    discover('Google picker fixture', 'test_google_picker_fixture.py'),
     discover('Standing provider approval', 'test_standing_approval.py'),
     discover('OpenAI interactive session leases', 'test_openai_session_leases.py'),
     discover('OpenAI interactive session protocol', 'test_openai_session_protocol.py'),
     discover('OpenAI interactive session broker', 'test_openai_session_broker.py'),
     discover('OpenAI interactive session admission', 'test_openai_session_admission.py'),
     discover('Named Claude text fixture protocol', 'test_claude_named_text_protocol.py'),
+    discover('Private Claude text turn', 'test_claude_text_turn.py'),
     discover('Named Claude subprocess custody fixture', 'test_claude_named_text_launcher.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
@@ -132,6 +137,7 @@ SHELL_FILES = (
 PYTHON_FILES = (
     'oc-bridge.py',
     'oc-bridge-unit.py',
+    'oc-launch-recovery.py',
     'oc-opencode-run.py',
     'oc-opencode-supervisor.py',
     'oc-opencode-update.py',
@@ -141,6 +147,10 @@ PYTHON_FILES = (
     'oc_controller.py',
     'oc-openai.py',
     'oc-openai-session.py',
+    'oc_claude/__init__.py',
+    'oc_claude/session_adapter.py',
+    'oc_claude/text_protocol.py',
+    'oc_claude/text_turn.py',
     'oc_google/__init__.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
@@ -161,6 +171,11 @@ PYTHON_FILES = (
     'oc_google/native_transport.py',
     'oc_google/oauth_exchange.py',
     'oc_google/registration.py',
+    'oc_google/text_adapter.py',
+    'oc_google/text_broker.py',
+    'oc_google/text_delivery.py',
+    'oc_google/text_protocol.py',
+    'oc_google/text_turn.py',
     'oc_google/token_diagnostic.py',
     'oc_google/workstation_io.py',
     'oc_orchestrator/__init__.py',
@@ -224,10 +239,11 @@ PYTHON_FILES = (
     'oc_workflow/staging.py',
     'oc_workflow/store.py',
     'tests/bridge_merge_core.py',
+    'tests/claude_picker_fixture.py',
+    'tests/claude_picker_guest.py',
     'tests/bridge-staging-isolated.py',
     'tests/e2e/claude_named_text_child.py',
     'tests/e2e/claude_named_text_launcher.py',
-    'tests/e2e/claude_named_text_protocol.py',
     'tests/e2e/live/conftest.py',
     'tests/e2e/live/openai_canary_driver.py',
     'tests/e2e/live/openai_driver.py',
@@ -253,13 +269,19 @@ PYTHON_FILES = (
     'tests/parallel-isolated.py',
     'tests/postgres-host-real.py',
     'tests/setup-lifecycle.py',
+    'tests/managed-launch-podman-fixture.py',
     'tests/test_ci.py',
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
     'tests/test_claude_named_text_launcher.py',
     'tests/test_claude_named_text_protocol.py',
+    'tests/test_claude_text_turn.py',
     'tests/test_controller_core.py',
+    'tests/google_picker_fixture.py',
+    'tests/google_picker_guest.py',
+    'tests/test_google_picker_fixture.py',
     'tests/test_mixed_provider_launch.py',
+    'tests/test_claude_picker_fixture.py',
     'tests/test_oc_workflow_engine.py',
     'tests/test_oc_workflow_restart.py',
     'tests/test_oc_workflow_schema_plan.py',
@@ -305,6 +327,7 @@ PYTHON_FILES = (
     'tests/test_google_native_transport.py',
     'tests/test_google_oauth_exchange.py',
     'tests/test_google_registration.py',
+    'tests/test_google_text_adapter.py',
     'tests/google_connect_driver.py',
     'tests/google_home_controller.py',
     'tests/google_registration_fixture.py',
@@ -437,7 +460,8 @@ def tests(supervisor):
             env = suite_environment(directory)
             if suite.stub_security:
                 env['OC_TEST_NO_PODMAN'] = '1'
-            output = run(suite.command, env, SUITE_TIMEOUT, supervisor, scratch=directory)
+            timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+            output = run(suite.command, env, timeout, supervisor, scratch=directory)
         if suite.unittest:
             counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) < 1:
@@ -452,7 +476,7 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
+              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
               (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):

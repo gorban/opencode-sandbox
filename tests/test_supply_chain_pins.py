@@ -375,8 +375,8 @@ sys.exit(0)
         import shutil
         copy_dir = root / "launcher"
         copy_dir.mkdir(mode=0o700, exist_ok=True)
-        for helper in ("oc-bridge.py", "oc-bridge-unit.py", "oc-setup-lock.py", "oc-opencode-run.py",
-                       "oc-opencode-update.py", "oc-opencode-supervisor.py"):
+        for helper in ("oc-bridge.py", "oc-bridge-unit.py", "oc-launch-recovery.py", "oc-setup-lock.py",
+                       "oc-opencode-run.py", "oc-opencode-update.py", "oc-opencode-supervisor.py"):
             shutil.copy2(ROOT / helper, copy_dir / helper)
         launcher_text = (ROOT / "oc-sandbox").read_text(encoding="utf-8")
         needle = "account_home = pwd.getpwuid(os.geteuid()).pw_dir"
