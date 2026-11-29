@@ -548,7 +548,7 @@ def launch(state, case, verify_active=None, *, verify_inventory=None):
 def verify_support_inventory(before, after):
     require(before["pods"] == before["volumes"] == []
             and all(after[key] == before[key] for key in ("images", "networks", "secrets"))
-            and len(after["pods"]) == 1 and after["volumes"] == ["oc-chrome", "oc-home", "oc-openai-home"],
+            and len(after["pods"]) == 1 and after["volumes"] == ["oc-chrome", "oc-openai-home"],
             "Support setup changed the sealed inventory unexpectedly")
     (pod_id,) = after["pods"]
     pod = json.loads(podman("pod", "inspect", pod_id).stdout)
@@ -797,11 +797,17 @@ def main():
     sealed_inventory()
     launch(state, "tools", active, verify_inventory=support_inventory)
     warm_inventory = support_inventory()
+    created = podman("volume", "create", "--label", "oc.sandbox=1",
+                     "--label", "oc.instance=shared", "oc-home").stdout.decode().strip()
+    require(created == "oc-home", "Could not create the synthetic legacy volume")
+    seeded_inventory = inventory(podman, state.uid)
+    require(seeded_inventory == {**warm_inventory, "volumes": sorted([*warm_inventory["volumes"], "oc-home"])},
+            "Synthetic legacy volume creation changed other resources")
     legacy_identity = seed_legacy_marker()
 
     def stable_inventory():
         current = inventory(podman, state.uid)
-        require(current == warm_inventory, "An owned launch resource survived the proof")
+        require(current == seeded_inventory, "An owned launch resource survived the proof")
         verify_legacy_marker(legacy_identity)
         return current
 

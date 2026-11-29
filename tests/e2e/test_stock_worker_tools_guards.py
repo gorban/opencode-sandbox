@@ -56,7 +56,8 @@ class SealedGuestInventoryTests(unittest.TestCase):
         self.sealed = {"containers": ["devbox"], "images": ["base"], "networks": ["podman"],
                        "secrets": [], "pods": [], "volumes": []}
         self.warm = {**self.sealed, "containers": ["browser", "devbox", "infra"], "pods": ["support"],
-                     "volumes": ["oc-chrome", "oc-home", "oc-openai-home"]}
+                     "volumes": ["oc-chrome", "oc-openai-home"]}
+        self.seeded = {**self.warm, "volumes": ["oc-chrome", "oc-home", "oc-openai-home"]}
         self.current = self.sealed
         self.phases = []
         self.marker_checks = 0
@@ -76,6 +77,10 @@ class SealedGuestInventoryTests(unittest.TestCase):
         return self.current
 
     def inspect_support(self, *args):
+        if args == ("volume", "create", "--label", "oc.sandbox=1", "--label", "oc.instance=shared", "oc-home"):
+            self.phases.append("volume-create")
+            self.current = self.seeded
+            return SimpleNamespace(stdout=b"oc-home\n")
         self.assertEqual(args, ("pod", "inspect", "support"))
         self.phases.append("support")
         result = {"Name": "oc", "InfraContainerID": "infra", "Containers": [
@@ -109,11 +114,11 @@ class SealedGuestInventoryTests(unittest.TestCase):
 
     def test_sealed_guest_decline_precedes_warm_setup_and_final_report(self):
         result = self.run_guest()
-        self.assertEqual(self.phases, ["decline", "tools", "support", "support", "seed",
+        self.assertEqual(self.phases, ["decline", "tools", "support", "support", "volume-create", "seed",
                                       "hosted", "undeclared", "vault", "vault", "held"])
         self.assertEqual(self.marker_checks, 11)
         self.assertEqual(result["decline_inventory"], self.sealed)
-        self.assertEqual(result["inventory"], self.warm)
+        self.assertEqual(result["inventory"], self.seeded)
 
     def test_sealed_guest_decline_rejects_support_creation_before_tools(self):
         self.drift = "decline"
