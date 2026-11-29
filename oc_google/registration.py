@@ -951,7 +951,13 @@ def _held_profile_lifetime(held):
     except BaseException as primary:
         try:
             held.close()
-        except BaseException as cleanup:
+        except (KeyboardInterrupt, SystemExit) as cleanup:
+            uncertainty = RegistrationUnavailable("Google held profile cleanup requires inspection")
+            uncertainty.__cause__ = cleanup
+            cleanup.cleanup_uncertainties = getattr(cleanup, "cleanup_uncertainties", ()) + (uncertainty,)
+            cleanup.add_note(str(uncertainty))
+            raise
+        except Exception as cleanup:
             primary.add_note("Google held profile cleanup remains unresolved")
             if primary.__cause__ is None:
                 raise primary from cleanup

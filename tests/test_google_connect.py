@@ -1047,6 +1047,30 @@ class RuntimeCustodyTest(unittest.TestCase):
         self.assertIs(uncertainty.__cause__, storage)
         self.assertTrue(root.is_dir())
 
+    def test_runtime_cleanup_exit_is_not_hidden_by_an_active_error(self):
+        exit_request = SystemExit(17)
+        with patch.object(connect._RuntimeCustody, "cleanup", side_effect=exit_request):
+            with self.assertRaises(SystemExit) as caught:
+                with connect._private_runtime(self.parent, "fixture", False, self.owner):
+                    raise ValueError("fixture primary failure")
+        self.assertIs(caught.exception, exit_request)
+
+    def test_interrupted_runtime_cleanup_reports_private_custody_for_inspection(self):
+        interruption = KeyboardInterrupt("fixture cleanup interruption")
+
+        def cancelled(_label):
+            with connect._private_runtime(self.parent, "fixture", False, self.owner):
+                raise connect.ConnectError("Google sign-in cancelled.")
+
+        output = StringIO()
+        with patch.object(connect._RuntimeCustody, "cleanup", side_effect=interruption), \
+                patch.object(connect, "connect_for", side_effect=cancelled), redirect_stderr(output):
+            self.assertEqual(run_connect("fixture"), 130)
+        self.assertIn("Google sign-in cancelled.", output.getvalue())
+        self.assertIn("Google enrollment cleanup requires inspection.", output.getvalue())
+        uncertainty, = interruption.cleanup_uncertainties
+        self.assertIsInstance(uncertainty, connect.CustodyUnconfirmed)
+
     def test_public_error_projection_keeps_safe_primary_and_inspection_notice(self):
 
         def cancelled(_label):

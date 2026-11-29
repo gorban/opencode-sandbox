@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import time
 
 from oc_orchestrator.runtime import Failure, check_private_directory, host
@@ -196,7 +197,11 @@ def _confirm_no_spawn(custody, replica, failure):
             custody.no_spawn(replica)
         elif replica is not None:
             replica._failed_to_spawn()
-    except BaseException as cleanup:
+    except (KeyboardInterrupt, SystemExit) as cleanup:
+        uncertainty = NativeRetirementUnconfirmed("Google native no-spawn custody receipt requires inspection.")
+        retain_cleanup_failure(cleanup, uncertainty, cleanup)
+        raise
+    except Exception as cleanup:
         uncertainty = NativeRetirementUnconfirmed("Google native no-spawn custody receipt requires inspection.")
         retain_cleanup_failure(failure, uncertainty, cleanup)
 
@@ -227,17 +232,21 @@ def _run_service(namespace, after_stop=None, *, enrollment_scope=None, reserve_s
     process = _launch_service(namespace, reserve_spawn=reserve_spawn, fence=fence, replica=replica,
                               custody=custody, authorized=authorized)
     service = NativeService(namespace.unit, process, namespace.description, enrollment_scope)
+    pin_complete = False
     try:
         identity, fd = _pin(service)
-    except BaseException as pin_error:
-        try:
-            _close_pipes(process)
-            if process.poll() is None:
-                with suppress(ProcessLookupError):
-                    process.kill()
-            process.wait(timeout=3)
-        finally:
-            raise NativeRetirementUnconfirmed("Google native launch ownership could not be attested") from pin_error
+        pin_complete = True
+    finally:
+        if not pin_complete:
+            pin_error = sys.exception()
+            try:
+                _close_pipes(process)
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                process.wait(timeout=3)
+            finally:
+                raise NativeRetirementUnconfirmed("Google native launch ownership could not be attested") from pin_error
     object.__setattr__(service, "attested", identity)
     failure = None
     try:
@@ -263,7 +272,11 @@ def _run_service(namespace, after_stop=None, *, enrollment_scope=None, reserve_s
         try:
             if custody is not None and service.retired is not None:
                 custody.retire(service.retired)
-        except BaseException as cleanup:
+        except (KeyboardInterrupt, SystemExit) as cleanup:
+            uncertainty = NativeRetirementUnconfirmed("Google native retirement custody receipt requires inspection.")
+            retain_cleanup_failure(cleanup, uncertainty, cleanup)
+            raise
+        except Exception as cleanup:
             uncertainty = NativeRetirementUnconfirmed("Google native retirement custody receipt requires inspection.")
             retain_cleanup_failure(failure, uncertainty, cleanup)
         finally:

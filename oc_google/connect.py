@@ -498,7 +498,11 @@ def _private_runtime(parent, label, cold, owner):
         finally:
             try:
                 custody.cleanup()
-            except BaseException as cleanup:
+            except (KeyboardInterrupt, SystemExit) as cleanup:
+                uncertainty = CustodyUnconfirmed("Google enrollment cleanup requires inspection.")
+                retain_cleanup_failure(cleanup, uncertainty, cleanup)
+                raise
+            except Exception as cleanup:
                 uncertainty = CustodyUnconfirmed("Google enrollment cleanup requires inspection.")
                 retain_cleanup_failure(failure, uncertainty, cleanup)
 

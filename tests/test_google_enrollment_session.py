@@ -963,6 +963,16 @@ class ColdMetadataSessionTest(unittest.TestCase):
         self.assertIs(result.exception, primary)
         self.assertIs(result.exception.__cause__, cleanup)
 
+    def test_profile_cleanup_exit_is_not_hidden_by_an_active_error(self):
+        exit_request = SystemExit(17)
+        held = Mock()
+        held.close.side_effect = exit_request
+        with self.assertRaises(SystemExit) as caught, registration._held_profile_lifetime(held):
+            raise ValueError("fixture primary failure")
+        self.assertIs(caught.exception, exit_request)
+        uncertainty, = exit_request.cleanup_uncertainties
+        self.assertIsInstance(uncertainty, registration.RegistrationUnavailable)
+
     def test_owner_loss_after_receipt_cannot_create_a_replica(self):
         root, unit = self.make_replica_root()
         current = iter((True, False))

@@ -11,7 +11,10 @@ from unittest.mock import Mock, call, patch
 
 from oc_google.native_enrollment_acp import NativeAcpError
 from oc_google.native_namespace import NativeNamespaceError
-from oc_google.native_service import NativeInvocation, NativeRetirementUnconfirmed, NativeService, _run_service, _stop, open_cold_service
+from oc_google.native_service import (
+    NativeInvocation, NativeRetirementUnconfirmed, NativeService, _confirm_no_spawn, _run_service, _stop,
+    open_cold_service,
+)
 
 
 class NativeServiceTest(unittest.TestCase):
@@ -175,6 +178,48 @@ class NativeServiceTest(unittest.TestCase):
         process.stdout.close.assert_called_once_with()
         process.kill.assert_called_once_with()
         process.wait.assert_called_once_with(timeout=3)
+
+    def test_failed_pin_exit_still_reaps_the_unattested_launcher(self):
+        namespace = Mock(unit=self.unit, description=self.description)
+        process = Mock()
+        process.poll.return_value = None
+        pin_error = SystemExit(23)
+        with patch("oc_google.native_service._spawn", return_value=process), \
+                patch("oc_google.native_service._pin", side_effect=pin_error):
+            with self.assertRaises(NativeRetirementUnconfirmed) as caught, _run_service(namespace):
+                self.fail("an unattested launcher escaped")
+        self.assertIs(caught.exception.__cause__, pin_error)
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=3)
+
+    def test_no_spawn_cleanup_exit_is_not_hidden_by_launch_failure(self):
+        exit_request = SystemExit(17)
+        custody = Mock()
+        custody.no_spawn.side_effect = exit_request
+        with self.assertRaises(SystemExit) as caught:
+            _confirm_no_spawn(custody, None, ValueError("fixture launch failure"))
+        self.assertIs(caught.exception, exit_request)
+        uncertainty, = exit_request.cleanup_uncertainties
+        self.assertIsInstance(uncertainty, NativeRetirementUnconfirmed)
+
+    def test_retirement_cleanup_exit_is_not_hidden_by_primary_error(self):
+        namespace = Mock(unit=self.unit, description=self.description)
+        exit_request = SystemExit(17)
+        custody = Mock()
+        custody.retire.side_effect = exit_request
+
+        def stopped(service, identity, _fd):
+            object.__setattr__(service, "retired", identity)
+
+        with patch("oc_google.native_service._spawn"), \
+                patch("oc_google.native_service._pin", return_value=(self.identity, 9)), \
+                patch("oc_google.native_service._stop", side_effect=stopped), \
+                patch("oc_google.native_service.os.close"):
+            with self.assertRaises(SystemExit) as caught, _run_service(namespace, custody=custody):
+                raise ValueError("fixture primary failure")
+        self.assertIs(caught.exception, exit_request)
+        uncertainty, = exit_request.cleanup_uncertainties
+        self.assertIsInstance(uncertainty, NativeRetirementUnconfirmed)
 
     def test_interrupted_wait_preserves_the_post_stop_drain_failure(self):
         service = NativeService(self.unit, Mock(), self.description)
