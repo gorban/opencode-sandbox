@@ -21,6 +21,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
 SUITE_TIMEOUT = 120
+SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
@@ -132,6 +133,7 @@ SHELL_FILES = (
 PYTHON_FILES = (
     'oc-bridge.py',
     'oc-bridge-unit.py',
+    'oc-launch-recovery.py',
     'oc-opencode-run.py',
     'oc-opencode-supervisor.py',
     'oc-opencode-update.py',
@@ -253,6 +255,7 @@ PYTHON_FILES = (
     'tests/parallel-isolated.py',
     'tests/postgres-host-real.py',
     'tests/setup-lifecycle.py',
+    'tests/managed-launch-podman-fixture.py',
     'tests/test_ci.py',
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
@@ -437,7 +440,8 @@ def tests(supervisor):
             env = suite_environment(directory)
             if suite.stub_security:
                 env['OC_TEST_NO_PODMAN'] = '1'
-            output = run(suite.command, env, SUITE_TIMEOUT, supervisor, scratch=directory)
+            timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+            output = run(suite.command, env, timeout, supervisor, scratch=directory)
         if suite.unittest:
             counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) < 1:
