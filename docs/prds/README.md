@@ -69,9 +69,10 @@ reservation explicitly in this index.
   takes it marks this line `[*]` and adds its name and branch. It alone edits the shared files
   of `apps/dashboard/` listed under the [code home](prd_m3a3.md#code-home), and it owns the
   typed client in `apps/dashboard/src/lib/client/`.
-- [ ] Shared UI contract and fixture set
-  ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — open. The workstream that takes it
-  marks this line `[*]` and adds its name and branch. It owns
+- [*] Shared UI contract and fixture set
+  ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — **Shared UI contract**
+  (`ui-contract-design`, then `ui-contract`; design
+  [walkthrough](spikes/m/ui-contract/WALKTHROUGH.md)). It owns
   `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
   own branch from the start and merges into `apps/dashboard/` only after the base is seeded
   (step 2). The client is built on its work in step 5.
