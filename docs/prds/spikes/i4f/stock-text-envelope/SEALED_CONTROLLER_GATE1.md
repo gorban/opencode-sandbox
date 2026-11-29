@@ -150,12 +150,14 @@ separators.
 For final public-launch acceptance, freeze the later runtime candidate and
 refresh both captures on the intended acceptance day. Review the refreshed
 templates and capture evidence, then freeze their digests and the day in
-the acceptance manifest bound to that runtime candidate. Run the candidate
-on that same UTC day. If capture, review and execution cannot finish within
-the date window, refresh on the later intended day with a new reviewed
-manifest. Earlier design captures and the #148 tool fixture do not qualify
-this runtime candidate. A separately reviewed reusable date rule is an
-alternative to this day-specific procedure.
+the acceptance manifest bound to that runtime candidate. Record the SHA-256
+of the exact reviewed acceptance manifest for the trusted supervisor to
+bind into the [one-launch authorization](../public-text-admission/IMPLEMENTATION_GATE1.md#date-bound-runtime-evidence).
+Run the candidate on that same UTC day. If capture, review and execution
+cannot finish within the date window, refresh on the later intended day
+with a new reviewed manifest. Earlier design captures and the #148 tool
+fixture do not qualify this runtime candidate. A separately reviewed reusable
+date rule is an alternative to this day-specific procedure.
 
 A reusable date slot would require a separate reviewed change and real
 same-build captures on different UTC dates including a single-digit day.

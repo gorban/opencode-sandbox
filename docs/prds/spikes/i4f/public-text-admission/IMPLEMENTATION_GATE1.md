@@ -83,19 +83,34 @@ candidate is frozen, refresh two independent captures on its intended
 acceptance UTC day and review both results and their exact templates. Use a
 separate immutable acceptance manifest to bind the candidate source tree,
 stock binary, image, config and workspace to that day, the two capture
-receipts and the reviewed exact template digests. Verify the manifest and
-match the complete instruction bytes, including the literal date line.
-Require the same measured inputs or an explicitly reviewed equivalence.
+receipts and the reviewed exact template digests. After review, the trusted
+guest supervisor carries the expected SHA-256 of the exact manifest bytes
+in the one-launch foreground authorization over the private inherited
+channel. The expected digest comes from the reviewed acceptance record.
+Before setup, require that authorization and compare its expected digest
+with the SHA-256 computed over the manifest bytes read into the sealed
+launcher. Refuse a missing, malformed or mismatched digest. Use those same
+verified bytes to check the capture receipts and templates, and retain the
+verified inputs for the launch.
+Never derive the expected digest from a launch-time file, environment value
+or manifest field. Match the complete instruction bytes, including the
+literal date line. Require the same measured inputs or an explicitly
+reviewed equivalence.
 
 The sealed launcher refuses a stale or unreadable UTC day at preflight
 before setup. Recheck it before activation and under authority at the claim,
 each physical write and success publication. On observed rollover or clock
 failure, latch stop, refuse further writes and leave any committed claim or
-settlement as evidence for retirement. Verify a stale manifest gives no
-setup, and exercise rollover before claim and between bounded writes. A
-later matching sample cannot reopen the run. Refresh and review evidence for
-another UTC day or adopt a separately reviewed reusable rule, with
-independent same-build cross-day evidence including a single-digit date.
+settlement as evidence for retirement. Keep the original one-launch
+authorization and substitute a same-day manifest with matching replacement
+receipts and templates. Require refusal before setup, with zero pod creates,
+grants, listener publication or attach. Use the unchanged approved bundle
+with its bound authorization as the positive control. Verify a stale
+manifest gives no setup, and exercise rollover before claim and between
+bounded writes. A later matching sample cannot reopen the run. Refresh and
+review evidence for another UTC day or adopt a separately reviewed reusable
+rule backed by independent same-build cross-day evidence including a
+single-digit date.
 The [#148 stock-tool date gate](../stock-tool-admission/DATE-NORMALIZATION.md#verification)
 is separate.
 
@@ -110,7 +125,7 @@ is separate.
 | `PreparedRouteGrant.dispatch_once` covers the durable claim and one nonblocking write. Its spent bit does not authorize subsequent slices or delivery. | Create a private same-claim attempt identity under the same authority mutex as the grant and stop state. The owner authenticates the fixed fake peer before preparing credential-bearing application bytes. Use host-owned TLS memory buffers and explicit nonblocking raw sends of prepared ciphertext. Stop and revalidate before each kernel submission on either socket. No polling, parsing, process wait or hidden transport write under the mutex. |
 
 ```text
-verify measured guest entry, foreground approval, TOML and fake peer
+verify measured guest entry, foreground approval with acceptance manifest digest, TOML and fake peer
 under lifecycle create and verify quarantined resources with durable custody
 transfer custody, arm the bounded release receive state and send sealed CREATED
 shell verifies CREATED and EOF, then releases and waits for worktree and lifecycle helpers in order
