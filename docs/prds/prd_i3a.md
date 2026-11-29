@@ -38,6 +38,12 @@ sign-in lifecycle, and SSH onboarding remain with the [Outside-in integrations](
       settings against the approved job incarnation. Refuse an already-running legacy or
       manual instance, and refuse missing or mismatched records. A managed worker restart
       may recover its own job state only.
+  - [x] Keep the managed launch's shared setup off legacy `oc-home`: do not create or relabel
+        that volume in managed mode, including setup-only `-n`. Continue relabeling `/sandbox`
+        and preserve legacy launch behavior (`codex/managed-home-relabel-isolation`). Stubbed
+        normal and `-n` regressions fail on the old source and pass with the fix; a real-Podman
+        SELinux check preserves a pre-existing synthetic legacy marker's identity and label.
+        The broader private-worker-home requirement above remains open.
 - [ ] **Put account connection in a trusted workstation surface.** An operator may initiate
       `/connect` from the host orchestrator UI if the credential exchange, storage, refresh, and
       upstream calls run under a host identity isolated from workers and any untrusted

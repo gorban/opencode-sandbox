@@ -1149,6 +1149,8 @@ esac
         self.assertFalse(capture_file.exists(), "Legacy mode must not invoke managed supervisor")
         log_text = podman_log.read_text(encoding="utf-8")
         self.assertIn("podman create -it --rm --name oc-agent", log_text)
+        self.assertIn("podman volume exists oc-home", log_text)
+        self.assertIn("-v oc-home:/home-vol", log_text)
         self.assertIn("-v oc-home:/root", log_text)
         self.assertNotIn("oc-openai-home", log_text)
 
@@ -1189,6 +1191,26 @@ esac
             )
             self.assertEqual(res_g.returncode, 2, f"argv={argv} stderr={res_g.stderr}")
             self.assertIn("not yet qualified", res_g.stderr)
+
+    def test_managed_launch_never_prepares_legacy_home_volume(self):
+        script, stub_dir, _capture_file, podman_log = self._prepare_stub_checkout()
+        _home, env = self._prepare_home("managed_volume", script, stub_dir, with_toml=True)
+        for args in ([], ["-n"]):
+            with self.subTest(args=args):
+                podman_log.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(script), *args],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                calls = podman_log.read_text(encoding="utf-8").splitlines()
+                legacy_calls = [line for line in calls if
+                                line.startswith("podman volume exists oc-home") or
+                                line.startswith("podman volume create ") and line.endswith(" oc-home") or
+                                "-v oc-home:/home-vol" in line or "-v oc-home:/root" in line]
+                self.assertEqual(legacy_calls, [], legacy_calls)
+                if not args:
+                    self.assertTrue(any("oc-openai-home" in line for line in calls))
 
 
 class MixedProviderContractAndLifecycleTests(unittest.TestCase):
