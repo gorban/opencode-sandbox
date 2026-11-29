@@ -53,21 +53,23 @@ cover all of the following and its Gate 2 must verify them together.
    pinning and lifetimes before admitting the route. Keep provider registration synthetic.
 2. Create and retire the socket-only relay through the verified launch lifecycle. Check
    the relay image, command, socket inode, SELinux contexts and process lifetime. Verify
-   authenticated transfer of the original worker connection. Apply the bearer check and
+   authenticated relay transfer of the original job connection. Apply the bearer check and
    one bounded parser to that descriptor. Reject invalid framing and input queued past
    the first declared request before admission, bind the exact consumed bytes, and close
    after the first response or refusal. A later arrival on the same descriptor cannot be
    parsed as another request.
 3. Durably record the possibly-sent claim before the first credential-bearing send. Use
    the common fence for physical writes and revocation. Authenticate the provider
-   terminal outcome, durably settle it, and read it back before writing any response
-   bytes to the original worker. Confirm exact response submission before releasing
-   the turn. Preserve claims on uncertain delivery or settlement. Prove exact `ok`
+   terminal outcome and complete the effective settlement and durable readback protocol
+   below before writing any response bytes to the original worker. Confirm exact response
+   submission before releasing the turn. Preserve claims on uncertain delivery or settlement.
+   Prove exact `ok`
    and zero tool calls through the ordinary Full launcher with independent physical-write
    evidence, a positive control and verified teardown.
 4. Prove the copied-bearer, wrong peer/job/incarnation, and queued pipeline refusals in
-   the table below. A hostile request may carry the genuine bearer. The authenticated
-   original descriptor and its verified relay and job identity must still match.
+   the table below. A hostile request may carry the genuine bearer. The original
+   descriptor and its authenticated relay and job binding must still match. Exercise
+   the same-job control to measure what that binding establishes.
 
 The predecessor leaves the broader Full and Mini picker matrix and other providers to
 their existing lanes. Reconcile actual interfaces and lock ordering at its merged source
@@ -81,7 +83,11 @@ returns the tool walkthrough to Gate 1.
   sandbox placement, one local `patch` operation and one continuation. Bind it to the
   provider instance, upstream model, credential generation, billing and exposure authority,
   configuration, lease, job incarnation and selection epoch. The worker bearer and picker
-  metadata carry discovery and request identity. They cannot issue a grant or approve a switch.
+  metadata carry discovery and request identity. The bearer plus the authenticated relay
+  transfer establish a job-scoped capability. Another process in the admitted job that
+  obtains the current bearer and can reach the admitted relay can present that capability.
+  The broker makes no process-origin guarantee. The capability cannot issue a grant or
+  approve a switch.
 - **Request projection**. Stock Full advertises several function definitions even when only one
   will be admitted. Measure and verify the pinned client's exact stock request shape before
   lowering it. Forward only the trusted `patch` definition and required canonical request
@@ -99,8 +105,8 @@ returns the tool walkthrough to Gate 1.
 - **Continuation**. Accept exactly one continuation that repeats the accepted canonical history
   and appends the single handed-off call and bounded expected result in order. Bind the handoff
   to its exact response identity, call ID, canonical arguments, launch binding and original
-  worker connection. Require a new, separately authenticated original TCP descriptor from
-  the same admitted relay and job incarnation. Record the originating and continuation
+  worker connection. Require an authenticated transfer of a new original TCP descriptor
+  from the same admitted relay and job incarnation. Record the originating and continuation
   request identities. The final hop offers zero tools and allows only the expected terminal
   text. An accounting or handoff uncertainty retires the grant for the rest of the launch.
 
@@ -117,11 +123,11 @@ preflight:
     attach OpenCode with inference closed until the launch identity and grant are installed
 
 first canonical request:
-    authenticate worker peer and verify all current route and launch bindings
+    verify the bearer, authenticated relay transfer and current route and job bindings
     validate fresh fixed prompt, empty prior chat and pinned request shape
     lower to the single trusted patch capability
     under the common route, owner, connection, lease and exposure fence:
-        durably reserve and consume the initial slot before the first upstream write
+        durably reserve and atomically claim the initial slot before the first upstream write
         recheck current authority and submit the first credential-bearing bytes in the fence
     fence any subsequent physical submission when finishing the request
     buffer and authenticate the complete response, exact call, terminal usage and EOF
@@ -129,8 +135,9 @@ first canonical request:
 worker handoff:
     under the same authority and journal/version fence:
         verify the exact grant, request, response and original worker connection
-        durably settle the initial request and publish a pending handoff
-        read back the current durable settlement and pending handoff together
+        durably publish and read back provisional terminal evidence and a pending handoff
+        atomically settle the initial claim only if pending stop is clear
+        durably record and read back the winning settlement bound to the pending handoff
     for each physical worker submission before the final slice, including headers:
         under the same fence verify authority, connection, pending evidence and journal version
         submit the exact next bounded byte slice on the original worker stream
@@ -140,19 +147,21 @@ worker handoff:
         open the single continuation slot
 
 continuation:
-    authenticate a new original worker descriptor from the admitted relay and job
+    verify the bearer and authenticated transfer of a new descriptor for the admitted job
     validate one canonical request and exact ordered history extension
     under the common fence:
         require live authority and verified settled and fully submitted handoff evidence
-        durably reserve and consume the continuation slot before the first upstream write
+        durably reserve and atomically claim the continuation slot before the first upstream write
         recheck current authority and submit the first credential-bearing bytes in the fence
     fence subsequent physical upstream submissions for this tool-free turn
-    authenticate the exact terminal text and usage, settle durably and read back
+    authenticate the exact terminal text and usage
+    apply the same provisional evidence, atomic settlement and durable readback protocol
     deliver the final worker response under the same physical-write fence and close the grant
 
 recovery:
     handle only the measured startup title locally with zero provider writes
-    retire on approval decline, disconnect, lease loss, revocation or owner loss
+    on foreground SIGINT delivery, immediately latch pending stop in the signal path
+    retire on pending stop, approval decline, disconnect, lease loss, revocation or owner loss
     cancel active streams and refuse further sends on the retired grant
     retain unresolved claims and handoff evidence if delivery or settlement is uncertain
     after restart, retire the old launch and require fresh authority before a new attempt
@@ -162,9 +171,9 @@ recovery:
 Use atomic, mutually exclusive claims for both slots. Record the pending handoff with
 the exact request and response identities, original worker descriptor identity, batch and
 digest of the bounded worker response bytes including the terminator. Bind the matching
-settlement and pending row to one verified journal version. Persist each transition and
-verify durable file and directory publication or equivalent transactional durability.
-Read back that exact version from the trusted store. A partial or uncertain publication
+terminal evidence and pending row to one verified journal version. Persist and read back
+each required record from the trusted store. Verify durable file and directory
+publication or equivalent transactional durability. A partial or uncertain publication
 closes the grant and preserves the owner-only journal. The submitted row records full
 socket submission of the bounded response. Bytes accepted by the kernel can arrive later.
 
@@ -188,18 +197,58 @@ must be zero additional physical worker or upstream submissions. After any bytes
 have been written, keep the claim until authoritative settlement. Consider crediting
 a proven unsent claim only with independent evidence and separate review.
 
+The foreground SIGINT path sets a sticky pending-stop bit in the launch's atomic state
+immediately, using a signal-safe operation without waiting for the cancellation worker
+or common fence. Check that bit at every physical send's final authority check and before
+writing provisional terminal or handoff evidence. If SIGINT arrives after a send's final check,
+that one in-flight syscall may submit a prefix or the full bounded slice. Keep any
+unsettled exposure claim spent and held for reconciliation. Preserve an already settled
+outcome and retain evidence of interrupted worker delivery and handoff. Keep continuation
+admission closed. Recheck before any later send or effective settlement, including when
+the syscall submitted the worker terminator.
+
+Effective terminal settlement, opening the continuation slot, claiming either slot, and
+releasing a slot or claim each require an atomic conditional update of the same launch
+state under the common fence. The update must require the expected state with the stop
+bit clear.
+The signal path must set the bit without overwriting concurrent slot or claim state.
+A check before a separate state update is insufficient.
+
+On both hops, durably publish and read back provisional terminal evidence before the
+atomic settlement. That update decides effective settlement and its exposure hold
+disposition together. If SIGINT wins, retain the claim and hold. A journal write or
+readback that races SIGINT cannot settle the claim by itself. If settlement wins, durably
+record and read back proof of the winning transition bound to that exact claim and
+journal version. A later SIGINT preserves that outcome and stops further sends and
+admission. Finishing that record documents the earlier atomic disposition. It performs
+no new release or admission. Live and restart readers treat provisional evidence,
+or ambiguous or missing proof of the winning settlement, as still held for retirement
+and reconciliation. Require durable proof and readback before any dependent response
+submission, continuation admission, or accounting credit.
+
+Complete any required journal publication and readback before the atomic slot or
+claim release transition. If SIGINT wins, refuse that transition. Journal evidence
+published during the race remains available to retirement for reconciliation. A new
+launch starts closed and cannot resume the previous launch's effective state.
+
 ## Verification on the exact candidate
 
 | Case | Observation |
 | --- | --- |
 | Sealed positive Full launch | Two complete inference requests and two witnessed first credential-bearing submissions, one settled and fully submitted tool handoff, and one continuation claim. Exact fixture file bytes and one stock tool part. Exact final `ok`. Report the local title, TLS setup, and any discovery or metadata traffic separately. |
 | Before authorization, decline, wrong model, other instance, wrong incarnation or stale epoch | Zero claims, zero physical inference submissions, and zero complete inference requests for the rejected case. A separate positive control shows the synthetic peer is reachable through the correct route. |
-| Copied genuine current bearer | Copy the valid bearer onto a reachable test path outside the admitted relay, an independent job's relay, and a later launch incarnation. Witness off-channel delivery to the appropriate rejection boundary. Only the admitted original channel succeeds. The failures add zero claims and physical inference sends. |
+| Copied genuine current bearer | Copy the valid bearer onto a reachable test path outside the admitted relay, an independent job's relay, and a later launch incarnation. Witness off-channel delivery to the appropriate rejection boundary. A separately tested request on the admitted job channel succeeds. The failures add zero claims and physical inference sends. |
+| Same-job bearer control | A different process in the admitted job presents the current bearer through the admitted relay in an independent synthetic launch. With a matching request and a fresh grant it can consume the same job-scoped slot. Without a usable grant or with mismatched request data, it adds zero claims and sends. Account for the stock execution proof separately through the measured client, file bytes and session export. |
 | Pipelined descriptor | Queue two requests in one transferred descriptor before parsing, including a syntactically valid continuation or another valid bearer. Require refusal before any claim or send. A second request arriving after parsing begins must never be processed as a second request. Verify the bounded close. |
 | Extra tool, wrong fixture path, hosted tool, malformed call, second call or incomplete upstream stream | Zero worker tool dispatch. Bad worker declarations add zero inference submissions. A bad upstream response keeps the already-sent initial claim and adds zero continuation claims or sends. |
 | Mutated history, mismatched result, duplicate and racing continuations | Invalid requests add zero claims and sends. Pause between the final worker syscall and durable publication and race the exact valid continuation. It cannot claim a pending or uncertain row. After verified full submission, two valid copies can collectively claim at most once. A matching forged result can satisfy the shape check and remains untrusted. |
 | Settlement and handoff failures | Fail settlement, pending publication, readback and journal verification before the first worker write. Observe zero worker response submissions in each case. Fail submitted publication or readback after the last slice. The worker may already have received the response, while the continuation stays closed and evidence is retained. |
 | Revocation or lost owner at physical write boundaries | Insert a barrier after final validation and before the actual syscall, covering the first credential-bearing upstream send on each hop and each class of worker submission, including the terminator. Exercise both orders. If the holder of the write fence wins, revocation waits and later writes stop. If revocation wins, revalidation refuses the send. Also force a blocked send, then revoke before its readiness retry. Witness zero post-revocation submission of bytes even when earlier bytes arrive later. |
+| Foreground SIGINT with cancellation delayed | Pause after the final authority and latch check and before a physical send, deliver SIGINT, and hold the cancellation worker before it acquires the fence. The in-flight syscall can submit only the already-checked bounded slice. All later sends, settlement or handoff publication, continuation admission and release observe the latch while cancellation is still delayed. Exercise the first upstream send on each hop and the final worker slice. Verify an unsettled claim stays spent and held. After settlement, the outcome stands and interrupted delivery and handoff evidence are retained. The continuation stays closed even if the worker received the terminator. Also deliver SIGINT before the final check and witness zero submissions for that send. |
+| Foreground SIGINT during terminal settlement | On each hop, pause after final settlement validation and before the atomic settlement update, with provisional evidence durably published and read back. Deliver SIGINT while the cancellation worker waits for the fence, then resume the update. The stop-winning order keeps the claim and exposure hold and blocks later sends and admission. Verify live and restart readers preserve the hold with only provisional evidence or uncertain proof. In the settlement-winning order, deliver SIGINT after the update and before recording its outcome. The durable record preserves that outcome. Later sends and admission still observe the stop. In a separate run, crash after settlement wins and before its proof is durable. Restart must retain the hold and retire the launch. |
+| Foreground SIGINT while opening continuation | Pause after final validation and before journal publication or the atomic opening update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, the slot never opens, the initial settlement stands, and the journal retains handoff evidence even if publication and readback succeeded. If opening wins first, the later stop still blocks claims. |
+| Foreground SIGINT while claiming either slot | On each hop, pause after final validation and before journal publication or the atomic claim update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, observe zero new effective claims and sends. Retain provisional reservation evidence and reconcile any ambiguity. On the continuation hop the prior initial settlement stands. If the claim wins first, preserve the committed claim and verify the later stop blocks sending. |
+| Foreground SIGINT during release | Pause after final validation and before journal publication or the atomic release update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, the release does not occur. A live unsettled claim whose release lost remains held. If release wins first, preserve that disposition. Both orders preserve any prior proven settlement and block later use of the stopped launch. |
 | Partial sends and journal recovery | Force a credential-bearing prefix to be accepted before disconnect or abort. Historical peer parsing can report zero complete requests, while physical send instrumentation must report the first submission and prefix. Do the same on the worker response. Neither case may release unsettled accounting, enable a continuation, or replay on restart. |
 | Delivery, report or cleanup failure | Keep the bounded owner-only journal without raw bearer or credential data. Confirm retirement by identity and retain recoverable evidence for uncertain resources. |
 | Credential custody and job visibility | A synthetic credential sentinel is known present to the host credential owner. OpenCode, its tool subprocess and relay cannot read the host sentinel through their mounted filesystems, process environment, arguments or inherited descriptors. The stock tool can read job-owned data in a separate containment control. Verify no external provider egress and no original workstation profile mounts. |
