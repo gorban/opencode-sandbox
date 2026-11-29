@@ -131,11 +131,29 @@ class SealedGuestInventoryTests(unittest.TestCase):
 
 class SealedGuestLegacyMarkerTests(unittest.TestCase):
     def setUp(self):
-        scratch = self.enterContext(tempfile.TemporaryDirectory(dir=Path.home().resolve()))
-        home = Path(scratch)
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        home = Path(scratch).resolve()
+        host_anchors = {(info.st_dev, info.st_ino) for info in (path.stat() for path in home.parents)}
+        self.real_fstat = os.fstat
+        self.walked = set()
+
+        def synthetic_anchors(fd):
+            info = self.real_fstat(fd)
+            if (info.st_dev, info.st_ino) in host_anchors:
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_uid=0, st_mode=info.st_mode & ~0o022)
+            self.walked.add((info.st_dev, info.st_ino))
+            return info
+
+        # Model the sealed guest's protected ancestors outside the owned fixture.
+        # Directory traversal, ownership and file checks below this boundary use real metadata.
+        self.enterContext(patch.object(guest_fixture.os, "fstat", side_effect=synthetic_anchors))
         self.storage = home / ".local/share/containers/storage"
         self.mountpoint = self.storage / "volumes/oc-home/_data"
-        self.mountpoint.mkdir(mode=0o700, parents=True)
+        current = home
+        for part in self.mountpoint.relative_to(home).parts:
+            current /= part
+            current.mkdir(mode=0o700)
         self.marker = self.mountpoint / "legacy-credential-marker"
         self.enterContext(patch.object(guest_fixture, "TEST_HOME", home))
         self.enterContext(patch.object(guest_fixture, "podman", self.inspect_volume))
@@ -145,33 +163,52 @@ class SealedGuestLegacyMarkerTests(unittest.TestCase):
         return SimpleNamespace(stdout=json.dumps([{"Name": "oc-home", "Mountpoint": str(self.mountpoint)}]))
 
     def test_sealed_guest_legacy_marker_rejects_unsafe_ancestor(self):
+        ancestor = self.mountpoint.parent
         outside = self.storage / "target"
-        outside.mkdir(mode=0o700)
-        self.mountpoint.rmdir()
-        self.mountpoint.symlink_to(outside)
+        ancestor.rename(outside)
+        ancestor.symlink_to(outside)
         with self.assertRaises(OSError):
             guest_fixture.seed_legacy_marker()
-        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((outside / self.mountpoint.name / self.marker.name).exists())
 
-    def test_sealed_guest_legacy_marker_rejects_writable_volume(self):
-        self.mountpoint.chmod(0o770)
-        with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
-            guest_fixture.seed_legacy_marker()
-        self.assertFalse(self.marker.exists())
+    def test_sealed_guest_legacy_marker_rejects_writable_volume_or_parent(self):
+        for directory in (self.mountpoint, self.mountpoint.parent):
+            with self.subTest(directory=directory.name):
+                self.walked.clear()
+                directory.chmod(0o770)
+                info = directory.stat()
+                with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                    guest_fixture.seed_legacy_marker()
+                self.assertIn((info.st_dev, info.st_ino), self.walked)
+                self.assertFalse(self.marker.exists())
+                directory.chmod(0o700)
+
+    def test_sealed_guest_legacy_volume_refuses_a_real_writable_host_ancestor(self):
+        public_tmp = Path("/tmp").resolve()
+        if not public_tmp.stat().st_mode & 0o022:
+            self.skipTest("The actual /tmp directory is protected")
+        with (tempfile.TemporaryDirectory(dir=public_tmp) as scratch,
+              patch.object(guest_fixture.os, "fstat", self.real_fstat)):
+            directory = Path(scratch)
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.open_legacy_volume(directory, os.getuid())
 
     def test_sealed_guest_legacy_marker_rejects_wrong_owner(self):
         target = self.mountpoint.stat()
         fstat = os.fstat
+        rejected = []
 
         def wrong_owner(fd):
             info = fstat(fd)
             if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                rejected.append(info.st_ino)
                 return SimpleNamespace(st_uid=target.st_uid + 1, st_mode=info.st_mode)
             return info
 
         with patch.object(guest_fixture.os, "fstat", side_effect=wrong_owner):
             with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
                 guest_fixture.seed_legacy_marker()
+        self.assertEqual(rejected, [target.st_ino])
         self.assertFalse(self.marker.exists())
 
     def test_sealed_guest_legacy_marker_rejects_changed_contents_and_mode(self):

@@ -95,7 +95,10 @@ through services. Use guest account `oc-gemini-proof`, home `/home/oc-gemini-pro
 rootless Podman storage with subordinate IDs, a qualified Distrobox devbox with `host-spawn`,
 tmux and a session bus, the installed `attr` and Python PyJWT prerequisites, and the same
 root-owned sticky host `/tmp` visible inside devbox. Use a fresh account without a sandbox
-directory, prior OpenCode state or prior provider registration. A run is single-use.
+directory, prior OpenCode state or prior provider registration. Ensure that existing
+`~/.local` and `~/.local/share` belong to the proof account and are protected from group
+or other writes. The driver sets a private umask before creating any missing directories.
+A run is single-use.
 
 Before disabling egress, load only the reviewed immutable launcher images. Give the private
 test account only the reviewed image archives and inventory, with its Podman store otherwise
