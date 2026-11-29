@@ -45,6 +45,7 @@ from oc_providers.contracts import (
     RELAY_PORT_MIN,
     RelayMountPaths,
     SlotHandle,
+    UiMode,
 )
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
@@ -2193,8 +2194,8 @@ def _poll_agent_exit(child: subprocess.Popen, stop_event: threading.Event) -> in
 
 
 def _launch_agent_tty(
-    agent_id: str, stop_event: threading.Event, *, container_selector: tuple[str, ...] | None = None,
-    attach_evidence=None,
+    agent_id: str, stop_event: threading.Event, *, ui_mode: UiMode,
+    container_selector: tuple[str, ...] | None = None, attach_evidence=None,
 ) -> int:
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
@@ -2217,11 +2218,13 @@ def _launch_agent_tty(
         host_env.update(attach_evidence.variables)
     selector = container_selector if container_selector is not None else (agent_id,)
     options = () if attach_evidence is None else attach_evidence.options
+    # Podman's default detach sequence buffers the Ctrl-P used by Mini's Commands palette.
+    detach_options = ("--detach-keys=",) if ui_mode == "mini" else ()
     cmd = [
         HOST_SPAWN, "--env=", "/usr/bin/env", "-i",
         *(f"{k}={v}" for k, v in host_env.items()),
         "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null",
-        *options, "start", "-ai", *selector,
+        *options, "start", "-ai", *detach_options, *selector,
     ]
     if stop_event.is_set():
         raise ConnectionError("connection_retired")
@@ -3444,7 +3447,7 @@ def _release_session_creation_guard(coordinator, stop_event, cleanup_state):
             raise ConnectionError("connection_retired")
 
 
-def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover):
+def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, *, ui_mode: UiMode):
     proof_options = cleanup_state.get("proof_options")
     if stop_event.is_set() or not coordinator.any_active():
         raise ConnectionError("connection_retired")
@@ -3453,14 +3456,16 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
         return proof_options.agent_runner(agent_id, stop_event, cutover.arm_turn_route)
     try:
         if cleanup_state.get("prepared_pod") is None:
-            return _launch_agent_tty(agent_id, stop_event)
+            return _launch_agent_tty(agent_id, stop_event, ui_mode=ui_mode)
         receipt = coordinator.verified_receipt(agent_id)
         if receipt is None:
             raise RuntimeError("Prepared worker has no verified launch receipt")
         with filtered_attach_evidence(root, agent_id) as evidence:
             _verify_prepared_create(receipt)
             _release_session_creation_guard(coordinator, stop_event, cleanup_state)
-            return _launch_agent_tty(agent_id, stop_event, container_selector=receipt.selector, attach_evidence=evidence)
+            return _launch_agent_tty(
+                agent_id, stop_event, ui_mode=ui_mode, container_selector=receipt.selector, attach_evidence=evidence,
+            )
     except _AgentTransportUnverified as error:
         coordinator._record_error(error)
         raise
@@ -3550,7 +3555,7 @@ def _run_multi_slot_session(
             raise ConnectionError("connection_retired")
         agent_id = _start_session_agent(spec, plan, config_path, coordinator, proof_options)
 
-        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover)
+        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
     finally:
         with cleanup_budget():
             if not _finalize_session_teardown(

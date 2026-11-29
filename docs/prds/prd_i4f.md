@@ -121,6 +121,11 @@ calls, and verified container/scratch cleanup.
     See `codex/claude-bounded-text-fixture`.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
+- [ ] **Stock Mini palette** — qualify lone Ctrl-P through the public launcher in the attended,
+  inference-free Podman proof from the [Gate 1 walkthrough](https://github.com/gorban/opencode-sandbox/pull/150).
+  - [x] Verify offline that supervised Mini attach disables Podman's keyboard detach sequence.
+    Cover both Mini entry points, exact Full argv, and cleanup without retry after rejection or
+    cancellation. See `codex/mini-model-palette-attach`.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
   sandbox, test both `oc-sandbox` and `oc-sandbox --mini` using the same trusted provider
   configuration. Pick a model from each instance through trusted confirmation and send
