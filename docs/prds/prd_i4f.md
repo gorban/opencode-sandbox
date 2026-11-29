@@ -143,7 +143,23 @@ routing, exposure or revocation goes through both reviews before use by another 
   devbox and confirmed removal of the test pods, volumes, and secrets.
   The private guest evidence includes a redacted summary with SHA-256
   `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
-- [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
+- [x] Record the private synthetic Full-tools sealed run at tree
+  `f62fb4106cba61de6e22d194083c7a552df500a1` (source archive SHA-256
+  `9e804189666d0a22590eb86d6313efdbff3ae070d7d32f310ac26b60c43cdb9c`).
+  Stock OpenCode completed patch, read, and shell with three continuations. The independent
+  guest summary corroborated both five-request synthetic cases, their expected job bytes,
+  paired peer retirement, and zero secrets. Cleanup was independently verified before the guest
+  stopped. The first read to observe end-of-stream or a terminal transport error on the original
+  fake-upstream TLS socket began after terminal grant readback. Actual closure time and causal
+  attribution remain open. The retained redacted proof result has SHA-256
+  `055646826beb32ca7a1e769674032c72c36e000f61ab89aeb03a9f0ec7aa54d6`.
+- [ ] Repeat the sealed proof on the final source after
+  [failed-launch cleanup (#125)](https://github.com/gorban/opencode-sandbox/pull/125),
+  [prepared provider admission (#133)](https://github.com/gorban/opencode-sandbox/pull/133), and the
+  separately reviewed synthetic public-launch text implementation from the
+  [text admission walkthrough (#145)](https://github.com/gorban/opencode-sandbox/pull/145) have
+  merged. Requalify the [durable handoff fixture (#121)](https://github.com/gorban/opencode-sandbox/pull/121)
+  on that exact source.
 - [ ] Land the [synthetic public Full text predecessor](spikes/i4f/public-text-admission/WALKTHROUGH.md)
   before stock tool admission. Verify one approved zero-tool turn on the original worker
   descriptor, durable settlement before response delivery, and owned-resource retirement in a
