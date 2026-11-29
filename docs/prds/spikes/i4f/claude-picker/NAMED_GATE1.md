@@ -27,8 +27,8 @@ or claim the selected-set or live milestone.
 ## Evidence and limits
 
 - #138 merged the original live-route Gate 1 at `dda52f7be5bfbe0d42bae004f264599f52b19b18`.
-  The walkthrough is byte-identical on the pinned main. The retained AGY decision is
-  exact-head CLEARED. It approves the design and leaves the managed placement and
+  The walkthrough is byte-identical on the pinned main. The reciprocal review cleared
+  that exact head. It approves the design and leaves the managed placement and
   separate attended steps open. A separately identified named verdict on this exact
   revision has not been verified in the available local receipts.
 - #127 adds the synthetic ordinary Full composition with one Claude instance and one
