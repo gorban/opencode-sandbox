@@ -30,6 +30,7 @@ from oc_openai.session_broker import SessionBroker
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
 import stock_worker_tools_capture as capture_fixture
 import stock_worker_tools_guest as guest_fixture
+import stock_worker_tools_projection as projection_fixture
 from stock_worker_tools_capture import AUTHORITY, Observer, Terminal, WireHandler, await_idle, capture, verify_scope
 from stock_worker_tools_history import digest, stock_history
 from stock_worker_tools_stream import project_stream, scripted_response
@@ -1458,6 +1459,66 @@ class CaptureGuardTests(unittest.TestCase):
 
 
 class DriverGuardTests(unittest.TestCase):
+    def test_measured_admission_supervisor_and_driver_have_distinct_exact_argv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / "measured"
+            project.mkdir()
+            proc = root / "proc/25"
+            proc.mkdir(parents=True)
+            python = Path(sys.executable)
+            (proc / "exe").symlink_to(python.resolve())
+            (proc / "cwd").symlink_to(project)
+            (proc / "status").write_text("Uid:\t1001\t1001\t1001\t1001\n")
+            supervisor = project / projection_fixture.SUPERVISOR
+            supervisor.write_text("measured supervisor")
+            driver = project / projection_fixture.LAUNCH_DRIVER
+            driver.parent.mkdir(parents=True)
+            driver.write_text("measured fixture driver")
+            state = SimpleNamespace(uid=1001, supervisor_sha256=projection_fixture.path_digest(supervisor),
+                                    driver_sha256=projection_fixture.path_digest(driver))
+
+            def argv(source, *arguments, executable=python):
+                (proc / "cmdline").write_bytes(b"\0".join((os.fsencode(executable), b"-IB", os.fsencode(source),
+                                                          *arguments, b"")))
+
+            with patch.multiple(
+                projection_fixture, PROJECTED_TREE=project, PYTHON=python, Path=lambda _: root / "proc",
+                checked_node=MagicMock(), process_start=lambda _: 9,
+            ):
+                argv(supervisor, b"--admission")
+                projection_fixture.verify_supervisor(25, 9, state)
+                for extra in ((), (b"--admission", b"--admission"), (b"--other",),
+                              (b"--other", b"--admission")):
+                    argv(supervisor, *extra)
+                    with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                (proc / "cmdline").write_bytes((proc / "cmdline").read_bytes().removesuffix(b"\0"))
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_supervisor(25, 9, state)
+                for source, executable in ((driver, python), (supervisor, "/other/python3")):
+                    argv(source, b"--admission", executable=executable)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                for start, uid in ((8, 1001), (9, 1002)):
+                    refused = SimpleNamespace(uid=uid, supervisor_sha256=state.supervisor_sha256)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, start, refused)
+                argv(driver)
+                projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                  state.driver_sha256)
+                argv(driver, b"--admission")
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                      state.driver_sha256)
+
+    def test_measured_process_rejects_invalid_argument_types(self):
+        for arguments in ([b"--admission"], (b"",), ("--admission",), (b"--admission\0",)):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, "Invalid measured"):
+                projection_fixture.verify_process(25, 9, None, "unused", "unused", arguments=arguments)
+
     def test_foreground_wait_returns_the_matching_terminal_capture(self):
         term = Terminal(Path("/tmp/unopened"), {})
         expected = "Start interactive OpenCode session for instance 'default'? [y/N]"
