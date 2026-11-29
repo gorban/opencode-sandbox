@@ -116,10 +116,10 @@ configuration and policy. One provider can reach this milestone while the others
   automatic activity. An eligible saved row may preselect a proposal. Then prove successive
   authorized fresh conversations under one foreground command, with exact route attribution
   and independently checked emitted bodies.
-- [ ] Review production writer composition at a separate Gate 1 before wiring. Map config,
-  approval, observation, lease and canonical exposure participant paths, permit and lock order,
-  bounded claim/readback and serialization at each physical write. Keep the synthetic feasibility
-  test on isolated fixture stores.
+- [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
+  at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
+  canonical exposure participants, permit and lock order, bounded claim and readback, and
+  serialization at each physical write. Keep synthetic feasibility on isolated fixture stores.
 - [ ] Keep the saved-row and second-send denials specific to fixed proofs. Test an attempt to
   select a saved row in place of the authorized fixed tuple and test a second send after the
   one-use latch. Both submit zero bytes. In either mode, require zero bytes for a different
