@@ -2,6 +2,7 @@
 
 import subprocess
 import signal
+import traceback
 from pathlib import Path
 from threading import RLock
 import unittest
@@ -48,6 +49,22 @@ class NativeServiceTest(unittest.TestCase):
         self.assertIs(caught.exception, primary)
         self.assertIsInstance(caught.exception.__cause__, NativeRetirementUnconfirmed)
         self.assertIsNone(service.retired)
+
+    def test_verified_retirement_reraises_system_exit_at_the_original_site(self):
+        service = NativeService(self.unit, Mock(), self.description)
+        exit_request = SystemExit(23)
+        receipt = Mock(returncode=0, stdout=b"ActiveState=inactive\nControlGroup=\n")
+        with patch("oc_google.native_service.signal.pidfd_send_signal"), \
+                patch("oc_google.native_service.host", return_value=receipt):
+            try:
+                _stop(service, self.identity, 9, after_stop=Mock(side_effect=exit_request))
+            except SystemExit as error:
+                self.assertIs(error, exit_request)
+                self.assertEqual(error.code, 23)
+                self.assertEqual([frame.name for frame in traceback.extract_tb(error.__traceback__)].count("_stop"), 1)
+            else:
+                self.fail("the exit request did not propagate")
+        self.assertEqual(service.retired, self.identity)
 
     def test_broken_stdin_does_not_skip_other_retirement_checks(self):
         service = NativeService(self.unit, Mock(), self.description)

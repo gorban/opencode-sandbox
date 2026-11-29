@@ -125,7 +125,6 @@ def _pin(service):
 def _stop(service, identity, fd, after_stop=None):
     # A name can be recycled. Signal only the kernel-pinned original PID. Its
     # systemd service has KillMode=control-group and retires its own children.
-    primary = None
     try:
         try:
             signal.pidfd_send_signal(fd, signal.SIGTERM)
@@ -133,8 +132,13 @@ def _stop(service, identity, fd, after_stop=None):
             pass
         if after_stop is not None:
             after_stop()
-    except BaseException as error:
-        primary = error
+    except BaseException as primary:
+        _confirm_stop(service, identity, fd, primary)
+        raise
+    _confirm_stop(service, identity, fd)
+
+
+def _confirm_stop(service, identity, fd, primary=None):
     try:
         _verify_retired(service, identity, fd)
     except BaseException as error:
@@ -148,8 +152,6 @@ def _stop(service, identity, fd, after_stop=None):
             raise retirement
         primary.add_note("Google native service retirement remains unconfirmed")
         raise primary from retirement
-    if primary is not None:
-        raise primary
 
 
 def _close_pipes(process):
