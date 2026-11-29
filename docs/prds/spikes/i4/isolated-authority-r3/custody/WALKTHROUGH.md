@@ -33,6 +33,10 @@ network interfaces or inherited Internet sockets. Legacy and holder upstreams
 are in-process functions associated with distinct test counters. Canary's
 ordinary local relay may use its scratch-only Unix socket.
 
+The Python audit hook provides an additional diagnostic for unexpected Python activity.
+The disconnected guest and its firewall enforce network isolation. Use the exact inherited
+descriptor inventory to check that the fixture did not pass a network endpoint to a role.
+
 The service provisions fresh empty run directories under operator-prepared
 mounts. There is one holder filesystem and an independently retained
 controller volume that is excluded from restoration of the holder. The

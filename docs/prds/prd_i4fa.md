@@ -132,3 +132,6 @@ acceptance independent. The combined live sandbox test follows individual qualif
   refused reuse with zero new authorizations or holder sends, and all owned scratch retired.
   The synthetic result SHA-256 is
   `11d051540389851f013e80be24caae1bfde1d9b426ef5fff96c695d6e74c470a`.
+- [ ] Before using this proof as a production gate, rerun the sealed guest at the exact
+  candidate source and register the offline suites in the portable runner. The guest result
+  above comes from the cited source, before the test environment changes in `73974ec`.
