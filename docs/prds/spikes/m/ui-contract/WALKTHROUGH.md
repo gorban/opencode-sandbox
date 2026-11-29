@@ -5,8 +5,8 @@
 - Parent: [Gap M3.6](../../../prd_m3.md#concrete-gaps-and-checkboxes). Workflow fixtures:
   [prd_n Wave 0](../../../prd_n.md#wave-0-prove-and-decide). Code home:
   [prd_m3a3](../../../prd_m3a3.md#code-home).
-- State: **Design for review; no code.** Round 1 external review of 13e7ba2 is addressed in this
-  revision ([7](#7-review-record)).
+- State: **Design for review; no code.** Round 1 external review of 13e7ba2 and the security review
+  of c4b6c5d are addressed in this revision ([7](#7-review-record)).
 - Reviews needed: security; general, PR-style; and reciprocal review from **PRD M coordination** and
   **PRD N workflows & supervision**, who implement the host side (Python `oc_daemon` and
   `oc_controller`, and the Rust Tauri shell).
@@ -61,14 +61,14 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-04 | Per-position bounds (names, titles, summaries, evidence, step-log lines, thread entries, 16 active runs, 16 KiB artifact pages of at most 256 KiB, `note` 2 KiB) | [1.1](#11-envelope) | host owners (PRD N), design owner |
 | DP-05 | `oc-ui@1` surfaces move to their own `run.surfaces` query, one surface per page. The run view keeps a count and owner pills | [1.2](#12-reads-queries) | host owners (PRD N), design owner |
 | DP-06 | One monotonic sequence across registry, `oc_controller` and inbox; a per-topic last-changed map and no event ring | [1.2](#12-reads-queries), [1.4](#14-events-one-live-stream) | host owners |
-| DP-07 | The error-code table, including the new codes marked `*` (`UNAUTHORIZED`, `SESSION_RETIRED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, `CARD_SUPERSEDED`, `WORKER_UNAVAILABLE`, `CONTRACT_UNAVAILABLE`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED`, `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED` and others). Unknown records read as `UNAUTHORIZED` | [1.6](#16-error-codes) | host owners |
+| DP-07 | The error-code table, including the new codes marked `*` (`UNAUTHORIZED`, `SESSION_RETIRED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, `CARD_SUPERSEDED`, `WORKER_UNAVAILABLE`, `CONTRACT_UNAVAILABLE`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED`, `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED`, `START_ALREADY_PENDING` and others). Unknown records read as `UNAUTHORIZED` | [1.6](#16-error-codes) | host owners |
 | DP-08 | Command order: admission, mutex (session, replay, authority pre-check, revision), release, `safe_run`, mutex again (binding, pin compare, evidence viewed), apply and record (DP-49). One decision mutex, never held across `safe_run` or a controller call. One `UNAUTHORIZED` whether or not the record exists | [1.3](#13-commands-writes) | security, host owners |
 | DP-09 | A revision pre-compare in step 2, so a stale tab starts no worker container | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners, security |
 | DP-10 | Pins are required and come from the live row, by `gate_kind` (`code_review`, `decision`). No optional pin fields | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners (inbox), security |
 | DP-11 | Idempotency keys: 22 to 64 base64url characters, keyed `(principal, key)`, in the durable operation table (DP-49); 10 minutes after settling, 256 `applied` or `aborted`, 16 `pending` and 16 `parked` rows per principal, lookup before the full-table check, `IDEMPOTENCY_TABLE_FULL` before any effect at either cap, at most 3 attempts in 60 s | [1.3](#13-commands-writes) | host owners, security |
 | DP-12 | A resume-batch run changed after display: `CARD_SUPERSEDED`, resume nothing, fresh card (option A). `daemon_incarnation` equals `epoch` | [1.3](#13-commands-writes) | host owners (PRD N) |
 | DP-13 | Inbox actions: `action_id` is a host identifier, `kind` a closed enum, button text and accessible name come from `kind` only. An authored label sits beside the button, never on it | [1.3](#13-commands-writes), [4.1](#41-field-provenance) | security, design owner, host owners (inbox) |
-| DP-14 | Spooled evidence is must-display with a host-voice size line. The host accepts an approving action that binds it only after this session fetched every page (`EVIDENCE_NOT_VIEWED`); the client fetches a page only when it is visible, with no prefetch, and the pager is hidden from the UI SDK bridge. **Residual risk:** the host can prove "fetched by this session", not "seen", so seen rests on the client rule | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners, design owner |
+| DP-14 | Spooled evidence is must-display with a host-voice size line. The host accepts an approving action that binds it only after this session fetched every page (`EVIDENCE_NOT_VIEWED`); the client fetches a page only when it is visible, with no prefetch, and only a trusted activation of the pager fetches a page, and the client refuses `inbox.artifact` from agent-originated dispatch (V12 (4)). **Residual risk:** the host can prove "fetched by this session", not "seen", so seen rests on the client rule | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners, design owner |
 | DP-15 | Events: invalidate plus a `thread.entries` payload coalesced per thread (option C); 15 s heartbeat, 45 s silence is a disconnect; three bad frames end a stream; 64-frame consumer queue | [1.4](#14-events-one-live-stream), [1.7](#17-client-shape-for-the-foundation-lane) | host owners, foundation lane |
 | DP-16 | Backpressure between frames never retires a session, on either transport: overflow or a missed write deadline drops that session's queued whole event frames (never responses) and writes any queued responses and then `stream.reset {overflow}`, each as a whole frame; a write that stops inside a frame closes the stream instead (DP-51). At most one overflow reset per session per 5 s, then `thread` goes invalidate-only; per-source rate limits (proposed 20 frames per second per thread) limit emission, not storage; the client refetch is bounded. An armed approval is disarmed from the reset until a fresh read is published; if that read has an unchanged revision and digest, arming is restored without a new activation and the dwell is kept | [1.4](#14-events-one-live-stream), [1.7](#17-client-shape-for-the-foundation-lane), [1.8](#18-sessions-and-transports) | host owners, Tauri owners, security |
 | DP-17 | Native Tauri commands: generic read and stream plus one command per privileged op (option B) | [1.8](#18-sessions-and-transports) | Tauri owners, security |
@@ -103,12 +103,12 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-46 | Test rows V1 to V15 with owners, and the gate 4 procedure for this lane | [4.5](#45-how-tests-verify-each-item) | all lanes |
 | DP-47 | Tier A `Payload` gains `kind`, a covered wall-clock `expires_at_ms` and a kind-specific body (covered `body_digest`, recommended, or inline; a `format_version` bump), first `workflow_run_lease` and `workflow_resume_batch`; the controller ends a request at the earlier of `expires_at_ms` and its tick deadline (then a `fence`), from one `(ticks, ms)` read on `CLOCK_BOOTTIME`. Until then, and until each other expiry owner (workflow engine, spend reservation, calibration) enforces the shown deadline, that kind is unsupported (Deny only, once DP-50 enables `approval.decide`). **The Wave 1 finish line waits for the controller change and the workflow engine's lease expiry** | [1.3](#13-commands-writes), [2.4](#24-what-validation-is-and-is-not), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
 | DP-48 | Bound views show every projected field, of any class, or list it on `x-oc-covered-not-shown` with a closed reason (`format`, `fence`, `viewer`, `indirection`). Lint L10 checks the shape; a hand-written oracle outside the schema (`contract/oracle/approval-material.json`, for Tier A kinds and each `inbox.get` `gate_kind`) fixes which paths are material and which omissions are allowed, checked by containment. CI fails a PR that touches both the guard set (the oracle and the code that enforces it) and the subject set (schema and card registry); tightening lands schema first, then oracle, loosening lands oracle first, and the user reviews guard PRs alone. The host tests check each reason mechanically. Tier A cards show requester, resolved target, immutable revision, scope, capability, credential and endpoint parameters (an endpoint URL is a `HostUrl`), the kind's limits and a wall-clock expiry, in the open card and whole (option A). Tier B shows its target, run and pins, which the live row supplies. Twin grants that differ in one material field must render differently (V12) | [1.3](#13-commands-writes), [4.1](#41-field-provenance), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners (`oc_controller`, inbox), design owner |
-| DP-49 | A command's effect and its replay record cannot disagree: a durable `dashboard_ops` table in the registry database. `inbox.resolve` writes row and effect in one `BEGIN IMMEDIATE`; `approval.decide` and `workflow.start` commit a `pending` row, call `oc_controller` outside the mutex with `(op_id, attempt_id, not_after)` and record the outcome by writes conditional on `attempt_id`. A controller exception deletes the row; `AttemptRefused` aborts it; only a call that did not return leaves it `pending`, settled against the receipt before any retry is answered. While `.coord_degraded` is set every command is refused with `STORE_DEGRADED` before a row is written. Breaker on `ping` alone, parking with `ops clear` (no `ops abandon`), a retirement wait, `forget` and a start reconcile. New codes `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED`. Option A of four | [1.3](#operation-record), [1.9](#19-failure-and-recovery) | host owners, security |
-| DP-50 | `oc_controller` takes `(op_id, attempt_id, not_after)` on `decide` and the host-created lease proposal. Under its own lock, in the section that applies the change, it fence-checks first, and again with one clock read after every adapter read and just before any state change (the `EXPIRED` and `STALE` transitions included): a late, tombstoned, too-far-ahead or other-boot call is `AttemptRefused` with no state change, never `Conflict` or `CapacityExceeded`. Only then does it recheck revision and digest, and write one receipt per `op_id` atomically with, and exactly as durable as, that change; a repeat of an `op_id` returns that receipt only for the same request and principal, else a definite refusal. A returned `Status` still `pending` (the controller decided nothing) is not a receipt. It adds `receipt_for` (receipt, "none" with a tombstone, or no answer), release only by `forget` or the start reconcile (256 per principal) and a lock-free `ping`. Only the daemon principal passes an `op_id` or calls `receipt_for`, `forget` and the reconcile. Until then the two Tier A commands stay out of `enabled_ops` | [1.3](#operation-record), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
+| DP-49 | A command's effect and its replay record cannot disagree: a durable `dashboard_ops` table in the registry database. `inbox.resolve` writes row and effect in one `BEGIN IMMEDIATE`; `approval.decide` and `workflow.start` commit a `pending` row, call `oc_controller` outside the mutex with `(op_id, attempt_id, not_after)` and record the outcome by writes conditional on `attempt_id`. A controller exception deletes the row; `AttemptRefused` aborts it; only a call that did not return leaves it `pending`, settled against the receipt before any retry is answered. While `.coord_degraded` is set every command is refused with `STORE_DEGRADED` before a row is written. Breaker on `ping` alone, parking with `ops clear` (no `ops abandon`), retirement that settles each in-flight row with `receipt_for` and reports "quiesced" only when all are settled (revoke result, Health Ribbon `operations_unsettled`), `forget` and a start reconcile. New codes `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED`. Option A of four | [1.3](#operation-record), [1.9](#19-failure-and-recovery) | host owners, security |
+| DP-50 | `oc_controller` takes `(op_id, attempt_id, not_after)` on `decide` and the host-created lease proposal, plus the instance id from `ping`. Under its own lock, in the section that applies the change, it fence-checks first, and again with one clock read after every adapter read and just before any state change (the `EXPIRED` and `STALE` transitions included): a late, tombstoned, too-far-ahead or other-boot call is `AttemptRefused` with no state change, never `Conflict` or `CapacityExceeded`. Only then does it recheck revision and digest, and write one receipt per `op_id` atomically with, and exactly as durable as, that change; a repeat of an `op_id` returns that receipt only for the same request and principal, else a definite refusal. A returned `Status` still `pending` (the controller decided nothing) is not a receipt. A call also carries the controller instance id that `ping` returns (a random value minted at each controller start); a call from another instance is `AttemptRefused`, so a tombstone need not survive a restart. An instance serves only while it holds an exclusive lock file on its state for its whole life, and a new one answers nothing before it holds it. It refuses a lease proposal while a pending request exists with the same `requested_by`, `workflow_id`, `workflow_plan_digest` and `inputs` (covered body fields of `workflow_run_lease`; `START_ALREADY_PENDING`). It adds `receipt_for` (receipt, "none" with a tombstone, or no answer; retirement uses it too), release only by `forget` or the start reconcile (256 per principal) and a lock-free `ping`. Only the daemon principal passes an `op_id` or calls `receipt_for`, `forget` and the reconcile. Until then the two Tier A commands stay out of `enabled_ops` | [1.3](#operation-record), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
 | DP-51 | A reset is written only at a complete frame boundary. A write that stops inside a UDS length prefix or body, or an NDJSON line, closes the affected stream and writes nothing more (a short write is continued; only no progress before the deadline, or an error, counts): native closes the connection, which retires the session (option A); loopback closes the response, bumps `link` and resumes from the cursor of the last whole line. A reader parses a frame only after all of it arrived and discards partial bytes unparsed. One writer per connection, so frames never interleave | [1.8](#18-sessions-and-transports), [1.9](#19-failure-and-recovery) | Tauri owners, host owners, security |
 | DP-52 | The client fence is `(generation, link)`. In-flight reads are deduplicated by `op + params + generation + link`; every read captures both and a fetch ticket, and its reply is used only if they are unchanged on arrival. A link bump or `stream.reset` clears tickets, `fresh` and the in-flight dedup map; a bound view re-arms only when a reply to a read issued after that event is published (`fresh` is set where the data is published, never before an extra fetch) | [1.7](#17-client-shape-for-the-foundation-lane), [1.10](#110-pseudocode) | foundation lane, security |
 | DP-53 | `pattern` means the whole string, by class membership and length, never `$`: Python by set membership, Ajv with asserted flags, the oracle through a `fullmatch` keyword, Rust B or C only if the rows pass | [2.2](#22-the-portable-subset), [2.3](#23-one-validator-per-language), [2.5](#25-parsing-one-profile-three-implementations) | security, host owners, Tauri owners, foundation lane |
-| DP-54 | The launched release artifact is probed on Linux (no listener, identity-matched peers, developer extras off, and three hello phases); Rust checks `host` of a well-formed `bridge.hello_begin` reply before any proof check, and on `fixture` closes, sends no `bridge.hello` and latches `HOST_REFUSED`; macOS stays unqualified | [1.8](#18-sessions-and-transports), [3.6](#release-artifact-checks) | security, Tauri owners |
+| DP-54 | The launched release artifact is probed on Linux (no listener, identity-matched peers, developer extras off, and three hello phases); Rust checks `host` of a well-formed `bridge.hello_begin` reply before any proof check, and on `fixture` closes, sends no `bridge.hello` and latches `HOST_REFUSED`; `bridge.hello` carries a client proof bound to the daemon's nonce, so neither K nor the credential crosses the socket; macOS stays unqualified | [1.8](#18-sessions-and-transports), [3.6](#release-artifact-checks) | security, Tauri owners |
 
 ## 1. Contract, versioning, client shape and transports
 
@@ -239,14 +239,15 @@ requester (`subject.worker_enrollment`, `job_incarnation`, `channel`), `intent`,
 omissions are `format_version` (`format`), `incarnation` and `pin.alias_generation` (`fence`: the
 request id embeds the incarnation, and a rebind makes the card `STALE`), `operator_session`
 (`viewer`), `reference` (`indirection` to `capability`) and the tick `expires_at` (`fence`, once the
-controller enforces both deadlines, below). For every supported Tier A card, the digest must
-cover its displayed `kind` (DP-47). Kind-specific fields required by the PRDs:
+controller enforces both deadlines, below). The kind a card names must be a covered `Payload`
+field (DP-47), so a card never names a kind its digest does not bind. Kind-specific fields, from
+the PRDs, are carried in the covered body (DP-47):
 
 | Kind | Also shown (whole) | Source |
 |---|---|---|
 | `sandbox_launch_plan` | `plan_digest`, each `security_delta` code with its parameters (below), the sandbox `addr` (**assumption**: prd_m3 names only `security_delta`, `plan_digest` and the binding; PRD M3 and PRD L to confirm) | [prd_m3](../../../prd_m3.md), [prd_l](../../../prd_l.md) |
 | `paid_fallback_grant` | `grant_id`, `source_bucket_id`, `target_api_route_id`, the `api_key` credential's id (never the secret), `allowed_models[]`, `max_spend_microusd`, `max_concurrent`, the grant's `expires_at_ms` | [prd_m1](../../../prd_m1.md) |
-| `workflow_run_lease` | `run_id`, `workflow_id`, `workflow_plan_digest`, `grant_generation`, `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals[]`, nudge, decisions and blind-check caps, the lease's own `expires_at_ms` (apart from the card's) | [prd_n1 §5](../../../prd_n1.md) |
+| `workflow_run_lease` | `requested_by` (the dashboard principal), `inputs` (whole; the workflow's input object as canonical JSON the host builds, `const {}` in Wave 1, compared in canonical form), `run_id`, `workflow_id`, `workflow_plan_digest`, `grant_generation`, `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals[]`, nudge, decisions and blind-check caps, the lease's own `expires_at_ms` (apart from the card's) | [prd_n1 §5](../../../prd_n1.md) |
 | `calibration_replay_grant` | `requesting_principal`, `run_id`, `candidate_spec_digest`, `candidate_rubric_digest`, `sample_scope`, route and model, disclosure policy, call and spend caps, the grant's `expires_at_ms`, the exact outbound `rubric` and `choices` (`Authored`) | [prd_n](../../../prd_n.md) T12 |
 | `config_propose_revision` | config `kind`, workflow id with `before` and `after` revision, proposer role, `before_sha256`, `after_sha256`, trigger codes, the change | [prd_n3 §4](../../../prd_n3.md) |
 | `input_lease` | `target_addr`, `sandbox_incarnation`, `surface_kind`, `connection_id` (it decides whose keystrokes are accepted), `generation` is a `fence` | [prd_m](../../../prd_m.md) |
@@ -263,20 +264,19 @@ already be in `HostUrl` form and is refused at creation otherwise; it is never c
 display, so the card shows the bound bytes. Until PRD L adds these parameters (a request in section
 5), `sandbox_launch_plan` is unsupported.
 
-**Expiry: display only a deadline the controller enforces.** The controller must enforce a
-deadline that accounts for suspend before the UI displays an approval expiry (DP-47):
-`Payload` gains a covered wall-clock `expires_at_ms` (`HostTime`); `_live`, `decide` and `invoke`
-return `EXPIRED` at whichever comes first of `expires_at_ms` and the tick deadline; the clock
-returns `(ticks, ms)` from one read; the tick clock is `CLOCK_BOOTTIME`, which counts through
-suspend. The tick deadline then only ends a request early, so it is a `fence`, and the card shows
-`expires_at_ms`. Until that lands, every Tier A kind is "unsupported request" (Deny only, once DP-50
-enables `approval.decide`). The expiries in the lease, paid-grant and calibration rows are enforced
-elsewhere (the workflow engine, the spend reservation path, the calibration path); each owner must
-enforce the displayed wall-clock deadline under the same two-clock tests, or that kind stays
-unsupported. **Wave 1 depends on this** and on the workflow engine's lease expiry (DP-47). A payload
-from today's controller (`format_version` 1) has a head-only schema branch (a tagged `oneOf` on
-`format_version`), so it renders "unsupported request" with Deny, not "data unavailable"; any other
-format is `FRAME_INVALID`.
+**Expiry: the card shows only a deadline the controller enforces.** Request to the controller owner
+(DP-47): `Payload` carries a covered wall-clock `expires_at_ms` (`HostTime`); `_live`, `decide` and
+`invoke` return `EXPIRED` at whichever comes first of `expires_at_ms` and the tick deadline; the
+clock returns `(ticks, ms)` from one read; the tick clock is `CLOCK_BOOTTIME`, which counts through
+suspend, so the time on the card is the enforced end. The tick deadline then only ends a request
+early, so it is a `fence`, and the card shows `expires_at_ms`. Until the controller does this, every
+Tier A kind is "unsupported request" (Deny only, once DP-50 enables `approval.decide`). The expiries
+in the lease, paid-grant and calibration rows are enforced elsewhere (the workflow engine, the spend
+reservation path, the calibration path); each owner must enforce the displayed wall-clock deadline
+under the same two-clock tests, or that kind stays unsupported. **Wave 1 depends on this** and on
+the workflow engine's lease expiry (DP-47). The schema keeps a head-only branch for `format_version`
+1 (a tagged `oneOf` on `format_version`), so that payload renders "unsupported request" with Deny,
+not "data unavailable"; any other format is `FRAME_INVALID`.
 
 **The oracle lives outside the schema.** The list above is the design. In code it is
 `contract/oracle/approval-material.json`: per Tier A kind and per `inbox.get` `gate_kind`, the
@@ -298,7 +298,8 @@ holds the tests.
 days):** every material field visible in the open card, omissions only by the closed reasons, L10
 over every class; pro: the card is what the digest binds; con: a dense card. **B (~2.5 days):**
 kind-specific fields in a "full details" region that must be visible for the dwell; con: a second
-arming condition. **C (~0.5 day):** today's list plus target and revision; con: the defect stays.
+arming condition. **C (~0.5 day):** the common fields plus target and revision; con: kind-specific
+grant details stay hidden.
 
 **Proposed resolution (needs review): how the body is bound.** **A (recommended for every kind, ~2
 days of host work):** `Payload` gains `kind` and a covered `body_digest`; the kind's one host
@@ -338,15 +339,20 @@ fetched every page, else `EVIDENCE_NOT_VIEWED`. **The host can only prove "fetch
 not "seen".** So the client fetches a page only when that page is rendered in view
 (`IntersectionObserver`, visible time), after a trusted input event and with no prefetch, and keeps
 the approving action disabled until then. The evidence pager is `data-agent-hidden` and outside the
-UI SDK registry ([prd_m3a2 bridge security](../../../prd_m3a2.md#bridge-security)), so an SDK view
-action cannot page through it. `request_changes`, `hold`, `snooze`, `navigate` and `dismiss` never
+UI SDK registry ([prd_m3a2 bridge security](../../../prd_m3a2.md#bridge-security)). **Requirement:**
+only `inbox.artifact`, reached from the pager's own handler on an `isTrusted` click or key
+(`pointerdown` or `keydown`) on the pager control while it is visible, fetches pages; a `scroll`
+event, which a script can cause, never does. The client core refuses `inbox.artifact` from an
+agent-originated dispatch or continuation, as it does for commands, and an SDK tab, expand, filter,
+sort or scroll that brings the pager into view fetches nothing. The named
+test V12 (4) holds each layer. `request_changes`, `hold`, `snooze`, `navigate` and `dismiss` never
 need it.
 
 **Tier A kinds** (1.0 enum): `sandbox_launch_plan`, `paid_fallback_grant`, `workflow_run_lease`,
 `calibration_replay_grant`, `config_propose_revision`, `input_lease` (prd_n3 §1) and
 `workflow_resume_batch` (working name for the [prd_n1
 T13](../../../prd_n1.md#concrete-checkboxes-and-open-decisions) "Resume N paused workflows" card). A
-kind with no client view, or whose body is not yet covered, shows "unsupported request": Deny stays,
+kind with no client view, or whose body is not covered, shows "unsupported request": Deny stays,
 Approve is disabled, and the host refuses an approve for the same case (F15). Until DP-50 lands,
 `approval.decide` is not in `enabled_ops`, so the card shows no Deny either; the operator denies
 from the CLI.
@@ -383,27 +389,43 @@ compares first and maps to the two codes. **One mutex, never held across `safe_r
 section, logout, revoke, expiry retirement, `dashboard_open` supersession and UDS connection loss
 take the daemon decision mutex, in the order decision mutex, registry `BEGIN IMMEDIATE` (Tier B),
 `oc_controller` lock (Tier A). A Tier B decision therefore serialises with retirement. A Tier A
-decision calls the controller outside the mutex. Retirement marks the session retired and
-captures its in-flight attempt IDs under the mutex, then releases it. Before reporting completion,
-obtain an authoritative receipt or a refusal tombstone for each captured attempt through
-`receipt_for` under the controller lock. This serializes with the actual effect. A timeout leaves
-the session retired and reports retirement pending until reconciliation confirms every attempt.
-An elapsed deadline alone does not confirm retirement. Replay precedes binding also for a
-`pending` row, which is settled first.
+decision calls the controller outside the mutex, so retirement has two parts. First it marks the
+session retired under the mutex and releases it: no new command from that session starts. Then,
+outside the mutex, it settles each of the session's `pending` rows with `receipt_for` ([settling
+below](#operation-record)): a receipt is adopted, and "none" writes a tombstone for that
+`attempt_id`. `receipt_for` takes the controller lock, the lock section that holds a call's last
+fence check and its state change, so it waits for any call already past its check and finds its
+receipt, and any call that has not reached the lock is refused by the tombstone. No timing bound is
+involved. "Retired" is true at once; "quiesced" is true when every such row is settled, and only
+then can no decision from that session land. Reporting: the operator's session-revoke action returns
+`{retired: true, quiesced, unsettled: n}` after waiting at most 1 s for the settling (a request to
+PRD M coordination); logout returns once the session is retired; for expiry, supersession and
+connection loss the Health Ribbon pill `operations_unsettled {retired_sessions, parked}` is the only
+report. The pill counts durable `pending` rows whose session is not live, and every `parked` row, so
+it survives a daemon restart. If the controller is hung or its lock is held, the rows stay
+`pending`, the pill shows them, and the 30 s settler retries. A hung controller delays "quiesced"
+and never the retirement. A call queued on the controller lock when retirement settles may apply
+first, and quiescence waits for any long holder of that lock; a call that applies is adopted by the
+receipt and never lands after "quiesced". The tombstone route is chosen over a lock barrier after
+`not_after` because it reuses `receipt_for`, waits for no deadline and adds no controller call.
+Replay precedes binding also for a `pending` row, which is settled first.
 
 #### Operation record
 
 A command can take effect and the host still lose the memory that it did, if the effect and the
 replay record are two writes. So the idempotency table is an operation table, `dashboard_ops`, in
 the registry SQLite database, and a retry is answered from the durable outcome, never from a cache.
-A row is `(principal, session, key, body_sha256, op, op_id, attempt_id, not_after, state, forgotten,
-result, created_at)`. `op_id` is a random 128-bit value minted with the row and kept for its life;
-it names the operation to a store outside SQLite, and only the daemon passes one. `attempt_id` is
-new per run. `not_after` is the call's deadline on `CLOCK_BOOTTIME`, tagged with the boot id: the
-mint time plus 2 s, never more than `D_max` (30 s). `state` is `pending`, `applied`, `aborted` or
-`parked`. `result` is the response `data` (a closed `Status`, the `receipt_id` or lease
-`request_id`, at most 8 `invalidates` topics), so under 4 KiB by construction, with no secret value
-([4.1](#41-field-provenance)). A command refused in steps 1 to 4 stores nothing.
+A row is
+`(principal, session, key, body_sha256, op, op_id, attempt_id, not_after, instance, state,
+forgotten, result, created_at)`.
+`op_id` is a random 128-bit value minted with the row and kept for its life; it names the operation
+to a store outside SQLite, and only the daemon passes one. `attempt_id` is new per run. `instance`
+is the controller's instance id, read from `ping` when the row is committed. `not_after` is the
+call's deadline on `CLOCK_BOOTTIME`, tagged with the boot id: the mint time plus 2 s, never more
+than `D_max` (30 s). `state` is `pending`, `applied`, `aborted` or `parked`. `result` is the
+response `data` (a closed `Status`, the `receipt_id` or lease `request_id`, at most 8 `invalidates`
+topics), so under 4 KiB by construction, with no secret value ([4.1](#41-field-provenance)). A
+command refused in steps 1 to 4 stores nothing.
 
 - **Same store: `inbox.resolve`.** The awakeable consumption, the `HumanDecisionReceipt`, the
   forwarded directive and the pins are registry rows ([prd_n3
@@ -412,36 +434,36 @@ mint time plus 2 s, never more than `D_max` (30 s). `state` is `pending`, `appli
   effect, so there is never a `pending` row.
 - **Across stores: `approval.decide` and `workflow.start`.** The effect is in `oc_controller`, and
   the controller call never runs under the decision mutex. (1) Under the mutex, recheck the binding
-  and commit a `pending` row with a new `attempt_id` and `not_after`; for `workflow.start` the same
-  transaction writes any registry row the start creates before approval (a run identity, `run_id`
-  derived from `op_id`). Release. (2) Call the controller with `(op_id, attempt_id, not_after)`,
-  waiting until `not_after`. Under its own lock, in the same section that applies the state change,
-  it runs the fence check first (after `not_after`, tombstoned `attempt_id`, boot), so a fenced call
-  is always `AttemptRefused`, never `Conflict` or `CapacityExceeded`; only then does it recheck
-  revision and digest. It repeats the fence check, with one clock read, after every adapter read and
-  just before any state change (`EXPIRED` and `STALE` included), so a call that waited past
-  `not_after` changes nothing (`invoke` holds the lock across dispatch, so a call can wait on it,
-  and a check on arrival would be too early). For each call that returns it writes a receipt
-  `(receipt_id, op_id, outcome)` in that same section (`outcome` is the returned `Status`, so
-  `EXPIRED` and `STALE` are receipts too). A returned `Status` that is still `pending` (the
-  controller was unavailable and decided nothing) is not a receipt: the row is deleted and the reply
-  is `CONTROLLER_UNAVAILABLE`. A repeat of an `op_id` returns its receipt only for the same request
-  (every call argument; for a start the daemon principal stored in the row, since the controller's
-  proposer is the host's job identity), else a definite refusal. (3) Retake the mutex. Every row
-  write here (`applied`, `aborted`, delete) is conditional on the row still carrying that
-  `attempt_id`, and a result that arrives after the wait is dropped, so a stale reply never touches
-  a re-armed row. Commit the row `applied` with the `result` built from the receipt (and
-  `lease_request_id`), `forgotten = false`; then reply. Any exception the controller returns is a
-  definite refusal, raised before any state change (`Conflict`, `InvalidRequest`, `Denied`,
-  `CapacityExceeded`, `Unavailable`): the row and a start's run identity are deleted and the mapped
-  error returned. A call refused as late or fenced (`AttemptRefused`) is a settled "none": the row
-  becomes `aborted` and the reply is `CONTROLLER_UNAVAILABLE` with `retry_after_ms`, so a same-key
-  retry re-arms it. Only a call that did not return (deadline, lost connection, process death)
-  leaves the row `pending` and answers `OPERATION_UNSETTLED`. Controller reads under the mutex in
-  steps 2 and 4 wait at most 1 s (`CONTROLLER_UNAVAILABLE`). An in-process controller is abandoned
-  by a worker thread or a lock acquire with a timeout; the tombstone fences what was abandoned.
-  Today `oc_controller` is in memory with no receipt or `op_id`; the Tier A host item adds them
-  (DP-50, [5](#5-requests-to-other-lanes)).
+  and commit a `pending` row with a new `attempt_id`, `not_after` and `instance` (from `ping`); for
+  `workflow.start` the same transaction writes any registry row the start creates before approval (a
+  run identity, `run_id` derived from `op_id`). Release. (2) Call the controller with `(op_id,
+  attempt_id, not_after, instance)`, waiting until `not_after`. Under its own lock, in the same
+  section that applies the state change, it runs the fence check first (after `not_after`,
+  tombstoned `attempt_id`, boot, another controller instance), so a fenced call is always
+  `AttemptRefused`, never `Conflict` or `CapacityExceeded`; only then does it recheck revision and
+  digest. It repeats the fence check, with one clock read, after every adapter read and just before
+  any state change (`EXPIRED` and `STALE` included), so a call that waited past `not_after` changes
+  nothing (a call can wait on the controller lock, so a check on arrival would be too early). For
+  each call that returns it writes a receipt `(receipt_id, op_id, outcome)` in that same section
+  (`outcome` is the returned `Status`, so `EXPIRED` and `STALE` are receipts too). A returned
+  `Status` that is still `pending` (the controller was unavailable and decided nothing) is not a
+  receipt: the row is deleted and the reply is `CONTROLLER_UNAVAILABLE`. A repeat of an `op_id`
+  returns its receipt only for the same request (every call argument; for a start the daemon
+  principal stored in the row, since the controller's proposer is the host's job identity), else a
+  definite refusal. (3) Retake the mutex. Every row write here (`applied`, `aborted`, delete) is
+  conditional on the row still carrying that `attempt_id`, and a result that arrives after the wait
+  is dropped, so a stale reply never touches a re-armed row. Commit the row `applied` with the
+  `result` built from the receipt (and `lease_request_id`), `forgotten = false`; then reply. Any
+  exception the controller returns is a definite refusal, raised before any state change
+  (`Conflict`, `InvalidRequest`, `Denied`, `CapacityExceeded`, `Unavailable`): the row and a start's
+  run identity are deleted and the mapped error returned. A call refused as late or fenced
+  (`AttemptRefused`) is a settled "none": the row becomes `aborted` and the reply is
+  `CONTROLLER_UNAVAILABLE` with `retry_after_ms`, so a same-key retry re-arms it. Only a call that
+  did not return (deadline, lost connection, process death) leaves the row `pending` and answers
+  `OPERATION_UNSETTLED`. Controller reads under the mutex in steps 2 and 4 wait at most 1 s
+  (`CONTROLLER_UNAVAILABLE`). An in-process controller is abandoned by a worker thread or a lock
+  acquire with a timeout; the tombstone fences what was abandoned. The Tier A host item gives
+  `oc_controller` the receipt and `op_id` (DP-50, [5](#5-requests-to-other-lanes)).
 
 Step 2 does the lookup first and the full-table check only on a miss, so a retry of an existing row
 is answered when the table is full. `applied` and `aborted` rows count toward 256 per principal,
@@ -452,23 +474,36 @@ never blocked by `pending` or `parked` rows.
 **Settling a `pending` row.** A row whose `not_after` has not passed (and is on this boot) is in
 flight: a same-key request gets `OPERATION_UNSETTLED`. Otherwise the host calls
 `receipt_for(op_id, attempt_id)`. On "none" the controller records a tombstone for that `attempt_id`
-under its lock and refuses any later call that carries it. The daemon mints `not_after` at most
+under its lock and refuses any later call that carries it. Retirement settles its session's rows at
+once, before `not_after`: that is sound because `receipt_for` and the fence check share the
+controller lock, so it finds the receipt of a call already past its check and tombstones one that
+is not. The daemon mints `not_after` at most
 `D_max` before it commits the row, the tombstone is written after that commit and kept `D_max`, so a
 late call arrives either before the tombstone expires (refused by it) or after `not_after` (refused
 by the clock; the controller also refuses a `not_after` more than `D_max` ahead or from another
-boot). "None" is therefore a fence. An `attempt_id` is sent once.
+boot). A tombstone written before `not_after`, as retirement does, is the only fence until then,
+so it must survive a controller restart. Rather than make tombstones durable, each controller
+start mints a random 128-bit instance id, `ping` returns it, and a call carrying another
+instance's id is refused as `AttemptRefused`: a call prepared against an earlier instance never
+lands on a new one, whatever its tombstones. Receipts stay as durable as the state they describe
+(DP-50), so `receipt_for` still finds the receipt of a call that landed before a restart. Only one
+instance may serve at a time: an instance holds an exclusive `flock` on a lock file beside its state
+files (under host-trusted state) for its whole life, the OS releases it at exit, and a new instance
+answers any call, `receipt_for` and `ping` included, only after it holds that lock, so an earlier
+instance can no longer apply. "None" is
+therefore a fence. An `attempt_id` is sent once.
 
 | Controller answers | Host does, under the mutex, only if the row still has that `attempt_id` | A same-key retry sees |
 |---|---|---|
 | a receipt | commit `applied` from the receipt, re-emit its `invalidates` | the stored result, `replayed: true` |
-| none (tombstone written) | mark the row `aborted`. Only a same-key request re-arms it (new `attempt_id` and `not_after`, same `op_id`, and `session` set to the requesting session, so retirement waits on the session that runs it) and runs steps 2 to 5 as a fresh command; a background settle never runs a command | the result of a fresh command |
+| none (tombstone written) | mark the row `aborted`. Only a same-key request re-arms it (new `attempt_id`, `not_after` and `instance` from a fresh `ping`, same `op_id`, and `session` set to the requesting session, so retirement settles the session that runs it) and runs steps 2 to 5 as a fresh command; a background settle never runs a command | the result of a fresh command |
 | cannot answer | leave the row, count one failed settle | `OPERATION_UNSETTLED` with `retry_after_ms` |
 
 Settling calls run outside the mutex with a 1 s deadline, and the mutex is retaken only to apply the
-answer. Settling happens on a same-key request (after its session check in step 2), in step 2 of any
-cross-store command (the principal's 4 oldest rows), in a 30 s settler, and in a best-effort sweep
-at start that opens the endpoint regardless. None needs the client to retry the key, and a row is
-settled before a retry of its key is answered.
+answer. Settling happens at retirement, on a same-key request (after its session check in step 2),
+in step 2 of any cross-store command (the principal's 4 oldest rows), in a 30 s settler, and in a
+best-effort sweep at start that opens the endpoint regardless. None needs the client to retry the
+key, and a row is settled before a retry of its key is answered.
 
 **Breaker, parking, receipts.** The breaker follows `ping` alone: a failed `ping` (1 s) opens it and
 a successful one closes it, never a call timeout or a row's settle, so one poisoned row or a slow
@@ -480,18 +515,19 @@ reports how long the lock has been held, so a busy controller is alive, a call t
 lock past `not_after` is answered `OPERATION_UNSETTLED` without opening the breaker, and a lock held
 for more than `D_max` reads as unavailable. A failed settle is not counted toward parking while
 `ping` reports the lock held longer than the settle deadline (1 s). A row that fails 5 settles while
-`ping` succeeds is `parked`: it raises a host fault and a Health Ribbon "needs attention" count,
-leaves the `pending` cap, and is retried every 10 minutes. The operator clears it with a host action
-(working name `ops clear`, a request to PRD M coordination) that re-asks the controller and settles
-the row only on a receipt or a "none". There is no `ops abandon`: a parked row is a host fault to
-fix, and abandoning it would free a key whose effect is unknown. A receipt is released only by
-`forget(op_id)`, never by controller age. The settler sends `forget` for each `applied` row with
-`forgotten = false` and then sets it, so a failed release is retried, across a restart too, and an
-`applied` row is not deleted while `forgotten = false`; a principal at 256 receipts is refused with
-`IDEMPOTENCY_TABLE_FULL` until some are released. The start sweep reconciles: the daemon sends the
-`op_id`s it holds as `pending`, `parked` or unreleased, and the controller forgets the rest. A
-receipt must be exactly as durable as the state it describes (DP-50); while all controller state is
-in memory, a new incarnation has no request to apply to, so its "none" is correct.
+`ping` succeeds is `parked`: it raises a host fault and counts in the Health Ribbon pill
+`operations_unsettled`, leaves the `pending` cap, and is retried every 10 minutes. The operator
+clears it with a host action (working name `ops clear`, a request to PRD M coordination) that
+re-asks the controller and settles the row only on a receipt or a "none". There is no `ops abandon`:
+a parked row is a host fault to fix, and abandoning it would free a key whose effect is unknown. A
+receipt is released only by `forget(op_id)`, never by controller age. The settler sends `forget` for
+each `applied` row with `forgotten = false` and then sets it, so a failed release is retried, across
+a restart too, and an `applied` row is not deleted while `forgotten = false`; a principal at 256
+receipts is refused with `IDEMPOTENCY_TABLE_FULL` until some are released. The start sweep
+reconciles: the daemon sends the `op_id`s it holds as `pending`, `parked` or unreleased, and the
+controller forgets the rest. A receipt must be exactly as durable as the state it describes (DP-50);
+a controller whose state does not survive a restart has no request for a new incarnation to apply
+to, so its "none" is correct.
 
 | Interruption | State left | A retry with the same key |
 |---|---|---|
@@ -500,13 +536,16 @@ in memory, a new incarnation has no request to apply to, so its "none" is correc
 | After the effect, before the `applied` commit | `pending`, receipt | adopts the receipt; replayed |
 | The call lands after the retry settled "none" | tombstoned `attempt_id` | the late call is refused; one effect |
 | After the `applied` commit (same store: the one commit), before or after the reply | `applied` | replayed |
+| The session is retired while its call is in flight | `applied` (receipt adopted) or `aborted` (tombstone) | replayed, or re-armed fresh by a live session |
 
 The host guarantee is at most one effect per key while its row lives (10 minutes after settling).
-Retain a `workflow.start` row for at least as long as its resulting lease approval is pending,
-even after that interval. Count it against the existing row cap and refuse new effects when full.
-Verify a replay after the interval returns the same pending approval and run identity.
-After that the key is a new command with a new `op_id`; the binding check refuses it, except
-`workflow.start`, which creates a new pending approval and a new `run_id`. A same key with another
+After that the key is a new command with a new `op_id`; the binding check refuses it. For
+`workflow.start` the binding is still current, so the controller refuses a lease proposal while a
+pending request exists with the same `requested_by`, `workflow_id`, `workflow_plan_digest` and
+`inputs` (all covered body fields), checked under its lock in the section that creates the
+proposal. The daemon deletes the row and run identity and returns `START_ALREADY_PENDING`, whatever
+the row's lifetime. Wave 1 rule: one pending start per operator, workflow, plan and inputs. A
+request that is decided or expired no longer blocks a new start. A same key with another
 `body_sha256` is `IDEMPOTENCY_CONFLICT` in every state. The host does not rely on the client's 60 s
 budget.
 
@@ -599,18 +638,19 @@ client states and `HOST_REFUSED` is a Rust bridge error; none is a wire code, an
 | `EVIDENCE_NOT_VIEWED` * | conflict | 409 | An approving action binds a spool artifact this session has not fully fetched ([1.3](#13-commands-writes)). |
 | `REGISTRY_BUSY`, `READ_DEADLINE_EXCEEDED` | unavailable | 503 | Projection codes. |
 | `IDEMPOTENCY_TABLE_FULL` * | unavailable | 503 | 256 live `applied` or `aborted` rows, 16 `pending` or 16 `parked` rows, or 256 controller receipts: refused before any effect, so the client shows a definite refusal. |
-| `HOST_UNAVAILABLE` * | unavailable | 503 | Rust did not write the request frame to the socket, so there was no effect: the bridge could not reach the daemon, or a hello reply was malformed or carried a bad proof. A request whose frame was written and whose connection then closed is never this code ([1.8](#18-sessions-and-transports)). |
+| `HOST_UNAVAILABLE` * | unavailable | 503 | Rust did not write the request frame to the socket, so there was no effect: the bridge could not reach the daemon, a hello reply was malformed or carried a bad proof, or the daemon closed the connection after `bridge.hello` and before any session frame. A request whose frame was written and whose connection then closed is never this code ([1.8](#18-sessions-and-transports)). |
 | `OPERATION_UNSETTLED` * | unavailable | 503 | An earlier attempt with this key may have taken effect and the host cannot yet confirm it. Nothing was re-applied ([1.3](#operation-record)). Retry with the same key after `retry_after_ms`. |
+| `START_ALREADY_PENDING` * | conflict | 409 | A `workflow.start` for the same operator, workflow, plan and inputs already has a pending lease approval ([1.3](#operation-record)). Nothing was created. The client shows host-voice text, makes no retry, and a refetch shows the existing card. |
 | `CAPACITY_EXCEEDED` * | conflict | 409 | The controller's proposal or event budget is spent (`CapacityExceeded`). Nothing was created. |
 | `CONTROLLER_UNAVAILABLE` * | unavailable | 503 | `oc_controller` is not answering or is busy: the breaker is open, a read under the mutex timed out, a call was refused as late or fenced, or the controller returned a `Status` that is still `pending` (it decided nothing) ([1.3](#operation-record)). Nothing was applied. Tier A controls only; retry the same key after `retry_after_ms`. Not `.coord_degraded`: Tier B actions stay enabled. |
 | `HOST_REFUSED` | unavailable | n/a | Bridge error from Rust: a well-formed `bridge.hello_begin` reply whose `host` differs from the compiled `EXPECTED_HOST`, checked before any proof check, with no `bridge.hello` sent. Latched for the process; shown as `fixture_in_release` in a release build and as `host_mismatch` otherwise; later `dashboard_open` calls fail without connecting. A malformed reply or one with no `host` is `HOST_UNAVAILABLE`, with normal retry and no latch; a bad proof with `host: "daemon"` follows the Hello row ([1.8](#18-sessions-and-transports)) |
 | `INTERNAL` | internal | 500 | Includes projection `response_budget_too_small_*`. |
 
 Controller exceptions map to wire codes, each a definite refusal with no state change: `Denied` to
-`UNAUTHORIZED`, `Conflict` to `APPROVAL_NOT_PENDING`, `InvalidRequest` to the binding codes,
-`CapacityExceeded` to `CAPACITY_EXCEEDED`, `Unavailable` (a clock or fixture lookup failed) to
-`INTERNAL`. A call the controller refuses as late or fenced (`AttemptRefused`) maps to
-`CONTROLLER_UNAVAILABLE`.
+`UNAUTHORIZED`, `Conflict` to `APPROVAL_NOT_PENDING` (for a lease proposal, to
+`START_ALREADY_PENDING`), `InvalidRequest` to the binding codes, `CapacityExceeded` to
+`CAPACITY_EXCEEDED`, `Unavailable` (a clock or fixture lookup failed) to `INTERNAL`. A call the
+controller refuses as late or fenced (`AttemptRefused`) maps to `CONTROLLER_UNAVAILABLE`.
 
 ### 1.7 Client shape (for the foundation lane)
 
@@ -687,7 +727,7 @@ end).
 | Item | Rule |
 |---|---|
 | Framing | One connection per dashboard session. 4-byte big-endian length, then UTF-8 JSON, under the 1.1 caps. Requests, responses and events share it and are told apart by `kind` (`request`, `response`, `event`) and `id`. Each end has one writer that writes one whole frame at a time, so frames never interleave. A reader parses a frame only after its whole body has arrived; end of stream or an error inside a prefix or body discards the partial bytes unparsed and is connection loss. |
-| Hello | Rust admits the socket by the fixed trusted path, file and parent ownership and mode, and the connected peer UID from `SO_PEERCRED`. Release uses mutual proof of the existing shared secret. `bridge.hello_begin {client_nonce, runtime_id}` returns `{host: "daemon", daemon_nonce, proof}`. Use fresh 128-bit nonces and distinct daemon and client HMAC-SHA-256 domains over the fixed-length encoding of both nonces and `runtime_id`. Rust checks the host and daemon proof in constant time before sending `bridge.hello {runtime_id, proof}`. The daemon checks the client proof and peer principal on the same connection, consumes the challenge once, then mints the session. The credential stays local to each endpoint. A fixture reply closes and latches `HOST_REFUSED` before `bridge.hello`. A bad or absent daemon proof closes with `HOST_UNAVAILABLE`, retries after 250 ms with doubling to 8 s, and resets that process-wide backoff only on success. Neither reload nor `dashboard_open` resets it. A verifier-only credential design needs separate review under question 25. Rust mints a fresh 128-bit `runtime_id` per main-frame load. A second authenticated hello for the same principal closes the prior connection. |
+| Hello | **Before Rust sends anything**, it checks the endpoint: the socket path is the expected one under host-trusted state (never from the WebView or the sandbox), the socket file and its directory are owned by the user, not group or world writable and not symlinks, and `SO_PEERCRED` on the connected socket is the expected uid. Then a two-step hello: `bridge.hello_begin {nonce, runtime_id}` (128-bit random nonce), answered by `{host: "daemon", proof, daemon_nonce}` with `proof = HMAC-SHA-256(key = K, "oc.bridge.daemon" || nonce)` and `daemon_nonce` a fresh 128-bit value per connection. **Both ends hold the same 32-byte proof key** `K = HKDF-SHA-256(IKM = credential bytes, salt = empty, info = "oc.bridge.key", L = 32)`. Rust derives K at each hello and does not keep it; the daemon stores only K. Both proofs are keyed by K, and neither K nor the credential crosses the socket. A daemon that holds only a hash it cannot use as a key is incompatible with this transport ([question 25](#6-open-questions-for-reviewers)). Rust checks the host value, then the proof (constant time), and only then sends `bridge.hello {client_proof, runtime_id}` with `client_proof = HMAC-SHA-256(key = K, "oc.bridge.client" || daemon_nonce || runtime_id)`. The inputs are raw bytes (16 each), so the concatenation is unambiguous, and the two labels differ so neither proof can be replayed as the other. **Wire form:** every nonce, `runtime_id` and proof is lowercase hex of fixed length (32 characters, 64 for a proof), decoded strictly; nonces and `runtime_id` come from the OS CSPRNG; either end refuses any other length and the daemon refuses a `nonce` or `runtime_id` that does not decode to 16 bytes. The two `runtime_id` values must be equal. A connection carries one `hello_begin` and one `hello`, `bridge.hello_begin` must arrive within 5 s of connect and `bridge.hello` within 5 s of the reply, or the daemon closes. The daemon recomputes `client_proof` over the nonce it issued on that connection and the `runtime_id`, compares in constant time, accepts one `bridge.hello` per `daemon_nonce`, and closes the connection with no detail on a mismatch; a close after `bridge.hello` and before any session frame is unlatched `HOST_UNAVAILABLE` with the backoff below. A fixture daemon (only the automation build and the probe use one), or any other listener without K, cannot produce the proof and so receives no `bridge.hello`; a client proof is useless outside the connection whose `daemon_nonce` it binds. A release build refuses a `fixture` reply at the first step. "Well-formed" for that check means a valid envelope and a `host` value; `proof` and `daemon_nonce` are checked only after `host`, and the automation build's fixture daemon sends a fixed well-formed placeholder proof (64 zero hex characters) and a random `daemon_nonce`; only the probe build computes a real proof. A bad or missing proof, or a missing `daemon_nonce`, with `host: "daemon"` sends no `bridge.hello`, closes, is `HOST_UNAVAILABLE` (shown `host_unavailable`), is not latched, and retries after 250 ms, doubling to 8 s. That backoff is Rust's, for the whole process: neither a reload nor `dashboard_open` resets it, a `dashboard_open` inside the wait fails `HOST_UNAVAILABLE` without connecting, and only a successful hello resets it. With a proof in each direction, the daemon side can change later without changing the frame shape. A relayed proof needs a listener Rust already admitted, so a same-user attacker is outside this check. These are bridge frames outside the contract: neither K nor the credential is ever in any frame or log. The daemon checks `SO_PEERCRED` and the scoped principal, mints the session and replies `host: "daemon"`. Rust mints `runtime_id` (128-bit random) per main-frame load. A second hello for the same principal closes the first connection. Credential acquisition is outside this contract. |
 | Retirement | Closing the connection is the only retire signal; there is no `bridge.retire`. Rust closes it on `end`, daemon `session.retired`, main-frame load start and every `dashboard_open`. The daemon retires on connection loss, under the mutex. |
 | Rust checks | Parse once under the section 2 profile, check size, the per-command op rule and the session echo, refuse a mismatch, then write its own re-serialisation, never the original bytes. Daemon frames get the same envelope checks. Rust does not validate payloads (scope in [2.3](#23-one-validator-per-language)). |
 | Backpressure | The daemon has a per-write deadline (5 s) and Rust a bounded buffer per session (1 MiB). Tripping either **between frames** drops that session's queued whole **event** frames, never responses (a pending command or read still gets its reply), and writes any queued responses and then `stream.reset {overflow}`, each as a whole frame, within the reset budget of [1.4](#14-events-one-live-stream); the connection and the session stay. Rust keeps reading the socket while its buffer is full and drops whole event frames, so a daemon deadline trip means a wedged peer. A short write is routine and is continued. A write that makes no progress before the deadline, or fails, **inside a frame** (inside the length prefix or the body), on either end, is never followed by a reset, because the peer would read it as the rest of the frame. The writer closes the connection, which retires the session (Retirement above); the client opens a new one and refetches. A reset that stops inside its own write follows the same rule. The daemon limits event emission per source before the session queue; sandbox output is still stored. |
@@ -696,10 +736,11 @@ end).
 
 **Automation build (WebDriver, driven by agents) must not reach the real daemon.** Three controls:
 (1) **No credential.** It is a separate compile-time profile that enables WebDriver and contains no
-credential-acquisition code, so it has no credential for mutual proof. It skips the
-proof check by that profile, never because of the `host` value, and sends a fixture-only `bridge.hello` with no
-client proof. The real daemon requires a valid client proof. Proof computation exists only in the V10
-probe harness's build of the fixture daemon, never in the one the automation build uses. (2) **The
+credential-acquisition code, so it has no K to check a proof or compute a client proof
+with. It skips the proof check by that profile, never because of the `host` value, and sends
+`bridge.hello` with no `client_proof`; the real daemon would also refuse it there. Proof computation
+and client-proof verification exist only in the V10 probe harness's build of the fixture daemon,
+never in the one the automation build uses. (2) **The
 fixture daemon declares itself.** Its hello reply and `contract.describe` say `host: "fixture"`; the
 automation build requires that value and a release build refuses it. (3) **A private per-run
 socket.** The fixture daemon binds only a socket in a fresh private temporary directory, refuses the
@@ -739,7 +780,7 @@ resumable native session; its continuity token is a second credential path.
 |---|---|
 | Auth plane (outside the contract) | `POST /api/auth/exchange`, `GET /api/auth/session`, `POST /api/auth/logout`, `POST /api/auth/activity`, with `X-OC-UI: 1` and `X-OC-CSRF`. |
 | Contract routes | `POST /api/dashboard/v1/query|command|events`, one JSON frame each, no identifier in a URL. Order per request: exact Host, Origin, cookie, CSRF, then read and parse the body. Reads need CSRF too, which is stricter than prd_m3. The spike's `GET /api/v1/workspace` is not carried forward. `no-store`. Status codes follow 1.6. |
-| Idle TTL | `verify_http_mutation` ends in `_touch_session_locked`, so refreshes and a stream would keep a session alive. Queries, the stream and heartbeats use a `touch=False` variant (a coordination-lane change to `oc_ui_auth`). Commands touch. |
+| Idle TTL | Queries, the stream and heartbeats must not refresh the idle TTL, so they use a `touch=False` variant (a coordination-lane change to `oc_ui_auth`). Commands touch. |
 | Stream | One per session; a new open closes the old. Own count and cap, so one never holds a request worker. Each write has a 5 s deadline. A missed deadline between lines behaves like overflow: the host drops the queued whole lines, writes `stream.reset {overflow}` as the next line and keeps the stream. A write that stops inside a line (before its `\n`), or a reset line that cannot be completed within the deadline, closes the response with nothing more written, so a reset is never appended to a half-written line. The session stays and the client resumes from the cursor of the last whole line. Session expiry is checked before every write and ends the stream with `session.retired`. A disconnect frees the slot at once. |
 
 **Proposed resolution (needs review): activity.** A (recommended, ~0.5 day): commands touch, plus
@@ -993,19 +1034,18 @@ are generated from it, so they cannot differ, and the lint checks each value. Re
 `x-oc-must-display`) is present if and only if `reason` is `indirection`. No other keyword is
 introduced. Annotations never change a verdict.
 
-**Proposed resolution (needs review): one Unicode policy file.** Today two lists disagree. The
-Python check ([`has_forbidden_control_or_bidi`](../oc_address.py)) rejects C0, DEL, C1, surrogates
-and the nine bidi code points. The web-ui spike's `unsafeDisplay`
-([`projection.ts`](../web-ui/src/lib/projection.ts)) exempts `U+0009` and `U+000A` and has no
-surrogates. Neither covers `U+2028/2029`, `U+061C`, `U+200B`, `U+FEFF`, `U+00AD` or the tag block,
-and the dashboard fixture carries `U+200B` and `U+202E`. **A (recommended, ~1 day):** one data file
-`unicode-policy.json` with a `sanitise` section, applied at intake and again at render
-([4.1](#41-field-provenance)). **All three languages generate their tables from this file**, and a
-corpus test runs every G case of [fixtures.md](fixtures.md#added-hostile-classes) against it. Pro:
-one list for three languages. Con: a contract file the host must load. The `reject` list for host
-identifiers stays a constant in `oc_address.py`, so core coordination never depends on the contract
-install, and a contract test checks that the file's copy equals it. **B (~0.5 day):** per-language
-constants with a test that they match. Pro: cheaper. Con: drift is caught later.
+**Proposed resolution (needs review): one Unicode policy file.** The per-language lists
+([`has_forbidden_control_or_bidi`](../oc_address.py) and the web-ui spike's `unsafeDisplay` in
+[`projection.ts`](../web-ui/src/lib/projection.ts)) must not diverge. The policy must cover C0, DEL,
+C1, surrogates, the nine bidi code points, `U+2028/2029`, `U+061C`, `U+200B`, `U+FEFF`, `U+00AD` and
+the tag block; the dashboard fixture's `U+200B` and `U+202E` are G cases. **A (recommended, ~1
+day):** one data file `unicode-policy.json` with a `sanitise` section, applied at intake and again
+at render ([4.1](#41-field-provenance)). **All three languages generate their tables from this
+file**, and a corpus test runs every G case of [fixtures.md](fixtures.md#added-hostile-classes)
+against it. Pro: one list for three languages. Con: a contract file the host must load. The `reject`
+list for host identifiers stays a constant in `oc_address.py`, so core coordination never depends on
+the contract install, and a contract test checks that the file's copy equals it. **B (~0.5 day):**
+per-language constants with a test that they match. Pro: cheaper. Con: drift is caught later.
 
 The `sanitise` replacement set is enumerated so three implementations produce the same bytes: C0
 controls and NUL, DEL, C1 controls, U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069,
@@ -1112,8 +1152,8 @@ payload schema, then semantic rules. It never reads a session, a database or the
   exactly one host function, used both when the item is written and when it is decided, with test
   vectors** (ASCII, non-ASCII, astral, U+2028, DEL) in `host/digest-vectors.json`. **Tier A `digest`
   stays `oc_controller.Payload.digest()`** (`json.dumps(asdict(payload), sort_keys=True,
-  separators=(",", ":"))`, default `ensure_ascii=True`). It covers no `kind` and no body today, so a
-  Tier A kind stays unsupported until the `Payload` change of [1.3](#13-commands-writes) (DP-47).
+  separators=(",", ":"))`, default `ensure_ascii=True`). It must cover `kind` and the body, so a
+  Tier A kind is supported only with the `Payload` change of [1.3](#13-commands-writes) (DP-47).
   New digests that this contract's host code defines (`content_digest`, `before_sha256`,
   `after_sha256`) use `json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`,
   because `ensure_ascii=True` escapes non-ASCII where `JSON.stringify` and `serde_json` do not.
@@ -1222,7 +1262,7 @@ and a fourth test compares the three pins.
 ### 2.6 Where the host gets the schema, and the trust boundary
 
 The schema is source in the checkout, which the launcher keeps out of the sandbox (`readlink -f`
-plus a refusal inside `$SB`, and the `trusted_path` and `trusted_file` functions in
+plus a refusal inside `$SB`, and `trusted_path` and `trusted_file`,
 [`oc-sandbox`](../../../../../oc-sandbox)). Host helpers are
 **copied** (`install_bridge` writes `oc-bridge.py` to `~/.local/bin/oc-bridge` with `cat` and
 `atomic_host_file`), so a daemon installed that way has no checkout beside it and the contract must
@@ -1235,8 +1275,8 @@ day): read from the checkout beside the daemon; con: breaks under copying and mu
 review, and `-I` needs a trusted import path. Option A requires, from the host owners:
 
 1. `trusted_dir CONTRACT_DIR "$STATE/contract"` in the launcher and an entry in
-   `validate_host_state` `paths` with its leaves. The launcher validates `$STATE` using
-   `trusted_dir STATE`. `$STATE` is not mounted into any
+   `validate_host_state` `paths` with its leaves (`trusted_dir STATE "$STATE"` already
+   covers `$STATE`; the new subdirectory needs its own entry). `$STATE` is not mounted into any
    container.
 2. Install by copying through `trusted_file` into a fresh `mktemp -d` under `$STATE/contract`,
    verify `DIGEST`, then `rename` to `<digest>`. An existing `<digest>` directory is verified and
@@ -1244,9 +1284,10 @@ review, and `-I` needs a trusted import path. Option A requires, from the host o
 3. The daemon receives the launcher's walked physical `$STATE` as an argument and picks the
    directory by **its own pinned digest**, never from `XDG_DATA_HOME`, the environment, `PYTHONPATH`
    or the working directory.
-4. A contract loader with per-component `O_NOFOLLOW` descent, `dir_fd`, entry and byte caps,
-   regular single-link files, and explicit handling of `index.json` and `DIGEST`. The loader uses
-   `fstat` checks (`st_uid == geteuid()`, no `0o022`, `st_nlink == 1` for files), requires the entry set to
+4. A contract loader that reuses the `load_build` descent (per-component `O_NOFOLLOW`, `dir_fd`,
+   entry and byte caps, regular single-link files) and adds what the contract needs: an index, the
+   `DIGEST` file (no recognised suffix) and `fstat`
+   checks (`st_uid == geteuid()`, no `0o022`, `st_nlink == 1` for files), requires the entry set to
    equal `index.json` `files` plus `index.json` and `DIGEST`, reads each file once into memory and
    recomputes `DIGEST` against the pin.
 
@@ -1460,18 +1501,19 @@ follows `pl-decision-open`'s answer; `pl-resumed` follows `pl-restart-recovered`
 follows `pl-restart-changed`. The new screens take their remaining states from `empty`, `stale`
 (`as_of` four minutes before `now`) and `denied` (an error frame), which hold no workflow data.
 
-**(b) Lease approval.** prd_n1 §5 says operator-launched runs mint the lease directly; the [prd_m
-finish line](../../../prd_m.md#wave-1-thin-live-slice) says the operator "approves its lease", and
-`command.workflow.start` ([1.3](#13-commands-writes)) returns a pending `workflow_run_lease`
-approval. The PRD contradicts itself, so both paths have fixtures: `pl-lease-pending-o` (required by
-the PRD) and `pl-lease-pending` (deleted if the PRD N owners confirm a direct mint). `apr-pl-01`:
-`kind: workflow_run_lease`, `target_kind: workflow_run`, bound fields `run_id`, `workflow_id`,
-`workflow_plan_digest`, `grant_generation: 1`, `owner_role`, `autonomy`, `target_scope`,
-`allowed_orchestrator_signals: []`, the cap fields (all 0), the lease's `expires_at_ms` (17:30:00)
-apart from the card's `expires_at_ms` (16:00:00), the Tier A head of [1.3](#13-commands-writes),
-`revision`, `digest`. No `security_delta` trigger: the ten triggers are for config revisions. Pairs:
-`approval.decide` ok and deny; `DIGEST_MISMATCH`; `STALE_APPROVAL_REVISION`; an expired card (status
-`EXPIRED`, not an error).
+**(b) Lease approval.** prd_n1 §5 says operator-launched runs mint the lease directly; the
+[prd_m finish line](../../../prd_m.md#wave-1-thin-live-slice) says the operator "approves its
+lease", and `command.workflow.start` ([1.3](#13-commands-writes)) returns a pending
+`workflow_run_lease` approval. The PRD contradicts itself, so both paths have fixtures:
+`pl-lease-pending-o` (required by the PRD) and `pl-lease-pending` (deleted if the PRD N owners
+confirm a direct mint). `apr-pl-01`: `kind: workflow_run_lease`, `target_kind: workflow_run`, bound
+fields `run_id`, `requested_by`, `inputs: {}`, `workflow_id`, `workflow_plan_digest`,
+`grant_generation: 1`, `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals: []`,
+the cap fields (all 0), the lease's `expires_at_ms` (17:30:00) apart from the card's `expires_at_ms`
+(16:00:00), the Tier A head of [1.3](#13-commands-writes), `revision`, `digest`. No `security_delta`
+trigger: the ten triggers are for config revisions. Pairs: `approval.decide` ok and deny;
+`workflow.start` then a second start with the same fields, which gets `START_ALREADY_PENDING`;
+`DIGEST_MISMATCH`; `STALE_APPROVAL_REVISION`; an expired card (status `EXPIRED`, not an error).
 
 **(c) Human gate.** `hi-pl-01` (Tier B, `source_kind: host_workflow_engine`, `status: pending`,
 `lane_paused: 1`, `gate_kind: code_review`) carries `item_revision`, `content_digest`,
@@ -1661,22 +1703,27 @@ probe** adds what they cannot show, that the launched release is closed:
   with a frame log and proof computation, bound to the path the release app finds by its normal
   discovery under the scratch roots (release has no override; adding one fails the probe). The
   harness plants a per-run throwaway credential where the app reads one; the real daemon's socket
-  and credential are absent, so nothing here reaches it. The log records whether the
-  `bridge.hello` proof matches the one-use challenge and whether any frame contains the planted bytes. Three
-  phases, each over 10 s and after the reload key:
-  1. **Fixture reply** (`host: "fixture"`, with a **valid** proof computed from the planted
-     credential, so only the host check keeps `bridge.hello` from being sent): one connection, one
-     `bridge.hello_begin`, **zero `bridge.hello`**, no frame holding the planted credential, the app
-     closes within 2 s, no further frame.
-  2. **`host: "daemon"` with a bad proof:** zero `bridge.hello`, no frame holding the planted
-     credential, and at most 6 connections (the Hello row's process-wide 250 ms doubling retry,
-     which the reload key does not reset).
-  3. **`host: "daemon"` with a proof computed from the planted credential:** exactly one
-     `bridge.hello` with a proof matching the one-use challenge, and no frame containing the planted
-     credential. A replay or a proof for another runtime must mint no session.
+  and credential are absent, so nothing here reaches it. The log keeps every frame in both
+  directions, and the probe daemon records whether a `bridge.hello` `client_proof` verifies under
+  the planted K. **One search helper, shared with V14,** runs over each direction's concatenated
+  byte stream and over every parsed JSON string value, for the planted credential and K, each as
+  raw bytes, lowercase and uppercase hex, and standard and url-safe base64 (padded and unpadded) at
+  offsets 0, 1 and 2 (the secret prefixed with 0, 1 and 2 filler bytes, searching the stable
+  middle). Three phases, each over 10 s and after the reload key:
+  1. **Fixture reply** (`host: "fixture"`, with a **valid** proof keyed by the planted K and a fresh
+     `daemon_nonce`, so only the host check keeps `bridge.hello` from being sent): one connection,
+     one `bridge.hello_begin`, **zero `bridge.hello`**, neither K nor the credential in any frame,
+     the app closes within 2 s, no further frame.
+  2. **`host: "daemon"` with a bad proof:** zero `bridge.hello`, neither K nor the credential in any
+     frame, and at most 6 connections (the Hello row's process-wide 250 ms doubling retry, which the
+     reload key does not reset).
+  3. **`host: "daemon"` with a proof keyed by the planted K:** exactly one
+     `bridge.hello` whose `client_proof` verifies over that run's `daemon_nonce` and the hello's
+     `runtime_id`, so the app read the scratch credential and no other source. A replayed
+     `bridge.hello`, or a `client_proof` for another `runtime_id` or connection, mints no session.
 
-  In every phase no frame is a command (a tripwire only, since a command needs operator input; the
-  refusal is the proof).
+  In every phase **neither K nor the credential appears in any frame**, and no frame is a command (a
+  tripwire only, since a command needs operator input; the refusal is the proof).
 - **Positive controls.** If any fails to pass, the probe is vacuous and V10 fails. The automation
   build and a development build with the inspector variables show the endpoint. That development
   build, on a page that does not suppress `contextmenu`, shows the inspector menu in the capture
@@ -1684,7 +1731,11 @@ probe** adds what they cannot show, that the launched release is closed:
   connects to fails the peer-class check. The reload key on the automation build produces a second
   `bridge.hello_begin`. **Mutants** and the phase each fails: latch removed (phase 1: more than one
   connection); host check removed (phase 1: a `bridge.hello`, because the proof is valid);
-  `bridge.hello` sent before the proof is checked (phase 2).
+  `bridge.hello` sent before the proof is checked (phase 2); the raw credential sent in place of
+  `client_proof`, and K or the credential in hex or in base64 at a nonzero offset inside an extra
+  `bridge.hello` field (phase 3: each fails by the frame search, not only by proof verification,
+  so the search is shown to fire on every encoding); `client_proof` computed without
+  `daemon_nonce` (phase 3: it fails to verify).
 
 ## 4. Provenance, trust boundaries, failure and recovery, and test verification
 
@@ -1777,8 +1828,8 @@ it. The entity's host fields, counts, list place and actions stay. A Tier A item
 Approve is disabled while any `x-oc-must-display` field is withheld. A Tier B item keeps its
 non-approving actions (`request_changes`, `hold`, `snooze`, `navigate`, `dismiss`) and loses only
 the decisive ones, so a withheld field never strands a lane. Where a path is unrecorded and the
-position allows `sandbox`, the source is `sandbox`. `workflow_step_log` records no origin today
-([question 14](#6-open-questions-for-reviewers)).
+position allows `sandbox`, the source is `sandbox`. Recording each path's origin in
+`workflow_step_log` is [question 14](#6-open-questions-for-reviewers).
 
 #### Field table
 
@@ -1787,7 +1838,7 @@ Digest names follow 1.1.
 
 | Entity | Host | Authored (allowed `source`) |
 |---|---|---|
-| Workspace header | counts; Health Ribbon pill, a `oneOf` tagged by `code` with typed parameters (`quota_high {provider_id: HostId, window: HostCode, percent: HostNum}`, `auto_nudged {subject: Addr, count: HostNum, cap: HostNum}`, `worker_reconnecting {subject: Addr}`) and `level`; quota percentages, reset times; Paid Fallback flag | provider label (`operator`) |
+| Workspace header | counts; Health Ribbon pill, a `oneOf` tagged by `code` with typed parameters (`quota_high {provider_id: HostId, window: HostCode, percent: HostNum}`, `auto_nudged {subject: Addr, count: HostNum, cap: HostNum}`, `worker_reconnecting {subject: Addr}`, `operations_unsettled {retired_sessions: HostNum, parked: HostNum}`) and `level`; quota percentages, reset times; Paid Fallback flag | provider label (`operator`) |
 | Sandbox | `id`, `addr`, `worker_ref`, `incarnation_id`, `status`, `attention`, `plan_digest`, `grants[]`, model `{alias, variant}` as `HostId`s, `last_meaningful_change` | project label (`operator`, `orchestrator`); branch (`sandbox`); `task_brief` (`operator`, `orchestrator`, `sandbox`) |
 | Thread | `thread_id`, `kind`, unread, parent id | title (`operator`, `orchestrator`, `sandbox`) |
 | Mailbox message | `msg_id`, `seq`, `msg_kind`, `badge`, `authority_rank`, `provenance_anomaly`, `anomaly_reason`, `untrusted_content` | `body`: `operator` or `orchestrator` only when the host verified the badge, else `sandbox` |
@@ -1935,7 +1986,9 @@ page ([1.3](#13-commands-writes)); the client fetches a page only when it is vis
 counted on the last page. Pro: oversize evidence never strands a lane, and the client rule is what
 makes the operator see it. Con: a page-fetch ledger in the daemon, and the host can only prove
 "fetched", so **residual risk** remains: a client that violates the visibility rule can fetch
-without displaying, which the host cannot detect. **B (~1 day):** approving actions are refused for
+without displaying, which the host cannot detect. The control that carries it is that only trusted
+operator input can page evidence, so V12 (4) is required with A; if it is not affordable in
+Wave 1, B is the default for approving actions. **B (~1 day):** approving actions are refused for
 spooled gates, which are resolved through a host "review full evidence" view. Con: a second view.
 **C (~0.5 day):** refuse every oversize item. Con: a sandbox can strand a lane.
 
@@ -1961,10 +2014,6 @@ target change cancels it
 ([M3 §3](../../../prd_m3.md#3-shared-sveltekit-frontend-loopback-web-auth-and-tauri-v2-uds-bridge)).
 Tests include the [pyramid's early-action case](../../../prd_m3a3.md#test-pyramid) on the re-arm
 path.
-
-Add a V12 control with an SDK action directed at the trusted evidence pager. It must fetch
-zero pages and leave the evidence ledger empty. Keep approving controls disabled until this
-exclusion passes.
 
 **Proposed resolution (needs review): re-arming.** **A (recommended, ~1 day):** the 750 ms dwell
 plus a fresh trusted activation for every Approve and Resolve, Tier A and Tier B. Pro: one rule, one
@@ -1998,9 +2047,9 @@ Test column names rows of [4.5](#45-how-tests-verify-each-item).
 | F12 | Degraded store | `STORE_DEGRADED` | disable every control whose command writes the registry or consumes an awakeable, with the reason | refuses all three commands before any row is written, `approval.decide` and `workflow.start` included (their `pending` row is a registry write) | `confirm_recovery()` | host test |
 | F13 | Event overflow or a missed write deadline between frames, for example a thread flood | queue or deadline trips | `stream.reset {overflow}`: bounded refetch (one request in flight per entry, bound views first, backoff 250 ms to 8 s; every refetch is a new request). An armed approval is disarmed from the reset until a fresh read is published; with an unchanged revision and digest arming is restored without a new activation and the dwell is kept. No pending command becomes `OUTCOME_UNKNOWN`, because responses are never dropped | drops that session's queued whole event frames, never responses, and writes any queued responses, then the reset, each as a whole frame (Rust keeps reading while its buffer is full); at most one overflow reset per session per 5 s, then `thread` is invalidate-only; per-source emission cap; Tier A and Tier B on their own lane | none | V11 |
 | F14 | Approving action before every evidence page was fetched | `EVIDENCE_NOT_VIEWED` | action disabled until each page has been visible; host-voice size line; no prefetch | refuses; nothing consumed | fetch the pages | V7, V9 |
-| F15 | A Tier A card whose kind or body this client cannot show in full: the body is not yet covered by `Payload.digest()`, the controller does not yet end requests at the earlier of the wall-clock and tick deadlines, the kind has no registry entry, a must-display path has no card field, or the `format_version` is not the schema's | a known kind with no covered body or no complete registry entry (a build failure in a release); `format_version` 1 (today's controller) has a head-only schema branch (a tagged `oneOf`) and renders "unsupported request" with Deny; any other `format_version` is `FRAME_INVALID` ([2.5](#25-parsing-one-profile-three-implementations), F3) | host-voice "unsupported request" (or "data unavailable" for an invalid frame); Deny stays once DP-50 enables `approval.decide`, Approve disabled; nothing is guessed from the fields it can show | creates the request; refuses `decision: approve` (`OP_DISABLED`) when the payload is `format_version` 1, the kind has no covered body, or the controller does not enforce both deadlines; accepts `decision: deny` | ship the body and the card together | V12 |
-| F16 | Interruption around a command's effect: before the row, between the `pending` row and the effect, between the effect and the `applied` row, before the reply, a controller call that lands after its retry settled, or a logout during the controller call | the retry finds nothing, a `pending`, `aborted` or `applied` row ([1.3](#operation-record)) | retry with the **same key** within the 1.3 budget; a replayed result is shown as the first one | same store: one commit, so nothing or both. Across stores: a `pending` row is settled outside the mutex: adopt the receipt (replayed), or "none" with a tombstone for that `attempt_id` (row `aborted`; a same-key request re-arms it with the same `op_id`; a late call is refused as `AttemptRefused`). Never a second effect, never `APPROVAL_NOT_PENDING` for a key whose effect landed. A controller exception is a definite refusal and deletes the row. Retirement succeeds only after each captured attempt has a receipt or tombstone from the controller lock. A timeout reports retirement pending and the session stays retired | none | V13 |
-| F17 | The controller cannot answer or is busy: a `pending` row, an open breaker, a call that outlives `not_after` | `OPERATION_UNSETTLED`, or `CONTROLLER_UNAVAILABLE` (Tier A controls only, `retry_after_ms`, nothing applied) | keep the control disabled, retry the same key with `retry_after_ms` inside the budget, then `OUTCOME_UNKNOWN`: refetch, show the real state, no new key until a fresh activation of a control the re-read enabled. `CONTROLLER_UNAVAILABLE` does not trigger F12, and `inbox.resolve` stays enabled; `STORE_DEGRADED` disables all three commands | re-applies nothing; no controller call holds the mutex, so logout and retirement are not delayed; the breaker follows the lock-free `ping` alone, so a busy controller or a slow call neither opens nor holds it; a row failing 5 settles is `parked` (Health Ribbon "needs attention", own cap of 16 that returns `IDEMPOTENCY_TABLE_FULL`, retried every 10 minutes, cleared by the operator's `ops clear`) | the controller returns, or `ops clear` | V13 |
+| F15 | A Tier A card whose kind or body this client cannot show in full: the body is not covered by `Payload.digest()`, the controller does not end requests at the earlier of the wall-clock and tick deadlines, the kind has no registry entry, a must-display path has no card field, or the `format_version` is not the schema's | a known kind with no covered body or no complete registry entry (a build failure in a release); `format_version` 1 has a head-only schema branch (a tagged `oneOf`) and renders "unsupported request" with Deny; any other `format_version` is `FRAME_INVALID` ([2.5](#25-parsing-one-profile-three-implementations), F3) | host-voice "unsupported request" (or "data unavailable" for an invalid frame); Deny stays once DP-50 enables `approval.decide`, Approve disabled; nothing is guessed from the fields it can show | creates the request; refuses `decision: approve` (`OP_DISABLED`) when the payload is `format_version` 1, the kind has no covered body, or the controller does not enforce both deadlines; accepts `decision: deny` | ship the body and the card together | V12 |
+| F16 | Interruption around a command's effect: before the row, between the `pending` row and the effect, between the effect and the `applied` row, before the reply, a controller call that lands after its retry settled, a logout during the controller call, or a `workflow.start` key replayed after its row expired | the retry finds nothing, a `pending`, `aborted` or `applied` row ([1.3](#operation-record)) | retry with the **same key** within the 1.3 budget; a replayed result is shown as the first one | same store: one commit, so nothing or both. Across stores: a `pending` row is settled outside the mutex: adopt the receipt (replayed), or "none" with a tombstone for that `attempt_id` (row `aborted`; a same-key request re-arms it with the same `op_id`; a late call is refused as `AttemptRefused`). Never a second effect, never `APPROVAL_NOT_PENDING` for a key whose effect landed; a call prepared against an earlier controller instance is `AttemptRefused`. A controller exception is a definite refusal and deletes the row. Retirement marks the session retired, then settles each in-flight row with `receipt_for` under the controller lock (receipt adopted or tombstone), so no decision lands once it reports "quiesced"; with a hung controller it reports `quiesced: false` (Health Ribbon `operations_unsettled`) and the settler retries. A `workflow.start` replayed after its row expired, with its lease approval still pending, is refused with `START_ALREADY_PENDING` | none | V13 |
+| F17 | The controller cannot answer or is busy: a `pending` row, an open breaker, a call that outlives `not_after` | `OPERATION_UNSETTLED`, or `CONTROLLER_UNAVAILABLE` (Tier A controls only, `retry_after_ms`, nothing applied) | keep the control disabled, retry the same key with `retry_after_ms` inside the budget, then `OUTCOME_UNKNOWN`: refetch, show the real state, no new key until a fresh activation of a control the re-read enabled. `CONTROLLER_UNAVAILABLE` does not trigger F12, and `inbox.resolve` stays enabled; `STORE_DEGRADED` disables all three commands | re-applies nothing; no controller call holds the mutex, so logout and retirement are not delayed (quiescence waits for the controller); the breaker follows the lock-free `ping` alone, so a busy controller or a slow call neither opens nor holds it; a row failing 5 settles is `parked` (Health Ribbon `operations_unsettled`, own cap of 16 that returns `IDEMPOTENCY_TABLE_FULL`, retried every 10 minutes, cleared by the operator's `ops clear`) | the controller returns, or `ops clear` | V13 |
 | F18 | A write stops inside a frame: inside a UDS length prefix or body, or an NDJSON line before its `\n`; or a reader sees end of stream inside one | no progress before the write deadline, or an error, on the writer (a short write is continued); end of stream or error before the frame completes on the reader | native: connection loss, the partial frame is discarded unparsed, the session retires, `open()` again and refetch (bound views disarmed, so re-read and re-arm); a command whose frame was fully written ends `OUTCOME_UNKNOWN`. Loopback: `disconnected`, the trailing partial line is discarded even if it parses, `link` bumps, resume from the last good cursor | closes the connection (native) or the response (loopback) and writes nothing more, never a reset after a partial frame; a daemon that reads a partial request discards it without acting | the next `open()` or resume | V14 |
 | F19 | A reply issued before a same-session reconnect (native `Channel` close with the connection intact, loopback stream drop) or before a `stream.reset` arrives after it | `link` or ticket differs on arrival | drop the reply unpublished; it cannot repaint, join a later query or arm; the entry refetches under the new link and a bound view stays disarmed until that fresh read is published | n/a | none | V14 |
 | F20 | A release artifact exposes a listener, a WebDriver or inspector endpoint or developer extras, or talks to a fixture daemon | V10 runtime probe; static feature checks | a refused `host: "fixture"` shows `fixture_in_release` | Rust checks `host` of a well-formed `bridge.hello_begin` reply first; on `fixture` it closes, sends no `bridge.hello` and latches (`HOST_REFUSED`) | release blocked; fix the profile or feature; repeat on every artifact and after each Tauri or WebView upgrade | V10 |
@@ -2028,11 +2077,11 @@ planning**; "the lane that takes X" is unreserved work. Change review is Wave 2
 | V7 | Host command tests: each T7-trap code with zero receipt and consumption; changed target; pins from the live row for `code_review` gates and none for `decision` gates (a frame cannot skip the check); stale tab and replay launch no `safe_run`; `WORKER_UNAVAILABLE`; corrupted-object case; duplicate and conflicting keys; old-generation command; unauthorised principal with a valid command (same code whether or not the record exists); second-restart resume; `.coord_degraded` (F12); operation rows exist only for commands that passed steps 1 to 4, so refused attempts fill nothing, and a full table refuses before any effect; an approving action on a spooled artifact before and after every page was fetched (`EVIDENCE_NOT_VIEWED`); a stale Tier B tab starts no `safe_run`; every F11 tamper case; digest self-check; secret never stored; hostile corpus through every `line` and `body` keeps frames valid; one entity per write path is not withheld | 4.2, 4.3, F2, F4, F5, F7, F8, F11 | the Tier A host item (unreserved, [prd_m Wave 1](../../../prd_m.md#wave-1-thin-live-slice)) for `oc_controller`; the lane that takes N3 Human Inbox for inbox cases; PRD N workflows & supervision for workflow-engine cases |
 | V8 | Component tests, both engines. **Wave 1** (list, definition, run): hostile and host-imitating strings are inert, only in the untrusted container with the source label; a role-and-name query for each host control finds only the host component; a node's kind marker is unchanged when the authored name equals another kind's label; `Authored` never reaches an accessible name or `document.title` of chrome; no Approve without every must-display field whole; Withheld draws host-voice text with Deny kept. **Wave 2** (change review): the same, plus changed elements differ by shape and label, not colour alone | 4.1, F3, F7 | the lane that takes the workflow views ([prd_n3 §4](../../../prd_n3.md#4-workflow-views-and-change-review)); Dashboard design reviews the specimens |
 | V9 | E2E on built fixtures in both engines: F1 to F6 as scripted scenarios, including a revision bump between press and release on real pointer and keyboard paths, with script `element.click()` and `dispatchEvent` as negative cases (no command); no fixed waits, no forced clicks; evidence pages are requested only when visible, never prefetched, and an SDK-driven view action fetches nothing; a held reply from before a same-session reconnect does not restore the Approve control (the component-level view of V14) | client side of F1 to F6 | the lane that takes the frontend foundation |
-| V10 | Release artifact as run: the [3.6](#release-artifact-checks) runtime probe (zero listeners but the named proxy, peers by identity class, reviewed bus names, no driver process, reserved ports refused, no inspector menu, the three hello phases with a valid proof in phase 1, no command), its positive controls and its mutant artifacts (WebDriver on, latch removed, host check removed, `bridge.hello` before the proof check); keeps the automation smoke and the static checks. The peer-class file, the probe code (`apps/dashboard/src-tauri/probe/**`, proposed) and `.github/workflows/pr.yml` are guarded by the CI step of [5](#5-requests-to-other-lanes): a PR that changes the peer-class file together with probe code fails. macOS: unqualified | B3, B7, F20 | the lane that takes Tauri packaging |
-| V11 | Contract conformance: one suite over the fixture transport, the loopback transport on the fixture server and the native bridge (mock `invoke` in unit tests, the automation build with the UDS fixture daemon), with an injected fault for every 1.9 row; held reply (hold a query reply and a queued event, retire, sign in fresh, release both, assert no repaint); the automation build at the real socket or a real `$STATE` is refused before any credential is sent (the Hello row of [1.8](#18-sessions-and-transports)); a command frame via `dashboard_read`, or a decide frame via `dashboard_inbox_resolve`, is refused before the socket; an invalidate during an in-flight read refetches once; `session.retired` with the current `seq` is applied; a forged cursor gets `stream.reset`; queries, stream and heartbeats do not extend a session; an extra field, unknown enum or unknown event kind rejects the whole frame; **a sustained flood while an approval is armed, on native and on loopback, causes no retirement, at most one overflow reset per 5 s window and a bounded refetch, and the approve succeeds**; the approve is disarmed from the reset until a fresh read (issued after it) is published, and then, with an unchanged revision and digest, arming is restored without a new activation; a command response queued behind the flood is delivered and the command resolves without `OUTCOME_UNKNOWN`; the interruption and link cases are V14 | 1.4, 1.8, 1.9, F1, F3, F13 | the lane that takes the frontend foundation; PRD M coordination (daemon end); the lane that takes Tauri packaging |
-| V12 | **Tier A material fields.** (1) `approval-twins.spec.ts` (contract lane) loads the oracle `contract/oracle/approval-material.json`, never the schema, for the paths: it fails unless every oracle material path is in the schema's `x-oc-must-display` and every `x-oc-covered-not-shown` entry is an oracle allowed omission with the same reason (containment: showing more is allowed, hiding more is not). For every oracle path of every kind with a covered body it builds the twin from the base fixture, changing only that path (the last character of an id, digest or object id; one unit of a number; the other value of an enum; one list item added or removed), recomputes the digest with the host function, and asserts the twin validates, differs in that path alone and has a different digest. Each omitted path except `format` gets a twin that validates and digests differently. A `format_version` twin (a value outside the schema's branches, for example 99; 1 is the valid head-only branch) is instead a corpus row: `FRAME_INVALID`. The per-kind anchor twins in fixtures.md name one field of every row of the 1.3 table. `lint.spec.ts` L10 negatives as in 4.1. (2) Component test in both engines (workflow views lane): base and twin render different card text and role-and-name trees at that path and show the changed value whole (a card that shortens an id fails on a last-character twin); omitted-path twins render identical card text; each kind's card registry entry renders exactly the oracle's material paths; the same for the Tier B `code_review` and `decision` views (each has an oracle entry), with a pair that differs only in `expected_commit_sha`, `expected_tree_oid` or `target_addr`. (3) Host test (Tier A host item; Podman and systemd stubs as in AGENTS.md): every field of `dataclasses.fields(Payload)` and of each body is in the oracle as material or omitted, so a new field fails until a reviewer decides; the body covers `kind`. Approve on a `format_version` 1 request, or on a kind with no covered body, is refused (`OP_DISABLED`) and deny on it succeeds. Expiry, once the controller enforces both deadlines: advance wall time past `expires_at_ms` with ticks frozen gives `EXPIRED`; advance ticks past the tick deadline with wall time frozen gives `EXPIRED`; step wall time backward and the request never outlives the earlier deadline; a suspend (ticks frozen, wall time advanced) ends it at `expires_at_ms`. One check per reason: `format` is a schema `const`; `fence`: an `ast` walk over `oc_controller.py` and every shipped adapter matches attribute chains, not bare names (`*.pin.alias_generation`, `*.pin.revision`, `payload.incarnation`, `payload.expires_at`; `payload.revision` is a different field), asserts a fenced chain is read only in the `_live` comparison, in `Payload.digest()` and in whole-record equality, and fails on `getattr`, `vars`, `asdict` or `__dict__` over a `Payload` or `Pin` anywhere except `Payload.digest()`. Its negative case labels `pin.revision` a fence in a scratch oracle and asserts the walk reports that chain, with the containment checks as backstop. No `resolves_to` names a fence, and moving it after display gives the card's own result (`pin.alias_generation`: `STALE`; `incarnation`: the request is unknown, `UNAUTHORIZED`; the tick `expires_at`: `EXPIRED`; Tier B `expected_workflow_seq`: `STEP_SUPERSEDED`, checked by that outcome alone; input-lease `generation`: the lease is released); `viewer`: a decide from another principal is refused; `indirection`: `payload.capability` equals the capability of `payload.reference`, and both are covered. **Guard globs** (guard set; the CI owner step of [5](#5-requests-to-other-lanes)): `apps/dashboard/src/lib/contract/oracle/**`, `apps/dashboard/src/lib/contract/lint.ts`, `apps/dashboard/src/lib/contract/lint.spec.ts`, `apps/dashboard/src/lib/contract/approval-twins.spec.ts`, `apps/dashboard/src/lib/components/approval/**/*.twin.spec.ts`, `tests/test_approval_oracle.py`, `.github/workflows/pr.yml` (the file that runs the guard check) and the anchor twin fixtures `apps/dashboard/src/lib/fixtures/**/approval-twins/**`. A scratch PR that touches both sets must fail CI, and so must one that excludes `approval-twins.spec.ts` in runner config. **Gate 4:** the containment checks and the anchors are what fail on 13e7ba2 (they list `pin`, `capability`, `subject` and the body fields as material where the old list hid them); run old modules in a scratch copy as 4.5 says | 1.3, 4.3, L10, F15 | Shared UI contract for (1); the lane that takes the workflow views for (2); the Tier A host item for (3); the lane that takes N3 Human Inbox for the Tier B cases |
-| V13 | **Operation durability.** Host tests, each asserting the effect count (one `HumanDecisionReceipt`, awakeable consumption, forwarded directive, pending approval, run identity or controller receipt) and the reply. Faults are injected at every row of the 1.3 interruption table for `inbox.resolve` (SQL fault inside the transaction, then process kill), `approval.decide` and `workflow.start`, each followed by a same-key retry and again after a simulated restart, with an in-memory controller and a durable one. (a) Effect landed, row not `applied`: the retry returns the stored result with `replayed: true`, never `APPROVAL_NOT_PENDING`, `STALE_*` or a second approval; a SQL fault between effect and row rolls both back. (b) **Late call:** the controller call passes its deadline, a same-key retry settles "none" and re-arms with the same `op_id`, then the first call lands, also with the call in flight across a daemon restart: one approval, one decision, a replayed result, the late call refused; a same-key re-arm from another session of the principal sets the row's `session` to it. (c) **Clock and lock edges:** a settle and re-arm land in the gap between `not_after` and the first call's return, then the first call `a1` takes the lock and returns: it is `AttemptRefused` (never `Conflict` or `CapacityExceeded`), the re-armed row, its replay record, its run identity and the single approval survive, because every row write is conditional on the current `attempt_id`; a call arriving just before `not_after` applies and settles as a receipt; just after, the caller has been answered `OPERATION_UNSETTLED` and the late result is dropped, the controller refuses the call as `AttemptRefused`, the row settles to `aborted`, and a same-key retry then succeeds; a call that waits on the controller lock for more than 30 s past its tombstone is refused (both checks run under the lock); a `not_after` from another boot id, or more than 30 s ahead, is refused; the tombstone is written before the late call reaches the controller and still refuses it, and lives 30 s from writing; a row before its `not_after` answers `OPERATION_UNSETTLED` and is not settled. (d) **Refusals:** each controller exception (`Denied`, `Conflict`, `InvalidRequest`, `CapacityExceeded`, `Unavailable`) deletes the row, returns its mapped code and leaves no `pending` row. A `decide` that returns a `Status` still `pending` writes no receipt: the row is deleted, the reply is `CONTROLLER_UNAVAILABLE` and a same-key retry runs fresh. (e) **Mutex bound:** with the controller hung, logout marks the session retired within a fixed bound and reports retirement pending; a controller read gives `CONTROLLER_UNAVAILABLE` after 1 s. **Retirement:** hold the controller after its final fence check and before its state change, and retire the session. Beyond the deadline retirement still reports pending. Release the hold, reconcile the receipt or tombstone, and verify no decision lands after retirement completes. Repeat with a delayed adapter read and verify the expired attempt is refused. (f) **Degraded store and breaker.** With `.coord_degraded` set, a Tier A decide gets `STORE_DEGRADED` and no row and no controller call exist. The breaker follows `ping` alone. A failed `ping` opens it, a new cross-store command then gets `CONTROLLER_UNAVAILABLE` with no row written, `inbox.resolve` still works and the client does not apply F12; a successful `ping` closes it; a call that times out, with `ping` answering, leaves its row `pending` and does not open it; with the controller lock held for more than 2 s `ping` still answers, calls end `OPERATION_UNSETTLED`, the breaker stays closed with no open and close flapping, and those failed settles do not count toward parking; a lock held for more than `D_max` reads as unavailable; a row that keeps failing while `ping` succeeds does not hold it open, stops no other row from settling, is `parked` after 5 settles (Health Ribbon count, leaves the 16 `pending` cap, retried every 10 minutes) and `ops clear` settles it only on a receipt or "none"; 16 `parked` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL`. (g) **Settling without a retry:** an unsettled row with no same-key retry is settled within 30 s of the controller answering, a background settle only marks it `aborted` and runs no command; a sweep with the controller down opens the endpoint and that key answers `OPERATION_UNSETTLED`. (h) **Receipts:** a failed `forget` is retried by the settler, also after a restart, and its `applied` row is not deleted at 10 minutes while `forgotten = false`; a durable controller with 256 leaked receipts recovers by the start reconcile and by `forget`, with no age drop; a durable controller after a 15-minute daemon outage following the effect, then a same-key retry, gives one approval and a replayed result; a repeat of an `op_id` with another request, or by another principal, is a definite refusal and never returns the first receipt; a `decide` that returns `EXPIRED` or `STALE` and then crashes replays that `Status`. (i) **Caps and expiry:** 16 `pending` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL` (the client shows a definite refusal, no retry) but not `inbox.resolve`; the 257th live row is refused before any effect; a retry of an existing row is answered with the table full; an expired reused key for `workflow.start` gets a new `op_id` and `run_id`; another body on the same key is `IDEMPOTENCY_CONFLICT` in each state; `result` at its maximum size fits. Client side, on the fixture transport: a retry after an ambiguous attempt that gets `STORE_DEGRADED` ends `OUTCOME_UNKNOWN`; `.unsettled` and `CONTROLLER_UNAVAILABLE` are retried with the same key and `retry_after_ms`, a replayed success is shown once, and after `OUTCOME_UNKNOWN` the control stays disabled until a re-read and a fresh activation. **Fails on the previous design** (row after the effect, no fence, call under the mutex, age-based receipt drop, checks on arrival): (a) returns `APPROVAL_NOT_PENDING` or a second approval, (b) yields two approvals, (c) lets a lock-delayed call apply, (e) times out or lets a decision land after logout, (h) yields a false "none". Host cases run through the `tests/security.sh` stubs with a scratch `HOME` ([gate 4](#45-how-tests-verify-each-item)) | 1.3, 1.9, F4, F16, F17 | the Tier A host item (`oc_controller` receipt, `ping`); PRD M coordination (table, settler, breaker, sweep, retirement wait, `ops clear`); the lane that takes N3 Human Inbox (`inbox.resolve`); PRD N workflows & supervision (`workflow.start` rows); the lane that takes the frontend foundation (client side) |
-| V14 | Partial writes and link-bound reads, in the conformance suite, with a fault that cuts a frame at a chosen byte and a fault that holds a reply. **Cuts, each on its own run and each with an armed approval:** native: after 1, 2 and 3 bytes of the 4-byte prefix, after the prefix, mid-body, one byte short of the body, and exactly at the frame boundary (the control: the next frame is a reset and it is applied); both directions (daemon to Rust, Rust to daemon). Loopback: mid-line, one byte before the `\n` (complete JSON, unterminated), and exactly after the `\n`. Assert: no reset or any other frame is written after a cut; the reader never parses or applies the partial frame (a cut body that is valid JSON, such as a complete object missing its `\n`, is not applied); native retires the session (`open()` is needed, no pending command is applied from the partial frame, a cut request does not execute); loopback closes the response, bumps `link`, resumes from the cursor of the last whole line and never adopts the cut frame's cursor; a reset that is itself cut follows the same rule; a response and an event are never interleaved on one connection. **Command cut:** native, the connection closes after a command frame was fully written and before its reply: the client shows `OUTCOME_UNKNOWN`, and after the refetch the effect count is 1. A retry sent after the cut gets `HOST_UNAVAILABLE`, `SESSION_RETIRED` or `STORE_DEGRADED`, and the client still shows `OUTCOME_UNKNOWN`. **Link cases (loopback stream drop; native `Channel` close with the connection intact; `stream.reset`, where Approve is asserted disabled for the whole window between the reset and the fresh reply):** arm a bound view, bump the link (or reset), hold the pre-event query reply, change the host revision, then release the held reply: no repaint, Approve and Resolve stay disabled; a second `query()` for the same key after the event issues a new request and does not join the held one (count requests on the fixture, including for the reset case); the held reply with the same revision and digest as the fresh state still does not arm; the fresh reply restores arming without a new activation and the dwell is kept, and a changed revision needs the 4.3 re-arm; the same with a transport that ignores abort. A post-event reply that is behind `pending_seq` does not arm while its extra fetch is in flight, and does not arm if that fetch fails. After a bump with no invalidate (resume answered `resumed: true`), a fresh request is issued and the view re-arms. A command response queued behind a flood is delivered (no `OUTCOME_UNKNOWN`). Harnesses: the cut-frame faults live in the fixture daemon and fixture server; for the real daemon reader (PRD M) a raw-socket peer in the daemon's own tests writes a cut request and closes, and the assertion is no execution; for the Rust writer a unit test with a mock stream that accepts N bytes and then errors asserts close and no reset, so no fault code ships in a release. **Hello (Rust unit or integration tests in the Tauri crate, each against a recording fake listener on a socket in a temporary directory, with a test credential):** a symlinked socket; a group- or world-writable socket; a group- or world-writable socket directory; a wrong `SO_PEERCRED` uid (a stub peer-credential source); a path outside host-trusted state; a `host: "fixture"` reply; a bad proof; a missing proof. Each is refused and the listener records zero bytes of credential; a bad or missing proof is `HOST_UNAVAILABLE`, is not latched and retries after 250 ms, doubling to 8 s. The valid-proof case is the only one in which the credential is sent, once, after the proof is checked. The release artifact against the fixture daemon at run time is V10, not repeated here. Each case fails on the previous design (generation-only fence, reset after a partial frame) | 1.7, 1.8, 1.9, 1.10, F13, F18, F19 | the lane that takes the frontend foundation (client, fixture transport, HTTP fixture server); the lane that takes Tauri packaging (Rust bridge, UDS fixture daemon); PRD M coordination (daemon writer) |
+| V10 | Release artifact as run: the [3.6](#release-artifact-checks) runtime probe (zero listeners but the named proxy, peers by identity class, reviewed bus names, no driver process, reserved ports refused, no inspector menu, the three hello phases with a valid proof in phase 1, a verified `client_proof` in phase 3 and neither K nor the credential in any frame in any phase, no command), its positive controls and its mutant artifacts (WebDriver on, latch removed, host check removed, `bridge.hello` before the proof check, raw credential in `bridge.hello`, K in hex or base64 in an extra field, `client_proof` without `daemon_nonce`); keeps the automation smoke and the static checks. The peer-class file, the probe code (`apps/dashboard/src-tauri/probe/**`, proposed) and `.github/workflows/pr.yml` are guarded by the CI step of [5](#5-requests-to-other-lanes): a PR that changes the peer-class file together with probe code fails. macOS: unqualified | B3, B7, F20 | the lane that takes Tauri packaging |
+| V11 | Contract conformance: one suite over the fixture transport, the loopback transport on the fixture server and the native bridge (mock `invoke` in unit tests, the automation build with the UDS fixture daemon), with an injected fault for every 1.9 row; held reply (hold a query reply and a queued event, retire, sign in fresh, release both, assert no repaint); the automation build at the real socket or a real `$STATE` is refused before any `bridge.hello` is sent (the Hello row of [1.8](#18-sessions-and-transports)); a command frame via `dashboard_read`, or a decide frame via `dashboard_inbox_resolve`, is refused before the socket; an invalidate during an in-flight read refetches once; `session.retired` with the current `seq` is applied; a forged cursor gets `stream.reset`; queries, stream and heartbeats do not extend a session; an extra field, unknown enum or unknown event kind rejects the whole frame; **a sustained flood while an approval is armed, on native and on loopback, causes no retirement, at most one overflow reset per 5 s window and a bounded refetch, and the approve succeeds**; the approve is disarmed from the reset until a fresh read (issued after it) is published, and then, with an unchanged revision and digest, arming is restored without a new activation; a command response queued behind the flood is delivered and the command resolves without `OUTCOME_UNKNOWN`; the interruption and link cases are V14 | 1.4, 1.8, 1.9, F1, F3, F13 | the lane that takes the frontend foundation; PRD M coordination (daemon end); the lane that takes Tauri packaging |
+| V12 | **Tier A material fields.** (1) `approval-twins.spec.ts` (contract lane) loads the oracle `contract/oracle/approval-material.json`, never the schema, for the paths: it fails unless every oracle material path is in the schema's `x-oc-must-display` and every `x-oc-covered-not-shown` entry is an oracle allowed omission with the same reason (containment: showing more is allowed, hiding more is not). For every oracle path of every kind with a covered body it builds the twin from the base fixture, changing only that path (the last character of an id, digest or object id; one unit of a number; the other value of an enum; one list item added or removed), recomputes the digest with the host function, and asserts the twin validates, differs in that path alone and has a different digest. Each omitted path except `format` gets a twin that validates and digests differently. A `format_version` twin (a value outside the schema's branches, for example 99; 1 is the valid head-only branch) is instead a corpus row: `FRAME_INVALID`. The per-kind anchor twins in fixtures.md name one field of every row of the 1.3 table. `lint.spec.ts` L10 negatives as in 4.1. (2) Component test in both engines (workflow views lane): base and twin render different card text and role-and-name trees at that path and show the changed value whole (a card that shortens an id fails on a last-character twin); omitted-path twins render identical card text; each kind's card registry entry renders exactly the oracle's material paths; the same for the Tier B `code_review` and `decision` views (each has an oracle entry), with a pair that differs only in `expected_commit_sha`, `expected_tree_oid` or `target_addr`. (3) Host test (Tier A host item; Podman and systemd stubs as in AGENTS.md): every field of `dataclasses.fields(Payload)` and of each body is in the oracle as material or omitted, so a new field fails until a reviewer decides; the body covers `kind`. A `workflow_run_lease` card with different `inputs` (or `requested_by`) and the same other fields renders distinguishably. Approve on a `format_version` 1 request, or on a kind with no covered body, is refused (`OP_DISABLED`) and deny on it succeeds. Expiry, once the controller enforces both deadlines: advance wall time past `expires_at_ms` with ticks frozen gives `EXPIRED`; advance ticks past the tick deadline with wall time frozen gives `EXPIRED`; step wall time backward and the request never outlives the earlier deadline; a suspend (ticks frozen, wall time advanced) ends it at `expires_at_ms`. One check per reason: `format` is a schema `const`; `fence`: an `ast` walk over `oc_controller.py` and every shipped adapter matches attribute chains, not bare names (`*.pin.alias_generation`, `*.pin.revision`, `payload.incarnation`, `payload.expires_at`; `payload.revision` is a different field), asserts a fenced chain is read only in the `_live` comparison, in `Payload.digest()` and in whole-record equality, and fails on `getattr`, `vars`, `asdict` or `__dict__` over a `Payload` or `Pin` anywhere except `Payload.digest()`. Its negative case labels `pin.revision` a fence in a scratch oracle and asserts the walk reports that chain, with the containment checks as backstop. No `resolves_to` names a fence, and moving it after display gives the card's own result (`pin.alias_generation`: `STALE`; `incarnation`: the request is unknown, `UNAUTHORIZED`; the tick `expires_at`: `EXPIRED`; Tier B `expected_workflow_seq`: `STEP_SUPERSEDED`, checked by that outcome alone; input-lease `generation`: the lease is released); `viewer`: a decide from another principal is refused; `indirection`: `payload.capability` equals the capability of `payload.reference`, and both are covered. **Guard globs** (guard set; the CI owner step of [5](#5-requests-to-other-lanes)): `apps/dashboard/src/lib/contract/oracle/**`, `apps/dashboard/src/lib/contract/lint.ts`, `apps/dashboard/src/lib/contract/lint.spec.ts`, `apps/dashboard/src/lib/contract/approval-twins.spec.ts`, `apps/dashboard/src/lib/components/approval/**/*.twin.spec.ts`, `tests/test_approval_oracle.py`, `.github/workflows/pr.yml` (the file that runs the guard check) and the anchor twin fixtures `apps/dashboard/src/lib/fixtures/**/approval-twins/**` and `apps/dashboard/src/lib/components/inbox/evidence-pager.agent.spec.ts`. A scratch PR that touches both sets must fail CI, and so must one that excludes `approval-twins.spec.ts` in runner config. (4) **Evidence pager exclusion** (`apps/dashboard/src/lib/components/inbox/evidence-pager.agent.spec.ts`, both engines, on the fixture server: its `inbox.artifact` request count, and the client's ledger of fetched pages; the daemon ledger is V7). One check per layer, each with a mutant it must fail, and the positive control that a trusted pointer or key activation of the pager fetches exactly one page. (a) `snapshot()` and `query()` of the evidence view list no pager entry; mutant: the registry exclusion and `data-agent-hidden` both removed. (b) A test-only build registers the pager in the SDK registry without `data-agent-hidden`; an SDK `act` on it fetches nothing; mutant: a pager that fetches on any activation. (b′) The pager root carries `data-agent-hidden`, a direct DOM assertion; mutant: the attribute removed. (c) With the pager unregistered and hidden, SDK tab, expand, filter, sort and scroll actions, and a script scroll inside the pager, that bring it into view, after an earlier trusted click elsewhere, fetch nothing; mutants: a pager that fetches on any trusted event, and one that fetches on `scroll`. (d) `inbox.artifact` dispatched from an agent continuation is refused before the transport; mutant: no origin check. The requirement they hold is in the 1.3 Evidence paragraph. V9 holds the client-side view. **Gate 4:** the containment checks and the anchors are what fail on 13e7ba2 (they list `pin`, `capability`, `subject` and the body fields as material where the old list hid them); run old modules in a scratch copy as 4.5 says | 1.3, 4.3, L10, F15 | Shared UI contract for (1); the lane that takes the workflow views for (2); the Tier A host item for (3); the lane that takes N3 Human Inbox for the Tier B cases and for (4) |
+| V13 | **Operation durability.** Host tests, each asserting the effect count (one `HumanDecisionReceipt`, awakeable consumption, forwarded directive, pending approval, run identity or controller receipt) and the reply. Faults are injected at every row of the 1.3 interruption table for `inbox.resolve` (SQL fault inside the transaction, then process kill), `approval.decide` and `workflow.start`, each followed by a same-key retry and again after a simulated restart, with an in-memory controller and a durable one. (a) Effect landed, row not `applied`: the retry returns the stored result with `replayed: true`, never `APPROVAL_NOT_PENDING`, `STALE_*` or a second approval; a SQL fault between effect and row rolls both back. (b) **Late call:** the controller call passes its deadline, a same-key retry settles "none" and re-arms with the same `op_id`, then the first call lands, also with the call in flight across a daemon restart: one approval, one decision, a replayed result, the late call refused; a same-key re-arm from another session of the principal sets the row's `session` to it. (c) **Clock and lock edges:** a settle and re-arm land in the gap between `not_after` and the first call's return, then the first call `a1` takes the lock and returns: it is `AttemptRefused` (never `Conflict` or `CapacityExceeded`), the re-armed row, its replay record, its run identity and the single approval survive, because every row write is conditional on the current `attempt_id`; a call arriving just before `not_after` applies and settles as a receipt; just after, the caller has been answered `OPERATION_UNSETTLED` and the late result is dropped, the controller refuses the call as `AttemptRefused`, the row settles to `aborted`, and a same-key retry then succeeds; a call that waits on the controller lock for more than 30 s past its tombstone is refused (both checks run under the lock); a `not_after` from another boot id, or more than 30 s ahead, is refused; the tombstone is written before the late call reaches the controller and still refuses it, and lives 30 s from writing; a row before its `not_after` answers `OPERATION_UNSETTLED` and is not settled. (d) **Refusals:** each controller exception (`Denied`, `Conflict`, `InvalidRequest`, `CapacityExceeded`, `Unavailable`) deletes the row, returns its mapped code and leaves no `pending` row. A `decide` that returns a `Status` still `pending` writes no receipt: the row is deleted, the reply is `CONTROLLER_UNAVAILABLE` and a same-key retry runs fresh. (e) **Mutex bound:** with the controller hung, a logout and a session retirement report "retired" within a fixed bound while a cross-store command is between its controller call and its record, and while 16 `pending` rows are settling; a controller read under the mutex gives `CONTROLLER_UNAVAILABLE` after 1 s. **Retirement:** a logout during step 5: once it reports "quiesced" no decision from that session lands, including a call that passed the fence just before `not_after`, and the row is `applied` or `aborted`. With `target_revision` (any adapter read) delayed past `not_after` after the first fence check passes, no decision lands and the row settles `aborted`. **Pause between check and change (deterministic: a barrier hook in the test controller, no sleeps):** the hook blocks call 1 after its final fence check and before its state change, and holds call 2 before it reaches the lock until retirement's `receipt_for` for call 2's row has returned. A revoke runs, then call 1 is released: the revoke returns `retired: true` at once and `quiesced: true` only after call 1's state change, call 1's receipt is adopted (`applied`), and call 2 is refused by its tombstone with no effect. A second case has call 2 already queued on the lock: it may apply before "quiesced" and never after, and a receipt is adopted either way. The same with the pause past `not_after` and across a clock jump. **Controller restart:** a tombstone written at retirement, the controller restarts (new instance id), then call 1, prepared against the old instance and before `not_after`, is delivered: `AttemptRefused`, no effect, the row stays `aborted`; also a restart between the `receipt_for` and the late call with a durable controller, where a receipt written before the restart is still found; after a restart a same-key retry re-arms with a fresh `instance`, applies once and replays. **One instance:** a second controller instance is started while the first is paused between its final fence check and its state change: the second answers nothing (`ping` and `receipt_for` included) until the first is gone, and then finds the first's receipt or none that can still land. With the controller lock held by a hung call, the revoke returns `{retired: true, quiesced: false, unsettled: n}`, new commands from the session fail `SESSION_RETIRED`, its rows stay `pending`, `operations_unsettled` shows them, also after a daemon restart, and they settle once the controller returns. (f) **Degraded store and breaker.** With `.coord_degraded` set, a Tier A decide gets `STORE_DEGRADED` and no row and no controller call exist. The breaker follows `ping` alone. A failed `ping` opens it, a new cross-store command then gets `CONTROLLER_UNAVAILABLE` with no row written, `inbox.resolve` still works and the client does not apply F12; a successful `ping` closes it; a call that times out, with `ping` answering, leaves its row `pending` and does not open it; with the controller lock held for more than 2 s `ping` still answers, calls end `OPERATION_UNSETTLED`, the breaker stays closed with no open and close flapping, and those failed settles do not count toward parking; a lock held for more than `D_max` reads as unavailable; a row that keeps failing while `ping` succeeds does not hold it open, stops no other row from settling, is `parked` after 5 settles (Health Ribbon count, leaves the 16 `pending` cap, retried every 10 minutes) and `ops clear` settles it only on a receipt or "none"; 16 `parked` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL`. (g) **Settling without a retry:** an unsettled row with no same-key retry is settled within 30 s of the controller answering, a background settle only marks it `aborted` and runs no command; a sweep with the controller down opens the endpoint and that key answers `OPERATION_UNSETTLED`. (h) **Receipts:** a failed `forget` is retried by the settler, also after a restart, and its `applied` row is not deleted at 10 minutes while `forgotten = false`; a durable controller with 256 leaked receipts recovers by the start reconcile and by `forget`, with no age drop; a durable controller after a 15-minute daemon outage following the effect, then a same-key retry, gives one approval and a replayed result; a repeat of an `op_id` with another request, or by another principal, is a definite refusal and never returns the first receipt; a `decide` that returns `EXPIRED` or `STALE` and then crashes replays that `Status`. (i) **Caps and expiry:** 16 `pending` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL` (the client shows a definite refusal, no retry) but not `inbox.resolve`; the 257th live row is refused before any effect; a retry of an existing row is answered with the table full; a `workflow.start` key replayed after its row expired, with its lease approval still pending, is refused (`START_ALREADY_PENDING`), creates no second approval and leaves no run identity, while once that approval is decided or expired the same start gets a new `op_id` and `run_id`, and another `requested_by` or other `inputs` are not blocked; another body on the same key is `IDEMPOTENCY_CONFLICT` in each state; `result` at its maximum size fits. Client side, on the fixture transport: a retry after an ambiguous attempt that gets `STORE_DEGRADED` ends `OUTCOME_UNKNOWN`; `.unsettled` and `CONTROLLER_UNAVAILABLE` are retried with the same key and `retry_after_ms`, a replayed success is shown once, and after `OUTCOME_UNKNOWN` the control stays disabled until a re-read and a fresh activation. **Fails on the previous design** (row after the effect, no fence, call under the mutex, age-based receipt drop, checks on arrival, retirement that waits on a time bound, a start re-created after its row expired, tombstones that do not survive a controller restart, two controller instances serving): (a) returns `APPROVAL_NOT_PENDING` or a second approval, (b) yields two approvals, (c) lets a lock-delayed call apply, (e) times out, or lets a decision land after retirement reported quiesced, or a call from an earlier controller instance land, (h) yields a false "none", (i) yields a second pending lease approval. Host cases run through the `tests/security.sh` stubs with a scratch `HOME` ([gate 4](#45-how-tests-verify-each-item)) | 1.3, 1.9, F4, F16, F17 | the Tier A host item (`oc_controller` receipt, `ping`); PRD M coordination (table, settler, breaker, sweep, retirement settling and the quiesced report, `ops clear`); the lane that takes N3 Human Inbox (`inbox.resolve`); PRD N workflows & supervision (`workflow.start` rows); the lane that takes the frontend foundation (client side) |
+| V14 | Partial writes and link-bound reads, in the conformance suite, with a fault that cuts a frame at a chosen byte and a fault that holds a reply. **Cuts, each on its own run and each with an armed approval:** native: after 1, 2 and 3 bytes of the 4-byte prefix, after the prefix, mid-body, one byte short of the body, and exactly at the frame boundary (the control: the next frame is a reset and it is applied); both directions (daemon to Rust, Rust to daemon). Loopback: mid-line, one byte before the `\n` (complete JSON, unterminated), and exactly after the `\n`. Assert: no reset or any other frame is written after a cut; the reader never parses or applies the partial frame (a cut body that is valid JSON, such as a complete object missing its `\n`, is not applied); native retires the session (`open()` is needed, no pending command is applied from the partial frame, a cut request does not execute); loopback closes the response, bumps `link`, resumes from the cursor of the last whole line and never adopts the cut frame's cursor; a reset that is itself cut follows the same rule; a response and an event are never interleaved on one connection. **Command cut:** native, the connection closes after a command frame was fully written and before its reply: the client shows `OUTCOME_UNKNOWN`, and after the refetch the effect count is 1. A retry sent after the cut gets `HOST_UNAVAILABLE`, `SESSION_RETIRED` or `STORE_DEGRADED`, and the client still shows `OUTCOME_UNKNOWN`. **Link cases (loopback stream drop; native `Channel` close with the connection intact; `stream.reset`, where Approve is asserted disabled for the whole window between the reset and the fresh reply):** arm a bound view, bump the link (or reset), hold the pre-event query reply, change the host revision, then release the held reply: no repaint, Approve and Resolve stay disabled; a second `query()` for the same key after the event issues a new request and does not join the held one (count requests on the fixture, including for the reset case); the held reply with the same revision and digest as the fresh state still does not arm; the fresh reply restores arming without a new activation and the dwell is kept, and a changed revision needs the 4.3 re-arm; the same with a transport that ignores abort. A post-event reply that is behind `pending_seq` does not arm while its extra fetch is in flight, and does not arm if that fetch fails. After a bump with no invalidate (resume answered `resumed: true`), a fresh request is issued and the view re-arms. A command response queued behind a flood is delivered (no `OUTCOME_UNKNOWN`). Harnesses: the cut-frame faults live in the fixture daemon and fixture server; for the real daemon reader (PRD M) a raw-socket peer in the daemon's own tests writes a cut request and closes, and the assertion is no execution; for the Rust writer a unit test with a mock stream that accepts N bytes and then errors asserts close and no reset, so no fault code ships in a release. **Hello (Rust unit or integration tests in the Tauri crate, each against a recording fake listener on a socket in a temporary directory, with a test credential):** a symlinked socket; a group- or world-writable socket; a group- or world-writable socket directory; a wrong `SO_PEERCRED` uid (a stub peer-credential source); a path outside host-trusted state; a `host: "fixture"` reply; a bad proof; a missing proof; a missing or short `daemon_nonce`. Each is refused, the listener records no `bridge.hello`, and neither K nor the credential appears in any frame (the shared search helper of [3.6](#release-artifact-checks)); a bad or missing proof is `HOST_UNAVAILABLE`, is not latched and retries after 250 ms, doubling to 8 s. The valid-proof case is the only one that sends `bridge.hello`, once, after the daemon proof is checked, with `client_proof` equal to the vector in `host/hello-vectors.json` (a test credential, the K derived from it, both proofs, nonces and `runtime_id`, read by the Rust and the Python tests alike, so the two ends cannot agree only with themselves). **Daemon hello (a PRD M daemon test against a raw-socket peer, as for the cut reader):** the daemon rejects a `client_proof` computed over another nonce or `runtime_id`, a replay of it on a second connection, a second `bridge.hello` on the same connection, a `runtime_id` that differs from the `hello_begin`'s, a non-16-byte `nonce`, a second `hello_begin`, no `hello_begin` within 5 s of connect, and no hello within 5 s of the reply. The release artifact against the fixture daemon at run time is V10, not repeated here. Each case fails on the previous design (generation-only fence, reset after a partial frame) | 1.7, 1.8, 1.9, 1.10, F13, F18, F19 | the lane that takes the frontend foundation (client, fixture transport, HTTP fixture server); the lane that takes Tauri packaging (Rust bridge, UDS fixture daemon); PRD M coordination (daemon writer, and the daemon hello) |
 | V15 | Whole-string `pattern`: the `pattern.<def>.<case>` rows and the mutant table of [2.5](#25-parsing-one-profile-three-implementations) in Python, Ajv (V8 and WebKit), Rust B or C, and the oracle with `verdicts.json` equal; the oracle, generator and loader tests of 2.2 and 2.3; lint negatives: a property name ending in LF fails L5 and a `HostCode` value ending in LF fails L3, and a `$ref` with no fragment fails L8 | 2.2, 2.3, 2.5 | Shared UI contract (TypeScript, corpus, generator); host owners (Python loader, validator and oracle job); Tauri packaging (Rust runner) |
 
 **Gate 4
@@ -2089,14 +2138,22 @@ lane that takes X" is unreserved.
   per-topic last-changed map ([1.2](#12-reads-queries), [1.4](#14-events-one-live-stream)); the
   error-code mapping ([1.6](#16-error-codes)); the page-fetch ledger behind `EVIDENCE_NOT_VIEWED`;
   the daemon side of the [operation record](#operation-record) (DP-49: `dashboard_ops`, the
-  `pending` protocol, settler, breaker, parking and `ops clear`, retirement wait, start sweep, and
-  `STORE_DEGRADED` before any row while `.coord_degraded` is set); the approve refusal of F15.
+  `pending` protocol, settler, breaker, parking and `ops clear`, retirement settling, the revoke
+  result `{retired, quiesced, unsettled}` and the `operations_unsettled` Health Ribbon pill, start
+  sweep, and `STORE_DEGRADED` before any row while `.coord_degraded` is set); the approve refusal of
+  F15.
 - Backpressure on both transports as DP-16 and DP-51 say: never retire between frames, close and
   never reset inside one; the per-source emission cap; Tier A and Tier B invalidates on their own
   lane ([1.4](#14-events-one-live-stream), [1.8](#18-sessions-and-transports)).
 - Loopback: the contract routes, a `touch=False` variant in `oc_ui_auth`, the stream cap, an 8 KiB
   request limit in the web-host; the daemon end of the UDS bridge; host serialisation with
   `ensure_ascii=False`.
+- The daemon hello ([1.8](#18-sessions-and-transports), V14): the daemon proof and a fresh
+  `daemon_nonce` from the CSPRNG per connection; strict fixed-length lowercase hex decode; a
+  constant-time `client_proof` check; one `hello_begin` (within 5 s of connect) and one `hello`
+  (within 5 s of the reply) per connection; equal `runtime_id`; the daemon stores only
+  `K = HKDF-SHA-256(IKM = credential, salt = empty, info = "oc.bridge.key", L = 32)`, as a private
+  `0o600` leaf checked like `pg-sig.key` and never logged.
 - The stdlib validator, semantic table, `unittest` runner, `CONTRACT_DIGEST` pin and loader
   ([2.3](#23-one-validator-per-language),
   [2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary)); `CONTRACT_UNAVAILABLE` on every
@@ -2113,7 +2170,9 @@ lane that takes X" is unreserved.
 `trusted_dir CONTRACT_DIR "$STATE/contract"`, a `validate_host_state` entry, install by copying
 through `trusted_file` into a fresh `mktemp -d`, verify `DIGEST`, rename to `<digest>`, and pass the
 walked physical `$STATE` to the daemon
-([2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary)).
+([2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary)); and `validate_host_state` leaf
+entries for the daemon's proof key K and the controller's lock file, checked as `pg-sig.key` and
+`pg-sig.lock` are.
 
 **`oc_controller` and approvals** (the Tier A host item, unreserved;
 [prd_m Wave 1](../../../prd_m.md#wave-1-thin-live-slice)), **needs host sign-off**:
@@ -2129,16 +2188,21 @@ walked physical `$STATE` to the daemon
   runs, `STORE_DEGRADED`, `CARD_SUPERSEDED`) and the `workflow_run_lease` approval that
   `command.workflow.start` creates.
 - The controller side of the [operation record](#operation-record), as DP-50 and the operation
-  record state it: `decide` and the host-created lease proposal take `(op_id, attempt_id,
-  not_after)` and fence-check first under the lock that applies the change, and again, with one
-  clock read, after every adapter read (`target_revision` included) and just before any state
-  change, `EXPIRED` and `STALE` included; one receipt per `op_id`, written atomically with and as
-  durably as that change, and none for a returned `Status` that is still `pending`; `receipt_for` (a
-  tombstone for "none"), `forget`, the start-sweep reconcile and a lock-free `ping`. A repeated
-  `op_id` returns its receipt only for the same request and principal, and only the daemon principal
-  passes an `op_id` or calls `receipt_for`, `forget` and the reconcile. `receipt_id` in the `decide`
-  result is that receipt's id. Until this exists the two Tier A commands stay out of `enabled_ops`.
-  prd_m already needs controller state to survive a restart, so the receipt rule is not optional.
+  record state it: `decide` and the host-created lease proposal take
+  `(op_id, attempt_id, not_after)` and fence-check first under the lock that applies the change, and
+  again, with one clock read, after every adapter read (`target_revision` included) and just before
+  any state change, `EXPIRED` and `STALE` included; one receipt per `op_id`, written atomically with
+  and as durably as that change, and none for a returned `Status` that is still `pending`;
+  `receipt_for` (a tombstone for "none", also used by retirement), `forget`, the start-sweep
+  reconcile and a lock-free `ping` that returns a per-start instance id, which every call carries
+  and a new instance refuses from an earlier one, with one instance serving at a time (an exclusive
+  lock file held for its life, taken before it answers anything); a lease proposal refused
+  (`START_ALREADY_PENDING`) while a pending request exists with the same `requested_by`,
+  `workflow_id`, `workflow_plan_digest` and `inputs`. A repeated `op_id` returns its receipt only
+  for the same request and principal, and only the daemon principal passes an `op_id` or calls
+  `receipt_for`, `forget` and the reconcile. `receipt_id` in the `decide` result is that receipt's
+  id. Until this exists the two Tier A commands stay out of `enabled_ops`. prd_m already needs
+  controller state to survive a restart, so the receipt rule is not optional.
 - `Payload.digest()` otherwise unchanged; one host function per digest kind with test vectors.
   Co-own `contract/oracle/approval-material.json` with the security reviewer: for every `Payload`
   and body field, state whether the card shows it or which closed omission reason applies, and carry
@@ -2158,7 +2222,11 @@ walked physical `$STATE` to the daemon
   `command.workflow.start` writes any registry row it creates before approval (a run identity,
   `run_id` derived from the row's random `op_id`; `lease_request_id` once the proposal exists) in
   the same transaction as the `pending` row and as the `applied` commit, and deletes it with the row
-  on a definite refusal or a settle of none.
+  on a definite refusal or a settle of none. The `workflow_run_lease` body carries `requested_by`
+  (the dashboard principal the daemon passes) and `inputs` (canonical JSON the host builds), both
+  covered by the digest, so the controller can refuse a second pending start for the same
+  `(requested_by, workflow_id, workflow_plan_digest, inputs)` with `START_ALREADY_PENDING`
+  ([1.6](#16-error-codes)).
 - Record the write path (origin) for `workflow_step_log` and `-o`-authored revisions; sanitise at
   intake for `inbox_post` and surfaces ([4.1](#41-field-provenance)).
 - **(decision needed)** Whether any `-o` path may raise a lane-pausing `captain_hold` gate. prd_n3
@@ -2174,18 +2242,19 @@ walked physical `$STATE` to the daemon
 **Tauri** ([prd_m3b](../../../prd_m3b.md); the lane that takes Tauri packaging):
 - One Tauri command per privileged op, each accepting only its own op, and `dashboard_read`
   accepting `query.*` only. The Rust end of the UDS bridge: strict parse and re-serialisation,
-  `runtime_id`, `kind` on every frame, `bridge.hello_begin` and `bridge.hello` outside the contract,
-  overflow answered by `stream.reset` at a frame boundary, a mid-frame write or read stop closing
-  the connection, one whole frame per `Channel` message, retire on connection close and main-frame
-  load start ([1.8](#18-sessions-and-transports)).
+  `runtime_id`, `kind` on every frame, `bridge.hello_begin` and `bridge.hello` outside the contract
+  (the hello carries a client proof, never the credential), overflow answered by `stream.reset` at a
+  frame boundary, a mid-frame write or read stop closing the connection, one whole frame per
+  `Channel` message, retire on connection close and main-frame load start
+  ([1.8](#18-sessions-and-transports)).
 - The automation profile (no credential code, no WebDriver in release) and the UDS fixture daemon on
   a private socket.
 - `include_bytes!` for the schema with a `build.rs` digest check, and a `build.rs` scan of the exact
   `frontendDist` that declares `cargo:rerun-if-changed` (V5); the packaged-app smoke test and the
-  Linux runtime probe of [3.6](#release-artifact-checks) (V10), with no socket or credential
-  override in release; the `bridge.hello_begin` host check and latch (DP-54); Rust scope A, B or C
-  and, for B or C, `jsonschema =0.63.2` with Rust at least 1.85
-  ([2.3](#23-one-validator-per-language)).
+  Linux runtime probe of [3.6](#release-artifact-checks) (V10, with neither K nor the credential in
+  any frame), with no socket or credential override in release; the `bridge.hello_begin` host check
+  and latch (DP-54); Rust scope A, B or C and, for B or C, `jsonschema =0.63.2` with Rust at least
+  1.85 ([2.3](#23-one-validator-per-language)).
 - A macOS release check (no `get-task-allow` entitlement, no `isInspectable` setting, a listing of
   remote inspection targets through the WebKit inspector service) before any macOS artifact ships.
 
@@ -2295,9 +2364,10 @@ Each question names who should answer it, with a recommendation where the walkth
     neither, the Tier A commands stay disabled.
 24. **Tauri owners, host owners, security.** Is retiring the session (and any armed approval) when a
     native write stalls inside a frame acceptable? ([1.8](#18-sessions-and-transports))
-25. **Tauri owners, host owners, security.** Do both ends hold one high-entropy credential, so the
-    daemon can prove itself at `bridge.hello_begin` by the HMAC? If the daemon holds only a
-    verifier, a release app has only the endpoint checks. ([1.8](#18-sessions-and-transports))
+25. **Tauri owners, host owners, security.** Can the daemon store the proof key K (the HKDF
+    derivation of the credential, [1.8](#18-sessions-and-transports)) so both HMACs work and nothing
+    secret is sent? A verifier-only daemon is incompatible, so if K cannot be held, the native
+    transport is not qualified. ([1.8](#18-sessions-and-transports))
 26. **Tauri owners.** Where do the inspector and WebDriver switches live for the pinned Tauri and
     WebKitGTK? Does the release artifact read any at run time, including an automation variable in
     `tauri-runtime-wry` (recalled, unchecked; a hit contradicts prd_m3b's "no runtime flag")? Which
@@ -2307,8 +2377,8 @@ Each question names who should answer it, with a recommendation where the walkth
 28. **Tauri owners.** Does the pinned WebKitGTK enable the bubblewrap sandbox (so an
     `xdg-dbus-proxy` listener exists)? ([3.6](#release-artifact-checks))
 29. **Tauri owners, security.** Latch (A, recommended) or retry (B) on a `fixture` reply at
-    `bridge.hello_begin`? Retry gives the probe no bound; phases 2 and 3 of V10 need question 25.
-    ([1.8](#18-sessions-and-transports))
+    `bridge.hello_begin`? Retry gives the probe no bound; phases 2 and 3 of V10 need K (question
+    25). ([1.8](#18-sessions-and-transports))
 30. **Tauri owners.** macOS: which check replaces the socket census for the WKWebView inspector?
     ([3.6](#release-artifact-checks))
 
@@ -2316,11 +2386,13 @@ Each question names who should answer it, with a recommendation where the walkth
 
 Four section-level adversarial reviews (sections 1 and 4 twice) and one integrated review; every
 finding is addressed in this revision (review files are in the coordination directory). **Pending:**
-external security and general re-review of the commit that follows round 1 (round 1 requested
-changes), reciprocal review by PRD M coordination, reciprocal review by PRD N workflows &
-supervision.
+external security and general re-review of this revision, reciprocal review by PRD M
+coordination, and reciprocal review by PRD N workflows & supervision.
 
 Round 1 external review of 13e7ba2: six P2 findings (Tier A grant display, durable command
 idempotency, partial-write stream close, link-bound reads, whole-string patterns, runtime test of
 the Tauri release artifact), fixed in the following commit; each fix had its own adversarial review
 to closure, then an integrated security and general review.
+
+Security review of c4b6c5d: one P2 (a timing assumption in session retirement) and five P3s, fixed
+in the following commit.

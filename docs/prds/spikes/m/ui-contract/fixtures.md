@@ -15,7 +15,7 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 | Scenario | `now` | State | Feeds |
 |---|---|---|---|
 | `pl-idle` (W1) | 15:30:00 | list shows both workflows; no run; no sandboxes | list; empty runs |
-| `pl-lease-pending` (W1) | 15:32:00 | `apr-pl-01` rev 1 pending, created 15:30:05, card expires 16:00:00; no run row | Tier A lease card |
+| `pl-lease-pending` (W1) | 15:32:00 | `apr-pl-01` rev 1 pending (bound fields include `requested_by` and `inputs: {}`), created 15:30:05, card expires 16:00:00; no run row; a second `workflow.start` with the same fields gets `START_ALREADY_PENDING` | Tier A lease card |
 | `pl-decision-open` (W1) | 15:36:00 | `hi-pl-03` rev 1 pending, posted 15:35:50 by the `choose_review_order` stage: `gate_kind: decision`, `kind: captain_hold`, a builtin question with two `choose_option` actions, `lane_paused: 1`, no pins; `run-pl-01` running | decision gate |
 | `pl-ship-running` (W1) | 15:40:00 | `run-pl-01` `running`, lease `active`, generation 1, approved 15:33:10, ship lane `implementing`, last change 15:38:45 | run view; fleet rows |
 | `pl-verify-running` (W1) | 15:52:00 | lane done 15:49:30; `safe_run` job `sr-pl-01` started 15:49:35 | run mid-step |
@@ -58,7 +58,7 @@ covered by `Payload.digest()` (DP-47) have only the head anchors.
 | head, every kind | `pin.revision` and `pin.target` (last character, `alias` unchanged), `alias` (target unchanged), `scope`, `capability`, `intent`, `operation`, `subject.job_incarnation`, `expires_at_ms` by one second | cards differ; digests differ |
 | `sandbox_launch_plan` | `plan_digest`; one `security_delta` parameter (an endpoint URL, last character); the endpoint host replaced by a homograph (a Cyrillic letter for a Latin one, canonicalised to its `xn--` form) | cards differ; the homograph renders as punycode |
 | `paid_fallback_grant` | `target_api_route_id`; the credential id; `max_spend_microusd` by one; one entry added to `allowed_models`; the grant's `expires_at_ms` | cards differ |
-| `workflow_run_lease` | `target_scope`; one `allowed_orchestrator_signals` entry; one cap by one; the lease's `expires_at_ms` | cards differ |
+| `workflow_run_lease` | `requested_by`; `inputs`; `target_scope`; one `allowed_orchestrator_signals` entry; one cap by one; the lease's `expires_at_ms` | cards differ |
 | `calibration_replay_grant` | `candidate_rubric_digest`; one `choices` item; `sample_scope`; the disclosure policy | cards differ |
 | `config_propose_revision` | `after_sha256`; one trigger code; the proposer role | cards differ |
 | `input_lease` | `connection_id`; `surface_kind`; `target_addr` | cards differ |
