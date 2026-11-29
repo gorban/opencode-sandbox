@@ -46,6 +46,7 @@ from oc_providers.contracts import (
     RelayMountPaths,
     SlotHandle,
 )
+from oc_providers.prepared_route import PreparedRouteGrant, build_prepared_worker_config
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
 from .connection import ConnectionError
@@ -3274,6 +3275,9 @@ def _open_single_admitted_slot(
     worker_token = session_ctx["slot_tokens"][item.spec.scoped_id]
 
     adapter = adapters[item.spec.kind]
+    prepared_route = session_ctx.get("prepared_route")
+    if (getattr(adapter, "requires_prepared_grant", False) is True) != (prepared_route is not None):
+        raise ProviderIntegrityError("prepared_slot_authority_mismatch")
     allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
     ack_digest = (
         session_ctx["plan"].acknowledged_digests.get(item.exposure_hold.scope_id)
@@ -3290,6 +3294,9 @@ def _open_single_admitted_slot(
         cutover.tracked_slot_indices[slot_key] = idx
     _notify_slot_prepare(proof_options, slot_key, container_name=cname, slot_root=str(slot_root))
     open_fn = adapter.open_discovery_slot if is_approved_disc else adapter.open_slot
+    prepared_kwargs = (
+        {"prepared_grant": prepared_route.for_open_slot(item)} if prepared_route is not None else {}
+    )
     slot_cm = open_fn(
         item,
         slot_index=idx,
@@ -3298,6 +3305,7 @@ def _open_single_admitted_slot(
         worker_token=worker_token,
         acknowledged_exposure_digest=ack_digest,
         on_revoke=coordinator.on_revoke,
+        **prepared_kwargs,
     )
     handle = slot_cm.__enter__()
     try:
@@ -3477,6 +3485,7 @@ def _run_multi_slot_session(
 ) -> int:
     coordinator = _SessionSlotCoordinator(stop_event)
     proof_options = cleanup_state.get("proof_options")
+    prepared_route = cleanup_state.get("prepared_route")
     prepared_pod = cleanup_state.get("prepared_pod")
     if prepared_pod is not None:
         coordinator.guarded_creation = True
@@ -3489,15 +3498,24 @@ def _run_multi_slot_session(
     rc = 1
     try:
         checkpoint()
+        projection = None
+        if prepared_route is not None:
+            if proof_options is not None:
+                raise ProviderIntegrityError("conflicting_session_authority")
+            projection = prepared_route.project_launch(plan)
+            plan = projection.worker_plan
         pod_id, pod_containers = _verify_pod_with_containers(spec)
         spec = _spec_for_verified_pod(spec, pod_id, prepared_pod)
         slot_ports = {item.spec.scoped_id: RELAY_PORT_MIN + idx for idx, item in enumerate(plan.admitted)}
         slot_tokens = {item.spec.scoped_id: secrets.token_urlsafe(32) for item in plan.admitted}
         slot_names = [f"{spec['pod']}-relay-{idx}" for idx in range(len(plan.admitted))]
 
-        config_payload = build_multi_provider_opencode_config(
-            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
-        )
+        if projection is not None:
+            config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
+        else:
+            config_payload = build_multi_provider_opencode_config(
+                plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+            )
         if proof_options is not None:
             config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
             approval = proof_options.proof_gate.approval
@@ -3538,6 +3556,7 @@ def _run_multi_slot_session(
             "proof_options": proof_options, "cutover": cutover,
             "approved_scoped": approved_scoped, "slot_ports": slot_ports,
             "slot_tokens": slot_tokens,
+            "prepared_route": prepared_route,
         }
         for idx, item in enumerate(plan.admitted):
             checkpoint()
@@ -3552,6 +3571,8 @@ def _run_multi_slot_session(
 
         rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover)
     finally:
+        if prepared_route is not None:
+            prepared_route.retire()
         with cleanup_budget():
             if not _finalize_session_teardown(
                 coordinator, agent_id, cutover, proof_options, cleanup_state, root, terminal,
@@ -3743,6 +3764,7 @@ def run_interactive_session(
 def _run_admitted_session(
     spec, plan, adapters, lock_dir, terminal, proof_options, *,
     stop_event, prepared_pod=None, checkpoint=None, before_lease=None, created=None, cleanup_budget=None,
+    prepared_route: PreparedRouteGrant | None = None,
 ):
     try:
         if checkpoint is not None:
@@ -3761,7 +3783,7 @@ def _run_admitted_session(
     cleanup_state = {
         "clean": False, "proof_options": proof_options, "prepared_pod": prepared_pod,
         "checkpoint": checkpoint, "before_lease": before_lease,
-        "created": created, "cleanup_budget": cleanup_budget,
+        "created": created, "cleanup_budget": cleanup_budget, "prepared_route": prepared_route,
     }
     try:
         root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir=SHARED_TMP))

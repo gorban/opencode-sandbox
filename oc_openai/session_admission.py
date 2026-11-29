@@ -21,6 +21,7 @@ from oc_providers.catalog import (
     snapshot_launch_selections,
 )
 from oc_providers.config import load_provider_config_with_digest
+from oc_providers.prepared_route import PreparedRouteGrant
 
 from .cli import StreamTerminal
 from .connection_state import decode_json
@@ -371,14 +372,15 @@ def _deferred_guard_errors(terminal):
             terminal.error(message)
 
 
-def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal) -> int:
+def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None) -> int:
+    """Run the attended owner. The prepared route factory is host code, never a launch intent field."""
     def cancel(_signal, _frame):
         channel.cancelled.set()
 
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     original_signals = [signal.signal(signum, cancel) for signum in signals]
     try:
-        return _run_admission_session(channel, terminal)
+        return _run_admission_session(channel, terminal, prepare_route=prepare_route)
     except (ValueError, OSError):
         terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
         return 1
@@ -390,7 +392,7 @@ def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal) -
             signal.signal(signum, handler)
 
 
-def _run_admission_session(channel, terminal):
+def _run_admission_session(channel, terminal, *, prepare_route=None):
     deadline = time.monotonic() + ADMISSION_SECONDS
     intent = _validate_intent(channel.read_frame(deadline))
     channel.watch_owner()
@@ -413,7 +415,7 @@ def _run_admission_session(channel, terminal):
     plan = plan_interactive_launch(
         instance_name=intent["instance"], cwd=intent["cwd"], provider_filter=intent["provider_filter"],
         cli_ui_mode=intent["cli_ui_mode"], config=config, adapters=adapters, terminal=admission_terminal,
-        workspace_description=workspace,
+        workspace_description=workspace, single_turn=prepare_route is not None,
         preflight=lambda adapter, spec: preflight_admission_route(
             adapter, spec, deadline=deadline, cancelled=channel.cancelled,
         ),
@@ -477,9 +479,20 @@ def _run_admission_session(channel, terminal):
                 if guard_held else nullcontext()
             )
 
-        return broker._run_admitted_session(
-            spec, plan, adapters, lock_dir, guarded_terminal, None,
-            stop_event=channel.cancelled,
-            prepared_pod=pod_id, checkpoint=checkpoint, before_lease=verify_approved_routes,
-            created=created, cleanup_budget=cleanup_budget,
-        )
+        prepared = None
+        if prepare_route is not None:
+            prepared = prepare_route(plan, digest, spec, channel.cancelled)
+            if type(prepared) is not PreparedRouteGrant:
+                raise LaunchRefusedError("prepared_route_unavailable", "Managed launch could not prepare its approved turn.")
+        try:
+            if prepared is not None:
+                prepared.require_config_digest(digest)
+            return broker._run_admitted_session(
+                spec, plan, adapters, lock_dir, guarded_terminal, None,
+                stop_event=channel.cancelled,
+                prepared_pod=pod_id, checkpoint=checkpoint, before_lease=verify_approved_routes,
+                created=created, cleanup_budget=cleanup_budget, prepared_route=prepared,
+            )
+        finally:
+            if prepared is not None:
+                prepared.retire()
