@@ -62,8 +62,8 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Offline stock tool proof
 
-- [x] Exercise the OpenAI broker through bare `oc-sandbox` with pinned stock OpenCode and
-  synthetic upstream data (`codex/stock-worker-tools-proof`). In a sealed SELinux-enforcing
+- [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
+  earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
   Podman guest, OpenCode completed a patch, a file read, and a shell command with three
   continuations. The fixture checked the exact file bytes, worker credential isolation,
   refused tool responses, held-stream closure, and owned worker and relay retirement.
@@ -72,13 +72,16 @@ routing, exposure or revocation goes through both reviews before use by another 
   through the synthetic loopback fixture (`codex/stock-tool-loop-r3-fixture`). Three linked
   continuations settled, the title stayed local, and changes to already accepted history
   produced no additional claims or sends.
-- [ ] Verify the cumulative tool loop through the sealed public launcher and qualify it against
-  live provider grants. The earlier sealed run exercised the original broker behavior.
-  On #107 at commit `1a7e42955204181a2b630d1ba44effec55f484be` (tree `e993cf51`), the
+- [x] Record the cumulative synthetic sealed run on #107 at
+  `1a7e42955204181a2b630d1ba44effec55f484be` (tree `e993cf51`). The
   sealed public launcher completed patch, read, and shell with three continuations using
   an entirely synthetic TLS peer. Independent cleanup checks found only the baseline
   devbox and confirmed removal of the test pods, volumes, and secrets.
-  Redacted summary SHA-256 `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
+  The private guest evidence includes a redacted summary with SHA-256
+  `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
+- [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
+- [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
+  the provider TLS connection and covers only the connection to the fixture peer.
 
 ## Opt-in live e2e pytest milestones
 

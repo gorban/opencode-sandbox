@@ -141,9 +141,12 @@ cd /root/stock-worker-tools-source
 Include an additional `--image` for the devbox image if it appears separately in the sealed
 Podman store. The host and devbox must see the same root-owned read-only projection at
 `/home/.oc-stock-tools-proof`. Use a read-only, ID-mapped bind if needed to preserve ownership
-as UID 0 in devbox. The only transformed source in the capsule is the TLS connect function used
+as UID 0 in devbox. The runbook keeps the account and firewall names from the Gemini guest setup.
+Reserve a fresh guest and account state for this run.
+The only transformed source in the capsule is the TLS connect function used
 to dial the synthetic provider. The launcher, worker supervisor, adapters, request validator,
-projector and relay retain the measured source bytes.
+projector and relay retain the measured source bytes. Provider certificate validation,
+the TLS version floor, and provider address selection require separate qualification.
 
 As the dedicated account inside devbox, run the measured driver from the fixed location.
 
