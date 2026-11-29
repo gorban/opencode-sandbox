@@ -101,6 +101,9 @@ configuration and policy. One provider can reach this milestone while the others
   against overlapping writers, stale configuration and authority evidence, foreground loss, and
   publication durability. The inactive helper and its 19 scratch filesystem tests were
   reviewed at `72e542d25f8633df0db85e24a5f45bfe3278903f` on `codex/named-standing-approval`.
+- [x] Implemented the offline host-only [v2 policy transaction](../../oc_providers/standing_policy.py)
+  at `cc21fd0a5877d63f1a9194002fdf957354144f37`. Scratch tests use fake continuity and
+  observations to verify approval, revocation, stale-rule retirement, recovery, and reset.
 - [ ] Before launch wiring, add attended revocation under the approval writer lock and
   verify durable receipt removal or invalidation. Define the recovery path for a cancelled
   decision reported as published. Block launch and resolve the published approval before
