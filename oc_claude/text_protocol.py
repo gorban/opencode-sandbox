@@ -1,4 +1,4 @@
-"""Wire translation for the offline, single-turn named Claude fixture."""
+"""Bounded stock request and synthetic Claude text reply translation."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass

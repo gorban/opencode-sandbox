@@ -21,6 +21,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
 SUITE_TIMEOUT = 120
+SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
@@ -58,8 +59,10 @@ SUITES = (
     discover('Google native metadata ingress', 'test_google_metadata_ingress.py'),
     discover('Google owner metadata workflow', 'test_google_metadata_workflow.py'),
     discover('Google native artifact staging', 'test_google_native_artifacts.py'),
+    discover('Google CLI offline artifact verifier', 'test_google_native_cli_verifier.py'),
     discover('Google native browser handoff', 'test_google_native_browser.py'),
     discover('Google native enrollment dialogue', 'test_google_native_enrollment_acp.py'),
+    discover('Google offline ACP fixture', 'test_google_offline_acp.py'),
     discover('Google native namespace fd mount', 'test_google_native_namespace.py'),
     discover('Google native peer authority', 'test_google_native_peer.py'),
     discover('Google native private connector', 'test_google_native_proxy.py'),
@@ -67,6 +70,21 @@ SUITES = (
     discover('Google native metadata transport', 'test_google_native_transport.py'),
     discover('Google OAuth exchange', 'test_google_oauth_exchange.py'),
     discover('Google registration storage', 'test_google_registration.py'),
+    discover('Google synthetic ACP text adapter', 'test_google_text_adapter.py'),
+    Suite(
+        'Google native holder evidence offline',
+        'docs/prds/spikes/i4c/native-holder/test_evidence.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4c/native-holder', '-p', 'test_evidence.py'),
+        unittest=True,
+    ),
+    Suite(
+        'Google native holder owner offline',
+        'docs/prds/spikes/i4c/native-holder/test_owner.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4c/native-holder', '-p', 'test_owner.py'),
+        unittest=True,
+    ),
     discover('Bridge merge core', 'bridge_merge_core.py'),
     script('Launcher and setup lifecycle', 'tests/setup-lifecycle.py', 'python3', '-B', unittest=True),
     script('Host state leaves', 'tests/host_state_leaves.py', 'python3', '-B'),
@@ -98,7 +116,10 @@ SUITES = (
     discover('Provider TOML config', 'test_provider_config.py'),
     discover('Provider profile set schema', 'test_provider_profile_sets.py'),
     discover('Multi-provider catalog', 'test_provider_catalog.py'),
+    discover('Prepared provider routes and original worker sockets', 'test_prepared_provider_route.py'),
     discover('Mixed-provider launcher and synthetic proof contracts', 'test_mixed_provider_launch.py'),
+    discover('Closed Claude stock picker fixture', 'test_claude_picker_fixture.py'),
+    discover('Google picker fixture', 'test_google_picker_fixture.py'),
     discover('Standing provider approval', 'test_standing_approval.py'),
     discover('Standing subscription policy', 'test_standing_policy.py'),
     discover('OpenAI interactive session leases', 'test_openai_session_leases.py'),
@@ -106,7 +127,9 @@ SUITES = (
     discover('OpenAI interactive session broker', 'test_openai_session_broker.py'),
     discover('OpenAI interactive session admission', 'test_openai_session_admission.py'),
     discover('Named Claude text fixture protocol', 'test_claude_named_text_protocol.py'),
+    discover('Private Claude text turn', 'test_claude_text_turn.py'),
     discover('Named Claude subprocess custody fixture', 'test_claude_named_text_launcher.py'),
+    discover('Claude offline native holder invariants', 'test_claude_native_holder.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
     script('Offline stock worker tool fixture guards', 'tests/e2e/test_stock_worker_tools_guards.py',
@@ -133,6 +156,7 @@ SHELL_FILES = (
 PYTHON_FILES = (
     'oc-bridge.py',
     'oc-bridge-unit.py',
+    'oc-launch-recovery.py',
     'oc-opencode-run.py',
     'oc-opencode-supervisor.py',
     'oc-opencode-update.py',
@@ -142,6 +166,12 @@ PYTHON_FILES = (
     'oc_controller.py',
     'oc-openai.py',
     'oc-openai-session.py',
+    'oc_claude/__init__.py',
+    'oc_claude/native_dispatch.py',
+    'oc_claude/native_text.py',
+    'oc_claude/session_adapter.py',
+    'oc_claude/text_protocol.py',
+    'oc_claude/text_turn.py',
     'oc_google/__init__.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
@@ -153,8 +183,11 @@ PYTHON_FILES = (
     'oc_google/metadata_ingress.py',
     'oc_google/metadata_workflow.py',
     'oc_google/native_artifacts.py',
+    'oc_google/native_cli_elf.py',
+    'oc_google/native_cli_verifier.py',
     'oc_google/native_browser.py',
     'oc_google/native_enrollment_acp.py',
+    'oc_google/_offline_acp.py',
     'oc_google/native_namespace.py',
     'oc_google/native_peer.py',
     'oc_google/native_proxy.py',
@@ -162,6 +195,11 @@ PYTHON_FILES = (
     'oc_google/native_transport.py',
     'oc_google/oauth_exchange.py',
     'oc_google/registration.py',
+    'oc_google/text_adapter.py',
+    'oc_google/text_broker.py',
+    'oc_google/text_delivery.py',
+    'oc_google/text_protocol.py',
+    'oc_google/text_turn.py',
     'oc_google/token_diagnostic.py',
     'oc_google/workstation_io.py',
     'oc_orchestrator/__init__.py',
@@ -178,11 +216,13 @@ PYTHON_FILES = (
     'oc_providers/catalog.py',
     'oc_providers/config.py',
     'oc_providers/contracts.py',
+    'oc_providers/prepared_route.py',
     'oc_providers/registry.py',
     'oc_providers/standing_approval.py',
     'oc_providers/standing_policy.py',
     'oc_providers/standing_policy_fs.py',
     'oc_providers/standing_policy_records.py',
+    'oc_providers/worker_handoff.py',
     'oc_openai/__init__.py',
     'oc_openai/acceptance.py',
     'oc_openai/canary.py',
@@ -228,10 +268,11 @@ PYTHON_FILES = (
     'oc_workflow/staging.py',
     'oc_workflow/store.py',
     'tests/bridge_merge_core.py',
+    'tests/claude_picker_fixture.py',
+    'tests/claude_picker_guest.py',
     'tests/bridge-staging-isolated.py',
     'tests/e2e/claude_named_text_child.py',
     'tests/e2e/claude_named_text_launcher.py',
-    'tests/e2e/claude_named_text_protocol.py',
     'tests/e2e/live/conftest.py',
     'tests/e2e/live/openai_canary_driver.py',
     'tests/e2e/live/openai_driver.py',
@@ -240,6 +281,7 @@ PYTHON_FILES = (
     'tests/e2e/live/test_openai_canary_e2e.py',
     'tests/e2e/live/test_openai_proof.py',
     'tests/e2e/live/test_openai_shell_e2e.py',
+    'tests/e2e/prepared_route_descriptor.py',
     'tests/e2e/stock_worker_tools_capture.py',
     'tests/e2e/stock_worker_tools_guest.py',
     'tests/e2e/stock_worker_tools_host.py',
@@ -257,13 +299,22 @@ PYTHON_FILES = (
     'tests/parallel-isolated.py',
     'tests/postgres-host-real.py',
     'tests/setup-lifecycle.py',
+    'tests/managed-launch-podman-fixture.py',
     'tests/test_ci.py',
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
+    'tests/e2e/claude_native_holder.py',
+    'tests/test_claude_native_holder.py',
     'tests/test_claude_named_text_launcher.py',
     'tests/test_claude_named_text_protocol.py',
+    'tests/test_claude_text_turn.py',
     'tests/test_controller_core.py',
+    'tests/google_picker_fixture.py',
+    'tests/google_picker_guest.py',
+    'tests/test_google_picker_fixture.py',
     'tests/test_mixed_provider_launch.py',
+    'tests/test_claude_picker_fixture.py',
+    'tests/test_prepared_provider_route.py',
     'tests/test_oc_workflow_engine.py',
     'tests/test_oc_workflow_restart.py',
     'tests/test_oc_workflow_schema_plan.py',
@@ -300,8 +351,10 @@ PYTHON_FILES = (
     'tests/test_google_metadata_ingress.py',
     'tests/test_google_metadata_workflow.py',
     'tests/test_google_native_artifacts.py',
+    'tests/test_google_native_cli_verifier.py',
     'tests/test_google_native_browser.py',
     'tests/test_google_native_enrollment_acp.py',
+    'tests/test_google_offline_acp.py',
     'tests/test_google_native_namespace.py',
     'tests/test_google_native_peer.py',
     'tests/test_google_native_proxy.py',
@@ -309,9 +362,12 @@ PYTHON_FILES = (
     'tests/test_google_native_transport.py',
     'tests/test_google_oauth_exchange.py',
     'tests/test_google_registration.py',
+    'tests/test_google_text_adapter.py',
     'tests/google_connect_driver.py',
     'tests/google_home_controller.py',
     'tests/google_registration_fixture.py',
+    'tests/google_acp_fixture_child.py',
+    'tests/google_acp_fixture_owner.py',
     'tests/google-connect-fixture.py',
     'tests/test_provider_catalog.py',
     'tests/test_provider_config.py',
@@ -442,7 +498,8 @@ def tests(supervisor):
             env = suite_environment(directory)
             if suite.stub_security:
                 env['OC_TEST_NO_PODMAN'] = '1'
-            output = run(suite.command, env, SUITE_TIMEOUT, supervisor, scratch=directory)
+            timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+            output = run(suite.command, env, timeout, supervisor, scratch=directory)
         if suite.unittest:
             counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) < 1:
@@ -457,7 +514,7 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
+              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
               (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):

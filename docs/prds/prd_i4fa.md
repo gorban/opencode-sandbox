@@ -16,17 +16,19 @@ configuration and policy. One provider can reach this milestone while the others
    failures, including corrupt provider configuration, an untrusted state store, a tampered
    exposure receipt, or an invalid executable override. Under the
    [I4d default launch policy](prd_i4d.md#default-multi-provider-launch-and---mini-ui-mode),
-   report each excluded disabled, unqualified, or cleanly disconnected instance, and each
-   instance whose valid exposure hold the operator declines. Start no relay for excluded instances.
+   report each excluded disabled, unqualified, cleanly disconnected, unapproved or held
+   instance. Start no relay for excluded instances. Abort on uncertain publication or revocation
+   that affects this launch.
    Refuse explicit selection of an excluded instance without fallback. In a default launch, offer
-   the remaining instances for trusted selection. Abort if the admitted catalog is empty.
+   the remaining allowlisted instances through the stock picker. Abort if the admitted
+   catalog is empty.
 2. Project a picker row for each admitted `(scoped_provider_id, upstream_model_id)` pair.
    Present the model name first, then the configured instance label. Show version distinctions,
    use `kind/label` when labels collide, and retain the instance's billing disclosure. Take
    labels, collision disambiguation, and billing disclosures from trusted host configuration
    and policy. Bound and sanitize display names obtained from providers. Display data carries
-   no routing authority. If a saved model is unavailable, require a new trusted selection
-   before inference.
+   no routing authority. If a saved model is unavailable, report the reason and wait for a
+   new eligible selection before inference.
 3. Launch admission authorizes discovery. Follow the first-write rules below to authorize the
    selected route. Before provider dispatch and continuation, the broker rechecks the exact
    instance, upstream model, placement and job incarnation, selection epoch, credential
@@ -79,21 +81,43 @@ configuration and policy. One provider can reach this milestone while the others
   The broker atomically claims and closes the latch before the first upstream write, including
   on uncertain delivery. Refuse title, restore, summary, compaction, retry and other automatic
   requests before and after the approved turn.
-- In Phase 1, authorize general session selections only on a trusted workstation surface
-  before attaching OpenCode to the worker terminal. Show the resolved route and billing
-  there. A picker choice sent from a sandbox cannot approve or switch a route. The supported
-  Phase 1 switch retires the launch and requires a fresh workstation confirmation. A live
-  switch requires a separately reviewed workstation control surface and bounded proposal
-  channel. Any such switch must retire the previous selection under the dispatch fence,
-  abort its in-flight writes and continuations, and isolate its reasoning and continuation
-  state from the new route. Bind approval to the current session and a strictly monotonic
-  selection epoch, including when switching back to an earlier model or instance.
-- In fake transport tests, require zero sends before authorization, with the other instance's
-  own valid token, with a different model on the selected instance, and when a saved selection or
-  startup title request appears. The approved row must produce one `ok` with exact attribution.
-  Deny a second send after the latch is claimed. For a switch implementation, verify that a
-  canceled change leaves the binding intact, an approved switch fences in-flight writes
-  on the previous route, and `A → B → A` rejects a replay of the original A epoch.
+- For ordinary launches, the [protected standing approval](#standing-approval-for-named-subscription-profiles)
+  authorizes the exact qualified subscription scope at workstation setup. Initial selection,
+  later launches, turns and stock picker choices need no CLI confirmation. The trusted owner
+  treats a worker picker event as an untrusted request, resolves an eligible route under the
+  current policy and binds exact instance, model, launch and a strictly monotonic selection
+  epoch. The broker checks this binding, route eligibility and reservation before each upstream
+  submission. A picker event cannot grant credentials, release holds or authorize paid fallback.
+- In Phase 1 a valid route change retires the old selection under the dispatch fence, stops
+  in-flight writes and continuations, and starts a new launch with a strictly newer epoch
+  under the current standing approval. Preserve the original operator-selected placement and
+  provider narrowing even when a broader config or approval is available. Verify the previous
+  turn's disposition and retain any unsettled exposure hold. The trusted owner attests an empty
+  conversation before readiness, with no restored OpenCode session, history, reasoning vault
+  or continuation state. Validate the first candidate request at the broker against the fresh
+  binding and independently authorized new user input before reserving or sending. Inspect the
+  exact projected first body and allow only fresh user text and the reviewed clean request shape.
+  Reject prior messages, summaries, session or response references, continuation markers and
+  reasoning material, with zero provider bytes. A frontend restart or a picker event alone
+  cannot attest freshness. [The #131 stock switch probe](https://github.com/gorban/opencode-sandbox/pull/131)
+  observed earlier transcript material reaching another route even after a controlled restart.
+  If the owner cannot verify freshness or preserve the original narrowing, keep the
+  replacement closed. Same-session switching needs separate review of the control path,
+  proposal channel and state isolation, and the same first-body and epoch checks.
+- [ ] Obtain security and general design review before implementing configured first inference
+  and Phase 1 replacement. Pin the stock proposal and user-turn signal, prove the broker
+  rejects stale or wrong bindings, and show that selection, model discovery, startup, title,
+  restore and other automatic activity send zero inference requests. An eligible saved
+  row may preselect the ordinary model without authorizing a send. Then prove successive
+  authorized text turns with exact attribution and independently checked request bodies.
+- [ ] Keep the saved-row and second-send denials specific to fixed proofs. Test an attempt to
+  select a saved row in place of the authorized fixed tuple and test a second send after the
+  one-use latch. Both submit zero bytes. In either mode, require zero bytes for a different
+  model or the other instance's valid token. For Phase 1, test rerun with stored transcript,
+  reinserted reasoning or continuation, altered first request after attestation, placement or
+  provider scope widening, and old-epoch replay after A → B → A. Confirm a clean replacement
+  succeeds within the original narrowing and that a canceled change leaves the old binding
+  intact when retirement has yet to commit.
 
 ### Standing approval for named subscription profiles
 
@@ -114,6 +138,78 @@ configuration and policy. One provider can reach this milestone while the others
 - [ ] After G1 and placement qualification, wire the transaction into trusted configuration and
   the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
   policy under the existing fences, then test admission and cancellation through the public launcher.
+- [ ] Extend the protected workstation transaction before ordinary launch wiring. Use it
+  for all ordinary routes, including initial, bare/default, named and Phase 1 replacement
+  launches. At attended publication, disclose the proposed scope and bind the effective
+  trusted config revision, stable instance ID, independently verified account and
+  credential lineage/generation, exact model IDs, placement, billing terms and exposure
+  authority. For named sets also bind the exact config and declaration digests and selected
+  set name. TOML, environment and CLI can only narrow an existing grant. Live routes stay
+  inactive until their exact placement is qualified and protected standing approval is current.
+- [ ] Make publication and revocation durable under the protected approval writer lock, with
+  monotonic revision and revocation evidence independent of the replaceable approval or config
+  file. Validate config before publication. Bind successful publication and revocation to
+  verified durable readback and serialize their effects with admission and the physical
+  write fence. No stale reader can enable a grant or send after committed revocation.
+  On interrupted or uncertain publication or revocation, block affected admission and
+  dispatch until protected recovery reconciles the outcome. A foreground cancellation
+  after possible publication needs reconciliation before reuse. Reconcile stale preparation
+  files under the writer lock and remove only those with verified ownership.
+- [ ] Test recreate under the same label, reconnect to a different account, credential rotation
+  and config change then restoration of the original bytes. Each invalidates old authority.
+  Reject replay of a receipt or later matching config bytes with an older revision. Exercise
+  racing launch/dispatch, approval and revocation, lost acknowledgment and interrupted durable
+  readback. Verify no authority elevation through TOML, environment, CLI or restored picker
+  state, and zero sends for ambiguous state across restart. Test verified recovery, deliberate
+  new publication and a no-prompt subsequent launch.
+
+### Subscription request and usage bounds
+
+Use the [I4d billing disclosure](prd_i4d.md#default-multi-provider-launch-and---mini-ui-mode)
+with the protected workstation approval. Preauthorize broker-enforceable request, concurrency
+and usage bounds per approved scope, including verified shared upstream quota where applicable.
+Specify the units, accounting window, and maximum work delegated per request. These are local
+broker limits. An admitted native invocation can consume more upstream attempts or credit
+than the broker's submission count. Measure and disclose that risk, cap delegated work where
+the route supports it, and keep the route inactive if the promised local limits cannot be
+enforced. Claim a monetary cap only when independently verified for the exact upstream scope.
+
+- [ ] Recheck the billing state before each request's first write or native handoff. Require
+  dispatch-time evidence that the actual terms match the protected approval, including any
+  claim of no credit consumption or overage. If those terms cannot be verified or enforced at
+  dispatch, classify the billing state as unknown and refuse before handoff unless the current
+  approval explicitly accepts the relevant unknown credit or overage risk. A cached observation
+  of no extra charges cannot establish that state. Retire the old approval when a billing
+  change is known, even if the config revision, account and credential lineage are unchanged.
+- [ ] Before first write or native handoff, atomically recheck policy and exposure and reserve
+  the worst-case amount in each enforced unit in protected durable state. Count attempted
+  upstream handoffs against applicable limits and persist the may-have-sent transition before
+  dispatch. Account for known request multiplication in the approved limits wherever the
+  broker promises to constrain it. Refuse when a required bound is unavailable or exhausted.
+  Settle against authoritative request-bound usage. Persist the full unresolved reservation
+  and an exposure hold on ambiguous submission, usage, overage, crash or publication failure.
+  Policy edits, restart, disconnect, failover, route change and window rollover cannot clear
+  uncertainty or enable replay. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
+  and the [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
+  Before wiring I4 subscription routes into M1, require the I4 billing gate and durable
+  reservation before every upstream quota refresh, reset-elapsed canary and M1 dispatch
+  in that scope. Quota eligibility or the absence of a `PaidFallbackGrant` cannot bypass
+  these checks, including on the first canary after a quota reset.
+- [ ] With fake observations, prove known credit consumption and unknown credit/overage
+  require the matching explicit setup acceptance. With unchanged config, account and
+  credentials, test stale or missing billing evidence and out-of-band enablement of credits or
+  overage. The prior no-credit approval permits zero handoffs in each case. Verify that an
+  observed change retires the old approval and that unresolved billing proceeds only under
+  matching explicit unknown-risk consent. Exercise ordinary M1 dispatch without a
+  `PaidFallbackGrant`, quota refresh and the first reset-elapsed canary. Require zero
+  submissions under stale no-credit approval or unaccepted unknown charging and verify
+  each eligible path with exact current consent and a durable reservation within bounds.
+  Test missing or exhausted local limits, concurrent reservation contention,
+  missing usage, a native retry producing multiple upstream attempts, uncertain first writes
+  and recovery after restart. Require zero new dispatch while a hold applies. Release or
+  settle held reservations only on independent, verified evidence of no submission or of
+  actual attributable usage and resolution of any overage. The worker cannot recover or
+  acknowledge the hold.
 
 ### Provider qualification before live dispatch
 
