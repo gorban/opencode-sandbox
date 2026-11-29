@@ -160,7 +160,7 @@ continuation:
 
 recovery:
     handle only the measured startup title locally with zero provider writes
-    on foreground SIGINT delivery, immediately latch pending stop in the signal path
+    on foreground SIGINT, SIGTERM or SIGHUP, immediately latch pending stop in the signal path
     retire on pending stop, approval decline, disconnect, lease loss, revocation or owner loss
     cancel active streams and refuse further sends on the retired grant
     retain unresolved claims and handoff evidence if delivery or settlement is uncertain
@@ -197,15 +197,16 @@ must be zero additional physical worker or upstream submissions. After any bytes
 have been written, keep the claim until authoritative settlement. Consider crediting
 a proven unsent claim only with independent evidence and separate review.
 
-The foreground SIGINT path sets a sticky pending-stop bit in the launch's atomic state
-immediately, using a signal-safe operation without waiting for the cancellation worker
-or common fence. Check that bit at every physical send's final authority check and before
-writing provisional terminal or handoff evidence. If SIGINT arrives after a send's final check,
-that one in-flight syscall may submit a prefix or the full bounded slice. Keep any
-unsettled exposure claim spent and held for reconciliation. Preserve an already settled
-outcome and retain evidence of interrupted worker delivery and handoff. Keep continuation
-admission closed. Recheck before any later send or effective settlement, including when
-the syscall submitted the worker terminator.
+Each foreground stop signal handled by the attended owner (`SIGINT`, `SIGTERM`, and
+`SIGHUP`) sets the same sticky pending-stop bit in the launch's atomic state. The signal
+path sets it immediately with a signal-safe operation without waiting for the cancellation
+worker or common fence. Check that bit at every physical send's final authority check and
+before writing provisional terminal or handoff evidence. If the latch is set after a
+send's final check, that one in-flight syscall may submit a prefix or the full bounded
+slice. Keep any unsettled exposure claim spent and held for reconciliation. Preserve an
+already settled outcome and retain evidence of interrupted worker delivery and handoff.
+Keep continuation admission closed. Recheck before any later send or effective settlement,
+including when the syscall submitted the worker terminator.
 
 Effective terminal settlement, opening the continuation slot, claiming either slot, and
 releasing a slot or claim each require an atomic conditional update of the same launch
@@ -216,10 +217,10 @@ A check before a separate state update is insufficient.
 
 On both hops, durably publish and read back provisional terminal evidence before the
 atomic settlement. That update decides effective settlement and its exposure hold
-disposition together. If SIGINT wins, retain the claim and hold. A journal write or
-readback that races SIGINT cannot settle the claim by itself. If settlement wins, durably
+disposition together. If the latch wins, retain the claim and hold. A journal write or
+readback that races the latch cannot settle the claim by itself. If settlement wins, durably
 record and read back proof of the winning transition bound to that exact claim and
-journal version. A later SIGINT preserves that outcome and stops further sends and
+journal version. A later stop preserves that outcome and stops further sends and
 admission. Finishing that record documents the earlier atomic disposition. It performs
 no new release or admission. Live and restart readers treat provisional evidence,
 or ambiguous or missing proof of the winning settlement, as still held for retirement
@@ -227,11 +228,16 @@ and reconciliation. Require durable proof and readback before any dependent resp
 submission, continuation admission, or accounting credit.
 
 Complete any required journal publication and readback before the atomic slot or
-claim release transition. If SIGINT wins, refuse that transition. Journal evidence
+claim release transition. If the latch wins, refuse that transition. Journal evidence
 published during the race remains available to retirement for reconciliation. A new
 launch starts closed and cannot resume the previous launch's effective state.
 
 ## Verification on the exact candidate
+
+Run each foreground stop case in both orders separately for `SIGINT`, `SIGTERM`, and
+`SIGHUP`. In both orders, keep the cancellation worker from acquiring the common fence
+until the competing send or state transition and its required observations have been
+checked. Verify the signal path sets the latch while cancellation is delayed.
 
 | Case | Observation |
 | --- | --- |
@@ -244,11 +250,11 @@ launch starts closed and cannot resume the previous launch's effective state.
 | Mutated history, mismatched result, duplicate and racing continuations | Invalid requests add zero claims and sends. Pause between the final worker syscall and durable publication and race the exact valid continuation. It cannot claim a pending or uncertain row. After verified full submission, two valid copies can collectively claim at most once. A matching forged result can satisfy the shape check and remains untrusted. |
 | Settlement and handoff failures | Fail settlement, pending publication, readback and journal verification before the first worker write. Observe zero worker response submissions in each case. Fail submitted publication or readback after the last slice. The worker may already have received the response, while the continuation stays closed and evidence is retained. |
 | Revocation or lost owner at physical write boundaries | Insert a barrier after final validation and before the actual syscall, covering the first credential-bearing upstream send on each hop and each class of worker submission, including the terminator. Exercise both orders. If the holder of the write fence wins, revocation waits and later writes stop. If revocation wins, revalidation refuses the send. Also force a blocked send, then revoke before its readiness retry. Witness zero post-revocation submission of bytes even when earlier bytes arrive later. |
-| Foreground SIGINT with cancellation delayed | Pause after the final authority and latch check and before a physical send, deliver SIGINT, and hold the cancellation worker before it acquires the fence. The in-flight syscall can submit only the already-checked bounded slice. All later sends, settlement or handoff publication, continuation admission and release observe the latch while cancellation is still delayed. Exercise the first upstream send on each hop and the final worker slice. Verify an unsettled claim stays spent and held. After settlement, the outcome stands and interrupted delivery and handoff evidence are retained. The continuation stays closed even if the worker received the terminator. Also deliver SIGINT before the final check and witness zero submissions for that send. |
-| Foreground SIGINT during terminal settlement | On each hop, pause after final settlement validation and before the atomic settlement update, with provisional evidence durably published and read back. Deliver SIGINT while the cancellation worker waits for the fence, then resume the update. The stop-winning order keeps the claim and exposure hold and blocks later sends and admission. Verify live and restart readers preserve the hold with only provisional evidence or uncertain proof. In the settlement-winning order, deliver SIGINT after the update and before recording its outcome. The durable record preserves that outcome. Later sends and admission still observe the stop. In a separate run, crash after settlement wins and before its proof is durable. Restart must retain the hold and retire the launch. |
-| Foreground SIGINT while opening continuation | Pause after final validation and before journal publication or the atomic opening update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, the slot never opens, the initial settlement stands, and the journal retains handoff evidence even if publication and readback succeeded. If opening wins first, the later stop still blocks claims. |
-| Foreground SIGINT while claiming either slot | On each hop, pause after final validation and before journal publication or the atomic claim update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, observe zero new effective claims and sends. Retain provisional reservation evidence and reconcile any ambiguity. On the continuation hop the prior initial settlement stands. If the claim wins first, preserve the committed claim and verify the later stop blocks sending. |
-| Foreground SIGINT during release | Pause after final validation and before journal publication or the atomic release update. Deliver SIGINT while the cancellation worker waits for the fence, then resume. If stop wins, the release does not occur. A live unsettled claim whose release lost remains held. If release wins first, preserve that disposition. Both orders preserve any prior proven settlement and block later use of the stopped launch. |
+| Foreground stop with cancellation delayed | Pause after the final authority and latch check and before a physical send, deliver the signal, and hold the cancellation worker before it acquires the fence. The in-flight syscall can submit only the already-checked bounded slice. All later sends, settlement or handoff publication, continuation admission and release observe the latch while cancellation is still delayed. Exercise the first upstream send on each hop and the final worker slice. Verify an unsettled claim stays spent and held. After settlement, the outcome stands and interrupted delivery and handoff evidence are retained. The continuation stays closed even if the worker received the terminator. Also deliver the signal before the final check and witness zero submissions for that send. |
+| Foreground stop during terminal settlement | On each hop, pause after final settlement validation and before the atomic settlement update, with provisional evidence durably published and read back. Deliver the signal while the cancellation worker waits for the fence, then resume the update. The stop-winning order keeps the claim and exposure hold and blocks later sends and admission. Verify live and restart readers preserve the hold with only provisional evidence or uncertain proof. In the settlement-winning order, deliver the signal after the update and before recording its outcome. The durable record preserves that outcome. Later sends and admission still observe the stop. In a separate run, crash after settlement wins and before its proof is durable. Restart must retain the hold and retire the launch. |
+| Foreground stop while opening continuation | Pause after final validation and before journal publication or the atomic opening update. Deliver the signal while the cancellation worker waits for the fence, then resume. If stop wins, the slot never opens, the initial settlement stands, and the journal retains handoff evidence even if publication and readback succeeded. If opening wins first, the later stop still blocks claims. |
+| Foreground stop while claiming either slot | On each hop, pause after final validation and before journal publication or the atomic claim update. Deliver the signal while the cancellation worker waits for the fence, then resume. If stop wins, observe zero new effective claims and sends. Retain provisional reservation evidence and reconcile any ambiguity. On the continuation hop the prior initial settlement stands. If the claim wins first, preserve the committed claim and verify the later stop blocks sending. |
+| Foreground stop during release | Pause after final validation and before journal publication or the atomic release update. Deliver the signal while the cancellation worker waits for the fence, then resume. If stop wins, the release does not occur. A live unsettled claim whose release lost remains held. If release wins first, preserve that disposition. Both orders preserve any prior proven settlement and block later use of the stopped launch. |
 | Partial sends and journal recovery | Force a credential-bearing prefix to be accepted before disconnect or abort. Historical peer parsing can report zero complete requests, while physical send instrumentation must report the first submission and prefix. Do the same on the worker response. Neither case may release unsettled accounting, enable a continuation, or replay on restart. |
 | Delivery, report or cleanup failure | Keep the bounded owner-only journal without raw bearer or credential data. Confirm retirement by identity and retain recoverable evidence for uncertain resources. |
 | Credential custody and job visibility | A synthetic credential sentinel is known present to the host credential owner. OpenCode, its tool subprocess and relay cannot read the host sentinel through their mounted filesystems, process environment, arguments or inherited descriptors. The stock tool can read job-owned data in a separate containment control. Verify no external provider egress and no original workstation profile mounts. |
