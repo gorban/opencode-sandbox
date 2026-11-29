@@ -16,6 +16,8 @@ tools inside its sandbox.
 - [ ] **Codex** — [Antigravity](prd_i4c.md) rootless sign-in and first text. Qualify native
   Claude Code sign-in and pursue the exact [Claude subscription authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
   in parallel. A Claude API-key route has separate policy and billing.
+  See the [Claude live-route Gate 1 walkthrough](spikes/i4f/claude-live-route/GATE1_WALKTHROUGH.md)
+  for the proposed workstation holder, staged acceptance, and launch gates.
 - [ ] **Codex with AGY** — model discovery, selection and broker handoff on one shared integration
   branch when both lanes need the same change. Keep AGY's initial ChatGPT PR independent. Start
   follow-ups from the reviewed merged base or stack them explicitly on their prerequisites.
