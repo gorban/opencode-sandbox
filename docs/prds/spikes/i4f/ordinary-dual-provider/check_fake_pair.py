@@ -62,7 +62,10 @@ def moment(mode, query, routes, current=None):
         if not query and route.provider_id != provider:
             rows.append("  " + route.provider_name)
         provider = route.provider_id
-        footer = route.provider_name if query else "current" if route == current else route.model_id
+        if query:
+            footer = route.provider_name
+        else:
+            footer = "current" if route == current else route.model_id
         rows.append(mini_row(route.label, footer))
     return mini(query, rows, count=f"{len(routes)}/3" if query else "3")
 
@@ -159,6 +162,15 @@ class ModeledTransitionChecks(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(picker_proposal(mode, CATALOG, **self.check_example(mode)), GOOGLE)
 
+    def test_full_search_before_refuses_the_proposed_current_marker(self):
+        evidence = self.check_example("full")
+        marked_search = moment("full", GOOGLE.label, (GOOGLE,), current=GOOGLE)
+        evidence["search_after"] = marked_search
+        self.assertEqual(picker_proposal("full", CATALOG, **evidence), GOOGLE)
+        evidence["search_before"] = marked_search
+        with self.assertRaisesRegex(PickerRefused, "marked current before selection"):
+            picker_proposal("full", CATALOG, **evidence)
+
     def test_mini_multiple_viewports_keep_one_current_and_complete_coverage(self):
         evidence = self.check_example("mini")
         evidence["browse_after"] = (
@@ -226,11 +238,12 @@ class ModeledTransitionChecks(unittest.TestCase):
             (mini_row(GOOGLE.label, GOOGLE.provider_name), "footer does not match"),
             (mini_row(GOOGLE.label[:-1], "current"), "clipped"),
         ):
-            with self.subTest(error=error):
-                with self.assertRaisesRegex(PickerRefused, error):
-                    parse_viewport("mini", CATALOG, mini("", [row]))
+            observed = mini("", [row])
+            with self.subTest(error=error), self.assertRaisesRegex(PickerRefused, error):
+                parse_viewport("mini", CATALOG, observed)
+        observed = full("", [full_row(GOOGLE.label), "", full_row(GOOGLE.label)])
         with self.assertRaisesRegex(PickerRefused, "Duplicate"):
-            parse_viewport("full", CATALOG, full("", [full_row(GOOGLE.label), "", full_row(GOOGLE.label)]))
+            parse_viewport("full", CATALOG, observed)
 
 
 class MeasuredLayoutChecks(unittest.TestCase):
@@ -244,8 +257,9 @@ class MeasuredLayoutChecks(unittest.TestCase):
                     line = changed[line_index]
                     column = line.index(" " * 3) + 1
                     changed[line_index] = line[:column] + " " * shift + line[column + max(0, -shift):]
+                    observed = replace(source, screen="\n".join(changed))
                     with self.assertRaisesRegex(PickerRefused, "layout|footer"):
-                        parse_viewport("mini", CATALOG, replace(source, screen="\n".join(changed)))
+                        parse_viewport("mini", CATALOG, observed)
         # Spaces in the unused right margin are harmless to measured columns.
         self.assertEqual(parse_viewport("mini", CATALOG, replace(
             source, screen=source.screen.replace("esc\n", "esc  \n")
@@ -265,9 +279,9 @@ class MeasuredLayoutChecks(unittest.TestCase):
             [google_row, work_heading],
             [google_heading, google_row, work_heading, work_row, google_heading, google_row],
         ):
-            with self.subTest(rows=rows):
-                with self.assertRaisesRegex(PickerRefused, "Mini provider heading"):
-                    parse_viewport("mini", CATALOG, mini("", rows))
+            observed = mini("", rows)
+            with self.subTest(rows=rows), self.assertRaisesRegex(PickerRefused, "Mini provider heading"):
+                parse_viewport("mini", CATALOG, observed)
 
     def test_pinned_dimensions_include_a_trailing_blank_line(self):
         source = mini(GOOGLE.label, [mini_row(GOOGLE.label, GOOGLE.provider_name)], count="1/3")
@@ -279,9 +293,9 @@ class MeasuredLayoutChecks(unittest.TestCase):
             source.screen[:-1] + "unexpected",
             " " * (COLUMNS + 1) + "\n" + "\n".join(source.screen.split("\n")[1:]),
         ):
-            with self.subTest(length=len(screen)):
-                with self.assertRaisesRegex(PickerRefused, "dimensions"):
-                    parse_viewport("mini", CATALOG, replace(source, screen=screen))
+            observed = replace(source, screen=screen)
+            with self.subTest(length=len(screen)), self.assertRaisesRegex(PickerRefused, "dimensions"):
+                parse_viewport("mini", CATALOG, observed)
 
     def test_full_picker_requires_measured_border_glyphs_and_order(self):
         source = full("", [full_row(GOOGLE.label, current=True)])

@@ -11,7 +11,7 @@ MINI_END = 153
 DISCOVERY_PORT, CAPTURE_PORT = 8421, 8401
 CAPTURE_SENTINEL = "stock-fake-pair-only"
 MODEL = "gpt-fixture"
-_HEADER = re.compile(r"(?P<indent> +)Select model(?: (?P<count>[1-9][0-9]*(?:/[1-9][0-9]*)?))? {2,}esc")
+_HEADER = re.compile(r"(?P<indent> +)Select model(?: (?P<count>[1-9]\d*(?:/[1-9]\d*)?))? {2,}esc", re.ASCII)
 _FULL_FOOTER = "View all integrations ctrl+a  Favorite ctrl+f"
 
 
@@ -127,16 +127,37 @@ def parse_viewport(mode, routes, frame):
     by_label = {route.label: route for route in routes}
     if len(by_label) != len(routes) or len({route.scoped_model for route in routes}) != len(routes):
         raise PickerRefused("Configured picker labels or scopes are ambiguous")
-    if len(frame.screen) > (COLUMNS + 1) * LINES:
+    lines = _pane_lines(frame.screen)
+    indent, query, result_count, panel = _picker_input(mode, lines, by_label)
+    if mode == "full":
+        entries = _full_rows(panel, indent, by_label)
+    else:
+        entries = _mini_rows(panel, indent, query, by_label)
+    rows = tuple(route for route, _ in entries)
+    marked = [route for route, current in entries if current]
+    if not rows or len(marked) > 1:
+        raise PickerRefused("Empty viewport or ambiguous current marker")
+    if len(rows) != len(set(rows)):
+        raise PickerRefused("Duplicate stock picker row")
+    if mode == "mini" and query and len(rows) != int(result_count):
+        raise PickerRefused("Incomplete searched Mini viewport")
+    return Viewport(query, rows, marked[0] if marked else None)
+
+
+def _pane_lines(screen):
+    if len(screen) > (COLUMNS + 1) * LINES:
         raise PickerRefused("Pane exceeds pinned dimensions")
-    lines = frame.screen.split("\n")
+    lines = screen.split("\n")
     if len(lines) == LINES + 1 and not lines[-1]:
         lines.pop()
     if len(lines) != LINES or lines[-1].strip(" ") or any(len(line) > COLUMNS for line in lines):
         raise PickerRefused("Pane differs from pinned dimensions")
     if any(unicodedata.category(char).startswith("C") for line in lines for char in line):
         raise PickerRefused("Pane contains unrendered controls")
+    return lines
 
+
+def _picker_input(mode, lines, by_label):
     headers = [(index, _HEADER.fullmatch(line.rstrip(" "))) for index, line in enumerate(lines)]
     headers = [(index, match) for index, match in headers if match]
     if len(headers) != 1:
@@ -157,25 +178,12 @@ def parse_viewport(mode, routes, frame):
     if query_label != "Search" and query_label not in by_label:
         raise PickerRefused("Unexpected or truncated stock picker query")
     query = "" if query_label == "Search" else query_label
+    result_count = None
     if count is not None:
         result_count, _, total_count = count.partition("/")
-        if int(total_count or result_count) != len(routes) or bool(total_count) != bool(query):
+        if int(total_count or result_count) != len(by_label) or bool(total_count) != bool(query):
             raise PickerRefused("Unexpected Mini picker result count")
-
-    panel = after_header[3:]
-    if mode == "full":
-        entries = _full_rows(panel, indent, by_label)
-    else:
-        entries = _mini_rows(panel, indent, query, by_label)
-    rows = tuple(route for route, _ in entries)
-    marked = [route for route, current in entries if current]
-    if not rows or len(marked) > 1:
-        raise PickerRefused("Empty viewport or ambiguous current marker")
-    if len(rows) != len(set(rows)):
-        raise PickerRefused("Duplicate stock picker row")
-    if mode == "mini" and query and len(rows) != int(result_count):
-        raise PickerRefused("Incomplete searched Mini viewport")
-    return Viewport(query, rows, marked[0] if marked else None)
+    return indent, query, result_count, after_header[3:]
 
 
 def _lookup_row(by_label, label):
@@ -211,21 +219,12 @@ def _full_rows(panel, indent, by_label):
 
 
 def _mini_rows(panel, indent, query, by_label):
-    headings = {(route.provider_name, route.provider_id) for route in by_label.values()}
-    provider_ids = dict(headings)
-    if len(headings) != len(provider_ids) or len(headings) != len(set(provider_ids.values())):
-        raise PickerRefused("Ambiguous Mini provider headings")
+    provider_ids = _mini_provider_ids(by_label)
     rows = []
     groups = set()
     group = None
     missing_first_row = False
-    for line in panel:
-        line = line.rstrip(" ")
-        if not line:
-            continue
-        if not line.startswith(indent) or line.startswith(indent + " "):
-            raise PickerRefused("Mini pane row is outside the picker region")
-        parts = re.split(r" {2,}", line[len(indent):], maxsplit=1)
+    for line, parts in _mini_panel_parts(panel, indent):
         if len(parts) == 1 and not query and parts[0] in provider_ids:
             group = provider_ids[parts[0]]
             if missing_first_row or group in groups:
@@ -233,26 +232,50 @@ def _mini_rows(panel, indent, query, by_label):
             groups.add(group)
             missing_first_row = True
             continue
-        if len(parts) != 2 or len(line) != MINI_END:
-            raise PickerRefused("Missing or clipped Mini picker footer")
-        label, footer = parts
-        route = _lookup_row(by_label, label)
-        current = not query and footer == "current"
-        expected = route.provider_name if query else route.model_id
-        if not current and footer != expected:
-            raise PickerRefused("Mini picker footer does not match the scoped row")
-        if not query:
-            if group is None:
-                # A scrolled viewport can begin inside its first provider group.
-                group = route.provider_id
-                groups.add(group)
-            if route.provider_id != group:
-                raise PickerRefused("Mini provider heading does not match the scoped row")
-            missing_first_row = False
+        route, current = _mini_scoped_row(line, parts, query, by_label)
         rows.append((route, current))
+        if query:
+            continue
+        if group is None:
+            # A scrolled viewport can begin inside its first provider group.
+            group = route.provider_id
+            groups.add(group)
+        if route.provider_id != group:
+            raise PickerRefused("Mini provider heading does not match the scoped row")
+        missing_first_row = False
     if missing_first_row:
         raise PickerRefused("Mini provider heading has no visible scoped row")
     return rows
+
+
+def _mini_provider_ids(by_label):
+    headings = {(route.provider_name, route.provider_id) for route in by_label.values()}
+    provider_ids = dict(headings)
+    if len(headings) != len(provider_ids) or len(headings) != len(set(provider_ids.values())):
+        raise PickerRefused("Ambiguous Mini provider headings")
+    return provider_ids
+
+
+def _mini_panel_parts(panel, indent):
+    for line in panel:
+        line = line.rstrip(" ")
+        if not line:
+            continue
+        if not line.startswith(indent) or line.startswith(indent + " "):
+            raise PickerRefused("Mini pane row is outside the picker region")
+        yield line, re.split(r" {2,}", line[len(indent):], maxsplit=1)
+
+
+def _mini_scoped_row(line, parts, query, by_label):
+    if len(parts) != 2 or len(line) != MINI_END:
+        raise PickerRefused("Missing or clipped Mini picker footer")
+    label, footer = parts
+    route = _lookup_row(by_label, label)
+    current = not query and footer == "current"
+    expected = route.provider_name if query else route.model_id
+    if not current and footer != expected:
+        raise PickerRefused("Mini picker footer does not match the scoped row")
+    return route, current
 
 
 def _full_row(line, indent):
@@ -296,8 +319,10 @@ def picker_proposal(mode, routes, baseline, search_before, search_after, browse_
     current = _current(mode, routes, browse_after)
     if current == old:
         raise PickerRefused("Stock current model did not change after selection")
-    for frame in (search_before, search_after):
+    for before_selection, frame in ((True, search_before), (False, search_after)):
         view = parse_viewport(mode, routes, frame)
         if view.query != current.label or view.rows != (current,):
             raise PickerRefused("Search does not isolate the exact observed current row")
+        if before_selection and view.current is not None:
+            raise PickerRefused("Proposed row was marked current before selection")
     return current
