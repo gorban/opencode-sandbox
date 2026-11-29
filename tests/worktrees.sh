@@ -38,7 +38,7 @@ python3 - "$SCRIPT" "$t/selection.sh" <<'PYCODE'
 import pathlib, sys
 s = pathlib.Path(sys.argv[1]).read_text()
 a = s.index("# Serialize worktree selection")
-b = s.index("release_worktree_lock", a) + len("release_worktree_lock")
+b = s.index("# New worktree/directory entries", a)
 pathlib.Path(sys.argv[2]).write_text(s[a:b])
 PYCODE
 mkdir -p "$t/state"
@@ -55,6 +55,7 @@ mkdir -p "$t/state"
     eval "$(sed -n "/^$fn_name() {/,/^}/p" "$SCRIPT")"
   done
   acquire_guard() { :; }; release_worktree_lock() { :; }
+  recovery_state() { :; }
   safe_run() { run detect "${@: -1}"; }
   tree_run() { run "$@"; }
   init_sandbox_tree() { run init "$@"; }

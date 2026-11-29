@@ -205,6 +205,21 @@ class AdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Oversized"):
                 channel.read_frame(deadline)
 
+    def test_fresh_pod_rollback_disposition_precedes_possible_broker_create(self):
+        for fresh, may_create in ((True, False), (True, True), (False, False)):
+            with self.subTest(fresh=fresh, may_create=may_create), make_channel() as (channel, _, receive):
+                with patch.object(admission.select, "select", wraps=admission.select.select) as ready:
+                    # The mocked final wait avoids waiting for the normal driver's pipe close.
+                    ready.side_effect = [([], [], []), ([], [channel.writer], []), ([], [], [])] if fresh and not may_create else []
+                    with admission._rollback_disposition(channel, {"fresh_pod": fresh}) as possible_create:
+                        if may_create:
+                            possible_create()
+                if fresh and not may_create:
+                    self.assertEqual(os.read(receive, 64), b"FAILED_SAFE\n")
+                    self.assertEqual(os.read(receive, 64), b"")
+                else:
+                    self.assertEqual(select.select([receive], [], [], 0)[0], [])
+
     def test_idle_terminal_choice_stops_on_owner_loss(self):
         with make_channel() as (channel, send, _):
             prompt = admission.AdmissionTerminal(self.terminal, channel, time.monotonic() + 3)

@@ -957,6 +957,43 @@ class PublicCliConfigEntryTests(unittest.TestCase):
                 dst = checkout / sibling
                 shutil.copy2(src, dst)
                 dst.chmod(0o644)
+        # These CLI tests exercise provider handoff, with no real launch receipt.
+        # Keep the recovery helper confined to this scratch checkout so a test
+        # cannot reach host Podman through the production recovery dispatcher.
+        recovery = checkout / "oc-launch-recovery.py"
+        recovery.write_text(
+            """import json
+import pathlib
+import re
+import sys
+
+args = sys.argv[1:]
+state = pathlib.Path(__file__).with_suffix('.state')
+if len(args) == 3 and args[0] == 'check':
+    raise SystemExit(0)
+if len(args) == 5 and args[0] == 'intent':
+    state.write_text(json.dumps({'instance': args[2], 'name': args[3], 'token': args[4]}))
+    raise SystemExit(0)
+if len(args) == 6 and args[0] == 'bind' and re.fullmatch('[0-9a-f]{64}', args[5]):
+    raise SystemExit(0)
+if len(args) == 6 and args[0] == 'clear':
+    state.unlink(missing_ok=True)
+    raise SystemExit(0)
+if len(args) == 3 and args[:2] == ['probe', 'pod'] and re.fullmatch('[0-9a-f]{64}', args[2]):
+    row = json.loads(state.read_text())
+    infra = 'a' * 64
+    print(json.dumps({'Id': args[2], 'Name': row['name'],
+                      'Labels': {'oc.sandbox': '1', 'oc.instance': row['instance'],
+                                 'oc.launch': row['token']},
+                      'InfraContainerID': infra,
+                      'Containers': [{'Id': infra, 'Name': 'test-infra'}],
+                      'NumContainers': 1}))
+    raise SystemExit(0)
+raise SystemExit(2)
+""",
+            encoding="ascii",
+        )
+        recovery.chmod(0o644)
         capture_file = self.root / "captured_fd3.json"
         helper = checkout / "oc-openai-session.py"
         helper.write_text(
