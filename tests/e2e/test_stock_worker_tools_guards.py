@@ -82,9 +82,12 @@ class StockDateFenceTests(unittest.TestCase):
         self.clock.reset_mock()
         with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
             turns.dispatch(AUTHORITY, "ses_capture", self.history, upstream)
-        with self.assertRaisesRegex(FixtureMismatch, "already retired"):
+
+        def publish_after_retirement():
             with turns.report_link():
                 self.fail("Retired capture regained publication authority")
+
+        self.assertRaisesRegex(FixtureMismatch, "already retired", publish_after_retirement)
         self.clock.assert_not_called()
         self.assertEqual(upstream.call_count, writes)
 
