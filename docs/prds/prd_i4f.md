@@ -128,6 +128,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   reviewed synthetic public-launch text predecessor must be merged before tool implementation.
 - [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
   before admitting stock tools on any live subscription route.
+- [ ] Review and implement the [stock tool coverage receipt checker](spikes/i4f/stock-tool-coverage/WALKTHROUGH.md).
+  The offline checker verifies synthetic evidence consistency for one native tool and
+  continuation. Measure each built-in and route separately before enabling it.
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
   earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
