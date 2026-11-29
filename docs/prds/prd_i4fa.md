@@ -64,7 +64,11 @@ configuration and policy. One provider can reach this milestone while the others
   The parser checks model membership against the exact chosen provider instance and produces
   distinct canonical declaration and exact config-byte digests. See `codex/named-provider-set-schema`.
 - [ ] Wire the tested schema into the trusted production config reader and pre-admission checks
-  together. A selected set that cannot launch must refuse before provider discovery or resources.
+  together. Until then, the production reader refuses named-set settings. At wiring, derive the
+  provider instances and set declaration from one trusted file read. Reject a selected set with
+  a disabled default before provider discovery or resource creation. Bind standing approval
+  to the exact config digest and selected set name as well as the declaration digest, which
+  describes the delegation independent of the set name and member enabled state.
 
 ### First inference and model switches
 

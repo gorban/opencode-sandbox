@@ -90,7 +90,7 @@ class ProfileSet:
     members: tuple[ProfileSetMember, ...]
 
     def canonical_bytes(self) -> bytes:
-        """Serialize only the declared delegation, independent of TOML layout."""
+        """Serialize the declared delegation without the set name or member enabled state."""
         kind, label = self.default_provider
         declaration = {
             "default_provider": f"{kind}/{label}",
@@ -390,7 +390,7 @@ def _decode_provider_config_bytes(raw: bytes) -> dict:
         raise ProviderConfigError(_ERR_INVALID, "providers.toml exceeds size limit")
     try:
         return tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (RecursionError, ValueError):
         raise ProviderConfigError(_ERR_INVALID, "malformed providers.toml") from None
 
 
@@ -487,10 +487,7 @@ def parse_profile_set_config(
     helper does not read or trust a file, parse provider instance tables, or
     determine deployment readiness.
     """
-    try:
-        parsed = _decode_provider_config_bytes(raw)
-    except (RecursionError, ValueError):
-        raise ProviderConfigError(_ERR_INVALID, "malformed providers.toml") from None
+    parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
         raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
     instances = {(item.kind, item.label): item for item in expected_instances}
