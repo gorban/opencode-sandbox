@@ -1,0 +1,71 @@
+{
+  "architecture": "x86_64-gnu-linux",
+  "argv": [
+    "/bin/holder-fixture"
+  ],
+  "cwd": "/fixture-state/empty",
+  "environment": {
+    "HOME": "/fixture-state/home",
+    "LC_ALL": "C",
+    "XDG_CACHE_HOME": "/fixture-state/cache",
+    "XDG_CONFIG_HOME": "/fixture-state/config",
+    "XDG_DATA_HOME": "/fixture-state/data",
+    "XDG_RUNTIME_DIR": "/fixture-state/runtime",
+    "XDG_STATE_HOME": "/fixture-state/state"
+  },
+  "files": {
+    "/bin/holder-fixture": {
+      "entry": 4240,
+      "interpreter": "/lib64/ld-linux-x86-64.so.2",
+      "mode": "0555",
+      "needed": [
+        "libfixture-marker.so.1",
+        "libc.so.6"
+      ],
+      "osabi": 0,
+      "role": "entry",
+      "sha256": "133364669b06e4f8f92ad24325aa00299b7398a2a88e772c715ec65a4c6c9c24",
+      "size": 12632,
+      "soname": null
+    },
+    "/lib64/ld-linux-x86-64.so.2": {
+      "entry": 186656,
+      "interpreter": null,
+      "mode": "0555",
+      "needed": [],
+      "osabi": 3,
+      "role": "interpreter",
+      "sha256": "b7e1a25492d68a62ced6ce8de70af79b02090e5e05431f706a18547514f845a7",
+      "size": 1058080,
+      "soname": "ld-linux-x86-64.so.2"
+    },
+    "/lib64/libc.so.6": {
+      "entry": 513312,
+      "interpreter": "/lib64/ld-linux-x86-64.so.2",
+      "mode": "0444",
+      "needed": [
+        "ld-linux-x86-64.so.2"
+      ],
+      "osabi": 3,
+      "role": "library",
+      "sha256": "1a5ca50598f2e49888a4ec486a7675888a02072753487ad310734021b6b4f512",
+      "size": 2495368,
+      "soname": "libc.so.6"
+    },
+    "/lib64/libfixture-marker.so.1": {
+      "entry": 0,
+      "interpreter": null,
+      "mode": "0444",
+      "needed": [
+        "libc.so.6"
+      ],
+      "osabi": 0,
+      "role": "library",
+      "sha256": "bde98beb4638b365100f4e416a03e4c654013cb1b077df27db1d6651f0c22b18",
+      "size": 11624,
+      "soname": "libfixture-marker.so.1"
+    }
+  },
+  "kind": "inert",
+  "schema": "google-cli-runnable-capsule@1"
+}

@@ -1949,9 +1949,14 @@ for top in sys.argv[2:]:
             lab(os.path.join(root, x))
 if bad:
     print(f"relabel: {bad} entries could not be relabelled (agents may not be able to use them)", file=sys.stderr)'
-relabel_shared() {  # give $SB and the shared home volume the agents' level (inside a container)
-  safe_run --cap-add=FOWNER -v "$HOMEVOL":/home-vol --entrypoint python3 "$AGENT_IMG" \
-    -I -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" /sandbox /home-vol
+relabel_shared() {  # label only the mounts used by this launch, inside a container
+  local -a mounts=() targets=(/sandbox)
+  if (( ! ${MANAGED_MODE:-0} )); then
+    mounts=(-v "$HOMEVOL":/home-vol)
+    targets+=(/home-vol)
+  fi
+  safe_run --cap-add=FOWNER "${mounts[@]}" --entrypoint python3 "$AGENT_IMG" \
+    -I -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" "${targets[@]}"
 }
 
 # Open every per-instance directory component without following symlinks. The proc-fd
@@ -2346,7 +2351,7 @@ fi
 
 ensure_volume() { pm volume exists "$1" 2>/dev/null \
   || pm volume create --label oc.sandbox=1 --label "oc.instance=$2" "$1" >/dev/null; }
-ensure_volume "$HOMEVOL" shared
+if (( ! MANAGED_MODE )); then ensure_volume "$HOMEVOL" shared; fi
 # The bridge spool is shared. Per-instance directories and worktrees are prepared after unlocking.
 init_bridge_spool \
   || { echo "could not prepare $SB/.bridge (see above)" >&2; exit 1; }

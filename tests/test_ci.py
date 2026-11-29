@@ -138,7 +138,8 @@ class PortableTests(unittest.TestCase):
             'GIT_DIR', 'GIT_INDEX_FILE', 'GIT_EXEC_PATH', 'GIT_TEMPLATE_DIR', 'GIT_SSH_COMMAND',
             'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK', 'DBUS_SESSION_BUS_ADDRESS', 'WAYLAND_DISPLAY',
             'GITHUB_TOKEN', 'GITHUB_ENV', 'CONTAINER_HOST', 'CONTAINER_ID', 'DOCKER_HOST',
-            'OC_TEST_SCRIPT', 'OC_TEST_LOCK_HELPER', 'OC_TEST_NO_PODMAN', 'BASH_ENV', 'PYTHONPATH',
+            'OC_TEST_SCRIPT', 'OC_TEST_LOCK_HELPER', 'OC_TEST_NO_PODMAN', 'OC_TEST_CLAUDE_CGROUP',
+            'BASH_ENV', 'PYTHONPATH',
         ), '/host/authority')
         expected = [
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_controller_core.py'),
@@ -214,6 +215,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_protocol.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_turn.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_launcher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_native_holder.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_offline_upstream.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_canary.py'),

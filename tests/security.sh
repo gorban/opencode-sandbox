@@ -2413,7 +2413,7 @@ PYCODE
     VOL=oc-sectest-$$
     cat > "$T/lib.sh" <<EOF
 H=(${H[*]}); pm() { "\${H[@]}" podman "\$@"; }
-AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=s0:c7,c9 SB=\$1; shift
+AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=\${TEST_LEVEL:-s0:c7,c9} MANAGED_MODE=\${TEST_MANAGED_MODE:-0} SB=\$1; shift
 $(sed -n '/^safe_run() {/,/; }$/p' "$SCRIPT")
 $(fn tree_run)
 $(sed -n "/^SANDBOX_TREE_PY=/,/os.makedirs(dest, exist_ok=True)'$/p" "$SCRIPT")
@@ -2465,6 +2465,29 @@ EOF
     "${H[@]}" podman volume rm -f "$VOL" >/dev/null
     check "relabel: sandbox file gets the agents' level" [ "$(stat -c %C "$T/isb/f")" = system_u:object_r:container_file_t:s0:c7,c9 ]
     check "relabel: symlink targets on the host untouched" [ "$(stat -c %C "$T/iv/keep")" = "$before" ]
+    # Managed workers have a separate per-instance home. A shared legacy volume may still
+    # exist from earlier launches; changing its SELinux label also changes its ctime.
+    "${H[@]}" podman volume create "$VOL" >/dev/null
+    "${H[@]}" podman run --rm --network=none --security-opt=label=disable \
+      -v "$VOL":/home-vol --entrypoint python3 "$TEST_AGENT_IMG" -I -c \
+      'from pathlib import Path; Path("/home-vol/legacy-marker").write_bytes(b"fixture")' >/dev/null
+    lib "$T/isb" relabel_shared >/dev/null 2>&1
+    legacy_identity() {
+      "${H[@]}" podman run --rm --network=none --security-opt=label=disable \
+        -v "$VOL":/home-vol:ro --entrypoint python3 "$TEST_AGENT_IMG" -I -c '
+import hashlib, os
+p = "/home-vol/legacy-marker"
+s = os.stat(p)
+print(s.st_ino, s.st_ctime_ns, os.getxattr(p, "security.selinux").rstrip(b"\0").decode(),
+      hashlib.sha256(open(p, "rb").read()).hexdigest())'
+    }
+    legacy_before=$(legacy_identity)
+    managed_relabel_output=$(TEST_MANAGED_MODE=1 TEST_LEVEL=s0:c8,c10 lib "$T/isb" relabel_shared 2>&1)
+    legacy_after=$(legacy_identity)
+    check "managed relabel has no warnings" ! grep -q 'relabel:' <<< "$managed_relabel_output"
+    check "managed relabel leaves legacy home marker identity unchanged" [ "$legacy_before" = "$legacy_after" ]
+    check "managed relabel still updates sandbox contents" [ "$(stat -c %C "$T/isb/f")" = system_u:object_r:container_file_t:s0:c8,c10 ]
+    "${H[@]}" podman volume rm -f "$VOL" >/dev/null
   fi
 fi
 

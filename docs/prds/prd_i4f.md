@@ -93,7 +93,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   in the final offline bundle. This records a measurement method, not a measured stock envelope.
 - [ ] Measure the pinned stock binary in a sealed guest with independently reconciled TCP bytes,
   process attribution and phase timestamps; review the exact observed envelope before using it
-  to implement public text admission. No real provider or subscription is part of this capture.
+  to implement public text admission. Review the exact [split guest controller](spikes/i4f/stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
+  before guest execution, then review both captures and the
+  [public text implementation walkthrough](spikes/i4f/public-text-admission/IMPLEMENTATION_GATE1.md)
+  before coding. No real provider or subscription is part of this capture.
 
 ## Offline Google delivery core
 

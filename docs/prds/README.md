@@ -18,6 +18,10 @@ reservation explicitly in this index.
   - [ ] Shared provider settings, model selection and staged live acceptance
     ([I4d](prd_i4d.md), [I4f](prd_i4f.md)) — **Codex**, coordinated with **AGY** on shared
     launcher and relay changes.
+    - [*] Fake GPT and Gemini stock picker and first-body measurement
+      ([I4fa](prd_i4fa.md#first-inference-and-model-switches)) — **Codex · fake-pair stock
+      measurement**. This reservation covers a synthetic probe and its evidence, not public
+      launcher wiring or live provider qualification.
   - [*] Amazon Bedrock planning and qualification ([I4e](prd_i4e.md)) — **AGY**. Plan when
     ChatGPT review leaves capacity. Live Bedrock follows ChatGPT text in both placements.
 - [*] SSH remote host onboarding and first remote sandbox run
