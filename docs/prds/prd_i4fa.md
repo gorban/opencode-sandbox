@@ -109,6 +109,14 @@ contention, interruption, stale and partial publications, and exact settlement.
 - [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
   rollback or loss of both files before wiring any public dispatch path. Require separate review
   of shared enforcement across existing and named sends.
+- [ ] Before wiring, define attended recovery under the canonical lock and writer fence for a
+  proven unsent claim, a settled overage, an interrupted journal and anchor publication, and a
+  full journal. Require independent evidence before releasing an unresolved claim. Keep ambiguous
+  writes held, preserve the old anchor and evidence when reconciling or rotating, and verify that
+  prior operations cannot replay after recovery.
+- [ ] Set and enforce a deadline for the first write while the canonical lock is held. Test that
+  a stalled writer cannot hold other scopes past that bound. Review the ledger interface used
+  by the scoped journal before enabling both writers on the same scope.
 
 ## Parallel lanes
 

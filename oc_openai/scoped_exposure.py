@@ -198,6 +198,8 @@ class ScopedExposure:
         """Claim one slot and invoke the existing bounded first writer under the lock.
 
         The caller retains its outer ownership, connection and lease fences.
+        Both check callbacks must return None on success. The caller must enforce
+        a finite deadline on write; the canonical lock is held until it returns.
         Acquire the route-local slot fence after the canonical exposure lock.
         Rejection or cancellation before claim persistence has no send effect.
         After persistence every outcome stays unresolved until exact settlement.
