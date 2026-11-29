@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Private workstation supervisor bootstrap for managed multi-provider `oc-sandbox` sessions.
 
-Reads launch parameters from file descriptor 3 (never argv/cmdline) so stdin/stdout/stderr
-stay attached to the operator's controlling foreground terminal.
+Requires the `--admission` launcher protocol over private control pipes on file descriptors 3 and 4
+so stdin/stdout/stderr stay attached to the operator's controlling foreground terminal.
 """
 
 import importlib.util
@@ -11,8 +11,6 @@ import os
 from pathlib import Path
 import stat
 import sys
-
-MAX_SPEC_BYTES = 64 * 1024
 
 
 def _trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -58,19 +56,24 @@ def _load_package(name: str):
 
 
 def _verify_launcher_command(process: Path) -> None:
+    """Require the parent process to use the direct `#!/usr/bin/bash -p` launcher form.
+
+    Guards against accidental non-launcher invocations (not an adversarial same-user process).
+    """
     source = Path(__file__).resolve().with_name("oc-sandbox")
     _trusted_node(source)
     if process.stat().st_uid != os.geteuid() or not os.path.samefile(process / "exe", "/usr/bin/bash"):
         raise ValueError("invalid launcher parent")
     with (process / "cmdline").open("rb") as command:
         args = command.read(4096).split(b"\0")
-    # The script may be launched through a symlink or relative to the caller.
-    script = next((arg for arg in args[1:] if arg and not arg.startswith(b"-")), b"")
-    preceding = args[1:args.index(script, 1)] if script else ()
-    if any(arg == b"-c" or (arg.startswith(b"-") and not arg.startswith(b"--") and b"c" in arg)
-           for arg in preceding):
-        raise ValueError("invalid launcher command")
-    if not script or ((process / "cwd") / os.fsdecode(script)).resolve(strict=True) != source:
+    # Accept only the direct shebang form: `/usr/bin/bash -p <oc-sandbox> ...`
+    if len(args) < 3 or args[1] != b"-p" or not args[2] or args[2].startswith(b"-"):
+        raise ValueError("invalid launcher command; invoke oc-sandbox directly")
+    try:
+        resolved = ((process / "cwd") / os.fsdecode(args[2])).resolve(strict=True)
+    except (OSError, ValueError):
+        raise ValueError("invalid launcher source") from None
+    if resolved != source:
         raise ValueError("invalid launcher source")
 
 
@@ -109,35 +112,20 @@ def _admission_parent() -> int:
 
 
 def main() -> int:
-    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] not in ([], ["--admission"]):
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
     try:
-        parent = _admission_parent() if sys.argv[1:] else None
-        if parent is None:
-            info = os.fstat(3)
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISFIFO(info.st_mode)):
-                raise ValueError("invalid launch specification descriptor")
-            with os.fdopen(3, "rb") as pipe:
-                raw = pipe.read(MAX_SPEC_BYTES + 1)
-            if not raw or len(raw) > MAX_SPEC_BYTES:
-                raise ValueError("invalid launch specification size")
+        parent = _admission_parent()
         _load_package("oc_providers")
         _load_package("oc_openai")
         from oc_openai.cli import StreamTerminal
+        from oc_openai.session_admission import AdmissionChannel, run_admission_session
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
-        if parent is None:
-            from oc_openai.connection_state import decode_json
-            from oc_openai.session_broker import run_interactive_session
-            launch_spec = decode_json(raw)
-        else:
-            from oc_openai.session_admission import AdmissionChannel, run_admission_session
     except (ImportError, OSError, ValueError):
         print("oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
         return 1
-    if parent is not None:
-        return run_admission_session(AdmissionChannel(3, 4, parent), terminal)
-    return run_interactive_session(launch_spec, terminal)
+    return run_admission_session(AdmissionChannel(3, 4, parent), terminal)
 
 
 if __name__ == "__main__":

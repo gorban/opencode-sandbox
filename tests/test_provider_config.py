@@ -40,6 +40,12 @@ class ProviderConfigTests(unittest.TestCase):
             load_provider_config(config_dir=self.tmp / "does-not-exist", sandbox_dir=self.sandbox)
         )
 
+    def test_parser_nesting_limit_is_reported_as_invalid_config(self):
+        _write_toml(self.cfg_dir, "[providers]\n")
+        with patch("oc_providers.config.tomllib.loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(ProviderConfigError, "malformed providers.toml"):
+                self._load()
+
     def test_valid_multi_provider_toml_and_launch_defaults(self):
         _write_toml(
             self.cfg_dir,

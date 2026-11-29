@@ -224,21 +224,61 @@ def _compare(expected: ApprovalSnapshot, current: ApprovalSnapshot) -> None:
         raise StandingApprovalError("approval_snapshot_changed")
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(fd, view[written:])
+        if count <= 0:
+            raise OSError("short write")
+        written += count
+
+
+def _close_staged(fd: int, interruption: KeyboardInterrupt | SystemExit | None) -> OSError | None:
+    try:
+        os.close(fd)
+    except OSError as error:
+        if interruption is not None:
+            interruption.add_note("Standing approval staging close failed.")
+            return None
+        return error
+    return None
+
+
+def _remove_staged(
+    directory: int,
+    name: str,
+    interruption: KeyboardInterrupt | SystemExit | None,
+    close_error: OSError | None = None,
+) -> None:
+    try:
+        os.unlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        if interruption is None:
+            raise
+        interruption.add_note("Standing approval staging cleanup failed.")
+    if close_error is not None:
+        raise close_error
+
+
 @contextmanager
 def _prepare(directory: int, data: bytes) -> Iterator[tuple[str, _Identity]]:
     name = ".standing-" + secrets.token_hex(16) + ".tmp"
+    interruption: KeyboardInterrupt | SystemExit | None = None
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_FLAGS, 0o600, dir_fd=directory)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(fd)
-            yield name, _regular(os.fstat(fd), private=True).identity
+        _write_all(fd, data)
+        os.fsync(fd)
+        identity = _regular(os.fstat(fd), private=True).identity
+        yield name, identity
+    except (KeyboardInterrupt, SystemExit) as error:
+        interruption = error
+        raise
     finally:
-        try:
-            os.unlink(name, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        close_error = _close_staged(fd, interruption)
+        _remove_staged(directory, name, interruption, close_error)
 
 
 class _HeldLock(NamedTuple):

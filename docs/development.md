@@ -20,6 +20,10 @@ Missing required tools or files, a missing or empty required unittest result, ti
 failures all fail the suite. The runner stops on interruption and retains scratch if it cannot
 verify that the suite's children exited.
 
+The synthetic Claude subprocess tests require a root-owned, non-writable-by-other-users
+`/usr/bin/python3` and Linux support for sealed memfd files, pidfds, and
+`waitid(P_PIDFD)`. Run them on a supported Linux host or devbox.
+
 Quality uses Bash syntax checks, in-memory Python compilation, and ShellCheck at error severity.
 The toolchain command requires Linux x86-64, `curl`, and internet access. It verifies a pinned mise
 release and installs **ShellCheck 0.9.0** from the [shared lockfile](../tools/ci/mise.lock) in
