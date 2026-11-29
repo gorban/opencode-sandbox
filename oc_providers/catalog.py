@@ -2,20 +2,24 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 import hmac
 import inspect
 import re
 from typing import Protocol
 
-from .config import ProviderConfig
+from .config import MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
 from .contracts import (
+    AUTH_MODES,
+    AuthMode,
     CliUiMode,
     ExcludedInstance,
     ExposureHoldSummary,
     InstancePreflight,
     MAX_PROVIDER_SLOTS,
     PROVIDERS,
+    PersistedSelection,
     PickerRow,
     ProviderId,
     ProviderInstanceSpec,
@@ -27,6 +31,22 @@ from .contracts import (
     is_valid_instance_label,
     is_valid_model_slug,
     sanitize_display_text,
+    scoped_provider_id,
+)
+from .standing_policy_records import (
+    Billing,
+    ChargeTerms,
+    ConfigSeal,
+    Control,
+    CredentialIdentity,
+    ExposureLimits,
+    ExposureObservation,
+    PolicyError,
+    Registration,
+    RouteRule,
+    digest,
+    encode_rules,
+    number,
 )
 
 _CANCELLED = "Cancelled."
@@ -841,3 +861,436 @@ def build_multi_provider_opencode_config(
         proof_hardened=False,
     )
     return payload
+
+
+_MAX_DISCOVERY_INSTANCES = 64
+_MAX_DISCOVERY_MODELS = MAX_PROFILE_SET_MODELS_PER_MEMBER
+_DISCOVERY_DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# The 13-character "sandbox/full/" or "sandbox/mini/" prefix leaves 115 characters.
+_DISCOVERY_TOPOLOGY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,114}", re.ASCII)
+
+
+class DiscoveryPolicyState(Enum):
+    TERMINAL = "terminal"
+    PENDING = "pending"
+    UNCERTAIN = "uncertain"
+
+
+class DiscoveryReadiness(Enum):
+    QUALIFIED = "qualified"
+    UNQUALIFIED = "unqualified"
+    DISCONNECTED = "disconnected"
+    UNCERTAIN = "uncertain"
+
+
+class DiscoveryUiMode(Enum):
+    FULL = "full"
+    MINI = "mini"
+
+
+@dataclass(frozen=True)
+class DiscoveryPlacement:
+    ui_mode: DiscoveryUiMode
+    topology: str
+
+
+@dataclass(frozen=True)
+class DiscoveryTarget:
+    kind: ProviderId
+    label: str
+    model: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryInstance:
+    kind: ProviderId
+    label: str
+    enabled: bool
+    auth_mode: AuthMode
+
+
+@dataclass(frozen=True)
+class DiscoveryConfig:
+    seal: ConfigSeal = field(repr=False)
+    instances: tuple[DiscoveryInstance, ...]
+    provider_defaults: tuple[DiscoveryTarget, ...] = ()
+    configured_default: DiscoveryTarget | None = None
+    selected_set: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class DiscoveryContext:
+    """Trusted synthetic identity of one evaluation for one exact placement."""
+
+    config_seal: ConfigSeal = field(repr=False)
+    policy_store: str = field(repr=False)
+    policy_head: Control = field(repr=False)
+    observation: str = field(repr=False)
+    placement: DiscoveryPlacement
+
+
+@dataclass(frozen=True)
+class DiscoveryPolicy:
+    store: str = field(repr=False)
+    head: Control = field(repr=False)
+    state: DiscoveryPolicyState
+    rules: tuple[RouteRule, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class DiscoveryObservation:
+    context: DiscoveryContext = field(repr=False)
+    kind: ProviderId
+    label: str
+    readiness: DiscoveryReadiness
+    registration: Registration | None = field(default=None, repr=False)
+    billing: Billing | None = field(default=None, repr=False)
+    exposure: ExposureObservation | None = field(default=None, repr=False)
+    inventory: tuple[str, ...] = field(default=(), repr=False)
+
+
+class DiscoveryExclusionReason(Enum):
+    DISABLED = "disabled"
+    API_KEY = "api_key"
+    UNQUALIFIED = "unqualified"
+    DISCONNECTED = "disconnected"
+    UNAPPROVED = "unapproved"
+    HELD = "held"
+    EXHAUSTED = "exhausted"
+    INVENTORY_EMPTY = "inventory_empty"
+
+
+class DiscoveryBilling(Enum):
+    NO_CHARGE = "no_charge_observed"
+    KNOWN_CHARGE = "known_charge_accepted"
+    UNKNOWN_RISK = "unknown_risk_accepted"
+
+
+class DiscoverySuggestionStatus(Enum):
+    ABSENT = "absent"
+    INCOMPLETE = "incomplete"
+    UNAVAILABLE = "unavailable"
+    CONFLICT = "conflict"
+    SELECTED = "selected"
+
+
+@dataclass(frozen=True)
+class DiscoveryRow:
+    target: DiscoveryTarget
+    scoped_provider_id: str
+    display_label: str
+    credit: DiscoveryBilling
+    overage: DiscoveryBilling
+
+
+@dataclass(frozen=True)
+class DiscoveryExclusion:
+    kind: ProviderId
+    label: str
+    reason: DiscoveryExclusionReason
+
+
+@dataclass(frozen=True)
+class DiscoveryCatalog:
+    rows: tuple[DiscoveryRow, ...]
+    exclusions: tuple[DiscoveryExclusion, ...]
+    suggestion: DiscoveryTarget | None
+    suggestion_status: DiscoverySuggestionStatus
+
+
+def _require_discovery(condition: bool) -> None:
+    if not condition:
+        raise ProviderIntegrityError("invalid_discovery_evidence", "Ordinary provider discovery evidence could not be verified.")
+
+
+def _discovery_scope_valid(kind: object, label: object) -> bool:
+    return type(kind) is str and kind in PROVIDERS and is_valid_instance_label(label)
+
+
+def _validate_discovery_target(target: DiscoveryTarget | None) -> None:
+    _require_discovery(target is None or (
+        type(target) is DiscoveryTarget and _discovery_scope_valid(target.kind, target.label)
+        and (target.model is None or is_valid_model_slug(target.model))
+    ))
+
+
+def _valid_discovery_digest(value: object) -> bool:
+    return type(value) is str and _DISCOVERY_DIGEST.fullmatch(value) is not None
+
+
+def _discovery_instances(
+    config: DiscoveryConfig,
+    context: DiscoveryContext,
+) -> dict[tuple[ProviderId, str], DiscoveryInstance]:
+    _require_discovery(type(config) is DiscoveryConfig and type(config.seal) is ConfigSeal
+                       and config.seal == context.config_seal)
+    if config.selected_set is not None:
+        _require_discovery(is_valid_instance_label(config.selected_set))
+        raise LaunchRefusedError("named_profile_set_unavailable", "Selected profile sets are unavailable for ordinary discovery.")
+    _require_discovery(type(config.instances) is tuple and len(config.instances) <= _MAX_DISCOVERY_INSTANCES)
+    _validate_discovery_target(config.configured_default)
+    instances = {}
+    for item in config.instances:
+        _require_discovery(type(item) is DiscoveryInstance and _discovery_scope_valid(item.kind, item.label)
+                           and type(item.enabled) is bool and type(item.auth_mode) is str and item.auth_mode in AUTH_MODES)
+        key = (item.kind, item.label)
+        _require_discovery(key not in instances)
+        instances[key] = item
+    _require_discovery(sum(item.enabled for item in instances.values()) <= MAX_PROVIDER_SLOTS)
+    configured = config.configured_default
+    _require_discovery(configured is None or (configured.kind, configured.label) in instances)
+    return instances
+
+
+def _discovery_defaults(
+    defaults: tuple[DiscoveryTarget, ...],
+    instances: dict[tuple[ProviderId, str], DiscoveryInstance],
+) -> dict[ProviderId, str]:
+    _require_discovery(type(defaults) is tuple and len(defaults) <= len(PROVIDERS))
+    labels = {}
+    for target in defaults:
+        _validate_discovery_target(target)
+        _require_discovery(target is not None and target.model is None and target.kind not in labels
+                           and (target.kind, target.label) in instances)
+        labels[target.kind] = target.label
+    return labels
+
+
+def _narrow_discovery(
+    instances: dict[tuple[ProviderId, str], DiscoveryInstance],
+    defaults: dict[ProviderId, str],
+    provider_filter: str,
+    selection: PersistedSelection | None,
+) -> dict[tuple[ProviderId, str], DiscoveryInstance]:
+    _require_discovery(type(provider_filter) is str and len(provider_filter) <= 39)
+    if not provider_filter:
+        _require_discovery(selection is None)
+        return instances
+    try:
+        kind, label = parse_provider_filter(provider_filter)
+    except LaunchRefusedError:
+        raise LaunchRefusedError("invalid_provider_filter", "Invalid provider narrowing for ordinary discovery.") from None
+    if label is None:
+        _require_discovery(type(selection) is PersistedSelection)
+        if selection.state is SelectionState.SELECTED:
+            _require_discovery(is_valid_instance_label(selection.label))
+            label = selection.label
+        else:
+            _require_discovery(selection.state in (SelectionState.UNSET, SelectionState.DISCONNECTED)
+                               and type(selection.state) is SelectionState and selection.label is None)
+            if selection.state is SelectionState.UNSET:
+                label = defaults.get(kind)
+    else:
+        _require_discovery(selection is None)
+    key = (kind, label)
+    if key not in instances:
+        raise LaunchRefusedError("discovery_target_unavailable", "The narrowed provider is unavailable for ordinary discovery.")
+    return {key: instances[key]}
+
+
+def _discovery_rules(
+    policy: DiscoveryPolicy,
+    context: DiscoveryContext,
+    instances: dict[tuple[ProviderId, str], DiscoveryInstance],
+) -> dict[tuple[ProviderId, str], RouteRule]:
+    _require_discovery(type(context) is DiscoveryContext and type(context.config_seal) is ConfigSeal
+                       and type(context.policy_head) is Control and _valid_discovery_digest(context.policy_store)
+                       and _valid_discovery_digest(context.observation))
+    placement = context.placement
+    _require_discovery(type(placement) is DiscoveryPlacement and type(placement.ui_mode) is DiscoveryUiMode
+                       and type(placement.topology) is str
+                       and _DISCOVERY_TOPOLOGY.fullmatch(placement.topology) is not None)
+    rule_placement = f"sandbox/{placement.ui_mode.value}/{placement.topology}"
+    _require_discovery(type(policy) is DiscoveryPolicy and type(policy.head) is Control
+                       and _valid_discovery_digest(policy.store) and policy.store == context.policy_store
+                       and policy.head == context.policy_head and policy.state is DiscoveryPolicyState.TERMINAL
+                       and type(policy.rules) is tuple and len(policy.rules) <= MAX_PROVIDER_SLOTS)
+    try:
+        payload_digest = digest(encode_rules(policy.rules))
+    except PolicyError:
+        raise ProviderIntegrityError("invalid_discovery_evidence", "Ordinary provider discovery policy is invalid.") from None
+    _require_discovery(payload_digest == policy.head.payload_digest and policy.head.no_grants == (not policy.rules))
+    ordinary = {
+        (rule.kind, rule.label): rule for rule in policy.rules
+        if rule.set_name is None and rule.declaration_digest is None and rule.placement == rule_placement
+    }
+    for key, rule in ordinary.items():
+        instance = instances.get(key)
+        _require_discovery(instance is not None and instance.enabled and instance.auth_mode == "subscription"
+                           and rule.config == context.config_seal)
+    return ordinary
+
+
+def _validate_discovery_models(models: tuple[str, ...] | frozenset[str], container: type) -> None:
+    _require_discovery(type(models) is container and len(models) <= _MAX_DISCOVERY_MODELS
+                       and all(is_valid_model_slug(model) for model in models)
+                       and len(set(models)) == len(models))
+
+
+def _validate_discovery_observation(observed: DiscoveryObservation) -> None:
+    registration, billing, exposure = observed.registration, observed.billing, observed.exposure
+    _require_discovery(type(registration) is Registration and type(registration.credential) is CredentialIdentity
+                       and type(registration.auth_mode) is str and registration.auth_mode == "subscription"
+                       and type(billing) is Billing and type(exposure) is ExposureObservation
+                       and type(exposure.limits) is ExposureLimits and type(exposure.held) is bool)
+    _require_discovery(type(registration.billing_scope) is str and registration.billing_scope == billing.scope
+                       and type(registration.exposure_scope) is str and registration.exposure_scope == exposure.limits.scope)
+    _validate_discovery_models(registration.qualified_models, frozenset)
+    _validate_discovery_models(observed.inventory, tuple)
+    for remaining, limit in (
+        (exposure.requests_remaining, exposure.limits.requests),
+        (exposure.concurrency_remaining, exposure.limits.concurrency),
+        (exposure.usage_remaining, exposure.limits.usage),
+    ):
+        _require_discovery(number(remaining, 0) and remaining <= limit)
+
+
+def _discovery_observations(
+    observations: tuple[DiscoveryObservation, ...],
+    instances: dict[tuple[ProviderId, str], DiscoveryInstance],
+    context: DiscoveryContext,
+) -> dict[tuple[ProviderId, str], DiscoveryObservation]:
+    _require_discovery(type(observations) is tuple and len(observations) == len(instances))
+    by_scope = {}
+    billing = {}
+    exposure = {}
+    for item in observations:
+        _require_discovery(type(item) is DiscoveryObservation and type(item.context) is DiscoveryContext
+                           and item.context == context and _discovery_scope_valid(item.kind, item.label)
+                           and type(item.readiness) is DiscoveryReadiness and item.readiness is not DiscoveryReadiness.UNCERTAIN)
+        key = (item.kind, item.label)
+        _require_discovery(key in instances and key not in by_scope)
+        by_scope[key] = item
+        if item.readiness is DiscoveryReadiness.QUALIFIED:
+            _validate_discovery_observation(item)
+            scope = item.exposure.limits.scope
+            _require_discovery(billing.setdefault(item.billing.scope, item.billing) == item.billing
+                               and exposure.setdefault(scope, item.exposure) == item.exposure)
+        else:
+            _require_discovery(item.registration is None and item.billing is None and item.exposure is None
+                               and type(item.inventory) is tuple and not item.inventory)
+    return by_scope
+
+
+def _validate_discovery_rule(
+    rule: RouteRule,
+    observed: DiscoveryObservation,
+) -> None:
+    registration = observed.registration
+    billing = observed.billing
+    _require_discovery(registration.credential == rule.credential
+                       and registration.billing_scope == rule.billing.scope
+                       and registration.exposure_scope == rule.exposure.scope
+                       and all(model in registration.qualified_models for model in rule.models)
+                       and observed.exposure.limits == rule.exposure)
+    _require_discovery(billing == rule.billing and rule.consent.permits(rule.billing, billing))
+    if rule.kind == "google":
+        _require_discovery(billing.credit is not None and billing.overage is not None and not billing.overage.charges)
+
+
+def _discovery_exclusion(
+    spec: DiscoveryInstance,
+    observed: DiscoveryObservation,
+    rule: RouteRule | None,
+) -> DiscoveryExclusionReason | None:
+    if not spec.enabled or spec.auth_mode != "subscription":
+        _require_discovery(rule is None and observed.readiness is DiscoveryReadiness.UNQUALIFIED)
+        return DiscoveryExclusionReason.DISABLED if not spec.enabled else DiscoveryExclusionReason.API_KEY
+    if observed.readiness is DiscoveryReadiness.DISCONNECTED:
+        _require_discovery(rule is None)
+        return DiscoveryExclusionReason.DISCONNECTED
+    if observed.readiness is DiscoveryReadiness.UNQUALIFIED:
+        return DiscoveryExclusionReason.UNQUALIFIED
+    if rule is None:
+        return DiscoveryExclusionReason.UNAPPROVED
+    return None
+
+
+def _billing_display(terms: ChargeTerms | None) -> DiscoveryBilling:
+    if terms is None:
+        return DiscoveryBilling.UNKNOWN_RISK
+    return DiscoveryBilling.KNOWN_CHARGE if terms.charges else DiscoveryBilling.NO_CHARGE
+
+
+def _ordinary_discovery_rows(
+    instances: dict[tuple[ProviderId, str], DiscoveryInstance],
+    observations: dict[tuple[ProviderId, str], DiscoveryObservation],
+    rules: dict[tuple[ProviderId, str], RouteRule],
+) -> tuple[tuple[DiscoveryRow, ...], tuple[DiscoveryExclusion, ...]]:
+    eligible = {}
+    exclusions = []
+    for key, spec in sorted(instances.items()):
+        observed, rule = observations[key], rules.get(key)
+        reason = _discovery_exclusion(spec, observed, rule)
+        if reason is None:
+            _validate_discovery_rule(rule, observed)
+            exposure = observed.exposure
+            if exposure.held:
+                reason = DiscoveryExclusionReason.HELD
+            elif not exposure.permits(rule.exposure, rule.exposure.delegated_units, rule.exposure.upstream_attempts):
+                reason = DiscoveryExclusionReason.EXHAUSTED
+            else:
+                models = tuple(model for model in rule.models if model in observed.inventory)
+                if models:
+                    eligible[key] = (observed.billing, models)
+                else:
+                    reason = DiscoveryExclusionReason.INVENTORY_EMPTY
+        if reason is not None:
+            exclusions.append(DiscoveryExclusion(*key, reason))
+
+    label_counts = Counter(label for _, label in eligible)
+    rows = []
+    for (kind, label), (billing, models) in eligible.items():
+        instance_label = f"{kind}/{label}" if label_counts[label] > 1 else label
+        for model in models:
+            rows.append(DiscoveryRow(
+                DiscoveryTarget(kind, label, model), scoped_provider_id(kind, label),
+                f"{model} - {instance_label}", _billing_display(billing.credit), _billing_display(billing.overage),
+            ))
+    rows.sort(key=lambda row: (row.target.model.casefold(), row.target.model, row.display_label, row.scoped_provider_id))
+    return tuple(rows), tuple(exclusions)
+
+
+def _discovery_suggestion(
+    rows: tuple[DiscoveryRow, ...],
+    configured_default: DiscoveryTarget | None,
+    saved_row: DiscoveryTarget | None,
+) -> tuple[DiscoveryTarget | None, DiscoverySuggestionStatus]:
+    sources = tuple(target for target in (configured_default, saved_row) if target is not None)
+    if not sources:
+        return None, DiscoverySuggestionStatus.ABSENT
+    if any(target.model is None for target in sources):
+        return None, DiscoverySuggestionStatus.INCOMPLETE
+    retained = {row.target for row in rows}
+    if any(target not in retained for target in sources):
+        return None, DiscoverySuggestionStatus.UNAVAILABLE
+    if len(set(sources)) > 1:
+        return None, DiscoverySuggestionStatus.CONFLICT
+    return sources[0], DiscoverySuggestionStatus.SELECTED
+
+
+def project_ordinary_discovery(
+    *,
+    config: DiscoveryConfig,
+    context: DiscoveryContext,
+    policy: DiscoveryPolicy,
+    observations: tuple[DiscoveryObservation, ...],
+    provider_filter: str = "",
+    selection: PersistedSelection | None = None,
+    saved_row: DiscoveryTarget | None = None,
+) -> DiscoveryCatalog:
+    """Project an inert catalog from coherent synthetic evidence, with no I/O or dispatch authority."""
+    _require_discovery(type(context) is DiscoveryContext)
+    instances = _discovery_instances(config, context)
+    defaults = _discovery_defaults(config.provider_defaults, instances)
+    rules = _discovery_rules(policy, context, instances)
+    _validate_discovery_target(saved_row)
+    narrowed = _narrow_discovery(instances, defaults, provider_filter, selection)
+    by_scope = _discovery_observations(observations, narrowed, context)
+    rows, exclusions = _ordinary_discovery_rows(narrowed, by_scope, rules)
+    if not rows:
+        if provider_filter:
+            raise LaunchRefusedError("discovery_target_unavailable", "The narrowed provider is unavailable for ordinary discovery.")
+        raise LaunchRefusedError("no_discovery_rows", "No qualified subscription models are available for ordinary discovery.")
+    suggestion, status = _discovery_suggestion(rows, config.configured_default, saved_row)
+    return DiscoveryCatalog(rows, exclusions, suggestion, status)
