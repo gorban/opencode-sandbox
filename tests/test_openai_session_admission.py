@@ -27,6 +27,7 @@ from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_providers.catalog import (
     LaunchRefusedError, ResolvedLaunchPlan, plan_interactive_launch, revalidate_interactive_launch,
 )
+from oc_providers import config as provider_config
 from oc_providers.config import LaunchDefaults, ProviderConfig
 from oc_providers.contracts import (
     ActiveBinding,
@@ -82,6 +83,20 @@ def _test_slot_handle(
 
 
 POD_ID = "a" * 64
+PROFILE_SET_REFUSAL = "The selected provider profile set is not yet qualified"
+NAMED_SET = b"""
+[providers.openai.personal]
+enabled = true
+auth_mode = "subscription"
+
+[profile_sets.subscriptions]
+default_provider = "openai/personal"
+default_model = "choice"
+
+[profile_sets.subscriptions.members]
+"openai/personal" = ["choice"]
+"""
+SELECTED_SET = NAMED_SET + b'\n[launch]\nprofile_set = "subscriptions"\n'
 
 
 @contextmanager
@@ -447,7 +462,7 @@ class AdmissionTests(unittest.TestCase):
                 owner.start()
                 with (
                     patch.object(broker, "_qualify_session", return_value=qualification),
-                    patch.object(admission, "load_provider_config_with_digest", side_effect=configs),
+                    patch.object(admission, "load_managed_provider_config_with_digest", side_effect=configs),
                     patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
                     patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
                     patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
@@ -461,6 +476,70 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(result, 1 if should_admit else 2)
                 self.assertEqual(planner.call_count, int(should_admit))
                 guarded_effects.assert_not_called()
+
+    def test_selected_set_refuses_before_admission_even_with_explicit_provider(self):
+        for provider_filter in ("", "openai/personal"):
+            with self.subTest(provider_filter=provider_filter), make_channel() as (channel, send, receive):
+                send_frame(send, {**self.intent, "provider_filter": provider_filter})
+                terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+                with (
+                    patch.object(provider_config, "_read_trusted_toml_bytes", return_value=SELECTED_SET),
+                    patch.object(broker, "_qualify_session", return_value=0),
+                    patch.object(broker, "_resolve_adapters_and_lock_dir") as adapters,
+                    patch.object(broker, "_run_admitted_session") as effects,
+                ):
+                    self.assertEqual(admission.run_admission_session(channel, terminal), 1)
+                self.assertIn(PROFILE_SET_REFUSAL, terminal.errors.getvalue())
+                self.assertEqual(select.select([receive], [], [], 0)[0], [])
+                adapters.assert_not_called()
+                effects.assert_not_called()
+
+    def test_preconfirmed_broker_refuses_selected_set_with_matching_digest(self):
+        provider = ProviderInstanceSpec("openai", "personal", True, "subscription")
+        ready = InstancePreflight(provider, ReadinessState.READY, ("choice",), route_policy="subscription")
+        plan = ResolvedLaunchPlan((ready,), (), {}, provider.scoped_id, "choice", "mini", "fixture")
+        adapter = SimpleNamespace(is_qualified=lambda *_: True)
+        for raw, selected in ((NAMED_SET, False), (SELECTED_SET, True)):
+            with self.subTest(selected=selected):
+                terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+                approval = SimpleNamespace(
+                    providers_config_digest=provider_config.hash_providers_config_bytes(raw),
+                    ui_mode="mini", scoped_provider_id=provider.scoped_id, approved_model="choice",
+                    auth_mode="subscription",
+                )
+                options = broker.ProofSessionOptions(SimpleNamespace(approval=approval), preconfirmed_plan=plan)
+                with (
+                    patch.object(provider_config, "_read_trusted_toml_bytes", return_value=raw),
+                    patch.object(broker, "_qualify_session", return_value=0),
+                    patch.object(broker, "_resolve_adapters_and_lock_dir",
+                                 return_value=({"openai": adapter}, self.state)) as adapters,
+                    patch.object(broker, "_run_admitted_session", return_value=0) as effects,
+                ):
+                    result = broker.run_interactive_session(
+                        valid_spec(self.sandbox), terminal, config_dir=self.state, proof_options=options,
+                    )
+                self.assertEqual(result, int(selected))
+                self.assertEqual(adapters.call_count, int(not selected))
+                self.assertEqual(effects.call_count, int(not selected))
+                if selected:
+                    self.assertIn(PROFILE_SET_REFUSAL, terminal.errors.getvalue())
+
+    def test_change_only_to_dormant_declarations_stops_before_admitted_ack(self):
+        changed = NAMED_SET.replace(b'["choice"]', b'["choice", "other"]')
+        with make_channel() as (channel, send, receive):
+            send_frame(send, self.intent)
+            with (
+                patch.object(provider_config, "_read_trusted_toml_bytes", side_effect=(NAMED_SET, changed)),
+                patch.object(broker, "_qualify_session", return_value=0),
+                patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
+                patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                patch.object(broker, "_run_admitted_session") as effects,
+            ):
+                self.assertEqual(admission.run_admission_session(channel, self.terminal), 1)
+            self.assertEqual(select.select([receive], [], [], 0)[0], [])
+        self.assertIn("Provider configuration or selection changed", self.terminal.errors.getvalue())
+        planner.assert_called_once()
+        effects.assert_not_called()
 
     def test_route_revalidation_compares_all_models_holds_and_registration(self):
         provider = ProviderInstanceSpec("openai", "personal", True, "subscription")
@@ -544,7 +623,7 @@ class AdmissionTests(unittest.TestCase):
             owner.start()
             with (
                 patch.object(broker, "_qualify_session", return_value=0),
-                patch.object(admission, "load_provider_config_with_digest", return_value=(None, None)),
+                patch.object(admission, "load_managed_provider_config_with_digest", return_value=(None, None)),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
                 patch.object(admission, "plan_interactive_launch", return_value=plan),
                 patch.object(admission, "revalidate_interactive_launch"),
@@ -652,7 +731,7 @@ class AdmissionTests(unittest.TestCase):
             owner_thread.start()
             with (
                 patch.object(broker, "_qualify_session", return_value=0),
-                patch.object(admission, "load_provider_config_with_digest", return_value=(None, "8" * 64)),
+                patch.object(admission, "load_managed_provider_config_with_digest", return_value=(None, "8" * 64)),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({"google": adapter}, self.state)),
                 patch.object(admission, "plan_interactive_launch", return_value=plan),
                 patch.object(admission, "revalidate_interactive_launch"),
@@ -761,7 +840,7 @@ class AdmissionTests(unittest.TestCase):
         owner.start()
         with (
             patch.object(broker, "_qualify_session", return_value=0),
-            patch.object(admission, "load_provider_config_with_digest", return_value=(None, None)),
+            patch.object(admission, "load_managed_provider_config_with_digest", return_value=(None, None)),
             patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({"openai": adapter}, self.state)),
             patch.object(admission, "plan_interactive_launch", return_value=plan),
             patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
