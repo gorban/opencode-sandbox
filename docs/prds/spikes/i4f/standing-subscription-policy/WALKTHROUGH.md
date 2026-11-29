@@ -7,8 +7,8 @@ at `59ea96da1804006f7db378e3de163e8036578687`.
 
 This slice provides a host-only policy transaction and scratch tests with fake
 workstation observations and continuity. V2 uses distinct records on the v1
-permanent writer lock. The lock opener checks evidence of both formats before
-creating a missing lock. V1 receipts supply no v2 authority. Reuse the existing
+permanent writer lock. Only explicit provisioning may create the lock for a
+new store. V1 receipts supply no v2 authority. Reuse the existing
 no-follow open, bounded read, lock and write primitives where their contracts
 fit. Launcher, native-adapter, selector, relay and physical-write composition
 require separate review. An in-fence test decision confers no transferable
@@ -138,8 +138,44 @@ excluding incompatible concurrent writers must be qualified before deployment.
 Loss or rollback of both policy state and its independent continuity authority
 is outside the local store threat model.
 
-Take the permanent policy writer lock before entering trusted continuity and
-observation fences. Call only bounded local operations within the fences.
+### Permanent writer identity
+
+Explicit provisioning durably binds the protected root and permanent lock
+identities to the independently verified store incarnation. The identity
+evidence includes the trusted mount, device and inode of each object and
+must distinguish a new incarnation if an inode number is reused. Reuse an
+existing v1 lock only after verifying that every authorized writer uses that
+same lock and cannot recreate it while this store is active. Sync the lock
+and its root, verify the installed names and pin the identities before
+recording successful provisioning in continuity. Incomplete provisioning
+keeps the store closed.
+
+On every open, resolve the protected root without following symlinks, open
+the existing permanent lock relative to that pinned root, and pin both file
+descriptors. Acquire the lock on that descriptor, then verify both
+descriptors and their current names against the independent binding before
+reading policy records or entering another authority fence. Verify that the
+lock is a private single-link regular file. Recheck the descriptor and name
+bindings immediately before each fenced use or durable transition. Hold the
+original lock through the effect and terminal verification. A matching
+local control digest never substitutes for the independent lock and root
+binding. This verification applies to admission, publication, revocation and
+recovery, including a fresh process whose first open follows replacement.
+
+A missing, renamed, recreated or replaced root or lock denies use. An
+original holder detecting identity loss stops new effects and treats any
+in-progress mutation as uncertain. A fresh caller holding a replacement
+inode cannot perform policy effects while the original holder can still act.
+No ordinary read or recovery can rebind the authority. A separate attended
+authority reset first proves quiescence of every holder and writer from the
+old incarnation. It durably retires that incarnation and starts with no
+grants under a newer independent store incarnation. It never carries over
+old receipts or clears exposure holds. Qualification of non-reusable identity
+and exclusion of incompatible writers is required before deployment. The
+scratch tests model the independent identity evidence.
+
+Call only bounded local operations within the writer, continuity and
+observation fences.
 Keep prompting, network, lifecycle calls and lock reacquisition outside.
 Run the synthetic fenced effect before releasing policy and observation
 fences. A receipt or returned snapshot may inform setup only. Production
@@ -255,6 +291,7 @@ Never remove or roll back monotonic revision evidence to revoke.
 | Owner subtraction | Break the config, registry, billing, and exposure observations individually and confirm exact authorized removal still commits. Restore previous evidence and require zero use of the removed rule while unrelated unchanged rules remain eligible. |
 | Exposure | Absent enforceability, exhausted limits, a same-scope hold through a different rule, and a wrong-scope observation deny. An unrelated hold allows an eligible rule. Replacement and restart preserve the scope's hold and budget. |
 | Races and cancellation | Race publication, revocation and fenced use in both orders. Exercise cancel or owner loss just before acceptance and after acceptance but before local intent removal. In both orders lose responses and restart. Before acceptance there is no grant. After acceptance verify pending denial and an exact terminal result or independent reconciliation. Confirm no fenced effect after committed revocation. |
+| Permanent writer identity | Hold the initialized lock in one caller, then replace its name with a new inode before another caller opens it for the first time. Existing control and payload still match. The fresh caller must refuse admission, publication, revocation and recovery without effects. Resume the original holder after replacement and verify its next check denies. Repeat with the protected root replaced and with reused numeric inode identity but a different incarnation. With the original lock intact, race admission against revocation in both orders and require zero use after committed revocation. Refuse reset while an original holder can act, and verify an authorized reset carries no old grants. |
 | Replay and interruption | Restore old payload or config against the current control. Interrupt before and after continuity begin, bootstrap creation, file/dir fsync, replacement, readback, local intent removal and continuity finish. Assert held restart, exact verified recovery, and fresh approval. Exercise missing, conflicting, unrelated and stale prepared files and prove recovery removes only those with matching ownership. |
 | Boundaries | Observe all effects in scratch directories with fake sources and a local fenced counter. No provider call, upstream credential, reservation, system resource or worker-controlled authority is used. |
 
