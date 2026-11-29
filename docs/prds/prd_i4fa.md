@@ -58,6 +58,18 @@ configuration and policy. One provider can reach this milestone while the others
    fixed `Reply with exactly: ok` prompt. Verify exact `ok`, route attribution, zero tool calls,
    and zero requests through other admitted instances. Document which frontends actually passed.
 
+### Named provider sets
+
+- [x] Validate named subscription sets in the offline [config parser](../../oc_providers/config.py).
+  The parser checks model membership against the exact chosen provider instance and produces
+  distinct canonical declaration and exact config-byte digests. See `codex/named-provider-set-schema`.
+- [ ] Wire the tested schema into the trusted production config reader and pre-admission checks
+  together. Until then, the production reader refuses named-set settings. At wiring, derive the
+  provider instances and set declaration from one trusted file read. Reject a selected set with
+  a disabled default before provider discovery or resource creation. Bind standing approval
+  to the exact config digest and selected set name as well as the declaration digest, which
+  describes the delegation independent of the set name and member enabled state.
+
 ### First inference and model switches
 
 - For a fixed live proof, the operator approves one exact instance, upstream model ID, placement
@@ -116,6 +128,25 @@ configuration and policy. One provider can reach this milestone while the others
   credentials to isolated `agy`, and known-present private home, keyring and socket
   denial to worker and relay. Verify that non-subscription fallback is unavailable.
 
+### Shared-scope exposure foundation
+
+The offline `oc_openai/scoped_exposure.py` helper serializes compatible OpenAI profiles on the
+canonical exposure lock. Its private anchor binds the exact journal bytes, and claim admission
+reserves space for maximum supported terminal usage, including overage. Scratch tests cover
+contention, interruption, stale and partial publications, and exact settlement.
+
+- [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
+  rollback or loss of both files before wiring any public dispatch path. Require separate review
+  of shared enforcement across existing and named sends.
+- [ ] Before wiring, define attended recovery under the canonical lock and writer fence for a
+  proven unsent claim, a settled overage, an interrupted journal and anchor publication, and a
+  full journal. Require independent evidence before releasing an unresolved claim. Keep ambiguous
+  writes held, preserve the old anchor and evidence when reconciling or rotating, and verify that
+  prior operations cannot replay after recovery.
+- [ ] Set and enforce a deadline for the first write while the canonical lock is held. Test that
+  a stalled writer cannot hold other scopes past that bound. Review the ledger interface used
+  by the scoped journal before enabling both writers on the same scope.
+
 ## Parallel lanes
 
 | Owner | First slice | Boundaries |
@@ -135,3 +166,20 @@ acceptance independent. The combined live sandbox test follows individual qualif
 - [ ] Verify the common pytest opt-in and source pin using fake transport before subscription use.
 - [ ] Integrate reviewed lane outputs, rerun the affected checks, and obtain reciprocal reviews
       on the exact integration head.
+
+### Isolated holder spike
+
+- [x] Exercise the [controller receipts and inherited channels](spikes/i4/isolated-authority-r3/WALKTHROUGH.md)
+  in scratch. Verify that lost acknowledgments and uncertain publication block reuse, a retained
+  socket cannot prolong the original peer's authority, and an invalid local lock cannot hang the
+  bounded transaction. See `codex/openai-isolated-holder-r3`.
+- [x] In a disconnected enforcing guest, verify independent holder and controller identities,
+  the exact legacy paths, a holder-only rewind that preserves the controller volume, and the
+  pre-write scope check. Source `745d5159981b04c8fd37b83b49fa431eded3bcbc`.
+  The worker could read its job data and recorded zero protected reads. A fresh controller
+  refused reuse with zero new authorizations or holder sends, and all owned scratch retired.
+  The synthetic result SHA-256 is
+  `11d051540389851f013e80be24caae1bfde1d9b426ef5fff96c695d6e74c470a`.
+- [ ] Before using this proof as a production gate, rerun the sealed guest at the exact
+  candidate source and register the offline suites in the portable runner. The guest result
+  above comes from the cited source, before the test environment changes in `73974ec`.

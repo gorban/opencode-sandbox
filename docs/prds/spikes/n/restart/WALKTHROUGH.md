@@ -71,11 +71,17 @@ merged spike modules (zero modifications to any shared or parent file):
 - **Zero shared-file edits:** Does not modify `oc-sandbox`, `oc-bridge.py`, `oc_coord_contract.py`,
   `oc_registry.py`, `oc_hub.py`, `oc_projection*.py`, `docs/prds/spikes/n/oc_workflow_*.py`, or
   any PRD `Human review` checkbox.
-- **Zero open product decisions resolved:** Leaves PRD N1's open restart UX decision (Option A:
-  batched Tier-A "Resume N paused workflows" card vs. Option B: opt-in signed durable auto-resume,
-  [prd_n1.md](../../../prd_n1.md#concrete-checkboxes-and-open-decisions)) completely open; this
-  lane qualifies the lower-level epoch-fencing, uncertain-step settlement, and replay-parity kernel
-  substrate required by both options.
+- **Zero open product decisions resolved (superseded 2026-11-28):** At spike time, PRD N1's
+  restart UX decision (Option A: batched Tier-A "Resume N paused workflows" card vs. Option B:
+  opt-in signed durable auto-resume,
+  [prd_n1.md](../../../prd_n1.md#concrete-checkboxes-and-open-decisions)) was still open; this
+  lane qualified the lower-level epoch-fencing, uncertain-step settlement, and replay-parity kernel
+  substrate. **Note (2026-11-28):** The operator subsequently settled **Option A** for Wave 1 in
+  [prd_n1.md](../../../prd_n1.md#concrete-checkboxes-and-open-decisions). The spike's pre-restart
+  in-memory authority continuation (`_reconstruct_receipt` reusing `run.grant_generation` across a
+  simulated restart) behaves like Option B and is **not** production behavior; production Wave 1
+  pauses non-allowlisted runs at boot and mints fresh durable `grant_generation` values via the
+  batched Tier-A resume card.
 
 ---
 

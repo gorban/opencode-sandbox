@@ -541,6 +541,8 @@ class SessionBrokerTests(unittest.TestCase):
         backend = _FakeBackend(self.root / "state")
         empty_cfg = self.root / "empty_cfg"
         empty_cfg.mkdir(mode=0o700)
+        lock_dir = self.root / "lock_state"
+        lock_dir.mkdir(mode=0o700)
         with (patch.object(session_broker, "check_devbox"),
               patch.object(session_broker, "check_host"),
               patch.object(session_broker, "make_backend", return_value=backend),
@@ -549,7 +551,7 @@ class SessionBrokerTests(unittest.TestCase):
               patch.object(session_broker, "podman", side_effect=fake_podman),
               patch.object(session_broker, "host_output", side_effect=fake_host_output),
               patch.object(session_broker.subprocess, "Popen", side_effect=fake_popen)):
-            rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg)
+            rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg, lock_dir=lock_dir)
 
         self.assertEqual(rc, 0, term.errors)
         # P1 #1: runtime directory cleaned up after pending -> activate -> start -> teardown.
@@ -596,9 +598,8 @@ class SessionBrokerTests(unittest.TestCase):
         checkout = Path(__file__).resolve().parent.parent
         helper = checkout / "oc-openai-session.py"
         valid = json.dumps(self._valid_spec(instance="work")).encode("utf-8")
-        dup_payload = b'{"instance":"work",' + valid[1:]
 
-        # Baseline: valid spec reaches run_interactive_session() and exits 2 for unattended stdin.
+        # Legacy no-argument invocation is no longer accepted.
         r_ok, w_ok = os.pipe()
         try:
             os.write(w_ok, valid)
@@ -606,32 +607,33 @@ class SessionBrokerTests(unittest.TestCase):
             w_ok = -1
             ok_res = self._run_session_helper_fd3(helper, r_ok)
             self.assertEqual(ok_res.returncode, 2, ok_res.stderr)
-            self.assertIn("attended foreground workstation terminal", ok_res.stderr)
+            self.assertIn("isolated workstation supervisor invocation required", ok_res.stderr)
         finally:
             os.close(r_ok)
             if w_ok >= 0:
                 os.close(w_ok)
 
-        # Duplicate JSON key must be rejected by decode_json() before run_interactive_session().
-        r_dup, w_dup = os.pipe()
-        try:
-            os.write(w_dup, dup_payload)
-            os.close(w_dup)
-            w_dup = -1
-            dup_res = self._run_session_helper_fd3(helper, r_dup)
-            self.assertEqual(dup_res.returncode, 1, dup_res.stderr)
-            self.assertIn("supervisor unavailable", dup_res.stderr)
-        finally:
-            os.close(r_dup)
-            if w_dup >= 0:
-                os.close(w_dup)
-
-        # Non-regular / non-FIFO FD 3 (e.g. a socket) must be rejected by fstat(3).
+        # Direct --admission invocation with a socket on FD 3 must be refused.
         s_a, s_b = socket.socketpair()
         try:
             s_b.sendall(valid)
             s_b.shutdown(socket.SHUT_WR)
-            sock_res = self._run_session_helper_fd3(helper, s_a.fileno())
+            sock_res = subprocess.run(
+                [
+                    "/usr/bin/bash",
+                    "-c",
+                    'exec "$1" -IB "$2" --admission 3<&"$3"',
+                    "_",
+                    sys.executable,
+                    str(helper),
+                    str(s_a.fileno()),
+                ],
+                pass_fds=(s_a.fileno(),),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             self.assertEqual(sock_res.returncode, 1, sock_res.stderr)
             self.assertIn("supervisor unavailable", sock_res.stderr)
         finally:
@@ -881,13 +883,15 @@ class SessionBrokerTests(unittest.TestCase):
 
         empty_cfg_dir = self.root / "int_cfg"
         empty_cfg_dir.mkdir(mode=0o700)
+        int_lock_dir = self.root / "int_lock_state"
+        int_lock_dir.mkdir(mode=0o700)
         with (patch.object(session_broker, "check_devbox"),
               patch.object(session_broker, "check_host"),
               patch.object(session_broker, "make_backend", return_value=_InterruptBackend(self.root / "int_state")),
               patch.object(session_broker, "SHARED_TMP", str(self.root)),
               patch.object(session_broker, "_verify_pod_with_containers", side_effect=fake_verify_pod)):
             before_dirs = set(self.root.glob("oc-chat-*"))
-            rc = session_broker.run_interactive_session(spec, _Term(), config_dir=empty_cfg_dir)
+            rc = session_broker.run_interactive_session(spec, _Term(), config_dir=empty_cfg_dir, lock_dir=int_lock_dir)
             after_dirs = set(self.root.glob("oc-chat-*"))
         self.assertEqual(rc, 130)
         self.assertEqual(after_dirs, before_dirs)
@@ -2064,8 +2068,13 @@ class SessionBrokerTests(unittest.TestCase):
         removed = []
 
         class _RollbackAdapter:
-            def provider_config_entry(self, preflight, *, port, worker_token):
-                return {"name": preflight.spec.label, "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token}, "models": {"gpt-6.2-sol": {"name": "gpt-6.2-sol"}}}
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                return session_broker.build_openai_provider_entry(
+                    label=display_label or preflight.spec.label,
+                    port=port,
+                    worker_token=worker_token,
+                    models=preflight.models,
+                )
 
             @contextlib.contextmanager
             def open_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke):
@@ -2288,7 +2297,7 @@ esac
         podman_log.write_text("", encoding="utf-8")
         _, env1 = _prepare_home("mini_clean_home")
         res1 = subprocess.run(
-            ["bash", str(script), "--mini"],
+            [str(script), "--mini"],
             env=env1, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res1.returncode, 2, res1.stderr)
@@ -2306,7 +2315,7 @@ esac
         (h2 / ".config").mkdir(mode=0o700)
         (h2 / ".config" / "oc-sandbox").symlink_to(target_empty)
         res2 = subprocess.run(
-            ["bash", str(script)],
+            [str(script)],
             env=env2, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res2.returncode, 2, res2.stderr)
@@ -3310,6 +3319,7 @@ esac
                 patch.object(session_broker.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
                 patch.object(session_broker, "_verify_pod_with_containers", return_value=("1" * 64, [])),
                 patch.object(session_broker, "_ensure_containers_idle"),
+                patch.object(session_broker, "_verify_relay_prestart"),
                 patch.object(session_broker, "podman", side_effect=podman_fn),
             ):
                 with self.assertRaisesRegex(JobRuntimeError, expected_pat):
