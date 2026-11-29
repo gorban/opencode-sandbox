@@ -485,5 +485,20 @@ class RenovateConfigTests(unittest.TestCase):
             self.assertIsNone(pattern.search(unpinned), unpinned)
 
 
+class PrdStatusTests(unittest.TestCase):
+    """A single attended Mini case must not close unmeasured frontend cases."""
+
+    def test_mini_proof_keeps_remaining_attended_cases_open(self):
+        text = (ci.ROOT / 'docs/prds/prd_i4f.md').read_text(encoding='utf-8')
+        section = text.split('### Stock Mini model palette', 1)[1].split('## Offline Google delivery core', 1)[0]
+        self.assertIn('- [ ] Complete the remaining attended cases', section)
+        for case in ('trusted Mini', 'stock Full parity', 'separately cancelled Mini', 'previous-source'):
+            self.assertIn(case, section)
+        self.assertIn('- [x] Implement supervised Mini attach', section)
+        self.assertIn('- [x] In a disposable SELinux-enforcing guest', section)
+        self.assertIn('- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch.', text)
+        self.assertNotIn('- [ ] Resolve the stock Mini model menu shortcut', text)
+
+
 if __name__ == '__main__':
     unittest.main()

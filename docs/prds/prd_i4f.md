@@ -69,8 +69,20 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Complete security and general review of the
   [Mini Ctrl-P Gate 1 design](spikes/i4f/mini-model-palette/WALKTHROUGH.md) at
   `82c3add87c75400499ab02a3ea6622e81bb3d938`.
-- [ ] Implement managed Mini Ctrl-P palette access and complete the attended Podman proof.
-  Verify Full parity, normal exit, cancellation, and owned-resource cleanup.
+- [ ] Complete the remaining attended cases from the
+  [Mini Gate 1 walkthrough](spikes/i4f/mini-model-palette/WALKTHROUGH.md): a trusted Mini
+  config default, stock Full parity, a separately cancelled Mini, and the previous-source
+  PTY control. The verified explicit Mini case below does not close those cases.
+  - [x] Implement supervised Mini attach with Podman's detach sequence disabled.
+    Verify offline both Mini entry points, exact Full argv, and cleanup without retry after
+    rejection or cancellation. See `codex/mini-model-palette-attach`.
+  - [x] In a disposable SELinux-enforcing guest, the public `--mini` launcher reached stock
+    OpenCode v2.3.0; lone Ctrl-P opened Commands, and Switch model showed the scoped synthetic
+    Google row. The attach used empty `--detach-keys` and exited 0. All three synthetic provider
+    peers recorded zero writes. The worker, relays, attach and supervisor retired; only the
+    verified disposable pod infra and three managed volumes remained. The guest stopped with its
+    egress filter active. Evidence SHA-256 `f04fe7105b46107b0d0fb7e0cf6ced19d637dc377f60d2c2ee0b0a0240c1cc8d`
+    (`codex/mini-model-palette-attach`). This proves the explicit Mini picker and observed normal exit, not the remaining attended cases or inference.
 
 ## Offline Google delivery core
 
@@ -162,10 +174,9 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
   preselected in each frontend. Picker-driven authorization, named subscription inference and
   worker tools retain separate gates.
-- [ ] Resolve the stock Mini model menu shortcut before final human acceptance. The default
-  Ctrl-P, Ctrl-Q detach sequence on `podman start -ai` can hold Mini's Ctrl-P menu input.
-  Choose a deliberate attach-key change or document an alternative for ordinary users. The
-  synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
+- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch. The attended
+  proof above observed the Commands palette on lone Ctrl-P with the empty Podman detach sequence.
+  The remaining Gate 1 frontend and lifecycle cases stay open above.
 
 ## Same-launch provider switching
 
