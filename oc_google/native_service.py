@@ -246,6 +246,8 @@ def _run_service(namespace, after_stop=None, *, enrollment_scope=None, reserve_s
                         process.kill()
                 process.wait(timeout=3)
             finally:
+                # Intentionally replace pin_error (including KeyboardInterrupt): ownership of the
+                # spawned native unit was never attested, so retirement cannot be assumed.
                 raise NativeRetirementUnconfirmed("Google native launch ownership could not be attested") from pin_error
     object.__setattr__(service, "attested", identity)
     failure = None

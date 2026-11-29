@@ -1,8 +1,9 @@
 """Carry a bounded native loopback connection to its private Unix connector."""
 
+import os
+from pathlib import Path
 import select
 import socket
-import os
 import subprocess
 import sys
 from threading import Event, Thread
@@ -17,6 +18,50 @@ _ENTRYPOINT = "/run/oc-native/agy_acp_server.par"
 
 class NativeProxyError(RuntimeError):
     """The private native proxy failed to complete one bounded connection."""
+
+
+def _parse_cap_eff(status_text: str) -> int:
+    for line in status_text.splitlines():
+        if line.startswith("CapEff:"):
+            raw = line.split(":", 1)[1].strip()
+            if not raw:
+                break
+            try:
+                return int(raw, 16)
+            except ValueError:
+                break
+    raise NativeProxyError("Google native namespace capability status is unreadable")
+
+
+def _parse_net_interfaces(dev_text: str) -> tuple[str, ...]:
+    lines = dev_text.splitlines()
+    if len(lines) < 3:
+        raise NativeProxyError("Google native namespace interface table is unreadable")
+    names = []
+    for line in lines[2:]:
+        if ":" not in line:
+            raise NativeProxyError("Google native namespace interface table is malformed")
+        names.append(line.split(":", 1)[0].strip())
+    return tuple(names)
+
+
+def verify_namespace_isolation(*, proc_root: Path = Path("/proc")) -> None:
+    """Confirm empty effective capabilities, loopback-only interfaces, and no routes before vendor start."""
+    try:
+        status_text = (proc_root / "self" / "status").read_text(encoding="ascii")
+        dev_text = (proc_root / "net" / "dev").read_text(encoding="ascii")
+        route_text = (proc_root / "net" / "route").read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        raise NativeProxyError("Google native namespace procfs verification is unavailable") from None
+    if _parse_cap_eff(status_text) != 0:
+        raise NativeProxyError("Google native namespace retained effective capabilities")
+    if set(_parse_net_interfaces(dev_text)) != {"lo"}:
+        raise NativeProxyError("Google native namespace exposed a non-loopback network interface")
+    route_all = route_text.splitlines()
+    if not route_all or not route_all[0].startswith("Iface"):
+        raise NativeProxyError("Google native namespace route table is unreadable")
+    if any(line.strip() for line in route_all[1:]):
+        raise NativeProxyError("Google native namespace exposed active network routes")
 
 
 def _time_left(deadline):
@@ -81,6 +126,7 @@ def _serve_loopback(listener, deadline, exchanges, failed):
 
 def _run_metadata(mode):
     """Run inside bubblewrap. Connect only to the already-owned metadata socket."""
+    verify_namespace_isolation()
     deadline = time.monotonic() + (195 if mode == "enroll" else 24)
     exchanges = 2 if mode == "enroll" else 3
     failed = Event()
@@ -101,11 +147,19 @@ def _run_metadata(mode):
                 process.wait(timeout=2)
 
 
+def _run_signed_out():
+    """Verify namespace isolation inside bubblewrap before executing the signed-out vendor binary."""
+    verify_namespace_isolation()
+    os.execv(_ENTRYPOINT, [_ENTRYPOINT, "--uid="])
+
+
 if __name__ == "__main__":
     try:
         entrypoint, mode = sys.argv
-        if entrypoint != "/run/oc-native/metadata-proxy.py" or mode not in {"enroll", "cold"}:
+        if entrypoint != "/run/oc-native/metadata-proxy.py" or mode not in {"enroll", "cold", "signed-out"}:
             raise NativeProxyError("Invalid private Google metadata relay mode")
+        if mode == "signed-out":
+            _run_signed_out()
         raise SystemExit(_run_metadata(mode))
     except (NativeProxyError, OSError, ValueError, subprocess.TimeoutExpired):
         raise SystemExit(1) from None

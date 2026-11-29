@@ -108,3 +108,144 @@ class NativeNamespaceTest(unittest.TestCase):
             self.assertEqual(run(info.st_ino + 1).returncode, 1)
             root.chmod(0o750)
             self.assertEqual(run(info.st_ino).returncode, 1)
+
+    def test_all_three_namespace_variants_pin_exact_isolation_and_mounts(self):
+        with TemporaryDirectory() as temporary, socket.socket(socket.AF_UNIX) as metadata, \
+                socket.socket(socket.AF_UNIX) as browser:
+            base = Path(temporary)
+            unit = "oc-google-acp-" + "a" * 24 + ".service"
+
+            def common_bwrap(root: Path) -> tuple[str, ...]:
+                return (
+                    "/usr/bin/bwrap",
+                    "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+                    "--new-session", "--die-with-parent", "--clearenv",
+                    "--setenv", "PATH", "/usr/bin:/bin",
+                    "--setenv", "LANG", "C.UTF-8",
+                    "--setenv", "TMPDIR", "/tmp",
+                    "--setenv", "HOME", "/run/oc-proof/home",
+                    "--setenv", "GEMINI_HOME", "/run/oc-proof/gemini",
+                    "--setenv", "XDG_CONFIG_HOME", "/run/oc-proof/home/config",
+                    "--setenv", "XDG_CACHE_HOME", "/run/oc-proof/home/cache",
+                    "--setenv", "XDG_DATA_HOME", "/run/oc-proof/home/data",
+                    "--setenv", "XDG_STATE_HOME", "/run/oc-proof/home/state",
+                    "--setenv", "XDG_RUNTIME_DIR", "/run/oc-proof/home/runtime",
+                    "--ro-bind", "/usr", "/usr",
+                    "--symlink", "usr/bin", "/bin",
+                    "--symlink", "usr/lib64", "/lib64",
+                    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                    "--ro-bind", str(root / "etc"), "/etc",
+                    "--ro-bind", str(root / "native"), "/run/oc-native",
+                    "--bind", str(root / "work"), "/run/oc-proof",
+                    "--ro-bind", str(root / "etc" / "cpu-possible"), "/sys/devices/system/cpu/possible",
+                )
+
+            def systemd_prefix(launch, lifetime: str) -> tuple[str, ...]:
+                return (
+                    "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
+                    f"--unit={launch.unit}", f"--description={launch.description}",
+                    "--property=KillMode=control-group", f"--property=RuntimeMaxSec={lifetime}",
+                    "--property=TimeoutStopSec=3s", "--property=NoNewPrivileges=yes",
+                    "--expand-environment=no", "--",
+                )
+
+            # 1. Signed-out variant
+            so_root = base / "signed-out"
+            so_root.mkdir(mode=0o700)
+            (so_root / "native").mkdir(mode=0o700)
+            so_launch = prepare_signed_out_namespace(
+                so_root, StagedNativeBuild(so_root / "native" / "agy_acp_server.par", "fixture"),
+            )
+            self.assertEqual(
+                so_launch.argv,
+                systemd_prefix(so_launch, "25s")
+                + common_bwrap(so_root)
+                + (
+                    "--chdir", "/run/oc-proof/empty", "--",
+                    "/usr/bin/python3", "-IBS", "/run/oc-native/metadata-proxy.py", "signed-out",
+                ),
+            )
+
+            # 2. Cold catalog variant
+            cold_root = base / "cold"
+            cold_root.mkdir(mode=0o700)
+            (cold_root / "native").mkdir(mode=0o700)
+            cold_profile = cold_root / "profile"
+            cold_profile.mkdir(mode=0o700)
+            cold_cert = cold_root / "ca.pem"
+            cold_cert.touch(mode=0o600)
+            cold_cert.write_bytes(self.certificate)
+            connector = cold_root / "metadata.sock"
+            metadata.bind(str(connector))
+            cold_fd = os.open(cold_profile, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                cold_info = os.fstat(cold_fd)
+                cold_source = Path(f"/proc/{os.getpid()}/fd/{cold_fd}")
+                cold_launch = prepare_cold_namespace(
+                    cold_root,
+                    StagedNativeBuild(cold_root / "native" / "agy_acp_server.par", "fixture"),
+                    profile=cold_profile,
+                    mount_source=(cold_source, cold_info.st_dev, cold_info.st_ino),
+                    connector=connector,
+                    ca=cold_cert,
+                    unit=unit,
+                )
+            finally:
+                os.close(cold_fd)
+            self.assertEqual(
+                cold_launch.argv,
+                systemd_prefix(cold_launch, "25s")
+                + ("/usr/bin/python3", "-IBS", "-c", _OPEN_REPLICA,
+                   str(cold_source), str(cold_info.st_dev), str(cold_info.st_ino))
+                + common_bwrap(cold_root)
+                + (
+                    "--bind-fd", _REPLICA_FD, "/run/oc-proof/gemini",
+                    "--ro-bind", str(connector), "/run/oc-transport/metadata.sock",
+                    "--ro-bind", str(cold_root / "native-public-ca.pem"), "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "SSL_CERT_FILE", "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "REQUESTS_CA_BUNDLE", "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "CURL_CA_BUNDLE", "/run/oc-transport/metadata-ca.pem",
+                    "--chdir", "/run/oc-proof/empty", "--",
+                    "/usr/bin/python3", "-IBS", "/run/oc-native/metadata-proxy.py", "cold",
+                ),
+            )
+
+            # 3. Enrollment variant
+            en_root = base / "enroll"
+            en_root.mkdir(mode=0o700)
+            (en_root / "native").mkdir(mode=0o700)
+            en_profile = en_root / "profile"
+            en_profile.mkdir(mode=0o700)
+            en_cert = en_root / "ca.pem"
+            en_cert.touch(mode=0o600)
+            en_cert.write_bytes(self.certificate)
+            callback = en_root / "browser.sock"
+            browser.bind(str(callback))
+            en_launch = prepare_enrollment_namespace(
+                en_root,
+                StagedNativeBuild(en_root / "native" / "agy_acp_server.par", "fixture"),
+                profile=en_profile,
+                mount_source=None,
+                connector=connector,
+                ca=en_cert,
+                browser=callback,
+                unit=unit,
+            )
+            self.assertEqual(
+                en_launch.argv,
+                systemd_prefix(en_launch, "196s")
+                + common_bwrap(en_root)
+                + (
+                    "--bind", str(en_profile), "/run/oc-proof/gemini",
+                    "--ro-bind", str(connector), "/run/oc-transport/metadata.sock",
+                    "--ro-bind", str(en_root / "native-public-ca.pem"), "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "SSL_CERT_FILE", "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "REQUESTS_CA_BUNDLE", "/run/oc-transport/metadata-ca.pem",
+                    "--setenv", "CURL_CA_BUNDLE", "/run/oc-transport/metadata-ca.pem",
+                    "--ro-bind", str(callback), "/run/oc-transport/browser.sock",
+                    "--ro-bind", str(en_root / "native" / "browser-offer"), "/usr/bin/xdg-open",
+                    "--setenv", "BROWSER", "/run/oc-native/browser-offer",
+                    "--chdir", "/run/oc-proof/empty", "--",
+                    "/usr/bin/python3", "-IBS", "/run/oc-native/metadata-proxy.py", "enroll",
+                ),
+            )

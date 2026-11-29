@@ -179,37 +179,50 @@ def public_certificate(pem):
         raise NativeNamespaceError("Google native TLS certificate is unavailable") from None
 
 
-def _native_command(root, mounts):
-    if mounts is None:
-        return (), (_NATIVE + "/agy_acp_server.par", "--uid=")
+def _validate_metadata_mounts(root, mounts):
     profile, connector, ca, browser = mounts.profile, mounts.connector, mounts.ca, mounts.browser
     paths = (profile, connector, ca) if browser is None else (profile, connector, ca, browser)
+    cert_info = ca.lstat()
+    if (any(not path.is_absolute() or path.resolve(strict=True) != path for path in paths)
+            or not _private(profile) or not _private_socket(connector, "metadata.sock")
+            or not stat.S_ISREG(cert_info.st_mode) or cert_info.st_uid != os.geteuid()
+            or cert_info.st_nlink != 1 or cert_info.st_mode & 0o022 or ca.parent != root):
+        raise NativeNamespaceError("Invalid private Google metadata mounts")
+    if mounts.mount_source is not None:
+        source, device, inode = mounts.mount_source
+        pinned = source.stat()
+        if (re.fullmatch(r"/proc/[1-9]\d*/fd/\d+", str(source), re.ASCII) is None
+                or not os.path.samestat(profile.lstat(), pinned) or (pinned.st_dev, pinned.st_ino) != (device, inode)):
+            raise NativeNamespaceError("Google native metadata mount is not the pinned profile")
+
+
+def _stage_browser_mounts(root, browser):
+    if browser is None:
+        return ()
+    if not _private_socket(browser, "browser.sock"):
+        raise NativeNamespaceError("Invalid private Google callback mount")
+    shim = _stage_shim(root, "native_browser.py", "browser-offer", 0o500)
+    return ("--ro-bind", str(browser), "/run/oc-transport/browser.sock",
+            "--ro-bind", str(shim), BROWSER_MOUNT_TARGET,
+            "--setenv", "BROWSER", _NATIVE + "/browser-offer")
+
+
+def _native_command(root, mounts):
+    if mounts is None:
+        try:
+            _stage_shim(root, "native_proxy.py", "metadata-proxy.py", 0o400)
+        except OSError:
+            raise NativeNamespaceError("Could not stage the private native isolation check") from None
+        return (), ("/usr/bin/python3", "-IBS", _NATIVE + "/metadata-proxy.py", "signed-out")
+    profile, connector, ca, browser = mounts.profile, mounts.connector, mounts.ca, mounts.browser
     try:
-        cert_info = ca.lstat()
-        if (any(not path.is_absolute() or path.resolve(strict=True) != path for path in paths)
-                or not _private(profile) or not _private_socket(connector, "metadata.sock")
-                or not stat.S_ISREG(cert_info.st_mode) or cert_info.st_uid != os.geteuid()
-                or cert_info.st_nlink != 1 or cert_info.st_mode & 0o022 or ca.parent != root):
-            raise NativeNamespaceError("Invalid private Google metadata mounts")
-        if mounts.mount_source is not None:
-            source, device, inode = mounts.mount_source
-            pinned = source.stat()
-            if (re.fullmatch(r"/proc/[1-9]\d*/fd/\d+", str(source), re.ASCII) is None
-                    or not os.path.samestat(profile.lstat(), pinned) or (pinned.st_dev, pinned.st_ino) != (device, inode)):
-                raise NativeNamespaceError("Google native metadata mount is not the pinned profile")
+        _validate_metadata_mounts(root, mounts)
         public_ca = root / "native-public-ca.pem"
         with public_ca.open("xb") as output:
             output.write(public_certificate(ca))
         public_ca.chmod(0o400)
         _stage_shim(root, "native_proxy.py", "metadata-proxy.py", 0o400)
-        browser_mounts = ()
-        if browser is not None:
-            if not _private_socket(browser, "browser.sock"):
-                raise NativeNamespaceError("Invalid private Google callback mount")
-            shim = _stage_shim(root, "native_browser.py", "browser-offer", 0o500)
-            browser_mounts = ("--ro-bind", str(browser), "/run/oc-transport/browser.sock",
-                              "--ro-bind", str(shim), BROWSER_MOUNT_TARGET,
-                              "--setenv", "BROWSER", _NATIVE + "/browser-offer")
+        browser_mounts = _stage_browser_mounts(root, browser)
     except OSError:
         raise NativeNamespaceError("Could not stage the private native metadata relay") from None
     cert = "/run/oc-transport/metadata-ca.pem"

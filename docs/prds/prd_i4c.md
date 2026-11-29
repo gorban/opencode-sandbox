@@ -104,6 +104,13 @@ fixtures rather than reopening or silently migrating them.
   exact reviewed source tree, and native fixture receipt. Then rerun the native fixture at that
   source and verify both host and guest evidence together. The two completed runs above remain
   guest-side evidence until this gate passes.
+- [ ] Before enabling live Google sign-in, implement a disconnect operation that revokes the
+  `cloud-platform` refresh token at Google's OAuth revocation endpoint first and then removes
+  the local workstation profile (verified in that order), and invoke that revocation path when
+  an enrollment fails after a grant was issued.
+- [ ] Before live use, add an attended recovery operation for interrupted registration states
+  (a crash after registration directory creation and before the first ready marker) so operators
+  can inspect and reconcile without manual state deletion.
 
 Prepare a disposable QEMU/KVM Fedora guest with SELinux enforcing, a dedicated
 `oc-gemini-proof` account with no provider state, its working user systemd manager,

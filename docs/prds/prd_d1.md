@@ -194,14 +194,6 @@ server", most default to loopback); an in-pod forwarder sidecar (no NET_ADMIN, b
       directly; it no longer requires a full `podman info` query after two reported timeouts whose cause
       remains unknown.
 
-- [ ] Make [the D1 probe](spikes/d1/probe.sh) bypass inherited proxies for host checks,
-      polling workers, and in-pod Python controls. Disable curl startup config for curl calls.
-      Preserve the intentional plaintext HTTP fixtures covered by the five accepted SonarCloud
-      findings. The probe checks reachability of those listeners, so an HTTPS handshake would
-      change the result. In an isolated test, supply a recording proxy through the environment
-      and a scratch curl config. Verify zero proxy requests and the same reachable and blocked
-      results from the host and through distrobox.
-
 - [x] Spike: investigate repeat global teardown when `oc_chromium` is absent at priority 400
       (branch `spike-d1`). The investigation identified the required behavior: check the module store
       first, report listing or removal failures, and retain state for retry. The production fix remains open.
