@@ -60,6 +60,17 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+## Offline Google delivery core
+
+- [x] Qualify a provider-private synthetic local text delivery path with the exact original
+  worker TCP socket, durable receipt readback, bounded physical writes, and sticky stop/revoke
+  checks (`codex/gemini-local-delivery`). The old broker-to-relay path could record delivery while
+  the worker received zero bytes. The strict path now tests a failed first physical worker write;
+  a separate legacy-frame check confirms the strict broker rejects that frame before inference. The
+  focused tests, real-Podman security suite, and isolated enforcing guest passed. This core is
+  not registered for production admission. The shared prepared route, live holder, account,
+  egress, and native tool gates above remain open.
+
 ## Offline stock tool proof
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
