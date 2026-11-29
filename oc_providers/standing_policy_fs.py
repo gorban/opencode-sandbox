@@ -161,31 +161,51 @@ class PinnedStore:
         for name in names:
             _verify_name(self.directory, name, None, private=True)
 
-    def identify(self, name: str, raw: _FileSnapshot) -> ObjectIdentity:
+    def _verify_open_record(self, fd: int, name: str, raw: _FileSnapshot) -> None:
+        require(_regular(os.fstat(fd), private=True) == raw.version, "policy_record_changed")
+        _verify_name(self.directory, name, raw.version, private=True)
+
+    @contextmanager
+    def _open_record(self, name: str, raw: _FileSnapshot) -> Iterator[int]:
         fd = os.open(name, os.O_RDONLY | _OPEN_FLAGS, dir_fd=self.directory)
         try:
-            identity = _measured(fd, self.measure)
-            require(_regular(os.fstat(fd), private=True) == raw.version, "policy_record_changed")
-            _verify_name(self.directory, name, raw.version, private=True)
-            return identity
+            self._verify_open_record(fd, name, raw)
+            yield fd
         finally:
             os.close(fd)
 
-    def _check_preparation(self, name: str, expected: Preparation, data: bytes) -> _FileSnapshot:
+    def identify(self, name: str, raw: _FileSnapshot) -> ObjectIdentity:
+        with self._open_record(name, raw) as fd:
+            identity = _measured(fd, self.measure)
+            self._verify_open_record(fd, name, raw)
+            return identity
+
+    @contextmanager
+    def _open_preparation(self, name: str, expected: Preparation, data: bytes) -> Iterator[tuple[int, _FileSnapshot]]:
         raw = self.read(name)
-        require(raw is not None and raw.data == data and digest(raw.data) == expected.data_digest
-                and self.identify(name, raw) == expected.identity, "policy_unverified_preparation")
-        return raw
+        require(raw is not None and raw.data == data and digest(raw.data) == expected.data_digest,
+                "policy_unverified_preparation")
+        with self._open_record(name, raw) as fd:
+            require(_measured(fd, self.measure) == expected.identity, "policy_unverified_preparation")
+            self._verify_open_record(fd, name, raw)
+            yield fd, raw
+
+    def _check_preparation(self, name: str, expected: Preparation, data: bytes) -> _FileSnapshot:
+        with self._open_preparation(name, expected, data) as (_, raw):
+            return raw
 
     def replace(
         self, name: str, prep: Preparation, data: bytes,
         expected_old: _FileSnapshot | None, check: Callable[[], None],
     ) -> _FileSnapshot:
-        staged = self._check_preparation(prep.name, prep, data)
         check()
-        _verify_name(self.directory, prep.name, staged.version, private=True)
-        _verify_name(self.directory, name, expected_old.version if expected_old else None, private=True)
-        os.replace(prep.name, name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
+        with self._open_preparation(prep.name, prep, data) as (fd, staged):
+            # A recovered stage can contain every expected byte despite a failed fsync.
+            os.fsync(fd)
+            check()
+            self._verify_open_record(fd, prep.name, staged)
+            _verify_name(self.directory, name, expected_old.version if expected_old else None, private=True)
+            os.replace(prep.name, name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
         check()
         os.fsync(self.directory)
         synced = self._check_preparation(name, prep, data)
@@ -207,7 +227,6 @@ class PinnedStore:
             bind(prep)
             check()
             _write_all(fd, data)
-            os.fsync(fd)
             return self.replace(name, prep, data, expected_old, check)
         finally:
             os.close(fd)

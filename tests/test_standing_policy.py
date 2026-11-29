@@ -637,6 +637,53 @@ class StandingPolicyTests(unittest.TestCase):
         self.assertEqual(fresh.snapshot().rules, (other,))
         self.use(other, store=fresh)
 
+    def _multiscope_billing_fault(self):
+        first = self.rule(scope="a")
+        later = self.rule("claude", "work", scope="z")
+        self.approve(first, later)
+        with_new_consent = tuple(replace(rule, consent=replace(rule.consent, unknown_credit=True))
+                                 for rule in (first, later))
+        return first, later, with_new_consent
+
+    def _fail_second_scope(self, first, later):
+        self.observations.billing_details[first.billing.scope] = (
+            ChargeTerms("new-paid-credit-fake", True), first.billing.overage,
+        )
+        # Only the second scope is unavailable. The first scope publishes a newer epoch.
+        self.observations.billing_pending.add(later.billing.scope)
+
+    def test_multiscope_publication_retires_verified_drift_before_later_observer_error(self):
+        self.provision()
+        first, later, proposed = self._multiscope_billing_fault()
+        self._fail_second_scope(first, later)
+        original = self.store.snapshot()
+        with self.assertRaisesRegex(PolicyError, "fake_billing_unavailable"):
+            self.prepare(*proposed)
+
+        fresh = self.restart()
+        retired = fresh.snapshot()
+        self.assertEqual(retired.rules, (later,))
+        self.assertEqual(retired.head.control.revision, original.head.control.revision + 1)
+        completion = fresh.recover()
+        self.assertEqual(completion.transaction.proposal.operation, "automatic")
+        self.assertEqual(completion.transaction.proposal.affected, (first.key,))
+        self.deny(first, store=fresh)
+        self.observations.billing_pending.remove(later.billing.scope)
+        self.use(later, store=fresh)
+
+    def test_multiscope_pending_publication_stays_held_on_later_observer_error(self):
+        self.provision()
+        first, later, proposed = self._multiscope_billing_fault()
+        transaction = self.prepare(*proposed)
+        pending = self.continuity.current
+        self._fail_second_scope(first, later)
+        with self.assertRaisesRegex(PolicyError, "fake_billing_unavailable"):
+            self.store.accept(transaction, foreground=self.continuity.owner)
+        self.assertEqual(self.continuity.current, pending)
+        self.assertGreater(self.observations.bills[first.billing.scope].epoch, first.billing.epoch)
+        self.deny(first, store=self.restart())
+        self.deny(later, store=self.restart())
+
     def test_explicit_billing_retirement_without_route_observation(self):
         self.provision()
         rule = self.rule()
@@ -921,6 +968,43 @@ class StandingPolicyTests(unittest.TestCase):
         self.assertFalse((self.policy / INTENT).exists())
         self.deny(rule, store=self.restart())
         self.assertTrue(self.restart().recover().repaired)
+
+    def test_repair_cannot_replace_base_until_exact_staging_inode_syncs(self):
+        self.provision()
+        rule = self.rule()
+        self.continuity.hook = self.crash("prefix")
+        with self.assertRaises(PolicyError):
+            self.prepare(rule)
+        self.continuity.hook = no_op
+        transaction = self.continuity.current.pending.transaction
+        base_inode = (self.policy / PAYLOAD).stat().st_ino
+        staging = self.policy / REPAIR_STAGING[PAYLOAD]
+        fsync = os.fsync
+        faults = []
+
+        def fail_repair_file_sync(fd):
+            inode = os.fstat(fd).st_ino
+            first_fault = not faults and staging.exists() and inode == staging.stat().st_ino
+            if first_fault or inode in faults:
+                faults.append(inode)
+                raise OSError("repair payload fsync failed")
+            return fsync(fd)
+
+        with patch("oc_providers.standing_policy_fs.os.fsync", side_effect=fail_repair_file_sync):
+            with patch("oc_providers.standing_policy_fs.os.replace", wraps=os.replace) as rename:
+                for _ in range(2):
+                    with self.assertRaisesRegex(PolicyError, "policy_storage_unavailable"):
+                        self.restart().recover(transaction)
+                rename.assert_not_called()
+        self.assertEqual(faults, [staging.stat().st_ino] * 2)
+        self.assertEqual((self.policy / PAYLOAD).stat().st_ino, base_inode)
+        self.deny(rule, store=self.restart())
+
+        completed = self.restart().recover(transaction)
+        self.assertTrue(completed.repaired)
+        self.assertFalse(staging.exists())
+        self.assertEqual((self.policy / PAYLOAD).stat().st_ino, faults[0])
+        self.deny(rule, store=self.restart())
 
     def test_recovery_subtracts_only_affected_rules(self):
         self.provision()

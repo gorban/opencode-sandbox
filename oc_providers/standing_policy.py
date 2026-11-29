@@ -447,17 +447,11 @@ class StandingPolicyStore:
         return tuple(rule.key for rule in rules if current.epoch > rule.config.epoch)
 
     @staticmethod
-    def _stale_billing(billing: dict[str, Billing], rules: tuple[RouteRule, ...]) -> tuple[str, ...]:
-        stale = []
-        for rule in rules:
-            current = billing.get(rule.billing.scope)
-            if current is None:
-                continue
-            require(current.scope == rule.billing.scope and current.epoch >= rule.billing.epoch,
-                    "policy_billing_epoch_unverified")
-            if current.epoch > rule.billing.epoch:
-                stale.append(rule.key)
-        return tuple(stale)
+    def _stale_billing(scope: str, current: Billing, rules: tuple[RouteRule, ...]) -> tuple[str, ...]:
+        require(current.scope == scope, "policy_billing_epoch_unverified")
+        scoped = tuple(rule for rule in rules if rule.billing.scope == scope)
+        require(all(current.epoch >= rule.billing.epoch for rule in scoped), "policy_billing_epoch_unverified")
+        return tuple(rule.key for rule in scoped if current.epoch > rule.billing.epoch)
 
     def _route_rules(
         self, fence: RouteFence, billing: dict[str, Billing], rules: tuple[RouteRule, ...],
@@ -480,8 +474,27 @@ class StandingPolicyStore:
             )
             require(exposure is not None and exposure.permits(rule.exposure, units, attempts), "policy_exposure_denied")
 
-    def _billing(self, fence: RouteFence, rules: tuple[RouteRule, ...]) -> dict[str, Billing]:
-        return {scope: fence.billing(scope) for scope in sorted({rule.billing.scope for rule in rules})}
+    def _observed_billing(
+        self, operation: _Operation, snapshot: PolicySnapshot, fence: RouteFence,
+        rules: tuple[RouteRule, ...], *, pending: bool,
+    ) -> dict[str, Billing]:
+        billing = {}
+        stale = []
+        try:
+            for scope in sorted({rule.billing.scope for rule in rules}):
+                operation.check()
+                current = fence.billing(scope)
+                stale.extend(self._stale_billing(scope, current, snapshot.rules))
+                billing[scope] = current
+        except (OSError, ProviderIntegrityError):
+            # Retain verified drift when a later scope cannot be observed.
+            if not pending:
+                self._automatic(operation, snapshot, tuple(sorted(stale)))
+            raise
+        if not pending:
+            self._automatic(operation, snapshot, tuple(sorted(stale)))
+        require(not stale, "policy_billing_stale")
+        return billing
 
     def _automatic(self, operation: _Operation, snapshot: PolicySnapshot, affected: tuple[str, ...]) -> None:
         if affected:
@@ -506,11 +519,7 @@ class StandingPolicyStore:
             operation.check()
             with self._observations.routes(rules) as routes:
                 operation.check()
-                billing = self._billing(routes, rules)
-                stale = self._stale_billing(billing, snapshot.rules)
-                if not pending:
-                    self._automatic(operation, snapshot, stale)
-                require(not stale, "policy_billing_stale")
+                billing = self._observed_billing(operation, snapshot, routes, rules, pending=pending)
                 self._route_rules(routes, billing, rules, request=request)
                 if request is not None:
                     require(self._snapshot(operation) == snapshot, "policy_state_changed")
@@ -606,7 +615,7 @@ class StandingPolicyStore:
                 operation.check()
                 with self._observations.routes(scoped) as routes:
                     operation.check()
-                    affected = self._stale_billing({scope: routes.billing(scope)}, scoped)
+                    affected = self._stale_billing(scope, routes.billing(scope), scoped)
                     self._automatic(operation, current, affected)
 
     @staticmethod
