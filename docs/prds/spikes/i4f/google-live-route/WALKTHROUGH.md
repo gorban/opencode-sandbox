@@ -49,9 +49,11 @@ before each phase write, reject unexpectedly pending stdout and recheck owner/ca
 send initialize (integer ID 1); require the exact v1 fixture reply in that phase
 send session/new (ID 2); require its bounded opaque session ID and exact fixture model option
 send session/set_config_option (ID 3); require acknowledgement of the selected exact model
-check test owner/cancel state, claim fixture latch, send one session/prompt (ID 4)
-accept only plain-text assistant updates carrying that session ID in the prompt phase
-require the matching ID 4 result with end_turn; accumulate text privately
+check test owner/cancel state and claim the fixture latch
+generate a fresh private challenge and atomically write session/prompt (ID 4) with it
+close stdin after the full write since the fixture accepts no further requests
+accept only plain-text assistant updates bound to that session and prompt frame
+require ID 4 result with end_turn and the same prompt-frame binding; accumulate text privately
 drain stdout and stderr to EOF, accept no stdout data after terminal completion
 require zero exit status, reap the exact child and prove all namespace descendants retired
 recheck authority and deadline; project the complete text once
@@ -63,16 +65,29 @@ request ID, unknown notification kinds, cross-session updates, duplicate or out-
 replies, any server-to-client request, and malformed or trailing data. Bound an individual
 frame to 16 KiB, total stdout to 64 KiB and 64 frames, accumulated assistant text to 4 KiB,
 and drained stderr to 4 KiB. Poll nonblocking pipes under the same monotonic deadline and
-keep stderr out of projected text and diagnostics. A short write, missed deadline,
-callback, cancellation, unexpected exit, post-terminal byte, or uncertain retirement
-projects zero reply; no partial text escapes. Use a bounded cleanup grace period of two
+keep stderr out of projected text and diagnostics.
+
+Place a fresh 256-bit OS-random challenge only in the fixture prompt frame. Never expose it
+in arguments, environment, scratch, logs, prior frames, or the test barrier. Write that
+frame, including its newline, in one nonblocking write at or below the pipe's verified
+atomic write bound. Treat anything other than the full write as a failed turn. The good
+fixture reads and validates the complete prompt frame before emitting any turn update.
+Each update and the terminal result carry the exact session ID, challenge, and SHA-256 of
+the full newline-terminated prompt bytes. Verify all three against the owner's submitted
+buffer on every frame before keeping any text. An absent, stale, or wrong binding fails
+the entire turn. A polling check for pending stdout gives an early refusal. The challenge
+provides evidence of access to the one submitted frame even if stdout becomes readable
+between the poll and the write.
+
+A short write, missed deadline, callback, cancellation, unexpected exit, post-terminal
+byte, or uncertain retirement projects zero reply. Use a bounded cleanup grace period of two
 seconds, then terminate the private namespace through its pinned owner and verify exit.
 If custody is still uncertain, fail the test and retain identified scratch for inspection.
 Closing a pipe alone cannot prove retirement. Include a negative case with an owned inert
 descendant that retains stdout, and verify that the supervisor retires both processes.
-Use synthetic in-memory claim accounting for this slice. The fixed schemas, constants
-and model setter are fixture choices. A different real build, supported catalog, tool
-control, and native usage transcript need separate measured evidence and review.
+Use synthetic in-memory claim accounting for this slice. The fixed schemas, atomic prompt
+frame and challenge echo are fixture choices. Real ACP admission needs distinct measured
+and reviewed evidence for prompt causality, catalog, tool controls and usage.
 
 ## Google source seams and choices
 
@@ -219,6 +234,15 @@ direct opt-in.
       stderr overflow, short writes, cancellation, late bytes, an inherited writer,
       and uncertain retirement. Require zero prompts before approval, one matching
       prompt after the claim, no replay, and zero projected text on every failure.
+- [ ] Pause the owner after its last stdout poll and before its prompt write. Have the
+      inert adversarial child queue plain-text `ok` and an otherwise valid ID 4
+      `end_turn` for the negotiated session. Use a scratch barrier carrying no prompt
+      data to confirm both frames were queued before allowing the write. Keep the child
+      alive until stdin closes. Show a poll-only control accepts this transcript and the
+      challenge-bound flow projects zero reply. Repeat with a stale challenge and a
+      wrong prompt digest, including a bad update followed by a valid terminal binding.
+      The good control reads the submitted frame and projects exactly `ok` once after
+      EOF and verified retirement.
 - [ ] Qualify the pinned native holder with test-account sentinels and controlled fake
       upstream. Prove the holder sees the expected synthetic login and the worker and relay
       cannot read its mounts, credential files, sockets, environment, argv or errors. Verify
