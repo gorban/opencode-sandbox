@@ -31,8 +31,26 @@ COMPOSITION = (
     "    adapters, confirm_fixture_plan = fixture_admission(config, digest)\n"
     "    adapters, lock_dir = broker._resolve_adapters_and_lock_dir(adapters, None, None)\n"
 )
-CONFIRM_SEAM = "    verify_config_and_selection()\n    if time.monotonic() >= deadline:\n"
-CONFIRM_COMPOSITION = "    verify_config_and_selection()\n    confirm_fixture_plan(plan)\n    if time.monotonic() >= deadline:\n"
+PLAN_RETURN_SEAM = "    return config, digest, adapters, lock_dir, selection, plan\n"
+PLAN_RETURN_COMPOSITION = (
+    "    return config, digest, adapters, lock_dir, selection, plan, confirm_fixture_plan\n"
+)
+PLAN_UNPACK_SEAM = "    config, digest, adapters, lock_dir, selection, plan = _plan_admitted_launch(\n"
+PLAN_UNPACK_COMPOSITION = (
+    "    config, digest, adapters, lock_dir, selection, plan, confirm_fixture_plan = _plan_admitted_launch(\n"
+)
+CONFIRM_SEAM = "    verify_config_and_selection()\n    _require_open_admission_window(deadline)\n"
+CONFIRM_COMPOSITION = (
+    "    verify_config_and_selection()\n"
+    "    confirm_fixture_plan(plan)\n"
+    "    _require_open_admission_window(deadline)\n"
+)
+ADMISSION_COMPOSITION = (
+    (PLAN_SEAM, COMPOSITION),
+    (PLAN_RETURN_SEAM, PLAN_RETURN_COMPOSITION),
+    (PLAN_UNPACK_SEAM, PLAN_UNPACK_COMPOSITION),
+    (CONFIRM_SEAM, CONFIRM_COMPOSITION),
+)
 CONFIG_SEAM = "        config_path = _write_session_opencode_config(root, config_payload)\n"
 CONFIG_COMPOSITION = (
     "        from oc_providers.google_picker_fixture import no_tool_opencode_config\n"
@@ -126,11 +144,13 @@ def project(archive_bytes, expected_sha256):
     admission = files[ADMISSION].decode("utf-8")
     broker = files[BROKER].decode("utf-8")
     if (
-        ADAPTER in files or admission.count(PLAN_SEAM) != 1 or admission.count(CONFIRM_SEAM) != 1
+        ADAPTER in files or any(admission.count(seam) != 1 for seam, _ in ADMISSION_COMPOSITION)
         or broker.count(CONFIG_SEAM) != 1
     ):
         raise ValueError("the reviewed launch composition seam changed")
-    files[ADMISSION] = admission.replace(PLAN_SEAM, COMPOSITION).replace(CONFIRM_SEAM, CONFIRM_COMPOSITION).encode("utf-8")
+    for seam, overlay in ADMISSION_COMPOSITION:
+        admission = admission.replace(seam, overlay)
+    files[ADMISSION] = admission.encode("utf-8")
     files[BROKER] = broker.replace(CONFIG_SEAM, CONFIG_COMPOSITION).encode("utf-8")
     files[ADAPTER] = files[SUPPORT]
     for required in ("oc-sandbox", "oc-openai-session.py", DRIVER):
