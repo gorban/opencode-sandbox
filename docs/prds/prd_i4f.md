@@ -119,6 +119,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   crash-collector containment, public routing, worker tool calls, and final human review remain
   open.
 
+- [x] Verify the frozen named-Claude picker source archive offline
+  (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
+  matched all 722 members against the independently pinned Git manifest. Image and outer
+  receipt checks and the three sealed picker runs remain open.
+
 ## Offline stock tool proof
 
 - [x] Define and adversarially review the [stock Full tool admission walkthrough](spikes/i4f/stock-tool-admission/WALKTHROUGH.md)
@@ -230,11 +235,6 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify the exact synthetic Full path in an enforcing Podman guest, then separately authorized
   live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
   record each placement, source revision, route attribution, isolation and verified cleanup.
-
-- [x] Verify the frozen named-Claude picker source archive offline
-  (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
-  matched all 722 members against the independently pinned Git manifest. Image and outer
-  receipt checks and the three sealed picker runs remain open.
 
 ## Same-worker provider switching
 

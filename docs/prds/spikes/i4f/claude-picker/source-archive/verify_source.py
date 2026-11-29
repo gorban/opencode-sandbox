@@ -335,13 +335,16 @@ def open_input(directory, proc_directory, name, cap, size=None):
 
 def verify_source(stage, manifest_pin, *, binding=FROZEN):
     require(is_digest(manifest_pin), "invalid independent manifest pin")
-    with private_stage(stage) as directory, proc_descriptor_directory() as proc_directory:
-        with open_input(directory, proc_directory, MANIFEST, MANIFEST_CAP) as (manifest, size):
-            raw = exact(manifest, size)
-            require(manifest.read(1) == b"", "manifest length changed")
-            expected = manifest_entries(raw, manifest_pin, binding)
-            with open_input(directory, proc_directory, ARCHIVE, SOURCE_CAP, binding.size) as (archive, _):
-                verify_archive(archive, expected, binding)
+    with (
+        private_stage(stage) as directory,
+        proc_descriptor_directory() as proc_directory,
+        open_input(directory, proc_directory, MANIFEST, MANIFEST_CAP) as (manifest, size),
+    ):
+        raw = exact(manifest, size)
+        require(manifest.read(1) == b"", "manifest length changed")
+        expected = manifest_entries(raw, manifest_pin, binding)
+        with open_input(directory, proc_directory, ARCHIVE, SOURCE_CAP, binding.size) as (archive, _):
+            verify_archive(archive, expected, binding)
     return {
         "scope": "offline-source-only", "head": binding.head, "tree": binding.tree,
         "archive_sha256": binding.digest, "manifest_sha256": manifest_pin, "members": len(expected),

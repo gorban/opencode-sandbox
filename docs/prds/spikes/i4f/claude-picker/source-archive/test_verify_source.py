@@ -109,7 +109,7 @@ class SourceTests(unittest.TestCase):
                 self.verify(pins)
 
     def test_manifest_pin_and_full_inventory(self):
-        pin, binding = self.prepare()
+        _, binding = self.prepare()
         with self.assertRaisesRegex(source.Rejected, "manifest digest mismatch"):
             self.verify(("a" * 64, binding))
         record = self.manifest["entries"][-1]
@@ -250,9 +250,11 @@ class SourceTests(unittest.TestCase):
             self.archive.write_bytes(raw)
             self.archive.chmod(0o600)
 
-        with patch.object(source, "verify_archive", side_effect=replace_file):
-            with self.assertRaisesRegex(source.Rejected, "input changed during verification"):
-                self.verify(pins)
+        with (
+            patch.object(source, "verify_archive", side_effect=replace_file),
+            self.assertRaisesRegex(source.Rejected, "input changed during verification"),
+        ):
+            self.verify(pins)
         self.stage.chmod(0o755)
         with self.assertRaisesRegex(source.Rejected, "unsafe stage ownership or mode"):
             self.verify(pins)
@@ -271,9 +273,11 @@ class SourceTests(unittest.TestCase):
                     raise AssertionError("would open substituted FIFO for data")
             return original_open(path, flags, *args, **kwargs)
 
-        with patch.object(source.os, "open", side_effect=replace_before_open):
-            with self.assertRaisesRegex(source.Rejected, UNSAFE_INPUT_METADATA):
-                self.verify(pins)
+        with (
+            patch.object(source.os, "open", side_effect=replace_before_open),
+            self.assertRaisesRegex(source.Rejected, UNSAFE_INPUT_METADATA),
+        ):
+            self.verify(pins)
         self.assertEqual(archive_data_attempts, [])
 
     def test_final_path_rejects_swapped_ancestor_with_same_held_directory(self):
@@ -294,9 +298,8 @@ class SourceTests(unittest.TestCase):
             stage.parent.symlink_to(moved, target_is_directory=True)
             self.assertEqual(source.identity(os.stat(stage, follow_symlinks=False)), before)
 
-        with patch.object(source, "verify_archive", side_effect=swap_ancestor):
-            with self.assertRaises(OSError):
-                self.verify(pins)
+        with patch.object(source, "verify_archive", side_effect=swap_ancestor), self.assertRaises(OSError):
+            self.verify(pins)
 
     def test_non_proc_directory_is_rejected_before_pinning_inputs(self):
         pins = self.prepare()
@@ -311,11 +314,12 @@ class SourceTests(unittest.TestCase):
             self.assertNotIn(path, (source.MANIFEST, source.ARCHIVE))
             return original_open(path, flags, *args, **kwargs)
 
-        with patch.object(source, "is_procfs", side_effect=deny_proc_dir), patch.object(
-            source.os, "open", side_effect=watch_open
+        with (
+            patch.object(source, "is_procfs", side_effect=deny_proc_dir),
+            patch.object(source.os, "open", side_effect=watch_open),
+            self.assertRaisesRegex(source.Rejected, "verified procfs is required"),
         ):
-            with self.assertRaisesRegex(source.Rejected, "verified procfs is required"):
-                self.verify(pins)
+            self.verify(pins)
 
     def test_cli_reasons_do_not_publish_data_or_paths(self):
         private_marker = "contains-a-private-path"
