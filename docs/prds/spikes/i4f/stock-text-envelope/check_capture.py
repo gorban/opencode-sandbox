@@ -1,5 +1,5 @@
 """Synthetic local checks. Does not launch OpenCode, containers or a provider."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 import errno
 import hashlib
@@ -17,9 +17,12 @@ from unittest.mock import patch
 import capture
 
 HEAD = b"POST /v1/responses HTTP/1.1\r\n"
-AUTH = f"Authorization: Bearer {capture.TOKEN}\r\n".encode()
+FIXTURE_MARKER = capture.PUBLIC_FIXTURE_MARKER
+AUTH = f"Authorization: Bearer {FIXTURE_MARKER}\r\n".encode()
 HOST = f"Host: 127.0.0.1:{capture.PORT}\r\n".encode()
 TYPE = b"Content-Type: application/json\r\n"
+HTTP_OK = b"HTTP/1.1 200 OK"
+EVIDENCE_FILENAME = "first.json"
 
 
 def body(prompt, **changes):
@@ -78,7 +81,7 @@ class CaptureTests(unittest.TestCase):
     def test_sensitive_header_refusal(self):
         for fields, order in (
             ({"authorization": b"mismatch"}, ["Authorization"]),
-            ({"authorization": f"Bearer {capture.TOKEN}".encode(), "cookie": b"other"}, ["Cookie"]),
+            ({"authorization": f"Bearer {FIXTURE_MARKER}".encode(), "cookie": b"other"}, ["Cookie"]),
         ):
             with self.subTest(order=order), self.assertRaises(capture.CaptureError):
                 capture.evidence_headers(fields, order, b"GET / HTTP/1.1\r\nCookie: other\r\n\r\n")
@@ -90,25 +93,67 @@ class CaptureTests(unittest.TestCase):
         auth, *_ = capture.evidence_headers(fields, names, head)
         self.assertEqual(auth["leading_ows"], "\t")
         self.assertEqual(auth["trailing_ows"], " ")
-        self.assertNotIn(capture.TOKEN, json.dumps(auth))
+        self.assertNotIn(FIXTURE_MARKER, json.dumps(auth))
 
     def test_first_turn_controls(self):
         for changes in (
             {"previous_response_id": "prior"}, {"conversation": None}, {"conversation_id": "prior"},
             {"tool_choice": "required"}, {"tool_choice": {}}, {"store": True}, {"store": "false"},
         ):
+            raw = body(capture.PROMPT, **changes)
             with self.subTest(changes=changes), self.assertRaises(capture.CaptureError):
-                capture.classify_body(body(capture.PROMPT, **changes))
+                capture.classify_body(raw)
         self.assertEqual(capture.classify_body(body(capture.PROMPT, tool_choice="none", store=False))[0], "turn")
 
     def test_private_publication(self):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "evidence.json"
-            capture.publish(path, {"synthetic": True})
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(json.loads(path.read_text()), {"synthetic": True})
-            with self.assertRaises(FileExistsError):
-                capture.publish(path, {"different": True})
+            with patch.object(capture, "EVIDENCE_PATH", path, create=True):
+                capture.publish(path, {"synthetic": True})
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(path.read_text()), {"synthetic": True})
+                with self.assertRaises(FileExistsError):
+                    capture.publish(path, {"different": True})
+
+    def test_private_publication_uses_fixed_guest_output(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            mount = Path(scratch) / "evidence"
+            mount.mkdir(mode=0o700)
+            path = mount / EVIDENCE_FILENAME
+            outside = Path(scratch) / "outside.json"
+            traversed = mount / ".." / "traversed.json"
+            with patch.object(capture, "EVIDENCE_PATH", path, create=True):
+                for requested in (mount / "elsewhere.json", outside, traversed):
+                    with self.subTest(requested=requested), self.assertRaisesRegex(
+                        capture.CaptureError, "fixed guest output"
+                    ):
+                        capture.publish(requested, {"synthetic": True})
+            self.assertEqual(list(mount.iterdir()), [])
+            self.assertFalse(outside.exists())
+            self.assertFalse(traversed.exists())
+
+    def test_private_publication_refuses_symlinks_and_public_directory(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            mount = root / "evidence"
+            backing = root / "backing"
+            backing.mkdir(mode=0o700)
+            path = mount / EVIDENCE_FILENAME
+            with patch.object(capture, "EVIDENCE_PATH", path, create=True):
+                mount.symlink_to(backing)
+                with self.assertRaises(OSError):
+                    capture.publish(path, {"synthetic": True})
+                mount.unlink()
+                mount.mkdir(mode=0o755)
+                mount.chmod(0o755)
+                with self.assertRaisesRegex(capture.CaptureError, "directory must be private"):
+                    capture.publish(path, {"synthetic": True})
+                mount.chmod(0o700)
+                target = backing / EVIDENCE_FILENAME
+                path.symlink_to(target)
+                with self.assertRaises(FileExistsError):
+                    capture.publish(path, {"synthetic": True})
+                self.assertFalse(target.exists())
 
     def test_repo_config_contract(self):
         sys.path.insert(0, str(SOURCE))
@@ -121,7 +166,30 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse(payload["snapshots"])
         self.assertFalse(payload["providers"][capture.PROVIDER]["models"][capture.MODEL]["capabilities"]["tools"])
         self.assertNotIn("mcp", payload)
-        print("config_sha256=" + hashlib.sha256(wire).hexdigest())
+        digest = hashlib.sha256(wire).hexdigest()
+        self.assertEqual(digest, "804ee8dce3aaeedd6c1044dd4995d581021904f75a5c408ad6fff6e418f8d504")
+        print("config_sha256=" + digest)
+
+    def test_listener_interrupt_records_failure_and_propagates(self):
+        with patch.object(capture, "PORT", 0):
+            observer = capture.Observer(None, None)
+        with (
+            observer.socket,
+            patch.object(capture.select, "select", side_effect=SystemExit),
+            self.assertRaises(SystemExit),
+        ):
+            observer.run()
+        with self.assertRaisesRegex(capture.CaptureError, "^SystemExit$"):
+            observer.check()
+
+    def test_worker_interrupt_propagates_through_summary(self):
+        with patch.object(capture, "PORT", 0):
+            observer = capture.Observer(None, None)
+        future = Future()
+        future.set_exception(KeyboardInterrupt())
+        observer.jobs.append(({"ordinal": 1}, future))
+        with observer.socket, self.assertRaises(KeyboardInterrupt):
+            observer.summary()
 
 
 class CaptureEntryTests(unittest.TestCase):
@@ -135,7 +203,7 @@ class CaptureEntryTests(unittest.TestCase):
             response = b""
             if delayed:
                 response = client.recv(4096)
-                if not response.startswith(b"HTTP/1.1 200 OK"):
+                if not response.startswith(HTTP_OK):
                     raise AssertionError("test did not send a trailing request after the first response")
                 client.sendall(delayed)
                 delayed_sent.set()
@@ -172,14 +240,17 @@ class CaptureEntryTests(unittest.TestCase):
             invoke_fixture = {"verify_scope": lambda: None, "PORT": port, "reply": synchronize_reply}
             if scripted_tui is not None:
                 invoke_fixture["drive_stock"] = scripted_tui
-            with patch.multiple(capture, **invoke_fixture), patch.object(stock, "measured_command",
-                                                                        return_value=nullcontext(())):
+            with (
+                patch.multiple(capture, **invoke_fixture),
+                patch.object(capture, "EVIDENCE_PATH", evidence, create=True),
+                patch.object(stock, "measured_command", return_value=nullcontext(())),
+            ):
                 rc = capture.capture(args)
             return rc, json.loads(evidence.read_bytes())
 
     def clean_turn_and_title(self):
-        self.assertIn(b"200 OK", self.exchange(request(body(capture.PROMPT))))
-        self.assertIn(b"200 OK", self.exchange(request(body(capture.TITLE_PROMPT))))
+        self.assertTrue(self.exchange(request(body(capture.PROMPT))).startswith(HTTP_OK))
+        self.assertTrue(self.exchange(request(body(capture.TITLE_PROMPT))).startswith(HTTP_OK))
 
     def test_clean_entry(self):
         def drive(_command, _config, observer, _stock, _scratch):
@@ -244,7 +315,7 @@ class CaptureEntryTests(unittest.TestCase):
             rc, report = self.invoke(drive)
         self.assertEqual(rc, 1)
         self.assertFalse(report["exact_visible_ok_and_export"])
-        self.assertEqual(statuses, [b"HTTP/1.1 400 Bad Request", b"HTTP/1.1 200 OK"])
+        self.assertEqual(statuses, [b"HTTP/1.1 400 Bad Request", HTTP_OK])
         first, second = report["records"]
         self.assertEqual(first["phase"], "startup")
         self.assertEqual(first["outcome"], "refused")
@@ -257,9 +328,9 @@ class CaptureEntryTests(unittest.TestCase):
         def drive(_command, _config, observer, _stock, _scratch):
             observer.mark_submitted()
             trailing = b"GET /v1/models HTTP/1.1\r\nHost: loopback\r\n\r\n"
-            self.assertIn(b"200 OK", self.exchange(request(body(capture.PROMPT)),
-                                                  delayed=trailing, delayed_sent=sent))
-            self.assertIn(b"200 OK", self.exchange(request(body(capture.TITLE_PROMPT))))
+            response = self.exchange(request(body(capture.PROMPT)), delayed=trailing, delayed_sent=sent)
+            self.assertTrue(response.startswith(HTTP_OK))
+            self.assertTrue(self.exchange(request(body(capture.TITLE_PROMPT))).startswith(HTTP_OK))
 
         rc, report = self.invoke(drive, first_response_wait=sent)
         self.assertEqual(rc, 1)
@@ -282,13 +353,19 @@ class CaptureEntryTests(unittest.TestCase):
         self.assertEqual(report["records"][-1]["outcome"], "refused")
 
     def test_exception_escaping_worker_is_accounted(self):
+        self.assert_escaped_worker_is_accounted(RuntimeError("injected escaped future exception"))
+
+    def test_worker_exit_zero_is_a_capture_failure_with_evidence(self):
+        self.assert_escaped_worker_is_accounted(SystemExit(0))
+
+    def assert_escaped_worker_is_accounted(self, failure):
         observe = capture.Observer.observe
 
         def fail_third(observer, conn, *args):
             identity = args[0]
             if type(identity) is dict and identity["ordinal"] == 3:
                 conn.close()
-                raise RuntimeError("injected escaped future exception")
+                raise failure
             return observe(observer, conn, *args)
 
         def drive(_command, _config, observer, _stock, _scratch):
@@ -302,8 +379,10 @@ class CaptureEntryTests(unittest.TestCase):
         with patch.object(capture.Observer, "observe", fail_third):
             rc, report = self.invoke(drive)
         self.assertEqual(rc, 1)
+        self.assertFalse(report["exact_visible_ok_and_export"])
         self.assertEqual(report["listener_connections"], 3)
         self.assertEqual(report["records"][-1]["outcome"], "internal-error")
+        self.assertEqual(report["records"][-1]["reason"], type(failure).__name__)
 
     def test_export_runs_after_terminal_stop_and_cannot_supply_title(self):
         terminal_stopped = Event()
@@ -314,23 +393,27 @@ class CaptureEntryTests(unittest.TestCase):
 
         class Terminal:
             def __init__(self, *_args, **_kwargs):
+                # The fake never opens a tmux socket.
                 pass
 
             def launch_server(self):
                 return SimpleNamespace(poll=lambda: 0 if terminal_stopped.is_set() else None)
 
             def await_server(self, _server):
+                # The fake server is ready as soon as it is constructed.
                 pass
 
             def start(self, *_args):
+                # The fixture drives requests directly when Enter is sent.
                 pass
 
             def await_screen(self, *_args):
+                # This control exercises the export transition without a screen.
                 pass
 
             def run(self, *args):
                 if args[-1] == "Enter":
-                    instance.assertIn(b"200 OK", instance.exchange(request(body(capture.PROMPT))))
+                    instance.assertTrue(instance.exchange(request(body(capture.PROMPT))).startswith(HTTP_OK))
 
             def stop_server(self, _server):
                 terminal_stopped.set()

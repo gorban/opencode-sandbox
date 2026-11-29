@@ -20,10 +20,11 @@ PORT = 8401
 PROMPT = "Reply with exactly: ok"
 TITLE_PROMPT = f"Here is the first message of the conversation:\n\n<message>\n{PROMPT}\n</message>\n\nReply with only the title."
 TITLE = "Synthetic text"
-TOKEN = "stock-text-synthetic-only"
+PUBLIC_FIXTURE_MARKER = "stock-text-synthetic-only"
 MODEL = "gpt-6.2-sol"
 PROVIDER = "openai--harbor"
 WORKSPACE = Path("/sandbox/construct")
+EVIDENCE_PATH = Path("/evidence/first.json")
 MAX_HEAD = 16 * 1024
 MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 12
@@ -101,7 +102,7 @@ def read_request(sock):
     guard(not {"transfer-encoding", "expect", "trailer", "upgrade"} & fields.keys(),
           "unsupported framing or protocol")
     length = fields.get("content-length", b"0")
-    guard(re.fullmatch(rb"0|[1-9][0-9]{0,5}", length) is not None, "invalid content length")
+    guard(re.fullmatch(rb"0|[1-9]\d{0,5}", length) is not None, "invalid content length")
     size = int(length)
     guard(size <= MAX_BODY and len(rest) <= size, "oversize body or extra request bytes")
     while len(rest) < size:
@@ -143,7 +144,7 @@ def classify_body(raw):
 
 
 def evidence_headers(fields, order, head):
-    guard(fields.get("authorization") == f"Bearer {TOKEN}".encode(), "unexpected bearer")
+    guard(fields.get("authorization") == f"Bearer {PUBLIC_FIXTURE_MARKER}".encode(), "unexpected bearer")
     values = []
     lines = head.split(b"\r\n")[1:-2]
     for name, line in zip(order, lines, strict=True):
@@ -283,8 +284,11 @@ class Observer:
                         self.jobs.append((identity, None))
                         raise
                     self.jobs.append((identity, future))
+        except Exception as error:
+            self.fail(error)
         except BaseException as error:
             self.fail(error)
+            raise
 
     def advance_phase(self, previous, next_phase):
         with self.lock:
@@ -319,10 +323,13 @@ class Observer:
         for identity, future in self.jobs:
             try:
                 guard(future is not None, "accepted socket has no completed observer")
+                # A worker's exit request must fail the capture regardless of its exit code.
+                if isinstance(future.exception(timeout=0), SystemExit):
+                    raise CaptureError("SystemExit")
                 record = future.result(timeout=0)
                 guard(type(record) is dict and all(record.get(k) == v for k, v in identity.items())
                       and record.get("outcome") in {"peer-eof", "refused"}, "missing terminal socket identity")
-            except BaseException as error:
+            except Exception as error:
                 self.fail(error)
                 record = {**identity, "outcome": "internal-error", "reason": fixed_reason(error)}
             records.append(record)
@@ -343,7 +350,7 @@ def make_config(adapter_cls, catalog, contracts):
     preflight = contracts.InstancePreflight(contracts.ProviderInstanceSpec("openai", "harbor", True, "subscription"),
                                         contracts.ReadinessState.READY, (MODEL,))
     plan = catalog.ResolvedLaunchPlan((preflight,), (), {}, PROVIDER, MODEL, "full", "fixture")
-    assignments = {"plan": plan, "slot_ports": {PROVIDER: PORT}, "slot_tokens": {PROVIDER: TOKEN}}
+    assignments = {"plan": plan, "slot_ports": {PROVIDER: PORT}, "slot_tokens": {PROVIDER: PUBLIC_FIXTURE_MARKER}}
     payload = catalog.build_multi_provider_opencode_config(adapters={"openai": adapter_cls()}, **assignments)
     payload.pop("mcp")
     payload.update(snapshots=False, permissions=[{"action": "*", "resource": "*", "effect": "deny"}],
@@ -407,11 +414,12 @@ def drive_stock(command, config, observer, stock, scratch):
 
 
 def publish(path, record):
-    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    guard(path == EVIDENCE_PATH, "evidence path must match the fixed guest output")
+    parent = os.open(EVIDENCE_PATH.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(parent)
         guard(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, "evidence directory must be private")
-        fd = os.open(path.name, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        fd = os.open(EVIDENCE_PATH.name, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         with os.fdopen(fd, "wb") as raw:
             raw.write(stable_json(record))
             raw.flush()
@@ -439,9 +447,11 @@ def capture(args):
     success = False
     reason = "unknown"
     try:
-        with stock.measured_command(args.binary, args.libraries) as command:
-            with tempfile.TemporaryDirectory(prefix="oc-text-") as scratch:
-                drive_stock(command, config, observer, stock, Path(scratch))
+        with (
+            stock.measured_command(args.binary, args.libraries) as command,
+            tempfile.TemporaryDirectory(prefix="oc-text-") as scratch,
+        ):
+            drive_stock(command, config, observer, stock, Path(scratch))
         success = True
         reason = ""
     except Exception as error:
