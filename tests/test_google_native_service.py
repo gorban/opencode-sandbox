@@ -2,6 +2,7 @@
 
 import subprocess
 import signal
+import sys
 import traceback
 from pathlib import Path
 from threading import RLock
@@ -54,16 +55,20 @@ class NativeServiceTest(unittest.TestCase):
         service = NativeService(self.unit, Mock(), self.description)
         exit_request = SystemExit(23)
         receipt = Mock(returncode=0, stdout=b"ActiveState=inactive\nControlGroup=\n")
+        frames = []
         with patch("oc_google.native_service.signal.pidfd_send_signal"), \
-                patch("oc_google.native_service.host", return_value=receipt):
+                patch("oc_google.native_service.host", return_value=receipt), \
+                self.assertRaises(SystemExit) as caught:
             try:
                 _stop(service, self.identity, 9, after_stop=Mock(side_effect=exit_request))
-            except SystemExit as error:
-                self.assertIs(error, exit_request)
-                self.assertEqual(error.code, 23)
-                self.assertEqual([frame.name for frame in traceback.extract_tb(error.__traceback__)].count("_stop"), 1)
-            else:
-                self.fail("the exit request did not propagate")
+            finally:
+                # assertRaises clears the traceback when the exception leaves its scope.
+                error = sys.exception()
+                if error is not None:
+                    frames = traceback.extract_tb(error.__traceback__)
+        self.assertIs(caught.exception, exit_request)
+        self.assertEqual(caught.exception.code, 23)
+        self.assertEqual(sum(frame.name == "_stop" for frame in frames), 1)
         self.assertEqual(service.retired, self.identity)
 
     def test_broken_stdin_does_not_skip_other_retirement_checks(self):
