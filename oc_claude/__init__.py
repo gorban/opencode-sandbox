@@ -1,1 +1,1 @@
-"""Offline fixture protocol for a future named Claude subscription route."""
+"""Private Claude text-route and offline native-holder components."""

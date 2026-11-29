@@ -906,6 +906,150 @@ release_installation_lock() { exec {INSTALL_LOCK_FD}>&-; wait "$INSTALL_LOCK_PID
 release_setup_lock() { exec {SETUP_LOCK_FD}>&-; wait "$SETUP_LOCK_PID" || die "setup lock helper failed"; }
 release_lifecycle_lock() { exec {LIFECYCLE_LOCK_FD}>&-; wait "$LIFECYCLE_LOCK_PID" || die "lifecycle lock helper failed"; }
 release_worktree_lock() { exec {WORKTREE_LOCK_FD}>&-; wait "$WORKTREE_LOCK_PID" || die "worktree lock helper failed"; }
+release_launch_guards() { release_worktree_lock; release_lifecycle_lock; }
+
+managed_pipe_is_current() {  # Bash can recycle a dead coprocess's descriptor numbers.
+  [[ -n ${MANAGED_PID:-} && ${OC_MANAGED_SESSION_PID:-} == "$MANAGED_PID" &&
+     -n ${MANAGED_READ_FD:-} && ${OC_MANAGED_SESSION[0]:-} == "$MANAGED_READ_FD" &&
+     -n ${MANAGED_WRITE_FD:-} && ${OC_MANAGED_SESSION[1]:-} == "$MANAGED_WRITE_FD" ]]
+}
+
+close_managed_pipes() {
+  if managed_pipe_is_current; then
+    exec {MANAGED_WRITE_FD}>&- {MANAGED_READ_FD}<&-
+  fi
+  MANAGED_WRITE_FD= MANAGED_READ_FD=
+}
+
+wait_for_managed_exit() {
+  local pid=$MANAGED_PID
+  # A pidfd prevents escalation against another process if the numeric PID is reused.
+  if /usr/bin/python3 -I -c '
+import os, select, signal, sys
+pid, parent = map(int, sys.argv[1:3])
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+with os.fdopen(fd, "rb", closefd=True) as owner:
+    if select.select([owner], [], [], 0)[0]:
+        sys.exit(0)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as stat_file:
+            observed_parent = int(stat_file.read().rpartition(") ")[2].split()[1])
+    except FileNotFoundError:
+        # A normal exit can remove procfs state between opening the pidfd and reading stat.
+        sys.exit(0 if select.select([owner], [], [], 0)[0] else 1)
+    if observed_parent != parent:
+        sys.exit(1)
+    try:
+        # Allow the in-flight host command (up to 16s) and a fresh 25s cleanup window.
+        if select.select([owner], [], [], 45)[0]:
+            sys.exit(0)
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if select.select([owner], [], [], 2)[0]:
+            sys.exit(3)
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        sys.exit(3 if select.select([owner], [], [], 2)[0] else 1)
+    except ProcessLookupError:
+        sys.exit(3)
+' "$pid" "$$" >/dev/null; then
+    MANAGED_QUIESCENT=1
+  else
+    [[ $? == 3 ]] || return 1
+  fi
+  wait "$pid"
+} 2>/dev/null
+
+retire_managed_supervisor() {
+  local status=$? child_status=0
+  # A second signal cannot release the guards mid-cleanup. Children retain their defaults.
+  trap ':' INT TERM HUP PIPE
+  trap - EXIT
+  close_managed_pipes
+  if [[ -n ${MANAGED_PID:-} ]]; then wait_for_managed_exit || child_status=$?; fi
+  if [[ -n ${MANAGED_PHASE_ERROR:-} ]]; then
+    if (( MANAGED_QUIESCENT && child_status > 0 && child_status < 128 )); then
+      status=$child_status
+    else
+      printf '%s: %s\n' "${0##*/}" "$MANAGED_PHASE_ERROR" >&2
+    fi
+  fi
+  if [[ -n ${LAUNCH_TOKEN:-} ]] && (( !MANAGED_CREATED )); then
+    if (( !NEW_POD_CONFIRMED || !MANAGED_QUIESCENT || (PLACEMENT_SENT && !MANAGED_FAILED_SAFE) )) ||
+       ! rollback_fresh_managed_pod; then
+      local reported_id=unknown
+      if [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]]; then reported_id=$prepared_pod_id; fi
+      echo "Managed launch cleanup incomplete for '$POD' (pod $reported_id, launch $LAUNCH_TOKEN)." >&2
+    fi
+  fi
+  exit "$status"
+}
+
+expect_managed_phase() {
+  local expected=$1$'\n' timeout=$2 reply= suffix= extra= eof=0
+  if managed_pipe_is_current && LC_ALL=C IFS= read -r -d '' -n "${#expected}" -t "$timeout" \
+      -u "$MANAGED_READ_FD" reply; then
+    if [[ $1 == ADMITTED ]]; then
+      [[ $reply == "$expected" ]] && managed_response_idle && return 0
+    else
+      if [[ $reply == FAILED_S ]] && LC_ALL=C IFS= read -r -d '' -n 4 -t 1 \
+          -u "$MANAGED_READ_FD" suffix; then
+        reply+=$suffix
+      fi
+      LC_ALL=C IFS= read -r -d '' -n 1 -t 1 -u "$MANAGED_READ_FD" extra || eof=$?
+      if (( eof == 1 )); then
+        [[ $reply != "$expected" ]] || return 0
+        [[ $reply != $'FAILED_SAFE\n' ]] || MANAGED_FAILED_SAFE=1
+      fi
+    fi
+  fi
+  fail_managed_phase "managed provider session did not confirm $1"
+}
+
+fail_managed_phase() {
+  MANAGED_PHASE_ERROR=$1
+  exit 2
+}
+
+managed_response_idle() {
+  managed_pipe_is_current && ! IFS= read -r -t 0 -u "$MANAGED_READ_FD"
+}
+
+admit_managed_session() {
+  local helper intent workspace_mode=automatic terminal_in terminal_out
+  helper=$SCRIPT_DIR/oc-openai-session.py
+  verify_openai_helper "$helper"
+  [[ -z $CWD_ARG ]] || workspace_mode=explicit
+  intent=$(/usr/bin/python3 -I -c '
+import json, sys
+keys = ("instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "caller_cwd",
+        "lifecycle_dir", "sandbox", "worktree_repo", "worktree_branch")
+print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
+' "$ILABEL" "$CWD" "$PROVIDER" "$CLI_UI_MODE" "$workspace_mode" "$CALLER_PHYSICAL" \
+  "$STATE" "$SB" "$WT_REPO" "$WT_BRANCH")
+  MANAGED_CREATED=0 MANAGED_QUIESCENT=0 MANAGED_FAILED_SAFE=0 PLACEMENT_SENT=0 NEW_POD_CONFIRMED=0
+  MANAGED_PID= MANAGED_READ_FD= MANAGED_WRITE_FD= MANAGED_PHASE_ERROR= LAUNCH_TOKEN= prepared_pod_id=
+  trap retire_managed_supervisor EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'exit 141' PIPE
+  exec {terminal_in}<&0 {terminal_out}>&1
+  coproc OC_MANAGED_SESSION {
+    cd -- "$SCRIPT_DIR" || exit 2
+    exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
+      /usr/bin/python3 -IB "$helper" --admission \
+      3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
+  }
+  MANAGED_PID=$!
+  MANAGED_READ_FD=${OC_MANAGED_SESSION[0]}
+  MANAGED_WRITE_FD=${OC_MANAGED_SESSION[1]}
+  exec {terminal_in}<&- {terminal_out}>&-
+  managed_pipe_is_current || die "managed provider admission channel disappeared"
+  printf '%s\n' "$intent" >&"$MANAGED_WRITE_FD"
+  expect_managed_phase ADMITTED 300
+}
 
 # Host-owned metadata: directory and records are opened relative to a no-follow
 # directory fd, and never trusted if a symlink, hard link or unsafe mode is found.
@@ -1142,6 +1286,98 @@ load_pg_config() {
   PG_INIT=$(host_input postgres-path "$PG_INIT") || die "refusing unsafe host Postgres init directory"
 }
 
+# ---- failed managed launch rollback -------------------------------------------
+recovery_state() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
+  /usr/bin/python3 -I "$helper" "$@"
+}
+
+verify_launch_guards() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || return 1
+  /usr/bin/python3 -I "$helper" --verify-launch "$STATE" "$WT_DIR" "$ILABEL" "$$" \
+    "$LIFECYCLE_LOCK_PID" "$WORKTREE_LOCK_PID"
+}
+
+cleanup_host_command() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
+  if (( ${#H[@]} )); then
+    PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=1s 14s "$HOST_DISPATCH" \
+      /usr/bin/python3 -I "$helper" "$@" </dev/null
+  else
+    /usr/bin/python3 -I "$helper" "$@" </dev/null
+  fi
+}
+
+cleanup_probe() { cleanup_host_command probe "$@"; }
+cleanup_host_result() {
+  cleanup_host_command run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@"
+}
+
+fresh_pod_sidecars() {
+  local row
+  row=$(cleanup_probe pod "$prepared_pod_id") || return 1
+  /usr/bin/python3 -I -c '
+import json, re, sys
+
+raw, pod_id, pod_name, instance, token, chrome, postgres, dind = sys.argv[1:]
+def full_id(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+try:
+    pod = json.loads(raw)
+    labels = pod["Labels"]
+    infra, members = pod["InfraContainerID"], pod["Containers"]
+    if (pod["Id"] != pod_id or pod["Name"] != pod_name or not full_id(infra)
+            or labels["oc.sandbox"] != "1" or labels["oc.instance"] != instance
+            or labels["oc.launch"] != token or not isinstance(members, list)
+            or pod["NumContainers"] != len(members)):
+        sys.exit(1)
+    ids, names, owned = set(), set(), []
+    roles = {chrome: "chromium", postgres: "postgres", dind: "dind"}
+    for member in members:
+        cid, name = member["Id"], member["Name"]
+        if not full_id(cid) or not isinstance(name, str) or cid in ids or name in names:
+            sys.exit(1)
+        ids.add(cid)
+        names.add(name)
+        if cid != infra:
+            owned.append((cid, name, roles[name]))
+    if infra not in ids:
+        sys.exit(1)
+    for row in owned:
+        print(*row)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$row" "$prepared_pod_id" "$POD" "$ILABEL" "$LAUNCH_TOKEN" "$CHROME" "$PGC" "$DINDC"
+}
+
+rollback_fresh_managed_pod() {
+  local members cid name role metadata remaining result
+  [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || return 1
+  members=$(fresh_pod_sidecars) || return 1
+  while read -r cid name role; do
+    [[ -n $cid ]] || continue
+    metadata=$(cleanup_probe sidecar "$cid") || return 1
+    [[ $metadata == "$cid $prepared_pod_id $name 1 $ILABEL $LAUNCH_TOKEN $role" ]] || return 1
+  done <<<"$members"
+  while read -r cid name role; do
+    [[ -n $cid ]] || continue
+    verify_launch_guards || return 1
+    result=$(cleanup_host_result sidecar "$cid") && [[ $result == 'COMPLETE 0' ]] || return 1
+    remaining=$(cleanup_probe sidecar-list "$cid") || return 1
+    [[ $remaining == '[]' ]] || return 1
+  done <<<"$members"
+  members=$(fresh_pod_sidecars) && [[ -z $members ]] || return 1
+  # The guards exclude launcher adoption. Podman can remove stopped members even without force.
+  verify_launch_guards || return 1
+  result=$(cleanup_host_result pod "$prepared_pod_id") && [[ $result == 'COMPLETE 0' ]] || return 1
+  result=$(cleanup_host_result exists "$prepared_pod_id") && [[ $result == 'COMPLETE 1' ]] || return 1
+  recovery_state clear "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id"
+}
+
 # ---- teardown -----------------------------------------------------------------
 unit_env() {
   [[ $2 != *$'\n'* && $2 != *$'\r'* ]] || die "invalid line break in $1"
@@ -1219,20 +1455,6 @@ remove_pod() {
   pm pod exists "$1" || rc=$?
   (( rc == 1 ))
 }
-remove_instance_storage() {
-  local kind=$1 name=$2 rc=0
-  shift 2
-  pm "$kind" exists "$name" || rc=$?
-  case $rc in
-    1) return 0 ;;
-    0) ;;
-    *) return 1 ;;
-  esac
-  pm "$kind" rm "$@" "$name" >/dev/null || return 1
-  rc=0
-  pm "$kind" exists "$name" || rc=$?
-  (( rc == 1 ))
-}
 
 storage_instance() {  # expected oc.instance for a name the launcher creates
   local instance suffix
@@ -1305,6 +1527,20 @@ remove_global_volume() {
   metadata=$(inspect_volume_metadata -- "$target") || return 1
   [[ $metadata == "$target 1 \"$expected\"" ]] || return 1
   pm volume rm -- "$target" >/dev/null
+}
+
+remove_instance_volume() {
+  local target=$1 expected=$2 names name found=0
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    if [[ $name == "$target" ]]; then found=1; break; fi
+  done <<<"$names"
+  (( found )) || return 0
+  remove_global_volume "$target" "$expected" || return 1
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    [[ $name != "$target" ]] || return 1
+  done <<<"$names"
 }
 
 purge_global_volumes() {
@@ -1395,6 +1631,23 @@ remove_global_secret() {
   ownership=$(secret_ownership "$id" "$name") || return 1
   [[ $ownership == "1 \"$expected\"" ]] || return 1
   pm secret rm -- "$id" >/dev/null
+}
+
+remove_instance_secret() {
+  local target=$1 expected=$2 rows id name found_id="" found_name=""
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    if [[ $name == \""$target"\" ]]; then
+      found_id=$id found_name=$name
+      break
+    fi
+  done <<<"$rows"
+  [[ -n $found_id ]] || return 0
+  remove_global_secret "$found_id" "$found_name" "$expected" || return 1
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    [[ $id != "$found_id" && $name != "$found_name" ]] || return 1
+  done <<<"$rows"
 }
 
 purge_global_secrets() {
@@ -1517,17 +1770,22 @@ if (( DELETE )); then
   verify_bridge_stage
   bind_installation
   acquire_guard lifecycle exclusive
+  recovery_scope='*'
+  if (( INST_SET )); then recovery_scope=$ILABEL; fi
+  recovery_state check "$STATE" "$recovery_scope" ||
+    die "unresolved managed launch recovery in $STATE/worktrees; verify the recorded pod before teardown"
   if (( INST_SET )); then                                   # one instance only (also -i default)
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
     if (( ALL )); then
-      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDVOL $DINDRUN $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
+      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
         purge_failed=0
-        for v in "$CHROMEVOL" "$PGVOL" "$DINDVOL" "$DINDRUN" "$OPENAI_HOMEVOL"; do
-          remove_instance_storage volume "$v" -f || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
+        # Remove longer owned names first, so oc-dind-run is removed before oc-dind.
+        for v in "$CHROMEVOL" "$PGVOL" "$DINDRUN" "$DINDVOL" "$OPENAI_HOMEVOL"; do
+          remove_instance_volume "$v" "$ILABEL" || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
         done
         for s in "$PGSECRET" "$PGPASSSECRET" "$PGHBASECRET"; do
-          remove_instance_storage secret "$s" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
+          remove_instance_secret "$s" "$ILABEL" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
         done
         (( purge_failed == 0 )) || die "instance storage cleanup incomplete; worktree selection retained"
         worktree_state drop "$ILABEL" || die "could not clear the worktree selection for '$ILABEL'"
@@ -1636,6 +1894,8 @@ if [[ $CHROMIUM_MODE == wayland ]]; then
 fi
 "${H[@]}" test -x "$BC_BIN"   || echo "warning: $BC_BIN not found; 'bcompare' bridge will do nothing" >&2
 "${H[@]}" test -x "$CODE_BIN" || echo "warning: $CODE_BIN not found; 'code' bridge will do nothing" >&2
+
+if (( MANAGED_MODE && !NOLAUNCH )); then admit_managed_session; fi
 
 # ---- directories / config -----------------------------------------------------
 # Hold the shared lifecycle barrier through instance creation; teardown takes it exclusively.
@@ -1951,39 +2211,39 @@ if [[ -d $HOST_OHMYZSH ]]; then
      || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
      || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
     log "Preparing legacy host oh-my-zsh copy"
-    stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
-    chmod 00700 "$stage_wrap"
-    stage_omz="$stage_wrap/tree"
-    mkdir -m 0700 "$stage_omz"
-    cp -a "$HOST_OHMYZSH/." "$stage_omz/"
-    if ! omz_stage_paths_safe "$stage_omz" 0 0; then
-      rm -rf -- "$stage_wrap"
-      die "refusing linked or non-directory oh-my-zsh path in private stage"
-    fi
-    chmod 00700 "$stage_omz"
-    chmod -R go-w,a-s "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing broadened permissions on oh-my-zsh private stage"
-    fi
-    if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
-      mkdir -p "$stage_omz/custom/plugins"
-      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
-      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-        rm -rf -- "$stage_wrap"
-        die "refusing linked or broadened oh-my-zsh plugin path in private stage"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      mkdir -m 0700 "$stage_omz"
+      cp -a "$HOST_OHMYZSH/." "$stage_omz/"
+      if ! omz_stage_paths_safe "$stage_omz" 0 0; then
+        die "refusing linked or non-directory oh-my-zsh path in private stage"
       fi
-      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
-    fi
-    chmod 00700 "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
-    fi
-    find "$stage_omz" -name .git -prune -exec rm -rf {} +
-    rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
-    mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
-    rmdir -- "$stage_wrap"
+      chmod 00700 "$stage_omz"
+      chmod -R go-w,a-s "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing broadened permissions on oh-my-zsh private stage"
+      fi
+      if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
+        mkdir -p "$stage_omz/custom/plugins"
+        chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+        if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+          die "refusing linked or broadened oh-my-zsh plugin path in private stage"
+        fi
+        clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      fi
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
+      fi
+      find "$stage_omz" -name .git -prune -exec rm -rf {} +
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
     printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
   fi
 else
@@ -1995,25 +2255,27 @@ else
      || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
      || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
     log "Preparing pinned oh-my-zsh ($OHMYZSH_COMMIT)"
-    stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
-    chmod 00700 "$stage_wrap"
-    stage_omz="$stage_wrap/tree"
-    clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing linked or broadened oh-my-zsh path in pinned stage"
-    fi
-    mkdir -p "$stage_omz/custom/plugins"
-    chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
-    clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
-    chmod 00700 "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
-    fi
-    rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
-    mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
-    rmdir -- "$stage_wrap"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing linked or broadened oh-my-zsh path in pinned stage"
+      fi
+      mkdir -p "$stage_omz/custom/plugins"
+      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
+      fi
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
     printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
   fi
 fi
@@ -2214,6 +2476,8 @@ trusted_dir WT_DIR "$STATE/worktrees"
 [[ $WT_DIR == "$STATE/worktrees" ]] || die "refusing a symlinked worktree state directory"
 worktree_state create || die "unsafe worktree state directory"
 acquire_guard worktree exclusive
+recovery_state check "$STATE" "$ILABEL" ||
+  die "unresolved managed launch recovery for '$ILABEL' in $WT_DIR; verify the recorded pod before setup"
 # A recorded destination takes precedence on relaunch; it is host-owned, never agent metadata.
 record_rc=0
 record=$(worktree_state read "$ILABEL") || record_rc=$?
@@ -2254,7 +2518,7 @@ init_sandbox_tree "$CWD" "$WT_REPO" "$WT_BRANCH" \
 if [[ -n $WT_REPO ]]; then
   worktree_state write "$ILABEL" "$CWD" "$WT_REPO" "$WT_BRANCH" || die "could not safely record worktree for $ILABEL"
 fi
-release_worktree_lock
+# Keep this per-instance guard through pod setup and the disposition of launch.
 # New worktree/directory entries need the same label; this container can see only $SB.
 safe_run --cap-add=FOWNER --entrypoint python3 "$AGENT_IMG" \
   -I -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$CWD" \
@@ -2355,6 +2619,10 @@ postgres_container_metadata() {
 ensure_postgres() {
   local pg_metadata pg_state pg_cfg want_cfg sig legacy vsig init_hash ok=0 p init volume_rc=0
   local pgargs=() init_fields=()
+  local pod_target=${fresh_pod_target:-${POD:-}}
+  if [[ -n ${fresh_pod_target:-} ]]; then
+    pgargs+=("${fresh_sidecar_labels[@]}" --label oc.role=postgres)
+  fi
   local -a required_secrets=("$PGHBASECRET" "$PGPASSSECRET")
   init=$(host_input postgres-init "$PG_INIT") || die "could not inspect the host Postgres init directory"
   mapfile -t init_fields <<<"$init"
@@ -2420,7 +2688,7 @@ ensure_postgres() {
       # The password goes over stdin into a Podman secret and is mounted as a file: it never appears
       # in any argv, in the container's environment, or in 'podman inspect'.
       printf '%s' "$PG_PASSWORD" | create_pg_secret "$PGSECRET" || return 1
-      pm run -d --name "$PGC" --pod "$POD" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
+      pm run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
         --pids-limit=256 --memory=2g \
@@ -2497,7 +2765,11 @@ agent_pg_passfile() {
 }
 
 ensure_dind() {
-  local want="v1:$DIND_IMG" have state ok=0 pull=()
+  local want="v1:$DIND_IMG" have state ok=0 pull=() create_labels=()
+  local pod_target=${fresh_pod_target:-${POD:-}}
+  if [[ -n ${fresh_pod_target:-} ]]; then
+    create_labels=("${fresh_sidecar_labels[@]}" --label oc.role=dind)
+  fi
   (( REBUILD )) && pull=(--pull=newer)
   state=$(cstate "$DINDC")
   have=$(pm container inspect --format '{{index .Config.Labels "oc.dind"}}' "$DINDC" 2>/dev/null || true)
@@ -2510,7 +2782,7 @@ ensure_dind() {
     running) echo "docker-in-docker already running." ;;
     none)
       log "Starting docker-in-docker sidecar in pod '$POD' (image $DIND_IMG, storage $DINDVOL)"
-      pm run -d "${pull[@]}" --name "$DINDC" --pod "$POD" --label "oc.dind=$want" \
+      pm run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
         --user podman --device /dev/fuse --device /dev/net/tun --security-opt label=disable \
         --pids-limit=4096 --memory="$DIND_MEM" \
         -v "$DINDVOL":/home/podman/.local/share/containers -v "$DINDRUN":/run/dind:U -v "$SB":/sandbox:ro \
@@ -2640,20 +2912,48 @@ if [[ -n $recreate ]]; then
   log "Recreating pod '$POD' ($recreate)"
   pm pod rm -f "$POD" >/dev/null
 fi
+prepared_pod_id= fresh_pod_target= LAUNCH_TOKEN=
+NEW_POD_CONFIRMED=0
+fresh_sidecar_labels=()
 if ! pod_exists; then
   log "Creating pod '$POD'${PORTS[*]:+ (ports: $(ports_label))}"
   podargs=()
   for p in "${PORTS[@]}"; do podargs+=(-p "127.0.0.1:$p"); done
-  pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+  if (( MANAGED_MODE && !NOLAUNCH )) && [[ -z $recreate ]]; then
+    LAUNCH_TOKEN=$(/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    recovery_state intent "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" ||
+      die "could not durably record managed launch intent for '$POD'"
+    podargs+=(--label "oc.launch=$LAUNCH_TOKEN")
+    fresh_sidecar_labels=(--label "oc.launch=$LAUNCH_TOKEN" --label oc.sandbox=1 --label "oc.instance=$ILABEL")
+  fi
+  prepared_pod_id=$(pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
     --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
     --network pasta:--host-lo-to-ns-lo --sysctl net.ipv4.ip_unprivileged_port_start=0 \
-    "${podargs[@]}" >/dev/null
+    "${podargs[@]}")
+elif (( MANAGED_MODE && !NOLAUNCH )); then
+  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || die "could not verify prepared pod '$POD'"
+fi
+if (( MANAGED_MODE && !NOLAUNCH )); then
+  [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete pod ID"
+fi
+
+if [[ -n $LAUNCH_TOKEN ]]; then
+  initial_members=$(fresh_pod_sidecars) && [[ -z $initial_members ]] ||
+    die "could not verify the newly created pod '$POD'"
+  recovery_state bind "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" ||
+    die "could not durably record the new pod ID for '$POD'"
+  NEW_POD_CONFIRMED=1
+  fresh_pod_target=$prepared_pod_id
 fi
 
 # ---- Chromium ---------------------------------------------------------------------------------------
 want_id=$(pm image inspect --format '{{.Id}}' "$CHROME_IMG")
 have_id=$(pm container inspect --format '{{.Image}}' "$CHROME" 2>/dev/null || true)
 have_cfg=$(pm container inspect --format '{{index .Config.Labels "oc.cfg"}}' "$CHROME" 2>/dev/null || true)
+if (( MANAGED_MODE && !NOLAUNCH )) && [[ -n $have_id ]]; then
+  [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
+    die "Chromium does not belong to the prepared pod '$POD'"
+fi
 # Security keys: pass only FIDO hidraw nodes to desktop Chromium when enabled.
 display_args=()
 browser_mode=(--headless)
@@ -2693,6 +2993,11 @@ if [[ -z $have_id ]]; then
   log "Starting Chromium"
   # DAC_OVERRIDE: Chromium's crashpad handler aborts without it under --cap-drop=ALL.
   # label type oc_chromium.process: custom SELinux type (see policy dir) that may use the Wayland socket.
+  (
+    if [[ -n ${fresh_pod_target:-} ]]; then
+      POD=$fresh_pod_target
+      devargs+=("${fresh_sidecar_labels[@]}" --label oc.role=chromium)
+    fi
 # >>>chromium-run
   pm run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
     --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges \
@@ -2705,6 +3010,7 @@ if [[ -z $have_id ]]; then
       --no-first-run --no-default-browser-check --class="oc-$ILABEL" \
       --user-data-dir=/profile --remote-debugging-port=9222 "${starturl[@]}" >/dev/null
 # <<<chromium-run
+  )
 elif [[ $(cstate "$CHROME") != running ]]; then
   log "Starting existing Chromium container"
   pm start "$CHROME" >/dev/null
@@ -2739,7 +3045,7 @@ for p in "${PORTS[@]}"; do echo "Port: http://127.0.0.1:${p%%:*} on the host -> 
 prune_images
 
 if (( NOLAUNCH )); then
-  release_lifecycle_lock
+  release_launch_guards
   log "Setup complete for instance '$ILABEL' (-n: not launching OpenCode)."
   exit 0
 fi
@@ -2747,7 +3053,6 @@ fi
 # ---- launch OpenCode ------------------------------------------------------------------
 if (( MANAGED_MODE )); then
   if [[ $(cstate "$AGENT") == running ]] || any_relay_running "$POD"; then
-    release_lifecycle_lock
     die "OpenCode or provider relay is already running in instance '$ILABEL'; exit it first"
   fi
   ensure_volume "$OPENAI_HOMEVOL" "$ILABEL"
@@ -2761,35 +3066,48 @@ if (( MANAGED_MODE )); then
   if (( agent_pg )); then pg_secret_arg=$PGPASSSECRET pg_container_arg=$PGC; fi
   relay_image_id=$(pm image inspect --format '{{.Id}}' "$RELAY_IMG") || die "missing relay image '$RELAY_IMG'"
   agent_image_id=$(pm image inspect --format '{{.Id}}' "$AGENT_IMG") || die "missing agent image '$AGENT_IMG'"
-  session_helper=$SCRIPT_DIR/oc-openai-session.py
-  verify_openai_helper "$session_helper"
+  [[ $(pm pod inspect --format '{{.Id}}' "$POD") == "$prepared_pod_id" ]] ||
+    die "prepared pod '$POD' changed during setup"
+  [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
+    die "Chromium does not belong to the prepared pod '$POD'"
   session_spec=$(/usr/bin/python3 -I -c '
 import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",
         "provider_filter", "cli_ui_mode")
-print(json.dumps(dict(zip(keys, sys.argv[1:]))))
-' "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
+print(json.dumps({"spec": dict(zip(keys, sys.argv[4:], strict=True)), "pod_id": sys.argv[1],
+                  "lifecycle_pid": int(sys.argv[2]), "fresh_pod": sys.argv[3] == "1"}))
+' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" "$NEW_POD_CONFIRMED" \
+  "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
   "$LEVEL" "$SB" "$CWD" "$OPENAI_HOMEVOL" "$CHROME" "$pg_container_arg" "$pg_secret_arg" "$dind_container_arg" "$dind_run_arg" \
   "$PROVIDER" "$CLI_UI_MODE")
-  release_lifecycle_lock
-  cd -- "$SCRIPT_DIR"
-  log "Launching managed OpenCode (instance '$ILABEL') in /sandbox/$CWD"
-  exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
-    /usr/bin/python3 -IB "$session_helper" 3<<<"$session_spec"
+  managed_response_idle || fail_managed_phase "managed provider sent an unexpected preparation response"
+  PLACEMENT_SENT=1
+  printf '%s\n' "$session_spec" >&"$MANAGED_WRITE_FD"
+  expect_managed_phase CREATED 150
+  MANAGED_CREATED=1
+  if (( NEW_POD_CONFIRMED )) &&
+     ! recovery_state clear "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id"; then
+    echo "Could not retire the recovery receipt for '$POD' in $WT_DIR." >&2
+  fi
+  release_launch_guards
+  managed_status=0
+  wait "$MANAGED_PID" || managed_status=$?
+  MANAGED_PID=
+  exit "$managed_status"
 fi
 if any_relay_running "$POD"; then
-  release_lifecycle_lock
+  release_launch_guards
   die "Provider relay is running in instance '$ILABEL'; exit the active provider session first"
 fi
 if ! remove_stale_relays "$POD"; then
-  release_lifecycle_lock
+  release_launch_guards
   die "Could not verify or remove stopped provider relay in instance '$ILABEL'"
 fi
 if [[ $(cstate "$AGENT") == running ]]; then
   log "OpenCode is already running in instance '$ILABEL'; setup is up to date (acting like -n)."
   echo "Open a shell in it with:  ${0##*/}${INST:+ -i $INST} -x"
-  release_lifecycle_lock
+  release_launch_guards
   exit 0
 fi
 agent_pg=0
@@ -2816,6 +3134,6 @@ agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 
   "${envargs[@]}" \
   "$AGENT_IMG")
 [[ $agent_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete agent container ID"
-release_lifecycle_lock
+release_launch_guards
 log "Launching OpenCode (instance '$ILABEL') in /sandbox/$CWD"
 exec "${H[@]}" podman start -ai "$agent_id"

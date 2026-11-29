@@ -9,7 +9,7 @@ from threading import Event, Thread
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from oc_claude.fixture import (
     FixtureAuthority, Unavailable, probe_fixture, run_fixture_text,
@@ -382,6 +382,30 @@ class ClaudeFixtureTest(PortableScratchTest):
                     else:
                         leaf.chmod(0o700)
 
+    def test_rechecks_profile_identity_after_last_child_check(self):
+        binding = self.probe()
+        verify_directory = self.profile.verify_directory
+        current = True
+
+        def verify_identity():
+            if not current:
+                _fail("integrity_error")
+            verify_directory()
+
+        def child_check(count):
+            nonlocal current
+            if count == 2:
+                current = False
+
+        def configure(child):
+            child.on_quiet = child_check
+
+        self.launcher.configure = configure
+        with patch.object(self.profile, "verify_directory", side_effect=verify_identity):
+            self.assert_failure("integrity_error", lambda: self.turn(binding))
+        self.assertEqual(self.launcher.children[-1].writes, [])
+        self.assertTrue(self.launcher.children[-1].retirement_confirmed)
+
     def test_observed_expiry_cannot_rearm_authority_or_status(self):
         binding = self.probe()
         authority = FixtureAuthority(binding, "haiku", _PROMPT)
@@ -620,6 +644,81 @@ class ClaudeFixtureTest(PortableScratchTest):
 
 
 class ScratchRetirementTest(PortableScratchTest):
+    def test_record_custody_preserves_late_substitutions(self):
+        from fixtures.claude_kernel import DIR, _Cgroup, _identity
+
+        for leaf in ("record", "evidence"):
+            with self.subTest(leaf=leaf), tempfile.TemporaryDirectory(dir=self.portable_anchor) as root:
+                directory = Path(root)
+                unit = _Cgroup.__new__(_Cgroup)
+                unit.name = "occlaude-owned"
+                unit.evidence = b"original synthetic evidence"
+                record = directory / unit.name
+                record.mkdir(mode=0o700)
+                evidence = record / "recovery.json"
+                evidence.write_bytes(unit.evidence)
+                evidence.chmod(0o600)
+                with ExitStack() as descriptors:
+                    scratch_fd = os.open(directory, DIR)
+                    descriptors.callback(os.close, scratch_fd)
+                    unit.scratch = SimpleNamespace(fd=scratch_fd)
+                    unit.record_fd = os.open(record, DIR)
+                    descriptors.callback(os.close, unit.record_fd)
+                    unit.record_identity = _identity(os.fstat(unit.record_fd))
+                    unit.evidence_identity = _identity(evidence.stat())
+                    unit._verify_record()
+
+                    original = record if leaf == "record" else evidence
+                    held = original.with_name("held")
+                    original.rename(held)
+                    if leaf == "record":
+                        record.mkdir(mode=0o700)
+                    evidence.write_bytes(b"foreign evidence")
+                    evidence.chmod(0o600)
+                    with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+                        unit._remove_record()
+                    self.assertEqual(evidence.read_bytes(), b"foreign evidence")
+                    pinned = held / "recovery.json" if leaf == "record" else held
+                    self.assertEqual(pinned.read_bytes(), unit.evidence)
+                    evidence.unlink()
+                    if leaf == "record":
+                        record.rmdir()
+                    held.rename(original)
+
+                    unit._remove_record()
+                    self.assertFalse(record.exists())
+
+    def test_populated_scope_refuses_all_mutation_without_exclusive_custody(self):
+        from fixtures.claude_kernel import _Cgroup
+
+        unit = _Cgroup.__new__(_Cgroup)
+        unit.delegated = Path("/sys/fs/cgroup/fixture.scope")
+        unit.name = "occlaude-owned"
+        unit.parent = 42
+        unit.kill = 43
+        unit._closed = False
+        unit.receipt = object()
+        unit.scratch = SimpleNamespace(confirm_recovery=Mock())
+        process = SimpleNamespace(stdin=None, stdout=None, stderr=None, poll=Mock(side_effect=(None, 0)))
+        unsafe_mode = SimpleNamespace(st_mode=stat.S_IFDIR | 0o770)
+        with patch.object(unit, "_verify_recovery"), patch.object(unit, "_verify_parent"), \
+                patch.object(unit, "_verify_leaf"), patch.object(unit, "_close_files"), \
+                patch.object(unit, "empty", side_effect=(False, True)), \
+                patch.object(unit, "_remove_record") as record, \
+                patch.object(Path, "read_text", return_value="0::/fixture.scope\n"), \
+                patch("fixtures.claude_kernel.os.geteuid", return_value=1000), \
+                patch("fixtures.claude_kernel.os.fstat", return_value=unsafe_mode), \
+                patch("fixtures.claude_kernel.os.close"), \
+                patch("fixtures.claude_kernel.os.write", return_value=1) as write, \
+                patch("fixtures.claude_kernel.signal.pidfd_send_signal") as signal, \
+                patch("fixtures.claude_kernel.os.rmdir") as remove:
+            self.assertFalse(unit.retire(process, 44, 100))
+            write.assert_not_called()
+            signal.assert_not_called()
+            remove.assert_not_called()
+            record.assert_not_called()
+            unit.scratch.confirm_recovery.assert_not_called()
+
     def test_substituted_scratch_is_neither_read_nor_removed(self):
         with self.new_custody() as custody:
             scratch = self.enterContext(custody.pin_scratch())
@@ -711,7 +810,8 @@ class ScratchRetirementTest(PortableScratchTest):
             delegated = Path(delegation)
             with self.new_custody() as custody:
                 scratch = self.enterContext(custody.pin_scratch())
-            with patch("fixtures.claude_kernel.os.mkdir", side_effect=PermissionError(errno.EACCES, "fixture")):
+            with patch.object(_Cgroup, "_verify_exclusive_scope", autospec=True, side_effect=_Cgroup._verify_parent), \
+                    patch("fixtures.claude_kernel.os.mkdir", side_effect=PermissionError(errno.EACCES, "fixture")):
                 with self.assertRaises(PermissionError):
                     _Cgroup(delegated, scratch)
             self.assertEqual(list(delegated.iterdir()), [])
@@ -745,6 +845,8 @@ class ScratchRetirementTest(PortableScratchTest):
                     raise OSError(error, "fixture")
 
                 with patch.object(scratch, "expect_recovery", side_effect=reserve), \
+                        patch.object(_Cgroup, "_verify_exclusive_scope", autospec=True,
+                                     side_effect=_Cgroup._verify_parent), \
                         patch("fixtures.claude_kernel.os.mkdir", side_effect=refused_mkdir):
                     with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
                         _Cgroup(delegated, scratch)
@@ -817,6 +919,67 @@ class ScratchRetirementTest(PortableScratchTest):
             sentinel.unlink()
             held.rmdir()
             scratch.remove()
+
+
+class SupervisorRecoveryTest(unittest.TestCase):
+    def test_recovery_requires_exact_bound_supervisor_and_launch(self):
+        import select
+
+        from fixtures.claude_kernel import _Cgroup
+
+        unit = _Cgroup.__new__(_Cgroup)
+        unit.name = "occlaude-owned"
+        unit._closed = unit._supervisor_bound = False
+        unit._launch_observed = None
+        unit._supervisor = None
+        check = Mock()
+        retire = Mock(return_value=True)
+        with patch.object(unit, "_verify_recovery", check), patch.object(unit, "retire", retire), \
+                patch("fixtures.claude_kernel.os.pidfd_open", return_value=61) as open_pidfd, \
+                patch("fixtures.claude_kernel.os.dup", return_value=62), \
+                patch("fixtures.claude_kernel.os.fstat", return_value=SimpleNamespace(st_mode=stat.S_IFIFO)), \
+                patch("fixtures.claude_kernel.os.set_blocking") as set_blocking, \
+                patch("fixtures.claude_kernel.os.close") as close, \
+                patch("fixtures.claude_kernel.os.read") as read, \
+                patch("fixtures.claude_kernel.select.poll") as poll:
+            with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+                unit.recover(100)
+            with unit.supervised_by(101, 42):
+                with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+                    unit.recover(100)
+                read.return_value = b"R" + unit.name.encode("ascii")
+                unit.observe_supervisor_launch()
+                read.assert_called_with(62, 64)
+                poll.return_value.poll.return_value = []
+                with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+                    unit.recover(100)
+                check.assert_not_called()
+                retire.assert_not_called()
+
+                poll.return_value.poll.return_value = [(61, select.POLLIN)]
+                unit.recover(100)
+                open_pidfd.assert_called_once_with(101)
+                set_blocking.assert_called_once_with(62, False)
+                poll.return_value.register.assert_called_with(61, select.POLLIN)
+                check.assert_called_once_with()
+                retire.assert_called_once_with(None, None, 100)
+            self.assertEqual(close.call_args_list, [call(62), call(61)])
+
+    def test_bad_receipt_cannot_authorize_later_recovery(self):
+        from fixtures.claude_kernel import _Cgroup
+
+        unit = _Cgroup.__new__(_Cgroup)
+        unit.name = "occlaude-owned"
+        unit._closed = False
+        unit._launch_observed = None
+        unit._supervisor = 61, 62
+        with patch("fixtures.claude_kernel.os.read", return_value=b"unexpected receipt") as read:
+            for _ in range(2):
+                with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+                    unit.observe_supervisor_launch()
+            read.assert_called_once_with(62, 64)
+        with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+            unit.recover(100)
 
 
 class LinuxClaudeFixtureTest(unittest.TestCase):
@@ -1096,36 +1259,33 @@ class LinuxClaudeFixtureTest(unittest.TestCase):
         os.close(write_fd)
         pidfd = os.pidfd_open(supervisor)
         try:
-            poller = select.poll()
-            poller.register(read_fd, select.POLLIN | select.POLLHUP)
-            try:
-                self.assertTrue(poller.poll(2000))
-                notice = os.read(read_fd, 64)
-                self.assertEqual(notice, b"R" + unit.name.encode("ascii"))
-                # A ready child is not evidence of a dead supervisor.
-                deadline = time.monotonic() + 2
-                with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
-                    unit.recover(pidfd, notice, deadline)
-            finally:
-                poller.unregister(read_fd)
-                poller.register(pidfd, select.POLLIN)
-                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                self.assertTrue(poller.poll(2000))
-                _pid, status = os.waitpid(supervisor, os.WNOHANG)
-                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
-            self.assertEqual(os.read(read_fd, 1), b"")
-            deadline = time.monotonic() + 2
-            with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
-                unit.recover(pidfd, b"", deadline)
-            self._check_missing_or_substituted_recovery(launcher, unit, pidfd, notice)
-            unit.recover(pidfd, notice, time.monotonic() + 2)
-            self.assertEqual(launcher.scratch.recovery_names(), ())
-            self.assertFalse((launcher.delegated / unit.name).exists())
+            with unit.supervised_by(supervisor, read_fd):
+                poller = select.poll()
+                poller.register(read_fd, select.POLLIN | select.POLLHUP)
+                try:
+                    self.assertTrue(poller.poll(2000))
+                    unit.observe_supervisor_launch()
+                    # A ready child is not evidence of a dead supervisor.
+                    deadline = time.monotonic() + 2
+                    with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+                        unit.recover(deadline)
+                finally:
+                    poller.unregister(read_fd)
+                    poller.register(pidfd, select.POLLIN)
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    self.assertTrue(poller.poll(2000))
+                    _pid, status = os.waitpid(supervisor, os.WNOHANG)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                self.assertEqual(os.read(read_fd, 1), b"")
+                self._check_missing_or_substituted_recovery(launcher, unit)
+                unit.recover(time.monotonic() + 2)
+                self.assertEqual(launcher.scratch.recovery_names(), ())
+                self.assertFalse((launcher.delegated / unit.name).exists())
         finally:
             os.close(pidfd)
             os.close(read_fd)
 
-    def _check_missing_or_substituted_recovery(self, launcher, unit, pidfd, notice):
+    def _check_missing_or_substituted_recovery(self, launcher, unit):
         scratch = launcher.scratch
         record = unit.record
         evidence = record / "recovery.json"
@@ -1139,7 +1299,7 @@ class LinuxClaudeFixtureTest(unittest.TestCase):
                 scratch.remove()
             deadline = time.monotonic() + 2
             with self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
-                unit.recover(pidfd, notice, deadline)
+                unit.recover(deadline)
             self.assertEqual(sentinel.read_text(), "retain expected scratch")
             self.assertTrue((launcher.delegated / unit.name).is_dir())
 

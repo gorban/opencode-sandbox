@@ -42,9 +42,14 @@ open.
   clock rollback, and owner EOF triggers verified retirement. The separate
   supervisor-crash test holds recovery state until ownership and quiescence are
   proven. The [fixture tests](../../tests/test_claude_text_fixture.py) use synthetic
-  credentials and have no live provider traffic.
+  credentials and have no live provider traffic. Run the delegated test under an
+  exclusive, trusted nonroot test account. The native fixture cannot access the
+  cgroup filesystem. The test account owns all host-side cgroup mutations.
 - [ ] Qualify the project's exact live topology and registration placement before
   enabling subscription inference through that launcher.
+- [ ] Qualify the offline native text holder with a fake child before wiring the
+      ordinary Full and Mini managed launch. See the
+      [native text walkthrough](spikes/i4f/claude-native-text/WALKTHROUGH.md).
 
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) ·
 [Claude Code authentication and compliance](https://code.claude.com/docs/en/legal-and-compliance)

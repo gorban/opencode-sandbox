@@ -19,6 +19,44 @@ stalls while missing subtle failure loops. We need **unspoofable host-observed m
 **leading+trailing coalesced throttler**, **blind real-model verification** on both triggered and
 scheduled unalerted snapshots (`TP / FP / TN / FN`), and a **human-triggered calibration loop**.
 
+## Wave 1 / N2 boundary
+
+Added on 2026-11-28 for the [delivery order](prd_n.md#delivery-order). Nothing in this PRD is a
+Wave 1 deliverable. The supervisor (metrics, classifier route, throttler, blind check) is Wave 2,
+observe-only first. Bounded nudging on live routes, calibration and replay are Wave 3. The Wave 1
+minimal kernel and Human Inbox must build and pass without any piece below:
+
+- **`[supervision.*]` and decisions/blind caps are rejected in Wave 1.** For `mode = "statechart"`,
+  the compiler rejects every `[supervision.*]` table and every `max_decisions_*` /
+  `max_blind_check_*` limit ([prd_n1](prd_n1.md)). A Wave 1 `WorkflowRunLease` carries no
+  decisions or blind-check caps. Wave 1 runs on the synthetic route with turn limits only. So
+  neither open decision below (blind-check model tier, audit sampling) can reach a Wave 1 plan.
+- **No Wave 1 dependency on `trusted_metrics`, `/decisions/*`, the throttler, `metrics_rollups`,
+  `QuotaLedger` spend, or the `supervision_calibration_log`.** The Wave 1 `[Deterministic
+  Workflow]` card uses only metric ids the Wave 1 kernel itself produces.
+- **`WorkspaceProbe` is a shared Wave 1 primitive outside N2.** The hardened containerized
+  `safe_run` workspace probe (`--network=none`, timeout, pids and memory limits, `:ro` mount,
+  per-lane concurrency `1`, returns `HEAD`, tree OID and diff-stat) is needed by the Wave 1
+  `deterministic` stage and the [prd_n3](prd_n3.md) gate-post snapshot. It is specified there and in
+  [prd_n1](prd_n1.md), not here. This PRD owns only the **lazy scheduling policy** for
+  supervision probes (§1) and consumes the primitive.
+- **Shared module dependencies.** N2 reuses `oc_broker_http.py`, `ModelCatalog` and `QuotaLedger`
+  ([prd_m1](prd_m1.md)), the `oc_hub` / `oc_coord_contract.py` nudge path
+  ([prd_m2](prd_m2.md)), the `oc_daemon` registry ([prd_m3](prd_m3.md)), and the production
+  `oc_schema` / `oc_store` / `oc_plan` port ([prd_l](prd_l.md)). None of them is on `main` today
+  except as spikes; the maintainer selected root package `oc_workflow/` for PRD N on 2026-11-28,
+  while shared `prd_l`/`prd_m` module homes remain coordinated under
+  [prd_k](prd_k.md#later-runtime-layout).
+- **Wave 2 metered `observe_only` restart warning (decided 2026-11-28):** Under the maintainer's
+  least-surprise decision in [prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions), when
+  Wave 2 enables an operator-leased metered `observe_only` fleet supervisor that auto-resumes on
+  restart, enabling that feature/lease MUST prominently warn the operator that auto-resume can
+  start long-running LLM calls incurring cost (bounded by remaining spend caps and unexpired
+  `lease_expires_at`, subject to `.coord_degraded` halting first and Wave 2 Gate 1 review).
+- **Wave 1 interface reservations** (so Wave 2 needs no migration): the Wave 1
+  `human_inbox_items` schema carries a nullable `auto_resolve_guard` and a reserved host-internal
+  `source_kind` for supervisor escalations ([prd_n3](prd_n3.md)).
+
 ## Design specification
 
 ### 1. Host-authoritative metrics plane (`trusted_metrics` vs. `untrusted_claims`)
@@ -59,7 +97,7 @@ Maintain a hard namespace boundary inside `oc_daemon` and `$STATE/registry.sqlit
 `oc_daemon` and flush every `5–10s` into ring-bounded SQLite buckets (`1m` resolution for 24h,
 `5m` / `1h` rollups for 30d) to avoid SQLite WAL write amplification.
 
-### 2. Host-internal `/decisions/*` & blind-check broker (`"decisions-typed"` policy)
+### 2. Host-internal `/decisions/*` & blind-check broker (`"decisions-typed"` & `"blind-check-typed"` policies)
 
 Run a **dedicated host-internal `oc_daemon`-only supervision broker instance** reusing
 `oc_broker_http.py`'s security primitives (`HostVaultMemory`, `BrokerLease`, DNS-pinned IP
@@ -78,8 +116,13 @@ durable pre-flight spend reservations, [prd_m1](prd_m1.md)):
   - `decisions:openai-luna` — OpenAI Decisions API adapter (e.g., `gpt-6-luna`)
   - `decisions:gemini-decision-1` — Google Gemini Decisions API adapter (e.g., `gemini-decision-1`)
   - `decisions:local-rules-v1` — mandatory deterministic offline fixture for CI and air-gapped hosts
-- **Closed request construction (`"decisions-typed"`):**
-  - `model` must exist in host `ModelCatalog` with `capability == "decisions"`.
+- **Closed request construction (two closed body policies):** `"decisions-typed"` serves System-1
+  only. `"blind-check-typed"` serves the blind verifier only (below). The two are separate because
+  the blind check must emit a tool call, which `"decisions-typed"` forbids. Rubric provenance
+  applies to `"decisions-typed"` (the blind check uses the host-static prompt and compiled tool
+  schemas), while disclosure, canary-scan and spend rules in this list apply to both.
+  - `"decisions-typed"`: `model` must exist in host `ModelCatalog` with
+    `capability == "decisions"`.
   - **Rubric provenance & Tier-A outbound binding:** For **live** supervision, `rubric` and `choices`
     come strictly from immutable compiled `workflow_plan.lock.json` (never from untrusted sandbox
     text). For **human-triggered calibration replay** (`workflow_calibration_replay`), `-o` (or the
@@ -104,16 +147,28 @@ durable pre-flight spend reservations, [prd_m1](prd_m1.md)):
     `CalibrationReplayGrant`) that pins `(source, allowed_routes, permitted_uses = ["live" |
     "replay"])`; redaction, `OverlapCanaryScanner`, and disclosure enforcement run on the **exact
     final serialized payload** immediately before upstream transmission.
-  - Enforces zero-output-token single-pass evaluation (`noul` / `choice` / `score`), `store: false`,
-    and zero provider-side tools.
-  - Batches a **`noul("classifier_injection_suspected")`** self-defense canary into every call
-    (when excerpt disclosure is enabled).
+  - `"decisions-typed"` enforces zero-output-token single-pass evaluation (`noul` / `choice` /
+    `score`), `store: false`, and zero provider-side tools.
+  - **`"blind-check-typed"`** (Wave 2): the `model` or `model_profile` must exist in host
+    `ModelCatalog` with a tool-calling capability (a separate capability check from
+    `"decisions"`). The request carries exactly the 4 closed tool schemas of §4 and no others,
+    `tool_choice = required`, `parallel_tool_calls = false`, `store: false`, a small bounded
+    `max_output_tokens`, and no free-text output. The adapter accepts **exactly one** tool call and
+    nothing else. Zero calls, several calls, an unknown tool, free text or a schema violation is
+    malformed and is an abstention. Tool argument enums (`template_id`, `category`, `reason_code`)
+    come from the compiled plan, never from sandbox text. Late results re-verify as in §4.
+  - `"decisions-typed"` batches a **`noul("classifier_injection_suspected")`** self-defense canary
+    into every call (when excerpt disclosure is enabled).
   - Applies `prd_m1`'s durable pre-flight spend reservation (`QuotaLedger`) + durable first-write
     step record before transmission; a crash after possible transmission retains the reservation
     and marks the call **`uncertain`**.
 - **Fail-closed error vs. positive injection-canary handling:**
   - Any malformed payload, unknown enum label, timeout, or upstream HTTP error logs a degraded
-    metric and fails closed to `abstain_default` (falling back to Tier-0 deterministic backstops).
+    metric and counts as an **abstention**, which falls back to the Tier-0 deterministic backstops.
+    An abstention is recorded in its own bucket. It is **never** scored as `TN` and **never**
+    mapped to `"healthy_progress"`. In the current draft schema, `abstain_default` names only the
+    label treated as "no alert" (not a verdict the model gave), pending the Wave 2 Gate 1 split
+    into separate `healthy_choice` and abstention fields.
   - A **positive `classifier_injection_suspected` canary does NOT default to `"healthy_progress"`**
     (which would reward suppression attacks): instead, `oc_daemon` logs a high-severity security
     event, strips `sanitized_last_error_excerpt` and re-evaluates strictly on host-verified numeric
@@ -205,12 +260,20 @@ attacks:
     its own stratum and excluded from System-1 `TP/FP` metrics (unless System-1 also shadow-scores
     `S_now` without gating dispatch).
   - Before dispatching any nudge or Human Inbox escalation, `oc_daemon` runs a deterministic
-    **freshness guard** requiring **independent, host-verified, task-bound progress** since `S1`
-    (new commit SHA or tree OID / diff-hash delta via lazy `safe_run`, verified test/check exit
-    transition, host-observed broker/PR state transition, or verified workflow state advance) or an
-    active human `InputLease`. A worker-supplied `stream_event` or synthetic `turn_completed` frame
-    with **no corroborating host-verified progress** records transport activity only—it **never**
-    suppresses a verified action, resets an incident, or auto-resolves an escalation!
+    **freshness guard** that evaluates
+    `suppress_if(progress_since_snapshot OR InputLease)`. The action is **suppressed** only when
+    **independent, host-verified, task-bound progress** occurred since `S1` (new commit SHA or tree
+    OID / diff-hash delta via lazy `safe_run`, verified test/check exit transition, host-observed
+    broker/PR state transition, or verified workflow state advance), or an active human
+    `InputLease` exists. In the table above, "if freshness guard passes" means no such progress
+    and no lease: the action then executes. A worker-supplied `stream_event` or synthetic
+    `turn_completed` frame with **no corroborating host-verified progress** records transport
+    activity only—it **never** suppresses a verified action, resets an incident, or auto-resolves
+    an escalation!
+  - **Probe failure fails closed to visibility.** If the lazy `safe_run` probe times out or is
+    unavailable, the guard cannot prove progress, so the action is neither silently suppressed nor
+    silently executed as a nudge: it degrades to a deduplicated advisory Tier-B notice. The exact
+    cap and escalation class for gameable workspace progress are an open Gate 1 item below.
 - **Host-verified progress-hash reset (Trap T5):** Stall timers, per-incident nudge counts, and
   escalation auto-resolve reset **only** on independent host-verified task progress—never on agent
   chat text (`"Got it, continuing!"`) or uncorroborated `turn_completed` frames.
@@ -290,20 +353,40 @@ sample_stratum, inclusion_status)` metadata:
 
 ## Concrete checkboxes and open decisions
 
-- [ ] Implement in-memory host metrics aggregator + `metrics_rollups` SQLite ring buffer (`oc_broker_http`
-      `/llm/*` & `/mcp/*` tap, `oc_hub`, `QuotaLedger`, cgroup/SSH probes, `safe_run` diff velocity).
-- [ ] Add `"decisions-typed"` body policy and `/decisions/<provider>/v1/evaluate` (`gpt-6-luna`,
-      `gemini-decision-1`, offline `local-rules-v1`) to `oc_broker_http.py` with `QuotaLedger`
-      pre-flight reservations and injection canary support.
-- [ ] Implement per-lane leading+single-trailing coalesced throttler + fleet-wide outer cap +
-      sleep/wake gap detector + correlated-fault coalescer.
-- [ ] Implement stateless, 4-tool blind real-model verifier (metrics-only default + explicit opt-in
-      excerpt disclosure policy + final-payload `OverlapCanaryScanner`), independent host-verified
-      progress freshness guard, scheduled active-lane audits with stratum/inclusion-rate/cap-drop
-      accounting, `supervision_calibration_log`, and rubric-digest-bound
-      `CalibrationReplayGrant`-gated `workflow_calibration_replay` with per-record authorization.
-- [ ] Author `builtin/firstmate-supervisor.toml` and its `:ro` `orchestrator_skill`.
-- [ ] **(decision needed)** Dedicated model tier for the blind real-model health check (Trap T2):
+Wave tags follow the [delivery order](prd_n.md#delivery-order). Nothing here is Wave 1
+([boundary](#wave-1--n2-boundary)).
+
+Wave 2 (observe-only supervisor first):
+
+- [ ] **(Wave 2)** Implement in-memory host metrics aggregator + `metrics_rollups` SQLite ring buffer
+      (`oc_broker_http` `/llm/*` & `/mcp/*` tap, `oc_hub`, `QuotaLedger`, cgroup/SSH probes, and
+      the shared `WorkspaceProbe` diff velocity on the lazy schedule of §1).
+- [ ] **(Wave 2)** Add the `"decisions-typed"` body policy and
+      `/decisions/<provider>/v1/evaluate` (`gpt-6-luna`, `gemini-decision-1`, offline
+      `local-rules-v1`) to `oc_broker_http.py` with `QuotaLedger` pre-flight reservations and
+      injection canary support, on the host-internal supervision broker.
+- [ ] **(Wave 2)** Add the `"blind-check-typed"` closed body policy: `model` / `model_profile`
+      with a tool-calling capability check in `ModelCatalog`, exactly the 4 closed tool schemas,
+      `tool_choice = required`, `parallel_tool_calls = false`, exactly one tool call accepted,
+      no free text, argument enums from the compiled plan, `store: false`, bounded
+      `max_output_tokens`.
+- [ ] **(Wave 2)** Implement per-lane leading+single-trailing coalesced throttler + fleet-wide
+      outer cap + sleep/wake gap detector + correlated-fault coalescer.
+- [ ] **(Wave 2)** Implement the stateless, 4-tool blind real-model verifier (metrics-only
+      default + explicit opt-in excerpt disclosure policy + final-payload `OverlapCanaryScanner`),
+      the `suppress_if(progress_since_snapshot OR InputLease)` freshness guard, and scheduled
+      active-lane audits with stratum/inclusion-rate/cap-drop/abstention accounting (persisting
+      paired audit rows in `supervision_calibration_log` and rollup counters in `metrics_rollups`).
+- [ ] **(Wave 2)** Author `builtin/firstmate-supervisor.toml` (observe-only first) and its `:ro`
+      `orchestrator_skill`.
+
+Wave 3 (live nudging, calibration and replay):
+
+- [ ] **(Wave 3)** Bounded nudging on live routes through the `health_nudge_lane` tool.
+- [ ] **(Wave 3)** Calibration drift alerts, `calibration_examples_query`, and the
+      rubric-digest-bound `CalibrationReplayGrant`-gated `workflow_calibration_replay` with
+      per-record authorization.
+- [ ] **(decision needed, settle before Wave 2)** Dedicated model tier for the blind real-model health check (Trap T2):
   - **Option A (Recommended):** Allow `workflow@1` (`[supervision.blind_check].model_profile`) to
     pin a dedicated lightweight reasoning model/profile in `ModelCatalog` (e.g., fast Sonnet /
     Codex-mini tier), separate from the heavy `-o` orchestrator model, while reserving full `-o`
@@ -317,7 +400,7 @@ sample_stratum, inclusion_status)` metadata:
     - *Cons:* Higher token/quota burn on scheduled unalerted audits, forcing sparser audit intervals
       and slower `FN` detection.
     - *Effort:* ~0 days extra.
-- [ ] **(decision needed)** Scheduled unalerted audit sampling strategy (Trap T11):
+- [ ] **(decision needed, settle before Wave 2)** Scheduled unalerted audit sampling strategy (Trap T11):
   - **Option A (Recommended):** Periodic active-lane audit (`scheduled_audit_interval_s = 900`,
     uniform across active lanes for uniform-stratum reference-verdict `FN` estimation with actual
     inclusion-rate, cap-drop, and abstention accounting) plus optional tagged `near_threshold`
@@ -331,3 +414,51 @@ sample_stratum, inclusion_status)` metadata:
     - *Pros:* Simplest possible math and implementation.
     - *Cons:* Takes longer to collect borderline `FN` calibration examples.
     - *Effort:* ~0.25 days.
+
+### Wave 2 Gate 1 follow-ups
+
+Raised by the N0 reciprocal review on 2026-11-28. Each is settled in the Wave 2 Gate 1 walkthrough
+before the supervisor is built. None blocks Wave 1.
+
+- [ ] **Spoofable workspace progress.** A looping agent can fake workspace-derived deltas with
+      trivial commits or diff churn, which would suppress supervision (Trap T5). Any
+      workspace-derived delta is agent-controlled: workspace progress may at most defer nudges up
+      to a per-incident cap before forced escalation (and settle the escalation class when the cap
+      trips), while suppressing `health_escalate_human` or [prd_n3](prd_n3.md) auto-resolve
+      requires host-run test transitions or broker/PR/workflow transitions.
+- [ ] **Compiled `choice_class` map.** `[supervision.system1]` needs a closed, digest-pinned map
+      from each System-1 label to an action class (`none` / `check` / `escalate`), and a map from
+      each blind tool to a class, so `TP` / `FP` / `class_mismatch` scoring is defined. Separate
+      the `healthy_choice` label from `abstain_default`, so abstention is never scored as healthy.
+      The spike currently treats any label other than `abstain_default` as an alert.
+- [ ] **`observe_only` tool scope and blind-check advisory fallback.** State which of the 4 tools
+      each `autonomy` value enables: `observe_only` allows `health_record_ok` and an advisory
+      Tier-B `health_escalate_human` only, `nudge_bounded` adds `health_nudge_lane`, and
+      `orchestrator_signal` adds `health_wake_orchestrator`. An `observe_only` supervisor that
+      spends on System-1 or the blind check needs an operator Tier-A lease and is never
+      auto-admitted ([prd_n1](prd_n1.md)). When a nudge or wake is not allowed, the blind check
+      falls back to an advisory Tier-B notice.
+- [ ] **Tier-0 stall rules and the System-1 invocation gate.** Define the model-free ruleset the
+      Tier-0 backstop applies (for example `stall_seconds > hard_stall_s` or
+      `consecutive_errors >= k` raises a deduplicated Tier-B advisory), so coverage survives an
+      abstention or exhausted decisions/blind spend. Define when a tick invokes System-1 (only on
+      an ambiguous Tier-0 signal, not on every tick), bounded by `max_decisions_calls_per_hour`.
+- [ ] **Audit ceiling against reverse starvation.** A cadence of `scheduled_audit_interval_s`
+      across N active lanes needs `N * 3600 / interval` audits an hour, which exceeds
+      `fleet_audit_checks_per_hour` once N is large, so the "uniform" stratum stops being uniform.
+      Either sample uniformly over (lane, time) within the floor, or widen the interval to
+      `max(interval, N * 3600 / floor)`, and cap audits so they cannot starve triggered checks
+      either. Record the actual inclusion rate in both cases.
+- [ ] **Tier-A display of System-1 parameters.** The Approval Inbox shows `decision_type`,
+      `abstain_default`, the `choice_class` map and the canary setting alongside the outbound
+      rubric and choices, and `candidate_rubric_digest` (or `candidate_spec_digest` with both
+      verified at replay) covers them, together with the framing template and
+      `max_output_tokens`.
+- [ ] **`survives_restart` semantics.** The supervisor example in [prd_n1](prd_n1.md) sets
+      `survives_restart = true`. Under the restart decision, every run that is not `$0`
+      effect-allowlisted `observe_only` pauses until an operator approval. State what the flag
+      means, or remove it.
+- [ ] **Schema naming.** Pick one location for the disclosure policy (the scalar
+      `[supervision.system1].excerpt_disclosure` or the `[supervision.excerpt_disclosure]` table),
+      and define the route-id grammar shared by `allowed_routes` and `model_profile`. State whether
+      the injection canary is sent when `excerpt_disclosure = "none"`.

@@ -1,6 +1,6 @@
 """Linux-only subprocess backend for the explicitly scheduled Claude fixture."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
 import fcntl
@@ -18,7 +18,7 @@ from threading import Event, Lock
 import time
 
 from oc_claude.fixture import RETIRE_SECONDS
-from oc_claude.fixture_custody import _open_private_dir, _same_private_dir
+from oc_claude.fixture_custody import _open_private_dir, _rename_without_replacing, _same_private_dir
 from oc_claude.fixture_protocol import FRAME_LIMIT, STDERR_LIMIT, STDOUT_LIMIT, FixtureError, require
 
 
@@ -304,12 +304,15 @@ class _Cgroup:
         self._unit_may_exist = self._record_may_exist = False
         self._claimed = False
         self._closed = False
+        self._supervisor_bound = False
+        self._supervisor = None
+        self._launch_observed = None
         try:
             self.receipt = scratch.expect_recovery(self.name)
             parent_info = os.fstat(self.parent)
             require(parent_info.st_uid == os.geteuid())
             self.parent_identity = _identity(parent_info)
-            self._verify_parent()
+            self._verify_exclusive_scope()
             self._unit_may_exist = True
             try:
                 os.mkdir(self.name, mode=0o700, dir_fd=self.parent)
@@ -377,7 +380,7 @@ class _Cgroup:
         # Only the constructor uses this path. A claimed unit needs the normal
         # child retirement proof, even if the gated executable never started.
         require(not self._claimed)
-        self._verify_parent()
+        self._verify_exclusive_scope()
         self.scratch.require_reachable()
         if self._unit_may_exist:
             require(self.events is not None)
@@ -397,7 +400,7 @@ class _Cgroup:
         if self._record_may_exist:
             self._verify_record()
             self._remove_record()
-        self._verify_parent()
+        self._verify_exclusive_scope()
         self.scratch.require_reachable()
         self._require_absent(self.parent)
         self._require_absent(self.scratch.fd)
@@ -405,7 +408,10 @@ class _Cgroup:
 
     def _verify_record(self):
         require(_same_private_dir(self.name, self.scratch.fd, self.record_identity))
-        record = os.open("recovery.json", os.O_RDONLY | FILE, dir_fd=self.record_fd)
+        self._verify_evidence("recovery.json", self.record_fd)
+
+    def _verify_evidence(self, name, directory):
+        record = os.open(name, os.O_RDONLY | FILE, dir_fd=directory)
         try:
             info = os.fstat(record)
             require(_identity(info) == self.evidence_identity and info.st_uid == os.geteuid()
@@ -421,24 +427,70 @@ class _Cgroup:
         self._verify_record()
 
     def _remove_record(self):
-        os.unlink("recovery.json", dir_fd=self.record_fd)
-        require(_same_private_dir(self.name, self.scratch.fd, self.record_identity))
-        os.rmdir(self.name, dir_fd=self.scratch.fd)
+        name = ".oc-claude-record-" + secrets.token_hex(16)
+        os.mkdir(name, mode=0o700, dir_fd=self.scratch.fd)
+        quarantine, _identity = _open_private_dir(name, self.scratch.fd)
+        try:
+            _rename_without_replacing(self.name, self.scratch.fd, "record", quarantine)
+            try:
+                require(_same_private_dir("record", quarantine, self.record_identity))
+                _rename_without_replacing("recovery.json", self.record_fd, "evidence", quarantine)
+                try:
+                    self._verify_evidence("evidence", quarantine)
+                    os.rmdir("record", dir_fd=quarantine)
+                except (OSError, FixtureError):
+                    _rename_without_replacing("evidence", quarantine, "recovery.json", self.record_fd)
+                    raise
+            except (OSError, FixtureError):
+                _rename_without_replacing("record", quarantine, self.name, self.scratch.fd)
+                raise
+            os.unlink("evidence", dir_fd=quarantine)
+        finally:
+            # The scratch owner's cleanup removes the empty private quarantine.
+            os.close(quarantine)
 
     def claim(self, delegated, scratch):
         require(not self._closed and not self._claimed and self.delegated == delegated and self.scratch is scratch)
+        self._verify_exclusive_scope()
         self._verify_recovery()
         self._claimed = True
 
-    def recover(self, supervisor_pidfd, launch_receipt, deadline):
-        # The receipt comes over the private supervisor pipe after child attachment.
-        # Process exit alone cannot prove what happened to a launch in progress.
+    @contextmanager
+    def supervised_by(self, pid, receipt_fd):
+        # Bind the controller's fork result and its private launch pipe once.
+        require(not self._supervisor_bound and not self._closed)
+        self._supervisor_bound = True
+        with ExitStack() as descriptors:
+            supervisor = os.pidfd_open(pid)
+            descriptors.callback(os.close, supervisor)
+            receipt = os.dup(receipt_fd)
+            descriptors.callback(os.close, receipt)
+            require(stat.S_ISFIFO(os.fstat(receipt).st_mode))
+            os.set_blocking(receipt, False)
+            self._supervisor = supervisor, receipt
+            try:
+                yield
+            finally:
+                self._supervisor = None
+
+    def observe_supervisor_launch(self):
+        require(self._supervisor is not None and self._launch_observed is None)
+        self._launch_observed = False
+        _, receipt = self._supervisor
         try:
+            require(os.read(receipt, 64) == b"R" + self.name.encode("ascii"))
+        except OSError:
+            raise FixtureError("integrity_error") from None
+        self._launch_observed = True
+
+    def recover(self, deadline):
+        # Exit and the launch receipt must come from the same bound supervisor.
+        try:
+            require(self._supervisor is not None and self._launch_observed and not self._closed)
+            pidfd, _ = self._supervisor
             supervisor = select.poll()
-            supervisor.register(supervisor_pidfd, select.POLLIN)
-            require(launch_receipt == b"R" + self.name.encode("ascii"))
+            supervisor.register(pidfd, select.POLLIN)
             require(any(mask & select.POLLIN for _fd, mask in supervisor.poll(0)))
-            require(not self._closed)
             self._verify_recovery()
         except (OSError, FixtureError):
             raise FixtureError("retirement_unverified") from None
@@ -454,6 +506,8 @@ class _Cgroup:
         return fd
 
     def attach(self, pid):
+        self._verify_leaf()
+        self._verify_exclusive_scope()
         value = str(pid).encode("ascii")
         require(os.write(self.procs, value) == len(value))
         require(os.pread(self.procs, 4096, 0).splitlines() == [value])
@@ -474,8 +528,19 @@ class _Cgroup:
         if self.root is not None:
             require(_identity(os.fstat(self.root)) == self.identity)
 
+    def _verify_exclusive_scope(self):
+        self._verify_parent()
+        # The delegated scope belongs to the trusted test user. The native
+        # process has no cgroup mount and the supervisor must exit before recovery.
+        base = Path("/sys/fs/cgroup")
+        require(self.delegated.is_relative_to(base))
+        scope = self.delegated.relative_to(base)
+        require(Path("/proc/self/cgroup").read_text().splitlines() == ["0::/" + str(scope)])
+        require(os.geteuid() != 0 and not os.fstat(self.parent).st_mode & 0o022)
+
     def _remove_leaf(self):
         self._verify_leaf()
+        self._verify_exclusive_scope()
         os.rmdir(self.name, dir_fd=self.parent)
 
     def retire(self, process, pidfd, deadline):
@@ -487,10 +552,14 @@ class _Cgroup:
             for stream in (() if process is None else (process.stdin, process.stdout, process.stderr)):
                 if stream is not None:
                     stream.close()
+            self._verify_exclusive_scope()
             if not self.empty():
+                self._verify_leaf()
+                self._verify_exclusive_scope()
                 require(os.write(self.kill, b"1") == 1)
             if pidfd is not None and process.poll() is None:
                 # Also covers a pre-attachment failure when the closed start gate is all the child received.
+                self._verify_exclusive_scope()
                 try:
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 except ProcessLookupError:

@@ -208,6 +208,7 @@ def run_fixture_text(binding, model, text, launcher, authority, cancel):
             child.verify_quiet()
             _check(cancel, now, deadline)
             authority.try_claim(binding, model, text)
+            binding.profile.verify_directory()
             _check(cancel, now, deadline)
             _require_binding(binding)
             mark_attempted()
