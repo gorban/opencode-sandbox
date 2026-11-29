@@ -53,6 +53,12 @@ The readiness-only check and production launch commands retain their existing sc
   The peer counted one prompt, replay was refused, and cleanup was verified. Offline controls
   observed zero prompts when revocation won before admission and zero answer bytes when
   the peer emitted early text or a callback.
+- [x] Qualify the finite, private fake ACP subprocess and request client
+  (`codex/google-acp-offline`, reviewed tree `6a6e25f8`). Sixteen focused cases include a
+  challenge-bound prompt, strict frame and deadline checks, a failed setup that never starts
+  the child, and verified namespace retirement. Real Podman security passed 460 checks.
+  The [Gate 1 design](https://github.com/gorban/opencode-sandbox/pull/134) and this fixture
+  provide no live profile, public provider route, or subscription inference authority.
 - [ ] Qualify the pinned `agy` binary, rootless private provider home and keyring, bounded ACP
   channel, and separately scoped enrollment and execution egress. Verify the provider cannot
   access ordinary workstation credentials. Verify that the worker and relay get only the approved
