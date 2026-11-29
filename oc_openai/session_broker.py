@@ -36,6 +36,7 @@ from oc_providers.config import (
     _account_home,
     _check_dir_stat,
     _inside_sandbox,
+    default_config_dir,
     load_provider_config,
 )
 from oc_providers.contracts import (
@@ -1531,13 +1532,48 @@ def _normalize_lock_root(state_dir: Path) -> Path:
     return Path("/", *parts)
 
 
-def _open_lock_parent_fd(state_dir: Path) -> int:
+_SESSION_LOCK_DIRNAME = "session-locks"
+
+
+def _default_session_lock_dir() -> Path:
+    """Resolve the provider-neutral host-private session lock root (~/.config/oc-sandbox/session-locks)."""
+    try:
+        cfg_dir = default_config_dir()
+    except ProviderConfigError as exc:
+        raise RouteUnavailable(Reason.PROOF_FAILED) from exc
+    return cfg_dir / _SESSION_LOCK_DIRNAME
+
+
+def _creatable_lock_ancestors(target: Path, home: Path) -> frozenset[Path]:
+    default_root = _normalize_lock_root(home / ".config" / "oc-sandbox" / _SESSION_LOCK_DIRNAME)
+    if target != default_root:
+        return frozenset()
+    return frozenset({default_root.parent.parent, default_root.parent, default_root})
+
+
+def _open_or_create_lock_component(dir_fd: int, part: str, *, allow_create: bool) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(part, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not allow_create:
+            raise
+        try:
+            os.mkdir(part, 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+        return os.open(part, flags, dir_fd=dir_fd)
+
+
+def _open_lock_parent_fd(state_dir: Path, *, create_default: bool = False) -> int:
     target = _normalize_lock_root(state_dir)
     uid = os.geteuid()
     try:
-        sandbox = _account_home() / "opencode-sandbox"
+        home = _normalize_lock_root(_account_home())
+        sandbox = home / "opencode-sandbox"
     except ProviderConfigError as exc:
         raise RuntimeError(f"Untrusted account home for session lock: {exc}") from None
+    creatable = _creatable_lock_ancestors(target, home) if create_default else frozenset()
     parts = [part for part in target.parts[1:] if part]
     dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     current = Path("/")
@@ -1547,15 +1583,16 @@ def _open_lock_parent_fd(state_dir: Path) -> int:
             is_last = index == len(parts) - 1
             if _inside_sandbox(current, sandbox, check_contains=is_last):
                 raise RuntimeError("Session lock directory overlaps agent sandbox")
-            next_fd = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd,
-            )
+            next_fd = _open_or_create_lock_component(dir_fd, part, allow_create=(current in creatable))
             os.close(dir_fd)
             dir_fd = next_fd
             try:
-                _check_dir_stat(os.fstat(dir_fd), current=current, is_target=is_last, uid=uid)
+                info = os.fstat(dir_fd)
+                _check_dir_stat(info, current=current, is_target=is_last, uid=uid)
             except ProviderConfigError:
                 raise RuntimeError(_ERR_UNTRUSTED_LOCK) from None
+            if is_last and (info.st_mode & 0o077):
+                raise RuntimeError(_ERR_UNTRUSTED_LOCK)
         return dir_fd
     except BaseException:
         os.close(dir_fd)
@@ -1634,11 +1671,11 @@ def _remove_filtered_container(container_id: str, selector: tuple[str, ...], *, 
 
 
 def _open_instance_lock(state_dir: Path, instance: str):
-    """Acquire an exclusive per-instance launch lock under the private OpenAI state dir."""
+    """Acquire an exclusive per-instance launch lock under a host-private lock root."""
     if type(instance) is not str or not _INSTANCE_NAME.fullmatch(instance):
         raise RuntimeError("Malformed instance name for session lock")
     uid = os.geteuid()
-    parent_fd = _open_lock_parent_fd(state_dir)
+    parent_fd = _open_lock_parent_fd(state_dir, create_default=True)
     try:
         try:
             os.mkdir("sessions", 0o700, dir_fd=parent_fd)
@@ -3591,13 +3628,14 @@ def _resolve_adapters_and_lock_dir(
     proof_options: ProofSessionOptions | None,
 ) -> tuple[dict, Path]:
     proof_gate = proof_options.proof_gate if proof_options is not None else None
+    resolved_lock = lock_dir if lock_dir is not None else _default_session_lock_dir()
     if adapters is None:
         backend = make_backend()
         return (
             default_session_adapters(backend_factory=lambda: backend, proof_gate=proof_gate),
-            lock_dir or backend._state,
+            resolved_lock,
         )
-    return adapters, (lock_dir if lock_dir is not None else make_backend()._state)
+    return adapters, resolved_lock
 
 
 def _qualify_session(terminal: StreamTerminal) -> int:

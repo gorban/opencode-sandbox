@@ -1271,8 +1271,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
 
         # 3. Hardlinked lock file (st_nlink > 1) MUST be refused.
         hl_dir = self.root / "hardlink_root"
+        hl_dir.mkdir(mode=0o700)
         hl_sess = hl_dir / "sessions"
-        hl_sess.mkdir(parents=True, mode=0o700)
+        hl_sess.mkdir(mode=0o700)
         lock_file = hl_sess / "work.lock"
         lock_file.write_bytes(b"")
         lock_file.chmod(0o600)
@@ -5171,6 +5172,138 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 session_broker._start_session_agent(spec, plan, cfg_path, coord, None)
         self.assertIsNotNone(coord._cleanup_error)
         self.assertIn("unverified", str(coord._cleanup_error))
+
+    def test_google_only_public_launch_creates_private_lock_root_without_openai_state(self):
+        # Gate 4 regression: a Google-only launch with no OpenAI enrollment must create and verify
+        # a host-private provider-neutral session lock root (~/.config/oc-sandbox/session-locks)
+        # before any job/relay dispatch, while refusing symlinks, broad permissions, and sandbox overlap.
+        import pwd
+        from types import SimpleNamespace
+        from oc_providers import config as cfg_mod
+
+        scratch_home = self.root / "google_only_home"
+        scratch_home.mkdir(mode=0o700)
+        cfg_dir = scratch_home / ".config" / "oc-sandbox"
+        cfg_dir.mkdir(parents=True, mode=0o755)
+        toml_path = cfg_dir / "providers.toml"
+        toml_path.write_text(
+            "[providers.google.personal]\n"
+            "enabled = true\n"
+            'auth_mode = "subscription"\n',
+            encoding="utf-8",
+        )
+        toml_path.chmod(0o600)
+        self.assertFalse((cfg_dir / "openai").exists())
+
+        gg_spec = ProviderInstanceSpec("google", "personal", True, "subscription")
+        gg_preflight = InstancePreflight(
+            spec=gg_spec,
+            readiness=ReadinessState.READY,
+            models=(SYNTHETIC_MODEL,),
+            route_policy="synthetic google test",
+        )
+
+        class _GoogleOnlyAdapter:
+            kind = "google"
+
+            def is_qualified(self, auth_mode: str, placement: str) -> bool:
+                return auth_mode == "subscription" and placement == "sandbox"
+
+            def active_label(self) -> str | None:
+                return "personal"
+
+            def selection_state(self) -> PersistedSelection:
+                return PersistedSelection(SelectionState.SELECTED, "personal")
+
+            def discover_instances(self) -> tuple[ProviderInstanceSpec, ...]:
+                return (gg_spec,)
+
+            def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
+                return gg_preflight
+
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                return {}
+
+            def open_slot(self, *args, **kwargs):
+                raise AssertionError("open_slot must not run in mocked multi-slot dispatch")
+
+        class _AttendedYesTerminal:
+            def __init__(self):
+                self.out: list[str] = []
+                self.err: list[str] = []
+
+            def attended(self) -> bool:
+                return True
+
+            def write(self, message: str) -> None:
+                self.out.append(message)
+
+            def error(self, message: str) -> None:
+                self.err.append(message)
+
+            def confirm(self, prompt: str) -> bool:
+                self.out.append(prompt)
+                return True
+
+        dispatched_lock_state: list[tuple[bool, int]] = []
+        expected_lock_root = cfg_dir / "session-locks"
+        expected_lock_file = expected_lock_root / "sessions" / "default.lock"
+
+        def fake_multi_slot(*_args, **_kwargs) -> int:
+            lock_mode = stat.S_IMODE(expected_lock_root.lstat().st_mode)
+            dispatched_lock_state.append((expected_lock_file.is_file(), lock_mode))
+            return 0
+
+        fake_pw = SimpleNamespace(pw_dir=str(scratch_home), pw_uid=os.geteuid())
+        term = _AttendedYesTerminal()
+        spec = _make_launch_spec(instance="default")
+        with (
+            patch.dict(os.environ, {"HOME": str(scratch_home)}, clear=False),
+            patch.object(pwd, "getpwuid", return_value=fake_pw),
+            patch.object(session_broker, "check_devbox"),
+            patch.object(session_broker, "check_host"),
+            patch.object(session_broker, "_run_multi_slot_session", side_effect=fake_multi_slot),
+        ):
+            rc = run_interactive_session(
+                spec,
+                term,
+                config_dir=None,
+                adapters={"google": _GoogleOnlyAdapter()},
+                lock_dir=None,
+            )
+            self.assertEqual(rc, 0, f"stderr={term.err}")
+            self.assertEqual(dispatched_lock_state, [(True, 0o700)])
+            self.assertFalse((cfg_dir / "openai").exists(), "Google-only launch must not create openai state dir")
+            self.assertEqual(stat.S_IMODE(expected_lock_root.lstat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((expected_lock_root / "sessions").lstat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(expected_lock_file.lstat().st_mode), 0o600)
+
+            # Broad permissions on the lock root must be refused.
+            expected_lock_root.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, "Untrusted session lock directory"):
+                _open_instance_lock(expected_lock_root, "default")
+            expected_lock_root.chmod(0o700)
+
+            # Symlinked lock root must be refused via O_NOFOLLOW.
+            shutil.rmtree(expected_lock_root)
+            sym_target = self.root / "sym_lock_target"
+            sym_target.mkdir(mode=0o700)
+            expected_lock_root.symlink_to(sym_target)
+            with self.assertRaises((OSError, RuntimeError)):
+                _open_instance_lock(expected_lock_root, "default")
+            expected_lock_root.unlink()
+
+            # Arbitrary missing non-default path must not be silently created.
+            non_default_missing = self.root / "must_not_autocreate"
+            with self.assertRaises(FileNotFoundError):
+                _open_instance_lock(non_default_missing, "default")
+            self.assertFalse(non_default_missing.exists())
+
+            # Sandbox overlap must still be refused without creating anything.
+            sb_overlap = cfg_mod._account_home() / "opencode-sandbox" / "session-locks"
+            with self.assertRaisesRegex(RuntimeError, "overlaps agent sandbox"):
+                _open_instance_lock(sb_overlap, "default")
+            self.assertFalse(sb_overlap.exists())
 
 
 def _synthetic_mini_prereqs_ready() -> tuple[bool, str]:
