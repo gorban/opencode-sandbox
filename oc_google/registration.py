@@ -30,6 +30,8 @@ _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _RECORD = "registration.json"
 _LOCK = "registration.lock"
+_LOCK_HOLD = b"!"
+_LOCK_READY = b"R"
 _CUSTODY = "cold-custody.json"
 _INVOCATION = "cold-invocation.json"
 _LIMIT = 4096
@@ -453,7 +455,7 @@ class _Slot:
         return record
 
     def latch(self):
-        if os.pwrite(self.lock, b"!", 0) != 1:
+        if os.pwrite(self.lock, _LOCK_HOLD, 0) != len(_LOCK_HOLD):
             raise RegistrationUnavailable("Google registration writes are unavailable")
         os.fsync(self.lock)
 
@@ -472,10 +474,12 @@ class _Slot:
 
     def clear_latch(self, recheck):
         try:
-            os.ftruncate(self.lock, 0)
-            os.fsync(self.lock)
             if recheck is not None:
                 recheck()
+            # The lock was opened with O_DSYNC. A successful full write is
+            # the final publication step; no rejecting check can follow it.
+            if os.pwrite(self.lock, _LOCK_READY, 0) != len(_LOCK_READY):
+                raise RegistrationUnavailable("Google registration ready marker is unavailable")
         except BaseException as primary:
             # Closing the acquisition lock must not expose a failed transition.
             try:
@@ -500,6 +504,7 @@ class _Slot:
         temporary = ".registration-" + secrets.token_hex(16)
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE, 0o600, dir_fd=self.directory.fd)
         primary = None
+        replaced = False
         try:
             with os.fdopen(fd, "w", encoding="ascii") as out:
                 os.fchmod(fd, 0o600)
@@ -511,6 +516,7 @@ class _Slot:
             if recheck is not None:
                 recheck()
             os.replace(temporary, _RECORD, src_dir_fd=self.directory.fd, dst_dir_fd=self.directory.fd)
+            replaced = True
             os.fsync(self.directory.fd)
             self.verify()
             if recheck is not None:
@@ -520,19 +526,20 @@ class _Slot:
             primary = error
             raise
         finally:
-            try:
-                os.unlink(temporary, dir_fd=self.directory.fd)
-            except FileNotFoundError:
-                pass
-            except (KeyboardInterrupt, SystemExit) as cleanup:
-                _retain_cleanup_uncertainty(
-                    cleanup, cleanup, _TEMP_CLEANUP_INSPECTION)
-                raise
-            except Exception as cleanup:
-                if primary is None:
+            if not replaced:
+                try:
+                    os.unlink(temporary, dir_fd=self.directory.fd)
+                except FileNotFoundError:
+                    pass
+                except (KeyboardInterrupt, SystemExit) as cleanup:
+                    _retain_cleanup_uncertainty(
+                        cleanup, cleanup, _TEMP_CLEANUP_INSPECTION)
                     raise
-                _retain_cleanup_uncertainty(
-                    primary, cleanup, _TEMP_CLEANUP_INSPECTION)
+                except Exception as cleanup:
+                    if primary is None:
+                        raise
+                    _retain_cleanup_uncertainty(
+                        primary, cleanup, _TEMP_CLEANUP_INSPECTION)
 
 
 def _acquire(fd, *, authorized=None):
@@ -890,7 +897,7 @@ class _HeldProfile:
 
     def _check_current(self, *, pending=False):
         self._verify()
-        if (os.pread(self._slot.lock, 1, 0) or self._slot.fetch() != self._record
+        if (os.pread(self._slot.lock, 2, 0) != _LOCK_READY or self._slot.fetch() != self._record
                 or self._record.metadata_pending is not pending):
             raise RegistrationUnavailable("the exact Google metadata phase is unavailable")
 
@@ -1112,7 +1119,7 @@ class RegistrationJournal:
                 raise _storage_refusal(error, _STORAGE_UNAVAILABLE) from None
 
             try:
-                flags = os.O_RDWR | _FILE | (os.O_CREAT | os.O_EXCL if new else 0)
+                flags = os.O_RDWR | os.O_DSYNC | _FILE | (os.O_CREAT | os.O_EXCL if new else 0)
                 fd = os.open(_LOCK, flags, 0o600, dir_fd=directory.fd)
                 pins.callback(os.close, fd)
                 if new:
@@ -1123,7 +1130,8 @@ class RegistrationJournal:
                 slot.verify()
                 _acquire(fd, authorized=authorized)
                 slot.verify()
-                if os.pread(fd, 1, 0):
+                marker = os.pread(fd, 2, 0)
+                if marker != (b"" if new else _LOCK_READY):
                     raise RegistrationUnavailable("Google registration requires inspection after an interrupted write")
                 yield slot
             except (OSError, ProviderConfigError) as error:

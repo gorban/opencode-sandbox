@@ -1,6 +1,7 @@
 """Join private native framing, the durable journal and a fake Google destination."""
 
 import json
+import fcntl
 import os
 from pathlib import Path
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -798,8 +799,42 @@ class ColdMetadataSessionTest(unittest.TestCase):
             quarantine.rmdir()
         with self.assertRaises(registration.RegistrationUnavailable):
             self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: False)
-        status = self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
+        lock = self.profile.spend_metadata.__self__._slot.lock
+        lock_identity = os.fstat(lock)
+        real_sync, real_write, real_rename = os.fsync, os.pwrite, os.rename
+        live = True
+
+        def lose_at_publication_sync(fd):
+            nonlocal live
+            result = real_sync(fd)
+            if (os.path.samestat(lock_identity, os.fstat(fd))
+                    and os.pread(fd, 2, 0) in (b"", b"R")):
+                live = False
+            return result
+
+        def lose_at_durable_ready_write(fd, data, offset):
+            nonlocal live
+            if not live and os.path.samestat(lock_identity, os.fstat(fd)) and data == b"!":
+                raise OSError("synthetic relatch refusal")
+            result = real_write(fd, data, offset)
+            if (os.path.samestat(lock_identity, os.fstat(fd)) and data == b"R"
+                    and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DSYNC):
+                live = False
+            return result
+
+        def refuse_parking_after_publication(source, destination, *args, **kwargs):
+            if not live and source == "registration.lock":
+                raise OSError("synthetic parking refusal")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with (patch.object(registration.os, "fsync", side_effect=lose_at_publication_sync),
+              patch.object(registration.os, "pwrite", side_effect=lose_at_durable_ready_write),
+              patch.object(registration.os, "rename", side_effect=refuse_parking_after_publication)):
+            status = self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: live)
+        self.assertFalse(live)
         self.assertIs(status.phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
+        self.profile_scope.close()
+        self.assertIs(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
 
     def test_unstaged_cold_attempt_cannot_send_a_refresh(self):
         self.native_gate.side_effect = lambda: _NATIVE_CURRENT(self.profile.spend_metadata.__self__)

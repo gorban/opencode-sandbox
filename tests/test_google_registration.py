@@ -89,7 +89,7 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
             self.journal.status()
 
-    def test_successful_write_does_not_inherit_a_caller_exception(self):
+    def test_successful_write_skips_obsolete_temporary_cleanup(self):
         cleanup = OSError(errno.EIO, "fixture temporary unlink failed")
         real_unlink = os.unlink
         nested = registration.RegistrationJournal("nested")
@@ -103,22 +103,22 @@ class RegistrationTests(unittest.TestCase):
             raise ValueError("fixture caller error")
         except ValueError:
             with patch.object(registration.os, "unlink", side_effect=fail_temporary_unlink):
-                with self.assertRaises(registration.RegistrationUnavailable):
-                    nested.begin(BUILD)
+                nested.begin(BUILD)
+        self.assertEqual(nested.status().phase, registration.Phase.PENDING)
 
     def test_interrupted_latch_clear_keeps_the_slot_closed(self):
         check, _ = self.checked()
         observation = registration.ColdObservation(check, True, 0, True)
         lock_identity = self.lock.stat()
         interruption = KeyboardInterrupt("fixture latch-clear interruption")
-        real_sync = os.fsync
+        real_write = os.pwrite
 
-        def interrupt_cleared_lock(fd):
-            if os.path.samestat(lock_identity, os.fstat(fd)) and os.fstat(fd).st_size == 0:
+        def interrupt_ready_write(fd, data, offset):
+            if os.path.samestat(lock_identity, os.fstat(fd)) and data == b"R":
                 raise interruption
-            return real_sync(fd)
+            return real_write(fd, data, offset)
 
-        with patch.object(registration.os, "fsync", side_effect=interrupt_cleared_lock):
+        with patch.object(registration.os, "pwrite", side_effect=interrupt_ready_write):
             with self.assertRaises(KeyboardInterrupt) as caught:
                 record_cold_observation(self.journal, check, observation)
         self.assertIs(caught.exception, interruption)
@@ -133,24 +133,20 @@ class RegistrationTests(unittest.TestCase):
         lock_identity = self.lock.stat()
         clear_interruption = KeyboardInterrupt("fixture latch clear interruption")
         relatch_interruption = KeyboardInterrupt("fixture relatch interruption")
-        real_sync = os.fsync
         real_write = os.pwrite
         clearing_failed = False
 
-        def interrupt_clear(fd):
+        def interrupt_ready_or_relatch(fd, data, offset):
             nonlocal clearing_failed
-            if os.path.samestat(lock_identity, os.fstat(fd)) and os.fstat(fd).st_size == 0:
-                clearing_failed = True
-                raise clear_interruption
-            return real_sync(fd)
-
-        def interrupt_relatch(fd, data, offset):
-            if clearing_failed and os.path.samestat(lock_identity, os.fstat(fd)):
-                raise relatch_interruption
+            if os.path.samestat(lock_identity, os.fstat(fd)):
+                if data == b"R":
+                    clearing_failed = True
+                    raise clear_interruption
+                if clearing_failed and data == b"!":
+                    raise relatch_interruption
             return real_write(fd, data, offset)
 
-        with patch.object(registration.os, "fsync", side_effect=interrupt_clear), \
-                patch.object(registration.os, "pwrite", side_effect=interrupt_relatch):
+        with patch.object(registration.os, "pwrite", side_effect=interrupt_ready_or_relatch):
             with self.assertRaises(KeyboardInterrupt) as caught:
                 record_cold_observation(self.journal, check, observation)
         self.assertIs(caught.exception, relatch_interruption)
@@ -159,6 +155,99 @@ class RegistrationTests(unittest.TestCase):
         fresh = registration.RegistrationJournal(LABEL)
         with self.assertRaises(registration.RegistrationUnavailable):
             fresh.status()
+
+    def test_published_lock_requires_exact_ready_marker(self):
+        self.journal.begin(BUILD)
+        self.assertEqual(self.lock.read_bytes(), b"R")
+        self.lock.write_bytes(b"RX")
+        fresh = registration.RegistrationJournal(LABEL)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
+            fresh.status()
+
+    def test_empty_legacy_lock_does_not_reopen_a_record(self):
+        self.journal.begin(BUILD)
+        self.lock.write_bytes(b"")
+        fresh = registration.RegistrationJournal(LABEL)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
+            fresh.status()
+
+    def test_failed_clear_relatch_and_park_keep_transition_closed(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        lock_identity = self.lock.stat()
+        interruption = KeyboardInterrupt("fixture ready transition interruption")
+        clearing_failed = False
+        real_truncate = os.ftruncate
+        real_write = os.pwrite
+        real_rename = os.rename
+
+        def interrupt_old_clear(fd, length):
+            nonlocal clearing_failed
+            if length == 0 and os.path.samestat(lock_identity, os.fstat(fd)):
+                real_truncate(fd, length)
+                clearing_failed = True
+                raise interruption
+            return real_truncate(fd, length)
+
+        def interrupt_ready_or_relatch(fd, data, offset):
+            nonlocal clearing_failed
+            if os.path.samestat(lock_identity, os.fstat(fd)):
+                if data == b"R":
+                    clearing_failed = True
+                    raise interruption
+                if clearing_failed and data == b"!":
+                    raise OSError(errno.EIO, "fixture relatch failed")
+            return real_write(fd, data, offset)
+
+        def refuse_parking(source, destination, *args, **kwargs):
+            if source == "registration.lock":
+                raise OSError(errno.EIO, "fixture lock parking failed")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with patch.object(registration.os, "ftruncate", side_effect=interrupt_old_clear), \
+                patch.object(registration.os, "pwrite", side_effect=interrupt_ready_or_relatch), \
+                patch.object(registration.os, "rename", side_effect=refuse_parking):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                record_cold_observation(self.journal, check, observation)
+        self.assertIs(caught.exception, interruption)
+        self.assertNotEqual(self.lock.read_bytes(), b"R")
+        fresh = registration.RegistrationJournal(LABEL)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
+            fresh.status()
+
+    def test_ready_marker_reconciles_a_lost_writer_reply(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        lock_identity = self.lock.stat()
+        interruption = KeyboardInterrupt("fixture ready write reply lost")
+        real_write = os.pwrite
+        real_rename = os.rename
+        ready_written = False
+
+        def write_then_lose_reply(fd, data, offset):
+            nonlocal ready_written
+            if os.path.samestat(lock_identity, os.fstat(fd)) and data == b"R":
+                self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DSYNC)
+                self.assertEqual(real_write(fd, data, offset), len(data))
+                ready_written = True
+                raise interruption
+            if ready_written and os.path.samestat(lock_identity, os.fstat(fd)) and data == b"!":
+                raise OSError(errno.EIO, "fixture relatch failed")
+            return real_write(fd, data, offset)
+
+        def fail_parking(source, destination, *args, **kwargs):
+            if source == "registration.lock":
+                raise OSError(errno.EIO, "fixture lock parking failed")
+            return real_rename(source, destination, *args, **kwargs)
+
+        with patch.object(registration.os, "pwrite", side_effect=write_then_lose_reply), \
+                patch.object(registration.os, "rename", side_effect=fail_parking):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                record_cold_observation(self.journal, check, observation)
+        self.assertIs(caught.exception, interruption)
+        self.assertEqual(self.lock.read_bytes(), b"R")
+        fresh = registration.RegistrationJournal(LABEL)
+        self.assertEqual(fresh.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
 
     def test_storage_refusal_keeps_temporary_cleanup_uncertainty_visible(self):
         real_sync = os.fsync
@@ -324,13 +413,13 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
             self.journal.status()
 
-    def test_key_swapped_during_final_observation_latch_sync_reblocks_slot(self):
+    def test_key_swapped_during_final_observation_record_sync_reblocks_slot(self):
         check, _ = self.checked()
         key = self.slot / f"subject-{check.enrollment.generation}.key"
         real_sync = os.fsync
 
         def swap_during_sync(fd):
-            if (os.path.samestat(self.lock.stat(), os.fstat(fd)) and os.pread(fd, 1, 0) == b""
+            if (os.path.samestat(self.slot.stat(), os.fstat(fd))
                     and json.loads(self.receipt.read_text())["phase"] == "cold-retirement-observed"):
                 self.replace_private_file(key)
             return real_sync(fd)
@@ -363,7 +452,7 @@ class RegistrationTests(unittest.TestCase):
         retired.rename(profile)
         self.lock.rename(self.lock.with_name("previous.lock"))
         self.lock.touch(mode=0o600)
-        with self.assertRaisesRegex(registration.RegistrationUnavailable, "registration identity"):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
             self.journal.status()
 
     def test_slot_with_missing_or_duplicate_receipt_cannot_bootstrap(self):
@@ -406,16 +495,16 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "inspection after an interrupted write"):
             fresh_journal.status()
 
-    def test_uncertain_latch_clear_fsync_keeps_fresh_open_blocked(self):
+    def test_refused_ready_write_keeps_fresh_open_blocked(self):
         check, _ = self.checked()
-        real_sync = os.fsync
+        real_write = os.pwrite
 
-        def fail_clear(fd):
-            if os.path.samestat(self.lock.stat(), os.fstat(fd)) and os.pread(fd, 1, 0) == b"":
-                raise OSError(errno.EIO, "synthetic latch clear sync failure")
-            return real_sync(fd)
+        def fail_ready(fd, data, offset):
+            if os.path.samestat(self.lock.stat(), os.fstat(fd)) and data == b"R":
+                raise OSError(errno.EIO, "synthetic ready write failure")
+            return real_write(fd, data, offset)
 
-        with patch.object(registration.os, "fsync", side_effect=fail_clear):
+        with patch.object(registration.os, "pwrite", side_effect=fail_ready):
             with self.assertRaises(registration.RegistrationUnavailable):
                 record_cold_observation(self.journal, check, registration.ColdObservation(check, True, 0, True))
         fresh_journal = registration.RegistrationJournal(LABEL)
@@ -424,24 +513,21 @@ class RegistrationTests(unittest.TestCase):
 
     def test_failed_latch_restore_parks_exact_lock_instead_of_reopening_slot(self):
         check, _ = self.checked()
-        real_sync, real_write = os.fsync, os.pwrite
+        real_write = os.pwrite
         lock_info = self.lock.stat()
         failed_clear = False
 
-        def fail_clear(fd):
+        def fail_ready_or_restore(fd, data, offset):
             nonlocal failed_clear
-            if os.path.samestat(lock_info, os.fstat(fd)) and os.pread(fd, 1, 0) == b"":
-                failed_clear = True
-                raise OSError(errno.EIO, "synthetic latch clear sync failure")
-            return real_sync(fd)
-
-        def fail_restore(fd, data, offset):
-            if failed_clear and os.path.samestat(lock_info, os.fstat(fd)):
-                raise OSError(errno.EIO, "synthetic latch restore failure")
+            if os.path.samestat(lock_info, os.fstat(fd)):
+                if data == b"R":
+                    failed_clear = True
+                    raise OSError(errno.EIO, "synthetic ready write failure")
+                if failed_clear and data == b"!":
+                    raise OSError(errno.EIO, "synthetic latch restore failure")
             return real_write(fd, data, offset)
 
-        with (patch.object(registration.os, "fsync", side_effect=fail_clear),
-              patch.object(registration.os, "pwrite", side_effect=fail_restore)):
+        with patch.object(registration.os, "pwrite", side_effect=fail_ready_or_restore):
             with self.assertRaises(registration.RegistrationUnavailable):
                 record_cold_observation(self.journal, check, registration.ColdObservation(check, True, 0, True))
         self.assertFalse(self.lock.exists())
@@ -700,7 +786,8 @@ class RegistrationTests(unittest.TestCase):
                             (window == "temporary"
                              and Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".registration-"))
                             or (window == "directory" and os.path.samestat(directory.stat(), info))
-                            or (window == "latch" and os.path.samestat(lock_identity, info) and not os.pread(fd, 1, 0))
+                            or (window == "latch" and os.path.samestat(lock_identity, info)
+                                and os.pread(fd, 2, 0) == b"!")
                         )
                         if is_target:
                             authorized = False

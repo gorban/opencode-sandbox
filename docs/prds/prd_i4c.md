@@ -81,6 +81,13 @@ exact standalone editor ACP 1.5.2 pair. The ordinary launcher remains unchanged.
 runs establish guest-side behavior; they do not establish that the host passed no additional
 devices, backing stores, filesystems, or service channels into the guest.
 
+The offline registration journal accepts only an exact one-byte ready marker after the record,
+directory, and final authority checks. The marker is a synchronous final publication write; no
+rejecting authority check follows it. A failed or interrupted marker write remains uncertain,
+whereas a lost reply after a completed write can be reconciled from the durable record. Empty
+locks from earlier synthetic runs are not a legacy ready state: inspect and regenerate those
+fixtures rather than reopening or silently migrating them.
+
 - [x] Record the guest-side catalog fixture from source tree
   `b29cb18440b3481338262133ebaaabde18d23968`. Verify three named catalogs, two Flash candidates,
   zero prompts, six native retirements, and an empty scoped native inventory. A separate root
