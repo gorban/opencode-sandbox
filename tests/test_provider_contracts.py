@@ -1,6 +1,7 @@
 """Tests for the shared metadata-only oc_providers contract and openai verify."""
 
 from dataclasses import FrozenInstanceError
+import inspect
 import unittest
 
 from oc_openai.cli import Reason, RouteUnavailable, run
@@ -12,6 +13,7 @@ from oc_providers import (
     SavedProfile,
     VerifyResult,
 )
+from oc_providers.contracts import ProviderSessionAdapter
 
 
 class _Terminal:
@@ -76,6 +78,19 @@ class ProviderContractsTests(unittest.TestCase):
         unavail_backend = _VerifyBackend(error=RouteUnavailable(Reason.CONNECTION_CHANGED))
         self.assertEqual(run(["verify"], terminal=unavail_terminal, backend_factory=lambda: unavail_backend), 1)
         self.assertTrue(unavail_terminal.err)
+
+    def test_provider_session_adapter_protocol_includes_optional_display_label(self):
+        params = inspect.signature(ProviderSessionAdapter.provider_config_entry).parameters
+        self.assertIn("display_label", params)
+        self.assertEqual(params["display_label"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(params["display_label"].default)
+
+    def test_session_broker_annotations_evaluate_eagerly_for_python_312(self):
+        from oc_openai import session_broker
+
+        annotations = inspect.get_annotations(session_broker._relay_create_name, eval_str=True)
+        self.assertIn("args", annotations)
+        self.assertIs(annotations["return"], str)
 
 
 if __name__ == "__main__":
