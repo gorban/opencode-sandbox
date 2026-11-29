@@ -159,7 +159,9 @@ Verify all three bundles outside the guest:
 python3 -IBS tests/claude_picker_guest.py --verify-matrix WORK_BUNDLE PERSONAL_BUNDLE OPENAI_BUNDLE
 ```
 
-This reconciles the copy and case bindings against the controller's receipts.
+This reconciles copies and case bindings against the controller's receipts,
+then checks the frozen plan, role and inventory identities, retired slot audits
+and stock terminal frames against each case's expected selection and refusal.
 The outside controller remains responsible for proving the guest egress seal,
 cleanup and stop. Portable tests cover closed local dispatch, admission and
 case records. Sealed stock acceptance remains open until the three guest

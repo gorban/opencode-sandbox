@@ -37,7 +37,13 @@ CONFIG_OVERLAY = (
     "                                 slot_tokens=slot_tokens, proof_hardened=True)\n"
     + CONFIG_SEAM
 )
+MODEL = "opal-v2"
 STOCK_MODEL_LABEL = "Opal v2"
+# The standalone controller shares these pins with the projected adapter.
+CONFIG_DIGESTS = {
+    "claude/personal": "11275694347c10b80419ae84cb14c1bcaa76d718a2c2cd32372c09a6929e204e",
+    "claude/work": "b344ec9e7e1e0384e48328f9bde62ff84a26d9d2331a610bb2827d16109dbcf9",
+}
 PICKER_TITLE = "Select model"
 CONNECT_TITLE = "Connect an integration"
 COLS, LINES = 155, 46
@@ -71,9 +77,10 @@ PLAN_KEYS = {
     "stock_sha256", "images", "devbox_id", "baseline", "seal_sha256",
 }
 EMPTY_BASELINE = {"pods": [], "volumes": [], "secrets": [], "containers": []}
+AUDIT_NAME = "requests.jsonl"
 ARTIFACT_NAMES = (
     "case-plan.json", "confirmation.txt", "initial.txt", "connect.txt", "picker.txt", "picker-search.txt",
-    *(f"search-{scope}.txt" for scope in AUDIT_SLOTS), "selected.txt", "refusal.txt", "requests.jsonl",
+    *(f"search-{scope}.txt" for scope in AUDIT_SLOTS), "selected.txt", "refusal.txt", AUDIT_NAME,
     *(f"{scope}.audit.json" for scope in AUDIT_SLOTS),
 )
 
@@ -234,6 +241,22 @@ def composer_shows(pane, scope):
     return observed == [scope]
 
 
+def confirmation_shows(pane, initial):
+    lines = [line.strip() for line in pane.splitlines()]
+    model = f"{initial.replace('/', '--')}/{MODEL}"
+    active_models = [line.partition(" | ")[0] for line in lines if line.startswith("Initial active model:")]
+    return active_models == [f"Initial active model: {model}"] and "Start interactive" in pane
+
+
+def connect_is_closed(pane):
+    return CONNECT_TITLE in pane and "No integrations available" in pane
+
+
+def refusal_shows(pane, target):
+    observed = [scope for scope in ROW_SCOPES if f"Synthetic slot {scope.replace('/', '--')} refused." in pane]
+    return observed == [target]
+
+
 def choose_slash_command(terminal, command):
     terminal.type(command)
 
@@ -254,7 +277,7 @@ def capture_picker(terminal, case, initial, target):
     initial_pane = terminal.wait(lambda pane: composer_shows(pane, initial), "initial composer", timeout=600)
     (case / "initial.txt").write_text(initial_pane, encoding="utf-8")
     choose_slash_command(terminal, "/connect")
-    connect = terminal.wait(lambda pane: CONNECT_TITLE in pane and "No integrations available" in pane, "empty /connect")
+    connect = terminal.wait(connect_is_closed, "empty /connect")
     (case / "connect.txt").write_text(connect, encoding="utf-8")
     terminal.key("Escape")
     terminal.wait(lambda pane: composer_shows(pane, initial), "dismissed /connect")
@@ -287,41 +310,59 @@ def capture_picker(terminal, case, initial, target):
     (case / "selected.txt").write_text(selected, encoding="utf-8")
 
 
-def read_attempts(audit_path):
-    try:
-        with audit_path.open("rb") as stream:
-            raw = stream.read(4097)
-    except FileNotFoundError:
-        return []
+def parse_attempts(raw):
     if raw and (len(raw) > 4096 or not raw.endswith(b"\n")):
         raise RuntimeError("invalid closed-slot request evidence")
-    return sorted((json.loads(line) for line in raw.splitlines()), key=lambda item: (item["slot"], item["kind"]))
+    attempts = [json.loads(line, object_pairs_hook=_unique_members) for line in raw.splitlines()]
+    for attempt in attempts:
+        if (
+            type(attempt) is not dict or set(attempt) != {"slot", "kind"}
+            or type(attempt["slot"]) is not str or type(attempt["kind"]) is not str
+        ):
+            raise RuntimeError("invalid closed-slot request record")
+    return sorted(attempts, key=lambda attempt: (attempt["slot"], attempt["kind"]))
+
+
+def read_attempts(audit_path, *, live_prefix=False):
+    try:
+        raw = _evidence_bytes(audit_path, 4096, live_prefix=live_prefix)
+    except FileNotFoundError:
+        return []
+    return parse_attempts(raw)
+
+
+def require_attempts(observed, expected):
+    if observed != expected:
+        raise RuntimeError(f"unexpected authenticated inference attempts: {observed!r}")
 
 
 def check_attempts(audit_path, expected):
-    observed = read_attempts(audit_path)
-    if observed != expected:
-        raise RuntimeError(f"unexpected authenticated inference attempts: {observed!r}")
+    require_attempts(read_attempts(audit_path), expected)
+
+
+def check_audit_completion(raw, slot, expected):
+    try:
+        if len(raw) > 256 or not raw.endswith(b"\n"):
+            raise ValueError("invalid marker size or framing")
+        record = json.loads(raw, object_pairs_hook=_unique_members)
+    except ValueError as error:
+        raise RuntimeError(f"missing or invalid audit completion for {slot}") from error
+    count = sum(attempt["slot"] == slot for attempt in expected)
+    if (
+        record != {"slot": slot, "count": count, "audit_failed": False}
+        or type(record["count"]) is not int or record["audit_failed"] is not False
+    ):
+        raise RuntimeError(f"unverified audit completion for {slot}")
 
 
 def check_retired_attempts(audit_path, expected, slots=AUDIT_SLOTS):
     check_attempts(audit_path, expected)
     for slot in slots:
-        path = audit_path.with_name(f"{slot}.audit.json")
         try:
-            with path.open("rb") as stream:
-                raw = stream.read(257)
-            if len(raw) > 256 or not raw.endswith(b"\n"):
-                raise ValueError("invalid marker size or framing")
-            record = json.loads(raw)
+            raw = _evidence_bytes(audit_path.with_name(f"{slot}.audit.json"), 256)
         except (OSError, ValueError) as error:
             raise RuntimeError(f"missing or invalid audit completion for {slot}") from error
-        count = sum(attempt["slot"] == slot for attempt in expected)
-        if (
-            record != {"slot": slot, "count": count, "audit_failed": False}
-            or type(record["count"]) is not int or record["audit_failed"] is not False
-        ):
-            raise RuntimeError(f"unverified audit completion for {slot}")
+        check_audit_completion(raw, slot, expected)
 
 
 def expected_attempts(target):
@@ -332,9 +373,10 @@ def submit_refusal(terminal, audit_path, prompt, target):
     expected = expected_attempts(target)
     terminal.type(prompt)
     terminal.key("Enter")
-    pane = terminal.wait(lambda view: f"Synthetic slot {expected[0]['slot']} refused." in view,
+    pane = terminal.wait(lambda view: refusal_shows(view, target),
                          "the selected slot's inference refusal")
-    terminal.wait(lambda _: read_attempts(audit_path) == expected, "both selected-slot journal records")
+    terminal.wait(lambda _: read_attempts(audit_path, live_prefix=True) == expected,
+                  "both selected-slot journal records")
     return pane
 
 
@@ -458,20 +500,28 @@ def require_clean_engine(podman, devbox_id):
             raise ValueError("the dedicated fixture engine has existing pods, volumes, or secrets")
 
 
-def _evidence_bytes(path, limit=32768):
+def controller_owned(info):
+    return info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def _evidence_bytes(path, limit=32768, *, controller_file=False, live_prefix=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
+        if controller_file and not controller_owned(info):
+            raise ValueError("opened case plan must be root-controlled")
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("invalid case evidence file")
-        raw = source.read(limit + 1)
+        # A live poll sees exactly the sampled prefix of the append-only journal.
+        # The next poll or strict retired read checks any later records.
+        raw = source.read(info.st_size if live_prefix else limit + 1)
         if len(raw) != info.st_size:
             raise ValueError("case evidence changed during readback")
     return raw
 
 
-def _read_json(path):
-    raw = _evidence_bytes(path)
+def _read_json(path, *, controller_file=False):
+    raw = _evidence_bytes(path, controller_file=controller_file)
     return json.loads(raw, object_pairs_hook=_unique_members), raw
 
 
@@ -488,9 +538,9 @@ def read_case_plan(path):
     for part in (*reversed(path.parents), path):
         info = part.lstat()
         expected_type = stat.S_ISREG if part == path else stat.S_ISDIR
-        if info.st_uid != 0 or info.st_mode & 0o022 or not expected_type(info.st_mode):
+        if not controller_owned(info) or not expected_type(info.st_mode):
             raise ValueError("case plan must be staged in a root-controlled directory")
-    return _read_json(path)
+    return _read_json(path, controller_file=True)
 
 
 def validate_case_plan(plan, digest, config_digests):
@@ -518,6 +568,31 @@ def validate_case_plan(plan, digest, config_digests):
     return initial, target
 
 
+def retained_inventory(placement, devbox):
+    containers = [placement["infra"], placement["chromium"]]
+    if devbox is not None:
+        containers.append(devbox)
+    return {
+        "containers": sorted(containers), "pods": [placement["pod"]],
+        "volumes": ["oc-chrome", "oc-openai-home"], "secrets": [],
+    }
+
+
+def case_placement_ids(placement, devbox):
+    roles = {"pod", "launch_sha256", "worker", "relays", "infra", "chromium"}
+    if (
+        type(placement) is not dict or set(placement) != roles
+        or not _full_id(placement["launch_sha256"])
+        or type(placement["relays"]) is not dict or set(placement["relays"]) != set(AUDIT_SLOTS)
+    ):
+        raise ValueError("invalid fixture case placement")
+    ids = [placement[role] for role in ("pod", "worker", "infra", "chromium")]
+    ids.extend(placement["relays"].values())
+    if not all(_full_id(identifier) for identifier in ids) or len(set(ids)) != len(ids) or devbox in ids:
+        raise ValueError("invalid or aliased fixture case placement IDs")
+    return set(ids)
+
+
 def verify_retirement(podman, placement, devbox):
     retired = (placement["worker"], *placement["relays"].values())
     for container in retired:
@@ -530,17 +605,11 @@ def verify_retirement(podman, placement, devbox):
         "secrets": ("secret", "ls", "-q"),
     }
     observed = {key: sorted(podman(*args).stdout.decode("ascii").splitlines()) for key, args in commands.items()}
-    remaining = [placement["infra"], placement["chromium"]]
-    if devbox:
-        remaining.append(devbox)
-    if observed != {
-        "containers": sorted(remaining), "pods": [placement["pod"]],
-        "volumes": ["oc-chrome", "oc-openai-home"], "secrets": [],
-    }:
+    if observed != retained_inventory(placement, devbox):
         raise RuntimeError("Unexpected retained fixture engine inventory")
     pod = _inspect(podman, "pod", placement["pod"])
     pod_members = [entry["Id"] for entry in pod["Containers"]]
-    if pod["Id"] != placement["pod"] or Counter(pod_members) != Counter(remaining[:2]):
+    if pod["Id"] != placement["pod"] or Counter(pod_members) != Counter((placement["infra"], placement["chromium"])):
         raise RuntimeError("Fixture retained unrelated pod members")
     return observed
 
@@ -553,38 +622,80 @@ def record_evidence(case, plan, placement, inventory):
         stream.write("\n")
 
 
+def validate_case_artifacts(root, manifest, plan_bytes, initial, target):
+    if type(manifest) is not dict or set(manifest) != set(ARTIFACT_NAMES):
+        raise ValueError("missing or unexpected fixture case artifact")
+    data = {name: _evidence_bytes(root / name) if name != "case-plan.json" else plan_bytes for name in manifest}
+    for name, digest in manifest.items():
+        if hashlib.sha256(data[name]).hexdigest() != digest:
+            raise ValueError(f"fixture case artifact does not match its receipt: {name}")
+
+    attempts = expected_attempts(target)
+    require_attempts(parse_attempts(data[AUDIT_NAME]), attempts)
+    for slot in AUDIT_SLOTS:
+        check_audit_completion(data[f"{slot}.audit.json"], slot, attempts)
+
+    checks = {
+        "confirmation.txt": lambda pane: confirmation_shows(pane, initial),
+        "initial.txt": lambda pane: composer_shows(pane, initial),
+        "connect.txt": connect_is_closed,
+        "picker.txt": lambda pane: shows_rows(pane, "Search", ROWS.values()),
+        "picker-search.txt": lambda pane: shows_rows(pane, STOCK_MODEL_LABEL, ROWS.values()),
+        "selected.txt": lambda pane: composer_shows(pane, target),
+        "refusal.txt": lambda pane: refusal_shows(pane, target),
+    }
+    for scope, slot in zip(ROW_SCOPES, AUDIT_SLOTS, strict=True):
+        checks[f"search-{slot}.txt"] = lambda pane, scope=scope: shows_rows(pane, scope, (ROWS[scope],))
+    for name, predicate in checks.items():
+        message = f"fixture case PTY evidence did not establish {name}"
+        try:
+            valid = predicate(data[name].decode("utf-8"))
+        except (UnicodeDecodeError, RuntimeError) as error:
+            raise ValueError(message) from error
+        if not valid:
+            raise ValueError(message)
+
+
 def verify_matrix(roots):
-    """Reconcile three copied guest bundles against independent outer receipts."""
-    cases, runs, clones, boots, pods = set(), set(), set(), set(), set()
+    """Reconcile case receipts and recheck their contents outside the guest."""
+    cases, runs, clones, boots, identifiers, launches = set(), set(), set(), set(), set(), set()
     stock = None
     for root in roots:
         result, raw = _read_json(root / "case-result.json")
+        if type(result) is not dict or set(result) != {"plan", "placement", "inventory", "artifacts"}:
+            raise ValueError("invalid fixture case result")
         outer, _ = _read_json(root / "outer-receipt.json")
-        plan = result["plan"]
-        recorded_plan, plan_bytes = _read_json(root / "case-plan.json")
+        plan, plan_bytes = _read_json(root / "case-plan.json")
+        if type(plan) is not dict:
+            raise ValueError("invalid case plan")
+        initial, target = validate_case_plan(plan, plan.get("archive_sha256"), CONFIG_DIGESTS)
         seal_sha256 = hashlib.sha256(_evidence_bytes(root / "guest-seal.json")).hexdigest()
         pinned = (plan["archive_sha256"], plan["stock_sha256"], plan["images"])
         if stock is None:
             stock = pinned
         if pinned != stock or seal_sha256 != plan["seal_sha256"]:
             raise ValueError("fixture cases use different source or stock pins, or lack their own seal")
-        if plan != recorded_plan or outer != {
+        if plan != result["plan"] or outer != {
             "case": plan["case"], "run_id": plan["run_id"], "clone_id": plan["clone_id"], "boot_id": plan["boot_id"],
             "result_sha256": hashlib.sha256(raw).hexdigest(), "seal_sha256": plan["seal_sha256"],
             "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
             "verified_cleanup": True, "stopped_or_discarded": True,
         } or outer["verified_cleanup"] is not True or outer["stopped_or_discarded"] is not True:
             raise ValueError("crossed or incomplete fixture case evidence")
+
+        placement = result["placement"]
+        ids = case_placement_ids(placement, plan["devbox_id"])
+        if identifiers.intersection(ids):
+            raise ValueError("reused fixture case placement ID")
+        identifiers.update(ids)
         for item, seen in ((plan["case"], cases), (plan["run_id"], runs), (plan["clone_id"], clones),
-                           (plan["boot_id"], boots), (result["placement"]["pod"], pods)):
+                           (plan["boot_id"], boots), (placement["launch_sha256"], launches)):
             if item in seen:
                 raise ValueError("duplicate or reused fixture case baseline")
             seen.add(item)
-        if type(result["artifacts"]) is not dict or set(result["artifacts"]) != set(ARTIFACT_NAMES):
-            raise ValueError("missing or unexpected fixture case artifact")
-        for name, digest in result["artifacts"].items():
-            if hashlib.sha256(_evidence_bytes(root / name)).hexdigest() != digest:
-                raise ValueError("fixture case artifact does not match its receipt")
+        if result["inventory"] != retained_inventory(placement, plan["devbox_id"]):
+            raise ValueError("invalid fixture case retained inventory")
+        validate_case_artifacts(root, result["artifacts"], plan_bytes, initial, target)
     if cases != CASES.keys():
         raise ValueError("missing or unexpected named picker case")
 
@@ -608,14 +719,14 @@ def run(archive, digest, plan_path):
     sys.path.insert(0, str(mirror))
     from oc_openai.managed.runtime import check_devbox, check_host, host_output, podman
     from oc_providers.config import _open_trusted_dir, hash_providers_config_bytes
-    from oc_providers.claude_picker_fixture import AUDIT_NAME, CONFIGS, CONFIG_DIGESTS, MODEL, PROMPT
+    from oc_providers.claude_picker_fixture import CONFIGS, PROMPT
 
     initial, target = validate_case_plan(plan, digest, CONFIG_DIGESTS)
     check_devbox()
+    actual_boot = host_output("cat", "/proc/sys/kernel/random/boot_id").decode("ascii").strip()
+    if actual_boot != plan["boot_id"]:
+        raise ValueError("case plan refers to a different boot")
     check_host()
-    actual_boot = host_output("/usr/bin/cat", "/proc/sys/kernel/random/boot_id").decode("ascii").strip()
-    if actual_boot != plan["boot_id"] or host_output("/usr/sbin/getenforce").strip() != b"Enforcing":
-        raise ValueError("case plan refers to a different boot or SELinux is not enforcing")
     require_clean_engine(podman, plan["devbox_id"])
     with (case / "case-plan.json").open("xb") as stream:
         stream.write(plan_bytes)
@@ -650,9 +761,8 @@ def run(archive, digest, plan_path):
             env[key] = os.environ[key]
     terminal = Terminal(case, workspace, mirror / "oc-sandbox", env)
     try:
-        initial_model = f"{initial.replace('/', '--')}/{MODEL}"
         confirmation = terminal.wait(
-            lambda view: f"Initial active model: {initial_model}" in view and "Start interactive" in view,
+            lambda view: confirmation_shows(view, initial),
             "case-bound foreground confirmation", timeout=240,
         )
         (case / "confirmation.txt").write_text(confirmation, encoding="utf-8")
