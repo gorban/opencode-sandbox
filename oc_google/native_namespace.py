@@ -15,6 +15,7 @@ BROWSER_MOUNT_TARGET = "/usr/bin/xdg-open"
 
 _NATIVE = "/run/oc-native"
 _WORK = "/run/oc-proof"
+_PYTHON = "/usr/bin/python3"
 _REPLICA_FD = "@oc-replica-fd@"
 _PUBLIC_PEM = re.compile(rb"(?:-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----(?:\r?\n|$))+\Z")
 _OPEN_REPLICA = """
@@ -132,7 +133,7 @@ def _prepare_namespace(root, build, *, transport=None, unit=None):
     bootstrap = ()
     if transport is not None and transport.mount_source is not None:
         source, device, inode = transport.mount_source
-        bootstrap = ("/usr/bin/python3", "-IBS", "-c", _OPEN_REPLICA, str(source), str(device), str(inode))
+        bootstrap = (_PYTHON, "-IBS", "-c", _OPEN_REPLICA, str(source), str(device), str(inode))
     return NativeNamespace(unit, description, (
         "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", f"--unit={unit}",
         f"--description={description}",
@@ -196,15 +197,15 @@ def _validate_metadata_mounts(root, mounts):
             raise NativeNamespaceError("Google native metadata mount is not the pinned profile")
 
 
-def _stage_browser_mounts(root, browser):
+def _stage_browser_mounts(root, browser) -> list[str]:
     if browser is None:
-        return ()
+        return []
     if not _private_socket(browser, "browser.sock"):
         raise NativeNamespaceError("Invalid private Google callback mount")
     shim = _stage_shim(root, "native_browser.py", "browser-offer", 0o500)
-    return ("--ro-bind", str(browser), "/run/oc-transport/browser.sock",
+    return ["--ro-bind", str(browser), "/run/oc-transport/browser.sock",
             "--ro-bind", str(shim), BROWSER_MOUNT_TARGET,
-            "--setenv", "BROWSER", _NATIVE + "/browser-offer")
+            "--setenv", "BROWSER", _NATIVE + "/browser-offer"]
 
 
 def _native_command(root, mounts):
@@ -213,7 +214,7 @@ def _native_command(root, mounts):
             _stage_shim(root, "native_proxy.py", "metadata-proxy.py", 0o400)
         except OSError:
             raise NativeNamespaceError("Could not stage the private native isolation check") from None
-        return (), ("/usr/bin/python3", "-IBS", _NATIVE + "/metadata-proxy.py", "signed-out")
+        return (), (_PYTHON, "-IBS", _NATIVE + "/metadata-proxy.py", "signed-out")
     profile, connector, ca, browser = mounts.profile, mounts.connector, mounts.ca, mounts.browser
     try:
         _validate_metadata_mounts(root, mounts)
@@ -233,4 +234,4 @@ def _native_command(root, mounts):
         "--ro-bind", str(public_ca), cert,
         "--setenv", "SSL_CERT_FILE", cert, "--setenv", "REQUESTS_CA_BUNDLE", cert,
         "--setenv", "CURL_CA_BUNDLE", cert, *browser_mounts,
-    ), ("/usr/bin/python3", "-IBS", _NATIVE + "/metadata-proxy.py", "enroll" if browser is not None else "cold")
+    ), (_PYTHON, "-IBS", _NATIVE + "/metadata-proxy.py", "enroll" if browser is not None else "cold")
