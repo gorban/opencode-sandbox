@@ -15,9 +15,11 @@ import stat
 from typing import Any
 
 from oc_workflow.canonical import (
+    HEX_SHA256_RE,
     INBOX_ARTIFACT_DIGEST_DOMAIN,
     REPO_ID_RE,
     canonical_json_bytes,
+    check_no_control_or_bidi,
     domain_sha256,
     require_strict_int,
 )
@@ -25,6 +27,7 @@ from oc_workflow.errors import (
     ERR_EMPTY_DIFF_NO_CHANGES,
     ERR_PROBE_DIFF_TOO_LARGE,
     ERR_TARGET_CHANGED,
+    WorkflowSchemaError,
     WorkspaceProbeError,
 )
 from oc_workflow.staging import open_trusted_dir_nofollow
@@ -671,6 +674,61 @@ def verify_spool_unchanged_in_tx(
             )
 
 
+def canonicalize_verify_evidence(
+    verify_evidence: VerifyEvidence,
+    *,
+    expected_base_commit_sha: str | None = None,
+) -> tuple[dict[str, Any], bytes, str]:
+    """Validate bounded VerifyEvidence and return (canonical_dict, canonical_bytes, sha256)."""
+    if not isinstance(verify_evidence, VerifyEvidence):
+        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "verify_evidence must be VerifyEvidence")
+    if verify_evidence.provenance != _PROVENANCE_WORKER:
+        raise WorkspaceProbeError(
+            "INVALID_VERIFY_PROVENANCE",
+            "VerifyEvidence provenance must be worker_influenced_evidence",
+        )
+    if expected_base_commit_sha is not None and not _ascii_digest_equal(
+        verify_evidence.base_commit_sha, expected_base_commit_sha
+    ):
+        raise WorkspaceProbeError(
+            "VERIFY_BASE_COMMIT_MISMATCH",
+            "verify_evidence.base_commit_sha does not match expected base_commit_sha",
+        )
+    validate_git_oid(verify_evidence.base_commit_sha, label=_KEY_BASE_COMMIT_SHA)
+    validate_git_oid(verify_evidence.candidate_commit_sha, label="candidate_commit_sha")
+    validate_git_oid(verify_evidence.candidate_tree_oid, label="candidate_tree_oid")
+    if type(verify_evidence.exit_code) is not int:
+        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "exit_code must be a strict int")
+    if type(verify_evidence.passed) is not bool or verify_evidence.passed != (
+        verify_evidence.exit_code == 0
+    ):
+        raise WorkspaceProbeError(
+            _VERIFY_INVALID_ERR, "passed must match (exit_code == 0)"
+        )
+    if type(verify_evidence.output_excerpt) is not str:
+        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "output_excerpt must be a str")
+    try:
+        clean_excerpt = check_no_control_or_bidi(
+            verify_evidence.output_excerpt, label="output_excerpt", allow_newlines=True
+        )
+    except WorkflowSchemaError as exc:
+        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, exc.detail) from exc
+    try:
+        excerpt_bytes = clean_excerpt.encode(_UTF8_ENCODING)
+    except UnicodeEncodeError as exc:
+        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "Invalid UTF-8 excerpt") from exc
+    if len(excerpt_bytes) > MAX_VERIFY_OUTPUT_BYTES:
+        raise WorkspaceProbeError(
+            "VERIFY_EXCERPT_TOO_LARGE",
+            f"output_excerpt exceeds {MAX_VERIFY_OUTPUT_BYTES} bytes",
+        )
+    doc = verify_evidence.to_dict()
+    verify_bytes = canonical_json_bytes(doc)
+    if len(verify_bytes) > GATE_SPOOL_FILE_CAPS[_VERIFY_FILENAME]:
+        raise WorkspaceProbeError(_SPOOL_TOO_LARGE_ERR, "verify_evidence.json exceeds 64 KiB cap")
+    return doc, verify_bytes, hashlib.sha256(verify_bytes).hexdigest()
+
+
 def _validate_verify_evidence(
     verify_evidence: VerifyEvidence,
     probe_result: ProbeSnapshotResult,
@@ -684,33 +742,10 @@ def _validate_verify_evidence(
             "VERIFY_SNAPSHOT_MISMATCH",
             "VerifyEvidence commit/tree pins do not match ProbeSnapshotResult",
         )
-    if type(verify_evidence.exit_code) is not int:
-        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "exit_code must be a strict int")
-    if type(verify_evidence.passed) is not bool or verify_evidence.passed != (
-        verify_evidence.exit_code == 0
-    ):
-        raise WorkspaceProbeError(
-            _VERIFY_INVALID_ERR, "passed must match (exit_code == 0)"
-        )
-    if verify_evidence.provenance != _PROVENANCE_WORKER:
-        raise WorkspaceProbeError(
-            "INVALID_VERIFY_PROVENANCE",
-            "VerifyEvidence provenance must be worker_influenced_evidence",
-        )
-    if type(verify_evidence.output_excerpt) is not str:
-        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "output_excerpt must be a str")
-    try:
-        excerpt_bytes = verify_evidence.output_excerpt.encode(_UTF8_ENCODING)
-    except UnicodeEncodeError as exc:
-        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "Invalid UTF-8 excerpt") from exc
-    if len(excerpt_bytes) > MAX_VERIFY_OUTPUT_BYTES:
-        raise WorkspaceProbeError(
-            "VERIFY_EXCERPT_TOO_LARGE",
-            f"output_excerpt exceeds {MAX_VERIFY_OUTPUT_BYTES} bytes",
-        )
-    verify_bytes = canonical_json_bytes(verify_evidence.to_dict())
-    if len(verify_bytes) > GATE_SPOOL_FILE_CAPS[_VERIFY_FILENAME]:
-        raise WorkspaceProbeError(_SPOOL_TOO_LARGE_ERR, "verify_evidence.json exceeds 64 KiB cap")
+    _, verify_bytes, _ = canonicalize_verify_evidence(
+        verify_evidence,
+        expected_base_commit_sha=probe_result.base_commit_sha,
+    )
     return verify_bytes
 
 
@@ -767,7 +802,7 @@ def _close_fds(*fds: int) -> None:
 
 
 def _is_valid_incarnation(value: object) -> bool:
-    return type(value) is str and bool(value.strip())
+    return type(value) is str and bool(HEX_SHA256_RE.match(value))
 
 
 def _fsync_spool_ancestors(state_root: Path, run_id: str, *, expected_uid: int) -> None:
@@ -838,7 +873,7 @@ def publish_gate_spool(
 
         rename_noreplace(gates_fd, stage_name, item_id)
         stage_created = False
-        if same_incarnation_spools is not None and _is_valid_incarnation(daemon_incarnation):
+        if isinstance(same_incarnation_spools, set) and _is_valid_incarnation(daemon_incarnation):
             same_incarnation_spools.add((str(daemon_incarnation), run_id, item_id))
         os.fsync(gates_fd)
         os.fsync(run_fd)
@@ -880,7 +915,14 @@ def prepare_gate_spool(
     same_incarnation_spools: set[tuple[str, str, str]] | None = None,
     daemon_incarnation: str | None = None,
 ) -> SpoolPinRecord:
-    """Publish gate spool or safely reuse an identical already-published spool on same-daemon retry."""
+    """Publish an uncommitted gate spool or replay only with current-incarnation provenance.
+
+    Committed gates are verified read-only via open_gate_spool_fds / verify_spool_unchanged_in_tx,
+    never through prepare_gate_spool. Replaying an existing uncommitted spool requires an explicit
+    current-incarnation provenance record in same_incarnation_spools; omission or a fresh daemon
+    fails closed with STALE_PRIOR_INCARNATION_SPOOL even when bytes match (independent Gate 1 V9
+    refusal alongside Wave 1C boot-exclusive orphan gate-spool GC).
+    """
     uid = os.geteuid() if expected_uid is None else expected_uid
     try:
         return publish_gate_spool(
@@ -898,11 +940,9 @@ def prepare_gate_spool(
         if exc.code != _SPOOL_EXISTS_ERR:
             raise
     if (
-        same_incarnation_spools is not None
-        and (
-            not _is_valid_incarnation(daemon_incarnation)
-            or (str(daemon_incarnation), run_id, item_id) not in same_incarnation_spools
-        )
+        not isinstance(same_incarnation_spools, set)
+        or not _is_valid_incarnation(daemon_incarnation)
+        or (str(daemon_incarnation), run_id, item_id) not in same_incarnation_spools
     ):
         raise WorkspaceProbeError(
             "STALE_PRIOR_INCARNATION_SPOOL",

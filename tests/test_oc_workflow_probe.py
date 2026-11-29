@@ -1026,6 +1026,7 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
             diff_bytes=b"diff --git a/a.txt b/a.txt\n+hello\n",
         )
         ev1 = self._make_evidence(excerpt="pass-1")
+        seen: set[tuple[str, str, str]] = set()
         pin = publish_gate_spool(
             state_root=self.state_root,
             run_id=_RUN_ID,
@@ -1033,6 +1034,8 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
             repo_id=_REPO_ID,
             probe_result=snap,
             verify_evidence=ev1,
+            same_incarnation_spools=seen,
+            daemon_incarnation=_DAEMON_INCARNATION,
         )
         with self.assertRaises(WorkspaceProbeError) as ctx:
             publish_gate_spool(
@@ -1045,6 +1048,44 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "SPOOL_ALREADY_EXISTS")
 
+        # Omitting provenance tracking on uncommitted replay MUST fail closed even if bytes match
+        with self.assertRaises(WorkspaceProbeError) as ctx_omit:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=_GATE_ITEM_ID,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+            )
+        self.assertEqual(ctx_omit.exception.code, "STALE_PRIOR_INCARNATION_SPOOL")
+
+        # Omitting daemon_incarnation or passing invalid incarnation MUST fail closed
+        with self.assertRaises(WorkspaceProbeError) as ctx_no_inc:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=_GATE_ITEM_ID,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+                same_incarnation_spools=seen,
+            )
+        self.assertEqual(ctx_no_inc.exception.code, "STALE_PRIOR_INCARNATION_SPOOL")
+
+        with self.assertRaises(WorkspaceProbeError) as ctx_bad_inc:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=_GATE_ITEM_ID,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+                same_incarnation_spools=seen,
+                daemon_incarnation="not-a-64-hex-incarnation",
+            )
+        self.assertEqual(ctx_bad_inc.exception.code, "STALE_PRIOR_INCARNATION_SPOOL")
+
         reused = prepare_gate_spool(
             state_root=self.state_root,
             run_id=_RUN_ID,
@@ -1052,6 +1093,8 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
             repo_id=_REPO_ID,
             probe_result=snap,
             verify_evidence=ev1,
+            same_incarnation_spools=seen,
+            daemon_incarnation=_DAEMON_INCARNATION,
         )
         self.assertEqual(reused.artifact_digest, pin.artifact_digest)
 
@@ -1064,6 +1107,8 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
                 repo_id=_REPO_ID,
                 probe_result=snap,
                 verify_evidence=ev2,
+                same_incarnation_spools=seen,
+                daemon_incarnation=_DAEMON_INCARNATION,
             )
         self.assertEqual(ctx.exception.code, "SPOOL_REUSE_MISMATCH")
 
@@ -1227,6 +1272,7 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
                 side_effect=lambda path, *a, **kw: dir_nlink_stat(path, *a, forced_nlink=1, **kw),
             ),
         ):
+            seen_nlink: set[tuple[str, str, str]] = set()
             pin = publish_gate_spool(
                 state_root=self.state_root,
                 run_id=_RUN_ID,
@@ -1235,6 +1281,8 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
                 probe_result=snap,
                 verify_evidence=ev,
                 expected_uid=uid,
+                same_incarnation_spools=seen_nlink,
+                daemon_incarnation=_DAEMON_INCARNATION,
             )
             reused = prepare_gate_spool(
                 state_root=self.state_root,
@@ -1244,6 +1292,8 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
                 probe_result=snap,
                 verify_evidence=ev,
                 expected_uid=uid,
+                same_incarnation_spools=seen_nlink,
+                daemon_incarnation=_DAEMON_INCARNATION,
             )
             self.assertEqual(reused.artifact_digest, pin.artifact_digest)
 

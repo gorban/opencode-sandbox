@@ -15,6 +15,7 @@ import threading
 from typing import Any, Literal
 
 from oc_workflow.canonical import (
+    RECEIPT_DIGEST_DOMAIN,
     canonical_json_bytes,
     canonical_json_str,
     check_no_control_or_bidi,
@@ -64,7 +65,6 @@ from oc_workflow.store import (
 )
 
 REVIEW_PIN_V2_DOMAIN = "oc-n3-inbox-review-pin-v2:"
-RECEIPT_DIGEST_DOMAIN = "oc-n3-human-decision-receipt-v1:"
 GATE_DEDUPE_DOMAIN = "oc-inbox-gate-dedupe-v1:"
 
 APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"approve", "mark_reviewed"})

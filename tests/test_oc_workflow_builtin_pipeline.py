@@ -1,6 +1,7 @@
 """Unit and adversarial tests for builtin/prd-delivery-pipeline, synthetic isolation, and step staging."""
 
 import ast
+from collections.abc import Mapping
 import contextlib
 from dataclasses import replace
 import errno
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -1565,29 +1567,164 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, ERR_WAVE1_N2_LIMIT_FORBIDDEN)
 
+    def _post_and_resolve_inbox_gate(
+        self,
+        *,
+        run_id: str,
+        params: Mapping[str, str],
+        gate_step_id: str,
+        action_id: str,
+        note: str | None,
+        commit_sha: str,
+        tree_oid: str,
+        corrupt_row_for_anomaly: bool = False,
+    ) -> tuple[str, Any, Any, Any]:
+        with self.store.read_conn() as conn:
+            lane_row = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        self.assertIsNotNone(lane_row)
+        assert lane_row is not None
+        gate_lane_seq = int(lane_row["lane_seq"])
+
+        _, item_id = compute_gate_dedupe_and_item_id(run_id, "main", gate_step_id, gate_lane_seq)
+        dedupe_key, _ = compute_gate_dedupe_and_item_id(run_id, "main", gate_step_id, gate_lane_seq)
+        probe = ProbeSnapshotResult(
+            base_commit_sha=BASE_SHA,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            diff_bytes=b"diff --git a/app.py b/app.py\n+return 42\n",
+        )
+        gate_verify = VerifyEvidence(
+            exit_code=0,
+            passed=True,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha=commit_sha,
+            candidate_tree_oid=tree_oid,
+            output_excerpt="42 passed in 0.12s",
+        )
+        spool_pin = publish_gate_spool(
+            state_root=self.state_dir,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=params["repo_id"],
+            probe_result=probe,
+            verify_evidence=gate_verify,
+        )
+        inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=self.engine.daemon_incarnation,
+        )
+        posted = inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=gate_lane_seq,
+                item_id=item_id,
+                title="PRD Human Review",
+                summary_md="Review synthetic lane diff.",
+                evidence={"summary": "verify passed"},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool_pin,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=self.operator.identifier,
+                dedupe_key=dedupe_key,
+            )
+        )
+        session = InboxSession(
+            session_id=self.operator.session_id,
+            principal_id=self.operator.identifier,
+            daemon_incarnation=self.engine.daemon_incarnation,
+            session_generation=1,
+            session_audit_id="audit-sess-1",
+        )
+        if corrupt_row_for_anomaly:
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                    ("0" * 64, posted.item_id),
+                )
+            presented_pin_v2 = "0" * 64
+        else:
+            page = inbox.read_artifact_page(
+                self.operator,
+                session,
+                owner_scope=self.operator.identifier,
+                item_id=posted.item_id,
+                blob_sha256=spool_pin.diff_digest,
+                cursor=0,
+                item_revision=posted.item_revision,
+            )
+            self.assertEqual(page.total_pages, 1)
+            self.assertEqual(page.artifact_digest, spool_pin.artifact_digest)
+            presented_pin_v2 = posted.review_pin_v2_sha256
+
+        resolved = inbox.resolve_item(
+            self.operator,
+            session,
+            InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=self.operator.identifier,
+                action_id=action_id,
+                note=note,
+                pins=CodeReviewPinAssertion(
+                    displayed_item_revision=posted.item_revision,
+                    displayed_content_digest=posted.content_digest,
+                    expected_lane_seq=gate_lane_seq,
+                    expected_repo_id=spool_pin.repo_id,
+                    expected_base_commit_sha=spool_pin.base_commit_sha,
+                    expected_commit_sha=spool_pin.commit_sha,
+                    expected_tree_oid=spool_pin.tree_oid,
+                    expected_artifact_digest=spool_pin.artifact_digest,
+                    review_pin_v2_sha256=presented_pin_v2,
+                ),
+            ),
+        )
+        return item_id, posted, spool_pin, resolved
+
     def test_t2_12b_e2e_verify_failed_x2_exhausts_to_failed(self) -> None:
         run_id, params = self._admit_pipeline_run("inst-verify-exhaust")
         grant = self.lease_port.get_grant(run_id)
         self.assertIsNotNone(grant)
         assert grant is not None
         endpoint = _make_endpoint(self.state_dir.parent)
+        next_step_id: str | None = None
 
         for iteration in range(2):
+            if iteration > 0:
+                assert next_step_id is not None
+                with self.assertRaises(MaterializationError) as ctx_unmat:
+                    self.engine.schedule_next_step(run_id=run_id)
+                self.assertEqual(ctx_unmat.exception.code, "STEP_INPUTS_NOT_MATERIALIZED")
+                staged_succ = stage_successor_step_inputs_from_store(
+                    store=self.store,
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key="main",
+                    successor_step_id=next_step_id,
+                )
+                self.assertIsNotNone(staged_succ.feedback_path)
+
             d_lane = self.engine.schedule_next_step(run_id=run_id)
             self.assertIsNotNone(d_lane)
             assert d_lane is not None
             self.assertEqual(d_lane.state_name, "implement_and_review")
 
-            staged = stage_step_inputs(
-                state_root=self.state_dir,
-                run_id=run_id,
-                lane_key=d_lane.lane_key,
-                step_id=d_lane.step_id,
-                started_by_role=Role.OPERATOR,
-                run_parameters=params,
-                verify_excerpt="pytest failed on attempt 1" if iteration == 1 else None,
-            )
-            self.assertTrue(staged.task_brief_path.exists())
+            if iteration == 0:
+                staged = stage_step_inputs(
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key=d_lane.lane_key,
+                    step_id=d_lane.step_id,
+                    started_by_role=Role.OPERATOR,
+                    run_parameters=params,
+                )
+                self.assertTrue(staged.task_brief_path.exists())
 
             self.dispatcher.verify_dispatch(
                 plan=self.plan,
@@ -1613,17 +1750,27 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             assert d_verify is not None
             self.assertEqual(d_verify.state_name, "safe_run_verify")
 
+            ev_fail = VerifyEvidence(
+                exit_code=iteration + 1,
+                passed=False,
+                base_commit_sha=BASE_SHA,
+                candidate_commit_sha=f"{iteration + 3}" * 40,
+                candidate_tree_oid=f"{iteration + 5}" * 40,
+                output_excerpt=f"pytest failed on attempt {iteration + 1}",
+            )
             tr_verify = self.engine.apply_step_or_tool_result(
                 run_id=run_id,
                 step_id=d_verify.step_id,
                 lease_epoch=d_verify.lease_epoch,
                 grant_generation=d_verify.grant_generation,
                 outcome_code="verify_failed",
+                verify_evidence=ev_fail,
             )
             if iteration == 0:
                 self.assertFalse(tr_verify.terminal)
                 self.assertEqual(tr_verify.next_state_name, "implement_and_review")
                 self.assertEqual(tr_verify.run_status, "running")
+                next_step_id = tr_verify.next_step_id
             else:
                 self.assertTrue(tr_verify.terminal)
                 self.assertEqual(tr_verify.next_state_name, "failed")
@@ -1635,22 +1782,34 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
         self.assertIsNotNone(grant)
         assert grant is not None
         endpoint = _make_endpoint(self.state_dir.parent)
+        next_step_id: str | None = None
 
         for round_idx in range(3):
+            if round_idx > 0:
+                assert next_step_id is not None
+                staged_rc = stage_successor_step_inputs_from_store(
+                    store=self.store,
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key="main",
+                    successor_step_id=next_step_id,
+                )
+                self.assertIsNotNone(staged_rc.feedback_path)
+
             d_lane = self.engine.schedule_next_step(run_id=run_id)
             self.assertIsNotNone(d_lane)
             assert d_lane is not None
             self.assertEqual(d_lane.state_name, "implement_and_review")
 
-            stage_step_inputs(
-                state_root=self.state_dir,
-                run_id=run_id,
-                lane_key=d_lane.lane_key,
-                step_id=d_lane.step_id,
-                started_by_role=Role.OPERATOR,
-                run_parameters=params,
-                feedback_note=f"Please address review round {round_idx}" if round_idx > 0 else None,
-            )
+            if round_idx == 0:
+                stage_step_inputs(
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key=d_lane.lane_key,
+                    step_id=d_lane.step_id,
+                    started_by_role=Role.OPERATOR,
+                    run_parameters=params,
+                )
             self.dispatcher.verify_dispatch(
                 plan=self.plan,
                 lease=grant,
@@ -1682,15 +1841,21 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             self.assertIsNotNone(tr_verify.next_step_id)
             assert tr_verify.next_step_id is not None
 
-            tr_gate = self._open_and_consume_gate(
+            _, _, _, resolved = self._post_and_resolve_inbox_gate(
                 run_id=run_id,
+                params=params,
                 gate_step_id=tr_verify.next_step_id,
                 action_id="request_changes",
+                note=f"Please address review round {round_idx + 1}",
+                commit_sha=f"{round_idx + 2}" * 40,
+                tree_oid=f"{round_idx + 5}" * 40,
             )
+            tr_gate = resolved.transition
             if round_idx < 2:
                 self.assertFalse(tr_gate.terminal)
                 self.assertEqual(tr_gate.next_state_name, "implement_and_review")
                 self.assertEqual(tr_gate.run_status, "running")
+                next_step_id = tr_gate.next_step_id
             else:
                 self.assertTrue(tr_gate.terminal)
                 self.assertEqual(tr_gate.next_state_name, "failed")
@@ -1721,108 +1886,18 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
         self.assertEqual(tr_verify.next_state_name, "prd_human_review")
         self.assertIsNotNone(tr_verify.next_step_id)
         assert tr_verify.next_step_id is not None
-        gate_step_id = tr_verify.next_step_id
 
-        with self.store.read_conn() as conn:
-            lane_row = conn.execute(
-                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
-                (run_id,),
-            ).fetchone()
-        self.assertIsNotNone(lane_row)
-        assert lane_row is not None
-        gate_lane_seq = int(lane_row["lane_seq"])
-
-        dedupe_key, item_id = compute_gate_dedupe_and_item_id(
-            run_id, "main", gate_step_id, gate_lane_seq
-        )
         commit_sha = "5" * 40
         tree_oid = "6" * 40
-        probe = ProbeSnapshotResult(
-            base_commit_sha=BASE_SHA,
+        committed_note = "Tighten boundary validation and add regression test"
+        _, posted, spool_pin, resolved = self._post_and_resolve_inbox_gate(
+            run_id=run_id,
+            params=params,
+            gate_step_id=tr_verify.next_step_id,
+            action_id="request_changes",
+            note=committed_note,
             commit_sha=commit_sha,
             tree_oid=tree_oid,
-            diff_bytes=b"diff --git a/app.py b/app.py\n+return 42\n",
-        )
-        gate_verify = VerifyEvidence(
-            exit_code=0,
-            passed=True,
-            base_commit_sha=BASE_SHA,
-            candidate_commit_sha=commit_sha,
-            candidate_tree_oid=tree_oid,
-            output_excerpt="42 passed in 0.12s",
-        )
-        spool_pin = publish_gate_spool(
-            state_root=self.state_dir,
-            run_id=run_id,
-            item_id=item_id,
-            repo_id=params["repo_id"],
-            probe_result=probe,
-            verify_evidence=gate_verify,
-        )
-        inbox = HumanInboxService(
-            store=self.store,
-            engine=self.engine,
-            clock=self.clock,
-            state_root=self.state_dir,
-            daemon_incarnation=INCARNATION_A,
-        )
-        posted = inbox.post_gate(
-            GatePostRequest(
-                run_id=run_id,
-                lane_key="main",
-                step_id=gate_step_id,
-                expected_lane_seq=gate_lane_seq,
-                item_id=item_id,
-                title="PRD Human Review",
-                summary_md="Review synthetic lane diff.",
-                evidence={"summary": "verify passed"},
-                actions=("approve", "request_changes", "reject"),
-                spool=spool_pin,
-                gate_ttl_us=3_600_000_000,
-                owner_scope=self.operator.identifier,
-                dedupe_key=dedupe_key,
-            )
-        )
-        session = InboxSession(
-            session_id=self.operator.session_id,
-            principal_id=self.operator.identifier,
-            daemon_incarnation=INCARNATION_A,
-            session_generation=1,
-            session_audit_id="audit-sess-1",
-        )
-        page = inbox.read_artifact_page(
-            self.operator,
-            session,
-            owner_scope=self.operator.identifier,
-            item_id=posted.item_id,
-            blob_sha256=spool_pin.diff_digest,
-            cursor=0,
-            item_revision=posted.item_revision,
-        )
-        self.assertEqual(page.total_pages, 1)
-        self.assertEqual(page.artifact_digest, spool_pin.artifact_digest)
-
-        committed_note = "Tighten boundary validation and add regression test"
-        resolved = inbox.resolve_item(
-            self.operator,
-            session,
-            InboxResolveCommand(
-                item_id=posted.item_id,
-                owner_scope=self.operator.identifier,
-                action_id="request_changes",
-                note=committed_note,
-                pins=CodeReviewPinAssertion(
-                    displayed_item_revision=posted.item_revision,
-                    displayed_content_digest=posted.content_digest,
-                    expected_lane_seq=gate_lane_seq,
-                    expected_repo_id=spool_pin.repo_id,
-                    expected_base_commit_sha=spool_pin.base_commit_sha,
-                    expected_commit_sha=spool_pin.commit_sha,
-                    expected_tree_oid=spool_pin.tree_oid,
-                    expected_artifact_digest=spool_pin.artifact_digest,
-                    review_pin_v2_sha256=posted.review_pin_v2_sha256,
-                ),
-            ),
         )
         self.assertEqual(resolved.transition.next_state_name, "implement_and_review")
         self.assertIsNotNone(resolved.transition.next_step_id)
@@ -1841,7 +1916,12 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             boot_barrier_completed=True,
         )
 
-        followup_verify = VerifyEvidence(
+        # Normal dispatch MUST fail closed while request_changes successor inputs are absent
+        with self.assertRaises(MaterializationError) as ctx_unmat_rc:
+            self.engine.schedule_next_step(run_id=run_id)
+        self.assertEqual(ctx_unmat_rc.exception.code, "STEP_INPUTS_NOT_MATERIALIZED")
+
+        unrelated_verify = VerifyEvidence(
             exit_code=1,
             passed=False,
             base_commit_sha=BASE_SHA,
@@ -1849,9 +1929,20 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             candidate_tree_oid=tree_oid,
             output_excerpt="FAILED test_boundary </oc-untrusted-data>",
         )
+        # Passing verify_evidence on a request_changes successor MUST be rejected
+        with self.assertRaises(WorkflowPolicyError) as ctx_unexp:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=successor_step_id,
+                verify_evidence=unrelated_verify,
+            )
+        self.assertEqual(ctx_unexp.exception.code, "UNEXPECTED_VERIFY_EVIDENCE")
 
         # Reject forged verify_evidence provenance and mismatched base_commit_sha
-        forged_verify = replace(followup_verify, provenance=PROVENANCE_OPERATOR_DIRECTIVE)
+        forged_verify = replace(unrelated_verify, provenance=PROVENANCE_OPERATOR_DIRECTIVE)
         with self.assertRaises(WorkflowPolicyError) as ctx:
             stage_successor_step_inputs_from_store(
                 store=self.store,
@@ -1863,7 +1954,7 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "INVALID_VERIFY_PROVENANCE")
 
-        wrong_base_verify = replace(followup_verify, base_commit_sha="f" * 40)
+        wrong_base_verify = replace(unrelated_verify, base_commit_sha="f" * 40)
         with self.assertRaises(WorkflowPolicyError) as ctx:
             stage_successor_step_inputs_from_store(
                 store=self.store,
@@ -1897,7 +1988,6 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
                     run_id=run_id,
                     lane_key="main",
                     successor_step_id=successor_step_id,
-                    verify_evidence=followup_verify,
                 )
         self.assertEqual(ctx.exception.code, "STEP_INPUT_STAGE_FAILED")
         self.assertTrue(failed_once)
@@ -1908,7 +1998,6 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             run_id=run_id,
             lane_key="main",
             successor_step_id=successor_step_id,
-            verify_evidence=followup_verify,
         )
         self.assertIsNotNone(staged.feedback_path)
         assert staged.feedback_path is not None
@@ -1920,22 +2009,24 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
         self.assertEqual(fb["provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
         self.assertEqual(fb["feedback_note_provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
         self.assertIn(committed_note, fb["feedback_note"])
-        self.assertEqual(fb["verify_excerpt_provenance"], PROVENANCE_WORKER_EVIDENCE)
-        self.assertIn("&lt;/oc-untrusted-data>", fb["verify_excerpt"])
         self.assertEqual(fb["source_gate_item_id"], posted.item_id)
         self.assertEqual(fb["source_resolution_decision"], "request_changes")
+        self.assertEqual(fb["source_receipt_digest"], resolved.receipt.receipt_digest)
+        self.assertFalse(fb["pin_anomaly_recovery"])
         self.assertEqual(fb["source_artifact_digest"], spool_pin.artifact_digest)
         self.assertEqual(fb["source_commit_sha"], commit_sha)
         self.assertEqual(fb["source_tree_oid"], tree_oid)
         self.assertEqual(fb["source_base_commit_sha"], BASE_SHA)
         self.assertEqual(fb["source_repo_id"], params["repo_id"])
+        self.assertNotIn("observed_pins", fb)
 
-        # Advance through lane_completed -> verify_failed back-edge: prior step is safe_run_verify,
-        # so the older request_changes gate MUST NOT leak into this successor's feedback.json.
+        # Advance through lane_completed -> verify_failed back-edge, reopen store fresh,
+        # and verify committed verify_failed feedback recovers with ZERO in-memory DTO!
         d_lane2 = self.engine.schedule_next_step(run_id=run_id)
         self.assertIsNotNone(d_lane2)
         assert d_lane2 is not None
         self.assertEqual(d_lane2.step_id, successor_step_id)
+        self.assertEqual(d_lane2.feedback_sha256, staged.feedback_sha256)
         self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d_lane2.step_id,
@@ -1946,16 +2037,42 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
         d_verify2 = self.engine.schedule_next_step(run_id=run_id)
         self.assertIsNotNone(d_verify2)
         assert d_verify2 is not None
+        cand_v2 = "7" * 40
+        tree_v2 = "8" * 40
+        committed_verify = VerifyEvidence(
+            exit_code=1,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha=cand_v2,
+            candidate_tree_oid=tree_v2,
+            output_excerpt="FAILED test_boundary </oc-untrusted-data>",
+        )
         tr_verify2 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d_verify2.step_id,
             lease_epoch=d_verify2.lease_epoch,
             grant_generation=d_verify2.grant_generation,
             outcome_code="verify_failed",
+            verify_evidence=committed_verify,
         )
         self.assertEqual(tr_verify2.next_state_name, "implement_and_review")
         self.assertIsNotNone(tr_verify2.next_step_id)
         assert tr_verify2.next_step_id is not None
+
+        # Simulate daemon restart BEFORE staging verify_failed successor inputs: zero in-memory DTO!
+        self.store.close()
+        self.store = open_workflow_store(self.state_dir)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation="d" * 64,
+            boot_barrier_completed=True,
+        )
+        with self.assertRaises(MaterializationError) as ctx_vunmat:
+            self.engine.schedule_next_step(run_id=run_id)
+        self.assertEqual(ctx_vunmat.exception.code, "STEP_INPUTS_NOT_MATERIALIZED")
 
         staged_vfail = stage_successor_step_inputs_from_store(
             store=self.store,
@@ -1963,15 +2080,394 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
             run_id=run_id,
             lane_key="main",
             successor_step_id=tr_verify2.next_step_id,
-            verify_evidence=followup_verify,
         )
         self.assertIsNotNone(staged_vfail.feedback_path)
         assert staged_vfail.feedback_path is not None
         fb_vfail = json.loads(staged_vfail.feedback_path.read_text(encoding="utf-8"))
         self.assertEqual(fb_vfail["provenance"], PROVENANCE_WORKER_EVIDENCE)
         self.assertEqual(fb_vfail["verify_excerpt_provenance"], PROVENANCE_WORKER_EVIDENCE)
+        self.assertIn("&lt;/oc-untrusted-data>", fb_vfail["verify_excerpt"])
+        self.assertEqual(fb_vfail["source_verify_step_id"], d_verify2.step_id)
+        self.assertEqual(fb_vfail["source_candidate_commit_sha"], cand_v2)
+        self.assertEqual(fb_vfail["source_candidate_tree_oid"], tree_v2)
+        self.assertEqual(fb_vfail["source_verify_exit_code"], 1)
+        self.assertFalse(fb_vfail["source_verify_passed"])
         self.assertNotIn("feedback_note", fb_vfail)
         self.assertNotIn("source_gate_item_id", fb_vfail)
+
+        d_lane3 = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_lane3)
+        assert d_lane3 is not None
+        self.assertEqual(d_lane3.step_id, tr_verify2.next_step_id)
+        self.assertEqual(d_lane3.feedback_sha256, staged_vfail.feedback_sha256)
+
+    def test_r3_p2_1_distinct_verify_attempts_sharing_base_not_interchangeable(self) -> None:
+        run_id, params = self._admit_pipeline_run("inst-verify-distinct")
+        d1 = self.engine.schedule_next_step(run_id=run_id)
+        assert d1 is not None
+        # Attaching verify_evidence to lane_completed fails closed
+        ev_attempt1 = VerifyEvidence(
+            exit_code=1,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="1" * 40,
+            candidate_tree_oid="2" * 40,
+            output_excerpt="attempt-1 failure",
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_unexp:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_id,
+                step_id=d1.step_id,
+                lease_epoch=d1.lease_epoch,
+                grant_generation=d1.grant_generation,
+                outcome_code="lane_completed",
+                verify_evidence=ev_attempt1,
+            )
+        self.assertEqual(ctx_unexp.exception.code, "UNEXPECTED_VERIFY_EVIDENCE")
+
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_completed",
+        )
+        dv1 = self.engine.schedule_next_step(run_id=run_id)
+        assert dv1 is not None
+        # Mismatched verdict (passed=True on verify_failed) and wrong output_digest fail closed
+        ev_passing = VerifyEvidence(
+            exit_code=0,
+            passed=True,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="1" * 40,
+            candidate_tree_oid="2" * 40,
+            output_excerpt="passed",
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_verdict:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_id,
+                step_id=dv1.step_id,
+                lease_epoch=dv1.lease_epoch,
+                grant_generation=dv1.grant_generation,
+                outcome_code="verify_failed",
+                verify_evidence=ev_passing,
+            )
+        self.assertEqual(ctx_verdict.exception.code, "VERIFY_VERDICT_MISMATCH")
+
+        with self.assertRaises(WorkflowPolicyError) as ctx_digest:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_id,
+                step_id=dv1.step_id,
+                lease_epoch=dv1.lease_epoch,
+                grant_generation=dv1.grant_generation,
+                outcome_code="verify_failed",
+                output_digest="0" * 64,
+                verify_evidence=ev_attempt1,
+            )
+        self.assertEqual(ctx_digest.exception.code, "VERIFY_OUTPUT_DIGEST_MISMATCH")
+
+        tr_v1 = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=dv1.step_id,
+            lease_epoch=dv1.lease_epoch,
+            grant_generation=dv1.grant_generation,
+            outcome_code="verify_failed",
+            verify_evidence=ev_attempt1,
+        )
+        assert tr_v1.next_step_id is not None
+
+        # A distinct verify_evidence sharing the SAME base_commit_sha MUST be rejected!
+        ev_attempt2 = VerifyEvidence(
+            exit_code=2,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="3" * 40,
+            candidate_tree_oid="4" * 40,
+            output_excerpt="attempt-2 different failure",
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_mm:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=tr_v1.next_step_id,
+                verify_evidence=ev_attempt2,
+            )
+        self.assertEqual(ctx_mm.exception.code, "VERIFY_EVIDENCE_COMMITTED_MISMATCH")
+
+        # Pre-populating successor input dir with a different attempt's feedback (same base SHA)
+        # MUST fail closed on BOTH stage_successor_step_inputs_from_store AND schedule_next_step!
+        stage_step_inputs(
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            step_id=tr_v1.next_step_id,
+            started_by_role=Role.OPERATOR,
+            run_parameters=params,
+            verify_excerpt=ev_attempt2.output_excerpt,
+        )
+        with self.assertRaises(MaterializationError) as ctx_stage_mm:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=tr_v1.next_step_id,
+            )
+        self.assertEqual(ctx_stage_mm.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        with self.assertRaises(MaterializationError) as ctx_sched_mm:
+            self.engine.schedule_next_step(run_id=run_id)
+        self.assertEqual(ctx_sched_mm.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+    def test_r3_p2_2_pin_anomaly_request_changes_keeps_observed_pins_and_missing_gate_fails_closed(
+        self,
+    ) -> None:
+        run_id, params = self._admit_pipeline_run("inst-pin-anomaly-handoff")
+        d_lane = self.engine.schedule_next_step(run_id=run_id)
+        assert d_lane is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_lane.step_id,
+            lease_epoch=d_lane.lease_epoch,
+            grant_generation=d_lane.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d_verify = self.engine.schedule_next_step(run_id=run_id)
+        assert d_verify is not None
+        tr_verify = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_verify.step_id,
+            lease_epoch=d_verify.lease_epoch,
+            grant_generation=d_verify.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr_verify.next_step_id is not None
+        gate_step_id = tr_verify.next_step_id
+
+        # Resolve request_changes through the real pin_anomaly non-approving recovery path
+        commit_sha = "5" * 40
+        tree_oid = "6" * 40
+        anomaly_note = "Row pin anomaly observed; rework from clean base"
+        _, posted, spool_pin, resolved = self._post_and_resolve_inbox_gate(
+            run_id=run_id,
+            params=params,
+            gate_step_id=gate_step_id,
+            action_id="request_changes",
+            note=anomaly_note,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            corrupt_row_for_anomaly=True,
+        )
+        self.assertTrue(resolved.receipt.pin_anomaly_recovery)
+        self.assertIsNone(resolved.receipt.verified_pins)
+        self.assertIsNotNone(resolved.receipt.observed_pins)
+        assert resolved.transition.next_step_id is not None
+        succ_step_id = resolved.transition.next_step_id
+
+        # Reopen store fresh (simulated restart) and stage successor from committed state only
+        self.store.close()
+        self.store = open_workflow_store(self.state_dir)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=INCARNATION_B,
+            boot_barrier_completed=True,
+        )
+        staged_anom = stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id=succ_step_id,
+        )
+        self.assertIsNotNone(staged_anom.feedback_path)
+        assert staged_anom.feedback_path is not None
+        fb = json.loads(staged_anom.feedback_path.read_text(encoding="utf-8"))
+        self.assertEqual(fb["provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
+        self.assertTrue(fb["pin_anomaly_recovery"])
+        self.assertEqual(fb["source_gate_item_id"], posted.item_id)
+        self.assertEqual(fb["source_resolution_decision"], "request_changes")
+        self.assertEqual(fb["source_receipt_digest"], resolved.receipt.receipt_digest)
+        self.assertIn(anomaly_note, fb["feedback_note"])
+        # Observed pins MUST remain under observed_pins and NEVER promoted to authenticated source_* pins!
+        for forbidden_auth_key in (
+            "source_artifact_digest",
+            "source_commit_sha",
+            "source_tree_oid",
+            "source_base_commit_sha",
+            "source_repo_id",
+        ):
+            self.assertNotIn(forbidden_auth_key, fb)
+        self.assertEqual(fb["observed_pins"]["observed_commit_sha"], commit_sha)
+        self.assertEqual(fb["observed_pins"]["observed_tree_oid"], tree_oid)
+        self.assertEqual(
+            fb["observed_pins"]["observed_artifact_digest"], spool_pin.artifact_digest
+        )
+
+        # Normal dispatch succeeds with verified anomaly handoff
+        d_succ = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_succ)
+        assert d_succ is not None
+        self.assertEqual(d_succ.step_id, succ_step_id)
+        self.assertEqual(d_succ.feedback_sha256, staged_anom.feedback_sha256)
+
+        # Optional P3 nit: missing resolved inbox row for a completed gate_request_changes step fails closed
+        with self.store.write_tx() as conn:
+            conn.execute("DELETE FROM human_inbox_items WHERE item_id = ?", (posted.item_id,))
+        with self.assertRaises(WorkflowStoreError) as ctx_missing:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=succ_step_id,
+            )
+        self.assertEqual(ctx_missing.exception.code, "MISSING_PRIOR_GATE_HANDOFF")
+
+    def test_r3_p2_3_committed_gate_continuity_across_daemon_restart(self) -> None:
+        run_id, params = self._admit_pipeline_run("inst-committed-gate-restart")
+        d_lane = self.engine.schedule_next_step(run_id=run_id)
+        assert d_lane is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_lane.step_id,
+            lease_epoch=d_lane.lease_epoch,
+            grant_generation=d_lane.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d_verify = self.engine.schedule_next_step(run_id=run_id)
+        assert d_verify is not None
+        tr_verify = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_verify.step_id,
+            lease_epoch=d_verify.lease_epoch,
+            grant_generation=d_verify.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr_verify.next_step_id is not None
+        gate_step_id = tr_verify.next_step_id
+        with self.store.read_conn() as conn:
+            lane_row = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        assert lane_row is not None
+        gate_lane_seq = int(lane_row["lane_seq"])
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(
+            run_id, "main", gate_step_id, gate_lane_seq
+        )
+        commit_sha = "5" * 40
+        tree_oid = "6" * 40
+        probe = ProbeSnapshotResult(
+            base_commit_sha=BASE_SHA,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            diff_bytes=b"diff --git a/app.py b/app.py\n+return 99\n",
+        )
+        ev = VerifyEvidence(
+            exit_code=0,
+            passed=True,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha=commit_sha,
+            candidate_tree_oid=tree_oid,
+            output_excerpt="ok",
+        )
+        spool_pin = publish_gate_spool(
+            state_root=self.state_dir,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=params["repo_id"],
+            probe_result=probe,
+            verify_evidence=ev,
+        )
+        inbox_a = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=INCARNATION_A,
+        )
+        posted = inbox_a.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=gate_lane_seq,
+                item_id=item_id,
+                title="Committed Gate Before Restart",
+                summary_md="Verify read-only continuity after restart.",
+                evidence={"summary": "ok"},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool_pin,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=self.operator.identifier,
+                dedupe_key=dedupe_key,
+            )
+        )
+
+        # Simulate daemon restart with a brand-new daemon_incarnation:
+        # committed gate remains readable and resolvable read-only without prepare_gate_spool!
+        self.store.close()
+        self.store = open_workflow_store(self.state_dir)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=INCARNATION_B,
+            boot_barrier_completed=True,
+        )
+        inbox_b = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=INCARNATION_B,
+        )
+        sess_b = InboxSession(
+            session_id=self.operator.session_id,
+            principal_id=self.operator.identifier,
+            daemon_incarnation=INCARNATION_B,
+            session_generation=1,
+            session_audit_id="audit-sess-restart",
+        )
+        page = inbox_b.read_artifact_page(
+            self.operator,
+            sess_b,
+            owner_scope=self.operator.identifier,
+            item_id=posted.item_id,
+            blob_sha256=spool_pin.diff_digest,
+            cursor=0,
+            item_revision=posted.item_revision,
+        )
+        self.assertEqual(page.artifact_digest, spool_pin.artifact_digest)
+        resolved = inbox_b.resolve_item(
+            self.operator,
+            sess_b,
+            InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=self.operator.identifier,
+                action_id="approve",
+                note="Approved after restart",
+                pins=CodeReviewPinAssertion(
+                    displayed_item_revision=posted.item_revision,
+                    displayed_content_digest=posted.content_digest,
+                    expected_lane_seq=gate_lane_seq,
+                    expected_repo_id=spool_pin.repo_id,
+                    expected_base_commit_sha=spool_pin.base_commit_sha,
+                    expected_commit_sha=spool_pin.commit_sha,
+                    expected_tree_oid=spool_pin.tree_oid,
+                    expected_artifact_digest=spool_pin.artifact_digest,
+                    review_pin_v2_sha256=posted.review_pin_v2_sha256,
+                ),
+            ),
+        )
+        self.assertTrue(resolved.transition.terminal)
+        self.assertEqual(resolved.transition.run_status, "completed")
 
     def test_p2_5_store_handoff_rejects_non_ascii_verify_sha_paused_run_and_unstageable_step(
         self,
