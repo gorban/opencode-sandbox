@@ -102,6 +102,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   [public text implementation walkthrough](spikes/i4f/public-text-admission/IMPLEMENTATION_GATE1.md)
   before coding. No real provider or subscription is part of this capture.
 
+- [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
+  against synthetic evidence using the offline packet codec and replay suite
+  (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
