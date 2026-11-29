@@ -693,8 +693,9 @@ class CaptureGuardTests(unittest.TestCase):
             with closing(sqlite3.connect(scratch.root / ledger.name)) as db, db:
                 db.execute("UPDATE handoff SET batch = X'73656e74696e656c'")
             self.assert_handoff_recovery(scratch, turns, ledger, FixtureMismatch("synthetic capture failure"))
+            history = self.first_turn()
             with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
-                turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), upstream)
+                turns.dispatch(AUTHORITY, "ses_capture", history, upstream)
             upstream.assert_called_once()
 
     def test_published_handoff_version_drift_before_frames_or_after_submission_retires(self):
@@ -727,8 +728,9 @@ class CaptureGuardTests(unittest.TestCase):
                 else:
                     self.assertIn(b"event: ", worker.recv(4096))
                 self.assert_handoff_recovery(scratch, turns, ledger, raised.exception)
+                history = self.first_turn()
                 with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
-                    turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), upstream)
+                    turns.dispatch(AUTHORITY, "ses_capture", history, upstream)
                 upstream.assert_called_once()
 
     def test_published_handoff_version_drift_before_continuation_never_claims_or_sends(self):
