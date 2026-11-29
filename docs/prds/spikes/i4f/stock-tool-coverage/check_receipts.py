@@ -75,7 +75,7 @@ def enum(value, *options):
 
 
 def inventory(value):
-    require(type(value) is list and 0 <= len(value) <= len(DECLARATIONS), "INVENTORY")
+    require(type(value) is list and len(value) <= len(DECLARATIONS), "INVENTORY")
     names = set()
     for declaration in value:
         fields(declaration, "name type digest")
@@ -183,6 +183,11 @@ def consistent_bytes(initial, continuation):
         for request, semantics in observations:
             require(declarations_by_request.setdefault(request, semantics) == semantics,
                     "REQUEST_SEMANTICS")
+
+    # Only continuation requests include the newly completed call and result.
+    require(initial["projection"]["envelope"] != continuation["ingress"]["request"]
+            and initial["ingress"]["request"] != continuation["projection"]["envelope"],
+            "REQUEST_SEMANTICS")
 
     # The two classified outcomes are one_function_call and text_only. In
     # one byte domain the same authenticated response cannot have both.

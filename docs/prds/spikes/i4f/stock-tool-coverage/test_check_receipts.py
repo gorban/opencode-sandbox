@@ -368,10 +368,10 @@ class ReceiptTests(unittest.TestCase):
                 reuse_request_digest(receipts, projected_phase, ingress_phase)
                 self.assert_refused(receipts, "REQUEST_SEMANTICS")
 
-    def test_compatible_crossed_request_inventory_can_share_digest(self):
+    def test_matching_declarations_cannot_share_digest_across_hops(self):
         receipts = fixture()
         reuse_request_digest(receipts, "initial", "continuation")
-        self.assertEqual(check(encode(receipts)), "CONSISTENT_SYNTHETIC")
+        self.assert_refused(receipts, "REQUEST_SEMANTICS")
 
     def test_bounded_decoding_and_fixed_reasons(self):
         for raw, reason in (
