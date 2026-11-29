@@ -143,11 +143,27 @@ routing, exposure or revocation goes through both reviews before use by another 
   devbox and confirmed removal of the test pods, volumes, and secrets.
   The private guest evidence includes a redacted summary with SHA-256
   `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
+- [x] Record the private synthetic Full-tools sealed run at tree
+  `f62fb4106cba61de6e22d194083c7a552df500a1` (source archive SHA-256
+  `9e804189666d0a22590eb86d6313efdbff3ae070d7d32f310ac26b60c43cdb9c`).
+  Stock OpenCode completed patch, read, and shell with three continuations. The independent
+  guest summary corroborated both five-request synthetic cases, their expected job bytes,
+  paired peer retirement, and zero secrets. Cleanup was independently verified before the guest
+  stopped. The first read to observe end-of-stream or a terminal transport error on the original
+  fake-upstream TLS socket began after terminal grant readback. Actual closure time and causal
+  attribution remain open. The retained redacted proof result has SHA-256
+  `055646826beb32ca7a1e769674032c72c36e000f61ab89aeb03a9f0ec7aa54d6`.
+- [ ] Repeat the sealed proof on the final source after
+  [failed-launch cleanup (#125)](https://github.com/gorban/opencode-sandbox/pull/125),
+  [prepared provider admission (#133)](https://github.com/gorban/opencode-sandbox/pull/133), and the
+  separately reviewed synthetic public-launch text implementation from the
+  [text admission walkthrough (#145)](https://github.com/gorban/opencode-sandbox/pull/145) have
+  merged. Requalify the [durable handoff fixture (#121)](https://github.com/gorban/opencode-sandbox/pull/121)
+  on that exact source.
 - [ ] Verify the [offline durable handoff fixture](spikes/i4f/tool-continuation/WALKTHROUGH.md)
   on the exact reviewed head. It records a pending batch before stock OpenCode receives tool
   frames and requires full submission to the original socket before enabling continuation.
   Stock OpenCode writes through `patch`, reads through `read`, and executes through `shell`.
-- [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
 - [ ] Land the [synthetic public Full text predecessor](spikes/i4f/public-text-admission/WALKTHROUGH.md)
   before stock tool admission. Verify one approved zero-tool turn on the original worker
   descriptor, durable settlement before response delivery, and owned-resource retirement in a
@@ -206,9 +222,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
   no grant, bearer or listener. Verify its retirement before the first executable generation.
-- [ ] Obtain separate Gate 1 security and general review of production writer composition before
-  wiring live config, policy, lease, credential and shared exposure paths. Require the deployed
-  credential and egress audit and independent Google wire and usage evidence before live admission.
+- [ ] Obtain separate Gate 1 security and general review of the
+  [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md) and resolve
+  its [deployment and feasibility gates](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+  before wiring live config, policy, lease, credential and shared exposure paths. Require the
+  deployed credential and egress audit and independent Google wire and usage evidence before
+  live admission.
 - [ ] Qualify the exact synthetic Full path in an enforcing Podman guest, then separately authorized
   live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
   record each placement, source revision, route attribution, isolation and verified cleanup.
@@ -280,7 +299,10 @@ calls, and verified container/scratch cleanup.
     Gate 2 re-review remains open.
   - [x] Record the [offline fake-upstream admission walkthrough](spikes/i4f/claude-live-route/OFFLINE_UPSTREAM_WALKTHROUGH.md)
     with one-use request, fenced peer acceptance and private settlement controls
-    (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.
+    (`codex/claude-offline-route-fixture`).
+  - [x] Exercise the offline admission fixture with a real holder pipe and durable journal,
+    one-use fake peer inference, and fault checks for stop, expiry, route drift and private
+    evidence redaction (`codex/claude-offline-upstream-fixture`).
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the

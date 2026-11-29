@@ -134,9 +134,13 @@ class Terminal:
             self.run("kill-server", timeout=max(0, deadline - time.monotonic()))
             server.wait(timeout=max(0, deadline - time.monotonic()))
 
-    def start(self, *command, width=104):
+    def start(self, *command, width=104, cwd=None):
         launcher = shlex.join(command) + '; result=$?; printf "\\nFixture exit %s\\n" "$result"; sleep 120'
-        self.run("new-session", "-d", "-s", "stock", "-x", str(width), "-y", "38", "/usr/bin/bash", "-c", launcher)
+        if cwd is not None and not Path(cwd).is_absolute():
+            raise ValueError("Foreground launch directory must be absolute")
+        cwd_args = ("-c", str(cwd)) if cwd is not None else ()
+        self.run("new-session", "-d", "-s", "stock", "-x", str(width), "-y", "38", *cwd_args,
+                 "/usr/bin/bash", "-c", launcher)
 
     def type_line(self, value):
         self.run("send-keys", "-t", "stock", "-l", value)

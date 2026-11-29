@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
@@ -28,6 +29,9 @@ sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
 from oc_openai.session_broker import SessionBroker
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
+from oc_providers.catalog import plan_interactive_launch
+from oc_providers.config import LaunchDefaults, ProviderConfig
+from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
 import stock_worker_tools_capture as capture_fixture
 import stock_worker_tools_guest as guest_fixture
 import stock_worker_tools_projection as projection_fixture
@@ -1602,28 +1606,90 @@ class DriverGuardTests(unittest.TestCase):
         upstream.assert_not_called()
 
     def test_foreground_checks_complete_disclosure_before_sending_yes(self):
-        provider = (f"Provider openai/{LABEL} [{PROVIDER}]: auth=subscription, "
+        provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                     f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
         launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "
-                  "Workspace: /sandbox/construct")
+                  f"Workspace: automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}")
         prompt = "Start interactive OpenCode session for instance 'default'? [y/N]"
         term = MagicMock()
-        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected"):
+        fallback = "No API-key fallback will be forwarded. Provider tokens stay on the workstation"
+        valid = (provider, launch, fallback, "behind isolated relays.", prompt)
+        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected",
+                        launch.replace("automatic selection for", "explicit selection for")):
             with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
                 term.await_screen.return_value = "\n".join(
-                    (provider, altered, "No API-key fallback will be forwarded.", prompt))
-                # Both prefixes matched the earlier launcher predicate.
+                    (provider, altered, fallback, prompt))
                 self.assertIn(f"Initial active model: {PROVIDER}/{MODEL}", altered)
-                self.assertIn("Workspace: /sandbox/construct", altered)
                 with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
                     confirm_foreground(term, approve=True)
                 term.type_line.assert_not_called()
                 no_slot.assert_not_called()
-        term.await_screen.return_value = "\n".join((provider, launch, "No API-key fallback will be forwarded.", prompt))
+        for altered in (valid[:1] + valid[:1] + valid[1:],
+                        (launch, provider, *valid[2:]),
+                        (*valid[:-1], prompt, "Unexpected trailing text"),
+                        ("Excluded provider google/other", *valid),
+                        (provider, launch, prompt, fallback)):
+            with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
+                term.await_screen.return_value = "\n".join(altered)
+                with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
+                    confirm_foreground(term, approve=True)
+                term.type_line.assert_not_called()
+                no_slot.assert_not_called()
+        term.await_screen.return_value = "\n".join(valid)
         with patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
             confirm_foreground(term, approve=True)
         no_slot.assert_called_once_with()
         term.type_line.assert_called_once_with("y")
+        term.type_line.reset_mock()
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(term, approve=False)
+        term.type_line.assert_called_once_with("n")
+
+    def test_foreground_launch_directory_is_explicit_and_absolute(self):
+        term = Terminal(Path("/tmp/unused-stock-terminal"), {})
+        with patch.object(term, "run") as run:
+            term.start("/source/oc-sandbox", width=160, cwd=guest_fixture.PROJECTED_TREE)
+            self.assertEqual(run.call_args.args[0:11],
+                             ("new-session", "-d", "-s", "stock", "-x", "160", "-y", "38", "-c",
+                              str(guest_fixture.PROJECTED_TREE), "/usr/bin/bash"))
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "absolute"):
+                term.start("/source/oc-sandbox", cwd="relative")
+            run.assert_not_called()
+
+    def test_current_admission_disclosure_survives_terminal_wrapping(self):
+        spec = ProviderInstanceSpec("openai", LABEL, True, "subscription")
+        ready = InstancePreflight(spec, ReadinessState.READY, (MODEL,),
+                                  route_policy="subscription (no verified spending ceiling)")
+        config = ProviderConfig((spec,), {}, LaunchDefaults(("openai", LABEL), MODEL))
+        adapter = MagicMock(requires_prepared_grant=False)
+        adapter.is_qualified.return_value = True
+        lines = []
+        terminal = MagicMock()
+        terminal.write.side_effect = lines.append
+        terminal.confirm.side_effect = lambda prompt: lines.append(prompt + " [y/N]") or True
+        plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="default",
+            config=config, adapters={"openai": adapter}, terminal=terminal,
+            workspace_description=f"automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}",
+            preflight=lambda _adapter, _spec: ready,
+        )
+        wrapped = "\n".join(part for line in lines for part in textwrap.wrap(line, width=160))
+        self.assertIn("No API-key fallback will be forwarded.", wrapped)
+        screen = MagicMock()
+        screen.await_screen.return_value = wrapped
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(screen, approve=False)
+        screen.type_line.assert_called_once_with("n")
+
+    def test_worker_directory_is_verified_before_any_worker_command(self):
+        worker = {"Id": "worker", "Pod": "owned", "State": {"Running": True},
+                  "Config": {"WorkingDir": "/wrong"}}
+        relay = {"Id": "relay", "Pod": "owned", "State": {"Running": True}}
+        with patch("stock_worker_tools_guest.run_worker") as run_worker:
+            with self.assertRaisesRegex(FixtureMismatch, "working directory"):
+                guest_fixture.verify_isolation(worker, relay)
+            run_worker.assert_not_called()
 
     def test_idle_requires_the_final_title(self):
         pending = {"messages": [{"type": "idle"}], "info": {"title": "pending"}}

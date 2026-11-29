@@ -183,6 +183,8 @@ def verify_isolation(worker, relay):
     wid, rid = worker["Id"], relay["Id"]
     require(worker["State"]["Running"] and relay["State"]["Running"] and worker["Pod"] == relay["Pod"],
             "Worker and relay are outside the admitted pod")
+    require(worker.get("Config", {}).get("WorkingDir") == WORKSPACE,
+            "Managed worker working directory differs from the approved job")
     require(run_worker(wid, "sha256sum", "/usr/local/bin/opencode").stdout.decode().split()[0] == STOCK_SHA256,
             "Worker OpenCode binary differs from the stock pin")
     for item in (worker, relay):
@@ -427,15 +429,21 @@ def confirm_foreground(terminal, *, approve):
     screen = terminal.await_screen(lambda page: any(line.strip() == prompt for line in page.splitlines()),
                                    "the exact foreground launch confirmation")
     lines = [line.strip() for line in screen.splitlines()]
-    provider = (f"Provider openai/{LABEL} [{PROVIDER}]: auth=subscription, "
+    provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                 f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
-    launch = f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | Workspace: {WORKSPACE}"
-    require([line for line in lines if line.startswith("Provider ")] == [provider]
-            and [line for line in lines if line.startswith("Initial active model:")] == [launch]
-            and any(line.startswith("No API-key fallback will be forwarded.") for line in lines),
+    launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "
+              f"Workspace: automatic selection for {ascii(str(PROJECTED_TREE))}")
+    provider_rows = [index for index, line in enumerate(lines) if line.startswith("Provider ")]
+    launch_rows = [index for index, line in enumerate(lines) if line.startswith("Initial active model:")]
+    fallback_rows = [index for index, line in enumerate(lines)
+                     if line.startswith("No API-key fallback will be forwarded.")]
+    prompt_rows = [index for index, line in enumerate(lines) if line.endswith("[y/N]")]
+    require(not any(line.startswith("Excluded provider ") for line in lines)
+            and len(provider_rows) == len(launch_rows) == len(fallback_rows) == len(prompt_rows) == 1
+            and lines[provider_rows[0]] == provider and lines[launch_rows[0]] == launch
+            and provider_rows[0] < launch_rows[0] < fallback_rows[0] < prompt_rows[0]
+            and lines[prompt_rows[0]] == prompt and prompt_rows[0] == len(lines) - 1,
             "Foreground route, billing, model or workspace differs from the approved launch")
-    require([line for line in lines if line.endswith("[y/N]")] == [prompt],
-            "An unapproved foreground confirmation was displayed")
     assert_no_slot()
     terminal.type_line("y" if approve else "n")
 
@@ -499,7 +507,7 @@ def launch(state, case, verify_active=None, *, verify_inventory=None):
         terminal = Terminal(Path(temporary), {**TERM_ENV, "CONTAINER_ID": os.environ.get("CONTAINER_ID", "")})
         failure = None
         try:
-            terminal.start(str(PROJECTED_TREE / "oc-sandbox"), width=160)
+            terminal.start(str(PROJECTED_TREE / "oc-sandbox"), width=160, cwd=PROJECTED_TREE)
             register(int(terminal.run("display-message", "-p", "-t", "stock", "#{pane_pid}")))
             confirm_foreground(terminal, approve=case != "decline")
             if case == "decline":
