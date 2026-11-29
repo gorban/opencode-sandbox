@@ -49,8 +49,9 @@ class NativeTextTests(unittest.TestCase):
         self.assertEqual(verify_init(line(ready)), SESSION)
         for field, bad in (("model", "other"), ("tools", ["Bash"]), ("apiKeySource", "apiKeyHelper"),
                            ("mcp_servers", ["extra"]), ("plugins", ["extra"]), ("session_id", "other")):
+            invalid_line = line({**ready, field: bad})
             with self.subTest(field=field), self.assertRaisesRegex(HolderRefused, REFUSED):
-                verify_init(line({**ready, field: bad}))
+                verify_init(invalid_line)
 
     def test_fixed_stdin_and_exact_ok(self):
         self.assertEqual(native_user_frame(MESSAGE), (
@@ -88,10 +89,11 @@ class NativeTextTests(unittest.TestCase):
             (2, {"usage": {"input_tokens": -1}}),
         ]
         for position, fields in changes:
+            replies = transcript()
+            replies[position].update(fields)
+            encoded = list(map(line, replies))
             with self.subTest(fields=fields), self.assertRaisesRegex(HolderRefused, REFUSED):
-                replies = transcript()
-                replies[position].update(fields)
-                verify_turn(map(line, replies), SESSION, MESSAGE)
+                verify_turn(encoded, SESSION, MESSAGE)
 
 
 @unittest.skipUnless(hasattr(os, "pidfd_open"), "requires Linux pidfds")
