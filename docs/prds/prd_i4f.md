@@ -64,6 +64,14 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+### Stock Mini model palette
+
+- [x] Complete security and general review of the
+  [Mini Ctrl-P Gate 1 design](spikes/i4f/mini-model-palette/WALKTHROUGH.md) at
+  `82c3add87c75400499ab02a3ea6622e81bb3d938`.
+- [ ] Implement managed Mini Ctrl-P palette access and complete the attended Podman proof.
+  Verify Full parity, normal exit, cancellation, and owned-resource cleanup.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
