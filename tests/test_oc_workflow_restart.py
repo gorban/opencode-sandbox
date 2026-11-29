@@ -2301,6 +2301,88 @@ class TestWorkflowRestartOptionA(unittest.TestCase):
         self.assertEqual(verified_post.grant_generation, res_post.grant_generation)
         verify_audit_chain(self.store.conn)
 
+    def test_22_r2_non_ascii_digests_fail_closed_without_type_error(self) -> None:
+        """R2-1 regression: non-ASCII digests in inputs or tampered DB rows fail closed, never TypeError."""
+        non_ascii_64 = "\u00e9" * 64
+        gen_ok = self._seed_run(run_id="run_ascii_ok", instance_name="inst-ascii-ok", status="running")
+        self._seed_run(run_id="run_ascii_bad", instance_name="inst-ascii-bad", status="running")
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertEqual(boot.mode, "ready")
+
+        # 1. Non-ASCII card_digest on approve_resume_batch -> WorkflowStaleError (not TypeError)
+        card = ctrl.build_resume_batch_card(self.op_session, include_run_ids=["run_ascii_ok"])
+        with self.assertRaises(WorkflowStaleError) as ctx_card:
+            ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=card.card_id,
+                card_digest=non_ascii_64,
+                selected_run_ids=["run_ascii_ok"],
+            )
+        self.assertEqual(ctx_card.exception.code, "CARD_DIGEST_MISMATCH")
+
+        # Approve run_ascii_ok so we can test apply_step_callback_fence with non-ASCII expected digests
+        receipts = ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=["run_ascii_ok"],
+        )
+        resumed_gen = receipts[0].grant_generation
+        self.assertGreater(resumed_gen, gen_ok)
+        self._seed_step(
+            run_id="run_ascii_ok",
+            step_id="step_ascii",
+            status="leased",
+            side_effecting=0,
+            lease_epoch=boot.supervisor_epoch,
+            grant_generation=resumed_gen,
+        )
+
+        # 2. Non-ASCII expected_spec_digest and expected_plan_digest on callback fence -> WorkflowStaleError
+        with self.assertRaises(WorkflowStaleError) as ctx_spec:
+            ctrl.apply_step_callback_fence(
+                run_id="run_ascii_ok",
+                step_id="step_ascii",
+                lease_epoch=boot.supervisor_epoch,
+                grant_generation=resumed_gen,
+                expected_spec_digest=non_ascii_64,
+            )
+        self.assertEqual(ctx_spec.exception.code, ERR_STALE_GRANT_GENERATION_OR_LEASE)
+
+        with self.assertRaises(WorkflowStaleError) as ctx_plan:
+            ctrl.apply_step_callback_fence(
+                run_id="run_ascii_ok",
+                step_id="step_ascii",
+                lease_epoch=boot.supervisor_epoch,
+                grant_generation=resumed_gen,
+                expected_plan_digest=non_ascii_64,
+            )
+        self.assertEqual(ctx_plan.exception.code, ERR_STALE_GRANT_GENERATION_OR_LEASE)
+
+        # 3. Tampered 64-char non-ASCII workflow_runs.spec_digest: build_resume_batch_card does NOT crash
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET spec_digest = ? WHERE run_id = 'run_ascii_bad'",
+                (non_ascii_64,),
+            )
+        card_after = ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual(card_after.eligible_entries, ())
+        excl_map = {x.run_id: x.exclusion_reasons for x in card_after.excluded_runs_with_reasons}
+        self.assertIn("digest_mismatch", excl_map["run_ascii_bad"])
+
+        # 4. Tampered 64-char non-ASCII workflow_runs.spec_digest: boot_workflow_engine does NOT crash
+        ctrl2 = self._new_controller()
+        boot2 = ctrl2.boot_workflow_engine()
+        self.assertEqual(boot2.mode, "ready")
+        bad_run = self._get_run("run_ascii_bad")
+        self.assertEqual(bad_run["status"], "paused")
+        self.assertIn("digest_mismatch", json.loads(str(bad_run["pause_reasons_json"])))
+        # Healthy sibling run_ascii_ok still gets paused cleanly for batch approval
+        card2 = ctrl2.build_resume_batch_card(self.op_session)
+        self.assertEqual([e.run_id for e in card2.eligible_entries], ["run_ascii_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

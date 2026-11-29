@@ -52,6 +52,7 @@ from oc_workflow.plan import (
 from oc_workflow.ports import (
     AutonomyMode,
     ClockPort,
+    DEFAULT_WAKE_GRACE_US,
     DegradedStatePort,
     MAX_ACTIVE_WORKFLOW_RUNS,
     MAX_STEPS_PER_RUN,
@@ -559,6 +560,7 @@ def _restore_paused_awakeables_and_timers_in_tx(
     *,
     run_id: str,
     now_us: int,
+    wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
 ) -> None:
     conn.execute(
         """
@@ -581,7 +583,7 @@ def _restore_paused_awakeables_and_timers_in_tx(
          WHERE run_id = ?
            AND status = 'suspended'
         """,
-        (now_us, run_id),
+        (now_us + wake_grace_us, run_id),
     )
 
 
@@ -602,6 +604,7 @@ def _unpause_reconciled_run_in_tx(
     run: Mapping[str, Any],
     lease_valid: bool,
     now_us: int,
+    wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
 ) -> None:
     run_id = str(run["run_id"])
     if not _is_snapshot_intact_in_tx(conn, run):
@@ -634,7 +637,9 @@ def _unpause_reconciled_run_in_tx(
         """,
         (now_us, run_id),
     )
-    _restore_paused_awakeables_and_timers_in_tx(conn, run_id=run_id, now_us=now_us)
+    _restore_paused_awakeables_and_timers_in_tx(
+        conn, run_id=run_id, now_us=now_us, wake_grace_us=wake_grace_us
+    )
 
 
 def _update_run_pause_after_reconcile_in_tx(
@@ -643,6 +648,7 @@ def _update_run_pause_after_reconcile_in_tx(
     run: Mapping[str, Any],
     lease_valid: bool,
     now_us: int,
+    wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
 ) -> None:
     run_id = str(run["run_id"])
     row = conn.execute(
@@ -657,7 +663,13 @@ def _update_run_pause_after_reconcile_in_tx(
     if remaining == 0 and "needs_reconcile" in reasons:
         new_reasons = [r for r in reasons if r != "needs_reconcile"]
         if str(run["status"]) == "paused" and not new_reasons:
-            _unpause_reconciled_run_in_tx(conn, run=run, lease_valid=lease_valid, now_us=now_us)
+            _unpause_reconciled_run_in_tx(
+                conn,
+                run=run,
+                lease_valid=lease_valid,
+                now_us=now_us,
+                wake_grace_us=wake_grace_us,
+            )
             return
         conn.execute(
             """
@@ -797,6 +809,7 @@ class WorkflowEngine:
         degraded_port: DegradedStatePort | None = None,
         boot_barrier_completed: bool = False,
         supervisor_epoch: int = 1,
+        wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
     ) -> None:
         self.store = store
         self.staging = staging
@@ -809,6 +822,9 @@ class WorkflowEngine:
         )
         self.supervisor_epoch = require_strict_int(
             supervisor_epoch, label="supervisor_epoch", min_value=1
+        )
+        self.wake_grace_us = require_strict_int(
+            wake_grace_us, label="wake_grace_us", min_value=0
         )
         self._digest_locks_guard = threading.Lock()
         self._digest_locks: dict[str, threading.Lock] = {}
@@ -2054,7 +2070,11 @@ class WorkflowEngine:
                 return
         lease_valid = self._is_run_lease_active_in_tx(conn, run, now_us=now_us)
         _update_run_pause_after_reconcile_in_tx(
-            conn, run=run, lease_valid=lease_valid, now_us=now_us
+            conn,
+            run=run,
+            lease_valid=lease_valid,
+            now_us=now_us,
+            wake_grace_us=self.wake_grace_us,
         )
 
     def _reconcile_requeue_in_tx(
@@ -2099,7 +2119,11 @@ class WorkflowEngine:
         )
         lease_valid = self._is_run_lease_active_in_tx(conn, run, now_us=now_us)
         _update_run_pause_after_reconcile_in_tx(
-            conn, run=run, lease_valid=lease_valid, now_us=now_us
+            conn,
+            run=run,
+            lease_valid=lease_valid,
+            now_us=now_us,
+            wake_grace_us=self.wake_grace_us,
         )
         _record_reconciliation_receipt_in_tx(
             conn,

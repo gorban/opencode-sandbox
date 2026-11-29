@@ -601,7 +601,7 @@ class InMemoryWorkflowLeasePort:
             conf.reachable_effects != req.reachable_effects,
             conf.route_kind != req.route_kind,
             not _digest_matches(conf.run_parameters_digest, req.run_parameters_digest),
-            not hmac.compare_digest(conf.confirmed_by, actor.identifier),
+            not _digest_matches(conf.confirmed_by, actor.identifier),
         )
         if any(mismatches):
             raise WorkflowAuthError(

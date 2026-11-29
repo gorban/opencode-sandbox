@@ -48,6 +48,7 @@ from oc_workflow.plan import (
     compile_workflow_plan_wave1,
 )
 from oc_workflow.ports import (
+    DEFAULT_WAKE_GRACE_US,
     FakeClock,
     InMemoryWorkflowLeasePort,
     MAX_ACTIVE_WORKFLOW_RUNS,
@@ -1894,7 +1895,7 @@ class TestGate2Regressions(_EngineTestBase):
         self.assertIsNone(aw_res["paused_remaining_ttl_us"])
         self.assertEqual(tmr_res["status"], "pending")
         self.assertIsNone(tmr_res["suspended_at_us"])
-        self.assertEqual(tmr_res["fire_at_wall_us"], resume_us)
+        self.assertEqual(tmr_res["fire_at_wall_us"], resume_us + DEFAULT_WAKE_GRACE_US)
 
         # 4. Sole needs_reconcile with tampered snapshot stays paused with ["digest_mismatch"]
         plan_tamper = self._compile_plan(skill_bytes=SKILL_BYTES_V2)
@@ -2336,7 +2337,7 @@ class TestGate2Regressions(_EngineTestBase):
         self.assertIsNone(aw["paused_remaining_ttl_us"])
         self.assertEqual(tmr["status"], "pending")
         self.assertIsNone(tmr["suspended_at_us"])
-        self.assertEqual(tmr["fire_at_wall_us"], resume_us)
+        self.assertEqual(tmr["fire_at_wall_us"], resume_us + DEFAULT_WAKE_GRACE_US)
 
         # (b) schedule_next_step(run_id=None) revokes expired Run 1 cleanly and schedules Run 2 on next call
         # Clean up run_rc first so only run_exp1 and run_ok2 are pending

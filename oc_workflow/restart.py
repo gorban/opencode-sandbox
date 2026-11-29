@@ -205,6 +205,31 @@ class _BootTxSummary:
     staging_cleanup_targets: list[tuple[str, int]]
 
 
+def _ascii_digest_equal(left: object, right: object) -> bool:
+    """Constant-time equality for ASCII digests/tokens without non-ASCII TypeError."""
+    return (
+        isinstance(left, str)
+        and type(left) is str
+        and isinstance(right, str)
+        and type(right) is str
+        and left.isascii()
+        and right.isascii()
+        and hmac.compare_digest(left, right)
+    )
+
+
+def _utf8_digest_equal(left: object, right: object) -> bool:
+    """Constant-time equality for arbitrary UTF-8 strings without non-ASCII TypeError."""
+    if not isinstance(left, str) or type(left) is not str:
+        return False
+    if not isinstance(right, str) or type(right) is not str:
+        return False
+    return hmac.compare_digest(
+        left.encode("utf-8", "surrogatepass"),
+        right.encode("utf-8", "surrogatepass"),
+    )
+
+
 def _is_zero_int(value: Any) -> bool:
     """Strict non-bool integer zero check."""
     return type(value) is int and value == 0
@@ -374,8 +399,8 @@ def _verify_run_snapshot_in_tx(
     if snap is None:
         return None
     if (
-        not hmac.compare_digest(str(snap["workflow_plan_digest"]), plan_digest)
-        or not hmac.compare_digest(str(snap["spec_digest"]), str(run["spec_digest"]))
+        not _ascii_digest_equal(snap["workflow_plan_digest"], plan_digest)
+        or not _ascii_digest_equal(snap["spec_digest"], run["spec_digest"])
         or str(snap["workflow_id"]) != str(run["workflow_id"])
         or str(snap["route_kind"]) != str(run["route_kind"])
         or str(snap["semantics_version"]) != str(run["semantics_version"])
@@ -958,7 +983,7 @@ def _verify_optional_digest_pin(
 ) -> None:
     if expected is None:
         return
-    if type(expected) is not str or not hmac.compare_digest(expected, actual):
+    if not _ascii_digest_equal(expected, actual):
         raise WorkflowStaleError(
             ERR_STALE_GRANT_GENERATION_OR_LEASE,
             f"{label} mismatch for {run_id!r}",
@@ -1803,9 +1828,7 @@ class WorkflowRestartController:
         rec = self._live_cards.get(card_id)
         if rec is None or rec.consumed_at_us is not None:
             return None
-        if self.daemon_incarnation is None or not hmac.compare_digest(
-            rec.card.daemon_incarnation, self.daemon_incarnation
-        ):
+        if not _ascii_digest_equal(rec.card.daemon_incarnation, self.daemon_incarnation):
             return None
         if rec.card.card_expires_at_us <= mint_now_us:
             return None
@@ -1961,9 +1984,7 @@ class WorkflowRestartController:
                 f"Batch card {card_id!r} not found in live daemon incarnation",
             )
         card = rec.card
-        if self.daemon_incarnation is None or not hmac.compare_digest(
-            card.daemon_incarnation, self.daemon_incarnation
-        ):
+        if not _ascii_digest_equal(card.daemon_incarnation, self.daemon_incarnation):
             raise WorkflowStaleError(
                 ERR_DAEMON_INCARNATION_MISMATCH,
                 "Batch card daemon_incarnation does not match live daemon",
@@ -1977,7 +1998,7 @@ class WorkflowRestartController:
             raise WorkflowStaleError(ERR_BATCH_CARD_ALREADY_CONSUMED, "Batch card already consumed")
         if self.clock.wall_us() >= card.card_expires_at_us:
             raise WorkflowStaleError(ERR_BATCH_CARD_EXPIRED, "Batch card expired")
-        if type(card_digest) is not str or not hmac.compare_digest(card_digest, card.card_digest):
+        if not _ascii_digest_equal(card_digest, card.card_digest):
             raise WorkflowStaleError("CARD_DIGEST_MISMATCH", "Batch card digest mismatch")
         if (
             isinstance(selected_run_ids, (str, bytes))
@@ -2140,15 +2161,15 @@ class WorkflowRestartController:
         if (
             int(run["state_version"]) != entry.state_version
             or int(run["last_event_seq"]) != entry.last_event_seq
-            or not hmac.compare_digest(run_head, entry.head_hash)
+            or not _ascii_digest_equal(run_head, entry.head_hash)
         ):
             raise WorkflowStaleError(
                 ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
                 f"Run {entry.run_id!r} mutated after card display",
             )
         if (
-            not hmac.compare_digest(str(run["spec_digest"]), entry.spec_digest)
-            or not hmac.compare_digest(str(run["workflow_plan_digest"]), entry.workflow_plan_digest)
+            not _ascii_digest_equal(run["spec_digest"], entry.spec_digest)
+            or not _ascii_digest_equal(run["workflow_plan_digest"], entry.workflow_plan_digest)
             or _verify_run_snapshot_in_tx(conn, run) is None
         ):
             raise WorkflowStaleError(
@@ -2163,7 +2184,7 @@ class WorkflowRestartController:
         expected_rem = compute_remaining_limits_json(
             str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
         )
-        if not hmac.compare_digest(expected_rem, entry.remaining_limits_json):
+        if not _utf8_digest_equal(expected_rem, entry.remaining_limits_json):
             raise WorkflowStaleError(
                 ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
                 f"Remaining limits drifted for {entry.run_id!r}",
@@ -2508,13 +2529,7 @@ class WorkflowRestartController:
                     "LEASE_EXPIRED",
                     f"Lease expired for run {run_id!r}",
                 )
-            if (
-                self.daemon_incarnation is not None
-                and type(existing.daemon_incarnation) is str
-                and existing.daemon_incarnation.isascii()
-                and self.daemon_incarnation.isascii()
-                and hmac.compare_digest(existing.daemon_incarnation, self.daemon_incarnation)
-            ):
+            if _ascii_digest_equal(existing.daemon_incarnation, self.daemon_incarnation):
                 self._verify_run_active_lease_in_tx(
                     conn, run=run, grant_generation=current_gen, decision_now_us=decision_now_us
                 )
