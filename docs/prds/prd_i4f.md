@@ -198,6 +198,9 @@ calls, and verified container/scratch cleanup.
     the issuance-time deadline governs dispatch and delivery, issuer cancellation is
     visible to the forked holder before it writes, and uncertain settlement stays spent.
     Gate 2 re-review remains open.
+  - [x] Record the [offline fake-upstream admission walkthrough](spikes/i4f/claude-live-route/OFFLINE_UPSTREAM_WALKTHROUGH.md)
+    with one-use request, fenced peer acceptance and private settlement controls
+    (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
