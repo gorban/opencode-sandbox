@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -28,6 +29,7 @@ sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 from oc_openai.session_broker import SessionBroker
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
 import stock_worker_tools_capture as capture_fixture
+import stock_worker_tools_guest as guest_fixture
 from stock_worker_tools_capture import AUTHORITY, Observer, Terminal, WireHandler, await_idle, capture, verify_scope
 from stock_worker_tools_history import digest, stock_history
 from stock_worker_tools_stream import project_stream, scripted_response
@@ -42,6 +44,155 @@ from stock_worker_tools_protocol import (
     LABEL, MODEL, PROMPT, PROVIDER, REFUSED_FILE, TITLE, TITLE_PROMPT, TOOL_NAMES, FixtureMismatch, ToolScript, call_id,
     expected_result, refused_events, response_events,
 )
+
+
+class SealedGuestInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.sealed = {"containers": ["devbox"], "images": ["base"], "networks": ["podman"],
+                       "secrets": [], "pods": [], "volumes": []}
+        self.warm = {**self.sealed, "containers": ["browser", "devbox", "infra"], "pods": ["support"],
+                     "volumes": ["oc-chrome", "oc-home", "oc-openai-home"]}
+        self.current = self.sealed
+        self.phases = []
+        self.marker_checks = 0
+        self.drift = ""
+
+    def launch(self, state, case, verify_active=None, *, verify_inventory):
+        self.phases.append(case)
+        if case == "tools" or (case == "decline" and self.drift == "decline"):
+            self.current = self.warm
+        if case == "hosted" and self.drift == "warm":
+            self.current = self.sealed
+        verify_inventory()
+        if case == "held" and self.drift == "final":
+            self.current = self.sealed
+
+    def inventory(self, podman, uid):
+        return self.current
+
+    def inspect_support(self, *args):
+        self.assertEqual(args, ("pod", "inspect", "support"))
+        self.phases.append("support")
+        result = {"Name": "oc", "InfraContainerID": "infra", "Containers": [
+            {"Id": "infra"}, {"Id": "browser", "Name": "oc-chromium"},
+        ]}
+        return SimpleNamespace(stdout=json.dumps(result))
+
+    def seed_marker(self):
+        self.phases.append("seed")
+        return "marker"
+
+    def verify_marker(self, identity):
+        self.assertEqual(identity, "marker")
+        self.marker_checks += 1
+        if (self.drift, self.marker_checks) in {("marker", 2), ("final-marker", 11)}:
+            raise FixtureMismatch("The synthetic legacy marker changed")
+
+    def run_guest(self):
+        output = StringIO()
+        state = SimpleNamespace(uid=os.getuid(), source_sha256="source", projection_sha256="projection")
+        with (patch.object(sys, "argv", ["fixture"]), patch.object(sys, "stdout", output),
+              patch.object(guest_fixture, "capsule", return_value=state),
+              patch.object(guest_fixture, "verify", return_value={"inventory": self.sealed}),
+              patch.object(guest_fixture, "bootstrap"), patch.object(guest_fixture, "launch", self.launch),
+              patch.object(guest_fixture, "inventory", self.inventory),
+              patch.object(guest_fixture, "podman", self.inspect_support),
+              patch.object(guest_fixture, "seed_legacy_marker", self.seed_marker),
+              patch.object(guest_fixture, "verify_legacy_marker", self.verify_marker, create=True)):
+            guest_fixture.main()
+        return json.loads(output.getvalue())
+
+    def test_sealed_guest_decline_precedes_warm_setup_and_final_report(self):
+        result = self.run_guest()
+        self.assertEqual(self.phases, ["decline", "tools", "support", "support", "seed",
+                                      "hosted", "undeclared", "vault", "vault", "held"])
+        self.assertEqual(self.marker_checks, 11)
+        self.assertEqual(result["decline_inventory"], self.sealed)
+        self.assertEqual(result["inventory"], self.warm)
+
+    def test_sealed_guest_decline_rejects_support_creation_before_tools(self):
+        self.drift = "decline"
+        with self.assertRaisesRegex(FixtureMismatch, "sealed inventory changed"):
+            self.run_guest()
+        self.assertEqual(self.phases, ["decline"])
+
+    def test_sealed_guest_warm_inventory_and_marker_drift_stop_success(self):
+        for drift, message in (("warm", "resource survived"), ("marker", "legacy marker changed"),
+                               ("final", "resource survived"), ("final-marker", "legacy marker changed")):
+            with self.subTest(drift=drift):
+                self.current = self.sealed
+                self.phases.clear()
+                self.marker_checks = 0
+                self.drift = drift
+                with self.assertRaisesRegex(FixtureMismatch, message):
+                    self.run_guest()
+                self.assertEqual(self.phases[-1], "held" if drift.startswith("final") else "hosted")
+
+
+class SealedGuestLegacyMarkerTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory(dir=Path.home().resolve()))
+        home = Path(scratch)
+        self.storage = home / ".local/share/containers/storage"
+        self.mountpoint = self.storage / "volumes/oc-home/_data"
+        self.mountpoint.mkdir(mode=0o700, parents=True)
+        self.marker = self.mountpoint / "legacy-credential-marker"
+        self.enterContext(patch.object(guest_fixture, "TEST_HOME", home))
+        self.enterContext(patch.object(guest_fixture, "podman", self.inspect_volume))
+
+    def inspect_volume(self, *args):
+        self.assertEqual(args, ("volume", "inspect", "oc-home"))
+        return SimpleNamespace(stdout=json.dumps([{"Name": "oc-home", "Mountpoint": str(self.mountpoint)}]))
+
+    def test_sealed_guest_legacy_marker_rejects_unsafe_ancestor(self):
+        outside = self.storage / "target"
+        outside.mkdir(mode=0o700)
+        self.mountpoint.rmdir()
+        self.mountpoint.symlink_to(outside)
+        with self.assertRaises(OSError):
+            guest_fixture.seed_legacy_marker()
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_sealed_guest_legacy_marker_rejects_writable_volume(self):
+        self.mountpoint.chmod(0o770)
+        with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+            guest_fixture.seed_legacy_marker()
+        self.assertFalse(self.marker.exists())
+
+    def test_sealed_guest_legacy_marker_rejects_wrong_owner(self):
+        target = self.mountpoint.stat()
+        fstat = os.fstat
+
+        def wrong_owner(fd):
+            info = fstat(fd)
+            if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                return SimpleNamespace(st_uid=target.st_uid + 1, st_mode=info.st_mode)
+            return info
+
+        with patch.object(guest_fixture.os, "fstat", side_effect=wrong_owner):
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.seed_legacy_marker()
+        self.assertFalse(self.marker.exists())
+
+    def test_sealed_guest_legacy_marker_rejects_changed_contents_and_mode(self):
+        identity = guest_fixture.seed_legacy_marker()
+        guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o644)
+        with self.assertRaisesRegex(FixtureMismatch, "unsafe metadata"):
+            guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o600)
+        self.marker.write_text("different")
+        with self.assertRaisesRegex(FixtureMismatch, "legacy marker changed"):
+            guest_fixture.verify_legacy_marker(identity)
+
+    def test_sealed_guest_legacy_marker_rejects_absence_and_replacement(self):
+        identity = guest_fixture.seed_legacy_marker()
+        self.marker.rename(self.marker.with_suffix(".original"))
+        with self.assertRaises(FileNotFoundError):
+            guest_fixture.verify_legacy_marker(identity)
+        guest_fixture.seed_legacy_marker()
+        with self.assertRaisesRegex(FixtureMismatch, "marker identity changed"):
+            guest_fixture.verify_legacy_marker(identity)
 
 
 class CaptureGuardTests(unittest.TestCase):

@@ -155,8 +155,12 @@ cd /home/.oc-stock-tools-proof/source
 /usr/bin/python3 -IB /home/.oc-stock-tools-proof/source/tests/e2e/stock_worker_tools_guest.py
 ```
 
-The driver waits for the exact route and billing disclosure, exercises decline before
-approval, and verifies stock attachment, filesystem and shell results. It checks worker
+The driver waits for the exact route and billing disclosure. Decline must leave the
+sealed inventory unchanged. The first approved tool case starts on that same baseline,
+then the driver verifies the resulting support resources. It seeds a synthetic marker
+in the verified legacy volume and rechecks its identity around subsequent launches.
+The final report records the decline and final inventories separately. The driver
+verifies stock attachment, filesystem and shell results. It checks worker
 and relay mounts, synthetic credential isolation, outside-pod reachability, private relay
 proof, incorrect bearer, hosted tool rejection, the broker reasoning vault and revoked
 stream closure. The network probes check the relay's kernel listener, no published ports,
