@@ -62,6 +62,14 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Offline stock tool proof
 
+- [x] Define and adversarially review the [stock Full tool admission walkthrough](spikes/i4f/stock-tool-admission/WALKTHROUGH.md)
+  (`codex/stock-tool-dispatch-gate1`). It requires durable settlement before the first worker
+  write and holds a common revocation fence across physical submissions.
+- [ ] Obtain external security and general review of the exact walkthrough. Its separately
+  reviewed synthetic public-launch text predecessor must be merged before tool implementation.
+- [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
+  before admitting stock tools on any live subscription route.
+
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
   earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
   Podman guest, OpenCode completed a patch, a file read, and a shell command with three
