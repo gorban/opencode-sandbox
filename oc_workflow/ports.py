@@ -1,0 +1,693 @@
+"""Typed ports, constants, and frozen domain records for the Wave 1 workflow kernel."""
+
+from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
+import secrets
+import sqlite3
+import time
+from typing import Any, Literal, Protocol
+
+from oc_workflow.canonical import (
+    RESUME_CARD_DIGEST_DOMAIN,
+    canonical_json_str,
+    domain_sha256,
+    validate_daemon_incarnation,
+    validate_hex_sha256,
+    validate_opaque_id,
+)
+from oc_workflow.errors import (
+    ERR_OPERATOR_RECONFIRM_REQUIRED,
+    ERR_UNSUPPORTED_ROLE,
+    WorkflowAuthError,
+    WorkflowLeaseError,
+    WorkflowSchemaError,
+)
+
+SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+MAX_ACTIVE_WORKFLOW_RUNS = 16
+MAX_BATCH_CARD_ACTIVE_RUNS = 16
+MAX_STEPS_PER_RUN = 64
+MAX_STATES_PER_WORKFLOW = 32
+DEFAULT_RESUME_CARD_TTL_US = 900 * 1_000_000
+DEFAULT_WAKE_GRACE_US = 60 * 1_000_000
+
+ALLOWED_WAVE1_METRICS = frozenset(
+    {
+        "workflow.run_status",
+        "workflow.current_stage",
+        "workflow.iteration_count",
+        "workflow.open_human_gates",
+        "workflow.route_kind",
+    }
+)
+ALLOWED_WAVE1_COLUMNS = frozenset(
+    {
+        "lane_key",
+        "current_state",
+        "lane_seq",
+        "status",
+        "spawns_used",
+        "last_outcome",
+        "stage_name",
+        "verify_outcome",
+        "gate_status",
+        "step_id",
+        "outcome",
+        "updated_at",
+    }
+)
+
+OBSERVE_ONLY_ALLOWED_EFFECTS = frozenset(
+    {
+        "read_metrics",
+        "update_health_projection",
+        "post_advisory_inbox",
+    }
+)
+OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+    {
+        "call_decisions_model",
+        "call_blind_check_model",
+    }
+)
+WAVE1_STATECHART_EFFECTS = frozenset(
+    {
+        "run_safe_verify",
+        "spawn_lane",
+        "acquire_lane_lease",
+        "post_human_gate",
+        "terminal_complete",
+        "terminal_reject",
+        "terminal_fail",
+        "terminal_cancel",
+    }
+)
+ALL_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+
+AutonomyMode = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
+OwnerRoleLiteral = Literal["operator", "orchestrator"]
+RouteKindLiteral = Literal["synthetic", "live"]
+
+
+class Role(StrEnum):
+    OPERATOR = "operator"
+    ORCHESTRATOR = "orchestrator"
+    JOB = "job"
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    role: Role
+    identifier: str
+    session_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorSession:
+    session_id: str
+    principal_id: str
+    role: Role = Role.OPERATOR
+
+    def require_operator(self) -> None:
+        if self.role != Role.OPERATOR:
+            raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "Operator role required")
+        validate_opaque_id(self.session_id, label="operator_session_id")
+        validate_opaque_id(self.principal_id, label="principal_id")
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorDisplayConfirmation:
+    """Explicit display-bound confirmation required for local_cli_attended direct mint."""
+
+    workflow_plan_digest: str
+    spec_digest: str
+    reachable_effects: frozenset[str]
+    route_kind: RouteKindLiteral
+    run_parameters_digest: str
+    limits_digest: str
+    confirmed_by: str
+    confirmed_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveTargetScope:
+    target_selector: Literal["launched_targets", "bound_targets"]
+    bound_targets: tuple[str, ...] = ()
+    allow_remote_workers: bool = False
+
+    def is_non_vacuous(self) -> bool:
+        if self.target_selector == "launched_targets":
+            return True
+        return len(self.bound_targets) > 0
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "allow_remote_workers": self.allow_remote_workers,
+            "bound_targets": list(self.bound_targets),
+            "target_selector": self.target_selector,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LaneCaps:
+    max_turns: int
+    max_review_rounds: int
+    max_spawns: int
+
+    def to_canonical_dict(self) -> dict[str, int]:
+        return {
+            "max_review_rounds": self.max_review_rounds,
+            "max_spawns": self.max_spawns,
+            "max_turns": self.max_turns,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowRunLeaseRequest:
+    workflow_id: str
+    spec_digest: str
+    workflow_plan_digest: str
+    semantics_version: str
+    route_kind: RouteKindLiteral
+    instance_name: str
+    owner_principal: str
+    owner_role: OwnerRoleLiteral
+    autonomy: AutonomyMode
+    requested_target_scope: EffectiveTargetScope
+    run_parameters_digest: str
+    reachable_effects: frozenset[str]
+    lane_caps: LaneCaps
+    max_decisions_spend_microusd: int
+    max_blind_check_spend_microusd: int
+    requested_ttl_us: int
+    is_resume_batch: bool = False
+    resume_from_run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowRunLeaseGrant:
+    lease_request_id: str
+    run_id: str
+    workflow_id: str
+    spec_digest: str
+    workflow_plan_digest: str
+    semantics_version: str
+    route_kind: RouteKindLiteral
+    instance_name: str
+    run_parameters_digest: str
+    grant_generation: int
+    daemon_incarnation: str
+    owner_principal: str
+    owner_role: OwnerRoleLiteral
+    autonomy: AutonomyMode
+    effective_target_scope: EffectiveTargetScope
+    allowed_orchestrator_signals: frozenset[str]
+    lane_caps: LaneCaps
+    nudge_caps_json: str
+    decisions_caps_json: str
+    blind_check_caps_json: str
+    issued_at_us: int
+    expires_at_us: int
+    revoked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowLeaseRevocation:
+    run_id: str
+    grant_generation: int
+    revoked_by: str
+    reason: str
+    revoked_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowLeaseProposalReceipt:
+    request_id: str
+    workflow_plan_digest: str
+    snapshot_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowResumeBatchEntry:
+    run_id: str
+    workflow_id: str
+    spec_digest: str
+    workflow_plan_digest: str
+    started_by_role: OwnerRoleLiteral
+    autonomy: AutonomyMode
+    route_kind: RouteKindLiteral
+    state_version: int
+    last_event_seq: int
+    head_hash: str
+    remaining_limits_json: str
+    reserved_grant_generation: int
+    fresh_lease_expires_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExcludedPausedRun:
+    run_id: str
+    workflow_id: str
+    exclusion_reasons: tuple[str, ...]
+    state_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowResumeBatchCard:
+    card_id: str
+    daemon_incarnation: str
+    operator_session_id: str
+    card_expires_at_us: int
+    eligible_entries: tuple[WorkflowResumeBatchEntry, ...]
+    excluded_runs_with_reasons: tuple[ExcludedPausedRun, ...]
+    card_digest: str
+
+
+def compute_resume_batch_card_digest(
+    *,
+    card_id: str,
+    daemon_incarnation: str,
+    operator_session_id: str,
+    card_expires_at_us: int,
+    eligible_entries: tuple[WorkflowResumeBatchEntry, ...],
+    excluded_runs_with_reasons: tuple[ExcludedPausedRun, ...],
+) -> str:
+    """Compute exact domain-separated card_digest over the displayed batch card."""
+    canonical_body = {
+        "card_id": card_id,
+        "daemon_incarnation": daemon_incarnation,
+        "operator_session_id": operator_session_id,
+        "card_expires_at_us": card_expires_at_us,
+        "eligible_entries": [asdict(entry) for entry in eligible_entries],
+        "excluded_runs_with_reasons": [asdict(item) for item in excluded_runs_with_reasons],
+    }
+    return domain_sha256(RESUME_CARD_DIGEST_DOMAIN, canonical_body)
+
+
+class ClockPort(Protocol):
+    def wall_us(self) -> int:
+        """Return trusted UTC wall-clock microseconds."""
+        ...
+
+
+class SystemClock:
+    def wall_us(self) -> int:
+        return time.time_ns() // 1_000
+
+
+class FakeClock:
+    """Deterministic monotonic wall clock for offline tests."""
+
+    def __init__(self, start_us: int = 1_760_000_000_000_000) -> None:
+        self._now_us = start_us
+
+    def wall_us(self) -> int:
+        return self._now_us
+
+    def advance_us(self, delta_us: int) -> int:
+        if delta_us < 0:
+            raise ValueError("FakeClock cannot move backwards")
+        self._now_us += delta_us
+        return self._now_us
+
+    def set_us(self, value_us: int) -> int:
+        self._now_us = value_us
+        return self._now_us
+
+
+class DegradedStatePort(Protocol):
+    @property
+    def hub_is_degraded(self) -> bool:
+        ...
+
+
+class WorkflowLeasePort(Protocol):
+    def propose_run_lease(
+        self,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        expected_workflow_plan_digest: str,
+    ) -> WorkflowLeaseProposalReceipt:
+        ...
+
+    def mint_operator_lease(
+        self,
+        txn: sqlite3.Connection,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        display_confirmation: OperatorDisplayConfirmation,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        ...
+
+    def mint_auto_observer_lease(
+        self,
+        txn: sqlite3.Connection,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        ...
+
+    def verify_active_lease(
+        self,
+        txn: sqlite3.Connection,
+        *,
+        run_id: str,
+        grant_generation: int,
+        expected_plan_digest: str,
+        expected_spec_digest: str,
+        expected_route_kind: str,
+        expected_semantics_version: str,
+        expected_instance_name: str,
+        expected_run_parameters_digest: str,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        ...
+
+    def revoke_lease(self, actor: Principal, run_id: str, reason: str) -> WorkflowLeaseRevocation:
+        ...
+
+    def release_run_lease_in_tx(
+        self,
+        txn: sqlite3.Connection,
+        *,
+        run_id: str,
+        grant_generation: int,
+        reason: str,
+        now_us: int,
+    ) -> None:
+        ...
+
+    def has_active_human_input_lease(self, sandbox_addr: str, incarnation_id: str) -> bool:
+        ...
+
+
+def _allocate_single_generation_in_tx(txn: sqlite3.Connection) -> int:
+    txn.execute(
+        "INSERT OR IGNORE INTO workflow_generation_seq (id, next_generation) VALUES (1, 1)"
+    )
+    row = txn.execute(
+        "UPDATE workflow_generation_seq SET next_generation = next_generation + 1 "
+        "WHERE id = 1 RETURNING next_generation - 1 AS allocated"
+    ).fetchone()
+    if row is None:
+        raise WorkflowLeaseError("GENERATION_SEQ_MISSING", "workflow_generation_seq missing row 1")
+    return int(row[0])
+
+
+class InMemoryWorkflowLeasePort:
+    """Reference non-blocking WorkflowLeasePort for host integration and offline tests.
+
+    Allocates strictly monotonic grant_generation values from SQLite's
+    workflow_generation_seq inside the caller's BEGIN IMMEDIATE transaction and
+    keeps lease grants/proposals strictly local in memory with zero I/O.
+    """
+
+    def __init__(self, daemon_incarnation: str) -> None:
+        self._daemon_incarnation = validate_daemon_incarnation(daemon_incarnation)
+        self._snapshot_seq = 0
+        self._proposals: dict[str, tuple[Principal, WorkflowRunLeaseRequest]] = {}
+        self._grants: dict[str, WorkflowRunLeaseGrant] = {}
+        self._revocations: list[WorkflowLeaseRevocation] = []
+        self._human_input_leases: set[tuple[str, str]] = set()
+        self.human_input_lease_unavailable: bool = False
+
+    @property
+    def daemon_incarnation(self) -> str:
+        return self._daemon_incarnation
+
+    def set_daemon_incarnation(self, daemon_incarnation: str) -> None:
+        self._daemon_incarnation = validate_daemon_incarnation(daemon_incarnation)
+
+    def set_human_input_lease(self, sandbox_addr: str, incarnation_id: str, active: bool) -> None:
+        key = (sandbox_addr, incarnation_id)
+        if active:
+            self._human_input_leases.add(key)
+        else:
+            self._human_input_leases.discard(key)
+
+    @property
+    def proposals(self) -> dict[str, tuple[Principal, WorkflowRunLeaseRequest]]:
+        return dict(self._proposals)
+
+    @property
+    def revocations(self) -> tuple[WorkflowLeaseRevocation, ...]:
+        return tuple(self._revocations)
+
+    def get_grant(self, run_id: str) -> WorkflowRunLeaseGrant | None:
+        return self._grants.get(run_id)
+
+    def record_resumed_grant(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        spec_digest: str,
+        workflow_plan_digest: str,
+        semantics_version: str,
+        route_kind: RouteKindLiteral,
+        instance_name: str,
+        run_parameters_digest: str,
+        grant_generation: int,
+        owner_principal: str,
+        owner_role: OwnerRoleLiteral,
+        autonomy: AutonomyMode,
+        effective_target_scope: EffectiveTargetScope,
+        lane_caps: LaneCaps,
+        issued_at_us: int,
+        expires_at_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        """Record a freshly re-confirmed or auto-resumed grant for the active incarnation."""
+        grant = WorkflowRunLeaseGrant(
+            lease_request_id=f"wfres_{secrets.token_hex(12)}",
+            run_id=run_id,
+            workflow_id=workflow_id,
+            spec_digest=spec_digest,
+            workflow_plan_digest=workflow_plan_digest,
+            semantics_version=semantics_version,
+            route_kind=route_kind,
+            instance_name=instance_name,
+            run_parameters_digest=run_parameters_digest,
+            grant_generation=grant_generation,
+            daemon_incarnation=self._daemon_incarnation,
+            owner_principal=owner_principal,
+            owner_role=owner_role,
+            autonomy=autonomy,
+            effective_target_scope=effective_target_scope,
+            allowed_orchestrator_signals=frozenset(),
+            lane_caps=lane_caps,
+            nudge_caps_json="{}",
+            decisions_caps_json="{}",
+            blind_check_caps_json="{}",
+            issued_at_us=issued_at_us,
+            expires_at_us=expires_at_us,
+            revoked=False,
+        )
+        self._grants[run_id] = grant
+        return grant
+
+    def propose_run_lease(
+        self,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        expected_workflow_plan_digest: str,
+    ) -> WorkflowLeaseProposalReceipt:
+        validate_hex_sha256(expected_workflow_plan_digest, label="expected_workflow_plan_digest")
+        if req.workflow_plan_digest != expected_workflow_plan_digest:
+            raise WorkflowLeaseError("PLAN_DIGEST_MISMATCH", "proposal digest mismatch")
+        self._snapshot_seq += 1
+        request_id = f"wfprop_{secrets.token_hex(16)}"
+        self._proposals[request_id] = (actor, req)
+        return WorkflowLeaseProposalReceipt(
+            request_id=request_id,
+            workflow_plan_digest=req.workflow_plan_digest,
+            snapshot_seq=self._snapshot_seq,
+        )
+
+    def mint_operator_lease(
+        self,
+        txn: sqlite3.Connection,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        display_confirmation: OperatorDisplayConfirmation,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        if actor.role != Role.OPERATOR:
+            raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
+        self._verify_display_confirmation(req, display_confirmation)
+        return self._mint_grant_in_tx(txn, req, now_us=now_us)
+
+    def mint_auto_observer_lease(
+        self,
+        txn: sqlite3.Connection,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
+            raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "unsupported auto-observer role")
+        if req.autonomy != "observe_only":
+            raise WorkflowLeaseError("OBSERVE_ONLY_REQUIRED", "auto-observer requires observe_only")
+        if not req.reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS:
+            raise WorkflowLeaseError("OBSERVE_ONLY_EFFECT_FORBIDDEN", "disallowed auto-observer effect")
+        if req.max_decisions_spend_microusd != 0 or req.max_blind_check_spend_microusd != 0:
+            raise WorkflowLeaseError("ZERO_SPEND_REQUIRED", "auto-observer requires $0 spend caps")
+        return self._mint_grant_in_tx(txn, req, now_us=now_us)
+
+    def _verify_display_confirmation(
+        self,
+        req: WorkflowRunLeaseRequest,
+        conf: OperatorDisplayConfirmation,
+    ) -> None:
+        mismatches = (
+            conf.workflow_plan_digest != req.workflow_plan_digest,
+            conf.spec_digest != req.spec_digest,
+            conf.reachable_effects != req.reachable_effects,
+            conf.route_kind != req.route_kind,
+            conf.run_parameters_digest != req.run_parameters_digest,
+        )
+        if any(mismatches):
+            raise WorkflowAuthError(
+                ERR_OPERATOR_RECONFIRM_REQUIRED,
+                "OperatorDisplayConfirmation does not match WorkflowRunLeaseRequest",
+            )
+
+    def _mint_grant_in_tx(
+        self,
+        txn: sqlite3.Connection,
+        req: WorkflowRunLeaseRequest,
+        *,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        if req.requested_ttl_us <= 0:
+            raise WorkflowSchemaError("INVALID_TTL", "requested_ttl_us must be > 0")
+        gen = _allocate_single_generation_in_tx(txn)
+        run_id = req.resume_from_run_id or f"wfrun_{secrets.token_hex(16)}"
+        grant = WorkflowRunLeaseGrant(
+            lease_request_id=f"wflr_{secrets.token_hex(12)}",
+            run_id=run_id,
+            workflow_id=req.workflow_id,
+            spec_digest=req.spec_digest,
+            workflow_plan_digest=req.workflow_plan_digest,
+            semantics_version=req.semantics_version,
+            route_kind=req.route_kind,
+            instance_name=req.instance_name,
+            run_parameters_digest=req.run_parameters_digest,
+            grant_generation=gen,
+            daemon_incarnation=self._daemon_incarnation,
+            owner_principal=req.owner_principal,
+            owner_role=req.owner_role,
+            autonomy=req.autonomy,
+            effective_target_scope=req.requested_target_scope,
+            allowed_orchestrator_signals=frozenset(),
+            lane_caps=req.lane_caps,
+            nudge_caps_json=canonical_json_str({"max_total": 0}),
+            decisions_caps_json=canonical_json_str(
+                {"max_spend_microusd": req.max_decisions_spend_microusd}
+            ),
+            blind_check_caps_json=canonical_json_str(
+                {"max_spend_microusd": req.max_blind_check_spend_microusd}
+            ),
+            issued_at_us=now_us,
+            expires_at_us=now_us + req.requested_ttl_us,
+            revoked=False,
+        )
+        self._grants[run_id] = grant
+        return grant
+
+    def verify_active_lease(
+        self,
+        txn: sqlite3.Connection,
+        *,
+        run_id: str,
+        grant_generation: int,
+        expected_plan_digest: str,
+        expected_spec_digest: str,
+        expected_route_kind: str,
+        expected_semantics_version: str,
+        expected_instance_name: str,
+        expected_run_parameters_digest: str,
+        now_us: int,
+    ) -> WorkflowRunLeaseGrant:
+        del txn
+        grant = self._grants.get(run_id)
+        if grant is None or grant.revoked:
+            raise WorkflowLeaseError("LEASE_REVOKED_OR_MISSING", f"No active lease for {run_id}")
+        if grant.expires_at_us <= now_us:
+            raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease expired for {run_id}")
+        if grant.grant_generation != grant_generation:
+            raise WorkflowLeaseError("GRANT_GENERATION_MISMATCH", f"Stale generation for {run_id}")
+        if grant.daemon_incarnation != self._daemon_incarnation:
+            raise WorkflowLeaseError("DAEMON_INCARNATION_MISMATCH", "Incarnation mismatch")
+        expected_pins = (
+            grant.workflow_plan_digest == expected_plan_digest,
+            grant.spec_digest == expected_spec_digest,
+            grant.route_kind == expected_route_kind,
+            grant.semantics_version == expected_semantics_version,
+            grant.instance_name == expected_instance_name,
+            grant.run_parameters_digest == expected_run_parameters_digest,
+        )
+        if not all(expected_pins):
+            raise WorkflowLeaseError("LEASE_PIN_MISMATCH", f"Pinned lease field mismatch for {run_id}")
+        return grant
+
+    def revoke_lease(self, actor: Principal, run_id: str, reason: str) -> WorkflowLeaseRevocation:
+        grant = self._grants.get(run_id)
+        if grant is None:
+            raise WorkflowLeaseError("LEASE_NOT_FOUND", f"Unknown lease {run_id}")
+        if actor.role == Role.ORCHESTRATOR:
+            if grant.owner_role != "orchestrator" or grant.owner_principal != actor.identifier:
+                raise WorkflowAuthError("FORBIDDEN_REVOKE", "Orchestrator may only revoke own runs")
+        elif actor.role != Role.OPERATOR:
+            raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "Unsupported role for revoke_lease")
+        revoked_grant = replace(grant, revoked=True)
+        self._grants[run_id] = revoked_grant
+        rec = WorkflowLeaseRevocation(
+            run_id=run_id,
+            grant_generation=grant.grant_generation,
+            revoked_by=actor.identifier,
+            reason=reason,
+            revoked_at_us=time.time_ns() // 1_000,
+        )
+        self._revocations.append(rec)
+        return rec
+
+    def release_run_lease_in_tx(
+        self,
+        txn: sqlite3.Connection,
+        *,
+        run_id: str,
+        grant_generation: int,
+        reason: str,
+        now_us: int,
+    ) -> None:
+        txn.execute(
+            "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,)
+        )
+        txn.execute("DELETE FROM workflow_observer_subscriptions WHERE run_id = ?", (run_id,))
+        grant = self._grants.get(run_id)
+        if grant is not None and grant.grant_generation == grant_generation and not grant.revoked:
+            self._grants[run_id] = replace(grant, revoked=True)
+            self._revocations.append(
+                WorkflowLeaseRevocation(
+                    run_id=run_id,
+                    grant_generation=grant_generation,
+                    revoked_by="host:boot_or_staging_cleanup",
+                    reason=reason,
+                    revoked_at_us=now_us,
+                )
+            )
+
+    def has_active_human_input_lease(self, sandbox_addr: str, incarnation_id: str) -> bool:
+        if self.human_input_lease_unavailable:
+            from oc_workflow.errors import LeaseCheckUnavailableError
+
+            raise LeaseCheckUnavailableError(
+                "INPUT_LEASE_CHECK_UNAVAILABLE", "Human input lease store unavailable"
+            )
+        return (sandbox_addr, incarnation_id) in self._human_input_leases

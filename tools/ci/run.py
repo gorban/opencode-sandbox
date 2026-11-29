@@ -82,6 +82,11 @@ SUITES = (
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
+    discover('Workflow schema and plan compiler', 'test_oc_workflow_schema_plan.py'),
+    discover('Workflow hardened SQLite store', 'test_oc_workflow_store.py'),
+    discover('Workflow atomic staging and markers', 'test_oc_workflow_staging.py'),
+    discover('Workflow statechart engine', 'test_oc_workflow_engine.py'),
+    discover('Workflow Option A restart and batch resume', 'test_oc_workflow_restart.py'),
 )
 
 SHELL_FILES = (
@@ -150,6 +155,16 @@ PYTHON_FILES = (
     'oc_openai/session_relay.py',
     'oc_openai/shell_cleanup_owner.py',
     'oc_openai/worker.py',
+    'oc_workflow/__init__.py',
+    'oc_workflow/canonical.py',
+    'oc_workflow/engine.py',
+    'oc_workflow/errors.py',
+    'oc_workflow/plan.py',
+    'oc_workflow/ports.py',
+    'oc_workflow/restart.py',
+    'oc_workflow/schema.py',
+    'oc_workflow/staging.py',
+    'oc_workflow/store.py',
     'tests/bridge_merge_core.py',
     'tests/bridge-staging-isolated.py',
     'tests/e2e/live/conftest.py',
@@ -170,6 +185,11 @@ PYTHON_FILES = (
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
     'tests/test_controller_core.py',
+    'tests/test_oc_workflow_engine.py',
+    'tests/test_oc_workflow_restart.py',
+    'tests/test_oc_workflow_schema_plan.py',
+    'tests/test_oc_workflow_staging.py',
+    'tests/test_oc_workflow_store.py',
     'tests/test_openai_canary.py',
     'tests/test_openai_cli.py',
     'tests/test_openai_cli_launcher.py',
@@ -329,7 +349,8 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'))
+              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'),
+              (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
             for path in sorted(directory.glob(prefix + pattern)):

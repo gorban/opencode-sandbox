@@ -1,0 +1,1852 @@
+"""Section 4.4 regression test suite for Option A restart, batch cards, and fencing."""
+
+import copy
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+
+from oc_workflow.canonical import (
+    PLAN_DIGEST_DOMAIN,
+    SPEC_DIGEST_DOMAIN,
+    canonical_json_bytes,
+    canonical_json_str,
+    compute_run_parameters_digest,
+    domain_sha256,
+)
+from oc_workflow.engine import WorkflowEngine
+from oc_workflow.errors import (
+    ERR_BATCH_CARD_ALREADY_CONSUMED,
+    ERR_BATCH_CARD_EXPIRED,
+    ERR_CARD_NOT_FOUND_OR_PRIOR_INCARNATION,
+    ERR_CARD_SELECTION_MISMATCH,
+    ERR_DEGRADED_HALT_RECOVERY_REQUIRED,
+    ERR_LEASE_EXPIRED_REVOKE_REQUIRED,
+    ERR_MAX_BATCH_CARD_RUNS_EXCEEDED,
+    ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN,
+    ERR_OPERATOR_RECONFIRM_REQUIRED,
+    ERR_PLAN_DIGEST_CHANGED_AFTER_DISPLAY,
+    ERR_RECONCILE_REQUIRED,
+    ERR_SNAPSHOT_INTEGRITY_FAILED,
+    ERR_STAGING_INCOMPLETE_ON_CRASH,
+    ERR_STALE_GRANT_GENERATION_OR_LEASE,
+    ERR_STALE_SUPERVISOR_EPOCH,
+    ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
+    ERR_UNSUPPORTED_ROLE,
+    WorkflowAuthError,
+    WorkflowDegradedError,
+    WorkflowLeaseError,
+    WorkflowPolicyError,
+    WorkflowSchemaError,
+    WorkflowStaleError,
+)
+from oc_workflow.plan import (
+    ModelCatalogEntry,
+    SyntheticModelCatalog,
+    compile_workflow_plan_wave1,
+)
+from oc_workflow.ports import (
+    FakeClock,
+    InMemoryWorkflowLeasePort,
+    OperatorDisplayConfirmation,
+    OperatorSession,
+    Principal,
+    Role,
+    SEMANTICS_VERSION_WAVE1,
+)
+from oc_workflow.restart import (
+    WorkflowRestartController,
+    compute_remaining_limits_json,
+)
+from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
+from oc_workflow.staging import WorkflowStagingManager
+from oc_workflow.store import (
+    WorkflowStore,
+    allocate_generations_in_tx,
+    append_workflow_event_in_tx,
+    open_workflow_store,
+    verify_audit_chain,
+    verify_workflow_event_chain,
+)
+
+SHIP_PIPELINE_TOML = """
+schema_version = 1
+kind = "workflow@1"
+id = "builtin/prd-delivery-pipeline"
+mode = "statechart"
+description = "Wave 1 ship_lane pipeline for restart tests."
+autonomy = "nudge_bounded"
+orchestrator_skill = "builtin/prd-delivery-pipeline-guide"
+survives_restart = true
+
+[scope]
+target_selector = "launched_targets"
+allow_remote_workers = false
+
+[limits]
+tick_interval_s = 15
+max_open_inbox_items = 4
+defer_nudge_during_human_lease = true
+wake_grace_after_host_sleep_s = 120
+max_decisions_calls_per_hour = 0
+max_decisions_spend_usd = 0
+max_blind_check_spend_usd = 0
+fleet_max_concurrent_checks = 0
+fleet_max_checks_per_hour = 0
+fleet_audit_checks_per_hour = 0
+max_nudges_per_target_per_hour = 0
+max_total_nudges_per_run = 0
+
+[[states]]
+name = "implement_and_review"
+shape = "ship_lane"
+initial = true
+terminal = false
+effects = ["spawn_lane", "acquire_lane_lease"]
+sandbox_profile = "builtin/dev-worker-synthetic"
+route_kind = "synthetic"
+implementor_route = "synthetic:local-crew-v1"
+reviewer_route = "synthetic:local-crew-v1"
+max_turns = 12
+max_review_rounds = 2
+max_spawns = 4
+
+[[states]]
+name = "prd_human_review"
+shape = "human_gate_async"
+initial = false
+terminal = false
+effects = ["post_human_gate"]
+ttl_s = 86400
+on_timeout = "fail"
+actions = ["approve", "request_changes", "reject"]
+require_commit_pin = true
+
+[[states]]
+name = "completed"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_complete"
+effects = ["terminal_complete"]
+
+[[states]]
+name = "failed"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_fail"
+effects = ["terminal_fail"]
+
+[[transitions]]
+src = "implement_and_review"
+dst = "prd_human_review"
+when = "lane_completed"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_error"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_turn_limit"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_spawn_limit"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "completed"
+when = "gate_approve"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "implement_and_review"
+when = "gate_request_changes"
+max_iterations = 2
+on_exhausted_dst = "failed"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "failed"
+when = "gate_reject"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "failed"
+when = "gate_timeout_fail"
+"""
+
+SKILL_BYTES = b"# Builtin Workflow Guide\nFollow the verified Wave 1 statechart.\n"
+
+
+@dataclass
+class _FakeDegradedPort:
+    hub_is_degraded: bool = False
+
+
+def _make_catalog() -> SyntheticModelCatalog:
+    return SyntheticModelCatalog(
+        (
+            ModelCatalogEntry(
+                route="synthetic:local-crew-v1",
+                route_kind="synthetic",
+                provider_id="synthetic",
+                model_id="local-crew-v1",
+                capabilities=frozenset({"ship_lane_implementor", "ship_lane_reviewer"}),
+                requires_credentials=False,
+                egress_allowed=False,
+                max_call_cost_microusd=0,
+            ),
+        )
+    )
+
+
+def _compile_ship_plan() -> tuple[dict[str, object], str, str, bytes]:
+    spec = parse_and_validate_workflow_toml_wave1(
+        SHIP_PIPELINE_TOML,
+        workflow_id="builtin/prd-delivery-pipeline",
+        is_builtin=True,
+    )
+    plan = compile_workflow_plan_wave1(
+        spec,
+        skill_bytes=SKILL_BYTES,
+        model_catalog=_make_catalog(),
+    )
+    lock_dict = plan.to_lock_dict()
+    return lock_dict, plan.spec_digest, plan.workflow_plan_digest, canonical_json_bytes(lock_dict)
+
+
+def _make_observe_only_lock(
+    *,
+    workflow_id: str = "builtin/health-observer",
+    reachable_effects: list[str] | None = None,
+    limits: dict[str, object] | None = None,
+) -> tuple[dict[str, object], str, str, bytes]:
+    effects = reachable_effects or ["post_advisory_inbox", "read_metrics", "update_health_projection"]
+    skill_sha = hashlib.sha256(SKILL_BYTES).hexdigest()
+    spec_digest = domain_sha256(SPEC_DIGEST_DOMAIN, {"workflow_id": workflow_id, "effects": effects})
+    limits_dict: dict[str, object] = {
+        "defer_nudge_during_human_lease": True,
+        "fleet_audit_checks_per_hour": 0,
+        "fleet_max_checks_per_hour": 0,
+        "fleet_max_concurrent_checks": 0,
+        "max_blind_check_spend_microusd": 0,
+        "max_decisions_calls_per_hour": 0,
+        "max_decisions_spend_microusd": 0,
+        "max_nudges_per_target_per_hour": 0,
+        "max_open_inbox_items": 4,
+        "max_total_nudges_per_run": 0,
+        "min_nudge_interval_s": 0,
+        "throttle_period_s": 60,
+        "tick_interval_s": 15,
+        "wake_grace_after_host_sleep_s": 120,
+    }
+    if limits:
+        limits_dict.update(limits)
+    plan_body: dict[str, object] = {
+        "autonomy": "observe_only",
+        "dashboard_default_surface": None,
+        "excerpt_disclosure": "none",
+        "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
+        "limits": limits_dict,
+        "reachable_effects": sorted(effects),
+        "resolved_routes": {},
+        "route_kind": "synthetic",
+        "scope": {
+            "allow_remote_workers": False,
+            "bound_targets": [],
+            "target_selector": "launched_targets",
+        },
+        "semantics_version": SEMANTICS_VERSION_WAVE1,
+        "skill_id": "builtin/health-observer-guide",
+        "skill_namespace": "builtin",
+        "skill_sha256": skill_sha,
+        "skill_slug": "health-observer-guide",
+        "spec_digest": spec_digest,
+        "states": [],
+        "transitions": [],
+        "workflow_id": workflow_id,
+    }
+    plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
+    lock_dict: dict[str, object] = {
+        "autonomy": "observe_only",
+        "excerpt_disclosure": "none",
+        "limits": copy.deepcopy(limits_dict),
+        "plan_body": plan_body,
+        "reachable_effects": sorted(effects),
+        "resolved_routes": {},
+        "route_kind": "synthetic",
+        "semantics_version": SEMANTICS_VERSION_WAVE1,
+        "skill_sha256": skill_sha,
+        "source_provenance": "built-in",
+        "spec_digest": spec_digest,
+        "workflow_id": workflow_id,
+        "workflow_plan_digest": plan_digest,
+        "workflow_rev": 1,
+    }
+    return lock_dict, spec_digest, plan_digest, canonical_json_bytes(lock_dict)
+
+
+class TestWorkflowRestartOptionA(unittest.TestCase):
+    """All 12 mandatory Section 4.4 Option A restart & batch-card regression tests."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc_wf_restart_")
+        self.state_dir = Path(self._tmp.name) / "state"
+        self.state_dir.mkdir(mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        self.clock = FakeClock(start_us=1_760_000_000_000_000)
+        self.store: WorkflowStore = open_workflow_store(
+            self.state_dir, now_us=self.clock.wall_us()
+        )
+        self.staging = WorkflowStagingManager(self.state_dir)
+        self.lease_port = InMemoryWorkflowLeasePort(secrets.token_hex(32))
+        self.degraded = _FakeDegradedPort(hub_is_degraded=False)
+        self.op_session = OperatorSession(session_id="sess_op_1", principal_id="operator-alice")
+        self.op_principal = Principal(
+            role=Role.OPERATOR, identifier="operator-alice", session_id="sess_op_1"
+        )
+        self.orch_principal = Principal(role=Role.ORCHESTRATOR, identifier="orch-lead")
+        self.job_principal = Principal(role=Role.JOB, identifier="job-worker-1")
+        self.ship_lock, self.ship_spec_digest, self.ship_plan_digest, self.ship_lock_bytes = (
+            _compile_ship_plan()
+        )
+        self.obs_lock, self.obs_spec_digest, self.obs_plan_digest, self.obs_lock_bytes = (
+            _make_observe_only_lock()
+        )
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _new_controller(self, *, wake_grace_us: int = 60_000_000) -> WorkflowRestartController:
+        return WorkflowRestartController(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            degraded_port=self.degraded,
+            wake_grace_us=wake_grace_us,
+        )
+
+    def _insert_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        lock_dict: dict[str, object],
+        now_us: int,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workflow_spec_snapshots
+                (workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                 semantics_version, route_kind, source_provenance, plan_json, created_at_us)
+            VALUES (?, ?, ?, 1, ?, 'synthetic', 'built-in', ?, ?)
+            """,
+            (
+                str(lock_dict["workflow_plan_digest"]),
+                str(lock_dict["spec_digest"]),
+                str(lock_dict["workflow_id"]),
+                str(lock_dict["semantics_version"]),
+                canonical_json_str(lock_dict),
+                now_us,
+            ),
+        )
+
+    def _seed_run(
+        self,
+        *,
+        run_id: str,
+        instance_name: str,
+        lock_dict: dict[str, object] | None = None,
+        status: str = "running",
+        pause_reasons: list[str] | None = None,
+        autonomy: str | None = None,
+        survives_restart: int = 1,
+        lease_ttl_us: int = 86_400_000_000,
+        lease_caps: dict[str, object] | None = None,
+        cumulative_usage: dict[str, object] | None = None,
+        owner_role: str = "operator",
+        owner_principal: str = "operator-alice",
+        paused_at_us: int | None = None,
+        with_lane: bool = True,
+        with_lane_lease: bool = False,
+    ) -> int:
+        lock = lock_dict or self.ship_lock
+        eff_autonomy = autonomy or str(lock["autonomy"])
+        is_exclusive = 0 if eff_autonomy == "observe_only" else 1
+        now_us = self.clock.wall_us()
+        reasons = pause_reasons if pause_reasons is not None else []
+        params = {
+            "instance_name": instance_name,
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "a" * 40,
+            "task_title": f"Task {run_id}",
+            "task_brief_md": "Verify Option A restart invariants.",
+        }
+        params_digest = compute_run_parameters_digest(params)
+        caps = lease_caps if lease_caps is not None else {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4,
+            "max_decisions_spend_microusd": 0,
+            "max_blind_check_spend_microusd": 0,
+            "max_decisions_calls_per_hour": 0,
+            "max_total_nudges_per_run": 0,
+            "max_nudges_per_target_per_hour": 0,
+        }
+        usage = cumulative_usage if cumulative_usage is not None else {}
+
+        with self.store.write_tx() as conn:
+            self._insert_snapshot(conn, lock_dict=lock, now_us=now_us)
+            gen = allocate_generations_in_tx(conn, count=1)[0]
+            conn.execute(
+                """
+                INSERT INTO workflow_runs (
+                    run_id, workflow_id, spec_digest, workflow_plan_digest, instance_name,
+                    mode, route_kind, semantics_version, status, pause_reasons_json,
+                    autonomy, is_exclusive, state_version, state_json, run_parameters_json,
+                    run_parameters_digest, lease_request_id, grant_generation, lease_expires_at_us,
+                    effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                    owner_principal, owner_role, started_by, started_by_role,
+                    survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
+                    created_at_us, updated_at_us
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    'statechart', 'synthetic', ?, ?, ?,
+                    ?, ?, 1, '{}', ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, 0, NULL, ?,
+                    ?, ?
+                )
+                """,
+                (
+                    run_id,
+                    str(lock["workflow_id"]),
+                    str(lock["spec_digest"]),
+                    str(lock["workflow_plan_digest"]),
+                    instance_name,
+                    SEMANTICS_VERSION_WAVE1,
+                    status,
+                    canonical_json_str(sorted(reasons)),
+                    eff_autonomy,
+                    is_exclusive,
+                    canonical_json_str(params),
+                    params_digest,
+                    f"lr_{run_id}",
+                    gen,
+                    now_us + lease_ttl_us,
+                    canonical_json_str(
+                        {
+                            "allow_remote_workers": False,
+                            "bound_targets": [],
+                            "target_selector": "launched_targets",
+                        }
+                    ),
+                    canonical_json_str(caps),
+                    canonical_json_str(usage),
+                    owner_principal,
+                    owner_role,
+                    owner_principal,
+                    owner_role,
+                    survives_restart,
+                    paused_at_us,
+                    now_us,
+                    now_us,
+                ),
+            )
+            if with_lane:
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_state
+                        (run_id, lane_key, current_state, active_step_id, lane_seq,
+                         spawns_used, iteration_counts_json, status, updated_at_us)
+                    VALUES (?, 'main', 'implement_and_review', 'step_1', 1, 0, '{}', 'active', ?)
+                    """,
+                    (run_id, now_us),
+                )
+            if with_lane_lease and is_exclusive == 1:
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_leases
+                        (sandbox_addr, incarnation_id, owner_workflow_run_id,
+                         is_exclusive, grant_generation, acquired_at_us)
+                    VALUES (?, ?, ?, 1, ?, ?)
+                    """,
+                    (f"sbx://{instance_name}", f"inc_{run_id}", run_id, gen, now_us),
+                )
+            append_workflow_event_in_tx(
+                conn,
+                run_id=run_id,
+                event_type="run_seeded",
+                payload={"grant_generation": gen},
+                now_us=now_us,
+            )
+        return gen
+
+    def _seed_step(
+        self,
+        *,
+        run_id: str,
+        step_id: str = "step_1",
+        step_kind: str = "execute",
+        status: str = "leased",
+        side_effecting: int = 1,
+        lease_epoch: int = 1,
+        grant_generation: int = 1,
+        attempt_no: int = 1,
+    ) -> None:
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, max_attempts, status, attempt_no,
+                    lease_epoch, grant_generation, updated_at_us
+                ) VALUES (?, ?, 'main', 1, 'implement_and_review', ?, '["spawn_lane"]', ?, 3, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    step_id,
+                    step_kind,
+                    side_effecting,
+                    status,
+                    attempt_no,
+                    lease_epoch,
+                    grant_generation,
+                    now_us,
+                ),
+            )
+
+    def _seed_gate_and_inbox(
+        self,
+        *,
+        run_id: str,
+        token_hash: str,
+        ttl_us: int,
+        paused_remaining_ttl_us: int | None = None,
+    ) -> str:
+        now_us = self.clock.wall_us()
+        item_id = f"inbox_{run_id}"
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, max_attempts, status, attempt_no,
+                    lease_epoch, grant_generation, updated_at_us
+                ) VALUES (?, 'gate_1', 'main', 2, 'prd_human_review', 'await_human_gate',
+                          '["post_human_gate"]', 0, 1, 'awaiting_gate', 0, 0, 0, ?)
+                """,
+                (run_id, now_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_awakeables (
+                    token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
+                    paused_remaining_ttl_us
+                ) VALUES (?, ?, 'main', 'gate_1', 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                """,
+                (token_hash, run_id, now_us, now_us + ttl_us, paused_remaining_ttl_us),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_lane_state
+                   SET awaiting_awakeable_ref = ?, updated_at_us = ?
+                 WHERE run_id = ? AND lane_key = 'main'
+                """,
+                (token_hash, now_us, run_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, item_revision, content_digest, review_pin_v2_sha256,
+                    kind, severity, priority_rank, owner_scope, source_kind, source_id,
+                    source_label, lane_paused, awakeable_ref, status, workflow_run_id,
+                    lane_key, step_id, title, summary_md, evidence_json, actions_json,
+                    expected_lane_seq, spool_relpath, created_at_us, updated_at_us
+                ) VALUES (
+                    ?, 1, ?, ?, 'human_gate_async', 'normal', 50, 'operator',
+                    'host_workflow_engine', ?, 'built-in', 1, ?, 'open', ?,
+                    'main', 'gate_1', 'Review PR', 'Please review.', '{}',
+                    '["approve","request_changes","reject"]', 1, 'spool/review.md', ?, ?
+                )
+                """,
+                (
+                    item_id,
+                    "c" * 64,
+                    "d" * 64,
+                    run_id,
+                    token_hash,
+                    run_id,
+                    now_us,
+                    now_us,
+                ),
+            )
+        return item_id
+
+    def _get_run(self, run_id: str) -> sqlite3.Row:
+        row = self.store.conn.execute(
+            "SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        assert row is not None
+        return row
+
+    # ------------------------------------------------------------------
+    # Test #1: Second-restart replay test
+    # ------------------------------------------------------------------
+    def test_01_second_restart_replay_rejected_with_zero_db_writes(self) -> None:
+        self._seed_run(run_id="run_r1", instance_name="inst-1", with_lane_lease=True)
+
+        ctrl1 = self._new_controller()
+        boot1 = ctrl1.boot_workflow_engine()
+        self.assertEqual(boot1.mode, "ready")
+        self.assertEqual(boot1.paused_run_ids, ("run_r1",))
+        card1 = ctrl1.build_resume_batch_card(self.op_session)
+        self.assertEqual(len(card1.eligible_entries), 1)
+        self.assertEqual(card1.eligible_entries[0].run_id, "run_r1")
+
+        # Restart daemon WITHOUT approving card1
+        ctrl2 = self._new_controller()
+        boot2 = ctrl2.boot_workflow_engine()
+        self.assertEqual(boot2.mode, "ready")
+        self.assertNotEqual(boot1.daemon_incarnation, boot2.daemon_incarnation)
+        card2 = ctrl2.build_resume_batch_card(self.op_session)
+        self.assertEqual(card2.eligible_entries[0].run_id, "run_r1")
+
+        before_version = int(self._get_run("run_r1")["state_version"])
+        with self.assertRaises(WorkflowStaleError) as ctx:
+            ctrl2.approve_resume_batch(
+                self.op_session,
+                card_id=card1.card_id,
+                card_digest=card1.card_digest,
+                selected_run_ids=["run_r1"],
+            )
+        self.assertEqual(ctx.exception.code, ERR_CARD_NOT_FOUND_OR_PRIOR_INCARNATION)
+        self.assertEqual(self._get_run("run_r1")["status"], "paused")
+        self.assertEqual(int(self._get_run("run_r1")["state_version"]), before_version)
+
+        # Fresh card2 succeeds
+        receipts = ctrl2.approve_resume_batch(
+            self.op_session,
+            card_id=card2.card_id,
+            card_digest=card2.card_digest,
+            selected_run_ids=["run_r1"],
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(self._get_run("run_r1")["status"], "running")
+        verify_audit_chain(self.store.conn)
+        verify_workflow_event_chain(self.store.conn, "run_r1")
+
+    # ------------------------------------------------------------------
+    # Test #2: Double-approve & subset-tamper replay test
+    # ------------------------------------------------------------------
+    def test_02_double_approve_and_subset_tamper_rejected(self) -> None:
+        self._seed_run(run_id="run_r1", instance_name="inst-1")
+        self._seed_run(run_id="run_r2", instance_name="inst-2")
+
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        card1 = ctrl.build_resume_batch_card(self.op_session)
+        # Cache hit on repeated render does not burn generations
+        card1_cached = ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual(card1.card_id, card1_cached.card_id)
+
+        # (b) Subset tamper without re-rendering fails closed
+        with self.assertRaises(WorkflowPolicyError) as ctx_sub:
+            ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=card1.card_id,
+                card_digest=card1.card_digest,
+                selected_run_ids=["run_r1"],
+            )
+        self.assertEqual(ctx_sub.exception.code, ERR_CARD_SELECTION_MISMATCH)
+
+        # Re-rendering a subset card for [run_r1] succeeds with its own digest
+        subset_card = ctrl.build_resume_batch_card(self.op_session, include_run_ids=["run_r1"])
+        self.assertEqual([e.run_id for e in subset_card.eligible_entries], ["run_r1"])
+        self.assertEqual(
+            [(x.run_id, x.exclusion_reasons) for x in subset_card.excluded_runs_with_reasons],
+            [("run_r2", ("operator_unchecked",))],
+        )
+        receipts = ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=subset_card.card_id,
+            card_digest=subset_card.card_digest,
+            selected_run_ids=["run_r1"],
+        )
+        self.assertEqual([r.run_id for r in receipts], ["run_r1"])
+
+        # (a) Double-approve replay fails with BATCH_CARD_ALREADY_CONSUMED
+        with self.assertRaises(WorkflowStaleError) as ctx_dup:
+            ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=subset_card.card_id,
+                card_digest=subset_card.card_digest,
+                selected_run_ids=["run_r1"],
+            )
+        self.assertEqual(ctx_dup.exception.code, ERR_BATCH_CARD_ALREADY_CONSUMED)
+
+        row = self.store.conn.execute(
+            "SELECT consumed_at_us FROM workflow_resume_batch_cards WHERE card_id = ?",
+            (subset_card.card_id,),
+        ).fetchone()
+        self.assertIsNotNone(row["consumed_at_us"])
+
+    # ------------------------------------------------------------------
+    # Test #3: Post-display mutation test
+    # ------------------------------------------------------------------
+    def test_03_post_display_mutation_and_snapshot_tamper_roll_back_atomically(self) -> None:
+        self._seed_run(run_id="run_r1", instance_name="inst-1")
+        self._seed_run(run_id="run_r2", instance_name="inst-2")
+
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        card1 = ctrl.build_resume_batch_card(self.op_session)
+
+        # Mutate R1 via stop_paused_run (bumps state_version & revokes R1)
+        ctrl.stop_paused_run(self.op_session, run_id="run_r1")
+        with self.assertRaises(WorkflowStaleError) as ctx:
+            ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=card1.card_id,
+                card_digest=card1.card_digest,
+                selected_run_ids=["run_r1", "run_r2"],
+            )
+        self.assertEqual(ctx.exception.code, ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY)
+        # Entire batch rolled back: R2 remains paused and card1 unconsumed
+        self.assertEqual(self._get_run("run_r2")["status"], "paused")
+        card_row = self.store.conn.execute(
+            "SELECT consumed_at_us FROM workflow_resume_batch_cards WHERE card_id = ?",
+            (card1.card_id,),
+        ).fetchone()
+        self.assertIsNone(card_row["consumed_at_us"])
+
+        # Now render card2 for R2, then tamper snapshot plan_json before approval
+        card2 = ctrl.build_resume_batch_card(self.op_session)
+        with self.store.write_tx() as conn:
+            tampered = copy.deepcopy(self.ship_lock)
+            tampered["route_kind"] = "live"
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (canonical_json_str(tampered), self.ship_plan_digest),
+            )
+        with self.assertRaises(WorkflowStaleError) as ctx_snap:
+            ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=card2.card_id,
+                card_digest=card2.card_digest,
+                selected_run_ids=["run_r2"],
+            )
+        self.assertEqual(ctx_snap.exception.code, ERR_PLAN_DIGEST_CHANGED_AFTER_DISPLAY)
+        self.assertEqual(self._get_run("run_r2")["status"], "paused")
+
+    # ------------------------------------------------------------------
+    # Test #4: .coord_degraded & unclean .coord_session_active gate-first + recovery handoff
+    # ------------------------------------------------------------------
+    def test_04_degraded_and_unclean_session_gate_first_and_post_recovery_handoff(self) -> None:
+        self._seed_run(run_id="run_obs", instance_name="inst-obs", lock_dict=self.obs_lock)
+        gen_ship = self._seed_run(run_id="run_ship", instance_name="inst-ship", with_lane_lease=True)
+        self._seed_step(
+            run_id="run_ship",
+            step_id="step_1",
+            status="leased",
+            side_effecting=1,
+            lease_epoch=1,
+            grant_generation=gen_ship,
+        )
+
+        # (a) .coord_degraded blocks boot completely (ZERO DB mutations, ZERO $0 auto-resume)
+        degraded_marker = self.state_dir / ".coord_degraded"
+        degraded_marker.write_text("degraded\n", encoding="utf-8")
+
+        ctrl = self._new_controller()
+        boot_halt = ctrl.boot_workflow_engine()
+        self.assertEqual(boot_halt.mode, "degraded_halt")
+        self.assertFalse(ctrl.boot_barrier_completed)
+        self.assertTrue(ctrl.is_store_degraded())
+        self.assertEqual(self._get_run("run_obs")["grant_generation"], 1)
+        step_status = self.store.conn.execute(
+            "SELECT status FROM workflow_steps WHERE run_id = 'run_ship' AND step_id = 'step_1'"
+        ).fetchone()["status"]
+        self.assertEqual(step_status, "leased")
+
+        with self.assertRaises(WorkflowDegradedError) as ctx_deg:
+            ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual(ctx_deg.exception.code, ERR_DEGRADED_HALT_RECOVERY_REQUIRED)
+
+        # (b) Unclean .coord_session_active ALSO blocks complete_post_recovery_boot
+        degraded_marker.unlink()
+        session_marker = self.state_dir / ".coord_session_active"
+        session_marker.write_text("unclean\n", encoding="utf-8")
+
+        with self.assertRaises(WorkflowDegradedError) as ctx_sess:
+            ctrl.complete_post_recovery_boot()
+        self.assertEqual(ctx_sess.exception.code, ERR_DEGRADED_HALT_RECOVERY_REQUIRED)
+
+        # After recovery clears both markers, complete_post_recovery_boot runs Steps 2-6 atomically
+        session_marker.unlink()
+        boot_ok = ctrl.complete_post_recovery_boot()
+        self.assertEqual(boot_ok.mode, "ready")
+        self.assertTrue(ctrl.boot_barrier_completed)
+        self.assertFalse(ctrl.is_store_degraded())
+        self.assertEqual(boot_ok.auto_resumed_run_ids, ("run_obs",))
+        self.assertEqual(boot_ok.paused_run_ids, ("run_ship",))
+        self.assertEqual(boot_ok.fenced_step_keys, (("run_ship", "step_1"),))
+        self.assertEqual(self._get_run("run_obs")["status"], "running")
+        self.assertGreater(int(self._get_run("run_obs")["grant_generation"]), 1)
+        self.assertEqual(self._get_run("run_ship")["status"], "paused")
+        self.assertEqual(
+            json.loads(self._get_run("run_ship")["pause_reasons_json"]),
+            ["lease_reconfirm_required", "needs_reconcile"],
+        )
+        fenced_status = self.store.conn.execute(
+            "SELECT status FROM workflow_steps WHERE run_id = 'run_ship' AND step_id = 'step_1'"
+        ).fetchone()["status"]
+        self.assertEqual(fenced_status, "uncertain_needs_reconcile")
+
+    # ------------------------------------------------------------------
+    # Test #5: Crash-after-approval re-pause test
+    # ------------------------------------------------------------------
+    def test_05_crash_after_approval_repauses_on_reboot(self) -> None:
+        self._seed_run(run_id="run_r1", instance_name="inst-1", with_lane_lease=True)
+
+        ctrl1 = self._new_controller()
+        boot1 = ctrl1.boot_workflow_engine()
+        card1 = ctrl1.build_resume_batch_card(self.op_session)
+        receipts = ctrl1.approve_resume_batch(
+            self.op_session,
+            card_id=card1.card_id,
+            card_digest=card1.card_digest,
+            selected_run_ids=["run_r1"],
+        )
+        self.assertEqual(self._get_run("run_r1")["status"], "running")
+        approved_gen = receipts[0].grant_generation
+
+        # Inject crash BEFORE first tick dispatches -> reboot
+        ctrl2 = self._new_controller()
+        boot2 = ctrl2.boot_workflow_engine()
+        self.assertEqual(boot2.mode, "ready")
+        self.assertNotEqual(boot1.daemon_incarnation, boot2.daemon_incarnation)
+        self.assertEqual(boot2.paused_run_ids, ("run_r1",))
+        self.assertEqual(self._get_run("run_r1")["status"], "paused")
+        self.assertEqual(
+            json.loads(self._get_run("run_r1")["pause_reasons_json"]),
+            ["lease_reconfirm_required"],
+        )
+        self.assertEqual(int(self._get_run("run_r1")["grant_generation"]), approved_gen)
+
+    # ------------------------------------------------------------------
+    # Test #6: Old grant_generation late-result fence
+    # ------------------------------------------------------------------
+    def test_06_old_grant_generation_late_result_fenced(self) -> None:
+        gen1 = self._seed_run(run_id="run_r1", instance_name="inst-1", with_lane_lease=True)
+        self._seed_step(
+            run_id="run_r1",
+            step_id="step_1",
+            status="leased",
+            side_effecting=0,
+            lease_epoch=1,
+            grant_generation=gen1,
+        )
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        card = ctrl.build_resume_batch_card(self.op_session)
+        receipts = ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=["run_r1"],
+        )
+        gen2 = receipts[0].grant_generation
+        self.assertGreater(gen2, gen1)
+        lane_gen = self.store.conn.execute(
+            "SELECT grant_generation FROM workflow_lane_leases WHERE owner_workflow_run_id = 'run_r1'"
+        ).fetchone()["grant_generation"]
+        self.assertEqual(int(lane_gen), gen2)
+
+        # Re-lease step_1 under new epoch and gen2
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_steps
+                   SET status = 'leased', lease_epoch = ?, grant_generation = ?
+                 WHERE run_id = 'run_r1' AND step_id = 'step_1'
+                """,
+                (boot.supervisor_epoch, gen2),
+            )
+
+        # (a) Old epoch rejected with STALE_SUPERVISOR_EPOCH
+        with self.assertRaises(WorkflowStaleError) as ctx_ep:
+            ctrl.apply_step_callback_fence(
+                run_id="run_r1",
+                step_id="step_1",
+                lease_epoch=1,
+                grant_generation=gen1,
+            )
+        self.assertEqual(ctx_ep.exception.code, ERR_STALE_SUPERVISOR_EPOCH)
+
+        # (b) Spoofed current epoch with old grant_generation rejected
+        with self.assertRaises(WorkflowStaleError) as ctx_gen:
+            ctrl.apply_step_callback_fence(
+                run_id="run_r1",
+                step_id="step_1",
+                lease_epoch=boot.supervisor_epoch,
+                grant_generation=gen1,
+            )
+        self.assertEqual(ctx_gen.exception.code, ERR_STALE_GRANT_GENERATION_OR_LEASE)
+
+        # (c) Current epoch + current grant_generation passes
+        ok = ctrl.apply_step_callback_fence(
+            run_id="run_r1",
+            step_id="step_1",
+            lease_epoch=boot.supervisor_epoch,
+            grant_generation=gen2,
+        )
+        self.assertEqual(ok.grant_generation, gen2)
+
+    # ------------------------------------------------------------------
+    # Test #7: Durable monotonic grant_generation & cumulative budgets across 3 restarts
+    # ------------------------------------------------------------------
+    def test_07_monotonic_generations_and_cumulative_budgets_across_three_restarts(self) -> None:
+        caps = {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4,
+            "max_total_nudges_per_run": 10,
+            "max_decisions_spend_microusd": 500_000,
+            "max_blind_check_spend_microusd": 0,
+            "max_decisions_calls_per_hour": 0,
+            "max_nudges_per_target_per_hour": 0,
+        }
+        usage = {
+            "nudges_used": 3,
+            "decisions_spend_microusd": 200_000,
+            "decisions_reserved_microusd": 100_000,
+        }
+        gen0 = self._seed_run(
+            run_id="run_r1",
+            instance_name="inst-1",
+            lease_caps=caps,
+            cumulative_usage=usage,
+        )
+        observed_gens = [gen0]
+        expected_rem = compute_remaining_limits_json(
+            canonical_json_str(caps), canonical_json_str(usage)
+        )
+
+        for restart_idx in range(3):
+            ctrl = self._new_controller()
+            ctrl.boot_workflow_engine()
+            if restart_idx == 1:
+                # Interleave an unapproved subset render + a new run admission
+                ctrl.build_resume_batch_card(self.op_session, fresh_lease_ttl_us=3_600_000_000)
+                gen_r2 = self._seed_run(run_id="run_r2", instance_name="inst-2")
+                observed_gens.append(gen_r2)
+            card = ctrl.build_resume_batch_card(self.op_session)
+            r1_entry = next(e for e in card.eligible_entries if e.run_id == "run_r1")
+            self.assertEqual(r1_entry.remaining_limits_json, expected_rem)
+            receipts = ctrl.approve_resume_batch(
+                self.op_session,
+                card_id=card.card_id,
+                card_digest=card.card_digest,
+                selected_run_ids=[e.run_id for e in card.eligible_entries],
+            )
+            r1_receipt = next(r for r in receipts if r.run_id == "run_r1")
+            observed_gens.append(r1_receipt.grant_generation)
+            # Cumulative usage never resets across restarts
+            self.assertEqual(json.loads(self._get_run("run_r1")["cumulative_usage_json"]), usage)
+
+        self.assertEqual(observed_gens, sorted(observed_gens))
+        self.assertEqual(len(set(observed_gens)), len(observed_gens))
+
+    # ------------------------------------------------------------------
+    # Test #8: workflow_resume role allowlist, -o fail-closed & operator_paused clearing
+    # ------------------------------------------------------------------
+    def test_08_workflow_resume_role_allowlist_and_operator_paused_clearing(self) -> None:
+        self._seed_run(
+            run_id="run_o1",
+            instance_name="inst-o1",
+            owner_role="orchestrator",
+            owner_principal="orch-lead",
+        )
+        gen_o2 = self._seed_run(
+            run_id="run_o2",
+            instance_name="inst-o2",
+            owner_role="orchestrator",
+            owner_principal="orch-lead",
+        )
+        self._seed_step(
+            run_id="run_o2",
+            step_id="step_1",
+            status="leased",
+            side_effecting=1,
+            lease_epoch=1,
+            grant_generation=gen_o2,
+        )
+
+        # Seed run_op paused with operator_paused BEFORE restart
+        self._seed_run(
+            run_id="run_op",
+            instance_name="inst-op",
+            status="paused",
+            pause_reasons=["operator_paused"],
+            paused_at_us=self.clock.wall_us(),
+        )
+
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+
+        # (a) -o fails closed on lease_reconfirm_required and needs_reconcile
+        with self.assertRaises(WorkflowPolicyError) as ctx_o1:
+            ctrl.workflow_resume(self.orch_principal, run_id="run_o1")
+        self.assertEqual(ctx_o1.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+
+        with self.assertRaises(WorkflowPolicyError) as ctx_o2:
+            ctrl.workflow_resume(self.orch_principal, run_id="run_o2")
+        self.assertEqual(ctx_o2.exception.code, ERR_RECONCILE_REQUIRED)
+
+        # (b) Role.JOB fails closed with UNSUPPORTED_ROLE
+        with self.assertRaises(WorkflowAuthError) as ctx_job:
+            ctrl.workflow_resume(self.job_principal, run_id="run_o1")
+        self.assertEqual(ctx_job.exception.code, ERR_UNSUPPORTED_ROLE)
+
+        # (c) run_op has ["lease_reconfirm_required", "operator_paused"] -> excluded from batch
+        card_before = ctrl.build_resume_batch_card(self.op_session)
+        excl_map = {x.run_id: x.exclusion_reasons for x in card_before.excluded_runs_with_reasons}
+        self.assertEqual(excl_map["run_op"], ("operator_paused",))
+
+        # Operator clears ONLY operator_paused -> stays paused with ["lease_reconfirm_required"]
+        res = ctrl.workflow_resume(self.op_principal, run_id="run_op")
+        self.assertEqual(res.status, "paused")
+        self.assertEqual(res.remaining_reasons, ("lease_reconfirm_required",))
+
+        # Now run_op is eligible for fresh batch card without deadlock
+        card_after = ctrl.build_resume_batch_card(self.op_session, include_run_ids=["run_op"])
+        self.assertEqual([e.run_id for e in card_after.eligible_entries], ["run_op"])
+        receipts = ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=card_after.card_id,
+            card_digest=card_after.card_digest,
+            selected_run_ids=["run_op"],
+        )
+        self.assertEqual([r.run_id for r in receipts], ["run_op"])
+        self.assertEqual(self._get_run("run_op")["status"], "running")
+
+    # ------------------------------------------------------------------
+    # Test #9: observe_only effect allowlist & Wave 1 $0 boot guard
+    # ------------------------------------------------------------------
+    def test_09_observe_only_allowlist_and_zero_dollar_boot_guard(self) -> None:
+        # (a) Admission rejects observe_only plan with ship_lane effect
+        bad_obs_toml = SHIP_PIPELINE_TOML.replace(
+            'autonomy = "nudge_bounded"', 'autonomy = "observe_only"'
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_adm:
+            parse_and_validate_workflow_toml_wave1(
+                bad_obs_toml,
+                workflow_id="builtin/prd-delivery-pipeline",
+                is_builtin=True,
+            )
+        self.assertEqual(ctx_adm.exception.code, ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN)
+
+        # (b) Pre-seeded metered observe_only DB row fails Wave 1 $0 guard -> pauses Option A
+        metered_lock, _, _, _ = _make_observe_only_lock(
+            workflow_id="builtin/metered-observer",
+            limits={"max_decisions_spend_usd": 0.50},
+        )
+        self._seed_run(
+            run_id="run_obs_metered",
+            instance_name="inst-obs-metered",
+            lock_dict=metered_lock,
+            lease_caps={
+                "max_decisions_spend_usd": 0.50,
+                "max_decisions_spend_microusd": 500_000,
+            },
+        )
+
+        # (c) $0 observe_only with excerpt_disclosure="none" auto-resumes with fresh generation
+        gen_zero = self._seed_run(
+            run_id="run_obs_zero",
+            instance_name="inst-obs-zero",
+            lock_dict=self.obs_lock,
+        )
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertEqual(boot.auto_resumed_run_ids, ("run_obs_zero",))
+        self.assertIn("run_obs_metered", boot.paused_run_ids)
+        self.assertEqual(self._get_run("run_obs_zero")["status"], "running")
+        self.assertGreater(int(self._get_run("run_obs_zero")["grant_generation"]), gen_zero)
+        self.assertEqual(self._get_run("run_obs_metered")["status"], "paused")
+        self.assertEqual(
+            json.loads(self._get_run("run_obs_metered")["pause_reasons_json"]),
+            ["lease_reconfirm_required"],
+        )
+
+    # ------------------------------------------------------------------
+    # Test #10: Lease expiry, survives_restart=0, paused vs host-off awakeable TTL & timer coalescing
+    # ------------------------------------------------------------------
+    def test_10_lease_expiry_survives_restart_awakeable_ttl_and_timer_coalescing(self) -> None:
+        # (a) R_exp expired before boot; R_exp_later expires while paused
+        self._seed_run(
+            run_id="run_exp",
+            instance_name="inst-exp",
+            lease_ttl_us=1_000_000,
+            with_lane_lease=True,
+        )
+        self._seed_step(
+            run_id="run_exp",
+            step_id="step_uncertain",
+            status="uncertain_needs_reconcile",
+            side_effecting=1,
+        )
+        self._seed_gate_and_inbox(
+            run_id="run_exp", token_hash="1" * 64, ttl_us=3_600_000_000
+        )
+
+        self._seed_run(
+            run_id="run_exp_later",
+            instance_name="inst-exp-later",
+            lease_ttl_us=50_000_000_000,
+            with_lane_lease=True,
+        )
+
+        # (b) survives_restart = 0
+        self._seed_run(
+            run_id="run_norestart",
+            instance_name="inst-norestart",
+            survives_restart=0,
+            with_lane_lease=True,
+        )
+
+        # (c1) Already-paused run with open awakeable (3_600_000_000 us remaining)
+        self._seed_run(
+            run_id="run_gate_paused",
+            instance_name="inst-gate-paused",
+            status="paused",
+            pause_reasons=["lease_reconfirm_required"],
+            paused_at_us=self.clock.wall_us(),
+            lease_ttl_us=200_000_000_000,
+        )
+        self._seed_gate_and_inbox(
+            run_id="run_gate_paused",
+            token_hash="2" * 64,
+            ttl_us=3_600_000_000,
+            paused_remaining_ttl_us=3_600_000_000,
+        )
+
+        # (c2) Running run with open awakeable when host powered off overnight (+28_800s)
+        self._seed_run(
+            run_id="run_gate_hostoff",
+            instance_name="inst-gate-hostoff",
+            status="running",
+            paused_at_us=None,
+            lease_ttl_us=200_000_000_000,
+        )
+        self._seed_gate_and_inbox(
+            run_id="run_gate_hostoff",
+            token_hash="3" * 64,
+            ttl_us=3_600_000_000,
+            paused_remaining_ttl_us=None,
+        )
+
+        # (d) Overdue periodic timer
+        self._seed_run(
+            run_id="run_timer",
+            instance_name="inst-timer",
+            lease_ttl_us=200_000_000_000,
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_timers
+                    (timer_id, run_id, lane_key, fire_at_monotonic_offset,
+                     fire_at_wall_us, kind, payload_json, status, created_at_us)
+                VALUES ('tmr_1', 'run_timer', 'main', 10, ?, 'tick', '{}', 'pending', ?)
+                """,
+                (self.clock.wall_us() + 1_000_000, self.clock.wall_us()),
+            )
+
+        # Simulate overnight host-off (+28_800s)
+        self.clock.advance_us(28_800_000_000)
+
+        ctrl1 = self._new_controller(wake_grace_us=120_000_000)
+        boot1 = ctrl1.boot_workflow_engine()
+        self.assertIn("run_exp", boot1.revoked_run_ids)
+        self.assertIn("run_norestart", boot1.revoked_run_ids)
+
+        # Verify run_exp revocation superseded inbox/awakeable & preserved uncertain step
+        self.assertEqual(self._get_run("run_exp")["status"], "revoked")
+        uncertain_row = self.store.conn.execute(
+            "SELECT status FROM workflow_steps WHERE run_id = 'run_exp' AND step_id = 'step_uncertain'"
+        ).fetchone()
+        self.assertEqual(uncertain_row["status"], "uncertain_needs_reconcile")
+        inbox_row = self.store.conn.execute(
+            "SELECT status FROM human_inbox_items WHERE workflow_run_id = 'run_exp'"
+        ).fetchone()
+        self.assertEqual(inbox_row["status"], "superseded")
+        lease_cnt = self.store.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_lane_leases WHERE owner_workflow_run_id IN ('run_exp', 'run_norestart')"
+        ).fetchone()["cnt"]
+        self.assertEqual(int(lease_cnt), 0)
+
+        # Restart #2 overnight while paused: paused_remaining_ttl_us preserved verbatim for run_gate_paused
+        self.clock.advance_us(28_800_000_000)
+        ctrl2 = self._new_controller(wake_grace_us=120_000_000)
+        ctrl2.boot_workflow_engine()
+
+        # Sweeper revokes run_exp_later (its 50_000s lease expired at 57_600s)
+        swept = ctrl2.sweep_expired_paused_runs()
+        self.assertEqual(swept, ())  # already revoked at boot2!
+        self.assertEqual(self._get_run("run_exp_later")["status"], "revoked")
+
+        # Verify awakeable TTL snapshots before resume
+        aw_paused = self.store.conn.execute(
+            "SELECT paused_remaining_ttl_us FROM workflow_awakeables WHERE run_id = 'run_gate_paused'"
+        ).fetchone()
+        self.assertEqual(int(aw_paused["paused_remaining_ttl_us"]), 3_600_000_000)
+        aw_hostoff = self.store.conn.execute(
+            "SELECT paused_remaining_ttl_us FROM workflow_awakeables WHERE run_id = 'run_gate_hostoff'"
+        ).fetchone()
+        self.assertEqual(int(aw_hostoff["paused_remaining_ttl_us"]), 0)
+
+        # Approve batch card -> restore awakeable deadlines & coalesce overdue timer
+        card = ctrl2.build_resume_batch_card(self.op_session)
+        resume_now_us = self.clock.wall_us()
+        ctrl2.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=[e.run_id for e in card.eligible_entries],
+        )
+        aw_paused_after = self.store.conn.execute(
+            "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE run_id = 'run_gate_paused'"
+        ).fetchone()
+        self.assertEqual(int(aw_paused_after["expires_at_us"]), resume_now_us + 3_600_000_000)
+        self.assertIsNone(aw_paused_after["paused_remaining_ttl_us"])
+
+        aw_hostoff_after = self.store.conn.execute(
+            "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE run_id = 'run_gate_hostoff'"
+        ).fetchone()
+        self.assertLessEqual(int(aw_hostoff_after["expires_at_us"]), resume_now_us)
+        self.assertIsNone(aw_hostoff_after["paused_remaining_ttl_us"])
+
+        tmr_after = self.store.conn.execute(
+            "SELECT status, fire_at_wall_us FROM workflow_timers WHERE timer_id = 'tmr_1'"
+        ).fetchone()
+        self.assertEqual(tmr_after["status"], "pending")
+        self.assertGreaterEqual(int(tmr_after["fire_at_wall_us"]), resume_now_us + 120_000_000)
+
+    # ------------------------------------------------------------------
+    # Test #11: Post-lock fresh trusted clock deadline enforcement under SQLite write-lock stall
+    # ------------------------------------------------------------------
+    def _hold_write_lock_and_advance_clock(self, advance_us: int) -> threading.Thread:
+        lock_acquired = threading.Event()
+
+        def _worker() -> None:
+            blocker = sqlite3.connect(str(self.store.db_path), isolation_level=None)
+            try:
+                blocker.execute("PRAGMA busy_timeout = 5000")
+                blocker.execute("BEGIN IMMEDIATE")
+                lock_acquired.set()
+                time.sleep(0.08)
+                self.clock.advance_us(advance_us)
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        self.assertTrue(lock_acquired.wait(timeout=2.0))
+        return thread
+
+    def test_11_post_lock_fresh_clock_enforcement_under_write_lock_stall(self) -> None:
+        # (a) approve_resume_batch stalls past card_expires_at_us
+        self._seed_run(run_id="run_a", instance_name="inst-a", lease_ttl_us=100_000_000_000)
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        card_a = ctrl.build_resume_batch_card(self.op_session)
+        t_a = self._hold_write_lock_and_advance_clock(ctrl.card_ttl_us + 1_000_000)
+        try:
+            with self.assertRaises(WorkflowStaleError) as ctx_a:
+                ctrl.approve_resume_batch(
+                    self.op_session,
+                    card_id=card_a.card_id,
+                    card_digest=card_a.card_digest,
+                    selected_run_ids=["run_a"],
+                )
+            self.assertEqual(ctx_a.exception.code, ERR_BATCH_CARD_EXPIRED)
+        finally:
+            t_a.join(timeout=2.0)
+        row_a = self.store.conn.execute(
+            "SELECT consumed_at_us FROM workflow_resume_batch_cards WHERE card_id = ?",
+            (card_a.card_id,),
+        ).fetchone()
+        self.assertIsNone(row_a["consumed_at_us"])
+        self.assertEqual(self._get_run("run_a")["status"], "paused")
+
+        # (b1) approve_resume_batch multi-run batch stalls past run_b1.lease_expires_at_us
+        #      -> only expired run_b1 is revoked; non-expired run_b1_keep stays paused!
+        self._seed_run(
+            run_id="run_b1",
+            instance_name="inst-b1",
+            status="paused",
+            pause_reasons=["lease_reconfirm_required"],
+            paused_at_us=self.clock.wall_us(),
+            lease_ttl_us=10_000_000,
+        )
+        self._seed_run(
+            run_id="run_b1_keep",
+            instance_name="inst-b1-keep",
+            status="paused",
+            pause_reasons=["lease_reconfirm_required"],
+            paused_at_us=self.clock.wall_us(),
+            lease_ttl_us=100_000_000_000,
+        )
+        card_b1 = ctrl.build_resume_batch_card(
+            self.op_session, include_run_ids=["run_b1", "run_b1_keep"]
+        )
+        t_b1 = self._hold_write_lock_and_advance_clock(20_000_000)
+        try:
+            with self.assertRaises(WorkflowLeaseError) as ctx_b1:
+                ctrl.approve_resume_batch(
+                    self.op_session,
+                    card_id=card_b1.card_id,
+                    card_digest=card_b1.card_digest,
+                    selected_run_ids=["run_b1", "run_b1_keep"],
+                )
+            self.assertEqual(ctx_b1.exception.code, ERR_LEASE_EXPIRED_REVOKE_REQUIRED)
+        finally:
+            t_b1.join(timeout=2.0)
+        self.assertEqual(self._get_run("run_b1")["status"], "revoked")
+        self.assertEqual(self._get_run("run_b1_keep")["status"], "paused")
+        row_b1 = self.store.conn.execute(
+            "SELECT consumed_at_us FROM workflow_resume_batch_cards WHERE card_id = ?",
+            (card_b1.card_id,),
+        ).fetchone()
+        self.assertIsNone(row_b1["consumed_at_us"])
+
+        # (b2) workflow_resume stalls past run.lease_expires_at_us -> separate revocation committed
+        self._seed_run(
+            run_id="run_b2",
+            instance_name="inst-b2",
+            status="paused",
+            pause_reasons=["operator_paused"],
+            paused_at_us=self.clock.wall_us(),
+            lease_ttl_us=10_000_000,
+        )
+        t_b2 = self._hold_write_lock_and_advance_clock(20_000_000)
+        try:
+            with self.assertRaises(WorkflowLeaseError) as ctx_b2:
+                ctrl.workflow_resume(self.op_principal, run_id="run_b2")
+            self.assertEqual(ctx_b2.exception.code, ERR_LEASE_EXPIRED_REVOKE_REQUIRED)
+        finally:
+            t_b2.join(timeout=2.0)
+        self.assertEqual(self._get_run("run_b2")["status"], "revoked")
+
+        # (c) apply_step_callback_fence stalls past run.lease_expires_at_us
+        gen_c = self._seed_run(
+            run_id="run_c",
+            instance_name="inst-c",
+            status="running",
+            lease_ttl_us=10_000_000,
+        )
+        self._seed_step(
+            run_id="run_c",
+            step_id="step_c",
+            status="leased",
+            side_effecting=1,
+            lease_epoch=ctrl.supervisor_epoch,
+            grant_generation=gen_c,
+        )
+        t_c = self._hold_write_lock_and_advance_clock(20_000_000)
+        try:
+            with self.assertRaises(WorkflowStaleError) as ctx_c:
+                ctrl.apply_step_callback_fence(
+                    run_id="run_c",
+                    step_id="step_c",
+                    lease_epoch=ctrl.supervisor_epoch,
+                    grant_generation=gen_c,
+                )
+            self.assertEqual(ctx_c.exception.code, ERR_STALE_GRANT_GENERATION_OR_LEASE)
+        finally:
+            t_c.join(timeout=2.0)
+
+    # ------------------------------------------------------------------
+    # Test #12: admitted_staging boot crash cleanup (solo & shared-digest) & 16-run batch cap
+    # ------------------------------------------------------------------
+    def test_12_admitted_staging_crash_cleanup_and_16_run_batch_cap(self) -> None:
+        skill_sha = hashlib.sha256(SKILL_BYTES).hexdigest()
+
+        # (a) Solo digest: admitted_staging crash with partial SKILL.md + .tmp.<16-hex>
+        solo_lock, _, solo_digest, _ = _make_observe_only_lock(workflow_id="builtin/solo-staging")
+        self._seed_run(
+            run_id="run_solo_stg",
+            instance_name="inst-solo",
+            lock_dict=solo_lock,
+            status="admitted_staging",
+            with_lane=False,
+        )
+        for d in (self.staging.staging_root, self.staging.skills_root, self.staging.plans_root):
+            d.mkdir(exist_ok=True, mode=0o700)
+            os.chmod(d, 0o700)
+        solo_skill_dir = self.staging.skills_root / f"wf-{solo_digest}"
+        solo_skill_dir.mkdir(mode=0o700)
+        os.chmod(solo_skill_dir, 0o700)
+        (solo_skill_dir / "SKILL.md").write_bytes(SKILL_BYTES)
+        os.chmod(solo_skill_dir / "SKILL.md", 0o400)
+        solo_tmp = solo_skill_dir / ".tmp.0123456789abcdef"
+        solo_tmp.write_bytes(b"partial")
+
+        # (b) Shared digest: live run_shared_live shares ship_plan_digest with crashed run_shared_stg
+        self.staging.materialize_and_verify(
+            self.ship_plan_digest,
+            skill_bytes=SKILL_BYTES,
+            expected_skill_sha256=skill_sha,
+            lock_json_bytes=self.ship_lock_bytes,
+        )
+        shared_tmp = self.staging.plans_root / f".{self.ship_plan_digest}.lock.json.tmp.fedcba9876543210"
+        shared_tmp.write_bytes(b"partial-lock")
+        self._seed_run(run_id="run_shared_live", instance_name="inst-shared-live")
+        self._seed_run(
+            run_id="run_shared_stg",
+            instance_name="inst-shared-stg",
+            status="admitted_staging",
+            with_lane=False,
+        )
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertEqual(set(boot.failed_staging_run_ids), {"run_solo_stg", "run_shared_stg"})
+        self.assertEqual(self._get_run("run_solo_stg")["status"], "failed")
+        self.assertEqual(self._get_run("run_shared_stg")["status"], "failed")
+        self.assertFalse(solo_tmp.exists())
+        self.assertFalse(solo_skill_dir.exists())
+        self.assertFalse(shared_tmp.exists())
+        # Shared digest artifacts preserved for live run_shared_live
+        self.assertTrue((self.staging.skills_root / f"wf-{self.ship_plan_digest}" / "SKILL.md").exists())
+        self.assertTrue((self.staging.plans_root / f"{self.ship_plan_digest}.lock.json").exists())
+
+        # Failed staging runs never appear on batch card
+        card_initial = ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual([e.run_id for e in card_initial.eligible_entries], ["run_shared_live"])
+        self.assertEqual(card_initial.excluded_runs_with_reasons, ())
+
+        # (c) 17 paused eligible runs -> full build_resume_batch_card fails closed,
+        #     while subset card (<= 16) and stop_paused_run recover without deadlock
+        for idx in range(16):
+            self._seed_run(
+                run_id=f"run_cap_{idx:02d}",
+                instance_name=f"inst-cap-{idx:02d}",
+                status="paused",
+                pause_reasons=["lease_reconfirm_required"],
+                paused_at_us=self.clock.wall_us(),
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_cap:
+            ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual(ctx_cap.exception.code, ERR_MAX_BATCH_CARD_RUNS_EXCEEDED)
+
+        # Subset card with <= 16 succeeds without deadlock
+        subset_ids = [f"run_cap_{idx:02d}" for idx in range(16)]
+        subset_card = ctrl.build_resume_batch_card(self.op_session, include_run_ids=subset_ids)
+        self.assertEqual(len(subset_card.eligible_entries), 16)
+
+        # Stopping 1 paused run brings total down to 16 -> full card succeeds
+        ctrl.stop_paused_run(self.op_session, run_id="run_shared_live")
+        full_card = ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual(len(full_card.eligible_entries), 16)
+        verify_audit_chain(self.store.conn)
+
+    # ------------------------------------------------------------------
+    # Additional edge-case coverage: sole operator_paused resume, sweeper, tampered snapshot
+    # ------------------------------------------------------------------
+    def test_13_sole_operator_pause_resume_sweeper_and_tampered_boot_snapshot(self) -> None:
+        # $0 observe_only with operator_paused stays paused without adding lease_reconfirm_required
+        gen_obs = self._seed_run(
+            run_id="run_obs_paused",
+            instance_name="inst-obs-paused",
+            lock_dict=self.obs_lock,
+            status="paused",
+            pause_reasons=["operator_paused"],
+            paused_at_us=self.clock.wall_us(),
+        )
+        self._seed_gate_and_inbox(
+            run_id="run_obs_paused",
+            token_hash="4" * 64,
+            ttl_us=1_800_000_000,
+            paused_remaining_ttl_us=1_800_000_000,
+        )
+
+        # Run that will expire AFTER boot while paused (sweeper coverage)
+        self._seed_run(
+            run_id="run_sweep_me",
+            instance_name="inst-sweep-me",
+            lease_ttl_us=5_000_000,
+        )
+
+        # Run whose snapshot is tampered before boot -> pauses with digest_mismatch (no boot-loop)
+        tamper_lock, _, tamper_digest, _ = _make_observe_only_lock(workflow_id="builtin/tampered")
+        self._seed_run(
+            run_id="run_tampered",
+            instance_name="inst-tampered",
+            lock_dict=tamper_lock,
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                (tamper_digest,),
+            )
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertEqual(boot.mode, "ready")
+        self.assertEqual(
+            json.loads(self._get_run("run_obs_paused")["pause_reasons_json"]),
+            ["operator_paused"],
+        )
+        self.assertEqual(
+            json.loads(self._get_run("run_tampered")["pause_reasons_json"]),
+            ["digest_mismatch"],
+        )
+
+        # Operator resumes sole operator_paused run -> running with fresh generation & restored TTL
+        self.clock.advance_us(10_000_000)
+        resume_now_us = self.clock.wall_us()
+        res = ctrl.workflow_resume(self.op_principal, run_id="run_obs_paused")
+        self.assertEqual(res.status, "running")
+        self.assertEqual(res.remaining_reasons, ())
+        self.assertGreater(res.grant_generation, gen_obs)
+        aw = self.store.conn.execute(
+            "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE run_id = 'run_obs_paused'"
+        ).fetchone()
+        self.assertEqual(int(aw["expires_at_us"]), resume_now_us + 1_800_000_000)
+        self.assertIsNone(aw["paused_remaining_ttl_us"])
+
+        # Sweeper revokes run_sweep_me whose 5s lease expired after boot
+        swept = ctrl.sweep_expired_paused_runs()
+        self.assertEqual(swept, ("run_sweep_me",))
+        self.assertEqual(self._get_run("run_sweep_me")["status"], "revoked")
+        verify_audit_chain(self.store.conn)
+
+    # ------------------------------------------------------------------
+    # Review regression tests: observe_only exclusive lease violation, fail-closed $0 caps,
+    # engine.py nested caps parity, strict include_run_ids, pre-existing uncertain step
+    # ------------------------------------------------------------------
+    def test_14_observe_only_exclusive_lease_violation_and_zero_dollar_caps_hardening(self) -> None:
+        # (a) observe_only with an exclusive lane lease row (seeded with foreign_keys=OFF)
+        gen_viol = self._seed_run(
+            run_id="run_obs_excl",
+            instance_name="inst-obs-excl",
+            lock_dict=self.obs_lock,
+        )
+        self.store.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_leases
+                        (sandbox_addr, incarnation_id, owner_workflow_run_id,
+                         is_exclusive, grant_generation, acquired_at_us)
+                    VALUES ('sbx://inst-obs-excl', 'inc_excl', 'run_obs_excl', 1, ?, ?)
+                    """,
+                    (gen_viol, self.clock.wall_us()),
+                )
+        finally:
+            self.store.conn.execute("PRAGMA foreign_keys = ON")
+
+        # (b) Empty lease_caps_json="{}" MUST fail closed (pause, never auto-resume)
+        self._seed_run(
+            run_id="run_obs_empty_caps",
+            instance_name="inst-obs-empty",
+            lock_dict=self.obs_lock,
+            lease_caps={},
+        )
+
+        # (c) engine.py-nested nonzero spend cap MUST fail closed (pause, never auto-resume)
+        self._seed_run(
+            run_id="run_obs_nested_metered",
+            instance_name="inst-obs-nested-metered",
+            lock_dict=self.obs_lock,
+            lease_caps={
+                "lane_caps": {"max_turns": 0, "max_review_rounds": 0, "max_spawns": 0},
+                "decisions_caps": {"max_spend_microusd": 100},
+                "blind_check_caps": {"max_spend_microusd": 0},
+                "nudge_caps": {"max_total": 0},
+            },
+        )
+
+        # (d) engine.py-nested all-zero caps MUST auto-resume cleanly
+        self._seed_run(
+            run_id="run_obs_nested_zero",
+            instance_name="inst-obs-nested-zero",
+            lock_dict=self.obs_lock,
+            lease_caps={
+                "lane_caps": {"max_turns": 0, "max_review_rounds": 0, "max_spawns": 0},
+                "decisions_caps": {"max_spend_microusd": 0},
+                "blind_check_caps": {"max_spend_microusd": 0},
+                "nudge_caps": {"max_total": 0},
+            },
+        )
+
+        # (e) engine.py-nested ship_lane caps preserved on lease_port & compute_remaining_limits_json
+        nested_ship_caps = {
+            "lane_caps": {"max_turns": 12, "max_review_rounds": 2, "max_spawns": 4},
+            "decisions_caps": {"max_spend_microusd": 0},
+            "blind_check_caps": {"max_spend_microusd": 0},
+            "nudge_caps": {"max_total": 5},
+        }
+        self._seed_run(
+            run_id="run_ship_nested",
+            instance_name="inst-ship-nested",
+            lease_caps=nested_ship_caps,
+            cumulative_usage={"nudges_used": 2, "turns_used": 4},
+        )
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertEqual(boot.mode, "ready")
+        self.assertEqual(boot.auto_resumed_run_ids, ("run_obs_nested_zero",))
+
+        # (a) Exclusive lease violation paused with digest_mismatch, lease released, audited
+        self.assertEqual(self._get_run("run_obs_excl")["status"], "paused")
+        self.assertEqual(
+            json.loads(self._get_run("run_obs_excl")["pause_reasons_json"]),
+            ["digest_mismatch"],
+        )
+        rem_leases = self.store.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_lane_leases WHERE owner_workflow_run_id = 'run_obs_excl'"
+        ).fetchone()["cnt"]
+        self.assertEqual(int(rem_leases), 0)
+        audit_row = self.store.conn.execute(
+            "SELECT action, outcome FROM audit_log WHERE target = 'run_obs_excl' AND action = 'observe_only_exclusive_lease_violation'"
+        ).fetchone()
+        self.assertIsNotNone(audit_row)
+
+        # (b) & (c) paused with lease_reconfirm_required
+        self.assertEqual(self._get_run("run_obs_empty_caps")["status"], "paused")
+        self.assertEqual(self._get_run("run_obs_nested_metered")["status"], "paused")
+
+        # (e) Approve nested ship_lane run and verify LaneCaps + remaining_limits_json
+        card = ctrl.build_resume_batch_card(self.op_session, include_run_ids=["run_ship_nested"])
+        rem = json.loads(card.eligible_entries[0].remaining_limits_json)["remaining"]
+        self.assertEqual(rem["max_turns"], 8)
+        self.assertEqual(rem["max_total_nudges_per_run"], 3)
+        ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=["run_ship_nested"],
+        )
+        grant = self.lease_port.get_grant("run_ship_nested")
+        assert grant is not None
+        self.assertEqual((grant.lane_caps.max_turns, grant.lane_caps.max_review_rounds, grant.lane_caps.max_spawns), (12, 2, 4))
+        verify_audit_chain(self.store.conn)
+
+    def test_15_strict_include_run_ids_preexisting_uncertain_step_and_boundary_hardening(self) -> None:
+        self._seed_run(run_id="run_ok", instance_name="inst-ok")
+        self._seed_run(
+            run_id="run_op_paused",
+            instance_name="inst-op-paused",
+            status="paused",
+            pause_reasons=["operator_paused"],
+            paused_at_us=self.clock.wall_us(),
+        )
+        # Pre-existing uncertain_needs_reconcile step on run_unc whose pause_reasons_json lacks needs_reconcile
+        self._seed_run(
+            run_id="run_unc",
+            instance_name="inst-unc",
+            status="paused",
+            pause_reasons=["operator_paused"],
+            paused_at_us=self.clock.wall_us(),
+        )
+        self._seed_step(
+            run_id="run_unc",
+            step_id="step_unc",
+            status="uncertain_needs_reconcile",
+            side_effecting=1,
+        )
+
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+
+        # Boot enforced needs_reconcile for pre-existing uncertain step
+        self.assertIn("needs_reconcile", json.loads(self._get_run("run_unc")["pause_reasons_json"]))
+
+        # include_run_ids rejects bare str, empty list, duplicates, unknown, and excluded runs
+        for bad_include in ("run_ok", [], ["run_ok", "run_ok"], ["run_unknown"], ["run_op_paused"]):
+            with self.assertRaises(WorkflowPolicyError) as ctx:
+                ctrl.build_resume_batch_card(self.op_session, include_run_ids=bad_include)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, ERR_CARD_SELECTION_MISMATCH)
+
+        # fresh_lease_ttl_us int64 overflow fails closed
+        with self.assertRaises(WorkflowSchemaError):
+            ctrl.build_resume_batch_card(
+                self.op_session,
+                include_run_ids=["run_ok"],
+                fresh_lease_ttl_us=(1 << 63) - 1,
+            )
+
+        # selected_run_ids rejects bare str and non-str elements without TypeError
+        card = ctrl.build_resume_batch_card(self.op_session, include_run_ids=["run_ok"])
+        for bad_sel in ("run_ok", [123]):
+            with self.assertRaises(WorkflowPolicyError) as ctx_sel:
+                ctrl.approve_resume_batch(
+                    self.op_session,
+                    card_id=card.card_id,
+                    card_digest=card.card_digest,
+                    selected_run_ids=bad_sel,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx_sel.exception.code, ERR_CARD_SELECTION_MISMATCH)
+
+        # Even if pause_reasons_json were stripped to ["operator_paused"], workflow_resume refuses while uncertain step exists
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET pause_reasons_json = '[\"operator_paused\"]' WHERE run_id = 'run_unc'"
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_unc:
+            ctrl.workflow_resume(self.op_principal, run_id="run_unc")
+        self.assertEqual(ctx_unc.exception.code, ERR_RECONCILE_REQUIRED)
+
+    def test_16_end_to_end_engine_admit_crash_reconcile_batch_resume_complete(self) -> None:
+        """Full cross-module lifecycle: WorkflowEngine Flow A/B -> crash -> Boot -> reconcile -> Batch Resume -> Flow C."""
+        spec = parse_and_validate_workflow_toml_wave1(
+            SHIP_PIPELINE_TOML,
+            workflow_id="builtin/prd-delivery-pipeline",
+            is_builtin=True,
+        )
+        ship_plan = compile_workflow_plan_wave1(
+            spec,
+            skill_bytes=SKILL_BYTES,
+            model_catalog=_make_catalog(),
+        )
+        boot1 = self._new_controller().boot_workflow_engine()
+        engine1 = WorkflowEngine(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            daemon_incarnation=boot1.daemon_incarnation or "",
+        )
+        engine1.mark_boot_barrier_completed(boot1.daemon_incarnation or "", boot1.supervisor_epoch)
+        params = {
+            "instance_name": "crew-e2e-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "1" * 40,
+            "task_title": "End-to-end crash recovery",
+            "task_brief_md": "Admit, lease, crash, reconcile, batch-resume, advance to human gate.",
+        }
+        conf = OperatorDisplayConfirmation(
+            workflow_plan_digest=ship_plan.workflow_plan_digest,
+            spec_digest=ship_plan.spec_digest,
+            reachable_effects=ship_plan.reachable_effects,
+            route_kind="synthetic",
+            run_parameters_digest=compute_run_parameters_digest(params),
+            limits_digest=hashlib.sha256(
+                canonical_json_str(ship_plan.limits_snapshot).encode("utf-8")
+            ).hexdigest(),
+            confirmed_by=self.op_principal.identifier,
+            confirmed_at_us=self.clock.wall_us(),
+        )
+        run_id = engine1.admit_run_operator_cli(
+            self.op_principal,
+            plan=ship_plan,
+            skill_bytes=SKILL_BYTES,
+            run_parameters=params,
+            requested_ttl_us=3_600_000_000,
+            display_confirmation=conf,
+        )
+        step1 = engine1.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(step1)
+        assert step1 is not None
+        self.assertEqual(step1.step_id, "main.s1")
+
+        # Simulate daemon crash and reboot
+        ctrl2 = WorkflowRestartController(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            degraded_port=self.degraded,
+        )
+        boot2 = ctrl2.boot_workflow_engine()
+        self.assertEqual(boot2.mode, "ready")
+        self.assertNotEqual(boot2.daemon_incarnation, boot1.daemon_incarnation)
+
+        # Old callback from gen 1 is fenced; operator reconciles uncertain step via engine2
+        engine2 = WorkflowEngine(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            daemon_incarnation=boot2.daemon_incarnation or "",
+        )
+        engine2.mark_boot_barrier_completed(boot2.daemon_incarnation or "", boot2.supervisor_epoch)
+        with self.assertRaises(WorkflowStaleError) as stale_ctx:
+            engine2.apply_step_or_tool_result(
+                run_id=run_id,
+                step_id=step1.step_id,
+                lease_epoch=step1.lease_epoch,
+                grant_generation=step1.grant_generation,
+                outcome_code="lane_completed",
+            )
+        self.assertEqual(stale_ctx.exception.code, ERR_STALE_SUPERVISOR_EPOCH)
+
+        engine2.reconcile_step(
+            self.op_principal,
+            run_id=run_id,
+            step_id=step1.step_id,
+            resolution_outcome="requeue_pending",
+            evidence_digest="b" * 64,
+        )
+
+        # Option A batch approval resumes the reconciled run on a fresh generation
+        card = ctrl2.build_resume_batch_card(self.op_session)
+        self.assertEqual([e.run_id for e in card.eligible_entries], [run_id])
+        receipts = ctrl2.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=[run_id],
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertGreater(receipts[0].grant_generation, step1.grant_generation)
+
+        # Engine2 dispatches and advances to prd_human_review; audit & event chains verify cleanly
+        step2 = engine2.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(step2)
+        assert step2 is not None
+        self.assertEqual(step2.grant_generation, receipts[0].grant_generation)
+        res = engine2.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=step2.step_id,
+            lease_epoch=step2.lease_epoch,
+            grant_generation=step2.grant_generation,
+            outcome_code="lane_completed",
+        )
+        self.assertEqual(res.next_state_name, "prd_human_review")
+        self.assertEqual(res.run_status, "running")
+        with self.store.read_conn() as conn:
+            self.assertGreaterEqual(verify_audit_chain(conn), 6)
+            ev_seq, _ = verify_workflow_event_chain(conn, run_id)
+            self.assertGreaterEqual(ev_seq, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
