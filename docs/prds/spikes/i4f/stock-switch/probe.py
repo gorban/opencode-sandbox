@@ -38,6 +38,24 @@ def target(epoch):
     return f"/{epoch}/{SCOPES[epoch - 1]}/v1/chat/completions"
 
 
+def transcript(messages):
+    # Keep only exact fixture content. Any other non-system content fails the gate.
+    result = []
+    if not isinstance(messages, list) or len(messages) > 16:
+        return result
+    marker_text = {*PROMPTS, "ok"}
+    for entry in messages:
+        if not isinstance(entry, dict):
+            result.append(["unexpected", "unexpected"])
+            continue
+        role, content = entry.get("role"), entry.get("content")
+        if role == "system":
+            continue
+        result.append([role if role in ("user", "assistant") else "unexpected",
+                       content if isinstance(content, str) and content in marker_text else "unexpected"])
+    return result
+
+
 def recorder(picker):
     class Recorder(picker.Fake):
         def arrive(self, method, request_target):
@@ -49,21 +67,7 @@ def recorder(picker):
 
         def complete(self, arrival, authorization, payload):
             generation, event = arrival
-            messages = payload.get("messages")
-            # Keep only exact fixture content. Any other non-system content fails the gate.
-            marker_text = {*PROMPTS, "ok"}
-            transcript = []
-            if isinstance(messages, list) and len(messages) <= 16:
-                for entry in messages:
-                    if not isinstance(entry, dict):
-                        transcript.append(["unexpected", "unexpected"])
-                        continue
-                    role, content = entry.get("role"), entry.get("content")
-                    if role == "system":
-                        continue
-                    transcript.append([role if role in ("user", "assistant") else "unexpected",
-                                       content if isinstance(content, str) and content in marker_text
-                                       else "unexpected"])
+            messages = transcript(payload.get("messages"))
             model = payload.get("model")
             tools = bool(payload.get("tools") or payload.get("tool_choice"))
             with self.lock:
@@ -71,10 +75,10 @@ def recorder(picker):
                 accepted = (
                     epoch is not None and generation == self.generation
                     and event["method"] == "POST" and event["target"] == target(epoch)
-                    and model == MODEL and transcript == history(epoch) and not tools
+                    and model == MODEL and messages == history(epoch) and not tools
                     and payload.get("stream") is True and authorization == picker.FIXTURE_AUTH
                 )
-                event.update(model=model if model == MODEL else None, messages=transcript,
+                event.update(model=model if model == MODEL else None, messages=messages,
                              tools=tools, accepted=accepted)
                 if accepted:
                     self.allow = None
@@ -230,9 +234,9 @@ def run_case(picker, mode, single_file):
                 terminal.type(PROMPTS[epoch - 1])
                 terminal.key("Enter")
 
-                def complete(screen):
+                def complete(screen, expected_epoch=epoch):
                     answers = sum(bool(re.match(r"^\s*ok(?:\s{2,}|$)", line)) for line in screen.splitlines())
-                    return answers == epoch and all(prompt in screen for prompt in PROMPTS[:epoch])
+                    return answers == expected_epoch and all(prompt in screen for prompt in PROMPTS[:expected_epoch])
 
                 terminal.await_screen(complete, f"visible settled fixture turn {epoch}")
                 fake.mark("closed")
@@ -248,7 +252,8 @@ def run_case(picker, mode, single_file):
                 next_row = label[SCOPES[epoch]]
                 if not single_file:
                     screen = terminal.await_screen(
-                        lambda screen: catalog_rows(picker, screen) == [next_row], "open picker refresh", 5,
+                        lambda screen, expected_row=next_row: catalog_rows(picker, screen) == [expected_row],
+                        "open picker refresh", 5,
                     )
                     picker.require(stock_pid(picker, terminal) == pid and
                                    not select.select([pidfd], [], [], 0)[0], "stock process unexpectedly changed")
@@ -323,7 +328,8 @@ def main():
         shutil.copyfile(Path(__file__), root / "program/switch.py")
         command = [
             "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
-            "--proc", "/proc", "--dev", "/dev", "--perms", "0700", "--dir", "/tmp",
+            # BWRAP_STAGING is the fixture's private mode-0700, unshared directory.
+            "--proc", "/proc", "--dev", "/dev", "--perms", "0700", "--dir", picker.BWRAP_STAGING,
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib64", "/lib64",
             "--ro-bind", str(root / "program"), "/program",
         ]
