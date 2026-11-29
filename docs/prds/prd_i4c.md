@@ -88,6 +88,10 @@ prepared public admission, and picker rollout.
 - [x] Clear general and security Gate 1 review of the private synthetic holder and its exact
       qualification boundaries before implementation. The reviewed walkthrough is SHA-256
       `2d37db8e5661c3bd843e7f716304400eccbc529a952cdd7355b9c98ecc453874`.
+- [x] Test the private offline owner, evidence, and result-slot reference without a native
+      provider process (candidate tree `fe1fd70514ac99d9ad2ce618edb00a589294eb9a`). The
+      one-use and stop regressions passed 26 focused tests, 67 existing I4c tests, and 460
+      real-Podman security checks. Native custody and text qualification remain open below.
 - [ ] Pin the real CLI, prove the private profile/keyring lineage and synthetic credential
       presentation. Verify holder-generation isolation and worker/relay denial with readable
       job-data controls under a continuously enforced guest attachment policy.
