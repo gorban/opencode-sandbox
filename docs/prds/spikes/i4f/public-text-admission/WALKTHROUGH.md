@@ -7,6 +7,11 @@ Parent [I4f offline stock tool proof](../../../prd_i4f.md#offline-stock-tool-pro
 Review base is main at `ddb54bde1fcb23ffb6bfbcaedbc57edf328edb12`. Security and
 general design re-review are pending.
 
+See the [current-main implementation supplement](IMPLEMENTATION_GATE1.md) for
+the #125/#133 reconciliation and review order, and the
+[split guest controller proposal](../stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
+for the prerequisite stock envelope measurement.
+
 Use bare `oc-sandbox`, the normal attended launch, and pinned stock OpenCode Full
 in a disposable job on a sealed rootless Podman guest with SELinux enforcing. A single
 trusted TOML declares a synthetic named OpenAI Responses subscription and a second

@@ -16,11 +16,11 @@ remains a separate gate.
 
 ## Sealed measurement procedure
 
-Use the measured inner command and exact pins in the
-[stock capture walkthrough](../stock-text-envelope/WALKTHROUGH.md#sealed-run-and-observations).
-The [sealed controller proposal](../stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
-records the verified inputs and remaining dependencies. The merged #153 harness
-alone cannot qualify a canonical envelope.
+The [archived #153 inner command](../stock-text-envelope/WALKTHROUGH.md#sealed-run-and-observations)
+supplies characterization only. Use the separately reviewed
+[split controller entrypoint and manifest](../stock-text-envelope/SEALED_CONTROLLER_GATE1.md#split-capture-artifact)
+for qualifying captures, after verifying equivalence of the measured stock
+behavior and independent attribution of the wire, input and report evidence.
 
 1. Prepare a separate no-mount Fedora guest with SELinux enforcing, rootless
    Podman, no provider state, and denied provider egress. Supply a frozen
@@ -32,12 +32,14 @@ alone cannot qualify a canonical envelope.
    distinct owner-only output directory for each run.
 2. Start one rootless container using the local image ID, pull disabled,
    `--network none`, no published ports, all capabilities dropped and no new
-   privileges. Keep its capture command blocked on an explicit execution gate.
+   privileges. Keep the stock task blocked on an explicit execution gate.
    Check full container ID, process start identity, the network namespace and
    mounts. Prepare an empty `/sandbox/construct` and private HOME/XDG state.
-   Mount immutable capture/source/stock artifacts and the private writable
-   `/evidence`. Enable only in-namespace loopback. Review the exact controller
-   and its mounts, monitor startup, and owned-ID teardown before execution.
+   Mount immutable stock inputs and the controller-owned `opencode.json`
+   read-only. Keep the writable `/evidence` in the separate observer context
+   and the terminal driver outside the stock UID and PID boundary. Enable
+   only in-namespace loopback.
+   Review the exact controller, mounts, monitor startup and teardown first.
 3. Arm two independent observers before releasing the gate. The trusted
    controller passively captures full-snaplen loopback traffic from the pinned
    namespace through verified job exit. For the separate destination trace use
@@ -45,17 +47,21 @@ alone cannot qualify a canonical envelope.
    trees, with descendant attribution and no syscall payload recording. Check
    that both observers share the capture's boot ID and host realtime domain.
    Require startup acknowledgment, bounded evidence and no trace losses or
-   capture drops. Run the pinned inner command and require successful private
-   `first.json` and normal stock exit.
+   capture drops. Run the split entrypoint and require exclusive observer
+   publication of private `first.json`. Verify controlled stock shutdown
+   by exact TUI task-tree exit before standalone export starts. Verify
+   normal stock exit separately in the public launcher acceptance.
 4. In the guest, reconcile both streams from initial SYN through client FIN.
    Match tuple, exact lengths and digests to the harness, deduplicate identical
    retransmissions, and reject any gap, reset or delayed extra byte. Both initial
-   SYNs and destination connects must fall strictly inside the prompt window
-   after clock uncertainty is applied. Require zero other startup, discovery,
+   SYNs and destination connects must fall strictly after the trusted terminal
+   write barrier under clock uncertainty and before export. Adapter queueing
+   and acknowledgment times confer no phase authority. Require zero other startup, discovery,
    export or non-listener traffic. Verify one fixed local title outcome and one
    exact visible `ok` with zero tool parts in the stock export.
-5. Repeat in a new container and clean state. Run the unserved-loopback,
-   pre-prompt SYN with delayed acceptance, and late same-stream byte controls
+5. Repeat in a new container and clean state on the same named UTC date.
+   Run the unserved-loopback, pre-prompt SYN with delayed acceptance,
+   delayed-adapter, fast-SYN and late same-stream byte controls
    against the observers. Exercise the capture's bad-framing, wrong sentinel,
    tool declaration and model-list controls in separate runs. Refuse canonical
    qualification if the monitors cannot independently see the induced traffic.
@@ -63,7 +69,8 @@ alone cannot qualify a canonical envelope.
 6. Keep raw transport evidence in the guest. Produce a reviewed redacted
    canonical template with pinned binary, loader, source, image, config and
    workspace, exact header grammar and value constraints, exact title and
-   first-user JSON, and measured incidental variation. Report both run digests,
+   first-user JSON, measured incidental variation and exact day-bound
+   instruction bytes. Report both run digests,
    monitor/phase reconciliation, control results and teardown. Additional
    discovery, unexplained syntax, instructions or tool data requires review.
    Capture and subsequent qualification must use matching measured inputs
@@ -74,7 +81,7 @@ alone cannot qualify a canonical envelope.
 | Current main boundary | Sealed implementation proposal |
 | --- | --- |
 | Bash currently selects managed mode from normal inputs and enters shared setup. Its managed placement assumes Chromium and a provider home. | Measure a guest-only build-time entry and owner composition. The trusted guest supervisor provides one-launch foreground authorization over a private inherited channel. Reject missing, mismatched or late composition before ordinary mode detection, default/store lookup or setup. Branch on the verified topology before shared setup. Exclude sidecars, inherited runtime state, host bridge/dispatch, shared home and retained provider homes. The fresh pod has only infra, worker and relay on verified private loopback with `--network none`. |
-| After `CREATED`, the shell clears the fresh-pod receipt and releases the launch guards. | Extend #125 for the sealed generation. Retain the receipt across attach and teardown. Record generation and role before each create, then full IDs and provenance. Transfer custody durably before `CREATED`. Release both guards. The shell sends a creation-result-bound `RELEASED` over the existing verified channel after release. The owner checks liveness, receipt and both releases before activation. Missing release leaves recovery custody active. |
+| After `CREATED`, the shell clears the fresh-pod receipt and releases the launch guards. The owner closes its response FD, and its watcher treats request FD readability as cancellation. | Extend #125 for the sealed generation. Retain the receipt across attach and teardown. Record generation and role before each create, then full IDs and provenance. Transfer custody durably before `CREATED`. Receive exactly one creation-bound `RELEASED` in the sealed post-create state below. No grant can open until both guards are released and custody is reverified. |
 | #133's factory, grant check, projection, slot opening and failure retirement can acquire authority under the creation context. | Leave the current callers intact. Sealed guarded creation consumes a distinct immutable placement containing only generation, topology, approved row and digests. Bootstrap processes stay quarantined until effective identities and mounts verify. There is no grant, slot or usable bearer under lifecycle. Once both guards are out, revalidate and activate the selected grant and executable row, then release stock attach. No failure or cancellation path nests lifecycle and authority. |
 | `receive_original_worker` checks peer credentials, challenge and exact socket shape. Its caller must supply current host evidence and ensure the relay relinquished the original descriptor. | Reuse the one-FD transfer with pinned live relay, control socket inode, namespace, job incarnation and verified listener identity. Check them before handoff and before physical sends. Require the relay's close receipt and keep the owner's nonblocking original TCP descriptor for the response. Treat the entire job as untrusted and require the separate worker bearer. |
 | `PreparedRouteGrant.dispatch_once` covers the durable claim and one nonblocking write. Its spent bit does not authorize subsequent slices or delivery. | Create a private same-claim attempt identity under the same authority mutex as the grant and stop state. The owner authenticates the fixed fake peer before preparing credential-bearing application bytes. Use host-owned TLS memory buffers and explicit nonblocking raw sends of prepared ciphertext. Stop and revalidate before each kernel submission on either socket. No polling, parsing, process wait or hidden transport write under the mutex. |
@@ -82,7 +89,8 @@ alone cannot qualify a canonical envelope.
 ```text
 verify measured guest entry, foreground approval, TOML and fake peer
 under lifecycle create and verify quarantined resources with durable custody
-transfer custody, acknowledge CREATED, release both guards and verify RELEASED
+transfer custody, arm the bounded release receive state and acknowledge CREATED
+release both guards, verify exactly one RELEASED and resume lifecycle monitoring
 under authority open one grant, publish one executable row, allow stock attach
 
 receive the original descriptor and verify binding, bearer and exact stock framing
@@ -101,6 +109,43 @@ recover only verified generation-owned resources via #125, never replay
 clear the receipt only after verified teardown and durable cleanup readback
 ```
 
+### Bounded post-create release
+
+The sealed launcher gives the trusted owner a separate inherited release pipe
+at measured startup. Only the measured shell holds its write end. Neither
+bootstrap, worker nor helper inherits either end. The existing request and
+response FDs keep their ordinary framing. The sealed owner stops the
+creation-stage watcher before `CREATED`, arms `WAIT_RELEASED` with a
+five-second monotonic deadline, and sends
+`CREATED <generation> <creation-receipt-sha256>\n` on the response FD.
+Closing the response FD here cannot close the release pipe. While in
+`WAIT_RELEASED`, monitor parent liveness and treat unexpected activity on
+the ordinary request FD as cancellation, without consuming release bytes.
+
+The shell verifies `CREATED`, releases its lifecycle guard, writes
+`RELEASED <generation> <creation-receipt-sha256>\n` in one bounded write
+on the dedicated pipe and closes its write end. Require fixed ASCII, a
+32-character lowercase hexadecimal generation and a 64-character lowercase
+hexadecimal digest of the exact transferred custody receipt. The owner
+requires the single exact line followed by EOF within the deadline. This
+accepts a legitimate immediate buffered release and rejects concatenated
+or delayed second frames before completion. Timeout, bad frame, incomplete
+EOF, duplicate, late input or parent loss keeps authority closed and leaves
+recovery custody active. Close the receive FD on every disposition so late
+input cannot be interpreted in the next state. Pin the shell lock helper's
+pidfd, expected lock inode and holding descriptor while it owns the guard.
+Require positive exit evidence on that pidfd after the shell's release and
+verify the holding FD was never delegated. The owner closes its separately
+held guard and verifies that scope has exited without any inherited copy.
+A failed lookup or unreadable guard identity is uncertainty. Reopen and
+verify the same custody receipt, then re-arm ordinary lifecycle monitoring
+before activation. Check cancellation and parent liveness again under authority.
+
+Test valid-immediate, missing, malformed, duplicate and late releases in
+scratch with stubbed Podman, including an ordinary-channel cancellation
+during the transition. Only the valid-immediate case may activate, after
+both verified releases. Preserve the held receipt on refused cases.
+
 Use the inherited 30-second turn deadline, 4 KiB slice and journal-record bounds,
 and one-second journal deadline. Isolate file-only helpers from writer descriptors
 and resource-management capability. Require exclusive publication, file and
@@ -115,9 +160,13 @@ retain a hold, including across restart.
 
 - #145 reciprocal clearance covered `59ea96da1804006f7db378e3de163e8036578687`.
   #125 and #133 landed at `19b1775` and `7f64aae`. #153 exact-head clearance
-  on `bcf9cba7` covers the offline capture harness. Supply the controller
-  proposal, two captures and controls, redacted canonical envelopes, and
-  this current-main reconciliation to security and general reviewers.
+  on `bcf9cba7` covers the offline capture harness.
+  Obtain security and general review of the exact split controller and its
+  dependencies before sealed execution. Run the visibility and equivalence
+  controls before collecting two qualifying captures. Obtain security and
+  general review of those raw observations, redacted canonical envelopes and
+  this public-launch walkthrough before runtime coding. After implementation,
+  obtain both reviews on the exact runtime diff and acceptance evidence.
 - The [#151 final-source gate](../../../prd_i4f.md#offline-stock-tool-proof)
   still requires repeating the sealed Full tool proof after this public text
   implementation lands and requalifying the #121 handoff on that exact source.
