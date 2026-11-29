@@ -471,6 +471,40 @@ def _report_excluded(excluded: Sequence[ExcludedInstance], terminal: LaunchTermi
         )
 
 
+def _require_compatible_route_authority(
+    admitted: Sequence[InstancePreflight], initial_item: InstancePreflight,
+    adapters: Mapping[str, ProviderSessionAdapter], *, single_turn: bool,
+) -> None:
+    routes = (initial_item,) if single_turn else admitted
+    if any(
+        (getattr(adapters[item.spec.kind], "requires_prepared_grant", False) is True) != single_turn
+        for item in routes
+    ):
+        raise LaunchRefusedError(
+            "prepared_slot_authority_mismatch",
+            "The selected provider is unavailable under the current launch authority.",
+        )
+
+
+def _report_admitted_models(
+    admitted: Sequence[InstancePreflight], initial_provider_id: str, initial_model: str,
+    terminal: LaunchTerminal, *, single_turn: bool,
+) -> None:
+    display_labels = compute_display_labels(admitted)
+    for item in admitted:
+        preview = _format_model_preview(item.models)
+        dlabel = display_labels[item.spec.scoped_id]
+        availability = ""
+        if single_turn:
+            availability = " | host-only discovery"
+            if item.spec.scoped_id == initial_provider_id:
+                availability = f" | only {initial_model} available in the worker"
+        terminal.write(
+            f"Provider {dlabel} [{item.spec.scoped_id}]: "
+            f"auth={item.spec.auth_mode}, policy={item.route_policy} (models: {preview}){availability}"
+        )
+
+
 def plan_interactive_launch(
     *,
     instance_name: str,
@@ -509,32 +543,8 @@ def plan_interactive_launch(
     initial_item = _choose_initial_instance(admitted, config, adapters, terminal, narrowed=narrowed)
     initial_model = _select_model_for_instance(initial_item, config)
     initial_provider_id = initial_item.spec.scoped_id
-    if single_turn:
-        authority_routes = (initial_item,)
-    else:
-        authority_routes = admitted
-    if any(
-        (getattr(adapters[item.spec.kind], "requires_prepared_grant", False) is True) != single_turn
-        for item in authority_routes
-    ):
-        raise LaunchRefusedError(
-            "prepared_slot_authority_mismatch",
-            "The selected provider is unavailable under the current launch authority.",
-        )
-
-    display_labels = compute_display_labels(admitted)
-    for item in admitted:
-        preview = _format_model_preview(item.models)
-        dlabel = display_labels[item.spec.scoped_id]
-        availability = ""
-        if single_turn:
-            availability = " | host-only discovery"
-            if item.spec.scoped_id == initial_provider_id:
-                availability = f" | only {initial_model} available in the worker"
-        terminal.write(
-            f"Provider {dlabel} [{item.spec.scoped_id}]: "
-            f"auth={item.spec.auth_mode}, policy={item.route_policy} (models: {preview}){availability}"
-        )
+    _require_compatible_route_authority(admitted, initial_item, adapters, single_turn=single_turn)
+    _report_admitted_models(admitted, initial_provider_id, initial_model, terminal, single_turn=single_turn)
     ui_label = "OpenCode Mini" if ui_mode == "mini" else "OpenCode"
     workspace = workspace_description if workspace_description is not None else f"/sandbox/{cwd}"
     terminal.write(

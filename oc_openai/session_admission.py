@@ -392,6 +392,32 @@ def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal, *
             signal.signal(signum, handler)
 
 
+def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
+    config, digest = load_provider_config_with_digest()
+    adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
+    selection = snapshot_launch_selections(intent["provider_filter"], adapters)
+    workspace = (
+        f"/sandbox/{intent['cwd']}" if intent["workspace_mode"] == "explicit"
+        else f"automatic selection for {ascii(intent['caller_cwd'])}"
+    )
+    plan = plan_interactive_launch(
+        instance_name=intent["instance"], cwd=intent["cwd"], provider_filter=intent["provider_filter"],
+        cli_ui_mode=intent["cli_ui_mode"], config=config, adapters=adapters, terminal=terminal,
+        workspace_description=workspace, single_turn=prepare_route is not None,
+        preflight=lambda adapter, spec: preflight_admission_route(
+            adapter, spec, deadline=deadline, cancelled=channel.cancelled,
+        ),
+    )
+    return config, digest, adapters, lock_dir, selection, plan
+
+
+def _verify_admission_snapshot(intent, config, digest, adapters, selection):
+    if load_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
+        intent["provider_filter"], adapters
+    ) != selection:
+        raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
+
+
 def _run_admission_session(channel, terminal, *, prepare_route=None):
     deadline = time.monotonic() + ADMISSION_SECONDS
     intent = _validate_intent(channel.read_frame(deadline))
@@ -405,26 +431,12 @@ def _run_admission_session(channel, terminal, *, prepare_route=None):
         return qualification_error
 
     channel.checkpoint()
-    config, digest = load_provider_config_with_digest()
-    adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
-    selection = snapshot_launch_selections(intent["provider_filter"], adapters)
-    workspace = (
-        f"/sandbox/{intent['cwd']}" if intent["workspace_mode"] == "explicit"
-        else f"automatic selection for {ascii(intent['caller_cwd'])}"
+    config, digest, adapters, lock_dir, selection, plan = _plan_admitted_launch(
+        intent, channel, admission_terminal, deadline, prepare_route,
     )
-    plan = plan_interactive_launch(
-        instance_name=intent["instance"], cwd=intent["cwd"], provider_filter=intent["provider_filter"],
-        cli_ui_mode=intent["cli_ui_mode"], config=config, adapters=adapters, terminal=admission_terminal,
-        workspace_description=workspace, single_turn=prepare_route is not None,
-        preflight=lambda adapter, spec: preflight_admission_route(
-            adapter, spec, deadline=deadline, cancelled=channel.cancelled,
-        ),
-    )
+
     def verify_config_and_selection():
-        if load_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
-            intent["provider_filter"], adapters
-        ) != selection:
-            raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
+        _verify_admission_snapshot(intent, config, digest, adapters, selection)
 
     verify_config_and_selection()
     if time.monotonic() >= deadline:

@@ -3474,6 +3474,27 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
         raise
 
 
+def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, proof_options):
+    if projection is not None:
+        config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
+    else:
+        config_payload = build_multi_provider_opencode_config(
+            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+        )
+    if proof_options is not None:
+        config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
+        approval = proof_options.proof_gate.approval
+        validate_opencode_config(
+            config_payload,
+            plan=plan,
+            slot_ports=slot_ports,
+            slot_tokens=slot_tokens,
+            proof_hardened=True,
+            expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
+        )
+    return config_payload
+
+
 def _run_multi_slot_session(
     spec: dict,
     plan,
@@ -3510,23 +3531,9 @@ def _run_multi_slot_session(
         slot_tokens = {item.spec.scoped_id: secrets.token_urlsafe(32) for item in plan.admitted}
         slot_names = [f"{spec['pod']}-relay-{idx}" for idx in range(len(plan.admitted))]
 
-        if projection is not None:
-            config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
-        else:
-            config_payload = build_multi_provider_opencode_config(
-                plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
-            )
-        if proof_options is not None:
-            config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
-            approval = proof_options.proof_gate.approval
-            validate_opencode_config(
-                config_payload,
-                plan=plan,
-                slot_ports=slot_ports,
-                slot_tokens=slot_tokens,
-                proof_hardened=True,
-                expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
-            )
+        config_payload = _session_worker_config(
+            plan, adapters, slot_ports, slot_tokens, projection, proof_options,
+        )
         config_path = _write_session_opencode_config(root, config_payload)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
