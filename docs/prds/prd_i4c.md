@@ -235,7 +235,8 @@ suites still cover OIDC, LOAD projection and their rejection paths.
 
 - [x] Define and adversarially review the [inert native launch walkthrough](spikes/i4c/native-cli-launch/WALKTHROUGH.md)
   (`codex/google-native-launch-next`). It specifies a guarded guest scope, executable-memory
-  closure, an authenticated stop path, and synthetic acceptance through the ordinary launcher.
+  closure, an authenticated stop path, and synthetic acceptance in a private fixture. Acceptance
+  through the ordinary launcher remains pending.
 - [ ] Obtain external security and general review of the exact walkthrough before implementing
   its guest launcher or enabling any vendor execution.
 - [ ] Implement and qualify the inert synthetic launch, then separately qualify the pinned native
