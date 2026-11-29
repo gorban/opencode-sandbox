@@ -289,7 +289,7 @@ class ReleaseTransportTests(unittest.TestCase):
                     os.close(request_writer)
                 else:
                     os.write(request_writer, b"cancel")
-                mock = Mock(side_effect=lambda: not select.select([request_reader], [], [], 0)[0])
+                mock = Mock(side_effect=lambda fd=request_reader: not select.select([fd], [], [], 0)[0])
                 self.assert_refused(_receive, reader, checkpoint=mock)
                 self.assert_closed(reader)
                 self.assertEqual(os.read(request_reader, 6), b"" if cancel_by_eof else b"cancel")
