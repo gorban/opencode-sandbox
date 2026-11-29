@@ -268,19 +268,15 @@ class GoogleTextAdapterTests(unittest.TestCase):
         slot = self._open()
         receipt = self.root / "google-acp-handoff.json"
 
-        def drop_before_first_worker_write(_lease, _worker, _payload):
-            # Let the broker drain into the UDS, then discard those queued bytes.
-            deadline = time.monotonic() + 3
-            while slot.has_active_clients() and time.monotonic() < deadline:
-                time.sleep(.01)
-            raise OSError("worker write deliberately prevented")
+        def reject_legacy_delivery(_lease, _worker, _payload):
+            raise AssertionError("strict owner must reject the legacy frame before relay delivery")
 
         client, relay = socket.socketpair()
         with client, relay, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as broker:
             broker.connect(str(slot.relay_paths.provider_socket))
             client.settimeout(5)
             client.sendall(_http_request(slot, TOKEN, _stock_body()))
-            with patch.object(session_relay.relay, "deliver", side_effect=drop_before_first_worker_write) as deliver:
+            with patch.object(session_relay.relay, "deliver", side_effect=reject_legacy_delivery) as deliver:
                 try:
                     session_relay.forward_stream(relay, broker, slot.lease, slot.job.relay_proof, time.monotonic() + 5)
                 except OSError:
