@@ -1,4 +1,8 @@
-"""Own one inert Claude wire fixture in an exclusive offline subprocess owner."""
+"""Own one inert Claude wire fixture in an exclusive offline subprocess owner.
+
+A real Claude CLI needs separate review of its executable provenance, environment,
+private home and credentials, and inherited descriptors before this model can use it.
+"""
 
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
