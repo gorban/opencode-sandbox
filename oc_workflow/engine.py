@@ -1604,7 +1604,6 @@ class WorkflowEngine:
                     )
                     prechecks[(cand_run_id, lane_key, step_id)] = (stamp, None)
                 except (
-                    MaterializationError,
                     WorkflowStoreError,
                     WorkflowStaleError,
                     WorkflowSchemaError,
