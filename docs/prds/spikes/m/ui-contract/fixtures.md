@@ -47,6 +47,27 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 | `decision.ok` | `pl-decision-open`, `choose_option` ordinal 2, no pins | ok, receipt |
 | `decision.STALE_ITEM_REVISION` | rev 1 displayed against a revised `hi-pl-03` | error |
 
+## Approval twins
+
+`approval-twins.spec.ts` builds one twin per oracle path of each Tier A kind from its base fixture
+(V12). These hand-written anchors are what fails on the old design. Kinds whose body is not yet
+covered by `Payload.digest()` (DP-47) have only the head anchors.
+
+| Kind | Anchor twins (each changes only the named field) | Expected |
+|---|---|---|
+| head, every kind | `pin.revision` and `pin.target` (last character, `alias` unchanged), `alias` (target unchanged), `scope`, `capability`, `intent`, `operation`, `subject.job_incarnation`, `expires_at_ms` by one second | cards differ; digests differ |
+| `sandbox_launch_plan` | `plan_digest`; one `security_delta` parameter (an endpoint URL, last character); the endpoint host replaced by a homograph (a Cyrillic letter for a Latin one, canonicalised to its `xn--` form) | cards differ; the homograph renders as punycode |
+| `paid_fallback_grant` | `target_api_route_id`; the credential id; `max_spend_microusd` by one; one entry added to `allowed_models`; the grant's `expires_at_ms` | cards differ |
+| `workflow_run_lease` | `target_scope`; one `allowed_orchestrator_signals` entry; one cap by one; the lease's `expires_at_ms` | cards differ |
+| `calibration_replay_grant` | `candidate_rubric_digest`; one `choices` item; `sample_scope`; the disclosure policy | cards differ |
+| `config_propose_revision` | `after_sha256`; one trigger code; the proposer role | cards differ |
+| `input_lease` | `connection_id`; `surface_kind`; `target_addr` | cards differ |
+| `workflow_resume_batch` | one run's `target_scope`; one run's `remaining_limits`; a run added | cards differ at that run |
+| Tier B `code_review` | `expected_commit_sha`; `expected_tree_oid`; `target_addr` | cards differ |
+| omitted | `pin.alias_generation`, `incarnation`, the tick `expires_at` alone (`fence`) | identical card text; digests differ |
+| Tier B `inbox.get` | per `gate_kind`, `item_revision`, `workflow_run_id`, `target_incarnation_id` | cards differ |
+| format | `format_version` set outside the schema's branches (for example 99; 1 is the valid head-only branch) | `FRAME_INVALID` (negative corpus), no card |
+
 ## Restart runs, scenarios and pairs
 
 | Run | At restart | After |
@@ -71,6 +92,7 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 |---|---|
 | `resume.approve.ok` | resumes exactly the displayed set; one-use |
 | `.replay-same-key` | the stored result with `replayed: true` |
+| `.unsettled` (fixture transport: the first reply is `OPERATION_UNSETTLED` with `retry_after_ms`, a same-key retry is the replayed success) | one success shown once; no second key; the client test of V13 |
 | `.second-key` (same binding, new idempotency key) | `APPROVAL_NOT_PENDING` |
 | `.stale-incarnation` (the `apr-pl-02` binding in `pl-restart-twice`) | `CARD_SUPERSEDED`, zero grants minted, though the displayed runs are identical (the decided test) |
 | `.changed` (`pl-restart-changed`) | `CARD_SUPERSEDED`, nothing resumed (the recommended option in 1.3) |

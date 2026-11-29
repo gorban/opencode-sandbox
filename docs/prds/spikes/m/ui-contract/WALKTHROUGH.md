@@ -5,7 +5,8 @@
 - Parent: [Gap M3.6](../../../prd_m3.md#concrete-gaps-and-checkboxes). Workflow fixtures:
   [prd_n Wave 0](../../../prd_n.md#wave-0-prove-and-decide). Code home:
   [prd_m3a3](../../../prd_m3a3.md#code-home).
-- State: **Design for review; no code.**
+- State: **Design for review; no code.** Round 1 external review of 13e7ba2 is addressed in this
+  revision ([7](#7-review-record)).
 - Reviews needed: security; general, PR-style; and reciprocal review from **PRD M coordination** and
   **PRD N workflows & supervision**, who implement the host side (Python `oc_daemon` and
   `oc_controller`, and the Rust Tauri shell).
@@ -32,8 +33,8 @@ module, and the spike directories `dashboard-design/` and `web-ui/` (read-only s
 stream) over three transports (`native`, `loopback`, `fixture`), with `oc-ui@1` carried as data. One
 portable JSON Schema subset and parsing profile, enforced by a hand-written Python validator,
 generated TypeScript validators and, in Rust, only the profile, envelope and `op` table. One fixture
-set, kept out of releases by a build-graph check. One trust rule: no free-text host voice on the
-wire.
+set, kept out of releases by a build-graph check, and a release artifact probed at run time. One
+trust rule: no free-text host voice on the wire.
 
 **Reading guide.** Tier A is the Approval Inbox (`oc_controller`), Tier B the Human Inbox; T7 and T8
 are prd_n3 traps. A **Proposed resolution (needs review)** block gives options with pros, cons, a
@@ -43,7 +44,7 @@ time estimate and a recommendation. A name marked *working* waits for its owner.
 |---|---|
 | Security | [4](#4-provenance-trust-boundaries-failure-and-recovery-and-test-verification), then [1.3](#13-commands-writes), [1.8](#18-sessions-and-transports), [2.4](#24-what-validation-is-and-is-not) to [2.7](#27-failure-and-recovery), [3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release) |
 | PRD M coordination, PRD N (host side) | [1.2](#12-reads-queries) to [1.6](#16-error-codes), [2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary), [2.7](#27-failure-and-recovery), [3.4](#34-new-synthetic-scenarios-world-crew-origin-m36-new), [4.3](#43-command-binding-to-what-the-operator-saw), then [5](#5-requests-to-other-lanes) |
-| Tauri owners | [1.8](#18-sessions-and-transports), [2.3](#23-one-validator-per-language), [2.5](#25-parsing-one-profile-three-implementations), then [5](#5-requests-to-other-lanes) |
+| Tauri owners | [1.8](#18-sessions-and-transports), [2.3](#23-one-validator-per-language), [2.5](#25-parsing-one-profile-three-implementations), [3.6](#release-artifact-checks), then [5](#5-requests-to-other-lanes) |
 | Dashboard design | [3.1](#31-sources-and-merge-rules), [3.2](#32-merge-table), [3.5](#35-hostile-strings), [4.1](#41-field-provenance) |
 | Frontend foundation | [1.7](#17-client-shape-for-the-foundation-lane), [1.8](#fixture-transport-and-servers-requirements-on-the-foundation-lane), [2.3](#23-one-validator-per-language), [3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release), then [5](#5-requests-to-other-lanes) |
 
@@ -60,30 +61,30 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-04 | Per-position bounds (names, titles, summaries, evidence, step-log lines, thread entries, 16 active runs, 16 KiB artifact pages of at most 256 KiB, `note` 2 KiB) | [1.1](#11-envelope) | host owners (PRD N), design owner |
 | DP-05 | `oc-ui@1` surfaces move to their own `run.surfaces` query, one surface per page. The run view keeps a count and owner pills | [1.2](#12-reads-queries) | host owners (PRD N), design owner |
 | DP-06 | One monotonic sequence across registry, `oc_controller` and inbox; a per-topic last-changed map and no event ring | [1.2](#12-reads-queries), [1.4](#14-events-one-live-stream) | host owners |
-| DP-07 | The error-code table, including the new codes marked `*` (`UNAUTHORIZED`, `SESSION_RETIRED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, `CARD_SUPERSEDED`, `WORKER_UNAVAILABLE`, `CONTRACT_UNAVAILABLE`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED` and others). Unknown records read as `UNAUTHORIZED` | [1.6](#16-error-codes) | host owners |
-| DP-08 | Command order: admission, mutex (session, replay, authority pre-check, revision), release, `safe_run`, mutex again (binding, pin compare, evidence viewed), apply. One decision mutex, never held across `safe_run`. One `UNAUTHORIZED` whether or not the record exists | [1.3](#13-commands-writes) | security, host owners |
+| DP-07 | The error-code table, including the new codes marked `*` (`UNAUTHORIZED`, `SESSION_RETIRED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, `CARD_SUPERSEDED`, `WORKER_UNAVAILABLE`, `CONTRACT_UNAVAILABLE`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED`, `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED` and others). Unknown records read as `UNAUTHORIZED` | [1.6](#16-error-codes) | host owners |
+| DP-08 | Command order: admission, mutex (session, replay, authority pre-check, revision), release, `safe_run`, mutex again (binding, pin compare, evidence viewed), apply and record (DP-49). One decision mutex, never held across `safe_run` or a controller call. One `UNAUTHORIZED` whether or not the record exists | [1.3](#13-commands-writes) | security, host owners |
 | DP-09 | A revision pre-compare in step 2, so a stale tab starts no worker container | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners, security |
 | DP-10 | Pins are required and come from the live row, by `gate_kind` (`code_review`, `decision`). No optional pin fields | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners (inbox), security |
-| DP-11 | Idempotency keys: 22 to 64 base64url characters, records written only at commit and keyed `(principal, key)`, 10 minutes, 256 per principal, `IDEMPOTENCY_TABLE_FULL`, at most 3 attempts in 60 s | [1.3](#13-commands-writes) | host owners, security |
+| DP-11 | Idempotency keys: 22 to 64 base64url characters, keyed `(principal, key)`, in the durable operation table (DP-49); 10 minutes after settling, 256 `applied` or `aborted`, 16 `pending` and 16 `parked` rows per principal, lookup before the full-table check, `IDEMPOTENCY_TABLE_FULL` before any effect at either cap, at most 3 attempts in 60 s | [1.3](#13-commands-writes) | host owners, security |
 | DP-12 | A resume-batch run changed after display: `CARD_SUPERSEDED`, resume nothing, fresh card (option A). `daemon_incarnation` equals `epoch` | [1.3](#13-commands-writes) | host owners (PRD N) |
 | DP-13 | Inbox actions: `action_id` is a host identifier, `kind` a closed enum, button text and accessible name come from `kind` only. An authored label sits beside the button, never on it | [1.3](#13-commands-writes), [4.1](#41-field-provenance) | security, design owner, host owners (inbox) |
 | DP-14 | Spooled evidence is must-display with a host-voice size line. The host accepts an approving action that binds it only after this session fetched every page (`EVIDENCE_NOT_VIEWED`); the client fetches a page only when it is visible, with no prefetch, and the pager is hidden from the UI SDK bridge. **Residual risk:** the host can prove "fetched by this session", not "seen", so seen rests on the client rule | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners, design owner |
 | DP-15 | Events: invalidate plus a `thread.entries` payload coalesced per thread (option C); 15 s heartbeat, 45 s silence is a disconnect; three bad frames end a stream; 64-frame consumer queue | [1.4](#14-events-one-live-stream), [1.7](#17-client-shape-for-the-foundation-lane) | host owners, foundation lane |
-| DP-16 | Backpressure never retires a session, on either transport: overflow or a missed write deadline drops that session's queued events and sends `stream.reset {overflow}` (loopback closes the stream only if the reset cannot be written). At most one overflow reset per session per 5 s, then `thread` goes invalidate-only; per-source rate limits (proposed 20 frames per second per thread) limit emission, not storage; the client refetch is bounded and an unchanged re-read keeps an armed approval | [1.4](#14-events-one-live-stream), [1.7](#17-client-shape-for-the-foundation-lane), [1.8](#18-sessions-and-transports) | host owners, Tauri owners, security |
+| DP-16 | Backpressure between frames never retires a session, on either transport: overflow or a missed write deadline drops that session's queued whole event frames (never responses) and writes any queued responses and then `stream.reset {overflow}`, each as a whole frame; a write that stops inside a frame closes the stream instead (DP-51). At most one overflow reset per session per 5 s, then `thread` goes invalidate-only; per-source rate limits (proposed 20 frames per second per thread) limit emission, not storage; the client refetch is bounded. An armed approval is disarmed from the reset until a fresh read is published; if that read has an unchanged revision and digest, arming is restored without a new activation and the dwell is kept | [1.4](#14-events-one-live-stream), [1.7](#17-client-shape-for-the-foundation-lane), [1.8](#18-sessions-and-transports) | host owners, Tauri owners, security |
 | DP-17 | Native Tauri commands: generic read and stream plus one command per privileged op (option B) | [1.8](#18-sessions-and-transports) | Tauri owners, security |
 | DP-18 | WebView reload: every `open()` retires the previous session, and Rust also retires on main-frame load start (option A) | [1.8](#18-sessions-and-transports) | Tauri owners, security |
-| DP-19 | Native UDS bridge: one connection and one stream per session, `bridge.hello` outside the contract (a second hello closes the first), retire by closing the connection. Native has no idle TTL | [1.8](#18-sessions-and-transports) | Tauri owners, host owners |
+| DP-19 | Native UDS bridge: one connection and one stream per session, `bridge.hello_begin` then `bridge.hello`, both outside the contract (a second hello closes the first), retire by closing the connection. Native has no idle TTL | [1.8](#18-sessions-and-transports) | Tauri owners, host owners |
 | DP-20 | Automation build: no credential code, fixture daemon declares `host: "fixture"`, private per-run socket. E2E runs the release build with one `EXPECTED_HOST` constant changed, and a positive check asserts that the release output's `EXPECTED_HOST` is `daemon`. `host` guards packaging accidents; it does not authenticate | [1.8](#18-sessions-and-transports) | Tauri owners, security, foundation lane |
 | DP-21 | Loopback: contract routes under `/api/dashboard/v1/`, reads need CSRF, `touch=False` for reads and stream, activity throttled to one touch a minute (option A), NDJSON event carrier (option A) | [1.8](#18-sessions-and-transports) | host owners, security, foundation lane |
 | DP-22 | JSON Schema draft 2020-12 | [2.1](#21-draft-layout-identifiers-digest) | security, host owners, foundation lane |
 | DP-23 | Layout: `$id` under `.invalid`, no retriever, `index.json`, `DIGEST`, `-text`. A schema change lands as one joint change with the pins | [2.1](#21-draft-layout-identifiers-digest) | foundation lane, host owners, Tauri owners |
-| DP-24 | Portable subset: allowlist enforced by every loader, no floats, integers inside ±(2^53 − 1), depth 16, code-point lengths plus byte caps, `pattern` only as one bounded class, `oneOf` only with a required `const` discriminator, `GitOid` as a class plus a semantic rule | [2.2](#22-the-portable-subset) | security, host owners, Tauri owners, foundation lane |
+| DP-24 | Portable subset: allowlist enforced by every loader, no floats, integers inside ±(2^53 − 1), depth 16, code-point lengths plus byte caps, `pattern` only as one bounded class with whole-string semantics (DP-53), `oneOf` only with a required `const` discriminator, `GitOid` as a class plus a semantic rule | [2.2](#22-the-portable-subset) | security, host owners, Tauri owners, foundation lane |
 | DP-25 | One `unicode-policy.json` that all three languages generate their tables from, with the full replacement set enumerated, a fixed CR and CRLF algorithm, joiners U+200C and U+200D kept in `Authored`, and a corpus test of every G case against it. The `reject` list stays a constant in `oc_address.py` | [2.2](#22-the-portable-subset) | security, host owners, design owner |
 | DP-26 | Python: a hand-written stdlib validator plus a required differential CI job against `jsonschema` 4.26.0 | [2.3](#23-one-validator-per-language) | host owners, security, foundation lane |
 | DP-27 | Rust validates the profile, envelope and `op` table only (option A) | [2.3](#23-one-validator-per-language) | Tauri owners, security |
 | DP-28 | TypeScript: Ajv standalone as a build-time dependency, a vendored `ucs2length`, our own types generator | [2.3](#23-one-validator-per-language) | foundation lane, security |
 | DP-29 | One strict parsing profile (BOM, duplicate keys, floats, depth, surrogates) in all three languages | [2.5](#25-parsing-one-profile-three-implementations) | security, host owners, Tauri owners, foundation lane |
-| DP-30 | Digests: Tier A `digest` stays `Payload.digest()` unchanged, with fixture digests from synthetic `Payload` records; new digests (`content_digest`, `before_sha256`, `after_sha256`) use one canonical JSON; each digest kind has exactly one host function with test vectors; the self-check proves projected fields are covered; lint L10 ties covered fields to must-display | [2.4](#24-what-validation-is-and-is-not), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners, security |
+| DP-30 | Digests: Tier A `digest` stays `Payload.digest()`, its input growing only as DP-47 says, with fixture digests from synthetic `Payload` records; new digests (`content_digest`, `before_sha256`, `after_sha256`) use one canonical JSON; each digest kind has exactly one host function with test vectors; the self-check proves projected fields are covered; lint L10 ties every projected field to must-display or a closed omission reason | [2.4](#24-what-validation-is-and-is-not), [4.3](#43-command-binding-to-what-the-operator-saw) | host owners, security |
 | DP-31 | Every outbound frame is self-checked in a release (option A, budget to be measured) | [2.4](#24-what-validation-is-and-is-not) | host owners |
 | DP-32 | Authored text is sanitised at intake on every write path, so agent text cannot make an outbound frame invalid | [2.4](#24-what-validation-is-and-is-not), [4.1](#41-field-provenance) | security, host owners |
 | DP-33 | The schema is installed into `$STATE/contract/<digest>`, loaded by a checking loader and chosen by the daemon's own pin (option A) | [2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary) | host owners, security |
@@ -99,8 +100,15 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-43 | Per-field `Withheld` only. Tier A keeps Deny; Tier B keeps its non-approving actions. A withheld field raises a Health Ribbon count | [4.1](#41-field-provenance) | security, host owners, design owner |
 | DP-44 | No truncation of anything an operator decides. Oversize at creation is refused, or spooled (host gates), or, for a host gate beyond the 256 KiB artifact bound, a `content_too_large` item with no approving action; an oversize `-o` post is refused. Approve and Resolve exist only in the open card | [1.3](#13-commands-writes), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners |
 | DP-45 | Re-arm after a change: a trusted (`isTrusted`) activation whose initiating keydown or pointerdown also came after the change and while visible, plus 750 ms of visible dwell, for every Approve and Resolve; the constant has one home, `contract/arming.ts`; change review adds an acknowledged "what changed" view | [4.3](#43-command-binding-to-what-the-operator-saw) | security, design owner |
-| DP-46 | Test rows V1 to V11 with owners, and the gate 4 procedure for this lane | [4.5](#45-how-tests-verify-each-item) | all lanes |
-| DP-47 | Tier A `Payload` gains a kind-specific bound body (with a `format_version` bump), hashed by the same `Payload.digest()`, for `workflow_run_lease` and `workflow_resume_batch`: the cards display exactly that body. The current `Payload` does not cover it, so both kinds are unsupported until then | [2.4](#24-what-validation-is-and-is-not), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
+| DP-46 | Test rows V1 to V15 with owners, and the gate 4 procedure for this lane | [4.5](#45-how-tests-verify-each-item) | all lanes |
+| DP-47 | Tier A `Payload` gains `kind`, a covered wall-clock `expires_at_ms` and a kind-specific body (covered `body_digest`, recommended, or inline; a `format_version` bump), first `workflow_run_lease` and `workflow_resume_batch`; the controller ends a request at the earlier of `expires_at_ms` and its tick deadline (then a `fence`), from one `(ticks, ms)` read on `CLOCK_BOOTTIME`. Until then, and until each other expiry owner (workflow engine, spend reservation, calibration) enforces the shown deadline, that kind is unsupported (Deny only, once DP-50 enables `approval.decide`). **The Wave 1 finish line waits for the controller change and the workflow engine's lease expiry** | [1.3](#13-commands-writes), [2.4](#24-what-validation-is-and-is-not), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
+| DP-48 | Bound views show every projected field, of any class, or list it on `x-oc-covered-not-shown` with a closed reason (`format`, `fence`, `viewer`, `indirection`). Lint L10 checks the shape; a hand-written oracle outside the schema (`contract/oracle/approval-material.json`, for Tier A kinds and each `inbox.get` `gate_kind`) fixes which paths are material and which omissions are allowed, checked by containment. CI fails a PR that touches both the guard set (the oracle and the code that enforces it) and the subject set (schema and card registry); tightening lands schema first, then oracle, loosening lands oracle first, and the user reviews guard PRs alone. The host tests check each reason mechanically. Tier A cards show requester, resolved target, immutable revision, scope, capability, credential and endpoint parameters (an endpoint URL is a `HostUrl`), the kind's limits and a wall-clock expiry, in the open card and whole (option A). Tier B shows its target, run and pins, which the live row supplies. Twin grants that differ in one material field must render differently (V12) | [1.3](#13-commands-writes), [4.1](#41-field-provenance), [4.3](#43-command-binding-to-what-the-operator-saw) | security, host owners (`oc_controller`, inbox), design owner |
+| DP-49 | A command's effect and its replay record cannot disagree: a durable `dashboard_ops` table in the registry database. `inbox.resolve` writes row and effect in one `BEGIN IMMEDIATE`; `approval.decide` and `workflow.start` commit a `pending` row, call `oc_controller` outside the mutex with `(op_id, attempt_id, not_after)` and record the outcome by writes conditional on `attempt_id`. A controller exception deletes the row; `AttemptRefused` aborts it; only a call that did not return leaves it `pending`, settled against the receipt before any retry is answered. While `.coord_degraded` is set every command is refused with `STORE_DEGRADED` before a row is written. Breaker on `ping` alone, parking with `ops clear` (no `ops abandon`), a retirement wait, `forget` and a start reconcile. New codes `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `CAPACITY_EXCEEDED`. Option A of four | [1.3](#operation-record), [1.9](#19-failure-and-recovery) | host owners, security |
+| DP-50 | `oc_controller` takes `(op_id, attempt_id, not_after)` on `decide` and the host-created lease proposal. Under its own lock, in the section that applies the change, it fence-checks first, and again with one clock read after every adapter read and just before any state change (the `EXPIRED` and `STALE` transitions included): a late, tombstoned, too-far-ahead or other-boot call is `AttemptRefused` with no state change, never `Conflict` or `CapacityExceeded`. Only then does it recheck revision and digest, and write one receipt per `op_id` atomically with, and exactly as durable as, that change; a repeat of an `op_id` returns that receipt only for the same request and principal, else a definite refusal. A returned `Status` still `pending` (the controller decided nothing) is not a receipt. It adds `receipt_for` (receipt, "none" with a tombstone, or no answer), release only by `forget` or the start reconcile (256 per principal) and a lock-free `ping`. Only the daemon principal passes an `op_id` or calls `receipt_for`, `forget` and the reconcile. Until then the two Tier A commands stay out of `enabled_ops` | [1.3](#operation-record), [5](#5-requests-to-other-lanes) | host owners (`oc_controller`), security |
+| DP-51 | A reset is written only at a complete frame boundary. A write that stops inside a UDS length prefix or body, or an NDJSON line, closes the affected stream and writes nothing more (a short write is continued; only no progress before the deadline, or an error, counts): native closes the connection, which retires the session (option A); loopback closes the response, bumps `link` and resumes from the cursor of the last whole line. A reader parses a frame only after all of it arrived and discards partial bytes unparsed. One writer per connection, so frames never interleave | [1.8](#18-sessions-and-transports), [1.9](#19-failure-and-recovery) | Tauri owners, host owners, security |
+| DP-52 | The client fence is `(generation, link)`. In-flight reads are deduplicated by `op + params + generation + link`; every read captures both and a fetch ticket, and its reply is used only if they are unchanged on arrival. A link bump or `stream.reset` clears tickets, `fresh` and the in-flight dedup map; a bound view re-arms only when a reply to a read issued after that event is published (`fresh` is set where the data is published, never before an extra fetch) | [1.7](#17-client-shape-for-the-foundation-lane), [1.10](#110-pseudocode) | foundation lane, security |
+| DP-53 | `pattern` means the whole string, by class membership and length, never `$`: Python by set membership, Ajv with asserted flags, the oracle through a `fullmatch` keyword, Rust B or C only if the rows pass | [2.2](#22-the-portable-subset), [2.3](#23-one-validator-per-language), [2.5](#25-parsing-one-profile-three-implementations) | security, host owners, Tauri owners, foundation lane |
+| DP-54 | The launched release artifact is probed on Linux (no listener, identity-matched peers, developer extras off, and three hello phases); Rust checks `host` of a well-formed `bridge.hello_begin` reply before any proof check, and on `fixture` closes, sends no `bridge.hello` and latches `HOST_REFUSED`; macOS stays unqualified | [1.8](#18-sessions-and-transports), [3.6](#release-artifact-checks) | security, Tauri owners |
 
 ## 1. Contract, versioning, client shape and transports
 
@@ -129,7 +137,7 @@ parsed under the [section 2 profile](#25-parsing-one-profile-three-implementatio
 | `id` | Client-minted `[A-Za-z0-9_-]{1,64}`, no authority. A duplicate in-flight `id` is refused (`FRAME_INVALID`). |
 | `session` | `{read_session_id, session_generation}`: 32-character noncredential alias, positive safe integer ([web-ui spike](../web-ui/WALKTHROUGH.md#projection-and-transport)). No credential is ever in a frame. |
 | Actor | No field names an actor or role. The host derives the principal from the authenticated transport. |
-| Strings | No free-text host voice on the wire. A string is a closed enum code (the client supplies its text), an `oc_address`-grammar identifier, a digest, or `Authored = {text, source, truncated}` ([4.1](#41-field-provenance)). Ribbon lines, `security_delta` lines and labels are codes plus typed parameters, or `Authored`. |
+| Strings | No free-text host voice on the wire. A string is a closed enum code (the client supplies its text), an `oc_address`-grammar identifier, a digest, a `HostUrl` ([4.1](#41-field-provenance)), or `Authored = {text, source, truncated}` ([4.1](#41-field-provenance)). Ribbon lines, `security_delta` lines and labels are codes plus typed parameters, or `Authored`. |
 | Withholding | Per field, never per entity. A field the host cannot project is `Withheld = {placeholder: "WITHHELD", reason_code}`, `reason_code` in `source_not_allowed`, `unrecorded_write_path`, `self_check_failed`, `too_large`. The entity's host fields and actions stay. An authored field's type is `Authored \| Withheld`. |
 | Digests | Bare lower-case 64-hex SHA-256 (`^[0-9a-f]{64}$`), no prefix. A field a PRD already names keeps its name (`digest`, `content_digest`, `displayed_content_digest`, `expected_artifact_digest`, `spec_digest`, `workflow_plan_digest`, `plan_digest`, `blob_sha256`, `skill_sha256`). A new field ends `_sha256`. Host codes in data are lower snake_case enums; only error codes are SCREAMING_SNAKE. |
 | `error` | `{code, retry_after_ms?}`, `code` from [1.6](#16-error-codes). |
@@ -146,6 +154,7 @@ overlays).
 |---|---|
 | Name, label, branch, instance name, stage name | 120 / 480 |
 | Title, thread title | 200 / 800 |
+| `HostUrl` | 2,048 / 2,048 (ASCII, so code points equal bytes) |
 | Action `label` | 80 / 320. `snooze` `minutes` is 1 to 1440 |
 | Inbox `summary_md` | 4,000 / 16 KiB |
 | Inbox `evidence[]` | at most 8 items of 2,000 / 8 KiB. At most 8 actions |
@@ -200,13 +209,107 @@ input leases, settings writes, secret entry. Resume is the approval kind below, 
 Controls enable only for ops in `enabled_ops`.
 
 **Bound views.** A bound view lists `x-oc-digest-covers` (everything hashed) and
-`x-oc-must-display`. Lint L10 requires every covered `Authored`, `HostCode` and `HostNum` field to
-be in `x-oc-must-display`, except values on an explicit `x-oc-covered-not-shown` list, each with a
-recorded reason (for Tier A the controller's `format_version`, `incarnation`, `operator_session`,
-`subject`, `alias`, `pin`, `reference` and `capability`). `inbox.get` carries `title`, `summary`,
-`evidence`, `evidence_artifact` and `actions[]`, all covered and displayed. Nothing in a bound view
-is truncated, capped or paged ([4.3](#43-command-binding-to-what-the-operator-saw)). Approve and
-Resolve enable only when every `x-oc-must-display` `Authored` field has `truncated: false`.
+`x-oc-must-display`. Lint L10 requires every field the view projects, of any class (`Authored`,
+`HostCode`, `HostNum`, `HostId`, `Addr`, `HostUrl`, `HostDigest`, `HostTime`), to be in
+`x-oc-must-display` or on `x-oc-covered-not-shown`, whose entries are `{path, reason, resolves_to?}`
+with a closed `reason`. Each reason is a claim with a mechanical check (V12): `format` (a version
+marker; the schema fixes it with a `const`, so another value is `FRAME_INVALID`); `fence` (a counter
+or id that only makes the request stale, lost or ended earlier when it moves; the code reads it only
+in the liveness comparison, the digest and whole-record equality); `viewer` (the operator's own
+principal; the host refuses a decide from any other); `indirection` (an id fixed for the request's
+life that resolves to the displayed field in `resolves_to`, both ends covered). Identifiers, digests
+and object ids are shown whole, never shortened. `inbox.get` carries `title`, `summary`, `evidence`,
+`evidence_artifact` and `actions[]`, all covered and displayed. It also shows `item_id`,
+`item_revision`, `gate_kind`, `workflow_run_id`, `target_addr`, `target_incarnation_id` and, for
+`code_review`, the three pins below. The frame echoes only the tuple in the table above; the host
+takes target and incarnation from the live row
+([4.3](#43-command-binding-to-what-the-operator-saw)), and every row update bumps `item_revision`,
+which fences them. `expected_workflow_seq` is a `fence`. `workflow.start` echoes the
+`workflow_plan_digest` from the displayed `workflow.definition` (a client rule, `bind.spec.ts`).
+Nothing in a bound view is truncated, capped or paged
+([4.3](#43-command-binding-to-what-the-operator-saw)). Approve and Resolve enable only when every
+`x-oc-must-display` `Authored` field has `truncated: false`.
+
+**Tier A cards show what Approve authorizes.** Material means: it changes who may act, on what (the
+resolved target and its immutable revision), what the act is (operation, scope, capability), how
+much, how long, or which plan version. Every Tier A card shows, from `oc_controller.Payload`: the
+requester (`subject.worker_enrollment`, `job_incarnation`, `channel`), `intent`, `operation`, the
+`alias` the requester named beside the target it resolved to (`pin.target`), the immutable
+`pin.revision`, `scope`, `capability`, `request_id`, `revision`, `kind` and the expiry (below). The
+omissions are `format_version` (`format`), `incarnation` and `pin.alias_generation` (`fence`: the
+request id embeds the incarnation, and a rebind makes the card `STALE`), `operator_session`
+(`viewer`), `reference` (`indirection` to `capability`) and the tick `expires_at` (`fence`, once the
+controller enforces both deadlines, below). Today's `Payload` has no `kind` field, so the kind a
+card names must be a covered field (DP-47), or a card could name a kind its digest does not bind.
+Kind-specific fields, from the PRDs, not yet in `Payload`:
+
+| Kind | Also shown (whole) | Source |
+|---|---|---|
+| `sandbox_launch_plan` | `plan_digest`, each `security_delta` code with its parameters (below), the sandbox `addr` (**assumption**: prd_m3 names only `security_delta`, `plan_digest` and the binding; PRD M3 and PRD L to confirm) | [prd_m3](../../../prd_m3.md), [prd_l](../../../prd_l.md) |
+| `paid_fallback_grant` | `grant_id`, `source_bucket_id`, `target_api_route_id`, the `api_key` credential's id (never the secret), `allowed_models[]`, `max_spend_microusd`, `max_concurrent`, the grant's `expires_at_ms` | [prd_m1](../../../prd_m1.md) |
+| `workflow_run_lease` | `run_id`, `workflow_id`, `workflow_plan_digest`, `grant_generation`, `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals[]`, nudge, decisions and blind-check caps, the lease's own `expires_at_ms` (apart from the card's) | [prd_n1 §5](../../../prd_n1.md) |
+| `calibration_replay_grant` | `requesting_principal`, `run_id`, `candidate_spec_digest`, `candidate_rubric_digest`, `sample_scope`, route and model, disclosure policy, call and spend caps, the grant's `expires_at_ms`, the exact outbound `rubric` and `choices` (`Authored`) | [prd_n](../../../prd_n.md) T12 |
+| `config_propose_revision` | config `kind`, workflow id with `before` and `after` revision, proposer role, `before_sha256`, `after_sha256`, trigger codes, the change | [prd_n3 §4](../../../prd_n3.md) |
+| `input_lease` | `target_addr`, `sandbox_incarnation`, `surface_kind`, `connection_id` (it decides whose keystrokes are accepted), `generation` is a `fence` | [prd_m](../../../prd_m.md) |
+| `workflow_resume_batch` | below | [prd_n1](../../../prd_n1.md) |
+
+`security_delta` is a closed set of bare codes in prd_l, which is too little to approve. Parameters
+the card must show per code: `remote_write_granted` and `mcp_tool_surface_widened`, the server name
+and the exact canonical endpoint URL (prd_l binds the grant to that URL; the URL is a `HostUrl`,
+host-canonicalised, ASCII only, shown whole in monospace and never as a link,
+[4.1](#41-field-provenance); the server name is a `HostId` when the host registered it, else
+`Authored` (orchestrator) beside the URL); `service_image_changed`, the image digest; a credential
+route in `raw-container-mount` mode (prd_l1), its route and mode. The URL the grant binds must
+already be in `HostUrl` form and is refused at creation otherwise; it is never converted for
+display, so the card shows the bound bytes. Until PRD L adds these parameters (a request in section
+5), `sandbox_launch_plan` is unsupported.
+
+**Expiry: the card must not promise a deadline the controller does not enforce.** The controller's
+`expires_at` is ticks of an injected monotonic clock, and `_live` and `invoke` end a request only
+when ticks pass it. On Linux `CLOCK_MONOTONIC` stops during suspend, so a wall-clock time on the
+card could be hours earlier than the enforced end. Request to the controller owner (DP-47):
+`Payload` gains a covered wall-clock `expires_at_ms` (`HostTime`); `_live`, `decide` and `invoke`
+return `EXPIRED` at whichever comes first of `expires_at_ms` and the tick deadline; the clock
+returns `(ticks, ms)` from one read; the tick clock is `CLOCK_BOOTTIME`, which counts through
+suspend. The tick deadline then only ends a request early, so it is a `fence`, and the card shows
+`expires_at_ms`. Until that lands, every Tier A kind is "unsupported request" (Deny only, once DP-50
+enables `approval.decide`). The expiries in the lease, paid-grant and calibration rows are enforced
+elsewhere (the workflow engine, the spend reservation path, the calibration path); each owner must
+enforce the displayed wall-clock deadline under the same two-clock tests, or that kind stays
+unsupported. **Wave 1 depends on this** and on the workflow engine's lease expiry (DP-47). A payload
+from today's controller (`format_version` 1) has a head-only schema branch (a tagged `oneOf` on
+`format_version`), so it renders "unsupported request" with Deny, not "data unavailable"; any other
+format is `FRAME_INVALID`.
+
+**The oracle lives outside the schema.** The list above is the design. In code it is
+`contract/oracle/approval-material.json`: per Tier A kind and per `inbox.get` `gate_kind`, the
+material paths and the allowed omissions `{path, reason, resolves_to?}`, written by hand. The checks
+are containment: every oracle material path is in the schema's `x-oc-must-display`, and every schema
+omission is an oracle allowed omission with the same reason. Showing more than the oracle needs is
+allowed; hiding more is not. Review conventions cannot protect the oracle, so CI does. The **guard
+set** is the oracle, `lint.ts` and `lint.spec.ts`, the twin spec, the component twin test and the
+host oracle test; the **subject set** is the schema and the card registry (globs: guard set in V12,
+subject set in the [5](#5-requests-to-other-lanes) CI owner item). A PR may touch the guard set or
+the subject set, never both, and the user reviews a guard PR on its own. **Landing order:** to
+tighten (add a material path), land the schema and card first (a subject PR, which containment
+allows), then the oracle (a guard PR that makes it binding). To loosen (allow an omission), land the
+oracle first (a guard PR the user reviews as a loosening), then the schema. A kind's card and its
+must-display list are one registry entry (a schema path with no card field fails the build). V12
+holds the tests.
+
+**Proposed resolution (needs review): how much a Tier A card shows.** **A (recommended, ~1.5
+days):** every material field visible in the open card, omissions only by the closed reasons, L10
+over every class; pro: the card is what the digest binds; con: a dense card. **B (~2.5 days):**
+kind-specific fields in a "full details" region that must be visible for the dwell; con: a second
+arming condition. **C (~0.5 day):** today's list plus target and revision; con: the defect stays.
+
+**Proposed resolution (needs review): how the body is bound.** **A (recommended for every kind, ~2
+days of host work):** `Payload` gains `kind` and a covered `body_digest`; the kind's one host
+function hashes the displayed body to it and the host recomputes and compares at decide, as prd_l's
+`proposal.digest` already does. Con: a second canonical form per kind, and prd_l's approve path
+passes `body_digest` into `propose` instead of echoing its own digest. **B (~3 days):** the body
+inline in `Payload`; con: `Payload` grows and bumps `format_version` per kind. Either way the
+digest the client echoes covers the displayed body.
 
 **Pins are required, from the live row.** A command frame has no optional pin fields. `inbox.get`
 carries a closed `gate_kind` that selects the binding variant: `code_review` requires
@@ -244,15 +347,21 @@ need it.
 
 **Tier A kinds** (1.0 enum): `sandbox_launch_plan`, `paid_fallback_grant`, `workflow_run_lease`,
 `calibration_replay_grant`, `config_propose_revision`, `input_lease` (prd_n3 §1) and
-`workflow_resume_batch` (working name for the
-[prd_n1 T13](../../../prd_n1.md#concrete-checkboxes-and-open-decisions) "Resume N paused workflows"
-card). A kind with no client view shows "unsupported request": Deny stays, Approve is disabled.
+`workflow_resume_batch` (working name for the [prd_n1
+T13](../../../prd_n1.md#concrete-checkboxes-and-open-decisions) "Resume N paused workflows" card). A
+kind with no client view, or whose body is not yet covered, shows "unsupported request": Deny stays,
+Approve is disabled, and the host refuses an approve for the same case (F15). Until DP-50 lands,
+`approval.decide` is not in `enabled_ops`, so the card shows no Deny either; the operator denies
+from the CLI.
 
 **`workflow_resume_batch`.** Closed view: `daemon_incarnation` (the same value as `epoch`) and, for
-every run in the batch, with no cap, `run_id`, `workflow_id`, `spec_digest`, `workflow_plan_digest`,
-`owner_role`, `autonomy`, `remaining_limits`, fresh `grant_generation`. The list is bounded by the
-host's maximum of 16 active runs, or the host refuses to create the card. Runs held apart (changed
-digests, unsettled effects) are shown separately. `STORE_DEGRADED` while `.coord_degraded` is set.
+every run in the batch, with no cap, `run_id`, `workflow_id`, `spec_digest`,
+`workflow_plan_digest`, `owner_role`, `autonomy`, `remaining_limits` (one `HostNum` per cap the
+lease body names), fresh `grant_generation`, and, because they decide what the resumed run may
+touch, `target_scope`, `allowed_orchestrator_signals[]` and the lease `expires_at_ms` (a proposed
+addition to the PRD's list, for PRD N to confirm). The list is bounded by the host's maximum of 16
+active runs, or the host refuses to create the card. Runs held apart (changed digests, unsettled
+effects) are shown separately. `STORE_DEGRADED` while `.coord_degraded` is set.
 `CARD_SUPERSEDED` after another restart, even if the displayed runs are identical.
 
 **Proposed resolution (needs review): a run changed after display.** A (recommended, ~0.5 day):
@@ -265,10 +374,10 @@ subset. Pro: matches "stays paused" literally. Con: needs a partial digest and a
 | Step | Check | Failure |
 |---|---|---|
 | 1 | Admission: transport auth (cookie, Origin, CSRF, or the UDS principal), size, strict parse, schema, `contract`, `minor` | `UNAUTHORIZED`, `FRAME_TOO_LARGE`, `FRAME_INVALID`, `CONTRACT_MISMATCH`, `OP_DISABLED` |
-| 2 | **Mutex, first section:** session live and same generation (`touch=False`); idempotency replay (lookup by `(principal, key)`; same key and hash returns the stored result with `replayed: true`); target authority, a cheap pre-check that discloses no state; displayed revision equals live. Release. | `SESSION_RETIRED`, `IDEMPOTENCY_CONFLICT`, `IDEMPOTENCY_TABLE_FULL`, `UNAUTHORIZED`, then the revision code |
+| 2 | **Mutex, first section:** while `.coord_degraded` is set, refuse every command with `STORE_DEGRADED` before any row is written (settling waits); session live and same generation (`touch=False`); operation lookup by `(principal, key)` ([operation record](#operation-record)), then the full-table check only on a miss: `applied` with the same body hash returns the stored result with `replayed: true`; `pending` is settled against the store's receipt first (outside the mutex, below), and a row still in flight answers `OPERATION_UNSETTLED`; another body is `IDEMPOTENCY_CONFLICT`; target authority, a cheap pre-check that discloses no state; displayed revision equals live. Release. | `STORE_DEGRADED`, `SESSION_RETIRED`, `IDEMPOTENCY_CONFLICT`, `IDEMPOTENCY_TABLE_FULL`, `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `UNAUTHORIZED`, then the revision code |
 | 3 | Slow checks, only for commands that have them (T7 `safe_run`), with a bounded deadline, and with target and pins taken from the live row. A stale tab or a replay never reaches this step, so it never starts a worker container. | `WORKER_UNAVAILABLE` |
-| 4 | **Mutex, second section:** session, idempotency, target authority (same code whether or not the record exists), binding (revision, digest, position, awakeable), compare the step 3 results with the live pins, and for an approving action that binds an artifact check that this session fetched every page. | `SESSION_RETIRED`, `IDEMPOTENCY_CONFLICT`, `UNAUTHORIZED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, T7 codes, `TARGET_CHANGED`, `CARD_SUPERSEDED`, `APPROVAL_NOT_PENDING`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED` |
-| 5 | Apply, commit, release. The idempotency record is written here and only here, so a refused or failed attempt stores nothing | |
+| 4 | **Mutex, second section:** session, operation lookup again (a same-key request that waited on the mutex now finds the first one's row), target authority (same code whether or not the record exists), binding (revision, digest, position, awakeable), compare the step 3 results with the live pins, and for an approving action that binds an artifact check that this session fetched every page. | `SESSION_RETIRED`, `IDEMPOTENCY_CONFLICT`, `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE`, `UNAUTHORIZED`, `STALE_APPROVAL_REVISION`, `DIGEST_MISMATCH`, T7 codes, `TARGET_CHANGED`, `CARD_SUPERSEDED`, `APPROVAL_NOT_PENDING`, `EVIDENCE_NOT_VIEWED`, `STORE_DEGRADED` |
+| 5 | Apply and record, as one commit where the effect lives in the registry database, else a `pending` row (mutex), the controller call (no mutex), the `applied` row (mutex) ([operation record](#operation-record)). Release. A command refused in steps 1 to 4 stores nothing | `IDEMPOTENCY_TABLE_FULL` (before any effect), `OPERATION_UNSETTLED`, `CONTROLLER_UNAVAILABLE` |
 
 The revision pre-compare in step 2 is added here so that a stale tab never starts a container; it is
 a decision for review. Replay precedes binding because the revision moved when the first call
@@ -276,15 +385,135 @@ applied. The controller raises one `InvalidRequest` for a revision or digest mis
 compares first and maps to the two codes. **One mutex, never held across `safe_run`:** every command
 section, logout, revoke, expiry retirement, `dashboard_open` supersession and UDS connection loss
 take the daemon decision mutex, in the order decision mutex, registry `BEGIN IMMEDIATE` (Tier B),
-`oc_controller` lock (Tier A). Retirement and decision therefore serialise.
+`oc_controller` lock (Tier A). A Tier B decision therefore serialises with retirement. A Tier A
+decision calls the controller outside the mutex, so retirement marks the session retired under it,
+then waits until each of that session's in-flight rows has passed `not_after` plus 50 ms (the bound
+from the controller's second fence check to its state change; at most 2.05 s) or settled; after it
+returns, no decision from that session can land ([operation record](#operation-record)). Replay
+precedes binding also for a `pending` row, which is settled first.
 
-**Proposed resolution (needs review): idempotency.** A (recommended, ~1 day): `idempotency_key` of
-22 to 64 base64url characters per user action. A record is written only at step 5 and keyed
-`(principal, key)`, so refused attempts store nothing and cannot fill the table. Records live 10
-minutes, at most 256 per principal; a full table returns `IDEMPOTENCY_TABLE_FULL` and never evicts a
-live key; the client makes at most 3 attempts in 60 s. B (~0.5 day): lifetime tied to the request's
-expiry; con: the table is unbounded. C (~0): no store; con: a lost reply looks like
-`APPROVAL_NOT_PENDING`.
+#### Operation record
+
+A command can take effect and the host still lose the memory that it did, if the effect and the
+replay record are two writes. So the idempotency table is an operation table, `dashboard_ops`, in
+the registry SQLite database, and a retry is answered from the durable outcome, never from a cache.
+A row is `(principal, session, key, body_sha256, op, op_id, attempt_id, not_after, state, forgotten,
+result, created_at)`. `op_id` is a random 128-bit value minted with the row and kept for its life;
+it names the operation to a store outside SQLite, and only the daemon passes one. `attempt_id` is
+new per run. `not_after` is the call's deadline on `CLOCK_BOOTTIME`, tagged with the boot id: the
+mint time plus 2 s, never more than `D_max` (30 s). `state` is `pending`, `applied`, `aborted` or
+`parked`. `result` is the response `data` (a closed `Status`, the `receipt_id` or lease
+`request_id`, at most 8 `invalidates` topics), so under 4 KiB by construction, with no secret value
+([4.1](#41-field-provenance)). A command refused in steps 1 to 4 stores nothing.
+
+- **Same store: `inbox.resolve`.** The awakeable consumption, the `HumanDecisionReceipt`, the
+  forwarded directive and the pins are registry rows ([prd_n3
+  §1](../../../prd_n3.md#1-three-tier-human-inbox-strict-separation-from-oc_controller-approvals)).
+  One `BEGIN IMMEDIATE` transaction inserts the row as `applied` with its `result` and applies the
+  effect, so there is never a `pending` row.
+- **Across stores: `approval.decide` and `workflow.start`.** The effect is in `oc_controller`, and
+  the controller call never runs under the decision mutex. (1) Under the mutex, recheck the binding
+  and commit a `pending` row with a new `attempt_id` and `not_after`; for `workflow.start` the same
+  transaction writes any registry row the start creates before approval (a run identity, `run_id`
+  derived from `op_id`). Release. (2) Call the controller with `(op_id, attempt_id, not_after)`,
+  waiting until `not_after`. Under its own lock, in the same section that applies the state change,
+  it runs the fence check first (after `not_after`, tombstoned `attempt_id`, boot), so a fenced call
+  is always `AttemptRefused`, never `Conflict` or `CapacityExceeded`; only then does it recheck
+  revision and digest. It repeats the fence check, with one clock read, after every adapter read and
+  just before any state change (`EXPIRED` and `STALE` included), so a call that waited past
+  `not_after` changes nothing (`invoke` holds the lock across dispatch, so a call can wait on it,
+  and a check on arrival would be too early). For each call that returns it writes a receipt
+  `(receipt_id, op_id, outcome)` in that same section (`outcome` is the returned `Status`, so
+  `EXPIRED` and `STALE` are receipts too). A returned `Status` that is still `pending` (the
+  controller was unavailable and decided nothing) is not a receipt: the row is deleted and the reply
+  is `CONTROLLER_UNAVAILABLE`. A repeat of an `op_id` returns its receipt only for the same request
+  (every call argument; for a start the daemon principal stored in the row, since the controller's
+  proposer is the host's job identity), else a definite refusal. (3) Retake the mutex. Every row
+  write here (`applied`, `aborted`, delete) is conditional on the row still carrying that
+  `attempt_id`, and a result that arrives after the wait is dropped, so a stale reply never touches
+  a re-armed row. Commit the row `applied` with the `result` built from the receipt (and
+  `lease_request_id`), `forgotten = false`; then reply. Any exception the controller returns is a
+  definite refusal, raised before any state change (`Conflict`, `InvalidRequest`, `Denied`,
+  `CapacityExceeded`, `Unavailable`): the row and a start's run identity are deleted and the mapped
+  error returned. A call refused as late or fenced (`AttemptRefused`) is a settled "none": the row
+  becomes `aborted` and the reply is `CONTROLLER_UNAVAILABLE` with `retry_after_ms`, so a same-key
+  retry re-arms it. Only a call that did not return (deadline, lost connection, process death)
+  leaves the row `pending` and answers `OPERATION_UNSETTLED`. Controller reads under the mutex in
+  steps 2 and 4 wait at most 1 s (`CONTROLLER_UNAVAILABLE`). An in-process controller is abandoned
+  by a worker thread or a lock acquire with a timeout; the tombstone fences what was abandoned.
+  Today `oc_controller` is in memory with no receipt or `op_id`; the Tier A host item adds them
+  (DP-50, [5](#5-requests-to-other-lanes)).
+
+Step 2 does the lookup first and the full-table check only on a miss, so a retry of an existing row
+is answered when the table is full. `applied` and `aborted` rows count toward 256 per principal,
+`pending` rows toward 16 and `parked` rows toward a separate 16. At a cap a new command is refused
+before any effect with `IDEMPOTENCY_TABLE_FULL`, and `inbox.resolve` is
+never blocked by `pending` or `parked` rows.
+
+**Settling a `pending` row.** A row whose `not_after` has not passed (and is on this boot) is in
+flight: a same-key request gets `OPERATION_UNSETTLED`. Otherwise the host calls
+`receipt_for(op_id, attempt_id)`. On "none" the controller records a tombstone for that `attempt_id`
+under its lock and refuses any later call that carries it. The daemon mints `not_after` at most
+`D_max` before it commits the row, the tombstone is written after that commit and kept `D_max`, so a
+late call arrives either before the tombstone expires (refused by it) or after `not_after` (refused
+by the clock; the controller also refuses a `not_after` more than `D_max` ahead or from another
+boot). "None" is therefore a fence. An `attempt_id` is sent once.
+
+| Controller answers | Host does, under the mutex, only if the row still has that `attempt_id` | A same-key retry sees |
+|---|---|---|
+| a receipt | commit `applied` from the receipt, re-emit its `invalidates` | the stored result, `replayed: true` |
+| none (tombstone written) | mark the row `aborted`. Only a same-key request re-arms it (new `attempt_id` and `not_after`, same `op_id`, and `session` set to the requesting session, so retirement waits on the session that runs it) and runs steps 2 to 5 as a fresh command; a background settle never runs a command | the result of a fresh command |
+| cannot answer | leave the row, count one failed settle | `OPERATION_UNSETTLED` with `retry_after_ms` |
+
+Settling calls run outside the mutex with a 1 s deadline, and the mutex is retaken only to apply the
+answer. Settling happens on a same-key request (after its session check in step 2), in step 2 of any
+cross-store command (the principal's 4 oldest rows), in a 30 s settler, and in a best-effort sweep
+at start that opens the endpoint regardless. None needs the client to retry the key, and a row is
+settled before a retry of its key is answered.
+
+**Breaker, parking, receipts.** The breaker follows `ping` alone: a failed `ping` (1 s) opens it and
+a successful one closes it, never a call timeout or a row's settle, so one poisoned row or a slow
+call cannot hold it open. While it is open a new cross-store command is refused at step 2 with
+`CONTROLLER_UNAVAILABLE` (Tier A controls only; `STORE_DEGRADED` stays for `.coord_degraded`) before
+any row is written, and settles and releases pause; a call that times out only leaves its row
+`pending`. `ping` reads a heartbeat that the controller advances outside its state lock and that
+reports how long the lock has been held, so a busy controller is alive, a call that waits on a busy
+lock past `not_after` is answered `OPERATION_UNSETTLED` without opening the breaker, and a lock held
+for more than `D_max` reads as unavailable. A failed settle is not counted toward parking while
+`ping` reports the lock held longer than the settle deadline (1 s). A row that fails 5 settles while
+`ping` succeeds is `parked`: it raises a host fault and a Health Ribbon "needs attention" count,
+leaves the `pending` cap, and is retried every 10 minutes. The operator clears it with a host action
+(working name `ops clear`, a request to PRD M coordination) that re-asks the controller and settles
+the row only on a receipt or a "none". There is no `ops abandon`: a parked row is a host fault to
+fix, and abandoning it would free a key whose effect is unknown. A receipt is released only by
+`forget(op_id)`, never by controller age. The settler sends `forget` for each `applied` row with
+`forgotten = false` and then sets it, so a failed release is retried, across a restart too, and an
+`applied` row is not deleted while `forgotten = false`; a principal at 256 receipts is refused with
+`IDEMPOTENCY_TABLE_FULL` until some are released. The start sweep reconciles: the daemon sends the
+`op_id`s it holds as `pending`, `parked` or unreleased, and the controller forgets the rest. A
+receipt must be exactly as durable as the state it describes (DP-50); while all controller state is
+in memory, a new incarnation has no request to apply to, so its "none" is correct.
+
+| Interruption | State left | A retry with the same key |
+|---|---|---|
+| Before the row, or a same-store rollback | nothing | runs as a new command |
+| After the `pending` commit, before the effect | `pending`, no receipt | settled "none" once past `not_after`; re-armed, runs fresh |
+| After the effect, before the `applied` commit | `pending`, receipt | adopts the receipt; replayed |
+| The call lands after the retry settled "none" | tombstoned `attempt_id` | the late call is refused; one effect |
+| After the `applied` commit (same store: the one commit), before or after the reply | `applied` | replayed |
+
+The host guarantee is at most one effect per key while its row lives (10 minutes after settling).
+After that the key is a new command with a new `op_id`; the binding check refuses it, except
+`workflow.start`, which creates a new pending approval and a new `run_id`. A same key with another
+`body_sha256` is `IDEMPOTENCY_CONFLICT` in every state. The host does not rely on the client's 60 s
+budget.
+
+**Proposed resolution (needs review): idempotency.** A (recommended, ~3 days): the operation record
+above; `idempotency_key` of 22 to 64 base64url characters per user action, keyed `(principal, key)`,
+never evicting a live key, at most 3 client attempts in 60 s. Con: a registry table, a settler and
+a controller API. B (~3 days): the controller alone is idempotent by `op_id`; con: a controller
+table, body check and retention. C (~1 day, the old in-memory row after the effect) and D (~0, no
+store) leave the gap: a lost reply hits `APPROVAL_NOT_PENDING`, or a second approval.
 
 ### 1.4 Events (one live stream)
 
@@ -302,13 +531,12 @@ because the host coalesces. Correctness never depends on receiving every frame.
   topic and no event ring, so a restart answers `stream.reset {epoch_changed}`
   (`oc_registry.list_events_since` could back a ring). Payloads are never replayed.
 - Heartbeat every 15 s. 45 s of silence is a disconnect. A heartbeat never extends a session.
-- Overflow never retires a session. If the per-session buffer or the write deadline is exceeded, on
-  either transport, the host drops the queued frames for that session and sends
-  `stream.reset {overflow}`; the client refetches. **Reset budget:** at most one `overflow` reset
-  per session per 5 s (proposed); inside the window the session's `thread` topic goes
-  invalidate-only. Beyond that the host rate-limits the noisy source, never the operator's session:
-  thread emission is capped per `(sandbox_addr, thread_id)` (proposed 20 frames per second, then
-  coalesce, then invalidate). The cap limits event emission only; sandbox output is still stored.
+- Overflow between frames never retires a session: the host drops that session's queued whole event
+  frames (never responses) and writes queued responses, then `stream.reset {overflow}`, each whole.
+  A write that stops inside a frame closes the stream instead (DP-51,
+  [1.8](#18-sessions-and-transports)). **Reset budget:** at most one `overflow` reset per session
+  per 5 s (proposed), then `thread` is invalidate-only. Thread emission (not storage) is capped per
+  `(sandbox_addr, thread_id)`: proposed 20 frames per second, then coalesce, then invalidate.
   Retirement is for auth, logout, generation change and connection loss.
 
 **Proposed resolution (needs review): event shape.** A (~0 extra): invalidation only. Pro: one
@@ -336,19 +564,20 @@ there is no "drop unknown fields" path. A skew-tolerant mode would be its own re
 | New optional field, query, event kind, `invalidate` topic, error code, or a value in any enum (exact match means no client meets a value it does not know; a new value in an `x-oc-authority` enum still needs security review) | Minor |
 | Anything else: removing or renaming, changing type, bound or meaning, a required field, a new `control` event, a change to envelope, cursor, binding or digest canonicalisation | Major (changelog and re-review, no dual serving) |
 
-The annotations this section uses are `x-oc-topics`, `x-oc-digest-covers`, `x-oc-must-display` and
-`x-oc-deprecated`; the registry is [2.2](#22-the-portable-subset). The handshake, error codes and
-limits live here and nowhere else. `1.0` is draft until the Wave 1 finish line passes Gate 2. A
-deprecated item is marked `x-oc-deprecated {since_minor, removal}` and the host keeps emitting it
-for the life of the major. Fixtures and schema move together through the
+The annotations this section uses are `x-oc-topics`, `x-oc-digest-covers`, `x-oc-must-display`,
+`x-oc-covered-not-shown` and `x-oc-deprecated`; the registry is [2.2](#22-the-portable-subset). The
+handshake, error codes and limits live here and nowhere else. `1.0` is draft until the Wave 1 finish
+line passes Gate 2. A deprecated item is marked `x-oc-deprecated {since_minor, removal}` and the
+host keeps emitting it for the life of the major. Fixtures and schema move together through the
 [section 3 wrapper](#33-layout-wrapper-clock-ids-digests) and a contract test.
 
 ### 1.6 Error codes
 
 The one error-code table; other sections link here. Closed enum, SCREAMING_SNAKE. A name from prd_n3
 T7 is reused verbatim. `*` needs host-owner sign-off. HTTP is for loopback. `OUTCOME_UNKNOWN`,
-`PROTOCOL_ERROR`, `stream_failed`, `host_unavailable` and `fixture_in_release` are client states,
-not wire codes.
+`PROTOCOL_ERROR`, `stream_failed`, `host_unavailable`, `host_mismatch` and `fixture_in_release` are
+client states and `HOST_REFUSED` is a Rust bridge error; none is a wire code, and a frame whose
+`error.code` is any of them is `FRAME_INVALID`.
 
 | Code | Class | HTTP | Meaning |
 |---|---|---|---|
@@ -367,8 +596,19 @@ not wire codes.
 | `CONTRACT_UNAVAILABLE` * | unavailable | 503 | The contract is missing or fails its pin ([2.7](#27-failure-and-recovery)). The dashboard has no endpoint then, so only `-o`, MCP and other write paths see this code. |
 | `EVIDENCE_NOT_VIEWED` * | conflict | 409 | An approving action binds a spool artifact this session has not fully fetched ([1.3](#13-commands-writes)). |
 | `REGISTRY_BUSY`, `READ_DEADLINE_EXCEEDED` | unavailable | 503 | Projection codes. |
-| `IDEMPOTENCY_TABLE_FULL` *, `HOST_UNAVAILABLE` * | unavailable | 503 | See 1.3; bridge could not reach the daemon. |
+| `IDEMPOTENCY_TABLE_FULL` * | unavailable | 503 | 256 live `applied` or `aborted` rows, 16 `pending` or 16 `parked` rows, or 256 controller receipts: refused before any effect, so the client shows a definite refusal. |
+| `HOST_UNAVAILABLE` * | unavailable | 503 | Rust did not write the request frame to the socket, so there was no effect: the bridge could not reach the daemon, or a hello reply was malformed or carried a bad proof. A request whose frame was written and whose connection then closed is never this code ([1.8](#18-sessions-and-transports)). |
+| `OPERATION_UNSETTLED` * | unavailable | 503 | An earlier attempt with this key may have taken effect and the host cannot yet confirm it. Nothing was re-applied ([1.3](#operation-record)). Retry with the same key after `retry_after_ms`. |
+| `CAPACITY_EXCEEDED` * | conflict | 409 | The controller's proposal or event budget is spent (`CapacityExceeded`). Nothing was created. |
+| `CONTROLLER_UNAVAILABLE` * | unavailable | 503 | `oc_controller` is not answering or is busy: the breaker is open, a read under the mutex timed out, a call was refused as late or fenced, or the controller returned a `Status` that is still `pending` (it decided nothing) ([1.3](#operation-record)). Nothing was applied. Tier A controls only; retry the same key after `retry_after_ms`. Not `.coord_degraded`: Tier B actions stay enabled. |
+| `HOST_REFUSED` | unavailable | n/a | Bridge error from Rust: a well-formed `bridge.hello_begin` reply whose `host` differs from the compiled `EXPECTED_HOST`, checked before any proof check, with no `bridge.hello` sent. Latched for the process; shown as `fixture_in_release` in a release build and as `host_mismatch` otherwise; later `dashboard_open` calls fail without connecting. A malformed reply or one with no `host` is `HOST_UNAVAILABLE`, with normal retry and no latch; a bad proof with `host: "daemon"` follows the Hello row ([1.8](#18-sessions-and-transports)) |
 | `INTERNAL` | internal | 500 | Includes projection `response_budget_too_small_*`. |
+
+Controller exceptions map to wire codes, each a definite refusal with no state change: `Denied` to
+`UNAUTHORIZED`, `Conflict` to `APPROVAL_NOT_PENDING`, `InvalidRequest` to the binding codes,
+`CapacityExceeded` to `CAPACITY_EXCEEDED`, `Unavailable` (a clock or fixture lookup failed) to
+`INTERNAL`. A call the controller refuses as late or fenced (`AttemptRefused`) maps to
+`CONTROLLER_UNAVAILABLE`.
 
 ### 1.7 Client shape (for the foundation lane)
 
@@ -389,29 +629,29 @@ interface Transport {
   open(): Promise<SessionInfo | { needs: 'bootstrap_code' }>;   // each call retires the previous session
   signIn?(code: string): Promise<SessionInfo>; activity?(): Promise<void>;   // loopback only
   request(frame: RequestFrame, signal: AbortSignal): Promise<RawFrame>;
-  stream(from: Cursor | null, signal: AbortSignal): AsyncIterable<RawFrame | TransportSignal>;
+  stream(from: Cursor | null, signal: AbortSignal): AsyncIterable<RawFrame | TransportSignal>;  // whole frames only
   end(): Promise<void>;
 }
-type TransportSignal = { signal: 'disconnected' | 'oversize' | 'closed' };
+type TransportSignal = { signal: 'disconnected' | 'oversize' | 'closed' };   // a partial trailing frame is dropped unparsed, then 'disconnected'
 ```
 
 | Concern | Rule |
 |---|---|
-| Queries | Deduplicated while in use by `op + canonical(params) + generation`, reference counted, evicted on last release, no stale-while-revalidate cache. |
+| Queries | In-flight fetches are deduplicated while in use by `op + canonical(params) + generation + link`, reference counted. Held data is keyed `op + canonical(params) + generation`, evicted on last release, and shown as stale (never fresh) across a `link` bump. No stale-while-revalidate cache. A link bump or a `stream.reset` removes every in-flight fetch from the dedup map (`mark_stale`, [1.10](#110-pseudocode)), so a caller after it never joins a fetch issued before it, whether or not the transport honoured the abort. |
 | Stale joins | Each entry tracks `pending_seq`. An invalidate at or below `snapshot_seq` is skipped. A fetch that returns with `snapshot_seq < pending_seq` fetches once more, then waits for the next invalidate. |
 | `events()` | Each consumer has a 64-frame queue. An overflow yields `stream.reset` to that consumer. |
-| Reset handling | After `stream.reset` the client refetches with at most one request in flight per entry, bound views first, and backs off 250 ms to 8 s on consecutive resets. A bound view whose re-read revision and digest are unchanged keeps its arming and accumulated dwell. |
+| Reset handling | After `stream.reset` the client refetches with at most one request in flight per entry, bound views first, and backs off 250 ms to 8 s on consecutive resets. A refetch is a new request and never joins one issued before the reset. A bound view is disarmed from the reset (or a link bump) until a fresh read, issued after it, is published. If that read has the same revision and digest, arming is restored without a new activation and the accumulated dwell is kept; a changed revision needs the [4.3](#43-command-binding-to-what-the-operator-saw) re-arm. Nothing restores arming before that read lands. |
 | Decode | In the client core, shared by all transports: strict parse ([2.5](#25-parsing-one-profile-three-implementations)), envelope, compiled validator, semantic rules, then session echo. A transport moves bytes, caps them before UTF-8 and JSON decode, and keeps credentials private. |
 | Invalid frame | Rejected whole. The view shows "data unavailable" (never a partial list or a dropped approval) and commands from it are disabled. A query fails as `PROTOCOL_ERROR` without retry. A bad stream frame closes the stream and it resumes from the last good cursor. The third consecutive bad frame ends it in `stream_failed`. This is the one rule; other sections link to it. |
 | `generation` | Bumps on logout, expiry, `session.retired`, echo or generation change, epoch change, any new `open()`. It discards everything. Every await captures it and drops its result if it moved ([`workspace.ts`](../web-ui/src/lib/workspace.ts)). Retire: bump, abort requests, end the stream, clear caches and drafts, reject pending commands as `OUTCOME_UNKNOWN`. |
 | Re-arm | After a bound view's revision or target changes, Approve and Resolve re-enable only on a trusted activation (`event.isTrusted === true`) after the change and a visible-time dwell. Rules and dwell are [4.3](#43-command-binding-to-what-the-operator-saw). The UI SDK confirmation modal cancels on a target change. |
-| `link` | Bumps on any reconnect. It keeps data, cancels open confirmation modals ([M3 §3](../../../prd_m3.md#3-shared-sveltekit-frontend-loopback-web-auth-and-tauri-v2-uds-bridge)) and disables Approve and Resolve until the record is re-read. A re-read that returns the same revision and digest restores the armed state and the dwell keeps counting; a changed revision disarms. |
+| `link` | Bumps on any reconnect, through `bump_link` ([1.10](#110-pseudocode)), the only place it moves. It keeps data, cancels open confirmation modals ([M3 §3](../../../prd_m3.md#3-shared-sveltekit-frontend-loopback-web-auth-and-tauri-v2-uds-bridge)), aborts every in-flight read and disarms Approve and Resolve. Each read captures `(generation, link)` and a fetch ticket when it is issued; its reply is used only if both are unchanged and it still holds the entry's ticket. A reply issued before the bump is dropped unpublished and cannot arm, even with the same revision and digest; a transport that cannot abort (a Tauri `invoke`) is covered because the check is on arrival. A bound view is re-armed only by a reply, published, to a read **issued after** the bump (`entry.fresh`, set where the data is published), bound views read first; a reply held back for the extra fetch of the stale-join rule, or whose extra fetch fails, does not arm. Same revision and digest: arming is restored without a new activation and the accumulated dwell is kept; a changed revision needs the 4.3 re-arm. `stream.reset` clears tickets and `fresh` the same way, without a link bump (Reset handling row). `Superseded` and a `mark_stale` abort are internal and never reach a view. |
 | Selection | A compile-time constant, no runtime override. The fixture transport and the automation profile are absent from release builds ([Code home](../../../prd_m3a3.md#code-home); checks in [3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release)). |
 
 ### 1.8 Sessions and transports
 
 The daemon owns session records and `session_generation` for both transports; session check,
-idempotency lookup, binding check and authority check all run inside the one decision transaction
+idempotency lookup, binding check and authority check all run inside the one decision mutex
 (1.3). Loopback sessions come from `UiAuthManager`. Native sessions are minted by the daemon at
 `bridge.hello`. Rust relays and retires and never mints a generation.
 
@@ -444,25 +684,34 @@ end).
 
 | Item | Rule |
 |---|---|
-| Framing | One connection per dashboard session. 4-byte big-endian length, then UTF-8 JSON, under the 1.1 caps. Requests, responses and events share it and are told apart by `kind` (`request`, `response`, `event`) and `id`. |
-| Hello | First frame `bridge.hello {credential, runtime_id}`, a bridge frame outside the contract: the credential is never in a contract frame and is never logged. The daemon checks `SO_PEERCRED` and the scoped principal, mints the session and replies `host: "daemon"`. Rust mints `runtime_id` (128-bit random) per main-frame load. A second hello for the same principal closes the first connection. Credential acquisition is outside this contract. |
+| Framing | One connection per dashboard session. 4-byte big-endian length, then UTF-8 JSON, under the 1.1 caps. Requests, responses and events share it and are told apart by `kind` (`request`, `response`, `event`) and `id`. Each end has one writer that writes one whole frame at a time, so frames never interleave. A reader parses a frame only after its whole body has arrived; end of stream or an error inside a prefix or body discards the partial bytes unparsed and is connection loss. |
+| Hello | **Before the credential leaves Rust**, Rust checks the endpoint: the socket path is the expected one under host-trusted state (never from the WebView or the sandbox), the socket file and its directory are owned by the user, not group or world writable and not symlinks, and `SO_PEERCRED` on the connected socket is the expected uid. Then a two-step hello: `bridge.hello_begin {nonce, runtime_id}` (128-bit random nonce), answered by `{host: "daemon", proof}` with `proof = HMAC-SHA-256(key = credential, "oc.bridge.daemon" || nonce)`. Rust checks the host value and the proof (constant time) and only then sends `bridge.hello {credential, runtime_id}`. A fixture daemon (only the automation build and the probe use one), or any other listener without the credential, cannot produce the proof and never receives it; a release build refuses a `fixture` reply at the first step. A bad or missing proof with `host: "daemon"` sends no credential, closes, is `HOST_UNAVAILABLE` (shown `host_unavailable`), is not latched, and retries after 250 ms, doubling to 8 s. That backoff is Rust's, for the whole process: neither a reload nor `dashboard_open` resets it, a `dashboard_open` inside the wait fails `HOST_UNAVAILABLE` without connecting, and only a successful hello resets it. The proof needs a credential that is a high-entropy secret both ends hold; if the daemon only holds a verifier, no proof exists without new key material ([question 25](#6-open-questions-for-reviewers)), and the endpoint checks alone stand. A relayed proof needs a listener Rust already admitted, so a same-user attacker is outside this check. These are bridge frames outside the contract: the credential is never in a contract frame and is never logged. The daemon checks `SO_PEERCRED` and the scoped principal, mints the session and replies `host: "daemon"`. Rust mints `runtime_id` (128-bit random) per main-frame load. A second hello for the same principal closes the first connection. Credential acquisition is outside this contract. |
 | Retirement | Closing the connection is the only retire signal; there is no `bridge.retire`. Rust closes it on `end`, daemon `session.retired`, main-frame load start and every `dashboard_open`. The daemon retires on connection loss, under the mutex. |
 | Rust checks | Parse once under the section 2 profile, check size, the per-command op rule and the session echo, refuse a mismatch, then write its own re-serialisation, never the original bytes. Daemon frames get the same envelope checks. Rust does not validate payloads (scope in [2.3](#23-one-validator-per-language)). |
-| Backpressure | The daemon has a per-write deadline (5 s) and Rust a bounded buffer per session (1 MiB). Tripping either drops that session's queued events and sends `stream.reset {overflow}`, within the reset budget of [1.4](#14-events-one-live-stream); the connection and the session stay. Retirement is for connection loss. The daemon limits event emission per source before the session queue; sandbox output is still stored. |
-| Events | One stream per session. An `events.subscribe` request is answered by `stream.open`, then `kind: "event"` frames are relayed over a Tauri `Channel`. |
-| Errors | Contract errors are envelope values. Bridge failures map to `UNAUTHORIZED` or `HOST_UNAVAILABLE`. |
+| Backpressure | The daemon has a per-write deadline (5 s) and Rust a bounded buffer per session (1 MiB). Tripping either **between frames** drops that session's queued whole **event** frames, never responses (a pending command or read still gets its reply), and writes any queued responses and then `stream.reset {overflow}`, each as a whole frame, within the reset budget of [1.4](#14-events-one-live-stream); the connection and the session stay. Rust keeps reading the socket while its buffer is full and drops whole event frames, so a daemon deadline trip means a wedged peer. A short write is routine and is continued. A write that makes no progress before the deadline, or fails, **inside a frame** (inside the length prefix or the body), on either end, is never followed by a reset, because the peer would read it as the rest of the frame. The writer closes the connection, which retires the session (Retirement above); the client opens a new one and refetches. A reset that stops inside its own write follows the same rule. The daemon limits event emission per source before the session queue; sandbox output is still stored. |
+| Events | One stream per session. An `events.subscribe` request is answered by `stream.open`, then `kind: "event"` frames are relayed over a Tauri `Channel`, one whole frame per `Channel` message, so that hop has no partial frame. |
+| Errors | Contract errors are envelope values. Bridge failures map to `UNAUTHORIZED` or `HOST_UNAVAILABLE`; a refused `fixture` host is the Rust bridge error `HOST_REFUSED` ([1.6](#16-error-codes)). A request whose frame was written and whose connection then closed resolves in Rust as a transport failure, never as a wire code; the client maps it to `OUTCOME_UNKNOWN` ([1.9](#19-failure-and-recovery), Unconfirmed command). |
 
 **Automation build (WebDriver, driven by agents) must not reach the real daemon.** Three controls:
 (1) **No credential.** It is a separate compile-time profile that enables WebDriver and contains no
-credential-acquisition code; the real daemon requires the scoped principal at `bridge.hello` and
-refuses it. (2) **The fixture daemon declares itself.** Its hello reply and `contract.describe` say
-`host: "fixture"`; the automation build requires that value and a release build refuses it. (3) **A
-private per-run socket.** The fixture daemon binds only a socket in a fresh private temporary
-directory, refuses the real socket path and a real `$STATE`, and is absent from release artifacts.
+credential-acquisition code, so it has no credential to send or to check a proof with. It skips the
+proof check by that profile, never because of the `host` value, and sends `bridge.hello` with no
+credential; the real daemon would also refuse it there. Proof computation exists only in the V10
+probe harness's build of the fixture daemon, never in the one the automation build uses. (2) **The
+fixture daemon declares itself.** Its hello reply and `contract.describe` say `host: "fixture"`; the
+automation build requires that value and a release build refuses it. (3) **A private per-run
+socket.** The fixture daemon binds only a socket in a fresh private temporary directory, refuses the
+real socket path and a real `$STATE`, and is absent from release artifacts.
 
-The release check asserts the automation profile and the WebDriver feature are absent
-([3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release)); the transport kind is
-`native` in both builds, so "release cannot select `fixture`" alone does not cover this. **E2E
+**Proposed resolution (needs review): what a release build does with `host: "fixture"`.** **A
+(recommended, ~0.5 day):** Rust checks `host` of a well-formed `bridge.hello_begin` reply before the
+proof and, on a mismatch, closes, sends no `bridge.hello` and latches `HOST_REFUSED` per process
+([1.6](#16-error-codes) has the malformed-reply and bad-proof cases); the client repeats the check
+on `contract.describe` ([1.5](#15-versioning)). Pro: a bound the probe asserts. **B (~0):** no
+latch, retry on each reconnect; con: no bound for the probe.
+
+The transport kind is `native` in both builds, so "release cannot select `fixture`" alone does not
+cover this; the launched release artifact is probed ([3.6](#release-artifact-checks)). **E2E
 build.** E2E runs a build identical to release except one compile-time `EXPECTED_HOST` constant,
 with a CI diff of the two outputs that allows only that constant. The diff proves the builds are
 alike, not which one is the release, so there is also a positive check that the built bundle's
@@ -477,6 +726,11 @@ web-process crash and closes the old channel. B (~0.25 day): load hook only. Con
 leaks the subscription. C (~0): keep the session across reloads. Rejected: the new runtime inherits
 continuity it cannot prove. Route changes do not retire.
 
+**Proposed resolution (needs review): a write that stops inside a native frame.** A (recommended,
+~0.25 day): close the connection and retire the session; no desync and one rule for every frame,
+but a reader stalled mid-frame loses its session and armed approval. B (~2 days, rejected): a
+resumable native session; its continuity token is a second credential path.
+
 #### Loopback ([prd_m3a](../../../prd_m3a.md), [web-host](../web-host/WALKTHROUGH.md), [oc_ui_auth](../oc_ui_auth.py))
 
 | Item | Rule |
@@ -484,7 +738,7 @@ continuity it cannot prove. Route changes do not retire.
 | Auth plane (outside the contract) | `POST /api/auth/exchange`, `GET /api/auth/session`, `POST /api/auth/logout`, `POST /api/auth/activity`, with `X-OC-UI: 1` and `X-OC-CSRF`. |
 | Contract routes | `POST /api/dashboard/v1/query|command|events`, one JSON frame each, no identifier in a URL. Order per request: exact Host, Origin, cookie, CSRF, then read and parse the body. Reads need CSRF too, which is stricter than prd_m3. The spike's `GET /api/v1/workspace` is not carried forward. `no-store`. Status codes follow 1.6. |
 | Idle TTL | `verify_http_mutation` ends in `_touch_session_locked`, so refreshes and a stream would keep a session alive. Queries, the stream and heartbeats use a `touch=False` variant (a coordination-lane change to `oc_ui_auth`). Commands touch. |
-| Stream | One per session; a new open closes the old. Own count and cap, so one never holds a request worker. Each write has a 5 s deadline. A missed deadline behaves like overflow: the host drops the queued events and writes `stream.reset {overflow}` and keeps the stream. It closes the stream only if the reset itself cannot be written within the deadline; the session stays and the client resumes from its cursor. Session expiry is checked before every write and ends the stream with `session.retired`. A disconnect frees the slot at once. |
+| Stream | One per session; a new open closes the old. Own count and cap, so one never holds a request worker. Each write has a 5 s deadline. A missed deadline between lines behaves like overflow: the host drops the queued whole lines, writes `stream.reset {overflow}` as the next line and keeps the stream. A write that stops inside a line (before its `\n`), or a reset line that cannot be completed within the deadline, closes the response with nothing more written, so a reset is never appended to a half-written line. The session stays and the client resumes from the cursor of the last whole line. Session expiry is checked before every write and ends the stream with `session.retired`. A disconnect frees the slot at once. |
 
 **Proposed resolution (needs review): activity.** A (recommended, ~0.5 day): commands touch, plus
 `activity` from trusted input events and never agent continuations; the host enforces at most one
@@ -493,17 +747,20 @@ for 30 minutes expires. C: reads touch; rejected.
 
 **Proposed resolution (needs review): event carrier.** A (chosen, ~1 day including WebKitGTK
 qualification): streamed NDJSON over `fetch`, one JSON frame per `\n`-terminated line, 64 KiB cap
-before decode. Pro: one auth path, no ticket, CSP already `connect-src 'self'`. Con: needs
-qualifying. B (~1 day more): WebSocket with ticket. Con: adds `ws://127.0.0.1:<port>` to the CSP,
-and `_validate_ws_scope` requires a sandbox `target_addr` and `incarnation_id` even for `events`.
-Recommend A. Tickets stay for PTY and browser.
+before decode. The client decodes a line only after its `\n`; bytes left when the response ends are
+discarded, even if they parse as JSON, and more than 64 KiB before the `\n` is `oversize` (the
+reader stops buffering at 64 KiB + 1). Pro: one auth path, no ticket, CSP already `connect-src
+'self'`. Con: needs qualifying. B (~1 day more): WebSocket with ticket. Con: adds
+`ws://127.0.0.1:<port>` to the CSP, and `_validate_ws_scope` requires a sandbox `target_addr` and
+`incarnation_id` even for `events`. Recommend A. Tickets stay for PTY and browser.
 
 #### Fixture transport and servers (requirements on the foundation lane)
 
 The architecture is theirs. The HTTP fixture server and the in-process fixture transport are the
 foundation lane's; the UDS fixture daemon is Tauri packaging's. All of them MUST: serve only the
 shared fixtures and enforce the 1.3 order and 1.6 codes; expose the faults the conformance suite
-needs (drop, delay, oversize, invalid frame, generation bump, reset, expiry) only in fixture code;
+needs (drop, delay, oversize, invalid frame, generation bump, reset, expiry, a cut inside a frame
+at a chosen byte, a reply held across a reconnect) only in fixture code;
 declare `host: "fixture"`; and be absent from release builds. When serving a normal frame they
 substitute only the canary values, at the `id` and `session` positions, with the live request `id`
 and fixture session; frames under `negative/` and fault-injected frames (session mismatch,
@@ -518,48 +775,56 @@ the loopback fixture server or development-only middleware
 
 | Event | `native` | `loopback` |
 |---|---|---|
-| Stream drop | The shared connection is lost, so the session is retired. `open()` again, refetch. Only a WebView-side `Channel` close with the connection intact is a `link` bump and resume from the cursor. | `link` bumps. Backoff 250 ms to 8 s with jitter. Resume from the cursor, or reset. Also on 45 s silence. |
-| Overflow or missed write deadline | `stream.reset {overflow}` in band; connection, session and armed approvals stay | The same; the stream closes only if the reset cannot be written within the deadline, then resumes from the cursor |
+| Stream drop | The shared connection is lost, so the session is retired and a partial frame is discarded unparsed. `open()` again, refetch. Only a WebView-side `Channel` close with the connection intact is a `link` bump and resume from the cursor. | `link` bumps and held reads are dropped ([1.7](#17-client-shape-for-the-foundation-lane)). A trailing partial line is discarded. Backoff 250 ms to 8 s with jitter. Resume from the cursor, or reset. Also on 45 s silence. |
+| Overflow or missed write deadline | Between frames: queued event frames dropped (never responses), `stream.reset {overflow}` in band; connection and session stay; bound views are disarmed until a fresh read is published ([1.7](#17-client-shape-for-the-foundation-lane)). Inside a frame: the writer closes the connection, the session retires, no reset | Between lines: the same, including the disarm. Inside a line, or a reset that cannot be completed in the deadline: the response closes, `link` bumps, resume from the cursor of the last whole line |
 | Daemon restart | Connection lost, session retired. | `stream.reset {epoch_changed}`. The session may be gone (`401`): signed out. |
 | Expiry | `session.retired`, then close. | `401`, `session.retired`, or the client's own deadline (monotonic and wall clock). Cookie inert. |
-| Generation change | In-flight calls return `SESSION_RETIRED`. Late frames fail the echo check. | `401` or echo mismatch. Retire. A late held reply is dropped. |
+| Generation change | In-flight reads return `SESSION_RETIRED`; in-flight commands end `OUTCOME_UNKNOWN`. Late frames fail the echo check. | `401` or echo mismatch. Retire. A late held reply is dropped. |
 | Oversize | Rust refuses before the socket, or closes the connection. | `413`. The client byte cap fires before decode. |
 | Invalid frame | [1.7](#17-client-shape-for-the-foundation-lane), Invalid frame row | Same |
-| Unconfirmed command | `OUTCOME_UNKNOWN` after the retry budget | The same |
+| Unconfirmed command | `OUTCOME_UNKNOWN` after the retry budget. The host never re-applies: a `pending` operation is settled against the store's receipt before any retry is answered, else `OPERATION_UNSETTLED` ([1.3](#operation-record)). The client refetches; the control stays disabled until that re-read, and a new key comes only from a fresh activation | The same |
 
 ### 1.10 Pseudocode
 
 ```text
 function load(entry, op, params):                                          # query read
-    gen = fence.generation
+    gen = fence.generation; link = fence.link; ticket = entry.begin()      # begin() replaces any older ticket
     frame = {kind: "request", contract, minor, id: mint_id(), op: "query." + op, session: session.current, params}
     resp = decode(await transport.request(frame, entry.abort.signal))      # closed schema, whole frame
     if gen != fence.generation: raise Retired                              # nothing published
+    if link != fence.link or !entry.holds(ticket): raise Superseded        # held reply: dropped unpublished, never arms
     if resp.id != frame.id or resp.session != session.current: retire(); raise Retired
     if !resp.ok: raise map(resp.error.code)
     entry.snapshot_seq = resp.snapshot_seq
-    if entry.snapshot_seq < entry.pending_seq and !entry.refetched:        # one extra fetch only
-        entry.refetched = true; return load(entry, op, params)
+    if entry.snapshot_seq < entry.pending_seq and !entry.refetched:        # one extra fetch only; nothing published
+        entry.refetched = true; return load(entry, op, params)            # a failure here leaves the view stale, not fresh
+    entry.publish(resp.data, fresh = true)                                 # the only place fresh is set: issued after the last bump or reset
     return resp.data
 
 function client.command(name, input, displayed):
     if from_agent_continuation(): raise Denied                             # no dispatch, no CSRF
+    gen = fence.generation; ambiguous = false                              # ambiguous: a frame may have been sent
     frame = {..., idempotency_key: mint_key(), binding: echo(displayed), params: input}   # one key per action
     for attempt in 1..3 within 60 s:
+        if gen != fence.generation: raise OutcomeUnknown                   # checked before every retry
         try:
             resp = decode(await transport.request(frame, signal))
             if gen != fence.generation: raise OutcomeUnknown               # abort on generation change
-            if resp.ok: refresh(resp.data.invalidates); return resp.data
+            if resp.ok: refresh(resp.data.invalidates); return resp.data   # replayed: true too
+            if ambiguous and resp.error.code in (HOST_UNAVAILABLE, SESSION_RETIRED, UNAUTHORIZED, STORE_DEGRADED):
+                raise OutcomeUnknown                                       # an earlier attempt may have applied
+            if resp.error.code in (OPERATION_UNSETTLED, CONTROLLER_UNAVAILABLE):   # nothing re-applied
+                ambiguous = true; await backoff(attempt, resp.error.retry_after_ms); continue   # same key and body
             raise map(resp.error.code)                                     # conflicts: re-read, no retry
-        except NetworkError, Timeout: await backoff(attempt)               # same key, same body
+        except NetworkError, Timeout: ambiguous = true; await backoff(attempt)   # same key, same body
     raise OutcomeUnknown
 
 function pump():                                                           # one per client generation
     gen = fence.generation; cursor = null; epoch = null; last_seq = 0; delay = 250ms; bad = 0
     while gen == fence.generation:
         try:
-            for raw in transport.stream(cursor, signal):
-                if raw is TransportSignal: break
+            for raw in transport.stream(cursor, signal):                   # whole frames only
+                if raw is TransportSignal: break                           # a partial trailing frame was dropped unparsed
                 try: f = decode_event(raw)
                 except Invalid:
                     bad += 1
@@ -569,22 +834,31 @@ function pump():                                                           # one
                 if f.session != session.current: retire(); return
                 if epoch != null and f.epoch != epoch: handle(reset("epoch_changed")); last_seq = 0
                 epoch = f.epoch
-                if f.delivery == control: handle(f)                        # never skipped; reset clears state
+                if f.delivery == control: handle(f)                        # never skipped; a reset calls mark_stale()
                 elif f.seq <= last_seq: continue                           # duplicate or stale
                 elif f.delivery == invalidate: on_invalidate(f.seq, f.data.topics)
                 else: apply_if_contiguous(f) or on_invalidate(f.seq, [thread])
                 last_seq = f.seq; delay = 250ms
                 if f.cursor: cursor = f.cursor
         except NetworkError: pass
-        fence.link += 1; publish("reconnecting")
+        bump_link(); publish("reconnecting")
         await sleep(jitter(delay)); delay = min(delay * 2, 8s)
+
+function bump_link(): fence.link += 1; mark_stale()                        # the only place link moves
+
+function mark_stale():                                                     # link bump or stream.reset
+    for e in entries: e.abort.abort(); e.abort = new AbortController(); e.ticket = null; e.fresh = false
+    inflight.clear()                                                       # no later caller joins a pre-event fetch
+    schedule_refetch(entries in use, bound views first)                    # the reset-handling scheduler; no invalidate is needed
+    # data stays on screen as stale; bound views are disarmed until a fresh read is published (1.7, link)
 ```
 
 ### 1.11 How tests verify this section
 
-The tests for this section are rows V7, V9 and V11 of [4.5](#45-how-tests-verify-each-item): one
-conformance suite over the three transports with injected faults for every 1.9 row, the
-command-order cases, the held-reply case and the stream and client cases.
+The tests for this section are rows V7, V9, V11, V12, V13 and V14 of
+[4.5](#45-how-tests-verify-each-item): one conformance suite over the three transports with injected
+faults for every 1.9 row, the command-order cases, the held-reply case and the stream and client
+cases.
 
 ## 2. One schema, three validators
 
@@ -606,12 +880,12 @@ declares `"$schema": "https://json-schema.org/draft/2020-12/schema"`.
 
 **Layout.** `schema/` holds `index.json`, `DIGEST`, `common.schema.json` (shared `$defs`:
 [4.1](#41-field-provenance)'s `HostCode`, `HostId`, `Addr`, `GitOid`, `HostDigest`, `HostNum`,
-`HostTime`, `Authored`, `Withheld`), `envelope.schema.json`, `queries.schema.json`,
+`HostTime`, `HostUrl`, `Authored`, `Withheld`), `envelope.schema.json`, `queries.schema.json`,
 `commands.schema.json`, `events.schema.json`, `surface.schema.json` (`oc-ui@1` as data) and
 `unicode-policy.json`. Other sections add `$defs` to these files. The directory may hold nothing
-else. `HostTime` is integer epoch milliseconds in [0, 2^53 − 1]. `HostDigest` is `^[0-9a-f]{64}$`, a
-single character class.
-
+else. A sibling directory, `contract/oracle/`, holds hand-written files that no generator writes
+([1.3](#13-commands-writes)). `HostTime` is integer epoch milliseconds in [0, 2^53 − 1].
+`HostDigest` is `^[0-9a-f]{64}$`, a single character class.
 **`$id` and references.** `https://oc-sandbox.invalid/contract/oc.dashboard/1/<file>`; `.invalid`
 can never resolve. A `$ref` is a relative path plus a `$defs` fragment. Each validator is built from
 a registry filled from the index, with no retriever, so an unknown `$ref` is a load error (checked
@@ -670,14 +944,34 @@ that the length is 40 or 64.
 
 **`pattern`.** Only one bounded character class: `^[<class>]{m,n}$` or `{n}`, with members
 `A-Z a-z 0-9 _ . : / @ +` and `-` (last, never a range end). No `\`, `.`, `*`, `+`, alternation,
-groups, lookaround, flags, `--` or Unicode: engines differ on `$` (Python `^a$` accepts `"a\n"`), on
-`\d` and on `--`, and concatenated overlapping variable-length classes backtrack catastrophically
-(probed: tens of seconds in Python and V8; JavaScriptCore is a backtracker too). A single class
-matches in linear time everywhere. Richer grammars (addresses, thread ids) are **semantic rules**:
-linear hand-written code in each language, as `oc_address.py` already is, with a corpus case that
-runs the worst-case input under a time budget in the Python and TypeScript runners. The Python
-validator checks `maxLength` before `pattern`. A `HostCode` is an `enum`; its token shape
+groups, lookaround, flags, `--` or Unicode: engines differ on `$`, on `\d` and on `--`, and
+concatenated overlapping variable-length classes backtrack catastrophically (probed: tens of seconds
+in Python and V8; JavaScriptCore is a backtracker too). A single class matches in linear time
+everywhere. Richer grammars (addresses, thread ids) are **semantic rules**: linear hand-written code
+in each language, as `oc_address.py` already is, with a corpus case that runs the worst-case input
+under a time budget in the Python and TypeScript runners. A `HostCode` is an `enum`; its token shape
 `^[a-z][a-z0-9_]{1,39}$` is checked by lint on each value.
+
+**Whole-string semantics.** A `pattern` means: the string has between m and n code points and every
+one is a member of the class, with no trailing line break. Engines that read the anchored text as a
+regex disagree (checked): Python `re.search(r"^[a-z]{1,4}$", "ab\n")` matches because `$` also
+matches before a final LF, while `re.fullmatch` and V8 `/^[a-z]{1,4}$/u` reject. `maxLength` helps
+only a fixed-length class, so each validator applies the meaning itself:
+
+- **Python loader** parses the pattern text against the grammar above as a whole string
+  (`re.fullmatch` with `re.ASCII`, or a hand parser; never `search` or `match`), refuses the load
+  otherwise, and compiles it to `(member set, m, n)`. The validator tests membership code point by
+  code point. No regex engine runs on an instance, so there is no `$` and no backtracking.
+- **Rust** validates no payloads under 2.3 option A. Under B or C the crate's regex engine applies
+  the pattern, and B or C is available only if the `pattern.*` rows below pass in `cargo test`.
+- **TypeScript (Ajv)** keeps `^…$` because Ajv searches. The generator asserts that Ajv's
+  `code.regExp` is unset (else Ajv emits no `new RegExp(`), that generated `new RegExp(` sites equal
+  `pattern` keywords, and that each has the flag string `"u"` exactly. `lint.spec.ts` asserts the
+  pattern text matches the grammar. The rows also run in the WebKit Vitest project, because the
+  release WebView is JavaScriptCore.
+- **Every other whole-string shape check** (property names, `HostCode` tokens, `GitOid` length)
+  uses `re.fullmatch` in Python, `\A…\z` or a loop in Rust, and `^…$` without `m` in TypeScript.
+  No verdict comes from `re.match` or `re.search` plus `$`.
 
 **`oneOf`** only as a tagged union: each branch is an object whose discriminator property is a
 `const`, distinct per branch, **and listed in that branch's `required`** (lint L12). Without
@@ -691,7 +985,11 @@ appear and the schema of its value. The Ajv `addKeyword` calls and the Python an
 are generated from it, so they cannot differ, and the lint checks each value. Registered:
 `x-oc-topics`, `x-oc-digest-covers`, `x-oc-must-display`, `x-oc-covered-not-shown`,
 `x-oc-deprecated` (section 1), `x-oc-authority`, `x-oc-format` (section 4) and `x-oc-max-bytes`.
-Annotations never change a verdict.
+`x-oc-covered-not-shown` is allowed only in a bound-view schema; its value is an array of
+`{path, reason, resolves_to?}`: `path` is a JSON Pointer to a projected field, `reason` is one of
+`format`, `fence`, `viewer`, `indirection`, and `resolves_to` (a JSON Pointer to a field in
+`x-oc-must-display`) is present if and only if `reason` is `indirection`. No other keyword is
+introduced. Annotations never change a verdict.
 
 **Proposed resolution (needs review): one Unicode policy file.** Today two lists disagree. The
 Python check ([`has_forbidden_control_or_bidi`](../oc_address.py)) rejects C0, DEL, C1, surrogates
@@ -739,6 +1037,20 @@ marker) builds, for each `$def`, one valid instance and mutations (drop each req
 key, flip each type, each bound at limit and limit + 1) into `fixtures/conformance/generated.json`
 with a `--check` drift test. Python, Ajv and the oracle must agree on every case.
 
+**Proposed resolution (needs review): whole-string `pattern` in the oracle.** `jsonschema` applies
+`pattern` with `re.search`, so unmodified it accepts `"ab\n"`. **A (recommended, ~0.25 day):**
+`jsonschema.validators.extend(Draft202012Validator, {"pattern": check})`, where `check` returns at
+once for a non-string and otherwise yields an error unless `re.fullmatch(pattern, instance)`. The
+schema text is untouched, so the oracle reads the same document, and its one `fullmatch` is
+independent of the host's set membership. `jsonschema` re-selects the stock class for any subschema
+that carries `$schema` (checked in the 4.26.0 source), so the job validates only through
+`Extended({"$ref": <dispatch ref>}, registry=…)`, never `validator_for` or `validate()` without
+`cls=`, and every `$ref` has a `$defs` fragment (lint L8). The self-test uses that entry, crosses a
+file boundary, and checks that a `GitOid` value plus LF inside a referenced def is rejected while
+the stock validator accepts it. **B (~0):** stock keyword, newline rows `oracle: accept`; con: a
+divergence list hides drift. **C (~0.25 day):** rewrite `$` to `\Z`; con: the oracle no longer
+reads the shipped bytes.
+
 **Rust shell.** Rust parses each frame once under the profile, checks size, `op` allowlist and
 session echo, and writes its own re-serialisation ([1.8](#18-sessions-and-transports)); under option
 A it does not validate payloads.
@@ -785,31 +1097,31 @@ payload schema, then semantic rules. It never reads a session, a database or the
 
 - **Semantic rules** (host and client, each with corpus cases at `stage: "semantic"`):
   `x-oc-max-bytes`; intra-frame invariants (`expires_at > issued_at`, ids sorted and unique where a
-  section says so); linear grammars for `Addr`, thread ids and the `GitOid` length; action
-  multiplicity ([1.3](#13-commands-writes)); the `reject` list where a section applies it. Every
-  language keeps a table keyed by message name, and a test checks that each annotated field is in
-  it.
+  section says so); linear grammars for `Addr`, thread ids, `HostUrl` and the `GitOid` length;
+  action multiplicity ([1.3](#13-commands-writes)); the `reject` list where a section applies it.
+  Every language keeps a table keyed by message name, and a test checks that each annotated field is
+  in it.
 - **Not validation:** session liveness, idempotency, revision and digest binding, evidence-viewed
-  and authority. They are the [1.3](#13-commands-writes) transaction, and run after validation
-  inside the daemon decision mutex. No handler reads a schema verdict as permission. A validation
-  reply is the same whether or not the named target exists.
+  and authority. They are the [1.3](#13-commands-writes) transaction and run after validation, under
+  the daemon decision mutex except the settle and controller calls of the operation record. No
+  handler reads a schema verdict as permission. A validation reply is the same whether or not the
+  named target exists.
 - **Digests are computed only by the host**; the client never recomputes one. **Each digest kind has
   exactly one host function, used both when the item is written and when it is decided, with test
   vectors** (ASCII, non-ASCII, astral, U+2028, DEL) in `host/digest-vectors.json`. **Tier A `digest`
-  stays `oc_controller.Payload.digest()`**:
-  `json.dumps(asdict(payload), sort_keys=True, separators=(",", ":"))` with the default
-  `ensure_ascii=True`, over the controller's own fields. Today `Payload` has no field for a lease's
-  `run_id`, `workflow_plan_digest`, `grant_generation` or caps, or for a resume batch's per-run
-  list, so this walkthrough does not claim it covers them. It **requests that the Tier A host item
-  add a kind-specific bound body to `Payload`** (with a `format_version` bump) for
-  `workflow_run_lease` and `workflow_resume_batch`, hashed by the same `Payload.digest()`, and that
-  those two cards display exactly that body. Until then both kinds are unsupported (Approve
-  disabled). New digests that this contract's host code defines (`content_digest`, `before_sha256`,
+  stays `oc_controller.Payload.digest()`** (`json.dumps(asdict(payload), sort_keys=True,
+  separators=(",", ":"))`, default `ensure_ascii=True`). It covers no `kind` and no body today, so a
+  Tier A kind stays unsupported until the `Payload` change of [1.3](#13-commands-writes) (DP-47).
+  New digests that this contract's host code defines (`content_digest`, `before_sha256`,
   `after_sha256`) use `json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`,
   because `ensure_ascii=True` escapes non-ASCII where `JSON.stringify` and `serde_json` do not.
   `workflow_plan_digest`, `spec_digest` and `plan_digest` keep their owners' canonicalisation.
 - **Self-check:** a host test proves that every projected field of a bound view is covered by its
-  digest (projected ⊆ covered), which is what protects the operator.
+  digest (projected ⊆ covered), which is what protects the operator. A Tier B field that
+  `content_digest` does not hash (`target_addr`, `workflow_run_id`, the pins) counts as covered only
+  because the host changes it only with an `item_revision` bump, which the frame echoes; the
+  self-check lists these fields explicitly, or the Tier B owner extends `content_digest` to hash
+  them. Tier A body fields count as covered through `body_digest`.
 
 **Write paths.** Every host write path that stores text from a non-builtin source for later
 projection (worker reports, `-o` `inbox_post`, `dashboard_surface_*`, config proposals, sandbox
@@ -876,10 +1188,30 @@ duplicate keys; `NaN`, `Infinity`, `-0`, `1.0`, `1e2`, 2^53 − 1, 2^53, `1e400`
 integer; lone surrogates, a pair, `U+0000`; BOM and invalid UTF-8; `maxLength` at the limit and + 1
 with astral characters; `__proto__` keys; extra, missing and mistyped fields; an unknown tag and a
 `oneOf` instance with the discriminator missing; `GitOid` at 39, 40, 41, 63, 64 and 65 characters;
-pattern boundaries (trailing newline, non-ASCII digit); and the worst-case timing input of 2.2. Each
+pattern boundaries (see below); and the worst-case timing input of 2.2. Each
 runner (`vitest`, `unittest`, `cargo test`) writes `verdicts.json` and a CI step compares them:
 `verdict` and `stage` must match exactly, and `reason` for `parse` and `semantic`; for `schema` only
 `reject`, since engines report different first errors.
+
+**Pattern rows** (`pattern.<def>.<case>`, for example `pattern.git_oid.lf_end`; every `$def` with a
+`pattern`). Newline rows are `reject` at stage `schema` in every runner and the oracle, with no
+per-engine exception. **Each is built from a length-m valid value plus its change, and emitted only
+if its length is at most n**, so `maxLength` is never what rejects it. Cases: `len_m` and `len_n`
+`accept`; `len_m_minus_1` (m > 1) and `len_n_plus_1` `reject`; `lf_end` (for `GitOid`, 40 hex digits
+plus LF, the value stock `re.search` accepts), `lf_start`, `cr_end`, `crlf_end`, `u2028_end`,
+`nel_end`, `space_start`, `space_end`; and, in place of a member, `digit_nonascii` and `fullwidth`.
+A NUL is not a pattern row: it is `parse.string` at stage `parse`. Fixed-length defs (m = n) emit
+only the length and non-member rows.
+
+**The rows must bite.** `pattern.spec.ts` and the Python test run mutant validators over the rows
+actually emitted and assert the set each must fail, not "fails them". At least one def (`GitOid`)
+emits all of them.
+
+| Mutant | Must fail at least |
+|---|---|
+| Python `re.search` on the anchored text | `lf_end` |
+| Python `re.search` with `re.M` | `lf_end`, `lf_start` |
+| JavaScript with the `m` flag | those, plus `cr_end`, `crlf_end`, `u2028_end` |
 
 **Drift.** Each language recomputes `DIGEST` from the files it loads and compares it with its pin
 (`CONTRACT_DIGEST` in the host module, a `const` in `src-tauri/`, `contract/generated/digest.ts`),
@@ -1127,17 +1459,18 @@ follows `pl-decision-open`'s answer; `pl-resumed` follows `pl-restart-recovered`
 follows `pl-restart-changed`. The new screens take their remaining states from `empty`, `stale`
 (`as_of` four minutes before `now`) and `denied` (an error frame), which hold no workflow data.
 
-**(b) Lease approval.** prd_n1 §5 says operator-launched runs mint the lease directly; the
-[prd_m finish line](../../../prd_m.md#wave-1-thin-live-slice) says the operator "approves its
-lease", and `command.workflow.start` ([1.3](#13-commands-writes)) returns a pending
-`workflow_run_lease` approval. The PRD contradicts itself, so both paths have fixtures:
-`pl-lease-pending-o` (required by the PRD) and `pl-lease-pending` (deleted if the PRD N owners
-confirm a direct mint). `apr-pl-01`: `kind: workflow_run_lease`, `target_kind: workflow_run`, bound
-fields `run_id`, `workflow_id`, `workflow_plan_digest`, `grant_generation: 1`, `owner_role`,
-`autonomy`, `target_scope`, `allowed_orchestrator_signals: []`, the cap fields (all 0), `expires_at`
-(lease expiry 17:30:00, apart from the card's 16:00:00), `revision`, `digest`. No `security_delta`
-trigger: the ten triggers are for config revisions. Pairs: `approval.decide` ok and deny;
-`DIGEST_MISMATCH`; `STALE_APPROVAL_REVISION`; an expired card (status `EXPIRED`, not an error).
+**(b) Lease approval.** prd_n1 §5 says operator-launched runs mint the lease directly; the [prd_m
+finish line](../../../prd_m.md#wave-1-thin-live-slice) says the operator "approves its lease", and
+`command.workflow.start` ([1.3](#13-commands-writes)) returns a pending `workflow_run_lease`
+approval. The PRD contradicts itself, so both paths have fixtures: `pl-lease-pending-o` (required by
+the PRD) and `pl-lease-pending` (deleted if the PRD N owners confirm a direct mint). `apr-pl-01`:
+`kind: workflow_run_lease`, `target_kind: workflow_run`, bound fields `run_id`, `workflow_id`,
+`workflow_plan_digest`, `grant_generation: 1`, `owner_role`, `autonomy`, `target_scope`,
+`allowed_orchestrator_signals: []`, the cap fields (all 0), the lease's `expires_at_ms` (17:30:00)
+apart from the card's `expires_at_ms` (16:00:00), the Tier A head of [1.3](#13-commands-writes),
+`revision`, `digest`. No `security_delta` trigger: the ten triggers are for config revisions. Pairs:
+`approval.decide` ok and deny; `DIGEST_MISMATCH`; `STALE_APPROVAL_REVISION`; an expired card (status
+`EXPIRED`, not an error).
 
 **(c) Human gate.** `hi-pl-01` (Tier B, `source_kind: host_workflow_engine`, `status: pending`,
 `lane_paused: 1`, `gate_kind: code_review`) carries `item_revision`, `content_digest`,
@@ -1168,10 +1501,10 @@ goes degraded at 15:41:08 only in the degraded variants.
 
 `apr-pl-02`, `kind: workflow_resume_batch`, revision 1, its own `digest`, bound
 `daemon_incarnation: dmn-pl-02`, lists **the whole batch**, never capped or paged: per run `run_id`,
-`workflow_id`, `spec_digest`, `workflow_plan_digest`, `owner_role`, `autonomy`, `remaining_limits`
-and the fresh `grant_generation` (2 for both). Held-apart runs are listed separately and are not in
-the digest's batch. The title "Resume 2 paused workflows" exercises the plural; the reissued card
-has N = 1.
+`workflow_id`, `spec_digest`, `workflow_plan_digest`, `owner_role`, `autonomy`, `remaining_limits`,
+the fresh `grant_generation` (2 for both), `target_scope`, `allowed_orchestrator_signals` and the
+lease `expires_at_ms`. Held-apart runs are listed separately and are not in the digest's batch. The
+title "Resume 2 paused workflows" exercises the plural; the reissued card has N = 1.
 
 Restart runs, scenarios and pairs are in
 [fixtures.md](fixtures.md#restart-runs-scenarios-and-pairs). The runs: `run-pl-01` and `run-pl-05`
@@ -1288,6 +1621,70 @@ serves only listed files.
 6. Spec, story and e2e files are not imported by a route. No fixture holds a real name, address,
    token or secret; URLs use `example.invalid`.
 
+#### Release artifact checks
+
+Run on every release artifact and after each Tauri or WebView upgrade
+([prd_m3b](../../../prd_m3b.md#packaging-and-qualification)); test V10. The shipping target is Linux
+WebKitGTK. prd_m3b qualifies macOS WKWebView only when desktop support there starts, so a macOS
+artifact is unqualified until the Tauri owners name a check
+([question 30](#6-open-questions-for-reviewers)). Checks 1 and 3 above (no automation profile,
+WebDriver feature, `devtools` feature or fixture module) and the automation smoke stay. A **runtime
+probe** adds what they cannot show, that the launched release is closed:
+
+- **Setup.** The artifact's SHA-256 must equal the release job's, so a rebuild cannot stand in. It
+  runs in a container with its own mount, network, PID and user namespaces, a scratch display,
+  session bus and accessibility bus, and a fresh `HOME`, `XDG_*` and runtime directory. Debugging
+  settings are present: the WebKit inspector variables on reserved loopback ports, and every switch
+  the pinned Tauri and WebView read at run time, from a reviewed file (with the reload key) that is
+  regenerated at each upgrade. Before launch the harness asserts the bus variables are the scratch
+  ones and the real `$STATE`, daemon socket, credential store and runtime directory are absent.
+- **No endpoint.** A census of every socket in the app's process tree, helper processes included
+  (`ss -xp` or `sock_diag`, abstract sockets too), at window show and after the daemon exchange.
+  **Zero listening sockets**, except an `xdg-dbus-proxy` that is a child of the UI process with its
+  socket in the scratch runtime directory (only if the pinned build enables the WebKit sandbox;
+  unverified). **Every connected socket matches a peer class by identity**: peer pid in the tree,
+  the scratch display server, session bus daemon or accessibility bus daemon, or the probe socket's
+  inode; never a path glob or a count. The accessibility bus is allowed as a class, not disabled
+  with `NO_AT_BRIDGE=1`, because trusted assistive technology activation is a supported path
+  ([4.3](#43-command-binding-to-what-the-operator-saw)). The classes are a committed file and the
+  probe prints any difference from it; a CI step guards it ([5](#5-requests-to-other-lanes), CI
+  owner). On both buses the harness introspects the app's connection and compares owned
+  names, exported object paths and interfaces with a reviewed list (a GApplication can export
+  actions no socket census sees). No `WebKitWebDriver` or `tauri-driver` process is in the tree, and
+  a TCP connect to every reserved port and to 4444, 9222 and 9229 on `127.0.0.1` and `::1`, inside
+  the app's network namespace, is refused.
+- **Developer extras are off** (the PRD item). With the inspector variables set, the census is the
+  stronger oracle, since prd_m3b L85-L86 starts the server only when extras are on. The harness
+  also sends a right-click and `Ctrl+Shift+I` to the WebView and diffs display captures.
+- **Refuses the fixture daemon.** The probe daemon is a probe-only build of the UDS fixture daemon,
+  with a frame log and proof computation, bound to the path the release app finds by its normal
+  discovery under the scratch roots (release has no override; adding one fails the probe). The
+  harness plants a per-run throwaway credential where the app reads one; the real daemon's socket
+  and credential are absent, so nothing here reaches it. The log replaces a `bridge.hello`
+  credential with a match flag and records whether any other frame contains the planted bytes. Three
+  phases, each over 10 s and after the reload key:
+  1. **Fixture reply** (`host: "fixture"`, with a **valid** proof computed from the planted
+     credential, so only the host check keeps `bridge.hello` from being sent): one connection, one
+     `bridge.hello_begin`, **zero `bridge.hello`**, no frame holding the planted credential, the app
+     closes within 2 s, no further frame.
+  2. **`host: "daemon"` with a bad proof:** zero `bridge.hello`, no frame holding the planted
+     credential, and at most 6 connections (the Hello row's process-wide 250 ms doubling retry,
+     which the reload key does not reset).
+  3. **`host: "daemon"` with a proof computed from the planted credential:** exactly one
+     `bridge.hello` whose flag matches it, so the app read the scratch credential and no other
+     source.
+
+  In every phase no frame is a command (a tripwire only, since a command needs operator input; the
+  refusal is the proof).
+- **Positive controls.** If any fails to pass, the probe is vacuous and V10 fails. The automation
+  build and a development build with the inspector variables show the endpoint. That development
+  build, on a page that does not suppress `contextmenu`, shows the inspector menu in the capture
+  diff. An injected listener fails the zero-listener rule. A decoy UDS that one in-tree process
+  connects to fails the peer-class check. The reload key on the automation build produces a second
+  `bridge.hello_begin`. **Mutants** and the phase each fails: latch removed (phase 1: more than one
+  connection); host check removed (phase 1: a `bridge.hello`, because the proof is valid);
+  `bridge.hello` sent before the proof is checked (phase 2).
+
 ## 4. Provenance, trust boundaries, failure and recovery, and test verification
 
 This section owns the provenance model and field table, the lint for authored text, rendering, trust
@@ -1310,6 +1707,7 @@ exactly one of:
 |---|---|---|---|
 | `HostCode` | closed `enum` of tokens, each matching `^[a-z][a-z0-9_]{1,39}$` (checked by lint L3, not by a schema `pattern`) | host | the client's own string for the code, in host chrome |
 | `HostId`, `Addr` | host-minted id, or canonical address ([oc_address.py](../oc_address.py) grammar) | host | the direction-isolated address component (`<bdi>`) with a host discriminator |
+| `HostUrl` | an endpoint URL the host canonicalised: ASCII only, at most 2,048 characters, lower-case scheme and host, the host in IDNA A-label (punycode) form, percent-encoded path, no userinfo; checked by a semantic rule, not a schema `pattern` | host | monospace text, the whole URL, never a link |
 | `GitOid` | git object id, `^[0-9a-f]{40,64}$` plus a semantic length rule (40 or 64); not one of our digests | host | monospace text |
 | `HostDigest`, `HostNum`, `HostTime` | bare lower-case 64-hex sha256 (`^[0-9a-f]{64}$`, no prefix; field names per [1.1](#11-envelope)), safe integer, epoch ms. No floats | host | client formatting |
 | `Authored` | `{text, source, truncated}` | the host, from the write path. Never the author | escaped plain text in the bounded untrusted container with a text source label |
@@ -1330,10 +1728,10 @@ says who or what something is (approval and inbox `status`, run and lease state,
 way ([1.5](#15-versioning)), and the client enables a control only for a known value. `-o` never
 speaks this contract.
 
-**Secrets.** No frame, fixture, log line, idempotency record or stored digest holds a secret value.
+**Secrets.** No frame, fixture, log line, operation row or stored digest holds a secret value.
 Secret entry is reserved ([1.3](#13-commands-writes)); when it ships it is its own operator-only
-command whose idempotency record keeps the slot name and outcome only. The lint forbids a `secret`
-or `value` property on any other command.
+command whose operation row keeps the slot name and outcome only. The lint forbids a `secret` or
+`value` property on any other command.
 
 #### Deriving `source`
 
@@ -1383,8 +1781,8 @@ position allows `sandbox`, the source is `sandbox`. `workflow_step_log` records 
 
 #### Field table
 
-"Host" fields are `HostCode`, `HostId`, `Addr`, `HostDigest`, `HostNum` or `HostTime`. Digest names
-follow 1.1.
+"Host" fields are `HostCode`, `HostId`, `Addr`, `HostUrl`, `HostDigest`, `HostNum` or `HostTime`.
+Digest names follow 1.1.
 
 | Entity | Host | Authored (allowed `source`) |
 |---|---|---|
@@ -1392,7 +1790,7 @@ follow 1.1.
 | Sandbox | `id`, `addr`, `worker_ref`, `incarnation_id`, `status`, `attention`, `plan_digest`, `grants[]`, model `{alias, variant}` as `HostId`s, `last_meaningful_change` | project label (`operator`, `orchestrator`); branch (`sandbox`); `task_brief` (`operator`, `orchestrator`, `sandbox`) |
 | Thread | `thread_id`, `kind`, unread, parent id | title (`operator`, `orchestrator`, `sandbox`) |
 | Mailbox message | `msg_id`, `seq`, `msg_kind`, `badge`, `authority_rank`, `provenance_anomaly`, `anomaly_reason`, `untrusted_content` | `body`: `operator` or `orchestrator` only when the host verified the badge, else `sandbox` |
-| Approval item (Tier A) | `request_id`, `revision`, `digest`, `kind`, scope keys, `security_delta` codes, `plan_digest`, lease state, limits, expiry, requester role | requester description (`operator`, `orchestrator`, `sandbox`) |
+| Approval item (Tier A) | `request_id`, `revision`, `digest`, `kind`, requester `subject`, `intent`, `operation`, `alias`, resolved `pin.target` and `pin.revision`, `scope`, `capability`, `expires_at_ms`, the kind's body fields ([1.3](#13-commands-writes)), `security_delta` codes with their parameters, `plan_digest`, lease state, limits, requester role | requester description (`operator`, `orchestrator`, `sandbox`) |
 | Human Inbox item (Tier B) | `item_id`, `item_revision`, `content_digest`, `kind`, `gate_kind`, `severity`, `status`, `lane_paused`, `source_kind`, `workflow_run_id`, `target_addr`, `expected_*` pins, action `{action_id, kind, minutes?}`, `evidence_artifact {blob_sha256, size_bytes, media_type}`, `snooze_until` | `title`, `summary_md`, `evidence[]`, action `label` (`builtin`, `operator`, `orchestrator`, `sandbox`) |
 | Workflow | `workflow_id`, `origin`, `workflow_rev`, `spec_digest`, `workflow_plan_digest`, `mode`, `autonomy`, effect codes with scope, limits, trigger codes | `name`, `description`, each template, `rubric`, skill name (`builtin`, `operator`, `orchestrator`) |
 | Stage | `node_ref` (compiler ordinal, never the authored key), `kind` (7 closed), transitions `{from_ref, to_ref, guard_present}`, effect codes | stage name, authored key, guard text (as Workflow) |
@@ -1401,7 +1799,7 @@ follow 1.1.
 | `oc-ui@1` surface | `surface_id`, `owner_kind` (derives the pill), `priority`, component kind, metric numbers, chips `{chip_kind, target_id}` | `title`, cells, checklist and timeline text (`builtin`, `operator` on `workflow_default`; `orchestrator` on overlays) |
 | Diff | `file`, `added`, `removed`, hunk line ranges | hunk `header` and `lines` (`sandbox`) |
 | Proposed revision | `request_id`, `revision`, `digest`, config `kind`, proposer role, `before_sha256`, `after_sha256`, change `op`, trigger codes, effect diff codes, before and after diagrams | every value. `after` takes the proposer's source; `before` takes the recorded source of the current revision. A path is `[{kind: "schema_field", code} \| {kind: "authored_key", key: Authored}]` |
-| Resume card | an approval of kind `workflow_resume_batch` ([1.3](#13-commands-writes)): `daemon_incarnation`, per run ids, `spec_digest`, `workflow_plan_digest`, `owner_role`, `autonomy`, limits, grant generation, held-apart runs | workflow and instance names (`builtin`, `operator`, `orchestrator`) |
+| Resume card | an approval of kind `workflow_resume_batch` ([1.3](#13-commands-writes)): `daemon_incarnation`, per run ids, `spec_digest`, `workflow_plan_digest`, `owner_role`, `autonomy`, limits, grant generation, `target_scope`, `allowed_orchestrator_signals`, lease expiry, held-apart runs | workflow and instance names (`builtin`, `operator`, `orchestrator`) |
 
 #### Schema lint
 
@@ -1416,15 +1814,19 @@ subset and parsing are [section 2](#22-the-portable-subset). The lint fails on:
 - **L4** a property named `label`, `title`, `name`, `description`, `text`, `summary`, `detail`,
   `note`, `reason`, `message` or `body` that is not `Authored`, `Withheld` or a typed list of them
   (short exception list with reasons).
-- **L5** a non-closed object or a non-ASCII property name. **L6** a command property named `actor`,
-  `role`, `principal`, `owner`, `channel` or `source`, or a `secret` or `value` property outside
-  secret entry. **L7** the fixture marker anywhere under `contract/`. **L8** a float type or a
-  remote `$ref`.
+- **L5** a non-closed object, or a property name that is not wholly `^[a-z][a-z0-9_]{0,47}$`
+  (whole-string, [2.2](#22-the-portable-subset)). **L6** a command property named `actor`, `role`,
+  `principal`, `owner`, `channel` or `source`, or a `secret` or `value` property outside secret
+  entry. **L7** the fixture marker anywhere under `contract/`. **L8** a float type, a remote `$ref`
+  or a `$ref` with no `$defs` fragment.
 - **L9** size budget: for every request, response, event and bound-view schema, the worst-case wire
   size is under its [1.1](#11-envelope) cap (6 bytes per code point, 3 for U+FFFD, sanitised text,
   plus envelope), and a bound view is under 128 KiB with no paging.
-- **L10** in a bound view, every `Authored`, `HostCode` and `HostNum` field in `x-oc-digest-covers`
-  is in `x-oc-must-display`, except `x-oc-covered-not-shown` entries with a reason.
+- **L10** in a bound view, every projected field of any class is in `x-oc-must-display` or on
+  `x-oc-covered-not-shown` with a value of the [2.2](#22-the-portable-subset) shape, and a `format`
+  path is a schema `const` ([1.3](#13-commands-writes)). Lint checks shape, not truth (V12).
+  Negative tests: one omitted field per class, a free-text reason, an `indirection` with no or an
+  undisplayed target, a `format` path that is not a `const`.
 - **L11** `actions[]` has `maxItems` 8 and a closed `kind` enum. The multiplicity rule (at most one
   decisive action per kind) is a semantic rule, [1.3](#13-commands-writes).
 - **L12** a `oneOf` branch whose discriminator is not a `required` `const`.
@@ -1463,9 +1865,7 @@ A diagram node's kind marker comes from `Stage.kind`.
 
 Schema validity grants nothing. It is a precondition, never authority: a schema-valid command for a
 target the principal may not act on is refused, with the same `UNAUTHORIZED` whether or not the
-record exists. The host's evidence ledger is likewise only a floor: it proves that a page was
-fetched by this session, and the client rule in [4.3](#43-command-binding-to-what-the-operator-saw)
-is what carries "seen".
+record exists. The evidence ledger is likewise only a floor (DP-14).
 
 ### 4.3 Command binding to what the operator saw
 
@@ -1482,8 +1882,9 @@ resolve(item_id, frame):
   admission: transport auth, size, strict parse, schema, contract, op enabled
   MUTEX: session live? idempotency replay? target authority (cheap, no state disclosed)?
          displayed item_revision == live? action_id in the displayed revision?            RELEASE
-         -> SESSION_RETIRED | IDEMPOTENCY_CONFLICT | UNAUTHORIZED | STALE_ITEM_REVISION |
-            INVALID_ACTION_FOR_REVISION            # a stale tab or a replay never launches a worker container
+         -> SESSION_RETIRED | IDEMPOTENCY_CONFLICT | IDEMPOTENCY_TABLE_FULL | UNAUTHORIZED |
+            STALE_ITEM_REVISION | INVALID_ACTION_FOR_REVISION
+            # a stale tab or a replay never launches a worker container
   safe_run, only for gate_kind = code_review (a `decision` gate has no pins and skips this step);
   target_addr, incarnation and pins come from the LIVE row, never the frame:
       git rev-parse HEAD, HEAD^{tree}, or the staged :ro spool digest; never host git in ~/opencode-sandbox
@@ -1495,13 +1896,12 @@ resolve(item_id, frame):
       -> STALE_ITEM_REVISION | INVALID_ACTION_FOR_REVISION | STEP_SUPERSEDED | AWAKEABLE_EXPIRED |
          TARGET_CHANGED | EVIDENCE_NOT_VIEWED
       apply: consume awakeable, write HumanDecisionReceipt, pin the verified (sha, tree, artifact
-      digest) into the resumed workflow bindings, write the idempotency record
+      digest) into the resumed workflow bindings, insert the dashboard_ops row as applied (1.3)
   COMMIT
 ```
 
-`gate_kind` ∈ {`code_review`, `decision`} is a closed field of the displayed item and selects the
-binding variant ([1.3](#13-commands-writes)). The frame has no optional pin fields and the host
-reads pins from the row, so a frame cannot skip the check.
+`gate_kind` selects the binding variant and the host reads pins from the live row
+([1.3](#13-commands-writes)), so a frame cannot skip the check.
 
 **Pinned commit ids assume object integrity in a repository the sandbox controls.** Git names an
 object by its hash but does not re-verify it on every read, so a pinned SHA is trustworthy only if
@@ -1510,10 +1910,10 @@ OIDs into a host-controlled copy through a path that checks objects (strict `fet
 consume the staged spool artifact by digest, before acting
 ([question 15](#6-open-questions-for-reviewers)). T7 includes a corrupted-object case.
 
-**Digests are echo-only.** The client never recomputes one; it sends back the revision and digest it
-displayed. The host recomputes inside the transaction. The [2.4](#24-what-validation-is-and-is-not)
-self-check proves every projected field of a bound view is covered by its digest, and lint L10
-proves every covered field is shown.
+**Digests are echo-only.** The client never recomputes one; it sends back the revision and digest
+it displayed, and the host recomputes inside the transaction. The 2.4 self-check (projected ⊆
+covered), lint L10 (shown or omitted for a closed reason) and V12 (twins, oracle, host checks per
+reason) together tie the card to the digest ([2.4](#24-what-validation-is-and-is-not)).
 
 **No truncation on anything an operator decides.** Authored text and any list an approval covers are
 bounded at creation ([1.1](#11-envelope) table), measured on sanitised text. When something exceeds
@@ -1554,9 +1954,9 @@ the control is a keyboard activation: it is rejected if that `keydown` had `repe
 and released after it both produce no command. A `detail === 0` click with no preceding `keydown` or
 `pointerdown` is an assistive-technology click. A pointer click needs its `pointerdown` after the
 change. Script `element.click()` and `dispatchEvent` are never trusted and never arm or fire a
-control. After a reconnect or a `stream.reset`, a re-read that returns the same revision and digest
-keeps the armed state and the dwell keeps counting; only a changed revision disarms. A UI SDK
-confirmation modal never re-arms: a target change cancels it
+control. After a reconnect or a `stream.reset`, arming follows the `link` and Reset handling rows
+of [1.7](#17-client-shape-for-the-foundation-lane). A UI SDK confirmation modal never re-arms: a
+target change cancels it
 ([M3 §3](../../../prd_m3.md#3-shared-sveltekit-frontend-loopback-web-auth-and-tauri-v2-uds-bridge)).
 Tests include the [pyramid's early-action case](../../../prd_m3a3.md#test-pyramid) on the re-arm
 path.
@@ -1582,7 +1982,7 @@ Test column names rows of [4.5](#45-how-tests-verify-each-item).
 | F1 | Transport drop, session expiry, generation bump, event gap | [1.9](#19-failure-and-recovery) | mark stale; disable state-changing controls with visible text; retire and clear on expiry or bump. A command in flight is retried with the **same key** only while `daemon_incarnation` and generation are unchanged and within 1.3's budget (3 attempts, 60 s) (a resume approval is idempotent within one incarnation); otherwise `OUTCOME_UNKNOWN`: refetch and show the real state. An agent-path confirmation is never auto-retried | 1.9 | reconnect, resync | [1.11](#111-how-tests-verify-this-section) scenarios; V9 |
 | F2 | Host restart | drop, then `daemon_incarnation` changes | all cached entities stale; Tier A refetched, never reused | non-`observe_only` runs boot paused; one `workflow_resume_batch` card; refused while `.coord_degraded`; `-o` cannot resume ([prd_n1](../../../prd_n1.md#concrete-checkboxes-and-open-decisions)) | operator approves the card bound to displayed runs and this incarnation | restart twice, replay the earlier approval: `CARD_SUPERSEDED` |
 | F3 | Schema-invalid frame, unknown field, enum value or version, oversize frame | `FRAME_INVALID`, `CONTRACT_MISMATCH`, `FRAME_TOO_LARGE` | reject the whole frame; "data unavailable"; commands from that view disabled; version mismatch reads nothing else | never emits an invalid frame (4.1): replaces the one field and logs a host fault. Intake validates, so the outbound check is a self-check | retry, resync, or fix the packaging | negative fixtures (section 3); corpus (section 2) |
-| F4 | Duplicate command | same key | show the stored result once | stored result, no second effect; other body: `IDEMPOTENCY_CONFLICT` | none | V7; double-click blocked in flight |
+| F4 | Duplicate command | same key | show the stored result once | operation row: `applied` with the same body returns the stored result with `replayed: true`, no second effect; other body: `IDEMPOTENCY_CONFLICT` in every state | none | V7, V13; double-click blocked in flight |
 | F5 | Stale approval | `STALE_*`, `DIGEST_MISMATCH` | "changed since you opened it", refetch, render fresh, **no auto-advance**, trusted activation required | rollback; zero receipt, awakeable consumption or forwarded directive | operator reviews the new revision | V7, V9 |
 | F6 | Revision changes while armed | live event updates the open entity | disarm and re-arm per 4.3 | n/a | operator re-reads | `bind.spec.ts`; e2e on pointer, keyboard and AT paths |
 | F7 | Withheld field | host fault, `Withheld` in frame (`reason_code`) | draw "text withheld"; Tier A keeps Deny, Approve off; Tier B keeps its non-approving actions | per 4.1: field-level, ribbon count, log | operator fixes the write path | host test: one entity per write path, none withheld; hostile corpus keeps frames valid |
@@ -1590,15 +1990,21 @@ Test column names rows of [4.5](#45-how-tests-verify-each-item).
 | F9 | Fixture transport selected in a release configuration | build-graph check fails the build | not a runtime state; if one ran, the factory refuses (`fixture_in_release`) | n/a | fix configuration | V5, V6 |
 | F10 | Fixture data or marker in a built artifact | build-graph check, then marker and canary scan | n/a | n/a | release blocked | V5 |
 | F11 | Schema file tampered, missing, symlinked or wrong mode at host start | path admission or digest mismatch ([2.7](#27-failure-and-recovery)) | endpoints absent: distinct host-voice `host_unavailable` ("contact or restore the host"), never "update required" | **every dashboard read and write path refuses**, not only reads; `contract_unavailable` in the operator log (no schema content) and `CONTRACT_UNAVAILABLE` for `-o` and MCP; no fallback, no network; core coordination unaffected | restore the install; restart | host test with stubs and scratch `HOME` |
-| F12 | Degraded store | `STORE_DEGRADED` | disable every control whose command writes the registry or consumes an awakeable, with the reason | refuses those commands | `confirm_recovery()` | host test |
-| F13 | Event overflow or a missed write deadline, for example a thread flood | queue or deadline trips | `stream.reset {overflow}`: bounded refetch (one request in flight per entry, bound views first, backoff 250 ms to 8 s). An armed approval whose re-read revision and digest are unchanged stays armed, and no pending command becomes `OUTCOME_UNKNOWN` | drops that session's queued frames; at most one overflow reset per session per 5 s, then `thread` is invalidate-only; per-source emission cap; Tier A and Tier B on their own lane; loopback closes the stream only if the reset cannot be written | none | V11 |
+| F12 | Degraded store | `STORE_DEGRADED` | disable every control whose command writes the registry or consumes an awakeable, with the reason | refuses all three commands before any row is written, `approval.decide` and `workflow.start` included (their `pending` row is a registry write) | `confirm_recovery()` | host test |
+| F13 | Event overflow or a missed write deadline between frames, for example a thread flood | queue or deadline trips | `stream.reset {overflow}`: bounded refetch (one request in flight per entry, bound views first, backoff 250 ms to 8 s; every refetch is a new request). An armed approval is disarmed from the reset until a fresh read is published; with an unchanged revision and digest arming is restored without a new activation and the dwell is kept. No pending command becomes `OUTCOME_UNKNOWN`, because responses are never dropped | drops that session's queued whole event frames, never responses, and writes any queued responses, then the reset, each as a whole frame (Rust keeps reading while its buffer is full); at most one overflow reset per session per 5 s, then `thread` is invalidate-only; per-source emission cap; Tier A and Tier B on their own lane | none | V11 |
 | F14 | Approving action before every evidence page was fetched | `EVIDENCE_NOT_VIEWED` | action disabled until each page has been visible; host-voice size line; no prefetch | refuses; nothing consumed | fetch the pages | V7, V9 |
+| F15 | A Tier A card whose kind or body this client cannot show in full: the body is not yet covered by `Payload.digest()`, the controller does not yet end requests at the earlier of the wall-clock and tick deadlines, the kind has no registry entry, a must-display path has no card field, or the `format_version` is not the schema's | a known kind with no covered body or no complete registry entry (a build failure in a release); `format_version` 1 (today's controller) has a head-only schema branch (a tagged `oneOf`) and renders "unsupported request" with Deny; any other `format_version` is `FRAME_INVALID` ([2.5](#25-parsing-one-profile-three-implementations), F3) | host-voice "unsupported request" (or "data unavailable" for an invalid frame); Deny stays once DP-50 enables `approval.decide`, Approve disabled; nothing is guessed from the fields it can show | creates the request; refuses `decision: approve` (`OP_DISABLED`) when the payload is `format_version` 1, the kind has no covered body, or the controller does not enforce both deadlines; accepts `decision: deny` | ship the body and the card together | V12 |
+| F16 | Interruption around a command's effect: before the row, between the `pending` row and the effect, between the effect and the `applied` row, before the reply, a controller call that lands after its retry settled, or a logout during the controller call | the retry finds nothing, a `pending`, `aborted` or `applied` row ([1.3](#operation-record)) | retry with the **same key** within the 1.3 budget; a replayed result is shown as the first one | same store: one commit, so nothing or both. Across stores: a `pending` row is settled outside the mutex: adopt the receipt (replayed), or "none" with a tombstone for that `attempt_id` (row `aborted`; a same-key request re-arms it with the same `op_id`; a late call is refused as `AttemptRefused`). Never a second effect, never `APPROVAL_NOT_PENDING` for a key whose effect landed. A controller exception is a definite refusal and deletes the row. Retirement waits until the session's in-flight rows are past `not_after` plus 50 ms or settled, so no decision lands after it returns | none | V13 |
+| F17 | The controller cannot answer or is busy: a `pending` row, an open breaker, a call that outlives `not_after` | `OPERATION_UNSETTLED`, or `CONTROLLER_UNAVAILABLE` (Tier A controls only, `retry_after_ms`, nothing applied) | keep the control disabled, retry the same key with `retry_after_ms` inside the budget, then `OUTCOME_UNKNOWN`: refetch, show the real state, no new key until a fresh activation of a control the re-read enabled. `CONTROLLER_UNAVAILABLE` does not trigger F12, and `inbox.resolve` stays enabled; `STORE_DEGRADED` disables all three commands | re-applies nothing; no controller call holds the mutex, so logout and retirement are not delayed; the breaker follows the lock-free `ping` alone, so a busy controller or a slow call neither opens nor holds it; a row failing 5 settles is `parked` (Health Ribbon "needs attention", own cap of 16 that returns `IDEMPOTENCY_TABLE_FULL`, retried every 10 minutes, cleared by the operator's `ops clear`) | the controller returns, or `ops clear` | V13 |
+| F18 | A write stops inside a frame: inside a UDS length prefix or body, or an NDJSON line before its `\n`; or a reader sees end of stream inside one | no progress before the write deadline, or an error, on the writer (a short write is continued); end of stream or error before the frame completes on the reader | native: connection loss, the partial frame is discarded unparsed, the session retires, `open()` again and refetch (bound views disarmed, so re-read and re-arm); a command whose frame was fully written ends `OUTCOME_UNKNOWN`. Loopback: `disconnected`, the trailing partial line is discarded even if it parses, `link` bumps, resume from the last good cursor | closes the connection (native) or the response (loopback) and writes nothing more, never a reset after a partial frame; a daemon that reads a partial request discards it without acting | the next `open()` or resume | V14 |
+| F19 | A reply issued before a same-session reconnect (native `Channel` close with the connection intact, loopback stream drop) or before a `stream.reset` arrives after it | `link` or ticket differs on arrival | drop the reply unpublished; it cannot repaint, join a later query or arm; the entry refetches under the new link and a bound view stays disarmed until that fresh read is published | n/a | none | V14 |
+| F20 | A release artifact exposes a listener, a WebDriver or inspector endpoint or developer extras, or talks to a fixture daemon | V10 runtime probe; static feature checks | a refused `host: "fixture"` shows `fixture_in_release` | Rust checks `host` of a well-formed `bridge.hello_begin` reply first; on `fixture` it closes, sends no `bridge.hello` and latches (`HOST_REFUSED`) | release blocked; fix the profile or feature; repeat on every artifact and after each Tauri or WebView upgrade | V10 |
 
 ### 4.5 How tests verify each item
 
 Tests sit beside the code ([prd_m3a3 code home](../../../prd_m3a3.md#code-home)). No test in this
 lane runs Podman, systemd or host `git`, reads `$STATE` or `~/opencode-sandbox`, or contacts the
-network. Each writes only to a temporary directory. Rows are named V1 to V11 so they do not collide
+network. Each writes only to a temporary directory. Rows are named V1 to V15 so they do not collide
 with the prd_n3 traps (T7, T8).
 
 Owners are the lane names of the [PRD index](../../../README.md): **Shared UI contract** (this
@@ -1609,16 +2015,20 @@ planning**; "the lane that takes X" is unreserved work. Change review is Wave 2
 | # | Test | Verifies | Owner |
 |---|---|---|---|
 | V1 | Unit specs at 100% line and branch: `lint.spec.ts`, `bounds.spec.ts`, `bind.spec.ts` (bind only from the last seen revision; trusted AT and keyboard activations re-arm; auto-repeat, script `element.click()`, `dispatchEvent`, a held Enter across a change and Space pressed before and released after the change do not), `release-guard.spec.ts`, `fixtures.spec.ts`, `source.spec.ts` (lowest-input rule, builtin ranking, templates never composed, agent-filled field keeps its source, narrowed subsets) | 4.1, 4.3, F5, F6, F9 | Shared UI contract |
-| V2 | Corpus, validators, parsing, address vectors | [section 2](#25-parsing-one-profile-three-implementations) | Shared UI contract |
+| V2 | Corpus, validators, parsing, address and `HostUrl` vectors; whole-string pattern rows (V15) | [section 2](#25-parsing-one-profile-three-implementations) | Shared UI contract |
 | V3 | Schema lint with negative tests (L1 to L12) | 4.1 | Shared UI contract |
 | V4 | Fixture validation and hostile strings, **including host-label imitations**: "Human gate", "Deterministic host action", a lock glyph, "Tier A", "[Orchestrator -o]", "text withheld", "content too large to review, use the CLI", in workflow names, descriptions, templates, stage names, log lines, evidence and proposed values | 4.1, F3, F7 | Shared UI contract |
 | V5 | **Fixture exclusion.** Primary: the module-graph check fails a release build if any resolved module id is under `src/lib/fixtures/` or is the fixture transport, and also fails on JSON in `static/` carrying the marker (static files bypass the module graph). Fixtures load whole through one loader. Backstop: grep of the build output for the marker and per-file canaries; every fixture frame carries a canary token in a field the design never prints, and the positive control imports one frame by name ([3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release)). The marker constant lives only in `fixtures/` and the check script. A CI diff of the e2e and release builds allows only the `EXPECTED_HOST` constant. A Tauri `build.rs` scan of the exact `frontendDist` must declare `cargo:rerun-if-changed`, or CI builds clean | F9, F10 | the lane that takes the frontend foundation; the lane that takes Tauri packaging |
-| V6 | Release-config selection attempt fails the build; the factory refuses at run time; a release configuration with `EXPECTED_HOST=fixture` fails the build, and the release bundle's `EXPECTED_HOST` is asserted to be `daemon` (loopback SPA build and Tauri `frontendDist`) | F9 | the lane that takes the frontend foundation |
-| V7 | Host command tests: each T7-trap code with zero receipt and consumption; changed target; pins from the live row for `code_review` gates and none for `decision` gates (a frame cannot skip the check); stale tab and replay launch no `safe_run`; `WORKER_UNAVAILABLE`; corrupted-object case; duplicate and conflicting keys; old-generation command; unauthorised principal with a valid command (same code whether or not the record exists); second-restart resume; `.coord_degraded` (F12); idempotency records written only at commit, so refused attempts fill nothing; an approving action on a spooled artifact before and after every page was fetched (`EVIDENCE_NOT_VIEWED`); a stale Tier B tab starts no `safe_run`; every F11 tamper case; digest self-check; secret never stored; hostile corpus through every `line` and `body` keeps frames valid; one entity per write path is not withheld | 4.2, 4.3, F2, F4, F5, F7, F8, F11 | the Tier A host item (unreserved, [prd_m Wave 1](../../../prd_m.md#wave-1-thin-live-slice)) for `oc_controller`; the lane that takes N3 Human Inbox for inbox cases; PRD N workflows & supervision for workflow-engine cases |
+| V6 | Release-config selection attempt fails the build; the factory refuses at run time; a release configuration with `EXPECTED_HOST=fixture` fails the build, and the release bundle's `EXPECTED_HOST` is asserted to be `daemon` (loopback SPA build, Tauri `frontendDist`, and the Tauri crate's own `EXPECTED_HOST`, a `build.rs` assertion in the release profile) | F9 | the lane that takes the frontend foundation |
+| V7 | Host command tests: each T7-trap code with zero receipt and consumption; changed target; pins from the live row for `code_review` gates and none for `decision` gates (a frame cannot skip the check); stale tab and replay launch no `safe_run`; `WORKER_UNAVAILABLE`; corrupted-object case; duplicate and conflicting keys; old-generation command; unauthorised principal with a valid command (same code whether or not the record exists); second-restart resume; `.coord_degraded` (F12); operation rows exist only for commands that passed steps 1 to 4, so refused attempts fill nothing, and a full table refuses before any effect; an approving action on a spooled artifact before and after every page was fetched (`EVIDENCE_NOT_VIEWED`); a stale Tier B tab starts no `safe_run`; every F11 tamper case; digest self-check; secret never stored; hostile corpus through every `line` and `body` keeps frames valid; one entity per write path is not withheld | 4.2, 4.3, F2, F4, F5, F7, F8, F11 | the Tier A host item (unreserved, [prd_m Wave 1](../../../prd_m.md#wave-1-thin-live-slice)) for `oc_controller`; the lane that takes N3 Human Inbox for inbox cases; PRD N workflows & supervision for workflow-engine cases |
 | V8 | Component tests, both engines. **Wave 1** (list, definition, run): hostile and host-imitating strings are inert, only in the untrusted container with the source label; a role-and-name query for each host control finds only the host component; a node's kind marker is unchanged when the authored name equals another kind's label; `Authored` never reaches an accessible name or `document.title` of chrome; no Approve without every must-display field whole; Withheld draws host-voice text with Deny kept. **Wave 2** (change review): the same, plus changed elements differ by shape and label, not colour alone | 4.1, F3, F7 | the lane that takes the workflow views ([prd_n3 §4](../../../prd_n3.md#4-workflow-views-and-change-review)); Dashboard design reviews the specimens |
-| V9 | E2E on built fixtures in both engines: F1 to F6 as scripted scenarios, including a revision bump between press and release on real pointer and keyboard paths, with script `element.click()` and `dispatchEvent` as negative cases (no command); no fixed waits, no forced clicks; evidence pages are requested only when visible, never prefetched, and an SDK-driven view action fetches nothing | client side of F1 to F6 | the lane that takes the frontend foundation |
-| V10 | Packaged-app smoke on the same fixtures, run with the automation profile (the release app refuses the fixture daemon, so the release artifact itself is covered by static checks only); release build exposes no remote-control endpoint | B3, B7 | the lane that takes Tauri packaging |
-| V11 | Contract conformance: one suite over the fixture transport, the loopback transport on the fixture server and the native bridge (mock `invoke` in unit tests, the packaged app with the UDS fixture daemon in e2e), with an injected fault for every 1.9 row; held reply (hold a query reply and a queued event, retire, sign in fresh, release both, assert no repaint); the automation build at the real socket or a real `$STATE` is refused at `bridge.hello`; a command frame via `dashboard_read`, or a decide frame via `dashboard_inbox_resolve`, is refused before the socket; an invalidate during an in-flight read refetches once; `session.retired` with the current `seq` is applied; a forged cursor gets `stream.reset`; queries, stream and heartbeats do not extend a session; an extra field, unknown enum or unknown event kind rejects the whole frame; **a sustained flood while an approval is armed, on native and on loopback, causes no retirement, at most one overflow reset per 5 s window and a bounded refetch, and the approve succeeds**; a refetch with an unchanged revision and digest keeps the arming | 1.4, 1.8, 1.9, F1, F3, F13 | the lane that takes the frontend foundation; PRD M coordination (daemon end); the lane that takes Tauri packaging |
+| V9 | E2E on built fixtures in both engines: F1 to F6 as scripted scenarios, including a revision bump between press and release on real pointer and keyboard paths, with script `element.click()` and `dispatchEvent` as negative cases (no command); no fixed waits, no forced clicks; evidence pages are requested only when visible, never prefetched, and an SDK-driven view action fetches nothing; a held reply from before a same-session reconnect does not restore the Approve control (the component-level view of V14) | client side of F1 to F6 | the lane that takes the frontend foundation |
+| V10 | Release artifact as run: the [3.6](#release-artifact-checks) runtime probe (zero listeners but the named proxy, peers by identity class, reviewed bus names, no driver process, reserved ports refused, no inspector menu, the three hello phases with a valid proof in phase 1, no command), its positive controls and its mutant artifacts (WebDriver on, latch removed, host check removed, `bridge.hello` before the proof check); keeps the automation smoke and the static checks. The peer-class file, the probe code (`apps/dashboard/src-tauri/probe/**`, proposed) and `.github/workflows/pr.yml` are guarded by the CI step of [5](#5-requests-to-other-lanes): a PR that changes the peer-class file together with probe code fails. macOS: unqualified | B3, B7, F20 | the lane that takes Tauri packaging |
+| V11 | Contract conformance: one suite over the fixture transport, the loopback transport on the fixture server and the native bridge (mock `invoke` in unit tests, the automation build with the UDS fixture daemon), with an injected fault for every 1.9 row; held reply (hold a query reply and a queued event, retire, sign in fresh, release both, assert no repaint); the automation build at the real socket or a real `$STATE` is refused before any credential is sent (the Hello row of [1.8](#18-sessions-and-transports)); a command frame via `dashboard_read`, or a decide frame via `dashboard_inbox_resolve`, is refused before the socket; an invalidate during an in-flight read refetches once; `session.retired` with the current `seq` is applied; a forged cursor gets `stream.reset`; queries, stream and heartbeats do not extend a session; an extra field, unknown enum or unknown event kind rejects the whole frame; **a sustained flood while an approval is armed, on native and on loopback, causes no retirement, at most one overflow reset per 5 s window and a bounded refetch, and the approve succeeds**; the approve is disarmed from the reset until a fresh read (issued after it) is published, and then, with an unchanged revision and digest, arming is restored without a new activation; a command response queued behind the flood is delivered and the command resolves without `OUTCOME_UNKNOWN`; the interruption and link cases are V14 | 1.4, 1.8, 1.9, F1, F3, F13 | the lane that takes the frontend foundation; PRD M coordination (daemon end); the lane that takes Tauri packaging |
+| V12 | **Tier A material fields.** (1) `approval-twins.spec.ts` (contract lane) loads the oracle `contract/oracle/approval-material.json`, never the schema, for the paths: it fails unless every oracle material path is in the schema's `x-oc-must-display` and every `x-oc-covered-not-shown` entry is an oracle allowed omission with the same reason (containment: showing more is allowed, hiding more is not). For every oracle path of every kind with a covered body it builds the twin from the base fixture, changing only that path (the last character of an id, digest or object id; one unit of a number; the other value of an enum; one list item added or removed), recomputes the digest with the host function, and asserts the twin validates, differs in that path alone and has a different digest. Each omitted path except `format` gets a twin that validates and digests differently. A `format_version` twin (a value outside the schema's branches, for example 99; 1 is the valid head-only branch) is instead a corpus row: `FRAME_INVALID`. The per-kind anchor twins in fixtures.md name one field of every row of the 1.3 table. `lint.spec.ts` L10 negatives as in 4.1. (2) Component test in both engines (workflow views lane): base and twin render different card text and role-and-name trees at that path and show the changed value whole (a card that shortens an id fails on a last-character twin); omitted-path twins render identical card text; each kind's card registry entry renders exactly the oracle's material paths; the same for the Tier B `code_review` and `decision` views (each has an oracle entry), with a pair that differs only in `expected_commit_sha`, `expected_tree_oid` or `target_addr`. (3) Host test (Tier A host item; Podman and systemd stubs as in AGENTS.md): every field of `dataclasses.fields(Payload)` and of each body is in the oracle as material or omitted, so a new field fails until a reviewer decides; the body covers `kind`. Approve on a `format_version` 1 request, or on a kind with no covered body, is refused (`OP_DISABLED`) and deny on it succeeds. Expiry, once the controller enforces both deadlines: advance wall time past `expires_at_ms` with ticks frozen gives `EXPIRED`; advance ticks past the tick deadline with wall time frozen gives `EXPIRED`; step wall time backward and the request never outlives the earlier deadline; a suspend (ticks frozen, wall time advanced) ends it at `expires_at_ms`. One check per reason: `format` is a schema `const`; `fence`: an `ast` walk over `oc_controller.py` and every shipped adapter matches attribute chains, not bare names (`*.pin.alias_generation`, `*.pin.revision`, `payload.incarnation`, `payload.expires_at`; `payload.revision` is a different field), asserts a fenced chain is read only in the `_live` comparison, in `Payload.digest()` and in whole-record equality, and fails on `getattr`, `vars`, `asdict` or `__dict__` over a `Payload` or `Pin` anywhere except `Payload.digest()`. Its negative case labels `pin.revision` a fence in a scratch oracle and asserts the walk reports that chain, with the containment checks as backstop. No `resolves_to` names a fence, and moving it after display gives the card's own result (`pin.alias_generation`: `STALE`; `incarnation`: the request is unknown, `UNAUTHORIZED`; the tick `expires_at`: `EXPIRED`; Tier B `expected_workflow_seq`: `STEP_SUPERSEDED`, checked by that outcome alone; input-lease `generation`: the lease is released); `viewer`: a decide from another principal is refused; `indirection`: `payload.capability` equals the capability of `payload.reference`, and both are covered. **Guard globs** (guard set; the CI owner step of [5](#5-requests-to-other-lanes)): `apps/dashboard/src/lib/contract/oracle/**`, `apps/dashboard/src/lib/contract/lint.ts`, `apps/dashboard/src/lib/contract/lint.spec.ts`, `apps/dashboard/src/lib/contract/approval-twins.spec.ts`, `apps/dashboard/src/lib/components/approval/**/*.twin.spec.ts`, `tests/test_approval_oracle.py`, `.github/workflows/pr.yml` (the file that runs the guard check) and the anchor twin fixtures `apps/dashboard/src/lib/fixtures/**/approval-twins/**`. A scratch PR that touches both sets must fail CI, and so must one that excludes `approval-twins.spec.ts` in runner config. **Gate 4:** the containment checks and the anchors are what fail on 13e7ba2 (they list `pin`, `capability`, `subject` and the body fields as material where the old list hid them); run old modules in a scratch copy as 4.5 says | 1.3, 4.3, L10, F15 | Shared UI contract for (1); the lane that takes the workflow views for (2); the Tier A host item for (3); the lane that takes N3 Human Inbox for the Tier B cases |
+| V13 | **Operation durability.** Host tests, each asserting the effect count (one `HumanDecisionReceipt`, awakeable consumption, forwarded directive, pending approval, run identity or controller receipt) and the reply. Faults are injected at every row of the 1.3 interruption table for `inbox.resolve` (SQL fault inside the transaction, then process kill), `approval.decide` and `workflow.start`, each followed by a same-key retry and again after a simulated restart, with an in-memory controller and a durable one. (a) Effect landed, row not `applied`: the retry returns the stored result with `replayed: true`, never `APPROVAL_NOT_PENDING`, `STALE_*` or a second approval; a SQL fault between effect and row rolls both back. (b) **Late call:** the controller call passes its deadline, a same-key retry settles "none" and re-arms with the same `op_id`, then the first call lands, also with the call in flight across a daemon restart: one approval, one decision, a replayed result, the late call refused; a same-key re-arm from another session of the principal sets the row's `session` to it. (c) **Clock and lock edges:** a settle and re-arm land in the gap between `not_after` and the first call's return, then the first call `a1` takes the lock and returns: it is `AttemptRefused` (never `Conflict` or `CapacityExceeded`), the re-armed row, its replay record, its run identity and the single approval survive, because every row write is conditional on the current `attempt_id`; a call arriving just before `not_after` applies and settles as a receipt; just after, the caller has been answered `OPERATION_UNSETTLED` and the late result is dropped, the controller refuses the call as `AttemptRefused`, the row settles to `aborted`, and a same-key retry then succeeds; a call that waits on the controller lock for more than 30 s past its tombstone is refused (both checks run under the lock); a `not_after` from another boot id, or more than 30 s ahead, is refused; the tombstone is written before the late call reaches the controller and still refuses it, and lives 30 s from writing; a row before its `not_after` answers `OPERATION_UNSETTLED` and is not settled. (d) **Refusals:** each controller exception (`Denied`, `Conflict`, `InvalidRequest`, `CapacityExceeded`, `Unavailable`) deletes the row, returns its mapped code and leaves no `pending` row. A `decide` that returns a `Status` still `pending` writes no receipt: the row is deleted, the reply is `CONTROLLER_UNAVAILABLE` and a same-key retry runs fresh. (e) **Mutex bound:** with the controller hung, a logout and a session retirement complete within a fixed bound while a cross-store command is between its controller call and its record, and while 16 `pending` rows are settling; a controller read under the mutex gives `CONTROLLER_UNAVAILABLE` after 1 s. **Retirement:** a logout during step 5, then after it returns (within `not_after` plus 50 ms) no decision from that session lands, including a call that passed the fence just before `not_after`, and the row is `applied` or `aborted`. With `target_revision` (any adapter read) delayed past `not_after` plus 50 ms after the first fence check passes, retirement returns, no decision lands and the row settles `aborted`. (f) **Degraded store and breaker.** With `.coord_degraded` set, a Tier A decide gets `STORE_DEGRADED` and no row and no controller call exist. The breaker follows `ping` alone. A failed `ping` opens it, a new cross-store command then gets `CONTROLLER_UNAVAILABLE` with no row written, `inbox.resolve` still works and the client does not apply F12; a successful `ping` closes it; a call that times out, with `ping` answering, leaves its row `pending` and does not open it; with the controller lock held for more than 2 s `ping` still answers, calls end `OPERATION_UNSETTLED`, the breaker stays closed with no open and close flapping, and those failed settles do not count toward parking; a lock held for more than `D_max` reads as unavailable; a row that keeps failing while `ping` succeeds does not hold it open, stops no other row from settling, is `parked` after 5 settles (Health Ribbon count, leaves the 16 `pending` cap, retried every 10 minutes) and `ops clear` settles it only on a receipt or "none"; 16 `parked` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL`. (g) **Settling without a retry:** an unsettled row with no same-key retry is settled within 30 s of the controller answering, a background settle only marks it `aborted` and runs no command; a sweep with the controller down opens the endpoint and that key answers `OPERATION_UNSETTLED`. (h) **Receipts:** a failed `forget` is retried by the settler, also after a restart, and its `applied` row is not deleted at 10 minutes while `forgotten = false`; a durable controller with 256 leaked receipts recovers by the start reconcile and by `forget`, with no age drop; a durable controller after a 15-minute daemon outage following the effect, then a same-key retry, gives one approval and a replayed result; a repeat of an `op_id` with another request, or by another principal, is a definite refusal and never returns the first receipt; a `decide` that returns `EXPIRED` or `STALE` and then crashes replays that `Status`. (i) **Caps and expiry:** 16 `pending` rows refuse a new cross-store command with `IDEMPOTENCY_TABLE_FULL` (the client shows a definite refusal, no retry) but not `inbox.resolve`; the 257th live row is refused before any effect; a retry of an existing row is answered with the table full; an expired reused key for `workflow.start` gets a new `op_id` and `run_id`; another body on the same key is `IDEMPOTENCY_CONFLICT` in each state; `result` at its maximum size fits. Client side, on the fixture transport: a retry after an ambiguous attempt that gets `STORE_DEGRADED` ends `OUTCOME_UNKNOWN`; `.unsettled` and `CONTROLLER_UNAVAILABLE` are retried with the same key and `retry_after_ms`, a replayed success is shown once, and after `OUTCOME_UNKNOWN` the control stays disabled until a re-read and a fresh activation. **Fails on the previous design** (row after the effect, no fence, call under the mutex, age-based receipt drop, checks on arrival): (a) returns `APPROVAL_NOT_PENDING` or a second approval, (b) yields two approvals, (c) lets a lock-delayed call apply, (e) times out or lets a decision land after logout, (h) yields a false "none". Host cases run through the `tests/security.sh` stubs with a scratch `HOME` ([gate 4](#45-how-tests-verify-each-item)) | 1.3, 1.9, F4, F16, F17 | the Tier A host item (`oc_controller` receipt, `ping`); PRD M coordination (table, settler, breaker, sweep, retirement wait, `ops clear`); the lane that takes N3 Human Inbox (`inbox.resolve`); PRD N workflows & supervision (`workflow.start` rows); the lane that takes the frontend foundation (client side) |
+| V14 | Partial writes and link-bound reads, in the conformance suite, with a fault that cuts a frame at a chosen byte and a fault that holds a reply. **Cuts, each on its own run and each with an armed approval:** native: after 1, 2 and 3 bytes of the 4-byte prefix, after the prefix, mid-body, one byte short of the body, and exactly at the frame boundary (the control: the next frame is a reset and it is applied); both directions (daemon to Rust, Rust to daemon). Loopback: mid-line, one byte before the `\n` (complete JSON, unterminated), and exactly after the `\n`. Assert: no reset or any other frame is written after a cut; the reader never parses or applies the partial frame (a cut body that is valid JSON, such as a complete object missing its `\n`, is not applied); native retires the session (`open()` is needed, no pending command is applied from the partial frame, a cut request does not execute); loopback closes the response, bumps `link`, resumes from the cursor of the last whole line and never adopts the cut frame's cursor; a reset that is itself cut follows the same rule; a response and an event are never interleaved on one connection. **Command cut:** native, the connection closes after a command frame was fully written and before its reply: the client shows `OUTCOME_UNKNOWN`, and after the refetch the effect count is 1. A retry sent after the cut gets `HOST_UNAVAILABLE`, `SESSION_RETIRED` or `STORE_DEGRADED`, and the client still shows `OUTCOME_UNKNOWN`. **Link cases (loopback stream drop; native `Channel` close with the connection intact; `stream.reset`, where Approve is asserted disabled for the whole window between the reset and the fresh reply):** arm a bound view, bump the link (or reset), hold the pre-event query reply, change the host revision, then release the held reply: no repaint, Approve and Resolve stay disabled; a second `query()` for the same key after the event issues a new request and does not join the held one (count requests on the fixture, including for the reset case); the held reply with the same revision and digest as the fresh state still does not arm; the fresh reply restores arming without a new activation and the dwell is kept, and a changed revision needs the 4.3 re-arm; the same with a transport that ignores abort. A post-event reply that is behind `pending_seq` does not arm while its extra fetch is in flight, and does not arm if that fetch fails. After a bump with no invalidate (resume answered `resumed: true`), a fresh request is issued and the view re-arms. A command response queued behind a flood is delivered (no `OUTCOME_UNKNOWN`). Harnesses: the cut-frame faults live in the fixture daemon and fixture server; for the real daemon reader (PRD M) a raw-socket peer in the daemon's own tests writes a cut request and closes, and the assertion is no execution; for the Rust writer a unit test with a mock stream that accepts N bytes and then errors asserts close and no reset, so no fault code ships in a release. **Hello (Rust unit or integration tests in the Tauri crate, each against a recording fake listener on a socket in a temporary directory, with a test credential):** a symlinked socket; a group- or world-writable socket; a group- or world-writable socket directory; a wrong `SO_PEERCRED` uid (a stub peer-credential source); a path outside host-trusted state; a `host: "fixture"` reply; a bad proof; a missing proof. Each is refused and the listener records zero bytes of credential; a bad or missing proof is `HOST_UNAVAILABLE`, is not latched and retries after 250 ms, doubling to 8 s. The valid-proof case is the only one in which the credential is sent, once, after the proof is checked. The release artifact against the fixture daemon at run time is V10, not repeated here. Each case fails on the previous design (generation-only fence, reset after a partial frame) | 1.7, 1.8, 1.9, 1.10, F13, F18, F19 | the lane that takes the frontend foundation (client, fixture transport, HTTP fixture server); the lane that takes Tauri packaging (Rust bridge, UDS fixture daemon); PRD M coordination (daemon writer) |
+| V15 | Whole-string `pattern`: the `pattern.<def>.<case>` rows and the mutant table of [2.5](#25-parsing-one-profile-three-implementations) in Python, Ajv (V8 and WebKit), Rust B or C, and the oracle with `verdicts.json` equal; the oracle, generator and loader tests of 2.2 and 2.3; lint negatives: a property name ending in LF fails L5 and a `HostCode` value ending in LF fails L3, and a `$ref` with no fragment fails L8 | 2.2, 2.3, 2.5 | Shared UI contract (TypeScript, corpus, generator); host owners (Python loader, validator and oracle job); Tauri packaging (Rust runner) |
 
 **Gate 4
 ([AGENTS.md](../../../../../AGENTS.md#gates-before-a-commit-and-before-asking-for-review)).** Every
@@ -1661,7 +2071,9 @@ lane that takes X" is unreserved.
   [1.8](#fixture-transport-and-servers-requirements-on-the-foundation-lane) requirements
   (canary-only substitution, negative and fault frames byte for byte); the client of
   [1.7](#17-client-shape-for-the-foundation-lane) and [1.10](#110-pseudocode) including bounded
-  refetch after a reset and arming that survives an unchanged re-read; one decode function
+  refetch after a reset, a `(generation, link)` fence with fetch tickets so a reply from before a
+  reconnect is dropped, and arming that survives only a fresh, unchanged re-read; fixture faults
+  that cut a frame at a chosen byte and hold a reply across a reconnect; one decode function
   ([2.5](#25-parsing-one-profile-three-implementations)); the evidence pager that fetches only
   visible pages and is `data-agent-hidden`; `contract/arming.ts` shared with the UI SDK modal;
   Playwright and Storybook pinned to `America/Chicago`; `fixtures/auth-file.schema.json`.
@@ -1670,12 +2082,13 @@ lane that takes X" is unreserved.
 - The decision mutex, its lock order and session and generation ownership for both transports
   ([1.3](#13-commands-writes), [1.8](#18-sessions-and-transports)); one monotonic sequence and a
   per-topic last-changed map ([1.2](#12-reads-queries), [1.4](#14-events-one-live-stream)); the
-  error-code mapping ([1.6](#16-error-codes)); the page-fetch ledger behind `EVIDENCE_NOT_VIEWED`,
-  keyed `(session, item_id, blob_sha256, page)`; idempotency records written only at commit.
-- Backpressure on both transports: drop queued frames and send `stream.reset {overflow}`, never
-  retire; at most one overflow reset per session per 5 s; a per-source emission cap on thread output
-  (coalesce, then invalidate; sandbox output is still stored); Tier A and Tier B invalidates on
-  their own lane ([1.4](#14-events-one-live-stream)).
+  error-code mapping ([1.6](#16-error-codes)); the page-fetch ledger behind `EVIDENCE_NOT_VIEWED`;
+  the daemon side of the [operation record](#operation-record) (DP-49: `dashboard_ops`, the
+  `pending` protocol, settler, breaker, parking and `ops clear`, retirement wait, start sweep, and
+  `STORE_DEGRADED` before any row while `.coord_degraded` is set); the approve refusal of F15.
+- Backpressure on both transports as DP-16 and DP-51 say: never retire between frames, close and
+  never reset inside one; the per-source emission cap; Tier A and Tier B invalidates on their own
+  lane ([1.4](#14-events-one-live-stream), [1.8](#18-sessions-and-transports)).
 - Loopback: the contract routes, a `touch=False` variant in `oc_ui_auth`, the stream cap, an 8 KiB
   request limit in the web-host; the daemon end of the UDS bridge; host serialisation with
   `ensure_ascii=False`.
@@ -1687,6 +2100,9 @@ lane that takes X" is unreserved.
   constant in `oc_address.py` with a test against the policy file, the outbound self-check, and a
   host fault plus Health Ribbon count for a withheld field
   ([2.4](#24-what-validation-is-and-is-not), [4.1](#41-field-provenance)).
+- Python validator and loader: whole-string `pattern` by set membership; the `jsonschema` oracle job
+  built with a `fullmatch` `pattern` keyword and driven only through the extended class
+  ([2.3](#23-one-validator-per-language)); no verdict from `re.match` or `re.search` with `$`.
 
 **Launcher and install** (the lane that takes launcher changes; PRD M coordination until reserved):
 `trusted_dir CONTRACT_DIR "$STATE/contract"`, a `validate_host_state` entry, install by copying
@@ -1696,26 +2112,48 @@ walked physical `$STATE` to the daemon
 
 **`oc_controller` and approvals** (the Tier A host item, unreserved;
 [prd_m Wave 1](../../../prd_m.md#wave-1-thin-live-slice)), **needs host sign-off**:
-- Add a kind-specific bound body to `Payload`, with a `format_version` bump, hashed by the same
-  `Payload.digest()`, for `workflow_run_lease` (`run_id`, `workflow_plan_digest`,
-  `grant_generation`, caps, expiry) and `workflow_resume_batch` (`daemon_incarnation` and the
-  per-run list). The current `Payload` does not cover these, so the cards display exactly that body
-  once it exists and are unsupported until then ([2.4](#24-what-validation-is-and-is-not)).
+- The `Payload` and expiry change of [1.3](#13-commands-writes) (DP-47): `kind`, a covered
+  wall-clock `expires_at_ms` and a kind-specific body (`body_digest` recommended) with a
+  `format_version` bump; expiry at the earlier of `expires_at_ms` and the tick deadline in `_live`,
+  `decide` and `invoke`, one `(ticks, ms)` clock read, `CLOCK_BOOTTIME` ticks. First
+  `workflow_run_lease` and `workflow_resume_batch`, then the other kinds of the 1.3 table. Until
+  then the cards are unsupported ([2.4](#24-what-validation-is-and-is-not)).
 - `decide` results as the controller `Status` plus `receipt_id` and `invalidates[]`; the single
   `InvalidRequest` split into `STALE_APPROVAL_REVISION` and `DIGEST_MISMATCH`
   ([1.3](#13-commands-writes)); the `workflow_resume_batch` card (at most 16 active runs, held-apart
   runs, `STORE_DEGRADED`, `CARD_SUPERSEDED`) and the `workflow_run_lease` approval that
   `command.workflow.start` creates.
-- `Payload.digest()` otherwise unchanged; one host function per digest kind with test vectors; the
-  covered fields for L10 with the `x-oc-covered-not-shown` reason for each; synthetic `Payload`
-  records for the fixtures.
+- The controller side of the [operation record](#operation-record), as DP-50 and the operation
+  record state it: `decide` and the host-created lease proposal take `(op_id, attempt_id,
+  not_after)` and fence-check first under the lock that applies the change, and again, with one
+  clock read, after every adapter read (`target_revision` included) and just before any state
+  change, `EXPIRED` and `STALE` included; one receipt per `op_id`, written atomically with and as
+  durably as that change, and none for a returned `Status` that is still `pending`; `receipt_for` (a
+  tombstone for "none"), `forget`, the start-sweep reconcile and a lock-free `ping`. A repeated
+  `op_id` returns its receipt only for the same request and principal, and only the daemon principal
+  passes an `op_id` or calls `receipt_for`, `forget` and the reconcile. `receipt_id` in the `decide`
+  result is that receipt's id. Until this exists the two Tier A commands stay out of `enabled_ops`.
+  prd_m already needs controller state to survive a restart, so the receipt rule is not optional.
+- `Payload.digest()` otherwise unchanged; one host function per digest kind with test vectors.
+  Co-own `contract/oracle/approval-material.json` with the security reviewer: for every `Payload`
+  and body field, state whether the card shows it or which closed omission reason applies, and carry
+  the host test per reason (V12(3)). Synthetic `Payload` records for the fixtures.
+- *Wave 1 critical path:* the run-lease approval waits for this item and the workflow engine's lease
+  expiry (DP-47). Question 12 asks Delivery planning to accept the order and confirm co-owners.
 
 **PRD N workflows & supervision and the lane that takes N3 Human Inbox**:
 - `gate_kind`, the host-minted `action_id` and closed action `kind` (at most one decisive action per
   kind), `evidence_artifact` with a host-sniffed `media_type` and the 256 KiB bound, the
   `content_too_large` kind for host gates, and pins from the live row ([1.3](#13-commands-writes),
   [4.3](#43-command-binding-to-what-the-operator-saw)); verify pinned object ids in a
-  host-controlled store before acting.
+  host-controlled store before acting; the inbox view of 1.3 *Bound views*, shown whole and echoed
+  only as the T7 tuple. Confirm the resume card's added per-run fields (question 21).
+- `inbox.resolve` inserts the `dashboard_ops` row in the same registry transaction as the awakeable
+  consumption, the `HumanDecisionReceipt`, the pinned bindings and the forwarded directive.
+  `command.workflow.start` writes any registry row it creates before approval (a run identity,
+  `run_id` derived from the row's random `op_id`; `lease_request_id` once the proposal exists) in
+  the same transaction as the `pending` row and as the `applied` commit, and deletes it with the row
+  on a definite refusal or a settle of none.
 - Record the write path (origin) for `workflow_step_log` and `-o`-authored revisions; sanitise at
   intake for `inbox_post` and surfaces ([4.1](#41-field-provenance)).
 - **(decision needed)** Whether any `-o` path may raise a lane-pausing `captain_hold` gate. prd_n3
@@ -1731,17 +2169,51 @@ walked physical `$STATE` to the daemon
 **Tauri** ([prd_m3b](../../../prd_m3b.md); the lane that takes Tauri packaging):
 - One Tauri command per privileged op, each accepting only its own op, and `dashboard_read`
   accepting `query.*` only. The Rust end of the UDS bridge: strict parse and re-serialisation,
-  `runtime_id`, `kind` on every frame, `bridge.hello` outside the contract, overflow answered by
-  `stream.reset`, retire on connection close and main-frame load start
-  ([1.8](#18-sessions-and-transports)).
+  `runtime_id`, `kind` on every frame, `bridge.hello_begin` and `bridge.hello` outside the contract,
+  overflow answered by `stream.reset` at a frame boundary, a mid-frame write or read stop closing
+  the connection, one whole frame per `Channel` message, retire on connection close and main-frame
+  load start ([1.8](#18-sessions-and-transports)).
 - The automation profile (no credential code, no WebDriver in release) and the UDS fixture daemon on
   a private socket.
 - `include_bytes!` for the schema with a `build.rs` digest check, and a `build.rs` scan of the exact
-  `frontendDist` that declares `cargo:rerun-if-changed`
-  ([2.6](#26-where-the-host-gets-the-schema-and-the-trust-boundary),
-  [4.5](#45-how-tests-verify-each-item) V5); the packaged-app smoke test (V10); Rust scope A, B or C
+  `frontendDist` that declares `cargo:rerun-if-changed` (V5); the packaged-app smoke test and the
+  Linux runtime probe of [3.6](#release-artifact-checks) (V10), with no socket or credential
+  override in release; the `bridge.hello_begin` host check and latch (DP-54); Rust scope A, B or C
   and, for B or C, `jsonschema =0.63.2` with Rust at least 1.85
   ([2.3](#23-one-validator-per-language)).
+- A macOS release check (no `get-task-allow` entitlement, no `isInspectable` setting, a listing of
+  remote inspection targets through the WebKit inspector service) before any macOS artifact ships.
+
+**CI owner** (the PR-check workflow; this lane edits no shared file):
+- A step that fails when one PR's diff touches both the **guard set** of the Tier A oracle (the
+  globs in V12, which include `.github/workflows/pr.yml` so a subject PR cannot weaken the step) and
+  the **subject set** (`apps/dashboard/src/lib/contract/schema/**` and
+  `apps/dashboard/src/lib/components/approval/registry.ts`). Its message gives the landing order of
+  [1.3](#13-commands-writes). A `CODEOWNERS` entry can follow once real accounts exist; nothing
+  relies on it. Owning lanes may rename the `components/approval/` globs and the host test inside
+  those directories, updating the step.
+- The guard job runs the guard specs by explicit path (`vitest run <guard spec paths>`, the host
+  test by module name), fails if any named spec reports zero tests, and does not read test include
+  patterns from shared config (the vite and vitest config files and `package.json` scripts).
+- A step that fails when one PR changes the release probe's peer-class file
+  (`apps/dashboard/src-tauri/probe/peer-classes.json`, a proposed name) together with probe code
+  (`apps/dashboard/src-tauri/probe/**`) or `.github/workflows/pr.yml`; the user reviews a PR that
+  changes the peer-class file alone ([3.6](#release-artifact-checks)).
+
+**PRD N, PRD M1 (paid fallback grant) and the calibration owner:**
+- The wall-clock expiry a card shows is the deadline your enforcer ends the grant at (workflow
+  engine, spend reservation path, calibration path), tested with the same two clocks as the
+  controller (wall time forward and backward, a suspend), or the kind stays unsupported.
+
+**PRD L and PRD M3:**
+- If `body_digest` is chosen, pass it into `propose` and change the approve path
+  (`operator_approve_config_proposal`) so it no longer depends on an operator-echoed
+  `proposal.digest`.
+- Confirm the `sandbox_launch_plan` card's fields, including the sandbox `addr` (an assumption), and
+  add display parameters to the closed `security_delta` codes (`remote_write_granted` and
+  `mcp_tool_surface_widened`: server name and canonical endpoint URL, a `HostUrl` that the grant
+  binds in that form; `service_image_changed`: image digest; a `raw-container-mount` route: route
+  and mode).
 
 **Dashboard design**: sign off on the changed screenshots (H06 and H07 name cells, `hi-2` options as
 ordinal plus authored text), DP-36; add the `[Workflow: <workflow_id>]` badge to the supplement;
@@ -1779,11 +2251,13 @@ Each question names who should answer it, with a recommendation where the walkth
     options)? ([3.1](#31-sources-and-merge-rules))
 11. **PRD N.** Operator-launched runs: direct lease mint or a Tier A approval? Which autonomy value
     does the pipeline use? Does `launch_sandbox` need a companion effect for the `safe_run`
-    verification? Is a lane-pausing `captain_hold` from `-o` allowed at all? prd_n3 §1 says `-o`
-    posts are advisory (`lane_paused = 0`), so the fixtures treat design `hi-2` as an advisory until
-    you decide. ([3.4](#34-new-synthetic-scenarios-world-crew-origin-m36-new))
+    verification? May `-o` raise a lane-pausing `captain_hold` (section 5 has the consequence)?
+    ([3.4](#34-new-synthetic-scenarios-world-crew-origin-m36-new))
 12. **PRD N, Delivery planning.** Are the 13 Wave 1 scenarios (`pl-decision-open` included) and the
-    seven-scenario restart set too many for the first slice? Each covers a prd_n1 rule.
+    seven-scenario restart set too many for the first slice? Each covers a prd_n1 rule. Wave 1 also
+    waits for the Tier A host item (two-clock expiry, `kind` and the covered body) and for PRD N's
+    workflow engine to enforce the lease's `expires_at_ms`; is that order acceptable to Delivery
+    planning, and who co-owns the oracle?
 13. **Tauri owners.** Does the pinned Tauri compress embedded assets? The marker grep must scan the
     decompressed assets if so. ([3.6](#36-how-tests-use-fixtures-and-keeping-them-out-of-a-release))
 14. **PRD N.** Who records the write path for `workflow_step_log` and `-o`-authored revisions?
@@ -1793,19 +2267,55 @@ Each question names who should answer it, with a recommendation where the walkth
 16. **Security, Dashboard design.** Is a Health Ribbon count enough for a withheld field?
     Recommendation: yes. The field shows "text withheld" in place, and a Tier B notice would let a
     sandbox generate operator noise ([4.1](#41-field-provenance)).
-17. **Host owners, security.** Are the step 2 revision pre-compare, the commit-time idempotency
-    records (10 minutes, 256 keys) and the 16 active-run maximum acceptable? Are the 5 s
-    overflow-reset budget and the 20 frames per second per-thread emission cap acceptable?
-    ([1.3](#13-commands-writes))
+17. **Host owners, security.** Are the step 2 revision pre-compare, the durable operation table (10
+    minutes after settling; 256 `applied` or `aborted`, 16 `pending` and 16 `parked` rows per
+    principal) and the 16 active-run maximum acceptable? Are the 5 s overflow-reset budget and the
+    20 frames per second per-thread emission cap acceptable? ([1.3](#13-commands-writes))
 18. **Host owners.** Is the cost of the outbound self-check on a 256 KiB frame acceptable? It is
     unmeasured (a 0.5 day probe). ([2.4](#24-what-validation-is-and-is-not))
-19. **oc_controller owner (Tier A host item).** Will `Payload` gain a kind-specific bound body, with
-    a `format_version` bump, for the lease and resume cards? Until it does, those two kinds are
-    unsupported ([2.4](#24-what-validation-is-and-is-not)).
+19. **oc_controller owner (Tier A host item).** Will you make the DP-47 `Payload` and expiry change
+    (body by `body_digest`, recommended, or inline; [1.3](#13-commands-writes)) and carry the oracle
+    host tests of V12(3)? Until then a kind with no covered body is unsupported.
+20. **Security, design owner.** Is option A of 1.3 (every material Tier A field visible in the open
+    card) acceptable, or should the kind-specific fields sit in a details region (option B)?
+    ([1.3](#13-commands-writes))
+21. **PRD N owners.** Do you accept the resume card's added `target_scope`,
+    `allowed_orchestrator_signals` and lease expiry per run? ([1.3](#13-commands-writes))
+22. **PRD L, PRD M3.** Will the `security_delta` codes carry display parameters?
+    ([1.3](#13-commands-writes))
+23. **PRD M coordination, `oc_controller` owner.** Will the registry database hold `dashboard_ops`,
+    and will `oc_controller` provide the DP-50 API (`op_id`, `attempt_id`, boot-clock `not_after`,
+    durable receipts, `receipt_for` with a tombstone, `forget`, `ping`)? If it owns idempotency
+    itself, option B of [1.3](#operation-record) needs the same inputs and a bounded table; with
+    neither, the Tier A commands stay disabled.
+24. **Tauri owners, host owners, security.** Is retiring the session (and any armed approval) when a
+    native write stalls inside a frame acceptable? ([1.8](#18-sessions-and-transports))
+25. **Tauri owners, host owners, security.** Do both ends hold one high-entropy credential, so the
+    daemon can prove itself at `bridge.hello_begin` by the HMAC? If the daemon holds only a
+    verifier, a release app has only the endpoint checks. ([1.8](#18-sessions-and-transports))
+26. **Tauri owners.** Where do the inspector and WebDriver switches live for the pinned Tauri and
+    WebKitGTK? Does the release artifact read any at run time, including an automation variable in
+    `tauri-runtime-wry` (recalled, unchecked; a hit contradicts prd_m3b's "no runtime flag")? Which
+    key reloads? ([3.6](#release-artifact-checks))
+27. **Tauri owners.** How does the release app discover the daemon socket and credential, with no
+    override? ([3.6](#release-artifact-checks))
+28. **Tauri owners.** Does the pinned WebKitGTK enable the bubblewrap sandbox (so an
+    `xdg-dbus-proxy` listener exists)? ([3.6](#release-artifact-checks))
+29. **Tauri owners, security.** Latch (A, recommended) or retry (B) on a `fixture` reply at
+    `bridge.hello_begin`? Retry gives the probe no bound; phases 2 and 3 of V10 need question 25.
+    ([1.8](#18-sessions-and-transports))
+30. **Tauri owners.** macOS: which check replaces the socket census for the WKWebView inspector?
+    ([3.6](#release-artifact-checks))
 
 ## 7. Review record
 
 Four section-level adversarial reviews (sections 1 and 4 twice) and one integrated review; every
 finding is addressed in this revision (review files are in the coordination directory). **Pending:**
-external security review, general review, reciprocal review by PRD M coordination, reciprocal review
-by PRD N workflows & supervision.
+external security and general re-review of the commit that follows round 1 (round 1 requested
+changes), reciprocal review by PRD M coordination, reciprocal review by PRD N workflows &
+supervision.
+
+Round 1 external review of 13e7ba2: six P2 findings (Tier A grant display, durable command
+idempotency, partial-write stream close, link-bound reads, whole-string patterns, runtime test of
+the Tauri release artifact), fixed in the following commit; each fix had its own adversarial review
+to closure, then an integrated security and general review.
