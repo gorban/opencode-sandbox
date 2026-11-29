@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-from capture_runnable_elf import capture_static_bundle
+from capture_runnable_elf import StaticCapture, capture_static_bundle
 import projection_manifest as projection
 import runnable_elf as elf
 
@@ -40,10 +40,11 @@ def synthetic_raw():
 
 class ImageTests(unittest.TestCase):
     def test_exact_image_pin_and_repeat(self):
-        projection.verify_image(_IMAGE, replace(_IMAGE), synthetic_raw(), synthetic_raw())
+        measured: projection.ImageManifest = replace(_IMAGE)
+        projection.verify_image(_IMAGE, measured, synthetic_raw(), synthetic_raw())
 
     def test_wrong_full_disk_bytes_and_repeat_refused(self):
-        measured = replace(_IMAGE)
+        measured: projection.ImageManifest = replace(_IMAGE)
         raw = synthetic_raw()
         for offset in (0, _BLOCK, 3 * _BLOCK, 4 * _BLOCK):
             modified = bytearray(raw)
@@ -76,8 +77,10 @@ class ReadbackTests(unittest.TestCase):
     def compare_layout(self, data_blocks, hash_blocks):
         geometry = replace(_GEOMETRY, data_blocks=data_blocks, hash_start=1 + data_blocks,
                            hash_blocks=hash_blocks, raw_blocks=2 + data_blocks + hash_blocks)
-        expected = replace(_IMAGE, geometry=geometry)
-        observed = replace(_READBACK, geometry=geometry, verified_bytes=data_blocks * _BLOCK)
+        expected: projection.ImageManifest = replace(_IMAGE, geometry=geometry)
+        observed: projection.ReadbackFacts = replace(
+            _READBACK, geometry=geometry, verified_bytes=data_blocks * _BLOCK,
+        )
         projection.verify_readback(expected, observed)
 
     def test_hash_region_includes_every_merkle_level(self):
@@ -114,7 +117,7 @@ class ReadbackTests(unittest.TestCase):
             {"optional_args": ("use_fec_from_device",)},
             {"optional_args": []},
         ):
-            measured = replace(_READBACK, geometry=replace(_GEOMETRY, **changed))
+            measured: projection.ReadbackFacts = replace(_READBACK, geometry=replace(_GEOMETRY, **changed))
             with self.subTest(changed=changed), self.assertRaises(elf.Refused):
                 projection.verify_readback(_IMAGE, measured)
 
@@ -124,8 +127,8 @@ class ReadbackTests(unittest.TestCase):
             {"hash_blocks": 257}, {"hash_start": 2}, {"raw_blocks": 3},
         ):
             impossible = replace(_GEOMETRY, **changed)
-            expected = replace(_IMAGE, geometry=impossible)
-            measured = replace(_READBACK, geometry=impossible)
+            expected: projection.ImageManifest = replace(_IMAGE, geometry=impossible)
+            measured: projection.ReadbackFacts = replace(_READBACK, geometry=impossible)
             with self.subTest(changed=changed), self.assertRaises(elf.Refused):
                 projection.verify_readback(expected, measured)
 
@@ -140,7 +143,7 @@ class ReadbackTests(unittest.TestCase):
             {"mount_flags": True},
             *({"mount_flags": _READBACK.mount_flags ^ missing} for missing in (1, 2, 4, 8)),
         ):
-            measured = replace(_READBACK, **changed)
+            measured: projection.ReadbackFacts = replace(_READBACK, **changed)
             with self.subTest(changed=changed), self.assertRaises(elf.Refused):
                 projection.verify_readback(_IMAGE, measured)
 
@@ -182,7 +185,7 @@ class CaptureTests(unittest.TestCase):
             replace(member, dependencies=()),
             replace(member, interpreter="bin/other"),
         ):
-            capture = replace(self.capture, members=(mutated, *rest))
+            capture: StaticCapture = replace(self.capture, members=(mutated, *rest))
             with self.assertRaises(elf.Refused):
                 projection.verify_capture(capture, _MANIFEST)
 
@@ -196,7 +199,7 @@ class CaptureTests(unittest.TestCase):
             ("interpreter", Text(member.interpreter)),
         ):
             mutated = replace(member, **{field: value})
-            capture = replace(self.capture, members=(mutated, *rest))
+            capture: StaticCapture = replace(self.capture, members=(mutated, *rest))
             with self.subTest(field=field), self.assertRaises(elf.Refused):
                 projection.verify_capture(capture, _MANIFEST)
 
