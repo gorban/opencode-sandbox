@@ -98,10 +98,11 @@ class SourceProjectionTests(unittest.TestCase):
 
     def test_projection_refuses_bad_archive_pin_and_symlink(self):
         data = self._archive(linked=True)
+        archive_digest = hashlib.sha256(data).hexdigest()
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             project(data, "0" * 64)
         with self.assertRaisesRegex(ValueError, "archive member"):
-            project(data, hashlib.sha256(data).hexdigest())
+            project(data, archive_digest)
 
 
 class GuestLaunchTests(unittest.TestCase):
@@ -234,8 +235,9 @@ class GuestLaunchTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()) as progress,
         ):
             case = Path(tmp)
+            terminal = RecordedTerminal(self)
             with self.assertRaises(PromptReady):
-                guest._drive(RecordedTerminal(self), mode="full", selected="google/personal",
+                guest._drive(terminal, mode="full", selected="google/personal",
                              fixture=sys.modules["google_picker_fixture"], case=case, podman=None,
                              host_output=None, sentinel=None, sandbox=None, config_digest="fixture")
             self.assertEqual((case / "picker-search.txt").read_text(), filtered)
@@ -571,8 +573,10 @@ class GuestLaunchTests(unittest.TestCase):
 
     def test_containment_refuses_an_absent_host_sentinel(self):
         podman = Mock()
+        sentinel = Path("/absent")
+        sandbox = Path("/sandbox")
         with self.assertRaisesRegex(RuntimeError, "host-only credential sentinel"):
-            _verify_containment(podman, Path("/absent"), Path("/sandbox"), lambda *_: b"")
+            _verify_containment(podman, sentinel, sandbox, lambda *_: b"")
         podman.assert_not_called()
 
 
@@ -816,11 +820,13 @@ class GooglePickerFixtureTests(unittest.TestCase):
                     self.assertEqual(list(self.root.glob("*.json")), [])
 
     def test_confirmation_refuses_mismatched_plan_or_config_snapshot(self):
+        incorrect_plan = self._plan("google--personal")
         with self.assertRaisesRegex(ValueError, "plan or config changed"):
-            self.approval.confirm(self._plan("google--personal"))
+            self.approval.confirm(incorrect_plan)
         self.current_snapshot = self._snapshot("google/personal")
+        initial_plan = self._plan()
         with self.assertRaisesRegex(ValueError, "plan or config changed"):
-            self.approval.confirm(self._plan())
+            self.approval.confirm(initial_plan)
         self.assertFalse(self.approval.permits(self.selected, MODEL, self.snapshot[1]))
 
     def test_plan_resolver_uses_canonical_home_and_refuses_a_drifted_grant(self):
