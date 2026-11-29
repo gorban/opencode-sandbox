@@ -1,6 +1,6 @@
 # PRD N Wave 1 Gate 1 Walkthrough: Minimal Crew Pipeline Kernel, Human Inbox Resolve & Option A Restart
 
-**Base:** `origin/main` at `bdaa26e020` + N0 reciprocal review commit `7b2ea66` (`agy/prd-n-wave0-gate1`).
+**Base:** `origin/main` at `bdaa26e020` + N0 reciprocal review commit `7b2ea66` (`agy/prd-n-wave0-gate1`, PR #116).
 **PRD Anchors:** [prd_n.md](../../prd_n.md), [prd_n1.md](../../prd_n1.md), [prd_n2.md](../../prd_n2.md), [prd_n3.md](../../prd_n3.md), [prd_k.md](../../prd_k.md#later-runtime-layout), [prd_m.md](../../prd_m.md#delivery-order), [prd_m3.md](../../prd_m3.md#concrete-gaps-and-checkboxes).
 **Gate 1 Review Scope:** Pre-implementation pseudocode walkthrough and explicit Wave 1 schema-delta review covering the four Wave 1 backend deliverables:
 1. [Section 1: Minimal Statechart Kernel, Closed Wave 1 Schema Delta, Run Lease Interface & Event-Sourced Engine with Awakeables](#section-1-minimal-statechart-kernel-closed-wave-1-schema-delta-run-lease-interface--event-sourced-engine-with-awakeables)
@@ -10,24 +10,25 @@
 
 > [!IMPORTANT]
 > **Gate 1 External Review Status & Maintainer Decisions (Recorded 2026-11-28):**
-> - **External Gate 1 security & PR-style review:** **CLEARED** at `beaae65` (`WAVE1_GATE1_WALKTHROUGH.md` r2). Codex reciprocal review remains pending before coding.
+> - **External Gate 1 security & PR-style review:** **CLEARED** at `beaae65` and carried forward to `27599d9`; this `r4` revision addresses all 4 Codex reciprocal review P2 findings (PR #115 `oc.dashboard@1` wire reconciliation, host-side `EvidenceCoverageLedger`, non-dispatchable `admitted_staging` 3-phase Flow A, and post-lock trusted clock evaluation).
 > 1. **Production module home (`prd_k.md#later-runtime-layout`, Section 4.5) — DECIDED (Option B):** Root package **`oc_workflow/`** (registered in `tools/ci/run.py`), relocating cleanly into `src/oc_sandbox/` once `prd_k` qualifies the layout move.
 > 2. **Owner of the Tier-A host side in `oc_controller.py` (`prd_m.md:289-290`) — DECIDED (Option B, Maintainer Exception):** PRD N leaves `oc_controller.py` untouched during the `oc_workflow/` PRs (implementing against `WorkflowLeasePort` and `WorkflowResumeBatchCard`), and is explicitly authorized to implement the `WorkflowRunLease` and batched-resume adapter in `oc_controller.py` in a separate, focused follow-up PR (`oc-sandbox` and `oc-bridge.py` remain untouched).
 > 3. **Metered `observe_only` restart behavior (Section 4.5 / `prd_n1.md` Option A) — DECIDED (Option B, Wave 2+):** By principle of least surprise, when Wave 2+ enables metered `observe_only` supervision / optional auto-resume, metered `observe_only` runs auto-resume on restart within remaining spend caps and unexpired `lease_expires_at` (after `.coord_degraded` clears and subject to Wave 2 Gate 1 review), and enabling it **MUST warn the operator** that restart can resume long-running LLM calls incurring cost. Because Wave 1 rejects all spend caps `> 0` and `[supervision.*]` at compile time, Wave 1 runtime auto-resume remains strictly `$0`-spend `OBSERVE_ONLY_ALLOWED_EFFECTS`.
 
 ## Cross-Section Canonical Contract Summary
 
-All four sections bind to one unified storage, authority, and spool contract:
+All four sections bind to one unified storage, authority, wire, and spool contract:
 
 | Contract Surface | Locked Wave 1 Specification |
 |---|---|
 | **Database & Pragmas** | Single host SQLite WAL store `$STATE/registry.sqlite` (`0o600`, `O_NOFOLLOW`, `STRICT` tables, `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;`). Adds 14 kernel/restart tables + 2 inbox tables = **16 workflow/inbox tables** alongside `oc_registry`'s 13 tables (29 total). Retains `main.sqlite_schema` trigger/view/virtual-table rejection on open. |
 | **Degraded-Store Predicate** | Runtime `daemon.is_store_degraded()` / `assert_store_not_degraded()` enforces the exact 3-part predicate across Sections 1, 3, and 4: `hub.is_degraded or degraded_marker_present_or_unsafe(state_dir, ".coord_degraded") or not engine.boot_barrier_completed` (catching unclean `.coord_session_active` crashes even when no `.coord_degraded` file exists). Boot Step 1 checks `hub.is_degraded`, `.coord_degraded`, and unclean `.coord_session_active` / `dirty_shutdown`, setting `boot_barrier_completed = True` only after Boot Steps 1–6 commit. |
-| **Timestamps & Incarnation** | All workflow/inbox timestamps and TTLs are `INTEGER` UTC microseconds (`*_at_us`, `*_ttl_us`). Shared `audit_log` writes delegate to `append_audit_log_in_tx` using `oc_registry._compute_audit_hash` (`created_at = now_us / 1_000_000.0` for `oc_registry` compatibility, exact `ts_us = now_us` in `detail_json`). `daemon_incarnation` is a 256-bit CSPRNG 64-char lowercase hex token (`^[0-9a-f]{64}$`) held strictly in memory. |
-| **Snapshot, Journal & Run Authority** | `workflow_spec_snapshots` uses `workflow_plan_digest TEXT PRIMARY KEY` storing canonical `plan.to_lock_dict()`; `verify_snapshot_integrity(snap, run)` recomputes `domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)` and enforces top-level-to-`plan_body` and `run` parity on boot, `approve_resume_batch()`, and `workflow_resume()`. Every run lifecycle mutation appends a hash-chained `workflow_event_log` row and sets `workflow_runs.last_event_seq = next_seq`. `workflow_runs` binds `is_exclusive` composite FKs (triggerless Trap T9 DDL), `UNIQUE(lease_request_id)`, durable lease caps/expiry, cumulative cross-generation usage, and `pause_reasons_json` (`{lease_reconfirm_required, needs_reconcile, operator_paused, digest_mismatch}`). `workflow_generation_seq` is the single durable monotonic high-water mark; `workflow_resume_batch_cards` records atomic single-use batch-card consumption. |
+| **Post-Lock Trusted Clock & Incarnation** | All workflow/inbox timestamps and TTLs are `INTEGER` UTC microseconds (`*_at_us`, `*_ttl_us`). Every authorization, expiry, and consume decision (`Flow A/B/C`, `inbox_resolve`, `approve_resume_batch`, `workflow_resume`, `apply_step_or_tool_result`, boot recovery) samples fresh `decision_now_us = clock.wall_us()` **inside** `BEGIN IMMEDIATE` AFTER any blocking spool hashing or lock acquisition (never accepting based on a pre-lock sample). Shared `audit_log` writes delegate to `append_audit_log_in_tx` using `oc_registry._compute_audit_hash` (`created_at = now_us / 1_000_000.0`, exact `ts_us = now_us` in `detail_json`). `daemon_incarnation` (`== oc.dashboard@1 epoch`) is a 256-bit CSPRNG 64-char lowercase hex token (`^[0-9a-f]{64}$`) held strictly in memory. |
+| **3-Phase Admission (`admitted_staging`) & Snapshot Authority** | Dashboard `command.workflow.start` strictly creates a pending Tier A `workflow_run_lease` proposal (never starting a run directly); direct `mint_operator_lease` is restricted to separately authenticated, display-confirmed `local_cli_attended` operator entry. Admitted runs start non-dispatchable (`status = 'admitted_staging'`, zero lane/step rows), publish and verify both `SKILL.md` and `<plan_digest>.lock.json` outside SQLite lock under per-digest `staging_digest_lock` (unique `.tmp.<16-hex>` files), then promote `'admitted_staging' -> 'running'` under a fresh lease/file/degraded check; Flow B dispatches strictly `status = 'running'`. Boot Step 3b/3d fails crashed `admitted_staging` runs (`STAGING_INCOMPLETE_ON_CRASH`) and unlinks shared digest files only when `live_refcount == 0`. `workflow_spec_snapshots` uses `workflow_plan_digest TEXT PRIMARY KEY` storing canonical `plan.to_lock_dict()`; `verify_snapshot_integrity(snap, run)` recomputes `domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)` with top-level/`plan_body`/`run` parity on boot, `approve_resume_batch()`, and `workflow_resume()`. Every run lifecycle mutation appends `workflow_event_log` and sets `workflow_runs.last_event_seq = next_seq`. |
+| **Dashboard Wire Contract (`oc.dashboard@1`) & Evidence Coverage** | Canonical dashboard wire contract is **`oc.dashboard@1`** (reconciled jointly with PR #115 / Gap M3.6: `inbox.list`, `inbox.get`, `inbox.artifact(item_id, blob_sha256, cursor?)` at `16 KiB` pages up to `256 KiB` cap, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide` incl. `workflow_resume_batch` capped at 16 active runs, `open <-> pending` status bijection, `2 KiB` `note` cap, zero optional `code_review` pins). Host enforces in-memory **`EvidenceCoverageLedger`** (`(session_id, session_generation, item_id, item_revision, artifact_digest) -> fetched_pages`, cleared on session retirement or revision change/supersession) inside `inbox_resolve`'s `BEGIN IMMEDIATE` for approving actions (`mark_reviewed` / `approve`), failing closed with `EVIDENCE_NOT_VIEWED` if any page is unfetched; diffs `256 KiB < len <= 4 MiB` mark `content_too_large` with zero approving actions (`CONTENT_TOO_LARGE_NO_APPROVE`); empty `0`-byte diffs fail closed (`EMPTY_DIFF_NO_CHANGES`). |
 | **Step & Loop Identity** | `step_id = f"{lane_key}.s{lane_seq}"` (`<= 64` bytes), strictly decoupled from run-cumulative back-edge `edge_counts` (`max_iterations` + explicit `on_exhausted_dst`), bounded by `MAX_STEPS_PER_RUN = 64` and `max_spawns >= 1 + sum(back_edge max_iterations)`. |
-| **Awakeable Single Ownership & Timeouts** | `post_gate(txn, *, ..., spool, gate_ttl_us, ...)` (Section 3) is the sole inserter of `workflow_awakeables` + `human_inbox_items`; `inbox_resolve(...)` (Section 3) is the sole consumer (`consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > now_us`, `rowcount == 1`) before calling `consume_gate(txn, ...)` (Section 1); `supersede_gate(txn, *, run_id=..., ...)` sets `invalidated_at_us = now_us` and marks items `superseded`/`expired` atomically. Wave 1 `prd_human_review` uses `on_timeout = "fail"` + `gate_timeout_fail -> failed` (`supersede_gate(..., new_status="expired")`). Non-terminal `on_timeout = "escalate"` stays in-place (`dst == src`), sets `escalated_at_us = now_us`, extends `expires_at_us` once by `ttl_us`, and hard-expires via `gate_timeout_fail` on second expiry. `inbox_resolution` forwarding via `oc_hub` is explicitly absent in Wave 1. |
-| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs only after host-verified `ship_lane` container exit/quiescence, copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`base_diff.patch <= 4 MiB`, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and `st_ctime_ns`/`st_nlink`/`st_mode` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
+| **Awakeable Single Ownership & Timeouts** | `post_gate(txn, *, ..., spool, gate_ttl_us, ...)` (Section 3) is the sole inserter of `workflow_awakeables` + `human_inbox_items`; `inbox_resolve(...)` (Section 3) is the sole consumer (`consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > decision_now_us`, `rowcount == 1`) before calling `consume_gate(txn, ...)` (Section 1); `supersede_gate(txn, *, run_id=..., ...)` sets `invalidated_at_us = now_us`, marks items `superseded`/`expired`, and returns affected `item_id`s for `EvidenceCoverageLedger` eviction. Wave 1 `prd_human_review` uses `on_timeout = "fail"` + `gate_timeout_fail -> failed` (`supersede_gate(..., new_status="expired")`). Non-terminal `on_timeout = "escalate"` stays in-place (`dst == src`), sets `escalated_at_us = now_us`, extends `expires_at_us` once by `ttl_us`, and hard-expires via `gate_timeout_fail` on second expiry. `inbox_resolution` forwarding via `oc_hub` is explicitly absent in Wave 1. |
+| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs only after host-verified `ship_lane` container exit/quiescence, copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`base_diff.patch <= 4 MiB` probe ceiling / `<= 256 KiB` dashboard-approvable, `verify_evidence.json <= 64 KiB`, closed 10-key `manifest.json <= 64 KiB` incl. `diff_size_bytes` and `diff_too_large_for_dashboard`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and 8-tuple `st_ctime_ns`/`st_mode`/`st_nlink` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
 | **Wave 1 Closed Enums & Routes** | Effects: `run_safe_verify`, `spawn_lane`, `acquire_lane_lease`, `post_human_gate`, `terminal_complete`, `terminal_reject`, `terminal_fail`, `terminal_cancel`. `verify_profile`: `pytest_unit`. Outcomes: `lane_completed`, `lane_turn_limit`, `lane_spawn_limit`, `lane_error`, `verify_passed`, `verify_failed`, `verify_probe_error`, `gate_approve`, `gate_request_changes`, `gate_reject`, `gate_timeout_escalate`, `gate_timeout_fail`, `gate_timeout_cancel`. `resolved_routes`: `dict[str, PinnedLaneRouteBinding]` keyed by `route_id`. |
 | **Code Boundaries** | Zero edits to `oc-sandbox` or `oc-bridge.py`; zero edits to `oc_controller.py` in the `oc_workflow/` PRs (under the maintainer's 2026-11-28 exception, PRD N implements the `WorkflowRunLease` / batched-resume adapter in `oc_controller.py` as a separate follow-up PR). All Wave 2 features (`fleet_supervisor`, `[supervision.*]`, `route_kind = "live"`, `config_propose_revision`, live migration, `-o` MCP tools, `inbox_resolution` forwarding) fail closed in Wave 1. |
 
@@ -349,22 +350,58 @@ def persist_plan_snapshot_tx(txn: sqlite3.Connection, plan: CompiledWorkflowPlan
     )
 
 def materialize_plan_files(plan: CompiledWorkflowPlan, staging_root: Path) -> MaterializedArtifacts:
-    """Runs OUTSIDE SQLite write lock after DB admission commits (idempotent, digest-addressed).
-    Stages 0o400 SKILL.md (mounted :ro at /run/oc-config/skills/wf-<slug>/SKILL.md) and
-    <plan_digest>.lock.json via descriptor-anchored dir_fd + O_NOFOLLOW."""
+    """Runs OUTSIDE SQLite write lock in Flow A Phase 2 (under staging_digest_lock(plan.workflow_plan_digest)).
+    Atomically publishes and verifies BOTH 0o400 SKILL.md (mounted :ro at /run/oc-config/skills/wf-<slug>/SKILL.md)
+    and <plan_digest>.lock.json (workflow_plan.lock.json) via descriptor-anchored dir_fd + O_NOFOLLOW.
+    _atomic_write_readonly writes to a per-invocation CSPRNG temp file (.tmp.<16-hex>, O_CREAT|O_EXCL|O_NOFOLLOW,
+    0o400), fsyncs, atomically renameat()s into place, and unlinks any leftover temp file in finally."""
     assert_plan_integrity(plan)
     skill_dir = f"wf-{plan.spec.skill_slug}-{plan.workflow_plan_digest[:16]}"
+    lock_filename = f"{plan.workflow_plan_digest}.lock.json"
+    lock_bytes = canonical_json_bytes(plan.to_lock_dict())
+    expected_lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
     root_fd = _open_trusted_root_fd(staging_root, expected_uid=os.getuid(), forbidden_sandbox_roots=...)
     try:
         skills_fd = _ensure_subdir_fd(root_fd, "skills", ...)
         wf_skill_fd = _ensure_subdir_fd(skills_fd, skill_dir, ...)
         plans_fd = _ensure_subdir_fd(root_fd, "plans", ...)
-        _atomic_write_readonly(wf_skill_fd, "SKILL.md", plan.skill_bytes)            # 0o400
-        _atomic_write_readonly(plans_fd, f"{plan.workflow_plan_digest}.lock.json",
-                               canonical_json_bytes(plan.to_lock_dict()))            # 0o400
+        _atomic_write_readonly(wf_skill_fd, "SKILL.md", plan.skill_bytes)            # .tmp.<csprng>, 0o400, O_NOFOLLOW, finally unlink
+        _atomic_write_readonly(plans_fd, lock_filename, lock_bytes)                  # .tmp.<csprng>, 0o400, O_NOFOLLOW, finally unlink
+        verify_materialized_plan_files(plan, staging_root, expected_lock_sha256=expected_lock_sha256)
     finally:
         close_all_fds(...)
-    return MaterializedArtifacts(...)
+    return MaterializedArtifacts(skill_dir=skill_dir, lock_filename=lock_filename, lock_sha256=expected_lock_sha256)
+
+def verify_materialized_plan_files(
+    plan: CompiledWorkflowPlan,
+    staging_root: Path,
+    *,
+    expected_lock_sha256: str | None = None,
+) -> None:
+    """Re-opens both staged files via dir_fd + O_NOFOLLOW (0o400, regular file, host UID, st_nlink == 1)
+    and verifies SKILL.md SHA-256 == plan.skill_sha256 AND <plan_digest>.lock.json canonical digest == plan.workflow_plan_digest."""
+    lock_bytes = canonical_json_bytes(plan.to_lock_dict())
+    lock_sha = expected_lock_sha256 or hashlib.sha256(lock_bytes).hexdigest()
+    skill_raw = _read_staged_readonly_nofollow(staging_root, "skills", f"wf-{plan.spec.skill_slug}-{plan.workflow_plan_digest[:16]}", "SKILL.md", mode=0o400)
+    if hashlib.sha256(skill_raw).hexdigest() != plan.skill_sha256:
+        raise MaterializationError("STAGED_SKILL_SHA256_MISMATCH")
+    lock_raw = _read_staged_readonly_nofollow(staging_root, "plans", f"{plan.workflow_plan_digest}.lock.json", mode=0o400)
+    if hashlib.sha256(lock_raw).hexdigest() != lock_sha:
+        raise MaterializationError("STAGED_LOCK_SHA256_MISMATCH")
+    parsed_lock = json.loads(lock_raw.decode("utf-8"))
+    if domain_sha256(PLAN_DIGEST_DOMAIN, parsed_lock["plan_body"]) != plan.workflow_plan_digest:
+        raise MaterializationError("STAGED_LOCK_PLAN_DIGEST_MISMATCH")
+
+def cleanup_partial_staged_files(
+    plan: CompiledWorkflowPlan,
+    staging_root: Path,
+    *,
+    other_active_refs_exist: bool,
+) -> None:
+    """Best-effort descriptor-anchored O_NOFOLLOW cleanup of partial/temp staging files.
+    Unlinks digest-addressed SKILL.md and <plan_digest>.lock.json only when no other active run references
+    the same workflow_plan_digest."""
+    ...
 ```
 
 **Security Delta Triggers:** All 10 existing `SECURITY_DELTA_TRIGGERS` remain intact, with Wave 1 fields mapped explicitly:
@@ -445,15 +482,38 @@ class WorkflowLeaseRevocation:
     reason: str
     revoked_at_us: int
 
+@dataclass(frozen=True, slots=True)
+class WorkflowLeaseProposalReceipt:
+    request_id: str
+    workflow_plan_digest: str
+    snapshot_seq: int
+
 class WorkflowLeasePort(Protocol):
-    def request_lease(self, actor: Principal, req: WorkflowRunLeaseRequest) -> str:
-        """Submit a Tier-A lease proposal; returns opaque lease_request_id."""
+    def propose_run_lease(
+        self,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        expected_workflow_plan_digest: str,
+    ) -> WorkflowLeaseProposalReceipt:
+        """Create a pending Tier-A workflow_run_lease approval proposal (NEVER starts a run or mints a grant).
+        Used by oc.dashboard@1 command.workflow.start; returns {request_id, workflow_plan_digest, snapshot_seq}.
+        Execution begins ONLY after operator approval via command.approval.decide(decision='approve') and controller invoke."""
         ...
 
     def mint_operator_lease(
-        self, txn: sqlite3.Connection, actor: Principal, req: WorkflowRunLeaseRequest, now_us: int
+        self,
+        txn: sqlite3.Connection,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        *,
+        display_confirmation: OperatorDisplayConfirmation,
+        now_us: int,
     ) -> WorkflowRunLeaseGrant:
-        """Atomically allocate next grant_generation from workflow_generation_seq and mint operator grant."""
+        """Atomically allocate next grant_generation from workflow_generation_seq and mint operator grant.
+        STRICTLY restricted to a separately authenticated, display-confirmed local CLI / attended host entry point
+        (NEVER exposed on oc.dashboard@1 or -o MCP); requires explicit operator display-confirmation of
+        (workflow_plan_digest, spec_digest, reachable_effects, route_kind, limits, run_parameters_digest)."""
         ...
 
     def mint_auto_observer_lease(
@@ -487,6 +547,20 @@ class WorkflowLeasePort(Protocol):
         to set workflow_awakeables.invalidated_at_us and mark open human_inbox_items 'superseded', cancels
         workflow_timers, releases workflow_lane_leases & workflow_observer_subscriptions, and calls
         append_audit_log_in_tx(txn, ...)."""
+        ...
+
+    def release_run_lease_in_tx(
+        self,
+        txn: sqlite3.Connection,
+        *,
+        run_id: str,
+        grant_generation: int,
+        reason: str,
+        now_us: int,
+    ) -> None:
+        """Non-blocking local in-tx release/revocation of the WorkflowRunLease record (and any associated
+        workflow_lane_leases / workflow_observer_subscriptions) for a failed/incomplete 'admitted_staging' run
+        or boot crash cleanup."""
         ...
 
     def has_active_human_input_lease(self, sandbox_addr: str, incarnation_id: str) -> bool:
@@ -561,7 +635,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     mode                        TEXT NOT NULL CHECK (mode IN ('statechart', 'fleet_supervisor')),
     route_kind                  TEXT NOT NULL CHECK (route_kind IN ('synthetic', 'live')),
     semantics_version           TEXT NOT NULL,
-    status                      TEXT NOT NULL CHECK (status IN ('running', 'paused', 'completed', 'failed', 'cancelled', 'revoked')),
+    status                      TEXT NOT NULL CHECK (status IN ('admitted_staging', 'running', 'paused', 'completed', 'failed', 'cancelled', 'revoked')),
     pause_reasons_json          TEXT NOT NULL DEFAULT '[]',
     autonomy                    TEXT NOT NULL CHECK (autonomy IN ('observe_only', 'nudge_bounded', 'orchestrator_signal')),
     is_exclusive                INTEGER NOT NULL CHECK (is_exclusive IN (0, 1)),
@@ -592,7 +666,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_runs_active_instance
     ON workflow_runs(instance_name)
-    WHERE status IN ('running', 'paused');
+    WHERE status IN ('admitted_staging', 'running', 'paused');
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_runs_lease_request
     ON workflow_runs(lease_request_id)
@@ -888,72 +962,260 @@ def consume_gate(
 
 #### 3.4 Step-by-Step Pseudocode Walkthroughs
 
-##### Flow A: Run Admission & Materialization (No Disk `fsync` Inside `BEGIN IMMEDIATE`)
+##### Flow A: Split Entry Points, 3-Phase Non-Dispatchable `admitted_staging`, & Materialization (No Disk `fsync` Inside `BEGIN IMMEDIATE`)
+
+Flow A strictly separates its two operator entry points (aligned with `oc.dashboard@1` `WALKTHROUGH.md` §1.3):
+1. **Dashboard entry (`oc.dashboard@1` `command.workflow.start`):** **NEVER** starts a run or mints a lease directly. It compiles `compile_workflow_plan(...)` (verifying `plan.workflow_plan_digest == displayed_workflow_plan_digest`), creates a **pending Tier-A `workflow_run_lease` proposal** via `WorkflowLeasePort.propose_run_lease(...)`, and returns `{request_id, workflow_plan_digest, snapshot_seq}`. Flow A Phase 1–3 (`admit_and_start_run(..., tier_a_grant=grant)`) executes **ONLY** after the operator approves via `command.approval.decide(decision="approve")` and the controller invokes the granted lease.
+2. **Direct operator mint entry (`mint_operator_lease`):** Strictly restricted to a separately authenticated, display-confirmed local CLI / attended host entry point (**never** exposed on `oc.dashboard@1` or `-o` MCP), requiring explicit operator display-confirmation of `(workflow_plan_digest, spec_digest, reachable_effects, route_kind, limits, run_parameters_digest)` before minting inside Phase 1.
 
 ```python
-def admit_and_start_run(actor, workflow_id, instance_name, run_parameters, tier_a_grant=None):
+def handle_dashboard_workflow_start(
+    actor: Principal,
+    workflow_id: str,
+    inputs: Mapping[str, Any],
+    *,
+    displayed_workflow_plan_digest: str,
+) -> WorkflowLeaseProposalReceipt:
+    """oc.dashboard@1 command.workflow.start handler: proposal-only, NEVER starts a run or mints a lease."""
+    assert_store_not_degraded()
+    if actor.role != Role.OPERATOR:
+        raise AdmissionDeniedError("OPERATOR_CHANNEL_REQUIRED")
+    # Joint PR #115 wire reconciliation (Section 2 §1.2 & Section 3 §3.1): replaces PR #115 L196's
+    # placeholder `inputs = {}` with the closed 5-field Wave 1 run_parameters schema
+    # {instance_name, repo_id, base_commit_sha, task_title, task_brief_md} before wire freeze.
+    run_parameters = validate_run_parameters_wave1(inputs)
+    instance_name = run_parameters["instance_name"]
+    plan = compile_workflow_plan(config_store, workflow_id, run_parameters, model_catalog)
+    if not hmac.compare_digest(plan.workflow_plan_digest, displayed_workflow_plan_digest):
+        raise AdmissionDeniedError("STALE_WORKFLOW_PLAN_DIGEST")
+    params_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))
+    req = build_lease_req(plan, instance_name, params_digest)
+    # Creates pending Tier-A workflow_run_lease proposal; Flow A Phase 1-3 runs ONLY after
+    # command.approval.decide(decision="approve") and controller invoke().
+    return lease_port.propose_run_lease(
+        actor, req, expected_workflow_plan_digest=displayed_workflow_plan_digest
+    )
+
+def admit_and_start_run(
+    actor: Principal,
+    workflow_id: str,
+    instance_name: str,
+    run_parameters: Mapping[str, Any],
+    *,
+    tier_a_grant: WorkflowRunLeaseGrant | None = None,
+    direct_cli_display_confirmation: OperatorDisplayConfirmation | None = None,
+) -> str:
+    """3-phase non-dispatchable admission:
+      Phase 1 (BEGIN IMMEDIATE): admit as status='admitted_staging' (zero lane/step rows).
+      Phase 2 (outside SQLite lock): atomically publish & verify SKILL.md + workflow_plan.lock.json.
+      Phase 3 (BEGIN IMMEDIATE): re-verify fresh lease + both staged files, then promote to 'running'."""
     assert_store_not_degraded()
 
-    # 1. Pure, side-effect-free compile
+    # Pure, side-effect-free compile (zero disk/DB writes; no pre-lock timestamp carried into write lock)
     plan = compile_workflow_plan(config_store, workflow_id, run_parameters, model_catalog)
     params_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))
-    now_us = clock.wall_us()
 
-    # 2. Single BEGIN IMMEDIATE txn: verify/mint lease using workflow_generation_seq, persist snapshot, run, lane, step
+    # --- Phase 1 (BEGIN IMMEDIATE): Admit as Non-Dispatchable ('admitted_staging') ---
     with db.begin_immediate() as txn:
-        assert_store_not_degraded()  # re-verify under write lock
+        assert_store_not_degraded()
+        admit_now_us = clock.wall_us()  # fresh trusted clock sampled INSIDE write lock
         if tier_a_grant is not None:
             grant = lease_port.verify_active_lease(
                 txn, run_id=tier_a_grant.run_id, grant_generation=tier_a_grant.grant_generation,
                 expected_plan_digest=plan.workflow_plan_digest, expected_spec_digest=plan.spec_digest,
                 expected_route_kind=plan.route_kind, expected_semantics_version=plan.semantics_version,
                 expected_instance_name=instance_name, expected_run_parameters_digest=params_digest,
-                now_us=now_us,
+                now_us=admit_now_us,
             )
             txn.execute(
                 "UPDATE workflow_generation_seq SET next_generation = MAX(next_generation, ?) WHERE id = 1",
                 (grant.grant_generation + 1,),
             )
-        elif actor.role == Role.OPERATOR:
-            grant = lease_port.mint_operator_lease(txn, actor, build_lease_req(plan, instance_name, params_digest), now_us)
-        else:
+        elif (
+            actor.role == Role.OPERATOR
+            and actor.channel == "local_cli_attended"
+            and direct_cli_display_confirmation is not None
+        ):
+            # Strictly restricted to separately authenticated, display-confirmed local CLI / attended host entry
+            # (kernel-enforced channel check excludes oc.dashboard@1 and -o MCP even if a router misroutes)
+            verify_operator_display_confirmation(
+                direct_cli_display_confirmation,
+                actor_channel=actor.channel,
+                workflow_plan_digest=plan.workflow_plan_digest,
+                spec_digest=plan.spec_digest,
+                reachable_effects=plan.reachable_effects,
+                route_kind=plan.route_kind,
+                limits=plan.spec.limits,
+                run_parameters_digest=params_digest,
+            )
+            grant = lease_port.mint_operator_lease(
+                txn, actor, build_lease_req(plan, instance_name, params_digest),
+                display_confirmation=direct_cli_display_confirmation, now_us=admit_now_us,
+            )
+        elif actor.role == Role.ORCHESTRATOR:
             if not can_auto_admit_observe_only(plan, actor):
                 raise AdmissionDeniedError("TIER_A_APPROVAL_REQUIRED")
-            grant = lease_port.mint_auto_observer_lease(txn, actor, build_lease_req(plan, instance_name, params_digest), now_us)
+            grant = lease_port.mint_auto_observer_lease(
+                txn, actor, build_lease_req(plan, instance_name, params_digest), now_us=admit_now_us,
+            )
+        else:
+            raise AdmissionDeniedError("TIER_A_GRANT_OR_ATTENDED_CLI_CONFIRMATION_REQUIRED")
 
-        persist_plan_snapshot_tx(txn, plan, now_us)
-        insert_workflow_run(txn, plan, grant, instance_name, run_parameters, params_digest, status="running", now_us=now_us)
-        initial = plan.initial_state
-        step_id = "main.s1"
-        insert_lane_state(txn, run_id=grant.run_id, lane_key="main", current_state=initial.name,
-                          lane_seq=1, active_step_id=step_id, status="active", now_us=now_us)
-        instantiate_step(txn, run_id=grant.run_id, lane_key="main", step_id=step_id, step_order=0, state=initial, now_us=now_us)
-        append_hash_chained_event(txn, "run_created", run_id=grant.run_id, lane_key="main", step_id=step_id, ...)
+        persist_plan_snapshot_tx(txn, plan, admit_now_us)
+        # Insert ONLY workflow_runs with status='admitted_staging' (NO workflow_lane_state or workflow_steps yet!)
+        insert_workflow_run(
+            txn, plan, grant, instance_name, run_parameters, params_digest,
+            status="admitted_staging", now_us=admit_now_us,
+        )
+        append_hash_chained_event(
+            txn, "run_admitted_staging", run_id=grant.run_id, lane_key=None, step_id=None,
+            payload={"workflow_plan_digest": plan.workflow_plan_digest, "grant_generation": grant.grant_generation},
+            now_us=admit_now_us,
+        )
 
-    # 3. Stage digest-addressed 0o400 SKILL.md + <plan_digest>.lock.json OUTSIDE SQLite write lock
-    materialize_plan_files(plan, staging_root)
+    # Hold per-digest mutex across Phase 2 + Phase 3 + _fail_admitted_staging.
+    # Strict lock ordering: staging_digest_lock(workflow_plan_digest) -> db.begin_immediate() (never reversed -> zero deadlock).
+    # Prevents any concurrent run sharing workflow_plan_digest from entering Phase 2 while other_active_refs + cleanup run.
+    with staging_digest_lock(plan.workflow_plan_digest):
+        # --- Phase 2 (Outside SQLite lock): Publish & Verify BOTH Staged Files ---
+        try:
+            assert_store_not_degraded()
+            materialize_plan_files(plan, staging_root)
+        except StoreDegradedError:
+            raise  # NEVER mutate SQLite while degraded; leave non-dispatchable 'admitted_staging' for Boot Recovery Step 4
+        except Exception as exc:
+            _fail_admitted_staging(
+                grant.run_id, grant.grant_generation, plan, actor, reason="STAGING_FAILED", detail=str(exc)
+            )
+            raise
+
+        # --- Phase 3 (BEGIN IMMEDIATE): Fresh Lease/Pin Re-Check & Promote to 'running' ---
+        try:
+            with db.begin_immediate() as txn:
+                assert_store_not_degraded()
+                promote_now_us = clock.wall_us()  # fresh trusted clock sampled INSIDE write lock
+                run = load_workflow_run(txn, grant.run_id)
+                if run.status != "admitted_staging":
+                    raise MaterializationError("RUN_NOT_IN_ADMITTED_STAGING")
+                # Re-verify active lease with promote_now_us (catches expiry/revocation during Phase 2 staging)
+                lease_port.verify_active_lease(
+                    txn, run_id=grant.run_id, grant_generation=grant.grant_generation,
+                    expected_plan_digest=plan.workflow_plan_digest, expected_spec_digest=plan.spec_digest,
+                    expected_route_kind=plan.route_kind, expected_semantics_version=plan.semantics_version,
+                    expected_instance_name=instance_name, expected_run_parameters_digest=params_digest,
+                    now_us=promote_now_us,
+                )
+                # Re-verify both staged files exist and match pinned SHA-256 (O_NOFOLLOW, 0o400)
+                verify_materialized_plan_files(plan, staging_root)
+
+                cur = txn.execute(
+                    """UPDATE workflow_runs
+                       SET status = 'running', state_version = state_version + 1, updated_at_us = ?
+                       WHERE run_id = ? AND status = 'admitted_staging'""",
+                    (promote_now_us, grant.run_id),
+                )
+                if cur.rowcount != 1:
+                    raise MaterializationError("PROMOTE_RUNNING_CAS_FAILED")
+
+                initial = plan.initial_state
+                step_id = "main.s1"
+                insert_lane_state(
+                    txn, run_id=grant.run_id, lane_key="main", current_state=initial.name,
+                    lane_seq=1, active_step_id=step_id, status="active", now_us=promote_now_us,
+                )
+                instantiate_step(
+                    txn, run_id=grant.run_id, lane_key="main", step_id=step_id,
+                    step_order=0, state=initial, now_us=promote_now_us,
+                )
+                append_hash_chained_event(
+                    txn, "run_promoted_running", run_id=grant.run_id, lane_key="main", step_id=step_id,
+                    payload={"workflow_plan_digest": plan.workflow_plan_digest, "grant_generation": grant.grant_generation},
+                    now_us=promote_now_us,
+                )
+        except StoreDegradedError:
+            raise  # NEVER mutate SQLite while degraded; leave non-dispatchable 'admitted_staging' for Boot Recovery Step 4
+        except Exception as exc:
+            reason = "LEASE_INVALID_AFTER_STAGING" if isinstance(exc, LeaseError) else "STAGING_FAILED"
+            _fail_admitted_staging(
+                grant.run_id, grant.grant_generation, plan, actor, reason=reason, detail=str(exc)
+            )
+            raise
+
     return grant.run_id
+
+def _fail_admitted_staging(
+    run_id: str,
+    grant_generation: int,
+    plan: CompiledWorkflowPlan,
+    actor: Principal,
+    *,
+    reason: str,
+    detail: str,
+) -> None:
+    """Explicit Phase 2 / Phase 3 failure cleanup (caller holds staging_digest_lock(plan.workflow_plan_digest)):
+    enforces assert_store_not_degraded(), marks 'admitted_staging' -> 'failed', revokes/releases WorkflowRunLease
+    in-tx, appends workflow_event_log + audit_log, and cleans up partial staged files (O_NOFOLLOW) while still
+    holding staging_digest_lock so no concurrent shared-digest run can race between refcheck and unlink."""
+    other_active_refs = False
+    with db.begin_immediate() as txn:
+        assert_store_not_degraded()  # fail closed if degraded halt triggered before/during cleanup
+        fail_now_us = clock.wall_us()  # fresh trusted clock inside lock
+        cur = txn.execute(
+            """UPDATE workflow_runs
+               SET status = 'failed', state_version = state_version + 1, updated_at_us = ?
+               WHERE run_id = ? AND status = 'admitted_staging'""",
+            (fail_now_us, run_id),
+        )
+        if cur.rowcount == 1:
+            lease_port.release_run_lease_in_tx(
+                txn, run_id=run_id, grant_generation=grant_generation, reason=reason, now_us=fail_now_us
+            )
+            append_hash_chained_event(
+                txn, "run_staging_failed", run_id=run_id, lane_key=None, step_id=None,
+                payload={"reason": reason, "detail": detail}, now_us=fail_now_us,
+            )
+            append_audit_log_in_tx(
+                txn, actor=actor.identifier, action="workflow.staging_failed", target=run_id,
+                outcome="failed", detail={"reason": reason, "detail": detail}, now_us=fail_now_us,
+            )
+        other_active_refs = txn.execute(
+            """SELECT 1 FROM workflow_runs
+               WHERE workflow_plan_digest = ? AND run_id != ?
+                 AND status IN ('admitted_staging', 'running', 'paused') LIMIT 1""",
+            (plan.workflow_plan_digest, run_id),
+        ).fetchone() is not None
+    cleanup_partial_staged_files(plan, staging_root, other_active_refs_exist=other_active_refs)
 ```
 
 ##### Flow B: Statechart Dispatch (`ship_lane` -> `safe_run_verify` -> `human_gate_async` -> Terminal)
 
 ```python
+# Scheduler candidate query explicitly selects ONLY status = 'running' (NEVER 'admitted_staging')
+SCHEDULER_DISPATCH_CANDIDATES_SQL = """
+    SELECT r.run_id, l.lane_key
+    FROM workflow_runs r
+    JOIN workflow_lane_state l ON l.run_id = r.run_id
+    JOIN workflow_steps s ON s.run_id = l.run_id AND s.step_id = l.active_step_id
+    WHERE r.status = 'running' AND l.status = 'active' AND s.status = 'pending'
+    ORDER BY r.created_at_us ASC, l.lane_key ASC
+"""
+
 def dispatch_lane_step(run_id: str, lane_key: str):
     assert_store_not_degraded()
-    now_us = clock.wall_us()
 
     # 1. Inspect / lease step atomically (durable first-write before any external effect)
     with db.begin_immediate() as txn:
         assert_store_not_degraded()
+        decision_now_us = clock.wall_us()  # fresh trusted clock sampled INSIDE write lock
         run, lane, step, plan = load_active_lane_and_step(txn, run_id, lane_key)
         if run.status != "running" or step.status != "pending":
-            return
+            return  # explicit guard: guarantees zero dispatch during 'admitted_staging', 'paused', or terminal
         lease_port.verify_active_lease(
             txn, run_id=run_id, grant_generation=run.grant_generation,
             expected_plan_digest=run.workflow_plan_digest, expected_spec_digest=run.spec_digest,
             expected_route_kind=run.route_kind, expected_semantics_version=run.semantics_version,
             expected_instance_name=run.instance_name, expected_run_parameters_digest=run.run_parameters_digest,
-            now_us=now_us,
+            now_us=decision_now_us,
         )
         state = plan.state_by_name(step.state_name)
 
@@ -963,7 +1225,7 @@ def dispatch_lane_step(run_id: str, lane_key: str):
                 return  # auto-suspend: defer next-step dispatch until human InputLease releases
 
         if state.shape == "deterministic" and state.terminal:
-            complete_terminal_run(txn, run, lane, step, terminal_action=state.action)  # releases workflow_lane_leases
+            complete_terminal_run(txn, run, lane, step, terminal_action=state.action, now_us=decision_now_us)  # releases workflow_lane_leases
             return
 
         if state.shape == "human_gate_async":
@@ -973,13 +1235,13 @@ def dispatch_lane_step(run_id: str, lane_key: str):
         else:
             if state.shape == "ship_lane":
                 if lane.spawns_used >= state.max_spawns:
-                    record_immediate_outcome_and_transition(txn, run, lane, step, plan, "lane_spawn_limit", now_us)
+                    record_immediate_outcome_and_transition(txn, run, lane, step, plan, "lane_spawn_limit", decision_now_us)
                     return
                 txn.execute(
                     "UPDATE workflow_lane_state SET spawns_used = spawns_used + 1, updated_at_us = ? WHERE run_id = ? AND lane_key = ?",
-                    (now_us, run_id, lane_key),
+                    (decision_now_us, run_id, lane_key),
                 )
-            token = lease_step_tx(txn, run, step, now_us)  # status='leased', writes step_idempotency_keys
+            token = lease_step_tx(txn, run, step, decision_now_us)  # status='leased', writes step_idempotency_keys
             break_for_probe = False
 
     # 2A. human_gate_async: hardened :ro WorkspaceProbe -> 3-file gate spool -> atomic await_human_gate + post_gate
@@ -992,7 +1254,7 @@ def dispatch_lane_step(run_id: str, lane_key: str):
                 return
             with db.begin_immediate() as txn:
                 assert_store_not_degraded()
-                gate_now_us = clock.wall_us()
+                decision_now_us = clock.wall_us()  # fresh trusted clock sampled INSIDE write lock after probe wait
                 run, lane, step, _ = load_active_lane_and_step(txn, run_id, lane_key)
                 if run.status != "running" or run.grant_generation != probe_ctx.grant_gen or lane.lane_seq != probe_ctx.lane_seq:
                     cleanup_orphan_spool_if_unreferenced(pin)
@@ -1002,11 +1264,11 @@ def dispatch_lane_step(run_id: str, lane_key: str):
                     expected_plan_digest=run.workflow_plan_digest, expected_spec_digest=run.spec_digest,
                     expected_route_kind=run.route_kind, expected_semantics_version=run.semantics_version,
                     expected_instance_name=run.instance_name, expected_run_parameters_digest=run.run_parameters_digest,
-                    now_us=gate_now_us,
+                    now_us=decision_now_us,
                 )
                 cur = txn.execute(
                     "UPDATE workflow_steps SET status='awaiting_gate', updated_at_us=? WHERE run_id=? AND step_id=? AND status='pending'",
-                    (gate_now_us, run_id, step.step_id),
+                    (decision_now_us, run_id, step.step_id),
                 )
                 if cur.rowcount != 1:
                     cleanup_orphan_spool_if_unreferenced(pin)
@@ -1016,8 +1278,8 @@ def dispatch_lane_step(run_id: str, lane_key: str):
                 post_gate(txn, run_id=run_id, lane_key=lane_key, step_id=step.step_id,
                           expected_lane_seq=lane.lane_seq, actions=probe_ctx.state.actions,
                           gate_ttl_us=probe_ctx.state.ttl_s * 1_000_000, on_timeout=probe_ctx.state.on_timeout,
-                          spool=pin, now_us=gate_now_us, ...)
-                append_hash_chained_event(txn, "gate_posted", run_id=run_id, lane_key=lane_key, step_id=step.step_id, ...)
+                          spool=pin, now_us=decision_now_us, ...)
+                append_hash_chained_event(txn, "gate_posted", run_id=run_id, lane_key=lane_key, step_id=step.step_id, now_us=decision_now_us, ...)
         return
 
     # 2B. Execute ship_lane or deterministic safe_run_verify OUTSIDE SQLite transaction
@@ -1040,9 +1302,9 @@ def dispatch_lane_step(run_id: str, lane_key: str):
 ```python
 def settle_step_result(token: StepLeaseToken, result: StepResult):
     assert_store_not_degraded()
-    now_us = clock.wall_us()
     with db.begin_immediate() as txn:
         assert_store_not_degraded()
+        decision_now_us = clock.wall_us()  # fresh trusted clock sampled INSIDE write lock
         meta = load_supervisor_meta(txn)
         run, lane, step, plan = load_for_settlement(txn, token.run_id, token.step_id)
 
@@ -1062,20 +1324,20 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
             expected_plan_digest=run.workflow_plan_digest, expected_spec_digest=run.spec_digest,
             expected_route_kind=run.route_kind, expected_semantics_version=run.semantics_version,
             expected_instance_name=run.instance_name, expected_run_parameters_digest=run.run_parameters_digest,
-            now_us=now_us,
+            now_us=decision_now_us,
         )
         if lane.target_addr and lane.target_incarnation_id:
             assert_target_incarnation_active(lane.target_addr, lane.target_incarnation_id)
             assert_exclusive_lane_lease_owned(txn, lane.target_addr, lane.target_incarnation_id, run.run_id, run.grant_generation)
 
         # Note: InputLease defers NEXT-STEP DISPATCH (Flow B), never rolling back an already-completed step's settlement.
-        record_step_outcome(txn, step, token, result, now_us)
+        record_step_outcome(txn, step, token, result, decision_now_us)
 
         # Resolve transition (checking run-cumulative max_iterations and explicit on_exhausted_dst)
         outcome = result.outcome_code
         tr = plan.find_transition(step.state_name, outcome)
         if tr is None:
-            fail_run_terminal(txn, run, lane, reason=f"NO_TRANSITION_FOR:{outcome}", now_us=now_us)
+            fail_run_terminal(txn, run, lane, reason=f"NO_TRANSITION_FOR:{outcome}", now_us=decision_now_us)
             return
 
         counts = json.loads(lane.iteration_counts_json)
@@ -1097,11 +1359,11 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
             """UPDATE workflow_lane_state
                SET current_state=?, lane_seq=?, active_step_id=?, iteration_counts_json=?, updated_at_us=?
                WHERE run_id=? AND lane_key=?""",
-            (next_state.name, next_lane_seq, new_step_id, canonical_json_str(counts), now_us, run.run_id, lane.lane_key),
+            (next_state.name, next_lane_seq, new_step_id, canonical_json_str(counts), decision_now_us, run.run_id, lane.lane_key),
         )
-        bump_run_state_version(txn, run.run_id, now_us)
-        instantiate_step(txn, run.run_id, lane.lane_key, new_step_id, next_lane_seq - 1, next_state, now_us)
-        append_hash_chained_event(txn, "lane_transitioned", run_id=run.run_id, lane_key=lane.lane_key, step_id=new_step_id, ...)
+        bump_run_state_version(txn, run.run_id, decision_now_us)
+        instantiate_step(txn, run.run_id, lane.lane_key, new_step_id, next_lane_seq - 1, next_state, decision_now_us)
+        append_hash_chained_event(txn, "lane_transitioned", run_id=run.run_id, lane_key=lane.lane_key, step_id=new_step_id, now_us=decision_now_us, ...)
 ```
 
 ##### Flow D: Crash Recovery, Idempotency & Wave 1 Fail-Closed Stubs
@@ -1110,11 +1372,12 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
   1. Check `hub.is_degraded`, `degraded_marker_present_or_unsafe(state_dir, ".coord_degraded")`, and unclean `.coord_session_active` / `supervisor_meta.dirty_shutdown` -> if any is set, enter `degraded_halt` (leaving `engine.boot_barrier_completed = False`, so runtime `daemon.is_store_degraded()` blocks all ticks, admission, dispatch, auto-resume, and gate resolution until `confirm_recovery()`).
   2. Verify unbroken SHA-256 hash chain over `workflow_event_log` and materialized parity against `supervisor_meta`, `workflow_runs`, `workflow_steps`, `step_idempotency_keys`, and `step_reconciliations`.
   3. Increment `supervisor_meta.current_epoch`, append `supervisor_started`.
-  4. For every `workflow_steps` row with `status = 'leased'` from `lease_epoch < current_epoch`:
+  4. For every lingering `workflow_runs` row with `status = 'admitted_staging'`: deterministically transition `status` from `'admitted_staging'` to `'failed'` (`STAGING_INCOMPLETE_ON_CRASH`), call `lease_port.release_run_lease_in_tx(txn, run_id=..., grant_generation=..., reason='STAGING_INCOMPLETE_ON_CRASH', now_us=boot_now_us)`, append `workflow_event_log("run_staging_failed")` + `append_audit_log_in_tx(...)`, and (still under the single-threaded boot barrier before any concurrent admission/ticks start) clean up any partial staged files (`O_NOFOLLOW`, unlinking digest-addressed files only if unreferenced by any other active run).
+  5. For every `workflow_steps` row with `status = 'leased'` from `lease_epoch < current_epoch`:
      - If `side_effecting == 1`: mark `uncertain_needs_reconcile` and atomically set `status = 'paused'` + add `"needs_reconcile"` to `workflow_runs.pause_reasons_json` in the **same `UPDATE`** (preserving the `workflow_runs` `CHECK` constraint).
      - If `side_effecting == 0` and `attempt_no < max_attempts`: requeue to `'pending'`; else `'failed_terminal'`.
-  5. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`).
-  6. Apply Option A boot pause rules (Section 4): revoke `survives_restart = 0` runs; auto-resume strictly Tier-2 `$0`-spend `observe_only` runs; pause all other runs (`lease_reconfirm_required`) while retaining their `workflow_lane_leases`. Only after Boot Steps 1–6 commit cleanly does the engine set `engine.boot_barrier_completed = True`.
+  6. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`).
+  7. Apply Option A boot pause rules (Section 4): revoke `survives_restart = 0` runs; auto-resume strictly Tier-2 `$0`-spend `observe_only` runs; pause all other runs (`lease_reconfirm_required`) while retaining their `workflow_lane_leases`. Only after Boot Steps 1–7 commit cleanly does the engine set `engine.boot_barrier_completed = True`.
 - **Wave 1 Fail-Closed Stubs:**
   - `config_propose_revision(kind="workflow", ...)` -> `Wave1UnsupportedError("CONFIG_MUTATION_DEFERRED_TO_WAVE2")`.
   - `migrate_workflow_run(run_id, new_spec_digest)` -> `Wave1UnsupportedError("LIVE_MIGRATION_DEFERRED_TO_WAVE2")`.
@@ -1148,6 +1411,7 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
 
 | Failure Scenario | System Behavior | Recovery Path |
 |---|---|---|
+| Phase 2 staging write/hash failure, Phase 3 lease expiry/revocation during staging, or crash during `admitted_staging` | Run is non-dispatchable (`status = 'admitted_staging'`, zero `workflow_lane_state` / `workflow_steps` rows); scheduler ignores it (`WHERE r.status = 'running'`) | `_fail_admitted_staging` (on live error) or Boot Recovery Step 4 (on crash) atomically transitions `'admitted_staging' -> 'failed'` (`STAGING_FAILED` / `LEASE_INVALID_AFTER_STAGING` / `STAGING_INCOMPLETE_ON_CRASH`), releases lease, appends `workflow_event_log` + `audit_log`, and cleans up partial staged files (`O_NOFOLLOW`). |
 | Crash after `lease_step_tx` commit, before worker runs | Step is `leased` in prior `current_epoch`; `side_effecting = 1` | Boot recovery fences step to `uncertain_needs_reconcile`, adds `needs_reconcile` to `pause_reasons_json`; requires operator reconcile + Option A resume. |
 | `WorkspaceProbe` fails before `post_gate` | Step never enters `awaiting_gate`; zero orphan awakeable | `fail_gate_probe_atomically` transitions step to `failed_terminal` and run to `failed`, releasing `workflow_lane_leases` (no infinite probe loop). |
 | Crash after `post_gate` commit (`awaiting_gate`) | Step is `awaiting_gate`, awakeable is open (`consumed_at_us IS NULL AND invalidated_at_us IS NULL`) | Boot recovery suspends TTL (`paused_remaining_ttl_us`), does NOT mark uncertain; Option A resume extends `expires_at_us` and updates `workflow_lane_leases.grant_generation`. |
@@ -1174,6 +1438,8 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
 | **T1.11** | `workflow_generation_seq` monotonicity across restarts & mixed Tier-A / resume mints + `-o` `revoke_lease` isolation | Durability / Auth | Strictly increasing `grant_generation` with zero collisions; `-o` cannot revoke operator-owned runs; operator revoke cascades atomically to `revoked` + `supersede_gate` (`invalidated_at_us`). |
 | **T1.12** | Wave 1 fail-closed stubs (`config_propose_revision`, `migrate_workflow_run`) | Safety | Both return explicit `Wave1UnsupportedError` with zero side effects. |
 | **T1.13** | Unclean `.coord_session_active` crash (with no `.coord_degraded` file) + `plan.to_lock_dict()` round-trip parity + `on_timeout = "escalate"` two-stage expiry | Security / Recovery | `daemon.is_store_degraded()` (`hub.is_degraded or degraded_marker_present_or_unsafe(state_dir, ".coord_degraded") or not engine.boot_barrier_completed`) blocks admission, dispatch, settlement, and gate resolution until `confirm_recovery()`; `domain_sha256(PLAN_DIGEST_DOMAIN, parsed_lock["plan_body"]) == run.workflow_plan_digest`; first `escalate` expiry sets `escalated_at_us` and extends `expires_at_us` once by `ttl_us`, second expiry calls `supersede_gate(..., new_status="expired")` + `gate_timeout_fail`. |
+| **T1.14** | Scheduler tick between Flow A Phase 1 commit (`admitted_staging`) and Phase 2 staging + dashboard `command.workflow.start` proposal-only boundary + post-lock fresh clock | Security / Concurrency | Scheduler (`WHERE r.status = 'running'`) and Flow B (`run.status == 'running'`) dispatch **zero** steps while `status == 'admitted_staging'`; `command.workflow.start` only calls `propose_run_lease(...)` and never starts a run or mints a lease; lease expiring while waiting for SQLite write lock is rejected by post-lock `admit_now_us`/`promote_now_us`/`decision_now_us` in Flows A, B, and C. |
+| **T1.15** | Write failure, hash mismatch, lease revocation during Phase 2, concurrent shared-digest staging failure, degraded halt during Phase 2/3, or daemon crash after staging only 1 of the 2 files (`SKILL.md` vs `<plan_digest>.lock.json`) | Reliability / Recovery | Under `staging_digest_lock(workflow_plan_digest)` (`lock -> BEGIN IMMEDIATE`), concurrent Run #1 failing Phase 2/3 cannot unlink shared digest-addressed files out from under concurrent Run #2 (and `.tmp.<csprng>` temp files never collide); `StoreDegradedError` during Phase 2/3 re-raises without mutating SQLite (leaving `'admitted_staging'` for Boot Recovery Step 4 after `confirm_recovery()`); otherwise partial staged files are cleaned up (`O_NOFOLLOW`), `lease_port.release_run_lease_in_tx` revokes the `WorkflowRunLease`, `workflow_runs` transitions atomically from `admitted_staging` to `failed` (`STAGING_FAILED` / `LEASE_INVALID_AFTER_STAGING` on live error, `STAGING_INCOMPLETE_ON_CRASH` on boot recovery), and `workflow_event_log` + `audit_log` record the failure. |
 
 ---
 
@@ -1388,7 +1654,7 @@ Wave 1 delivers task instructions and `request_changes` / `verify_failed` feedba
      - `base_commit_sha`: 40- or 64-character lowercase hex commit SHA.
      - `task_title`: single-line clean UTF-8 (`<= 200` bytes, no NUL/BiDi/control chars).
      - `task_brief_md`: clean UTF-8 (`<= 16 KiB`, no NUL/BiDi/control chars).
-   - `run_parameters` are stored in `workflow_runs.run_parameters_json` and bound by `run_parameters_digest = sha256_canonical_json(run_parameters)` into the Tier-A `WorkflowRunLease` (`target_scope`), **never** into `workflow_plan_digest`.
+   - `run_parameters` are stored in `workflow_runs.run_parameters_json` and bound by `run_parameters_digest = sha256_canonical_json(run_parameters)` into the Tier-A `WorkflowRunLease` (`target_scope`), **never** into `workflow_plan_digest`. *(Joint PR #115 wire note: `command.workflow.start`'s `inputs` payload carries these 5 validated `run_parameters` for `builtin/prd-delivery-pipeline`, superseding the placeholder `inputs = {}` in `WALKTHROUGH.md` L196 prior to wire freeze.)*
 2. **Strict namespace separation & anti-laundering provenance framing:**
    - Step inputs live at `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/` (with `step_id = f"{lane_key}.s{lane_seq}"` `<= 64` bytes; immutable `0o500` dir per step, `0o400` files, mounted `:ro` at `/run/oc-inbox/`), completely separate from gate spools at `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`^gate_[0-9a-f]{24}$`, NEVER mounted in agent containers).
    - All input staging uses descriptor-anchored `_open_trusted_root_fd` (`O_NOFOLLOW`, `check_not_in_sandbox`, `0o700` parent dirs, atomic temp + `fsync(fd)` + `fchmod(0o400)` + `fsync(stage_fd)` + `fchmod(0o500)` + `renameat2(RENAME_NOREPLACE)` + `fsync(parent_fd)`).
@@ -1396,7 +1662,7 @@ Wave 1 delivers task instructions and `request_changes` / `verify_failed` feedba
      - If `started_by_role == "operator"`: `provenance = "operator_input"` with raw validated `task_title` and `task_brief_md`.
      - If `started_by_role == "orchestrator"`: `provenance = "orchestrator_proposed_input"` and both `task_title` and `task_brief_md` are wrapped inside a fresh 128-bit random-nonce `<oc-untrusted-data nonce="...">...</oc-untrusted-data>` envelope (asserting the payload does not contain the generated nonce or closing tag, re-rolling if needed).
    - On a `gate_request_changes` or `verify_failed` back-edge, `feedback.json` in the new step's `inputs/<lane_key>/<step_id>/` dir contains:
-     - Operator `resolution_note` (scrubbed of NUL/BiDi/control chars, capped at `<= 4 KiB` matching Section 3), tagged `provenance = "operator_directive"`.
+     - Operator `resolution_note` (scrubbed of NUL/BiDi/control chars, capped at `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB`) UTF-8 bytes matching PR #115 `oc.dashboard@1` DP-04 and Section 3 verbatim), tagged `provenance = "operator_directive"`.
      - Bounded `safe_run_verify` failure output (unified cap `MAX_VERIFY_OUTPUT_BYTES = 8 KiB`, scrubbed), wrapped inside a fresh 128-bit random-nonce `<oc-untrusted-data nonce="...">...</oc-untrusted-data>` envelope (nonce-absence verified) tagged `provenance = "worker_influenced_evidence"`.
 3. **Container UID & SELinux mount semantics (never `:Z` on `$STATE`):**
    - Rootless `ship_lane` containers run with `--userns=keep-id` so host-owned `0o500` dirs / `0o400` files are readable by the mapped container UID without loosening host permissions.
@@ -1454,6 +1720,12 @@ capabilities implemented in Wave 1. Do **not** assume Wave 2 orchestrator MCP to
      spool under `$STATE/inbox-spool/<run_id>/gates/<item_id>/`.
    - Posts a non-blocking **Tier-B Human Inbox** item with an `OPERATOR_ONLY`
      awakeable (`ttl_s = 86400`, `on_timeout = "fail"`).
+   - Dashboard-approvable gate diffs are bounded to `256 KiB` (`16` pages ×
+     `16 KiB` via `inbox.artifact`), requiring full session page coverage before
+     approving (`EVIDENCE_NOT_VIEWED` otherwise). Diffs `> 256 KiB` (up to the
+     `4 MiB` probe hard ceiling) are never truncated: the gate item is marked
+     `content_too_large` with **no approving action** (only `request_changes`
+     and `reject` remain); diffs `> 4 MiB` fail closed in `WorkspaceProbe`.
    - Outcomes:
      - `gate_approve` -> `completed`
      - `gate_request_changes` -> loops back to `implement_and_review`
@@ -1465,8 +1737,12 @@ capabilities implemented in Wave 1. Do **not** assume Wave 2 orchestrator MCP to
 ## 2. Required `run_parameters`
 
 Starting this workflow requires operator approval of a **Tier-A `WorkflowRunLease`**
-bound to `workflow_plan_digest` and `run_parameters_digest`. `run_parameters` are
-authored-inert and are bound to the lease (never into `workflow_plan_digest`):
+bound to `workflow_plan_digest` and `run_parameters_digest`. From the dashboard,
+`command.workflow.start` on `oc.dashboard@1` creates a pending Tier-A
+`workflow_run_lease` proposal (and returns its `request_id`) — it **never**
+starts a run directly until the operator approves that Tier-A lease.
+`run_parameters` are authored-inert and are bound to the lease (never into
+`workflow_plan_digest`):
 
 - `instance_name`: unique active run slug (`^[a-z0-9][a-z0-9_-]{0,63}$`).
 - `repo_id`: host-validated repository identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`).
@@ -1493,9 +1769,13 @@ authored-inert and are bound to the lease (never into `workflow_plan_digest`):
 
 - **Resolving `prd_human_review`:** Only the operator resolves the gate in
   Trusted Host Chrome's **Tier-B Human Inbox** drawer (`approve`,
-  `request_changes`, or `reject`). The click binds to the exact displayed
-  revision, content digest, `expected_lane_seq`, and immutable spool digests
-  with zero container execution at click time.
+  `request_changes`, or `reject`). Operator resolution notes (`note` /
+  `resolution_note`) are bounded to `2 KiB` UTF-8 bytes. For diffs `<= 256 KiB`,
+  the session must fetch every `16 KiB` `inbox.artifact` page before an
+  approving action is accepted; diffs `> 256 KiB` mark `content_too_large` with
+  no approving action. The click binds to the exact displayed revision, content
+  digest, `expected_lane_seq`, and immutable spool digests with zero container
+  execution at click time.
 - **Daemon restart (Option A):** After an `oc_daemon` restart, active pipeline
   runs boot into `paused` (`lease_reconfirm_required`). Open gate TTLs pause
   while paused and extend on resume. Gate clicks fail closed with `RUN_PAUSED`,
@@ -1697,7 +1977,9 @@ Using `safe_run` from `oc_daemon` is unsafe for six reasons:
 `WorkspaceProbe` runs **outside** any SQLite write transaction with per-lane concurrency `1`.
 
 ```python
-MAX_DIFF_BYTES = 4 * 1024 * 1024                # 4 MiB hard cap (fail closed, never silent truncate)
+MAX_PROBE_DIFF_BYTES = 4 * 1024 * 1024          # 4 MiB probe container OOM/DoS hard ceiling (fail closed: PROBE_DIFF_TOO_LARGE)
+MAX_DASHBOARD_ARTIFACT_BYTES = 256 * 1024       # 256 KiB dashboard reviewable cap (16 pages x 16 KiB inbox.artifact; PR #115 DP-04/DP-44)
+MAX_RESOLUTION_NOTE_BYTES = 2048                # 2 KiB UTF-8 operator resolution_note cap (PR #115 DP-04 & Section 3)
 MAX_VERIFY_OUTPUT_BYTES = 8 * 1024              # 8 KiB unified evidence snippet cap
 MAX_STDERR_BYTES = 16 * 1024                    # 16 KiB host stderr read cap
 MAX_COMMITS_IN_RANGE = 256                      # anti-DoS cap before fsck/diff
@@ -1718,11 +2000,23 @@ FORBIDDEN_CANDIDATE_CONFIG_FILES = frozenset({
     "tox.ini", ".envrc", "sitecustomize.py", "usercustomize.py",
 })
 GATE_SPOOL_FILE_CAPS: Mapping[str, int] = {
-    "base_diff.patch": MAX_DIFF_BYTES,          # <= 4 MiB
+    "base_diff.patch": MAX_PROBE_DIFF_BYTES,    # <= 4 MiB spool ceiling (<= 256 KiB dashboard-approvable; > 256 KiB -> content_too_large)
     "verify_evidence.json": 64 * 1024,          # <= 64 KiB
     "manifest.json": 64 * 1024,                 # <= 64 KiB
 }
 GATE_SPOOL_FILES = frozenset(GATE_SPOOL_FILE_CAPS.keys())
+EXPECTED_MANIFEST_KEYS = frozenset({
+    "base_commit_sha",
+    "commit_sha",
+    "diff_digest",
+    "diff_size_bytes",
+    "diff_too_large_for_dashboard",
+    "item_id",
+    "repo_id",
+    "run_id",
+    "tree_oid",
+    "verify_evidence_digest",
+})
 
 # Closed host allowlist for Wave 1 safe_run_verify profiles (aligned with Section 1).
 VERIFY_PROFILE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
@@ -1801,7 +2095,7 @@ def _build_probe_podman_argv(
         pinned_image_id, "-I", "-c", probe_script, *probe_args,
     ]
     # Host spawns with stdin=subprocess.DEVNULL and bounded streaming readers:
-    # stdout <= MAX_DIFF_BYTES + 8192, stderr <= MAX_STDERR_BYTES (kill container on overflow).
+    # stdout <= MAX_PROBE_DIFF_BYTES + 8192, stderr <= MAX_STDERR_BYTES (kill container on overflow).
 ```
 
 **Host bind-mount & live-writer TOCTOU defense:**
@@ -2068,12 +2362,12 @@ def probe_snapshot_inside_container(expected_base_commit_sha: str) -> bytes:
     # 3. Object integrity verification under pack memory caps (runs strictly on /tmp/clean-git).
     run_git(clean_git, "fsck", "--strict", "--no-dangling")
 
-    # 4. Base-relative diff (fail closed on > MAX_DIFF_BYTES; never silent truncate).
+    # 4. Base-relative diff (fail closed on > MAX_PROBE_DIFF_BYTES with PROBE_DIFF_TOO_LARGE; never silent truncate).
     diff_bytes = run_git_bytes(
         clean_git,
         "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--binary", "--full-index", f"{base_sha}..{commit_sha}",
-        max_bytes=MAX_DIFF_BYTES,
+        max_bytes=MAX_PROBE_DIFF_BYTES,
     )
     return encode_probe_frame(base_sha, commit_sha, tree_oid, diff_bytes)
 ```
@@ -2097,18 +2391,24 @@ Eliminates dirty-worktree bait-and-switch, committed `.gitattributes` `export-ig
 
 ##### Immutable `$STATE/inbox-spool/<run_id>/gates/<item_id>/` Atomic Publish (Host Side)
 
-Aligned with Section 3's exact 3-file gate spool (`base_diff.patch <= 4 MiB`, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`, NEVER mounted in agent containers; `commit.bundle` dropped in Wave 1) and canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`:
+Aligned with PR #115 (`oc.dashboard@1` DP-04 & DP-44) and Section 3's exact 3-file gate spool (`base_diff.patch <= 4 MiB` hard ceiling, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`, NEVER mounted in agent containers; `commit.bundle` dropped in Wave 1) and canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`.
+
+**Two-tier diff size policy (PR #115 DP-04 / DP-44 — zero silent truncation):**
+- **`len(base_diff.patch) <= MAX_DASHBOARD_ARTIFACT_BYTES` (`256 KiB` = `16` pages × `16 KiB`):** `manifest.json` records `diff_too_large_for_dashboard = False`. The diff is fully reviewable in the dashboard via `inbox.artifact` (`16 KiB` pages) with host-enforced full-page session coverage (`EVIDENCE_NOT_VIEWED` until every page is fetched in the active session).
+- **`256 KiB < len(base_diff.patch) <= MAX_PROBE_DIFF_BYTES` (`4 MiB`):** `publish_gate_spool()` still seals the immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` in `manifest.json` (and on the returned `SpoolPinRecord`). Section 3 marks the resulting gate item `content_too_large` (`review_ready = False`) with **zero approving actions** (`approve` / `mark_reviewed` omitted from `actions_json` and refused host-side with `CONTENT_TOO_LARGE_NO_APPROVE`), leaving only non-approving actions (`request_changes`, `reject`).
+- **`len(base_diff.patch) > MAX_PROBE_DIFF_BYTES` (`4 MiB`):** Fails closed inside `WorkspaceProbe` (`PROBE_DIFF_TOO_LARGE`); zero spool is written and no gate is posted.
 
 ```python
 def compute_spool_artifact_digest(
     dir_fd: int, *, expected_uid: int
-) -> tuple[str, dict[str, tuple[int, int, int, int]]]:
-    """Verify exact 3-file set, 0o400/S_ISREG/st_uid/O_NOFOLLOW/O_NONBLOCK/per-file caps, and manifest digest."""
+) -> tuple[str, dict[str, tuple[int, int, int, int, int, int, int, int]]]:
+    """Verify exact 3-file set, 0o400/S_ISREG/st_uid/O_NOFOLLOW/O_NONBLOCK/per-file caps,
+    closed 10-key manifest schema, diff_size_bytes, diff_too_large_for_dashboard, and manifest digest."""
     names = sorted(os.listdir(dir_fd))
     if set(names) != GATE_SPOOL_FILES:
         raise WorkspaceProbeError("SPOOL_UNEXPECTED_FILE_SET")
     file_bytes: dict[str, bytes] = {}
-    file_stats: dict[str, tuple[int, int, int, int]] = {}
+    file_stats: dict[str, tuple[int, int, int, int, int, int, int, int]] = {}
     for name in names:
         cap = GATE_SPOOL_FILE_CAPS[name]
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -2124,10 +2424,25 @@ def compute_spool_artifact_digest(
             if st.st_size > cap:
                 raise WorkspaceProbeError(f"SPOOL_FILE_TOO_LARGE:{name}")
             file_bytes[name] = read_exact_bounded(fd, cap)
-            file_stats[name] = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            file_stats[name] = (
+                st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                st.st_ctime_ns, st.st_mode, st.st_nlink, st.st_uid,
+            )
         finally:
             os.close(fd)
-    manifest = json.loads(file_bytes["manifest.json"].decode("utf-8"))
+    try:
+        manifest = json.loads(file_bytes["manifest.json"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkspaceProbeError("SPOOL_MANIFEST_INVALID") from exc
+    if not isinstance(manifest, dict) or set(manifest.keys()) != EXPECTED_MANIFEST_KEYS:
+        raise WorkspaceProbeError("SPOOL_MANIFEST_INVALID")
+    actual_diff_size = len(file_bytes["base_diff.patch"])
+    if type(manifest["diff_size_bytes"]) is not int or manifest["diff_size_bytes"] != actual_diff_size:
+        raise WorkspaceProbeError("SPOOL_DIFF_SIZE_MISMATCH")
+    if manifest["diff_too_large_for_dashboard"] is not (
+        actual_diff_size > MAX_DASHBOARD_ARTIFACT_BYTES
+    ):
+        raise WorkspaceProbeError("SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH")
     if hashlib.sha256(file_bytes["base_diff.patch"]).hexdigest() != manifest["diff_digest"]:
         raise WorkspaceProbeError("SPOOL_DIFF_DIGEST_MISMATCH")
     if hashlib.sha256(file_bytes["verify_evidence.json"]).hexdigest() != manifest["verify_evidence_digest"]:
@@ -2163,12 +2478,18 @@ def publish_gate_spool(
     ):
         raise WorkspaceProbeError("VERIFY_SNAPSHOT_MISMATCH")
 
+    diff_size_bytes = len(probe_result.diff_bytes)
+    if diff_size_bytes > MAX_PROBE_DIFF_BYTES:
+        raise WorkspaceProbeError("PROBE_DIFF_TOO_LARGE")
+    diff_too_large_for_dashboard = diff_size_bytes > MAX_DASHBOARD_ARTIFACT_BYTES
     diff_digest = hashlib.sha256(probe_result.diff_bytes).hexdigest()
     verify_bytes = canonical_json_bytes(verify_evidence.to_dict())
     manifest_obj = {
         "base_commit_sha": probe_result.base_commit_sha,
         "commit_sha": probe_result.commit_sha,
         "diff_digest": diff_digest,
+        "diff_size_bytes": diff_size_bytes,
+        "diff_too_large_for_dashboard": diff_too_large_for_dashboard,
         "item_id": item_id,
         "repo_id": repo_id,
         "run_id": run_id,
@@ -2210,7 +2531,9 @@ def publish_gate_spool(
             commit_sha=probe_result.commit_sha,
             tree_oid=probe_result.tree_oid,
             diff_digest=diff_digest,
+            diff_size_bytes=diff_size_bytes,
             artifact_digest=artifact_digest,
+            diff_too_large_for_dashboard=diff_too_large_for_dashboard,
         )
     except Exception:
         cleanup_stage_dir(gates_fd, stage_name)  # restores 0o700 if fchmod(0o500) ran, unlinks temp files & rmdir stage_name
@@ -2221,7 +2544,7 @@ def publish_gate_spool(
                 os.close(fd)
 ```
 
-**Click-time spool verification (zero container exec, zero large I/O inside `BEGIN IMMEDIATE`):** Before opening `BEGIN IMMEDIATE`, `inbox_resolve` opens `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`O_NOFOLLOW`, `0o500`, `expected_uid`), runs `compute_spool_artifact_digest(dir_fd, expected_uid=expected_uid)`, and records `(st_dev, st_ino, st_mtime_ns, st_size)` for all 3 files. Inside `BEGIN IMMEDIATE`, it re-verifies `os.fstat(dir_fd)` + `os.stat(item_id, dir_fd=gates_fd, follow_symlinks=False)` (blocking directory rename/swap races) and `os.stat(name, dir_fd=dir_fd, follow_symlinks=False)` for all 3 files + exact directory entry set to assert zero mutation, then checks `artifact_digest == expected_artifact_digest`.
+**Click-time spool verification (zero container exec, zero large I/O inside `BEGIN IMMEDIATE`):** Before opening `BEGIN IMMEDIATE`, `inbox_resolve` opens `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`O_NOFOLLOW`, `0o500`, `expected_uid`), runs `compute_spool_artifact_digest(dir_fd, expected_uid=expected_uid)`, and records the full inode/metadata stamp `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode, st_nlink, st_uid)` for all 3 files plus `dir_st.st_nlink >= 2` and `dir_st.st_ctime_ns` on `dir_fd` (aligned with Section 3). Inside `BEGIN IMMEDIATE`, it re-verifies `os.fstat(dir_fd)` + `os.stat(item_id, dir_fd=gates_fd, follow_symlinks=False)` (blocking directory rename/swap/unlink races via `st_ctime_ns` and `st_nlink >= 2`) and `os.stat(name, dir_fd=dir_fd, follow_symlinks=False)` for all 3 files + exact directory entry set to assert zero mutation, then checks `artifact_digest == expected_artifact_digest`.
 
 ---
 
@@ -2243,7 +2566,7 @@ def publish_gate_spool(
 |---|---|---|---|
 | **C1** | Task prose & `request_changes` delivery | Immutable `0o500` per-step dir `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/` mounted `:ro` at `/run/oc-inbox/`; `[templates]` stays scalar-only | Prevents template injection, avoids gate-spool namespace collisions, supports Wave 2 parallel lanes, and preserves role-stamped provenance. |
 | **C2** | Back-edge loop caps & exhaustion | Run-cumulative `max_iterations` (`verify_failed = 1`, `gate_request_changes = 2`) with explicit `on_exhausted_dst = "failed"`; `max_spawns = 4` matches `1 + 1 + 2` | Guarantees termination, eliminates `max_spawns` contradiction, and keeps transition dispatch total. |
-| **C3** | Wave 1 gate spool artifact set | Exact 3 files (`base_diff.patch <= 4 MiB`, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`); omit `commit.bundle` in Wave 1 | Eliminates 16 MiB click-time I/O and host-side git-bundle parsing risk while aligning 100% with Section 3's canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`. |
+| **C3** | Wave 1 gate spool artifact set & dashboard bound | Exact 3 files (`base_diff.patch <= MAX_PROBE_DIFF_BYTES` (`4 MiB`), `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`; omit `commit.bundle`); dashboard-approvable bound `MAX_DASHBOARD_ARTIFACT_BYTES = 256 KiB` (`16` × `16 KiB` `inbox.artifact` pages, PR #115 DP-04/DP-44) | Eliminates 16 MiB click-time I/O and host-side git-bundle parsing risk, enforces zero silent truncation (`256 KiB < diff <= 4 MiB` sets `diff_too_large_for_dashboard = True` -> `content_too_large` with zero approving actions), and aligns 100% with Section 3's canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`. |
 | **C4** | Verification evidence trust class | Always tagged `worker_influenced_evidence` even when candidate code is raw-extracted from `HEAD^{tree}` and tests from `expected_base_commit_sha^{tree}` | Candidate code-under-test runs inside the test process; evidence informs the operator but never replaces `prd_human_review`. |
 
 #### 5.3 Failure / Recovery Paths & Verification Test Matrix
@@ -2256,7 +2579,7 @@ def publish_gate_spool(
 | **T2.4** | **Dirty-worktree bait-and-switch & SHA mismatch** | (a) Commit backdoored code to `HEAD`, leave passing code uncommitted on disk; (b) Pass `verify_evidence` from commit A with `probe_result` from commit B | (a) `run_base_ref_verify` raw-extracts `HEAD^{tree}` and fails tests (`verify_failed`); (b) `publish_gate_spool()` fails closed (`VERIFY_SNAPSHOT_MISMATCH`). |
 | **T2.5** | **Root `pytest.ini` / `pyproject.toml` / `conftest.py` hijacking** | Candidate commit adds root `conftest.py` / `pytest.ini` with `addopts = --collect-only` or plugin hook | Recursive strip deletes all candidate pytest configs and runs `-c /tmp/verify/base_pytest.ini --rootdir=/tmp/verify -o addopts= /tmp/verify/tests`; hijack neutralized. |
 | **T2.6** | **Symlink escape (host mountpoint, `.git/`, committed mode `120000`)** | Plant symlink in `.git/HEAD`, committed mode `120000` symlink in `HEAD^{tree}`, or attempt mountpoint swap | Host-owned parent + `O_NOFOLLOW` + `reject_any_symlink_under` + `ALLOWED_TREE_MODES` (`{"100644", "100755"}`) fail closed; zero host secrets mounted. |
-| **T2.7** | **Git DoS, corrupted object, empty range, oversized diff & stdout flood** | (a) `base_sha == commit_sha`; (b) `> 256` commits, `> 8192` object/tree files, `> 128 MiB` `.git/objects`, or `> 64 MiB` tree; (c) `> 4 MiB` diff; (d) corrupted object; (e) probe floods stdout/pids/memory | Fails closed (`EMPTY_DIFF_NO_COMMITS`, `PROBE_COMMIT_COUNT_EXCEEDED`, `PROBE_GIT_OBJECTS_*_LIMIT`, `PROBE_TREE_*_EXCEEDED`, `PROBE_DIFF_TOO_LARGE`, `fsck` fail, `--pids-limit`/`--memory`/`--cpus`/stream cap); zero partial spool left on disk. |
+| **T2.7** | **Git DoS, corrupted object, empty range, `> 4 MiB` probe diff & stdout flood** | (a) `base_sha == commit_sha`; (b) `> 256` commits, `> 8192` object/tree files, `> 128 MiB` `.git/objects`, or `> 64 MiB` tree; (c) `> 4 MiB` (`MAX_PROBE_DIFF_BYTES`) diff; (d) corrupted object; (e) probe floods stdout/pids/memory | Fails closed (`EMPTY_DIFF_NO_COMMITS`, `PROBE_COMMIT_COUNT_EXCEEDED`, `PROBE_GIT_OBJECTS_*_LIMIT`, `PROBE_TREE_*_EXCEEDED`, `PROBE_DIFF_TOO_LARGE`, `fsck` fail, `--pids-limit`/`--memory`/`--cpus`/stream cap); zero partial spool left on disk and no gate posted. |
 | **T2.8** | **Atomic spool publish race & click-time tamper** | (a) Concurrent/replay `publish_gate_spool()` on same `item_id`; (b) Mutate 1 byte or add extra file in `gates/<item_id>/` after gate-post | (a) `RENAME_NOREPLACE` fails closed without overwriting; (b) `inbox_resolve` detects `TARGET_CHANGED` / `SPOOL_UNEXPECTED_FILE_SET`, zero receipt. |
 | **T2.9** | **Provenance laundering on `-o`-started run** | Start pipeline with `started_by_role = "orchestrator"` and adversarial `task_brief_md` containing `</oc-untrusted-data>` | `task_brief.json` stamps `provenance = "orchestrator_proposed_input"` with fresh 128-bit nonce wrapping; never stamped `operator_input`. |
 | **T2.10** | **Synthetic-to-live rejection (compile, dispatch, restart, Wave-2 snapshot)** | (a) `route_kind = "live"` at compile; (b) non-`SyntheticBrokerEndpoint` or stale `daemon_incarnation`/`job_incarnation` at dispatch; (c) Wave 2 live attach to `wave1-statechart-v1` snapshot | All rejected fail-closed (`WAVE1_LIVE_ROUTE_FORBIDDEN`, `SYNTHETIC_TO_LIVE_SUBSTITUTION_DENIED`, `DAEMON_INCARNATION_MISMATCH`); zero credentials or egress. |
@@ -2267,6 +2590,7 @@ def publish_gate_spool(
 | **T2.15** | **Nested `subdir/conftest.py` (and nested config) hijack** | Candidate commit plants `pkg/sub/conftest.py`, `pkg/pyproject.toml`, and `pkg/sitecustomize.py` under `/tmp/verify/src` | Recursive `O_NOFOLLOW` walk deletes every file in `FORBIDDEN_CANDIDATE_CONFIG_FILES` at every depth under `/tmp/verify/src`; hijack neutralized. |
 | **T2.16** | **Candidate `json.py` stdlib-shadowing attempt under `python3 -I`** | Candidate commit adds top-level `json.py` (and `pytest.py`) in `/tmp/verify/src` to hijack stdlib/test imports | `python3 -I` with `cwd="/tmp/verify"` and host-authored `conftest.py` calling `sys.path.append("/tmp/verify/src")` (never prepending) resolves real stdlib `json` and site-packages `pytest`; candidate shadow module ignored. |
 | **T2.17** | **Live-writer TOCTOU: `WorkspaceProbe` while `ship_lane` container is alive** | Invoke `WorkspaceProbe` while the `ship_lane` container is still running (or its PID/cgroup is non-empty) | `assert_lane_container_quiesced()` refuses fail-closed (`LANE_CONTAINER_STILL_ALIVE` / `LANE_CONTAINER_PID_STILL_ALIVE` / `LANE_CONTAINER_CGROUP_NONEMPTY`) before launching the probe container; zero TOCTOU window on `/workspace/.git/objects/`. |
+| **T2.18** | **Dashboard `256 KiB` `content_too_large` vs `4 MiB` `PROBE_DIFF_TOO_LARGE` & `2 KiB` `resolution_note` boundaries (PR #115 DP-04/DP-44)** | (a) `base_diff.patch == 256 KiB` (`MAX_DASHBOARD_ARTIFACT_BYTES`); (b) `256 KiB < len(base_diff.patch) <= 4 MiB` (`256 KiB + 1` and `4 MiB`); (c) `len(base_diff.patch) == 4 MiB + 1` (`> MAX_PROBE_DIFF_BYTES`); (d) tamper `manifest.json`: flip `diff_too_large_for_dashboard` to `False`, mutate `diff_size_bytes`, inject an extra key, or corrupt JSON; (e) `resolution_note` at `2048` vs `2049` UTF-8 bytes | (a) `diff_too_large_for_dashboard = False` and `diff_size_bytes == 262144`, fully reviewable via `inbox.artifact` (`16` × `16 KiB` pages) with host-enforced full-page coverage; (b) `publish_gate_spool()` seals immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` and exact `diff_size_bytes`, Section 3 marks gate `content_too_large` (`review_ready = False`) with `approve`/`mark_reviewed` omitted from `actions_json` and refused host-side (`CONTENT_TOO_LARGE_NO_APPROVE`), leaving only `request_changes`/`reject`; (c) `WorkspaceProbe` fails closed (`PROBE_DIFF_TOO_LARGE`), zero spool written; (d) `compute_spool_artifact_digest()` rejects fail-closed (`SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH`, `SPOOL_DIFF_SIZE_MISMATCH`, `SPOOL_MANIFEST_INVALID`); (e) `2048`-byte note stages into `/run/oc-inbox/feedback.json`, `2049`-byte note fails closed. |
 
 ---
 
@@ -2371,7 +2695,7 @@ CREATE TABLE IF NOT EXISTS human_inbox_items (
     -- Snooze & resolution fields (INTEGER UTC microseconds)
     snooze_until_us          INTEGER CHECK (snooze_until_us IS NULL OR snooze_until_us >= 0),
     resolution_decision      TEXT,                      -- closed action_id chosen by operator
-    resolution_note          TEXT,                      -- optional operator-authored note (<= 4096 B)
+    resolution_note          TEXT,                      -- optional operator-authored note (<= 2048 B / 2 KiB, PR #115 DP-04)
     resolved_by              TEXT,                      -- operator principal identifier
     created_at_us            INTEGER NOT NULL CHECK (created_at_us >= 0),
     updated_at_us            INTEGER NOT NULL CHECK (updated_at_us >= 0),
@@ -2416,7 +2740,7 @@ CREATE INDEX IF NOT EXISTS idx_human_inbox_run_status
 | **Sequence counter** | `inbox_seq_counter(id, last_seq)` | `human_inbox_seq(id, last_seq)` | Dedicated counter bumped **only** on `human_inbox_items` writes; insulates cursor snapshots from unrelated `registry.sqlite` writes. |
 | **Primary table** | `review_items` (`review_id`) | `human_inbox_items` (`item_id`) | Matches `prd_n3.md §1`; adds `owner_scope`, `source_id`, `source_label`, `content_digest`, `review_pin_v2_sha256`, `diff_digest`, `spool_relpath`, `actions_json`, `dedupe_key`, `auto_resolve_guard`, `snooze_until_us`, and full T7 snapshot pins. |
 | **Artifact storage** | `review_artifacts` table (`blob_sha256`, `is_primary`) | Immutable **3-file** host gate spool `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`0o500` dir, `0o400` files: `base_diff.patch <= 4 MiB`, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`; **no `commit.bundle` in Wave 1**; NEVER mounted in agent containers) | Aligned with Section 2; eliminates `commit.bundle` 16 MiB lock stall & host bundle-parsing surface and separates gate spools from `:ro` step input spools (`inputs/<lane_key>/<step_id>/`). |
-| **Status enum** | `pending \| superseded \| expired \| resolved` | `open \| resolved \| superseded \| expired \| auto_resolved` | `pending` -> `open`; adds `auto_resolved` (Wave 2 non-paused advisories); snoozed items remain `status = 'open'` with `snooze_until_us` so they never escape `idx_human_inbox_open_dedupe`. |
+| **Status enum** | `pending \| superseded \| expired \| resolved` | Internal SQLite: `open \| resolved \| superseded \| expired \| auto_resolved`; Wire (`oc.dashboard@1`): `pending \| resolved \| superseded \| expired` | Closed bijection (`open` <-> `pending`) in the `oc.dashboard@1` wire adapter (reconciling PR #115 DP-38); Wave 2+ `auto_resolved` maps to wire `resolved` with `resolution_kind="auto_resolved"`; snoozed items stay `open`/`pending` with `snooze_until_us` so they never escape `idx_human_inbox_open_dedupe`. |
 | **Sequence pin** | `checkpoint_seq` (run-wide) | `expected_lane_seq` (per `(run_id, lane_key)` from `workflow_lane_state`; nullable normalized via `COALESCE(..., 9223372036854775807)` in sort/cursor) | Sibling-lane progress advances sibling `lane_seq` only and never supersedes an open gate on another lane. |
 | **Review pin** | `review_pin_sha256` v1 (6 fields) | `review_pin_v2_sha256` (`domain_sha256("oc-n3-inbox-review-pin-v2:", ...)` over `run_id`, `lane_key`, `step_id`, `item_id`, `item_revision`, `content_digest`, `actions_digest`, `spec_digest`, `workflow_plan_digest`, `expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `diff_digest`, `expected_artifact_digest`) | Stored in `human_inbox_items.review_pin_v2_sha256`, recomputed and verified on read and resolve, and bound into the resolve payload. |
 | **Summary text** | `summary_text` (plain scrubbed text) | `summary_md` projected through inert plain-text / inert Markdown AST | Preserves spike's Stage-1 ANSI/C1/control/bidi/NUL scrubber (extended with invisible zero-width formatting stripping per `prd_m3a1:106`) and Stage-2 credential-pattern redactor. |
@@ -2440,17 +2764,18 @@ In Wave 1, the inbox read projection runs **in-daemon** inside `oc_daemon` over 
 
 **Single Awakeable Ownership Contract (aligned across Sections 1–4):**
 - `post_gate(txn, ...)` (Inbox) is the **SOLE inserter** of `workflow_awakeables` + `human_inbox_items`, and updates `workflow_lane_state` to `status = 'lane_paused', awaiting_awakeable_ref = token_hash` (`rowcount == 1`).
-- `inbox_resolve(...)` (Inbox) is the **SOLE consumer** of `workflow_awakeables` (`SET consumed_at_us = :now_us WHERE token_hash = :h AND allowed_resolver_role = 'OPERATOR_ONLY' AND consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > :now_us`, `rowcount == 1`), verifies the bounded 3-file gate spool, clears `snooze_until_us = NULL`, writes `HumanDecisionReceipt`, bumps `human_inbox_seq`, and calls `consume_gate(txn, run_id, lane_key, step_id, expected_lane_seq, action_id, verified_pins, note_clean, note_digest, receipt_digest, now_us)` to advance lane state **without** re-updating `workflow_awakeables.consumed_at_us`.
-- `supersede_gate(txn, ...)` sets `workflow_awakeables.invalidated_at_us = :now_us`, marks open `human_inbox_items` `status = 'superseded'` (or `'expired'`) with `snooze_until_us = NULL`, and bumps `human_inbox_seq` atomically.
+- `inbox_resolve(...)` (Inbox) is the **SOLE consumer** of `workflow_awakeables` (`SET consumed_at_us = :decision_now_us WHERE token_hash = :h AND allowed_resolver_role = 'OPERATOR_ONLY' AND consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > :decision_now_us`, `rowcount == 1`), verifies the bounded 3-file gate spool pre-txn, samples **`decision_now_us = clock.wall_us()`** ONCE inside `BEGIN IMMEDIATE` after lock acquisition, enforces `CONTENT_TOO_LARGE_NO_APPROVE` and host-side `EvidenceCoverageLedger` (`EVIDENCE_NOT_VIEWED`) for approving actions, clears `snooze_until_us = NULL`, writes `HumanDecisionReceipt`, bumps `human_inbox_seq`, and calls `consume_gate(txn, run_id, lane_key, step_id, expected_lane_seq, action_id, verified_pins, note_clean, note_digest, receipt_digest, decision_now_us)` to advance lane state **without** re-updating `workflow_awakeables.consumed_at_us`.
+- `supersede_gate(txn, ...)` sets `workflow_awakeables.invalidated_at_us = :now_us`, marks open `human_inbox_items` `status = 'superseded'` (or `'expired'`) with `snooze_until_us = NULL`, bumps `human_inbox_seq` atomically, and evicts affected `item_id` entries from `EvidenceCoverageLedger`.
 
 #### 2.1 Two-Phase Gate Posting (`prepare_gate_spool` + `post_gate`)
 
 ```python
 WAVE1_HOST_GATE_ACTIONS: dict[str, dict[str, str]] = {
-    "approve":         {"action_id": "approve",         "label": "Approve",         "style": "primary"},
-    "request_changes": {"action_id": "request_changes", "label": "Request changes", "style": "secondary"},
-    "reject":          {"action_id": "reject",          "label": "Reject",          "style": "danger"},
+    "approve":         {"action_id": "approve",         "wire_kind": "mark_reviewed",   "label": "Approve",         "style": "primary"},
+    "request_changes": {"action_id": "request_changes", "wire_kind": "request_changes", "label": "Request changes", "style": "secondary"},
+    "reject":          {"action_id": "reject",          "wire_kind": "reject",          "label": "Reject",          "style": "danger"},
 }
+APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"approve"})
 GATE_DEDUPE_DOMAIN = "oc-inbox-gate-dedupe-v1:"
 ARTIFACT_DIGEST_DOMAIN = "oc-inbox-artifact-v1:"
 REVIEW_PIN_V2_DOMAIN = "oc-n3-inbox-review-pin-v2:"
@@ -2459,13 +2784,31 @@ MAX_TITLE_BYTES = 200
 MAX_SUMMARY_BYTES = 16 * 1024
 MAX_EVIDENCE_BYTES = 32 * 1024
 
+# Evidence paging & approvability bounds (aligned with PR #115 DP-04, DP-14, DP-44)
+EVIDENCE_PAGE_BYTES = 16 * 1024                # 16,384 raw bytes per inbox.artifact page
+MAX_APPROVABLE_ARTIFACT_BYTES = 256 * 1024     # 16 pages max; > 256 KiB => content_too_large (no approving actions)
+MAX_APPROVABLE_PAGES = MAX_APPROVABLE_ARTIFACT_BYTES // EVIDENCE_PAGE_BYTES  # 16
+
 # Wave 1 3-file gate spool (commit.bundle dropped in Wave 1; NEVER mounted in agent containers)
 GATE_SPOOL_FILE_CAPS: dict[str, int] = {
     "manifest.json": 64 * 1024,
     "verify_evidence.json": 64 * 1024,
-    "base_diff.patch": 4 * 1024 * 1024,
+    "base_diff.patch": 4 * 1024 * 1024,        # probe ceiling; 256 KiB < size <= 4 MiB => content_too_large
 }
 CLOSED_GATE_SPOOL_FILES: frozenset[str] = frozenset(GATE_SPOOL_FILE_CAPS.keys())
+# Closed 10-key manifest.json schema (exact parity with Section 2 EXPECTED_MANIFEST_KEYS)
+EXPECTED_MANIFEST_KEYS: frozenset[str] = frozenset({
+    "base_commit_sha",
+    "commit_sha",
+    "diff_digest",
+    "diff_size_bytes",
+    "diff_too_large_for_dashboard",
+    "item_id",
+    "repo_id",
+    "run_id",
+    "tree_oid",
+    "verify_evidence_digest",
+})
 
 
 def compute_gate_dedupe_and_item_id(
@@ -2609,7 +2952,7 @@ def post_gate(
     summary_md: str,
     evidence: dict[str, Any],
     actions: tuple[str, ...],          # compiled state's declared subset of ('approve','request_changes','reject')
-    spool: SpoolPinRecord,             # repo_id, base_commit_sha, commit_sha, tree_oid, diff_digest, artifact_digest, spool_relpath
+    spool: SpoolPinRecord,             # repo_id, base_commit_sha, commit_sha, tree_oid, diff_digest, diff_size_bytes, diff_too_large_for_dashboard, artifact_digest, spool_relpath
     gate_ttl_us: int,
     on_timeout: str,
     now_us: int,
@@ -2623,7 +2966,18 @@ def post_gate(
         raise GatePostDenied("INVALID_GATE_ACTIONS")
     if len(title.encode("utf-8")) > MAX_TITLE_BYTES or len(summary_md.encode("utf-8")) > MAX_SUMMARY_BYTES:
         raise GatePostDenied("GATE_TEXT_EXCEEDS_BOUND")
-    evidence_with_spool = {**evidence, "diff_digest": spool.diff_digest, "spool_relpath": spool.spool_relpath}
+    if type(spool.diff_size_bytes) is not int or spool.diff_size_bytes <= 0:
+        raise GatePostDenied("EMPTY_DIFF_NO_CHANGES")
+    content_too_large = spool.diff_size_bytes > MAX_APPROVABLE_ARTIFACT_BYTES
+    if spool.diff_too_large_for_dashboard is not content_too_large:
+        raise GatePostDenied("SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH")
+    evidence_with_spool = {
+        **evidence,
+        "diff_digest": spool.diff_digest,
+        "diff_size_bytes": spool.diff_size_bytes,
+        "content_too_large": content_too_large,
+        "spool_relpath": spool.spool_relpath,
+    }
     evidence_json = canonical_json_str(evidence_with_spool)
     if len(evidence_json.encode("utf-8")) > MAX_EVIDENCE_BYTES:
         raise GatePostDenied("GATE_EVIDENCE_EXCEEDS_BOUND")
@@ -2714,7 +3068,12 @@ def post_gate(
     )
 
     # 6. Build canonical host-derived actions_json, content_digest, and review_pin_v2_sha256
-    declared_actions = [WAVE1_HOST_GATE_ACTIONS[a] for a in actions]
+    #    PR #115 DP-44: if 256 KiB < diff_size_bytes <= 4 MiB (content_too_large), omit approving actions
+    #    ('approve' / wire 'mark_reviewed'), leaving only non-approving actions ('request_changes', 'reject').
+    effective_actions = tuple(
+        a for a in actions if not (content_too_large and a in APPROVING_GATE_ACTIONS)
+    )
+    declared_actions = [WAVE1_HOST_GATE_ACTIONS[a] for a in effective_actions]
     actions_json = canonical_json_str(declared_actions)
     actions_digest = sha256_utf8(actions_json)
     content_digest = sha256_canonical({
@@ -2791,7 +3150,7 @@ def supersede_gate(
     new_status: Literal["superseded", "expired"] = "superseded",
     reason: str,
     now_us: int,
-) -> int:
+) -> list[str]:
     if awakeable_ref is not None:
         txn.execute(
             "UPDATE workflow_awakeables "
@@ -2799,12 +3158,13 @@ def supersede_gate(
             "WHERE token_hash = ? AND run_id = ? AND consumed_at_us IS NULL",
             (now_us, awakeable_ref, run_id),
         )
-        cur = txn.execute(
+        rows = txn.execute(
             "UPDATE human_inbox_items "
             "SET status = ?, snooze_until_us = NULL, item_revision = item_revision + 1, updated_at_us = ? "
-            "WHERE workflow_run_id = ? AND awakeable_ref = ? AND status = 'open'",
+            "WHERE workflow_run_id = ? AND awakeable_ref = ? AND status = 'open' "
+            "RETURNING item_id",
             (new_status, now_us, run_id, awakeable_ref),
-        )
+        ).fetchall()
         txn.execute(
             "UPDATE workflow_lane_state SET awaiting_awakeable_ref = NULL, updated_at_us = ? "
             "WHERE run_id = ? AND awaiting_awakeable_ref = ?",
@@ -2817,20 +3177,29 @@ def supersede_gate(
             "WHERE run_id = ? AND consumed_at_us IS NULL AND invalidated_at_us IS NULL",
             (now_us, run_id),
         )
-        cur = txn.execute(
+        rows = txn.execute(
             "UPDATE human_inbox_items "
             "SET status = ?, snooze_until_us = NULL, item_revision = item_revision + 1, updated_at_us = ? "
-            "WHERE workflow_run_id = ? AND status = 'open'",
+            "WHERE workflow_run_id = ? AND status = 'open' "
+            "RETURNING item_id",
             (new_status, now_us, run_id),
-        )
+        ).fetchall()
         txn.execute(
             "UPDATE workflow_lane_state SET awaiting_awakeable_ref = NULL, updated_at_us = ? "
             "WHERE run_id = ? AND awaiting_awakeable_ref IS NOT NULL",
             (now_us, run_id),
         )
-    if cur.rowcount > 0:
+    affected_item_ids = [r["item_id"] for r in rows]
+    if affected_item_ids:
         txn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
-    return cur.rowcount
+    return affected_item_ids
+
+# Caller contract (required on supersede_gate AND any other item_revision bump):
+#   affected_ids = supersede_gate(txn, ...)
+#   txn.commit()
+#   with daemon.decision_mutex:
+#       for item_id in affected_ids:
+#           daemon.evidence_coverage_ledger.evict_item(item_id)
 ```
 
 **Paused-run TTL preservation:** When a run transitions to `status = 'paused'` (Option A restart, degraded-store halt, host sleep), the kernel snapshots `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` on all unconsumed, uninvalidated `workflow_awakeables` **only where `paused_remaining_ttl_us IS NULL`** (preventing double-pause overwrite across restart #1 -> restart #2) and suspends expiry/`on_timeout`. Upon operator resume approval, `expires_at_us = resume_now_us + paused_remaining_ttl_us` and `paused_remaining_ttl_us = NULL` are applied atomically before the run returns to `'running'`.
@@ -2839,15 +3208,28 @@ def supersede_gate(
 
 ---
 
-### 3. Read Projection & Gap M3.6 Alignment
+### 3. Read Projection, `oc.dashboard@1` Wire Reconciliation & `EvidenceCoverageLedger`
 
-#### 3.1 Read Projection DTOs (`oc.n3.inbox@1`)
+#### 3.1 Canonical Wire Contract (`oc.dashboard@1`) & Joint PR #115 Reconciliation Table
 
-Aligned with **Gap M3.6** (`apps/dashboard/src/lib/contract/`), the daemon exposes four read queries (`inbox_list`, `inbox_get`, `inbox_get_diff_chunk`, `inbox_summary`) and one mutation command (`inbox_resolve`) over the transport-neutral client (Tauri UDS IPC, authenticated loopback HTTP/WS, or dev/test fixture transport).
+`oc.dashboard@1` (PR #115, Gap M3.6) is the **sole canonical dashboard wire contract**. Host-internal `oc_workflow` / `human_inbox_items` SQLite rows and Python domain dataclasses (`InboxItemRecord`, `InboxResolveCommand`, `SpoolPinRecord`) remain internal host types and are translated at the daemon boundary by a **closed `oc.dashboard@1` wire adapter** (replacing any standalone `oc.n3.inbox@1` dashboard wire schema).
+
+The table below enumerates the exact translation rules and the **joint deltas that PR #115 (`oc.dashboard@1`) and PR #116 (Wave 1 backend) must align before either side freezes its wire schema**:
+
+| Dimension | Host-Internal (`oc_workflow` / `registry.sqlite`) | Canonical Wire (`oc.dashboard@1`) | Joint Delta to Align with PR #115 Before Freeze |
+|---|---|---|---|
+| **Operations** | `inbox_list`, `inbox_get`, `inbox_artifact_read`, `inbox_summary`, `inbox_resolve`, `workflow_start`, `approval_decide` | **`inbox.list`**, **`inbox.get`**, **`inbox.artifact(item_id, blob_sha256, cursor?)`** (replaces `inbox_get_diff_chunk`), **`workspace.header`** (carries `inbox_summary` counts), **`command.inbox.resolve`**, **`command.workflow.start`** (creates pending Tier-A `workflow_run_lease` proposal only; never starts a run), **`command.approval.decide`** (`workflow_run_lease` & `workflow_resume_batch`) | Drop `inbox_get_diff_chunk` and standalone `inbox_summary` wire ops in favor of `inbox.artifact` and `workspace.header`. **Joint PR #115 update (`command.workflow.start` `inputs`):** PR #115 (`WALKTHROUGH.md` L196) currently specifies `inputs = {}` in Wave 1, whereas Section 2 (`builtin/prd-delivery-pipeline`) requires 5 `run_parameters` (`instance_name`, `repo_id`, `base_commit_sha`, `task_title`, `task_brief_md`) bound via `run_parameters_digest` into `WorkflowRunLease`; align `command.workflow.start` `inputs` schema to carry these 5 required parameters before wire freeze. |
+| **Status bijection (PR #115 DP-38)** | `open`, `resolved`, `superseded`, `expired`, `auto_resolved` (Wave 2+) | `pending`, `resolved`, `superseded`, `expired` | Closed bijection in wire adapter: `open` <-> `pending`, `resolved` <-> `resolved`, `superseded` <-> `superseded`, `expired` <-> `expired`. Wave 2+ `auto_resolved` maps to wire `status="resolved"` with `resolution_kind="auto_resolved"` (or added jointly in M3.6 v1.1). Snoozed items remain `open` / `pending` with `snooze_until_us`. |
+| **Action `kind` mapping (PR #115 DP-13)** | Wave 1 host gate `action_id`: `approve`, `request_changes`, `reject` | Closed `kind` enum: `approve` -> **`mark_reviewed`** (approving, requires full evidence coverage), `request_changes` -> **`request_changes`** (non-approving), `reject` -> **`reject`** (non-approving, canonical host-derived label only) | **Joint PR #115 update:** add **`reject`** to `oc.dashboard@1`'s closed `kind` enum so terminal host-gate rejection stays distinct from advisory `dismiss`. Button text and accessible name derive strictly from `kind`. |
+| **Evidence paging & bounds (PR #115 DP-04, DP-14, DP-44)** | `base_diff.patch` probe ceiling `<= 4 MiB`; `EVIDENCE_PAGE_BYTES = 16 KiB` (`16,384` raw bytes); `MAX_APPROVABLE_ARTIFACT_BYTES = 256 KiB` (`16` pages max) | `inbox.artifact` serves strictly one **`16 KiB`** page per call up to **`256 KiB`** (`16` pages max). If `256 KiB < size_bytes <= 4 MiB`, item sets `content_too_large = true`, `review_ready = false`, omits `mark_reviewed` (leaving only `request_changes` / `reject`), and host rejects any approving resolve with `CONTENT_TOO_LARGE_NO_APPROVE`. | Aligned with PR #115 DP-04 & DP-44 (zero silent truncation); **joint PR #115 update:** add `CONTENT_TOO_LARGE_NO_APPROVE` to the error-code table alongside `EVIDENCE_NOT_VIEWED`. |
+| **Operator note cap (PR #115 DP-04)** | `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB` UTF-8, fail-closed) | `note?: string` (`<= 2048` UTF-8 bytes) | Aligned directly with PR #115 DP-04 (reduced from `4096` B to `2048` B). |
+| **Required `code_review` pins (PR #115 DP-10)** | `expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`, `review_pin_v2_sha256` | `command.inbox.resolve` (`gate_kind: "code_review"`) carries all 9 required binding fields with **zero optional pin fields**; transport session carries `epoch == daemon_incarnation` and `session_generation` under the daemon decision mutex. | **Joint PR #115 update:** expand `code_review` binding in PR #115 §1.3 to replace/alias `expected_workflow_seq` with per-lane `expected_lane_seq` and require `expected_repo_id`, `expected_base_commit_sha`, and `review_pin_v2_sha256` alongside `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`. |
+
+#### 3.2 `oc.dashboard@1` Wire DTOs (Translated by Closed Host Adapter)
 
 ```typescript
-// Shared Gap M3.6 contract shape (schema_version: "oc.n3.inbox@1")
-export type InboxStatus = "open" | "resolved" | "superseded" | "expired" | "auto_resolved";
+// Canonical Gap M3.6 wire shapes (contract: "oc.dashboard@1", translated from host-internal oc_workflow records)
+export type InboxWireStatus = "pending" | "resolved" | "superseded" | "expired";
 export type InboxSeverity = "low" | "normal" | "high" | "critical";
 export type InboxSourceKind =
   | "host_workflow_engine"
@@ -2863,62 +3245,64 @@ export type SourceProvenanceLabel =
   | "sandbox-output";
 export type SpoolVerificationScope = "list_stat_only" | "full_spool_digest";
 
-// Wave 1 host gate actions (canonical host-derived labels ONLY)
+// Wave 1 host gate wire action kinds (PR #115 DP-13 + joint 'reject' addition; button text from kind only)
+export type Wave1GateActionKind = "mark_reviewed" | "request_changes" | "reject";
+// Host-internal action_id echoed back on command.inbox.resolve
 export type Wave1GateActionId = "approve" | "request_changes" | "reject";
-// Wave 2 advisory actions (reserved; not emitted by Wave 1 host gates)
-export type Wave2AdvisoryActionId = "ack" | "dismiss" | "reply_note";
 
 export interface ReadSessionEchoDTO {
   readonly read_session_id: string;
+  readonly epoch: string;                       // == daemon_incarnation (64-hex in-memory token, PR #115 DP-12)
   readonly session_generation: number;
 }
 
 export interface InboxActionDTO {
-  readonly action_id: Wave1GateActionId | Wave2AdvisoryActionId;
-  readonly label: string;                       // host-derived canonical label only
+  readonly action_id: Wave1GateActionId;
+  readonly kind: Wave1GateActionKind;           // closed enum; button text & accessible name derive from kind only
+  readonly label: string | null;                // optional authored text rendered beside button, never on it (null for Wave 1 host gates)
   readonly style: "primary" | "secondary" | "danger";
   readonly provenance: "host_derived";
 }
 
-export interface InboxFieldProvenance {
-  readonly title: "authored_inert";
-  readonly summary_md: "authored_inert";
-  readonly evidence: "authored_inert";
-  readonly step_id: "authored_inert";
-  readonly lane_key: "authored_inert";
-  readonly actions: "host_derived";
-  readonly pins: "host_derived";
-  readonly diff_spool: "host_generated_from_spool";
+export interface InboxEvidenceArtifactDTO {
+  readonly blob_sha256: string;                 // == diff_digest (64-hex SHA-256 of base_diff.patch)
+  readonly size_bytes: number;                  // exact raw byte length of base_diff.patch
+  readonly media_type: "text_plain";            // host-sniffed closed HostCode
+  readonly page_bytes: 16384;                   // 16 KiB raw bytes per inbox.artifact page (PR #115 DP-04)
+  readonly total_pages: number;                 // ceil(size_bytes / 16384); > 16 => content_too_large = true
+  readonly content_too_large: boolean;          // true iff 256 KiB < size_bytes <= 4 MiB; zero approving actions allowed
 }
 
 export interface InboxPinV2DTO {
   readonly pin_version: 2;
-  readonly review_pin_v2_sha256: string | null; // recomputed & compared to stored review_pin_v2_sha256
+  readonly gate_kind: "code_review";
+  readonly review_pin_v2_sha256: string;        // recomputed & compared to stored review_pin_v2_sha256
   readonly content_digest: string;
   readonly actions_digest: string;
-  readonly spec_digest: string | null;
-  readonly workflow_plan_digest: string | null;
-  readonly expected_lane_seq: number | null;
-  readonly expected_repo_id: string | null;
-  readonly expected_base_commit_sha: string | null;
-  readonly expected_commit_sha: string | null;
-  readonly expected_tree_oid: string | null;
-  readonly diff_digest: string | null;
-  readonly expected_artifact_digest: string | null;
+  readonly spec_digest: string;
+  readonly workflow_plan_digest: string;
+  readonly expected_lane_seq: number;
+  readonly expected_repo_id: string;
+  readonly expected_base_commit_sha: string;
+  readonly expected_commit_sha: string;
+  readonly expected_tree_oid: string;
+  readonly diff_digest: string;
+  readonly expected_artifact_digest: string;
   readonly spool_verification_scope: SpoolVerificationScope;
   readonly pin_verified: boolean;
   readonly pin_anomaly: boolean;
   readonly anomaly_reason: string | null;
-  readonly review_ready: boolean;               // false if status!=='open' || run!=='running' || !pin_verified || summary_truncated || malformed_metadata || expired
+  readonly review_ready: boolean;               // false if status!=='pending' || run!=='running' || !pin_verified || content_too_large || summary_truncated || malformed_metadata || expired
 }
 
-export interface InboxItemDTO {
+export interface InboxItemWireDTO {
   readonly item_id: string;
   readonly item_revision: number;
+  readonly gate_kind: "code_review";
   readonly kind: string;
   readonly severity: InboxSeverity;
   readonly priority_rank: number;
-  readonly status: InboxStatus;
+  readonly status: InboxWireStatus;             // bijection: internal 'open' -> wire 'pending'
   readonly lane_paused: boolean;
   readonly source_kind: InboxSourceKind;
   readonly source_label: SourceProvenanceLabel; // stamped from workflow_spec_snapshots.source_provenance, NEVER disk path
@@ -2928,84 +3312,195 @@ export interface InboxItemDTO {
   readonly target_addr: string | null;
   readonly target_incarnation_id: string | null;
   readonly title: string;                       // scrubbed, redacted, bounded; wrapped in <bdi>
-  readonly title_truncated: boolean;
   readonly summary_md: string;                  // scrubbed, redacted, bounded; rendered via inert AST only
-  readonly summary_truncated: boolean;
-  readonly text_suffix_uninspected: boolean;
-  readonly has_control_or_bidi: boolean;
-  readonly redaction_applied: boolean;
-  readonly malformed_metadata: boolean;
   readonly evidence: Record<string, unknown>;   // sanitized bounded JSON
-  readonly actions: readonly InboxActionDTO[];
+  readonly evidence_artifact: InboxEvidenceArtifactDTO | null;
+  readonly content_too_large: boolean;          // mirrors evidence_artifact.content_too_large
+  readonly actions: readonly InboxActionDTO[];  // omits kind="mark_reviewed" when content_too_large === true
   readonly pin: InboxPinV2DTO;
   readonly head_moved: boolean;                 // informational badge ONLY; never re-pins automatically
-  readonly snooze_until_us: number | null;      // UTC microseconds
-  readonly created_at_us: number;               // UTC microseconds
-  readonly updated_at_us: number;               // UTC microseconds
-  readonly expires_at_us: number | null;        // UTC microseconds
-  readonly provenance: InboxFieldProvenance;
+  readonly snooze_until_us: number | null;
+  readonly created_at_us: number;
+  readonly updated_at_us: number;
+  readonly expires_at_us: number | null;
 }
 
 export interface InboxListResponseDTO {
-  readonly schema_version: "oc.n3.inbox@1";
+  readonly contract: "oc.dashboard@1";
+  readonly op: "inbox.list";
   readonly snapshot_seq: number;                // from human_inbox_seq.last_seq
-  readonly daemon_incarnation: string;
   readonly read_session: ReadSessionEchoDTO;
   readonly spool_verification_scope: "list_stat_only";
-  readonly items: readonly InboxItemDTO[];
+  readonly items: readonly InboxItemWireDTO[];
   readonly has_more: boolean;
-  readonly next_cursor: string | null;          // bound to (op="inbox_list", scope_hash, human_inbox_seq)
+  readonly next_cursor: string | null;          // bound to (op="inbox.list", scope_hash, human_inbox_seq)
 }
 
 export interface InboxGetResponseDTO {
-  readonly schema_version: "oc.n3.inbox@1";
+  readonly contract: "oc.dashboard@1";
+  readonly op: "inbox.get";
   readonly snapshot_seq: number;
-  readonly daemon_incarnation: string;
   readonly read_session: ReadSessionEchoDTO;
   readonly spool_verification_scope: "full_spool_digest";
-  readonly item: InboxItemDTO;
-  readonly diff_text: string | null;            // first chunk (<= 256 KiB) from 0o400 gates/<item_id>/base_diff.patch
-  readonly diff_total_bytes: number;
-  readonly diff_truncated: boolean;             // true iff diff_total_bytes > byte_len(diff_text); UI fetches remaining chunks before enabling Approve
+  readonly item: InboxItemWireDTO;              // metadata + evidence_artifact descriptor; pages fetched via inbox.artifact
   readonly diff_spool_verified: boolean;
 }
 
-export interface InboxDiffChunkResponseDTO {
-  readonly schema_version: "oc.n3.inbox@1";
+export interface InboxArtifactResponseDTO {
+  readonly contract: "oc.dashboard@1";
+  readonly op: "inbox.artifact";
   readonly item_id: string;
-  readonly diff_digest: string;                 // binds all chunks to the exact immutable spool diff
-  readonly offset: number;
-  readonly next_offset: number | null;
-  readonly total_bytes: number;
+  readonly item_revision: number;
+  readonly blob_sha256: string;                 // validated == live item diff_digest
+  readonly artifact_digest: string;             // validated == live item expected_artifact_digest
+  readonly page_index: number;                  // 0-based page index recorded in host EvidenceCoverageLedger
+  readonly total_pages: number;                 // 1..16 (for size_bytes <= 256 KiB)
+  readonly size_bytes: number;
   readonly has_more: boolean;
-  readonly chunk_text: string;                  // <= 256 KiB UTF-8 scrubbed chunk from base_diff.patch
+  readonly next_cursor: string | null;          // opaque cursor encoding page_index + 1 bound to (op="inbox.artifact", item_id, blob_sha256, item_revision)
+  readonly page_text: string;                   // strictly one 16 KiB raw-byte slice, scrubbed Authored text
 }
 
-export interface InboxSummaryResponseDTO {
-  readonly schema_version: "oc.n3.inbox@1";
-  readonly snapshot_seq: number;
-  readonly read_session: ReadSessionEchoDTO;
+// Carried inside workspace.header (replacing standalone inbox_summary wire op)
+export interface WorkspaceHeaderInboxSummaryDTO {
   readonly total_items: number;
-  readonly open_active_count: number;           // status='open' AND (snooze_until_us IS NULL OR snooze_until_us <= now_us)
-  readonly open_snoozed_count: number;          // status='open' AND snooze_until_us > now_us
-  readonly counts_by_status: Record<string, number>;
-  readonly counts_by_severity: Record<string, number>;
-  readonly open_by_severity: Record<string, number>;
+  readonly pending_active_count: number;        // internal status='open' AND (snooze_until_us IS NULL OR snooze_until_us <= now_us)
+  readonly pending_snoozed_count: number;       // internal status='open' AND snooze_until_us > now_us
+  readonly counts_by_status: Record<InboxWireStatus, number>;
+  readonly counts_by_severity: Record<InboxSeverity, number>;
   readonly paused_lanes_count: number;
   readonly malformed_rows_count: number;
-  readonly spool_verification_scope: "list_stat_only";
 }
 ```
 
-#### 3.2 Key Projection Invariants
+#### 3.3 Host-Side Full-Evidence Coverage Ledger (`EvidenceCoverageLedger`)
 
-1. **Cursor pagination on `human_inbox_seq`:** `inbox_list` anchors a `BEGIN DEFERRED` snapshot, reads `human_inbox_seq.last_seq`, normalizes nullable `expected_lane_seq` via `COALESCE(expected_lane_seq, 9223372036854775807)` (`MAX_SQLITE_INT64`, matching `oc_inbox_db.py:173-174`), and encodes `next_cursor` bound to `(op="inbox_list", scope_hash, snapshot_seq, priority_rank, effective_lane_seq, item_id)`.
-2. **List vs. Detail spool verification scope (prevents `inbox_list` read-deadline DoS):**
-   - `inbox_list` (`spool_verification_scope = "list_stat_only"`) performs fast `O_NOFOLLOW` `fstatat` checks on the 3 gate spool files (verifying `0o500` dir, `0o400` files, `st_uid == euid`, `st_nlink == 1`, `st_size <= cap`) without hashing multi-MB diffs for up to 100 items, keeping list latency well inside the `2000ms` deadline.
-   - `inbox_get` and `inbox_resolve` (`spool_verification_scope = "full_spool_digest"`) verify full SHA-256 digests of all 3 gate spool files against `manifest.json` and `expected_artifact_digest`.
-3. **WYSIWYS chunked diff inspection (no silent truncation):** `inbox_get` returns up to `256 KiB` of `base_diff.patch` plus `diff_total_bytes` and `diff_truncated`. When `diff_truncated === true` (for diffs up to `4 MiB`), Trusted Chrome fetches remaining chunks via `inbox_get_diff_chunk(item_id, offset, max_bytes <= 256 KiB)` bound to `diff_digest` and keeps **Approve** disabled until the full diff has been retrieved/inspected. `review_ready` is unconditionally `false` if `summary_truncated` or `malformed_metadata` is true.
+To enforce WYSIWYS server-side rather than trusting the WebView alone (PR #115 DP-14), `oc_daemon` maintains an in-memory **`EvidenceCoverageLedger`** scoped strictly to the live `daemon_incarnation` (never persisted to SQLite; cleared completely on daemon restart):
+
+```python
+@dataclass
+class _CoverageEntry:
+    fetched_pages: set[int]
+    total_pages: int
+
+
+class EvidenceCoverageLedger:
+    """In-memory host ledger tracking which 16 KiB inbox.artifact pages each authenticated session
+    fetched for a specific (item_id, item_revision, artifact_digest). Scoped to daemon_incarnation;
+    never persisted across restart or session retirement. Synchronized under daemon.decision_mutex."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        # Key: (session_id, session_generation, item_id, item_revision, artifact_digest)
+        self._entries: dict[tuple[str, int, str, int, str], _CoverageEntry] = {}
+
+    def record_page(
+        self,
+        *,
+        session_id: str,
+        session_generation: int,
+        item_id: str,
+        item_revision: int,
+        artifact_digest: str,
+        page_index: int,
+        total_pages: int,
+    ) -> None:
+        if (
+            type(page_index) is not int
+            or type(total_pages) is not int
+            or not (1 <= total_pages <= MAX_APPROVABLE_PAGES)
+            or not (0 <= page_index < total_pages)
+        ):
+            raise CoordValidationError("invalid_evidence_page_bounds")
+        key = (session_id, session_generation, item_id, item_revision, artifact_digest)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.total_pages != total_pages:
+                entry = _CoverageEntry(fetched_pages=set(), total_pages=total_pages)
+                self._entries[key] = entry
+            entry.fetched_pages.add(page_index)
+
+    def has_full_coverage(
+        self,
+        *,
+        session_id: str,
+        session_generation: int,
+        item_id: str,
+        item_revision: int,
+        artifact_digest: str,
+        expected_total_pages: int,
+    ) -> bool:
+        if (
+            type(expected_total_pages) is not int
+            or expected_total_pages <= 0
+            or expected_total_pages > MAX_APPROVABLE_PAGES
+        ):
+            return False  # Fail closed: Wave 1 code_review gates reject empty diffs (0 B) and > 256 KiB
+        key = (session_id, session_generation, item_id, item_revision, artifact_digest)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.total_pages != expected_total_pages:
+                return False
+            return len(entry.fetched_pages) == expected_total_pages and entry.fetched_pages == set(
+                range(expected_total_pages)
+            )
+
+    def evict_session(self, session_id: str, session_generation: int | None = None) -> None:
+        """Called on logout, session expiry, WebView reload (dashboard_open), or UDS disconnect."""
+        with self._lock:
+            stale = [
+                k for k in self._entries
+                if k[0] == session_id and (session_generation is None or k[1] == session_generation)
+            ]
+            for k in stale:
+                del self._entries[k]
+
+    def evict_item(self, item_id: str) -> None:
+        """Called on any item_revision bump, resolve commit, or supersede_gate."""
+        with self._lock:
+            stale = [k for k in self._entries if k[2] == item_id]
+            for k in stale:
+                del self._entries[k]
+
+
+def expected_artifact_pages(diff_size_bytes: int) -> int:
+    if type(diff_size_bytes) is not int or diff_size_bytes <= 0:
+        raise CoordValidationError("EMPTY_DIFF_NO_CHANGES")
+    return (diff_size_bytes + EVIDENCE_PAGE_BYTES - 1) // EVIDENCE_PAGE_BYTES
+```
+
+**`inbox.artifact(item_id, blob_sha256, cursor?)` handler rules:**
+1. Authenticates operator session (`session_id`, `session_generation`, `epoch == daemon_incarnation`) and reads the live `human_inbox_items` row (`status = 'open'`).
+2. Validates `hmac.compare_digest(blob_sha256, live_item["diff_digest"])` and verifies the 3-file gate spool via `verify_gate_spool_before_txn` (`expected_artifact_digest == live_item["expected_artifact_digest"]`), retaining the exact verified `base_diff.patch` bytes (or `pread` from that same verified `fd` with `fstatat` stamp) so the page slice is **never** re-opened by path; mismatches fail closed with `DIGEST_MISMATCH` / `TARGET_CHANGED`.
+3. Enforces `size_bytes > 0` (`EMPTY_DIFF_NO_CHANGES`) and `size_bytes <= MAX_APPROVABLE_ARTIFACT_BYTES` — if `size_bytes > MAX_APPROVABLE_ARTIFACT_BYTES`, fails closed immediately with **`CONTENT_TOO_LARGE_NO_APPROVE`** and **zero ledger writes**. Decodes `cursor` bound strictly to `(op="inbox.artifact", item_id, blob_sha256, item_revision)` (preventing cross-item/revision cursor replay) into a single `page_index` (`0` when omitted; rejects out-of-range).
+4. Slices strictly one `16 KiB` (`16,384` raw bytes) page at `offset = page_index * EVIDENCE_PAGE_BYTES` directly from the verified `base_diff.patch` bytes hashed in Step 2, scrubs it through the Stage-1/Stage-2 sanitizer, then acquires `daemon.decision_mutex` and **re-verifies under the mutex** that `(session_id, session_generation, epoch == daemon_incarnation)` is still live (not retired during I/O) AND `live_item` is still `status = 'open'` at the exact same `(item_revision, expected_artifact_digest)` before calling `daemon.evidence_coverage_ledger.record_page(...)` — else aborts with `SESSION_RETIRED` / `STALE_ITEM_REVISION` and writes **zero zombie ledger entries**.
+5. **Eviction hooks:**
+   - **Session retirement:** Logout, session expiry, WebView reload (`dashboard_open`), UDS disconnect, and daemon restart immediately invoke `evict_session(session_id, session_generation)` under `daemon.decision_mutex` (and restart starts with an empty ledger).
+   - **Item mutation:** Any `item_revision` bump, `inbox_resolve` commit, or `supersede_gate` (which returns `affected_item_ids: list[str]` via `RETURNING item_id`) invokes `evict_item(item_id)` under `daemon.decision_mutex` immediately after commit.
+6. **Residual risk (matching PR #115 DP-14):** The host ledger proves **"every `16 KiB` page of this exact artifact revision was fetched by this live authenticated session"**; it cannot cryptographically prove human eyeball visibility. Viewport visibility (`IntersectionObserver` + visible dwell, zero prefetch, trusted input activation, and a `data-agent-hidden` pager outside the UI SDK bridge) remains owned by Trusted Chrome.
+
+#### 3.4 Key Projection Invariants
+
+1. **Cursor pagination on `human_inbox_seq`:** `inbox.list` anchors a `BEGIN DEFERRED` snapshot, reads `human_inbox_seq.last_seq`, normalizes nullable `expected_lane_seq` via `COALESCE(expected_lane_seq, 9223372036854775807)` (`MAX_SQLITE_INT64`, matching `oc_inbox_db.py:173-174`), and encodes `next_cursor` bound to `(op="inbox.list", scope_hash, snapshot_seq, priority_rank, effective_lane_seq, item_id)`.
+2. **List vs. Detail spool verification scope (prevents `inbox.list` read-deadline DoS):**
+   - `inbox.list` (`spool_verification_scope = "list_stat_only"`) performs fast `O_NOFOLLOW` `fstatat` checks on the 3 gate spool files (verifying `0o500` dir, `0o400` files, `st_uid == euid`, `st_nlink == 1`, `st_size <= cap`) without hashing multi-MB diffs for up to 100 items, keeping list latency well inside the `2000ms` deadline.
+   - `inbox.get`, `inbox.artifact`, and `command.inbox.resolve` (`spool_verification_scope = "full_spool_digest"`) verify full SHA-256 digests of all 3 gate spool files against `manifest.json` and `expected_artifact_digest`.
+3. **Bounded WYSIWYS evidence paging & `content_too_large` (PR #115 DP-04, DP-14, DP-44):** `inbox.get` returns `evidence_artifact` metadata (`blob_sha256`, `size_bytes`, `page_bytes: 16384`, `total_pages`, `content_too_large`). For `size_bytes <= 256 KiB`, Trusted Chrome fetches pages `0..total_pages-1` via `inbox.artifact` as each page enters the viewport (no prefetch), while `inbox_resolve` enforces full coverage in `EvidenceCoverageLedger` before accepting `approve` / `mark_reviewed`. For `256 KiB < size_bytes <= 4 MiB`, `content_too_large = true` and `review_ready = false`: `mark_reviewed` is omitted and rejected host-side with `CONTENT_TOO_LARGE_NO_APPROVE`, leaving only `request_changes` and `reject`. Zero silent truncation.
 4. **Durable `source_label` (built-in & mutable configs):** Immutable `builtin/*` workflows have no revision-journal entries; therefore `workflow_spec_snapshots.source_provenance` (`'built-in' | 'operator-authored' | 'proposed-by-o' | 'operator-edited'`) is stamped at compile/admission time (never inferred from disk path at read time) and copied onto `human_inbox_items.source_label`.
-5. **Closed action enums & zero `inbox_resolution` forwarding in Wave 1:** Wave 1 host gates emit only `approve | request_changes | reject` with canonical host-derived labels. Wave 2 `-o` advisory items reserve `ack | dismiss | reply_note`. `oc_hub` `inbox_resolution` forwarding is explicitly **absent** in Wave 1.
+5. **Closed action enums & zero `inbox_resolution` forwarding in Wave 1:** Wave 1 host gates emit only `mark_reviewed | request_changes | reject` (`approve | request_changes | reject` internally) with canonical host-derived labels. `oc_hub` `inbox_resolution` forwarding is explicitly **absent** in Wave 1.
+
+#### 3.5 Joint End-to-End Shared Fixture Specification (`world-crew` on `oc.dashboard@1`)
+
+To prevent drift between PR #115 (`apps/dashboard/src/lib/fixtures/`) and PR #116 (backend integration tests), both lanes run against one shared deterministic fixture sequence aligned with PR #115's `world-crew` (`run-pl-01`, `apr-pl-01`, `hi-pl-01`, `apr-pl-02`):
+
+| Step | `oc.dashboard@1` Op | Fixture Scenario (`world-crew`) | Key Request / Wire Binding | Expected Host / Wire Result |
+|---|---|---|---|---|
+| **1** | `command.workflow.start` | `pl-idle` -> `pl-lease-pending` | `{workflow_id: "builtin/prd-delivery-pipeline", inputs: {instance_name: "crew-ship-01", repo_id: "oc-sandbox", base_commit_sha: "<40-hex>", task_title: "Ship Wave 1 gate", task_brief_md: "..."}, workflow_plan_digest}` (5 required `run_parameters`, joint PR #115 delta) | Creates pending Tier-A `workflow_run_lease` proposal `apr-pl-01` (rev 1) bound to `run_parameters_digest`; starts **zero** runs. |
+| **2** | `command.approval.decide` | `pl-lease-pending` -> `pl-ship-running` | `{request_id: "apr-pl-01", revision: 1, digest, decision: "approve"}` | Consumes Tier-A lease approval, launches `run-pl-01` (`status: "running"`, `grant_generation: 1`). |
+| **3** | `inbox.get` | `pl-gate-evidence-spooled` (`hi-pl-01`) | `{item_id: "hi-pl-01"}` | Returns `status: "pending"`, `item_revision: 1`, `gate_kind: "code_review"`, `evidence_artifact: {blob_sha256: diff_digest, size_bytes: 40960, page_bytes: 16384, total_pages: 3, content_too_large: false}`, `actions: [mark_reviewed, request_changes, reject]`, all 9 required `code_review` pins (`expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`, `review_pin_v2_sha256`). |
+| **4** | `inbox.artifact` (pages `0..2`) | `pl-gate-evidence-spooled` | Call 1: `{item_id: "hi-pl-01", blob_sha256}` -> page `0`; Call 2: cursor -> page `1` (**probe:** `command.inbox.resolve(approve)` here fails closed with `EVIDENCE_NOT_VIEWED`); Call 3: cursor -> page `2` (`has_more: false`) | Each call serves `<= 16 KiB` raw bytes from verified spool bytes and (after re-verifying session & live item under `decision_mutex`) records `page_index` into `EvidenceCoverageLedger` for `(session_id, session_generation, "hi-pl-01", 1, expected_artifact_digest)`. |
+| **5** | `command.inbox.resolve` | `resolve.evidence-viewed.ok` -> `pl-completed` | `{action_id: "approve", note?: "<= 2048 B", item_id: "hi-pl-01", displayed_item_revision: 1, displayed_content_digest, expected_lane_seq, expected_repo_id, expected_base_commit_sha, expected_commit_sha, expected_tree_oid, expected_artifact_digest, review_pin_v2_sha256}` (session carries `epoch == daemon_incarnation`, `session_generation`) | Pre-txn spool hash -> `BEGIN IMMEDIATE` -> samples `decision_now_us = clock.wall_us()` -> verifies all pins, deadlines, and `EvidenceCoverageLedger` -> consumes awakeable, writes `HumanDecisionReceipt`, evicts ledger for `hi-pl-01`, advances `run-pl-01` to `completed`. |
+| **6** | `command.approval.decide` (`workflow_resume_batch`) | Alternate Option-A restart branch prior to Step 5: `pl-restart-paused` -> `pl-resumed` (and `pl-restart-twice` negative pair) | `{request_id: "apr-pl-02", revision: 1, digest, decision: "approve"}` bound to `daemon_incarnation == epoch` (`dmn-pl-02`) | Resumes exact displayed paused run set (`run-pl-01`, `run-pl-05`) at `grant_generation: 2` and restores `paused_remaining_ttl_us` on open awakeables; replaying `apr-pl-02` after second restart (`dmn-pl-03`) fails closed with `CARD_SUPERSEDED`. |
 
 ---
 
@@ -3018,31 +3513,36 @@ export interface InboxSummaryResponseDTO {
 - **Deliberate human activation & direction isolation (`prd_m3a1:106-125`):** Resolve buttons require `event.isTrusted === true` (preserving keyboard and assistive-technology activation while rejecting synthetic clicks) and never auto-advance the next item under the operator's pointer. Authored titles, target addresses, and identifiers render inside `<bdi>` with C0/DEL/C1/BiDi and invisible zero-width formatting characters stripped.
 - **Zero Tier-A grant authority:** Resolving a Tier-B item can never mint `WorkflowRunLease`, `PaidFallbackGrant`, `CalibrationReplayGrant`, `InputLease`, or approve `config_propose_revision`.
 
-#### 4.2 Click Payload (12 Mandatory T7 Fields + `displayed_review_pin_v2_sha256` + Optional `resolution_note`)
+#### 4.2 Wire Command Binding (`oc.dashboard@1` `command.inbox.resolve`, `code_review` Variant)
+
+Every pin field below is **required** (zero optional pin fields, matching PR #115 DP-10). The transport session carries `epoch == daemon_incarnation` and `session_generation` under `daemon.decision_mutex`, which the closed wire adapter binds into the host-internal `InboxResolveCommand`:
 
 ```typescript
 export interface InboxResolveCommandDTO {
+  readonly contract: "oc.dashboard@1";
+  readonly op: "command.inbox.resolve";
+  readonly gate_kind: "code_review";
   readonly item_id: string;                        // 1
   readonly displayed_item_revision: number;        // 2
-  readonly action_id: Wave1GateActionId;           // 3
-  readonly expected_lane_seq: number;              // 4
+  readonly action_id: Wave1GateActionId;           // 3 ('approve' | 'request_changes' | 'reject')
+  readonly expected_lane_seq: number;              // 4 (per-lane seq; replaces/aliases expected_workflow_seq)
   readonly displayed_content_digest: string;       // 5 (64-hex)
   readonly expected_repo_id: string;               // 6
   readonly expected_base_commit_sha: string;       // 7 (40/64-hex)
   readonly expected_commit_sha: string;            // 8 (40/64-hex)
   readonly expected_tree_oid: string;              // 9 (40/64-hex)
   readonly expected_artifact_digest: string;       // 10 (64-hex)
-  readonly daemon_incarnation: string;             // 11 (64-hex in-memory incarnation)
-  readonly session_generation: number;             // 12
-  readonly displayed_review_pin_v2_sha256: string; // binds full pin_v2 (incl. diff_digest & workflow_plan_digest)
-  readonly resolution_note?: string;               // optional operator note (fail-closed <= 4096 B)
+  readonly review_pin_v2_sha256: string;           // 11 (binds full pin_v2 incl. diff_digest & workflow_plan_digest)
+  readonly note?: string;                          // optional operator note (fail-closed <= 2048 B / 2 KiB, PR #115 DP-04)
+  // Transport session echo verified under daemon.decision_mutex:
+  //   epoch (== daemon_incarnation, 64-hex in-memory token) & session_generation
 }
 ```
 
 #### 4.3 Operator Note Validation & Pre-Txn Bounded 3-File Gate Spool Verification
 
 ```python
-MAX_RESOLUTION_NOTE_BYTES = 4096
+MAX_RESOLUTION_NOTE_BYTES = 2048  # 2 KiB UTF-8 hard cap (aligned with PR #115 DP-04)
 
 
 def validate_and_normalize_operator_note(raw: str | None) -> str | None:
@@ -3099,8 +3599,13 @@ def verify_gate_spool_before_txn(
     #    fstat -> S_ISREG, st_nlink == 1, st_uid == euid, S_IMODE == 0o400, st_size <= GATE_SPOOL_FILE_CAPS[name];
     #    read bounded (cap + 1) bytes, hash SHA-256, record _extract_stamp(st) =
     #    (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode, st_nlink, st_uid).
-    # 4. Parse manifest.json (closed 8-key schema; manifest.json does NOT contain its own hash),
-    #    verify run_id/item_id and both file digests (diff_digest, verify_evidence_digest),
+    # 4. Parse manifest.json (closed 10-key schema matching Section 2 EXPECTED_MANIFEST_KEYS;
+    #    manifest.json does NOT contain its own hash): enforce isinstance(m, dict) and
+    #    set(m.keys()) == EXPECTED_MANIFEST_KEYS, verify run_id/item_id, both file digests
+    #    (diff_digest, verify_evidence_digest), strict type(m["diff_size_bytes"]) is int and
+    #    m["diff_size_bytes"] == actual_diff_len and actual_diff_len > 0 (EMPTY_DIFF_NO_CHANGES /
+    #    SPOOL_DIFF_SIZE_MISMATCH), and strict m["diff_too_large_for_dashboard"] is
+    #    (actual_diff_len > MAX_APPROVABLE_ARTIFACT_BYTES) (SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH);
     #    recompute artifact_digest = domain_sha256("oc-inbox-artifact-v1:", manifest),
     #    and when expected_artifact_digest is not None, verify constant-time equality strictly
     #    against expected_artifact_digest via hmac.compare_digest(artifact_digest, expected_artifact_digest).
@@ -3225,7 +3730,7 @@ def inbox_resolve(
     session_audit_id: str,
     cmd: InboxResolveCommand,
     daemon: DaemonRuntime,
-    now_us: int,
+    clock: TrustedClock,              # NEVER accept caller-supplied now_us; sample fresh wall_us() post-lock!
 ) -> InboxResolveResult:
     # 0. Pre-transaction authority, note validation & degraded-store gates
     if channel != "operator_chrome":
@@ -3240,7 +3745,7 @@ def inbox_resolve(
     # 1. Fail-closed session/incarnation fence BEFORE touching spool or opening write txn
     if not _check_session_and_authority(daemon, caller, session_id, cmd):
         _record_rejected_resolve_audit(daemon, caller, session_audit_id, cmd, note_digest,
-                                       "SESSION_FENCED", "pre_txn_fence", now_us)
+                                       "SESSION_FENCED", "pre_txn_fence", clock.wall_us())
         return InboxResolveResult(ok=False, reason_code="SESSION_FENCED")
 
     # 2. Pre-txn bounded 3-file gate spool verification (ZERO container exec; outside SQLite write lock)
@@ -3258,8 +3763,12 @@ def inbox_resolve(
 
     rejection_code: str | None = None
     detail_code: str | None = None
+    decision_now_us: int | None = None
     try:
-        with daemon.db.begin_immediate() as txn:
+        with daemon.decision_mutex, daemon.db.begin_immediate() as txn:
+            # Sample fresh trusted wall clock ONCE AFTER spool hashing AND write-lock acquisition
+            # so stalls behind spool I/O or lock contention can never slip past lease/awakeable expiry.
+            decision_now_us = clock.wall_us()
             try:
                 # Re-check 3-part daemon.is_store_degraded() predicate & Check 1 (SESSION_FENCED) under write lock
                 if daemon.is_store_degraded():
@@ -3279,7 +3788,7 @@ def inbox_resolve(
                 ):
                     raise _ResolveReject("STEP_SUPERSEDED", "not_host_workflow_gate")
 
-                # Check 2: RUN_PAUSED (and live lease_expires_at_us > now_us)
+                # Check 2: RUN_PAUSED (and live lease_expires_at_us > decision_now_us)
                 run = txn.execute(
                     "SELECT r.run_id, r.status, r.pause_reasons_json, "
                     "       r.workflow_plan_digest, r.lease_expires_at_us, s.spec_digest "
@@ -3294,7 +3803,7 @@ def inbox_resolve(
                     raise _ResolveReject("RUN_PAUSED", "run_paused")
                 if run["status"] != "running":
                     raise _ResolveReject("STEP_SUPERSEDED", "run_not_running")
-                if run["lease_expires_at_us"] <= now_us:
+                if run["lease_expires_at_us"] <= decision_now_us:
                     raise _ResolveReject("STEP_SUPERSEDED", "lease_expired")
 
                 # Check 3: STALE_ITEM_REVISION (recompute content_digest from live columns)
@@ -3316,7 +3825,11 @@ def inbox_resolve(
                 ):
                     raise _ResolveReject("STALE_ITEM_REVISION", "revision_or_content_mismatch")
 
-                # Check 4: INVALID_ACTION_FOR_REVISION (intersect with closed Wave 1 host gate enum)
+                # Check 4: CONTENT_TOO_LARGE_NO_APPROVE & INVALID_ACTION_FOR_REVISION
+                evidence_obj = json.loads(item["evidence_json"])
+                item_content_too_large = bool(evidence_obj.get("content_too_large", False))
+                if cmd.action_id in APPROVING_GATE_ACTIONS and item_content_too_large:
+                    raise _ResolveReject("CONTENT_TOO_LARGE_NO_APPROVE", "artifact_exceeds_256kib")
                 declared_actions = json.loads(item["actions_json"])
                 allowed_action_ids = {
                     a["action_id"] for a in declared_actions
@@ -3356,8 +3869,8 @@ def inbox_resolve(
                 ):
                     raise _ResolveReject("STEP_SUPERSEDED", "awakeable_inactive_or_invalidated")
 
-                # Check 6: AWAKEABLE_EXPIRED
-                if now_us >= awk["expires_at_us"]:
+                # Check 6: AWAKEABLE_EXPIRED (evaluated strictly against post-lock decision_now_us)
+                if decision_now_us >= awk["expires_at_us"]:
                     raise _ResolveReject("AWAKEABLE_EXPIRED", "ttl_elapsed")
 
                 # Check 7: TARGET_CHANGED (pin_v2 + 5 T7 hashes + O(1) fstatat gate spool TOCTOU re-verify)
@@ -3405,13 +3918,32 @@ def inbox_resolve(
                 ):
                     raise _ResolveReject("TARGET_CHANGED", "spool_tampered_or_swapped")
 
-                # --- ALL 7 CHECKS PASSED ---
-                # 1. SOLE consumer of workflow_awakeables (atomic single-use + unexpired + uninvalidated)
+                # Check 8: Host-side full-evidence coverage for approving actions ONLY (PR #115 DP-14, DP-44)
+                #          Non-approving actions ('request_changes', 'reject') bypass page coverage.
+                if cmd.action_id in APPROVING_GATE_ACTIONS:
+                    verified_diff_size = spool_handle.file_stamps["base_diff.patch"][2]  # st_size from fstatat
+                    if verified_diff_size <= 0:
+                        raise _ResolveReject("TARGET_CHANGED", "empty_diff_no_changes")
+                    if verified_diff_size > MAX_APPROVABLE_ARTIFACT_BYTES:
+                        raise _ResolveReject("CONTENT_TOO_LARGE_NO_APPROVE", "spool_exceeds_256kib")
+                    expected_pages = expected_artifact_pages(verified_diff_size)
+                    if not daemon.evidence_coverage_ledger.has_full_coverage(
+                        session_id=session_id,
+                        session_generation=cmd.session_generation,
+                        item_id=item["item_id"],
+                        item_revision=item["item_revision"],
+                        artifact_digest=item["expected_artifact_digest"],
+                        expected_total_pages=expected_pages,
+                    ):
+                        raise _ResolveReject("EVIDENCE_NOT_VIEWED", "incomplete_evidence_pages")
+
+                # --- ALL 8 CHECKS PASSED ---
+                # 1. SOLE consumer of workflow_awakeables (atomic single-use + unexpired + uninvalidated at decision_now_us)
                 awk_cur = txn.execute(
                     "UPDATE workflow_awakeables SET consumed_at_us = ? "
                     "WHERE token_hash = ? AND allowed_resolver_role = 'OPERATOR_ONLY' "
                     "  AND consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > ?",
-                    (now_us, item["awakeable_ref"], now_us),
+                    (decision_now_us, item["awakeable_ref"], decision_now_us),
                 )
                 if awk_cur.rowcount != 1:
                     raise _ResolveReject("STEP_SUPERSEDED", "awakeable_race")
@@ -3422,7 +3954,7 @@ def inbox_resolve(
                     "SET status = 'resolved', snooze_until_us = NULL, item_revision = item_revision + 1, "
                     "    resolution_decision = ?, resolution_note = ?, resolved_by = ?, updated_at_us = ? "
                     "WHERE item_id = ? AND item_revision = ? AND status = 'open'",
-                    (cmd.action_id, note_clean, caller.principal_id, now_us,
+                    (cmd.action_id, note_clean, caller.principal_id, decision_now_us,
                      cmd.item_id, cmd.displayed_item_revision),
                 )
                 if item_cur.rowcount != 1:
@@ -3454,9 +3986,9 @@ def inbox_resolve(
                         "verified_artifact_digest": cmd.expected_artifact_digest,
                         "action_id": cmd.action_id,
                         "resolution_note_digest": note_digest,
-                        "ts_us": now_us,
+                        "ts_us": decision_now_us,
                     },
-                    now_us=now_us,
+                    now_us=decision_now_us,
                 )
 
                 # 4. Bump human_inbox_seq and call consume_gate (advances lane WITHOUT re-updating consumed_at_us)
@@ -3480,9 +4012,10 @@ def inbox_resolve(
                     note_clean=note_clean,
                     note_digest=note_digest,
                     receipt_digest=receipt_digest,
-                    now_us=now_us,
+                    now_us=decision_now_us,
                 )
                 txn.commit()
+                daemon.evidence_coverage_ledger.evict_item(cmd.item_id)
 
             except _ResolveReject as rej:
                 txn.rollback()
@@ -3493,7 +4026,8 @@ def inbox_resolve(
 
     if rejection_code is not None:
         _record_rejected_resolve_audit(
-            daemon, caller, session_audit_id, cmd, note_digest, rejection_code, detail_code, now_us
+            daemon, caller, session_audit_id, cmd, note_digest, rejection_code, detail_code,
+            decision_now_us if decision_now_us is not None else clock.wall_us(),
         )
         return InboxResolveResult(ok=False, reason_code=rejection_code)
 
@@ -3519,16 +4053,16 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 | Boundary | Untrusted Input | Trusted Enforcement |
 |---|---|---|
 | **Sandbox Workspace -> `WorkspaceProbe` -> 3-File Gate Spool** | Hostile `.git` config, hooks, `refs/replace`, symlinks, huge diffs | `:ro` confined container (`--network=none`, timeout/pids/mem caps, `GIT_NO_REPLACE_OBJECTS=1`, `--no-ext-diff --no-textconv`), hex-only parser, host writes 3 `0o400` files inside `0o500` `$STATE/inbox-spool/<run_id>/gates/<item_id>/` via `dir_fd` + `O_NOFOLLOW` (NEVER mounted in agent containers) and computes `domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`. Zero host `git` in `~/opencode-sandbox`. |
-| **SQLite -> Read Projection -> Trusted Chrome** | Authored titles, `summary_md`, `evidence_json`, `step_id`, `lane_key`, ANSI/C1/bidi/zero-width/NUL, secrets | `STRICT` schema, `main.sqlite_schema` trigger/view/virtual-table precheck, Stage-1 escape/bidi/zero-width scrubber, Stage-2 credential redactor, `<bdi>` isolation, inert Markdown AST, durable `source_label` from `workflow_spec_snapshots.source_provenance`, chunked spool diff (`inbox_get_diff_chunk`) with no silent truncation. |
-| **UI / Agent Bridge -> `inbox_resolve`** | Stale tabs, replayed clicks, synthetic DOM events, agent-bridge RPCs, tampered spool/DB | First-party `data-agent-hidden` chrome (incl. portaled roots) with `event.isTrusted === true`, agent-bridge denied, `Role.OPERATOR` + fail-closed session/incarnation fence, pre-txn bounded 3-file gate spool hash + `O(1)` `fstatat` in-txn TOCTOU check, 7 ordered fail-closed checks + `lease_expires_at_us` + `invalidated_at_us IS NULL` + live `content_digest`/`pin_v2` recompute inside `BEGIN IMMEDIATE` (zero container exec). |
+| **SQLite -> Read Projection -> Trusted Chrome** | Authored titles, `summary_md`, `evidence_json`, `step_id`, `lane_key`, ANSI/C1/bidi/zero-width/NUL, secrets | `STRICT` schema, `main.sqlite_schema` trigger/view/virtual-table precheck, Stage-1 escape/bidi/zero-width scrubber, Stage-2 credential redactor, `<bdi>` isolation, inert Markdown AST, durable `source_label` from `workflow_spec_snapshots.source_provenance`, closed `oc.dashboard@1` wire adapter, `16 KiB` paged `inbox.artifact` (`<= 256 KiB` approvable, `content_too_large` above `256 KiB` with zero approving actions), zero silent truncation. |
+| **UI / Agent Bridge -> `inbox_resolve`** | Stale tabs, replayed clicks, synthetic DOM events, agent-bridge RPCs, partial evidence fetch, lock-contention clock skew, tampered spool/DB | First-party `data-agent-hidden` chrome (incl. portaled roots & evidence pager) with `event.isTrusted === true`, agent-bridge denied, `Role.OPERATOR` + fail-closed session/incarnation fence, pre-txn bounded 3-file gate spool hash + `O(1)` `fstatat` in-txn TOCTOU check, post-lock `decision_now_us = clock.wall_us()`, 8 ordered fail-closed checks including `CONTENT_TOO_LARGE_NO_APPROVE` and host-side `EvidenceCoverageLedger` (`EVIDENCE_NOT_VIEWED`) inside `BEGIN IMMEDIATE` (zero container exec). |
 | **Multi-Principal Writes -> `human_inbox_items`** | Future `-o` advisory posts attempting dedupe squatting or lane pausing | Host-stamped `(owner_scope, source_kind, source_id)`, `CHECK` constraints (`lane_paused`, `awakeable_ref`, `auto_resolve_guard`), unique `idx_human_inbox_awakeable`, partitioned partial unique index `idx_human_inbox_open_dedupe`. |
 
 #### 5.2 Open Implementation Choices Resolved for Gate 1 Review
 
 1. **Single awakeable ownership (`post_gate` inserts; `inbox_resolve` consumes; `consume_gate` advances lane):** Eliminates double-consume bugs across Sections 1 and 3 while keeping both operations atomic inside one `BEGIN IMMEDIATE` transaction.
-2. **Pre-txn bounded 3-file gate spool hash + in-txn `O(1)` `fstatat` TOCTOU re-verify:** Keeps up to `4.1 MiB` of spool hashing outside SQLite's write lock (protecting `oc_hub` and `<1s` revocations) while pinning `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode, st_nlink, st_uid)` per file plus `dir_st.st_nlink >= 2` and `dir_st.st_ctime_ns` on `item_fd` so `chmod 0o600` + overwrite + `utimensat` + `chmod 0o400` and swap/symlink attacks fail closed atomically under the write lock.
-3. **Chunked spool diff (`inbox_get_diff_chunk`) + WYSIWYS Approve gate:** Allows inspecting diffs up to `4 MiB` in `<= 256 KiB` chunks bound to `diff_digest` while keeping Approve disabled until the full diff is fetched, eliminating hidden-tail approval bypasses.
-4. **Split `spool_verification_scope` (`"list_stat_only"` vs `"full_spool_digest"`):** Prevents `inbox_list` (up to 100 items) from blowing the `2000ms` read deadline while preserving full digest verification on `inbox_get` and `inbox_resolve`.
+2. **Pre-txn bounded 3-file gate spool hash + in-txn `O(1)` `fstatat` TOCTOU re-verify + post-lock `TrustedClock`:** Keeps up to `4.1 MiB` of spool hashing outside SQLite's write lock (protecting `oc_hub` and `<1s` revocations) while pinning `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode, st_nlink, st_uid)` per file plus `dir_st.st_nlink >= 2` and `dir_st.st_ctime_ns` on `item_fd` AND sampling `decision_now_us = clock.wall_us()` ONCE inside `BEGIN IMMEDIATE` after lock acquisition so spool-hash or lock-contention stalls cannot bypass lease/awakeable expiry.
+3. **Canonical `oc.dashboard@1` wire adapter + host-side `EvidenceCoverageLedger`:** Aligns operations (`inbox.list`, `inbox.get`, `inbox.artifact`, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide`), status bijection (`open` <-> `pending`), `16 KiB` artifact paging up to `256 KiB` (`content_too_large` with zero approving actions above `256 KiB`), `2048 B` note cap, and host-side `EVIDENCE_NOT_VIEWED` enforcement with PR #115.
+4. **Split `spool_verification_scope` (`"list_stat_only"` vs `"full_spool_digest"`):** Prevents `inbox.list` (up to 100 items) from blowing the `2000ms` read deadline while preserving full digest verification on `inbox.get`, `inbox.artifact`, and `command.inbox.resolve`.
 5. **Allowlisted, degraded-safe, rate-limited `inbox_resolve_rejected` audit write:** Uses the unified `append_audit_log_in_tx` adapter (`oc_registry.py:344-355`), commits in a separate transaction after rollback with zero raw `resolution_note` or `daemon_incarnation`, skips writes whenever Section 4's 3-part `daemon.is_store_degraded()` predicate holds, and rate-limits stale-tab `SESSION_FENCED` floods.
 
 #### 5.3 Failure & Recovery Paths
@@ -3555,9 +4089,11 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 | **V9** | Crash-replay idempotency & orphan GC | (a) Crash after Phase 1 before Phase 2; (b) crash after Phase 2 and replay after live `HEAD` moves; (c) Phase 2 `GatePostDenied` | (a) Reuses verified `gates/<item_id>` without `ENOTEMPTY`; (b) pre-Phase-1 short-circuit returns existing gate without clobbering spool; (c) orphan `gates/<item_id>` cleaned up; zero duplicate awakeables/items. |
 | **V10** | Ownership, dedupe squatting & nullable cursor | Insert `orchestrator_advisory` with `lane_paused=1`, duplicate `awakeable_ref`, advisory colliding with host `dedupe_key`, snoozed open item, and `NULL` `expected_lane_seq` pagination | SQLite `CHECK` & unique indexes reject violations; partitioned partial unique index isolates advisory from host gate; snoozed item stays covered; `COALESCE(expected_lane_seq, 9223372036854775807)` paginates cleanly. |
 | **V11** | `human_inbox_seq` isolation & `inbox_list` perf | Open `inbox_list` cursor at `snapshot_seq=S` over 100 items with `4 MiB` spools; commit 50 writes to `workflow_event_log` / `oc_hub`; fetch next page | `list_stat_only` completes well under `2000ms`; unrelated writes do NOT trigger `cursor_snapshot_changed`; mutating `human_inbox_items` bumps `human_inbox_seq` and triggers `cursor_snapshot_changed`. |
-| **V12** | WYSIWYS chunked diff, `resolution_note` & agent-bridge denial | (a) `1 MiB` spool diff fetched via `inbox_get` + `inbox_get_diff_chunk`; (b) `resolution_note` `> 4096 B` or containing BiDi/NUL; (c) `channel="agent_bridge"`, `auto_resolve_guard` on `lane_paused=1`, or `.coord_degraded` marker present | (a) Chunks reassemble to exact `diff_digest`, Approve gated until full diff fetched; (b) rejected fail-closed without silent truncation; (c) `CoordAuthError` / SQLite `CHECK` / `STORE_DEGRADED_HALT`, 0 `oc_hub` forwards, 0 Tier-A grants. |
-| **V13** | Happy-path resolve + zero container exec + `request_changes` provenance | Spy/fail if container runtime is called; resolve open gate with `request_changes` + valid `resolution_note` | `ok=True`, container exec == 0, `inbox_resolve` consumes awakeable once (`consumed_at_us` set), `consume_gate` advances lane without re-updating `consumed_at_us`, `snooze_until_us` cleared, full `HumanDecisionReceipt` in `audit_log` via `append_audit_log_in_tx`, `human_inbox_seq` bumped, staged `inputs/<lane_key>/<step_id>/feedback.json` tags only `action_id`/`resolution_note` as `operator_directive`, second click fails (`STALE_ITEM_REVISION`). |
+| **V12** | `oc.dashboard@1` paged diff, `content_too_large`, `note` cap & agent-bridge denial | (a) `40 KiB` (`3` pages) spool diff fetched via `inbox.get` + `inbox.artifact` (`16 KiB`/page); (b) `512 KiB` (`> 256 KiB`, `<= 4 MiB`) spool diff; (c) `note` `> 2048 B` or containing BiDi/NUL; (d) `channel="agent_bridge"`, `auto_resolve_guard` on `lane_paused=1`, or `.coord_degraded` marker present | (a) Pages `0..2` reassemble to exact `diff_digest` (`blob_sha256`), `mark_reviewed` succeeds only after all 3 pages; (b) `content_too_large=true`, `review_ready=false`, `mark_reviewed` omitted, forced `approve` rejected with `CONTENT_TOO_LARGE_NO_APPROVE`, `request_changes`/`reject` still allowed; (c) rejected fail-closed without silent truncation; (d) `CoordAuthError` / SQLite `CHECK` / `STORE_DEGRADED_HALT`, 0 `oc_hub` forwards, 0 Tier-A grants. |
+| **V13** | Happy-path resolve + zero container exec + `request_changes` provenance | Spy/fail if container runtime is called; resolve open gate with `request_changes` + valid `resolution_note` (`<= 2048 B`) | `ok=True`, container exec == 0, `inbox_resolve` consumes awakeable once (`consumed_at_us = decision_now_us`), `consume_gate` advances lane without re-updating `consumed_at_us`, `snooze_until_us` cleared, full `HumanDecisionReceipt` in `audit_log` via `append_audit_log_in_tx`, `human_inbox_seq` bumped, staged `inputs/<lane_key>/<step_id>/feedback.json` tags only `action_id`/`resolution_note` as `operator_directive`, second click fails (`STALE_ITEM_REVISION`). |
 | **V14** | Unclean `.coord_session_active` crash (no `.coord_degraded` file) | Leave stale `.coord_session_active` on disk with **no** `.coord_degraded` file so `oc_hub` boots with `hub.is_degraded = True` (and `engine.boot_barrier_completed = False`); invoke both `post_gate()` and `inbox_resolve()` | Section 4's 3-part `daemon.is_store_degraded()` predicate returns `True`; both `post_gate()` (`GatePostDenied("STORE_DEGRADED_HALT")`) and `inbox_resolve()` (`CoordPolicyError("STORE_DEGRADED_HALT")`) fail closed with 0 writes to `registry.sqlite` (and 0 `_record_rejected_resolve_audit` writes) until operator `confirm_recovery()` + boot barrier completion. |
+| **V15** | Host-side `EvidenceCoverageLedger` (`EVIDENCE_NOT_VIEWED`, eviction & non-approving bypass) | (a) Fetch `inbox.artifact` pages `0..N-2` (missing last page `N-1`) and submit approving `inbox_resolve` (`action_id="approve"` / `kind="mark_reviewed"`); (b) fetch all `N` pages, then retire session (logout / WebView reload / UDS disconnect) or bump `item_revision`, and submit approving resolve; (c) submit `request_changes` or `reject` with 0 pages fetched | (a) Rollback, `reason_code="EVIDENCE_NOT_VIEWED"`, 0 awakeable consumption, 0 `HumanDecisionReceipt`, 1 `inbox_resolve_rejected(EVIDENCE_NOT_VIEWED)`; (b) eviction clears coverage so stale/new session fails closed until all pages are re-fetched; (c) `request_changes` and `reject` succeed cleanly without full page coverage. |
+| **V16** | Post-lock `TrustedClock` deadline evaluation under spool-hash / lock stall | Submit valid `inbox_resolve` when `clock.wall_us() < expires_at_us`; inject stall during pre-txn `verify_gate_spool_before_txn` or SQLite `BEGIN IMMEDIATE` write-lock contention so `clock.wall_us() >= awakeable.expires_at_us` (or `>= run.lease_expires_at_us`) by the time the write lock is acquired | `decision_now_us = clock.wall_us()` sampled inside `BEGIN IMMEDIATE` catches expiry; fails closed with `AWAKEABLE_EXPIRED` (or `STEP_SUPERSEDED` for expired lease / `RUN_PAUSED` if paused during stall) with 0 awakeable consumption, 0 `HumanDecisionReceipt`, and 1 `inbox_resolve_rejected` audit row. |
 
 ---
 
@@ -3604,7 +4140,7 @@ PAUSE_REASONS = frozenset({
 
 def boot_workflow_engine(
     state_dir: Path,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,          # already initialized under oc_daemon's single exclusive flock
     engine: WorkflowEngine,
 ) -> BootResult:
@@ -3627,7 +4163,7 @@ def boot_workflow_engine(
 
 def complete_post_recovery_boot(
     state_dir: Path,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,
     engine: WorkflowEngine,
 ) -> BootResult:
@@ -3643,7 +4179,7 @@ def complete_post_recovery_boot(
 
 def _execute_boot_steps_2_to_4(
     state_dir: Path,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,
     engine: WorkflowEngine,
 ) -> BootResult:
@@ -3653,18 +4189,20 @@ def _execute_boot_steps_2_to_4(
     # 256-bit CSPRNG token (64 lowercase hex chars, ^[0-9a-f]{64}$).
     # Strictly process-local: never persisted for reuse, dies immediately on crash or exit.
     daemon_incarnation = secrets.token_hex(32)
-    boot_now_us = clock.wall_us
 
     # ------------------------------------------------------------------
     # STEP 3: SINGLE ATOMIC BOOT TRANSACTION (BEGIN IMMEDIATE)
     # ------------------------------------------------------------------
+    staging_cleanup_targets: list[tuple[str, str | None, bool]] = []
     with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
+        # Sample trusted wall clock AFTER acquiring the SQLite write lock.
+        boot_now_us = clock.wall_us()
         verify_no_unexpected_schema_objects(conn)
         meta = verify_journal_and_bump_epoch(conn, boot_now_us)  # supervisor_epoch += 1
 
         # 3a. Fence ALL prior-epoch LEASED steps (adapted from spikes/n/restart/)
         # Non-executing 'awaiting_gate' steps (Section 1) are NOT leased and stay intact.
-        # Collect uncertain run IDs here and apply 'needs_reconcile' atomically in Step 3b
+        # Collect uncertain run IDs here and apply 'needs_reconcile' atomically in Step 3c
         # so workflow_runs's CHECK ((status='paused' AND pause_reasons_json!='[]') OR ...)
         # is never violated mid-transaction on a still-'running' row.
         uncertain_run_ids: set[str] = set()
@@ -3678,25 +4216,42 @@ def _execute_boot_steps_2_to_4(
             else:
                 fail_step_terminal(conn, step, reason="max_attempts_exceeded_on_recovery", now_us=boot_now_us)
 
-        # 3b. Process every non-terminal run (status IN ('running', 'paused'))
+        # 3b. Fail closed every incomplete 'admitted_staging' run (crash between Flow A
+        #     Phase 1 commit and Phase 3 activation). NEVER auto-resume it and NEVER
+        #     place it on WorkflowResumeBatchCard.
+        failed_staging_run_ids: list[str] = []
+        failed_staging_digests: dict[str, str | None] = {}  # workflow_plan_digest -> validated skill_slug
+        for run in select_admitted_staging_runs(conn):
+            _fail_incomplete_staging_run_in_tx(
+                conn,
+                run,
+                reason="STAGING_INCOMPLETE_ON_CRASH",
+                now_us=boot_now_us,
+            )
+            failed_staging_run_ids.append(run.run_id)
+            if run.workflow_plan_digest not in failed_staging_digests:
+                snap = select_spec_snapshot_by_plan_digest(conn, run.workflow_plan_digest)
+                failed_staging_digests[run.workflow_plan_digest] = extract_validated_skill_slug(snap)
+
+        # 3c. Process every non-terminal active/paused run (status IN ('running', 'paused'))
         auto_resumed_ids = []
         paused_run_ids = []
         revoked_run_ids = []
 
         for run in select_active_or_paused_runs(conn):
-            # 3b-i. survives_restart = 0 -> unconditional boot revocation
+            # 3c-i. survives_restart = 0 -> unconditional boot revocation
             if run.survives_restart == 0:
                 _revoke_run_in_tx(conn, run, reason="survives_restart_false_at_boot", now_us=boot_now_us)
                 revoked_run_ids.append(run.run_id)
                 continue
 
-            # 3b-ii. Durable lease expired while down/paused -> deterministic revocation
+            # 3c-ii. Durable lease expired while down/paused -> deterministic revocation
             if run.lease_expires_at_us <= boot_now_us:
                 _revoke_run_in_tx(conn, run, reason="lease_expired_before_boot", now_us=boot_now_us)
                 revoked_run_ids.append(run.run_id)
                 continue
 
-            # 3b-iii. Verify pinned workflow_spec_snapshots digest integrity (recomputed from plan_json)
+            # 3c-iii. Verify pinned workflow_spec_snapshots digest integrity (recomputed from plan_json)
             boot_add_reasons: set[str] = {"needs_reconcile"} if run.run_id in uncertain_run_ids else set()
             snap = select_spec_snapshot_by_plan_digest(conn, run.workflow_plan_digest)
             if snap is None or not verify_snapshot_integrity(snap, run):
@@ -3708,7 +4263,7 @@ def _execute_boot_steps_2_to_4(
                 paused_run_ids.append(run.run_id)
                 continue
 
-            # 3b-iv. Strict $0-spend effect-allowlist auto-resume predicate
+            # 3c-iv. Strict $0-spend effect-allowlist auto-resume predicate
             reasons = parse_pause_reasons(run.pause_reasons_json) | boot_add_reasons
             # An observe_only run holding an exclusive lane lease violates the invariant;
             # pause with digest_mismatch rather than raising and boot-looping the daemon.
@@ -3742,7 +4297,7 @@ def _execute_boot_steps_2_to_4(
                 auto_resumed_ids.append(run.run_id)
                 continue
 
-            # 3b-v. Every other run pauses under Option A:
+            # 3c-v. Every other run pauses under Option A:
             # - If already operator_paused and satisfies $0 observe_only, keep ["operator_paused"]
             #   without adding lease_reconfirm_required.
             # - Otherwise (including Wave 1 synthetic ship_lane pipeline runs AND any metered
@@ -3755,6 +4310,21 @@ def _execute_boot_steps_2_to_4(
             )
             paused_run_ids.append(run.run_id)
 
+        # 3d. Compute live refcount per failed 'admitted_staging' plan digest AFTER Step 3c
+        #     (so survives_restart=0 and expired runs are already revoked) to avoid unlinking
+        #     shared digest-addressed SKILL.md / <plan_digest>.lock.json still used by live runs.
+        for plan_digest, skill_slug in failed_staging_digests.items():
+            live_refcount = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                  FROM workflow_runs
+                 WHERE workflow_plan_digest = ?
+                   AND status IN ('running', 'paused')
+                """,
+                (plan_digest,),
+            ).fetchone()["cnt"]
+            staging_cleanup_targets.append((plan_digest, skill_slug, live_refcount == 0))
+
         append_audit_log_in_tx(
             conn,
             actor="system:workflow_engine",
@@ -3763,6 +4333,7 @@ def _execute_boot_steps_2_to_4(
             outcome="ok",
             detail={
                 "supervisor_epoch": meta.current_epoch,
+                "failed_staging": failed_staging_run_ids,
                 "auto_resumed": auto_resumed_ids,
                 "paused": paused_run_ids,
                 "revoked": revoked_run_ids,
@@ -3770,6 +4341,18 @@ def _execute_boot_steps_2_to_4(
             now_us=boot_now_us,
         )
         # COMMIT atomic boot transaction
+
+    # Outside the SQLite write lock (while boot_barrier_completed is still False, so no
+    # Phase 2 staging writer is running): clean up leftover temp files and, when no live
+    # running/paused run references the digest, unlink shared SKILL.md / <digest>.lock.json.
+    staging_root = state_dir / "workflow_staging"
+    for plan_digest, skill_slug, unlink_shared_digest_files in staging_cleanup_targets:
+        cleanup_partial_staging_files_nofollow(
+            staging_root,
+            workflow_plan_digest=plan_digest,
+            skill_slug=skill_slug,
+            unlink_shared_digest_files=unlink_shared_digest_files,
+        )
 
     # ------------------------------------------------------------------
     # STEP 4: MARK BARRIER COMPLETE & START ENGINE
@@ -4162,6 +4745,134 @@ def _revoke_run_in_tx(
         detail={"run_id": run.run_id, "reason": reason},
         now_us=now_us,
     )
+
+def _fail_incomplete_staging_run_in_tx(
+    conn,
+    run: WorkflowRunRow,
+    *,
+    reason: str,
+    now_us: int,
+) -> None:
+    """Deterministically fail a run stranded in 'admitted_staging' across a crash between
+    Flow A Phase 1 commit and Phase 3 activation. Releases any leases/subscriptions and
+    records both workflow_event_log and audit_log entries inside the boot transaction."""
+    conn.execute(
+        """
+        UPDATE workflow_runs
+           SET status = 'failed',
+               pause_reasons_json = '[]',
+               paused_at_us = NULL,
+               state_version = state_version + 1,
+               updated_at_us = ?
+         WHERE run_id = ?
+           AND status = 'admitted_staging'
+        """,
+        (now_us, run.run_id),
+    )
+    release_lane_leases_in_tx(conn, run.run_id)
+    release_observer_subscriptions_in_tx(conn, run.run_id)
+    cancel_timers_for_run_in_tx(conn, run.run_id, reason=reason, now_us=now_us)
+    fence_outbox_and_edges_for_run_in_tx(conn, run.run_id, reason=reason)
+    append_workflow_event_in_tx(
+        conn,
+        run_id=run.run_id,
+        event_type="run_failed",
+        payload={"reason": reason, "prior_status": "admitted_staging"},
+        now_us=now_us,
+    )
+    append_audit_log_in_tx(
+        conn,
+        actor="system:workflow_engine",
+        action="run_staging_cleanup_failed",
+        target=run.run_id,
+        outcome="failed",
+        detail={"run_id": run.run_id, "reason": reason},
+        now_us=now_us,
+    )
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_STAGING_TMP_RE = re.compile(r"^\.tmp\.[0-9a-f]{16}$")
+
+def _unlink_regular_if_present(dir_fd: int, filename: str) -> None:
+    """Unlink filename inside dir_fd ONLY if lstat confirms a regular non-symlink file."""
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise SecurityError(f"NON_REGULAR_STAGING_ENTRY:{filename}")
+    try:
+        os.unlink(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+
+def _open_subdir_nofollow(parent_fd: int, name: str) -> int | None:
+    """Open an immediate child directory via O_RDONLY | O_DIRECTORY | O_NOFOLLOW; return None if absent."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+
+def cleanup_partial_staging_files_nofollow(
+    staging_root: Path,
+    *,
+    workflow_plan_digest: str,
+    skill_slug: str | None,
+    unlink_shared_digest_files: bool,
+) -> None:
+    """Best-effort descriptor-anchored O_NOFOLLOW cleanup for crashed 'admitted_staging' runs,
+    executed strictly outside the SQLite write lock before boot_barrier_completed is set.
+    - Always removes leftover '.tmp.<16-hex>' staging temp files.
+    - Unlinks shared digest-addressed 'SKILL.md' and '<workflow_plan_digest>.lock.json' (and
+      removes the empty digest skill dir) ONLY when unlink_shared_digest_files is True
+      (i.e. zero surviving running/paused runs reference workflow_plan_digest)."""
+    if not _HEX64_RE.fullmatch(workflow_plan_digest):
+        raise SecurityError("INVALID_STAGING_PLAN_DIGEST")
+    if skill_slug is not None and not _SKILL_SLUG_RE.fullmatch(skill_slug):
+        raise SecurityError("INVALID_STAGING_SKILL_SLUG")
+
+    root_fd = _open_trusted_root_fd(staging_root, expected_uid=os.getuid(), forbid_sandbox=True)
+    if root_fd is None:
+        return
+    try:
+        # 1. Clean skills/wf-<skill_slug>-<digest[:16]> (aligned with Section 1 materialize_plan_files)
+        if skill_slug is not None:
+            skills_fd = _open_subdir_nofollow(root_fd, "skills")
+            if skills_fd is not None:
+                try:
+                    skill_dir = f"wf-{skill_slug}-{workflow_plan_digest[:16]}"
+                    wf_skill_fd = _open_subdir_nofollow(skills_fd, skill_dir)
+                    if wf_skill_fd is not None:
+                        try:
+                            for entry in os.listdir(wf_skill_fd):
+                                if _STAGING_TMP_RE.fullmatch(entry):
+                                    _unlink_regular_if_present(wf_skill_fd, entry)
+                            if unlink_shared_digest_files:
+                                _unlink_regular_if_present(wf_skill_fd, "SKILL.md")
+                        finally:
+                            os.close(wf_skill_fd)
+                        if unlink_shared_digest_files:
+                            try:
+                                os.rmdir(skill_dir, dir_fd=skills_fd)
+                            except (FileNotFoundError, OSError):
+                                pass
+                finally:
+                    os.close(skills_fd)
+
+        # 2. Clean plans/<workflow_plan_digest>.lock.json and leftover temp files
+        plans_fd = _open_subdir_nofollow(root_fd, "plans")
+        if plans_fd is not None:
+            try:
+                for entry in os.listdir(plans_fd):
+                    if _STAGING_TMP_RE.fullmatch(entry):
+                        _unlink_regular_if_present(plans_fd, entry)
+                if unlink_shared_digest_files:
+                    _unlink_regular_if_present(plans_fd, f"{workflow_plan_digest}.lock.json")
+            finally:
+                os.close(plans_fd)
+    finally:
+        os.close(root_fd)
 ```
 
 #### Host-Off Overnight Downtime vs Paused-Run Awakeable TTL Semantics
@@ -4196,6 +4907,14 @@ The offline restart spike (`docs/prds/spikes/n/restart/`) qualified epoch-fenced
 PRD N defines this typed interface without modifying `oc_controller.py`. The `oc_controller` Tier-A host owner binds it to Trusted Chrome's `Approval Inbox (Tier A)` using the same `Role.OPERATOR`, digest-pinning, and incarnation-binding discipline already established in `oc_controller.py`.
 
 > **Incarnation width contract note:** `daemon_incarnation` is a **64-hex (256-bit)** lowercase ASCII string (`^[0-9a-f]{64}$`), exceeding `prd_n1.md:547`'s 128-bit floor; the `oc_controller` Tier-A host adapter validates 64-hex rather than `oc_controller.py:261`'s 32-hex fixture regex.
+>
+> **`oc.dashboard@1` (PR #115) `workflow_resume_batch` Wire-Contract Alignment:**
+> - **Tier A approval kind:** On `oc.dashboard@1` (PR #115), `WorkflowResumeBatchCard` maps to Tier A approval kind **`workflow_resume_batch`** where **`daemon_incarnation == epoch`** (the exact 64-hex live daemon incarnation token bound to the transport session).
+> - **Hard 16-run cap:** `build_resume_batch_card()` enforces the host's maximum of **16 active runs** (`MAX_BATCH_CARD_ACTIVE_RUNS = 16`). If the candidate active/paused run set exceeds `16`, the host **refuses card creation** (fail-closed) rather than silently truncating or paginating a Tier A batch card.
+> - **Closed view & separated exclusions:** Every run in `eligible_entries` renders `run_id`, `workflow_id`, `spec_digest`, `workflow_plan_digest`, `owner_role` (`started_by_role`), `autonomy`, `remaining_limits` (`remaining_limits_json`), and fresh `grant_generation` (`reserved_grant_generation`). Runs held apart (`excluded_runs_with_reasons`: changed digests, unsettled effects / `needs_reconcile`, `operator_paused`, etc.) are displayed separately and cannot be bulk-resumed.
+> - **Canonical `oc.dashboard@1` error mapping:**
+>   - **`STORE_DEGRADED`** while `.coord_degraded` / `is_store_degraded()` / degraded halt holds (mapping internal `DEGRADED_HALT_RECOVERY_REQUIRED`).
+>   - **`CARD_SUPERSEDED`** on any post-display drift (`STATE_VERSION_CHANGED_AFTER_DISPLAY`, `PLAN_DIGEST_CHANGED_AFTER_DISPLAY`, `REMAINING_LIMITS_DRIFTED`, `RUN_NOT_PAUSED`, `RUN_HAS_BLOCKING_PAUSE_REASONS`, `LEASE_EXPIRED_REVOKE_REQUIRED`) OR after a second daemon restart (`CARD_NOT_FOUND_OR_PRIOR_INCARNATION`, `DAEMON_INCARNATION_MISMATCH`), even if the displayed runs are identical — resuming nothing and requiring a fresh card.
 
 #### Canonical SQLite Batch-Card Table (LOCKED Cross-Section DDL)
 
@@ -4215,6 +4934,8 @@ CREATE TABLE IF NOT EXISTS workflow_resume_batch_cards (
 #### Data Structures
 
 ```python
+MAX_BATCH_CARD_ACTIVE_RUNS = 16  # oc.dashboard@1 hard active-run cap; refuse card creation if > 16
+
 @dataclass(frozen=True, slots=True)
 class WorkflowResumeBatchEntry:
     run_id: str
@@ -4271,10 +4992,10 @@ class _LiveBatchCardRecord:
 - **Per-run exclude / stop before approval (bound into `card_digest`):**
   - Unchecking any entry in Trusted Chrome calls `build_resume_batch_card(operator_session, ..., include_run_ids=<checked_subset>)`, rendering a **new** immutable `WorkflowResumeBatchCard` (`card_id` + `card_digest`) whose `eligible_entries` contains **only** the checked subset (placing unchecked runs into `excluded_runs_with_reasons` with `("operator_unchecked",)`). `approve_resume_batch()` requires `selected_run_ids` to match `card.eligible_entries` **verbatim**, so a tampered/desynced client can never swap or re-include a run under an existing `card_digest`.
   - Invoking `stop_paused_run(operator_session, run_id)` transitions that run to `revoked` via `_revoke_run_in_tx(..., actor=operator_session.principal_id)` (bumping `state_version`, superseding open gates, and releasing lane leases), invalidating any previously rendered card that included it.
-- **Monotonic `reserved_grant_generation` reservation & card caching (`build_resume_batch_card`):**
-  - `build_resume_batch_card()` requires an authenticated `Role.OPERATOR` session (`operator_session.session_id`). It caches the latest live `_LiveBatchCardRecord` keyed by `(operator_session.session_id, include_run_ids, paused_snapshot_fingerprint)` while unconsumed and unexpired, preventing generation-burn DoS on UI refreshes.
-  - When minting a new card, inside `BEGIN IMMEDIATE` it atomically advances `workflow_generation_seq.next_generation` by `len(eligible_entries)` (`allocate_generations_in_tx(conn, count=len(eligible_entries))`), assigns each entry a globally unique `reserved_grant_generation`, and inserts the card row into `workflow_resume_batch_cards(..., consumed_at_us=NULL, created_at_us=now_us)`. Concurrent initial Tier-A admissions, `$0 observe_only` auto-resumes, or alternative cards draw higher numbers from the same sequence and can never collide. Unused reservations from unapproved/expired cards or crashes are safely skipped.
-- **Card storage & lifecycle:** Active `_LiveBatchCardRecord`s live strictly in an in-memory map keyed by `card_id` inside the live daemon incarnation, paired with `workflow_resume_batch_cards` in SQLite. On daemon restart, the in-memory map is discarded and `daemon_incarnation` changes, automatically invalidating every card from prior incarnations.
+- **Monotonic `reserved_grant_generation` reservation, 16-run cap & card caching (`build_resume_batch_card`):**
+  - `build_resume_batch_card()` requires an authenticated `Role.OPERATOR` session (`operator_session.session_id`), enforces the `oc.dashboard@1` host cap of **at most 16 active runs** (`MAX_BATCH_CARD_ACTIVE_RUNS = 16`, refusing card creation fail-closed if `> 16`), and caches the latest live `_LiveBatchCardRecord` keyed by `(operator_session.session_id, include_run_ids, paused_snapshot_fingerprint)` while unconsumed and unexpired, preventing generation-burn DoS on UI refreshes.
+  - When minting a new card, inside `BEGIN IMMEDIATE` it samples `mint_now_us = clock.wall_us()` after acquiring the SQLite write lock, atomically advances `workflow_generation_seq.next_generation` by `len(eligible_entries)` (`allocate_generations_in_tx(conn, count=len(eligible_entries))`), assigns each entry a globally unique `reserved_grant_generation`, and inserts the card row into `workflow_resume_batch_cards(..., consumed_at_us=NULL, created_at_us=mint_now_us)`. Concurrent initial Tier-A admissions, `$0 observe_only` auto-resumes, or alternative cards draw higher numbers from the same sequence and can never collide. Unused reservations from unapproved/expired cards or crashes are safely skipped.
+- **Card storage & lifecycle:** Active `_LiveBatchCardRecord`s live strictly in an in-memory map keyed by `card_id` inside the live daemon incarnation, paired with `workflow_resume_batch_cards` in SQLite. On daemon restart, the in-memory map is discarded and `daemon_incarnation` changes, automatically invalidating every card from prior incarnations (`CARD_SUPERSEDED` on `oc.dashboard@1`).
 
 #### Atomic Single-Use Consume Pseudocode
 
@@ -4285,7 +5006,7 @@ def approve_resume_batch(
     displayed_card_digest: str,
     selected_run_ids: Sequence[str],
     *,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,
     engine: WorkflowEngine,
 ) -> BatchResumeReceipt:
@@ -4293,42 +5014,50 @@ def approve_resume_batch(
     if operator_session.role is not Role.OPERATOR:
         raise Denied("OPERATOR_ROLE_REQUIRED")
     if is_store_degraded(state_dir, hub, engine):
-        raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
+        raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")  # maps to STORE_DEGRADED on oc.dashboard@1
 
-    now_us = clock.wall_us
     rec = live_batch_cards.get(card_id)
     if rec is None:
-        raise StaleApprovalError("CARD_NOT_FOUND_OR_PRIOR_INCARNATION")
+        raise StaleApprovalError("CARD_NOT_FOUND_OR_PRIOR_INCARNATION")  # maps to CARD_SUPERSEDED
     card = rec.card
     if not hmac.compare_digest(card.daemon_incarnation, engine.live_daemon_incarnation):
-        raise StaleApprovalError("DAEMON_INCARNATION_MISMATCH")
+        raise StaleApprovalError("DAEMON_INCARNATION_MISMATCH")  # maps to CARD_SUPERSEDED
     if card.operator_session_id != operator_session.session_id:
         raise Denied("OPERATOR_SESSION_MISMATCH")
     if rec.consumed_at_us is not None:
         raise Conflict("BATCH_CARD_ALREADY_CONSUMED")
-    if now_us >= card.card_expires_at_us:
+    # Cheap fail-fast pre-check ONLY to reject already-expired cards early; NEVER used to accept.
+    if clock.wall_us() >= card.card_expires_at_us:
         raise StaleApprovalError("BATCH_CARD_EXPIRED")
     if not hmac.compare_digest(displayed_card_digest, card.card_digest):
         raise StaleApprovalError("CARD_DIGEST_MISMATCH")
 
     # Enforce exact match between selected_run_ids and card.eligible_entries (bound into card_digest)
     expected_ids = tuple(e.run_id for e in card.eligible_entries)
-    if not expected_ids or len(set(selected_run_ids)) != len(selected_run_ids) or \
+    if not expected_ids or len(expected_ids) > MAX_BATCH_CARD_ACTIVE_RUNS or \
+       len(set(selected_run_ids)) != len(selected_run_ids) or \
        tuple(sorted(selected_run_ids)) != expected_ids:
         raise Denied("CARD_SELECTION_MISMATCH")
     eligible_by_id = {e.run_id: e for e in card.eligible_entries}
 
     # 2. Single atomic SQLite transaction (all-or-nothing)
     expired_run_ids: list[str] = []
+    decision_now_us: int = 0
     with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
         # Re-check degraded gate inside lock
         if is_store_degraded(state_dir, hub, engine):
             raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
 
-        # First pass: detect any expired durable leases before mutating anything
+        # Sample trusted wall clock ONCE AFTER acquiring the SQLite write lock; carry
+        # decision_now_us consistently through EVERY authorization, expiry, and mutation.
+        decision_now_us = clock.wall_us()
+        if card.card_expires_at_us <= decision_now_us:
+            raise StaleApprovalError("BATCH_CARD_EXPIRED")
+
+        # First pass: detect any expired durable leases against post-lock decision_now_us
         for run_id in expected_ids:
             run = select_run_for_update(conn, run_id)
-            if run is not None and run.status == "paused" and run.lease_expires_at_us <= now_us:
+            if run is not None and run.status == "paused" and run.lease_expires_at_us <= decision_now_us:
                 expired_run_ids.append(run_id)
 
         if not expired_run_ids:
@@ -4345,12 +5074,12 @@ def approve_resume_batch(
                    AND expires_at_us > ?
                 """,
                 (
-                    now_us,
+                    decision_now_us,
                     card.card_id,
                     card.daemon_incarnation,
                     card.card_digest,
                     operator_session.session_id,
-                    now_us,
+                    decision_now_us,
                 ),
             )
             if cur.rowcount != 1:
@@ -4383,7 +5112,7 @@ def approve_resume_batch(
                 snap = select_spec_snapshot_by_plan_digest(conn, run.workflow_plan_digest)
                 if snap is None or not verify_snapshot_integrity(snap, run):
                     raise Conflict(f"PLAN_DIGEST_CHANGED_AFTER_DISPLAY:{run_id}")
-                if entry.fresh_lease_expires_at_us <= now_us:
+                if entry.fresh_lease_expires_at_us <= decision_now_us:
                     raise Conflict(f"FRESH_LEASE_ALREADY_EXPIRED:{run_id}")
 
                 # Verify cumulative usage has not drifted since card render (ZERO budget reset!)
@@ -4406,11 +5135,11 @@ def approve_resume_batch(
                        AND invalidated_at_us IS NULL
                        AND paused_remaining_ttl_us IS NOT NULL
                     """,
-                    (now_us, run_id),
+                    (decision_now_us, run_id),
                 )
 
                 # Coalesce/reschedule suspended timers with wake_grace_after_host_sleep_s
-                reschedule_timers_after_resume_in_tx(conn, run_id, resume_now_us=now_us)
+                reschedule_timers_after_resume_in_tx(conn, run_id, resume_now_us=decision_now_us)
 
                 # Update retained exclusive lane leases to the new grant_generation
                 conn.execute(
@@ -4441,7 +5170,7 @@ def approve_resume_batch(
                     (
                         entry.reserved_grant_generation,
                         entry.fresh_lease_expires_at_us,
-                        now_us,
+                        decision_now_us,
                         run_id,
                         entry.state_version,
                     ),
@@ -4458,7 +5187,7 @@ def approve_resume_batch(
                         "lease_expires_at_us": entry.fresh_lease_expires_at_us,
                         "operator_id": operator_session.principal_id,
                     },
-                    now_us=now_us,
+                    now_us=decision_now_us,
                 )
                 resumed_grants.append(
                     (run_id, entry.reserved_grant_generation, entry.fresh_lease_expires_at_us)
@@ -4479,7 +5208,7 @@ def approve_resume_batch(
                         for r, g, exp in resumed_grants
                     ],
                 },
-                now_us=now_us,
+                now_us=decision_now_us,
             )
             # COMMIT
 
@@ -4489,14 +5218,15 @@ def approve_resume_batch(
         with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
             if is_store_degraded(state_dir, hub, engine):
                 raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
+            revoke_now_us = clock.wall_us()
             for run_id in expired_run_ids:
                 run = select_run_for_update(conn, run_id)
-                if run is not None and run.status == "paused" and run.lease_expires_at_us <= now_us:
-                    _revoke_run_in_tx(conn, run, reason="lease_expired_before_approval", now_us=now_us)
-        raise Conflict(f"LEASE_EXPIRED_REVOKED:{','.join(expired_run_ids)}")
+                if run is not None and run.status == "paused" and run.lease_expires_at_us <= revoke_now_us:
+                    _revoke_run_in_tx(conn, run, reason="lease_expired_before_approval", now_us=revoke_now_us)
+        raise Conflict(f"LEASE_EXPIRED_REVOKE_REQUIRED:{','.join(expired_run_ids)}")
 
     # Mark consumed in memory only AFTER SQLite COMMIT succeeds
-    rec.consumed_at_us = now_us
+    rec.consumed_at_us = decision_now_us
     return BatchResumeReceipt(card_id=card.card_id, resumed_grants=tuple(resumed_grants))
 ```
 
@@ -4518,7 +5248,7 @@ def workflow_resume(
     caller: Principal,
     run_id: str,
     *,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,
     engine: WorkflowEngine,
 ) -> ResumeResult:
@@ -4528,12 +5258,14 @@ def workflow_resume(
     if is_store_degraded(state_dir, hub, engine):
         raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
 
-    now_us = clock.wall_us
     expired = False
 
     with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
         if is_store_degraded(state_dir, hub, engine):
             raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
+
+        # Sample trusted wall clock ONCE AFTER acquiring the SQLite write lock.
+        decision_now_us = clock.wall_us()
 
         run = select_run_for_update(conn, run_id)
         if run is None:
@@ -4560,7 +5292,7 @@ def workflow_resume(
             if run.status != "paused" or "operator_paused" not in reasons:
                 raise Conflict("RUN_NOT_OPERATOR_PAUSED")
 
-        if run.lease_expires_at_us <= now_us:
+        if run.lease_expires_at_us <= decision_now_us:
             expired = True
         else:
             remaining_reasons = sorted(reasons - {"operator_paused"})
@@ -4571,7 +5303,7 @@ def workflow_resume(
                     cleared_reason="operator_paused",
                     remaining_reasons=remaining_reasons,
                     actor=caller.identifier,
-                    now_us=now_us,
+                    now_us=decision_now_us,
                 )
                 return ResumeResult(run_id=run_id, status="paused", remaining_reasons=tuple(remaining_reasons))
 
@@ -4591,9 +5323,9 @@ def workflow_resume(
                    AND invalidated_at_us IS NULL
                    AND paused_remaining_ttl_us IS NOT NULL
                 """,
-                (now_us, run_id),
+                (decision_now_us, run_id),
             )
-            reschedule_timers_after_resume_in_tx(conn, run_id, resume_now_us=now_us)
+            reschedule_timers_after_resume_in_tx(conn, run_id, resume_now_us=decision_now_us)
             conn.execute(
                 """
                 UPDATE workflow_runs
@@ -4604,14 +5336,14 @@ def workflow_resume(
                        updated_at_us = ?
                  WHERE run_id = ?
                 """,
-                (now_us, run_id),
+                (decision_now_us, run_id),
             )
             append_workflow_event_in_tx(
                 conn,
                 run_id=run_id,
                 event_type="run_resumed",
                 payload={"actor": caller.identifier, "role": caller.role.value},
-                now_us=now_us,
+                now_us=decision_now_us,
             )
             append_audit_log_in_tx(
                 conn,
@@ -4620,7 +5352,7 @@ def workflow_resume(
                 target=run_id,
                 outcome="running",
                 detail={"run_id": run_id, "role": caller.role.value},
-                now_us=now_us,
+                now_us=decision_now_us,
             )
             return ResumeResult(run_id=run_id, status="running", remaining_reasons=())
 
@@ -4629,10 +5361,11 @@ def workflow_resume(
         with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
             if is_store_degraded(state_dir, hub, engine):
                 raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
+            revoke_now_us = clock.wall_us()
             run = select_run_for_update(conn, run_id)
-            if run is not None and run.status == "paused" and run.lease_expires_at_us <= now_us:
-                _revoke_run_in_tx(conn, run, reason="lease_expired_before_resume", now_us=now_us)
-        raise Conflict("LEASE_EXPIRED_REVOKED")
+            if run is not None and run.status == "paused" and run.lease_expires_at_us <= revoke_now_us:
+                _revoke_run_in_tx(conn, run, reason="lease_expired_before_resume", now_us=revoke_now_us)
+        raise Conflict("LEASE_EXPIRED_REVOKE_REQUIRED")
 ```
 
 #### Late Tool/Step Result Fence
@@ -4644,17 +5377,19 @@ def apply_step_or_tool_result(
     result: StepOrToolCallback,
     *,
     live_epoch: int,
-    clock: ClockSnapshot,
+    clock: TrustedClock,
     hub: CoordHub,
     engine: WorkflowEngine,
 ) -> None:
     if is_store_degraded(state_dir, hub, engine):
         raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
 
-    now_us = clock.wall_us
     with sqlite_tx_immediate(state_dir / "registry.sqlite") as conn:
         if is_store_degraded(state_dir, hub, engine):
             raise Denied("DEGRADED_HALT_RECOVERY_REQUIRED")
+
+        # Sample trusted wall clock ONCE AFTER acquiring the SQLite write lock.
+        decision_now_us = clock.wall_us()
 
         # 1. Epoch fence (rejects prior-daemon callbacks immediately)
         if result.lease_epoch != live_epoch:
@@ -4668,7 +5403,7 @@ def apply_step_or_tool_result(
         if (result.grant_generation != run.grant_generation
             or not hmac.compare_digest(result.spec_digest, run.spec_digest)
             or not hmac.compare_digest(result.workflow_plan_digest, run.workflow_plan_digest)
-            or run.lease_expires_at_us <= now_us):
+            or run.lease_expires_at_us <= decision_now_us):
             raise StaleEpochError("STALE_GRANT_GENERATION_OR_LEASE")
 
         # 3. Live target incarnation, exclusive lane-lease / observer-subscription ownership
@@ -4693,7 +5428,7 @@ def apply_step_or_tool_result(
                 raise Deferred("HUMAN_INPUT_LEASE_ACTIVE")
 
         # 4. Commit step completion / idempotency outcome atomically
-        commit_step_result_in_tx(conn, run, result, now_us=now_us)
+        commit_step_result_in_tx(conn, run, result, now_us=decision_now_us)
 ```
 
 - **Uncertain pre-restart step evidence:** A late worker callback for a pre-restart step fails Step 1 (`STALE_SUPERVISOR_EPOCH`) and Step 2 (`STALE_GRANT_GENERATION_OR_LEASE`) with zero DB writes. Evidence for an uncertain pre-restart side-effecting step enters **exclusively** through the explicit `Role.OPERATOR` `reconcile_step()` path (requiring a verified `EffectTrackerReceipt` / `evidence_digest` and updating `step_reconciliations`).
@@ -4716,6 +5451,8 @@ Per `AGENTS.md` Gate 4, every test below is designed as a deterministic offline 
 | 8 | **`workflow_resume` role allowlist, `-o` fail-closed & pre-restart `operator_paused` clearing** | (a) `-o`-owned run paused with `lease_reconfirm_required` / `needs_reconcile`: `-o` calls `workflow_resume()`. (b) `Role.JOB` calls `workflow_resume()`. (c) Run paused with `["operator_paused"]` before restart -> after restart has `["lease_reconfirm_required", "operator_paused"]` -> `Role.OPERATOR` calls `workflow_resume()` then approves fresh batch card. | (a) `-o` fails with `OPERATOR_RECONFIRM_REQUIRED` / `RECONCILE_REQUIRED`; (b) `Role.JOB` fails with `UNSUPPORTED_ROLE`; (c) `Role.OPERATOR` clears only `"operator_paused"` (staying `paused`), making the run eligible for fresh batch approval without deadlock. | Spike has no `pause_reasons` multi-authority separation or role-allowlisted `workflow_resume`. |
 | 9 | **`observe_only` effect allowlist & Wave 1 `$0` boot guard** | (a) Operator attempts to admit `observe_only` plan with reachable `ship_lane` effect; (b) pre-seeded metered `observe_only` DB row (`max_decisions_spend_usd = 0.50`, disallowed in Wave 1) is present at Wave 1 boot; (c) `$0` `observe_only` run with `excerpt_disclosure = "none"` is active at restart. | (a) Refused at both admission and boot auto-resume; (b) fails Wave 1's `$0` boot auto-resume check and pauses under Option A (`lease_reconfirm_required`) — Wave 2+ metered `observe_only` auto-resume (with mandatory operator cost warning) is gated by Wave 2 Gate 1; (c) auto-resumes with fresh `grant_generation` and nonexclusive observer subscription only (and exclusive lane-lease violation pauses with `digest_mismatch` instead of boot-looping). | Spike does not enforce the `observe_only` effect allowlist on operator admission or boot auto-resume. |
 | 10 | **Lease expiry (boot + sweeper + committed revocation), `survives_restart = 0`, paused vs host-off awakeable TTL & timer coalescing** | (a) `R_exp` has `lease_expires_at_us <= boot_now_us`, and `R_exp_later` expires while paused; (b) `R_norestart` has `survives_restart = 0`; (c1) `R_gate_paused` enters `paused` with open `OPERATOR_ONLY` awakeable (`3_600_000_000` us remaining) across **two** restarts overnight (`+28_800_000_000` us while paused) before batch approval; (c2) `R_gate_hostoff` was `status == 'running'` (`paused_at_us IS NULL`) when the host powered off overnight (`+28_800_000_000` us before boot); (d) `R_timer` has periodic timer overdue by `28800s`. | (a) & (b) transition to `revoked` (committed, never rolled back), calling `supersede_gate(conn, run_id=..., reason=..., now_us=...)` on open inbox items & awakeables (`invalidated_at_us`), marking `workflow_lane_state.status = 'revoked'`, releasing lane leases/subscriptions, and preserving `uncertain_needs_reconcile` steps; (c1) click while paused fails with `RUN_PAUSED`, restart #2 preserves `paused_remaining_ttl_us == 3_600_000_000`, and on resume `expires_at_us == resume_now_us + 3_600_000_000`; (c2) `paused_remaining_ttl_us` clamps to `0`, resume sets `expires_at_us = resume_now_us + 0 <= resume_now_us` (failing `inbox_resolve` with `AWAKEABLE_EXPIRED`), and the timeout handler fires `on_timeout` (`gate_timeout_fail` + `supersede_gate(..., new_status="expired")`) without wedging; (d) timer coalesces with `wake_grace_after_host_sleep_s` (zero burst). | Spike has none of `survives_restart`, `lease_expires_at_us` boot/sweeper revocation, `workflow_awakeables` TTL preservation/timeout handling, or timer coalescing. |
+| 11 | **Post-lock fresh trusted clock deadline enforcement (`approve_resume_batch`, `workflow_resume`, `apply_step_or_tool_result`)** | (a) Valid `approve_resume_batch` arrives before `card.card_expires_at_us` (passes cheap pre-lock fail-fast check) and stalls behind a held SQLite write lock until `clock.wall_us() >= card.card_expires_at_us`; (b) valid `approve_resume_batch` (and separately `workflow_resume`) arrives before `run.lease_expires_at_us` and stalls behind a held SQLite write lock until `clock.wall_us() >= run.lease_expires_at_us`; (c) valid `apply_step_or_tool_result` arrives before `run.lease_expires_at_us` and stalls behind the write lock until expiry. | Because `decision_now_us = clock.wall_us()` is sampled **inside** `BEGIN IMMEDIATE` after lock acquisition: (a) fails closed with `BATCH_CARD_EXPIRED` with ZERO card consumption (`consumed_at_us IS NULL`), ZERO generation activation, and ZERO resume; (b) fails closed with `LEASE_EXPIRED_REVOKE_REQUIRED` (after committing separate expiry revocation) with ZERO card consumption, ZERO generation activation, and ZERO resume; (c) fails closed with `STALE_GRANT_GENERATION_OR_LEASE` with ZERO step commit. | Spike has no post-lock trusted clock sampling, no batch-card expiry barrier, and no lease-expiry revocation. |
+| 12 | **`admitted_staging` boot crash cleanup (solo & shared-digest) & 16-run batch-card cap** | (a) Solo digest: commit Flow A Phase 1 (`status = 'admitted_staging'`, zero lane/step rows), stage only `SKILL.md` (with `<digest>.lock.json` missing) plus a `.tmp.<16-hex>` file, and crash before Phase 3; reboot daemon and call `build_resume_batch_card()`; (b) Shared digest: live `running`/`paused` run `R1` shares `workflow_plan_digest = D` with crashed `admitted_staging` run `R2` (which left a `.tmp.<16-hex>` partial file); reboot daemon; (c) create 17 paused eligible runs and call `build_resume_batch_card()`. | (a) Boot Step 3b transitions the run to `status = 'failed'` (`STAGING_INCOMPLETE_ON_CRASH`), releases leases/subscriptions, writes `workflow_event_log` (`run_failed`) + `audit_log` (`run_staging_cleanup_failed`), and (`live_refcount == 0`) removes `.tmp.*`, `SKILL.md`, and the empty digest dir via `O_NOFOLLOW` outside the tx; the run is NEVER auto-resumed and NEVER appears on `WorkflowResumeBatchCard`; (b) `R2` transitions to `failed` (`STAGING_INCOMPLETE_ON_CRASH`) and its `.tmp.*` partial file is unlinked, while (`live_refcount == 1`) shared `SKILL.md` and `<D>.lock.json` are preserved intact for `R1`; (c) `build_resume_batch_card()` refuses card creation fail-closed (`> 16` active runs per `oc.dashboard@1`). | Spike has no `admitted_staging` crash state, no refcount-guarded partial-staging cleanup, and no 16-run `workflow_resume_batch` cap. |
 
 ---
 
