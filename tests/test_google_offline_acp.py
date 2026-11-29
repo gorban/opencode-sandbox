@@ -187,8 +187,9 @@ class NamespaceTests(unittest.TestCase):
         with patch.object(wire, "_prompt", poll_only_prompt):
             self.assertEqual(old.exchange(before_prompt_write=pause_after_poll(old)), "ok")
         new = self.fixture("early")
+        before_prompt_write = pause_after_poll(new)
         with self.assertRaises(wire.FixtureRefused):
-            new.exchange(before_prompt_write=pause_after_poll(new))
+            new.exchange(before_prompt_write=before_prompt_write)
         self.assertTrue((new.scratch / "queued").is_file())
         self.assertTrue(new._retirement_confirmed)
 
