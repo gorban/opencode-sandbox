@@ -333,12 +333,18 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
          non-observational / mutating effects at admission and runtime: sandbox launches, patch
          staging, `ship_lane`/`scout_lane` spawns, exclusive `workflow_lane_leases`, nudges/sends,
          `lane_paused = 1` / `human_gate_*` stages, and `factory_id` invocations.
-       - **Auto-admission (`-o`) and Option A auto-resume** require the stricter `$0`-spend
+       - **Auto-admission (`-o`)** requires the stricter `$0`-spend
          `OBSERVE_ONLY_ALLOWED_EFFECTS` subset above (which also excludes `call_decisions_model`
          and `call_blind_check_model` and requires `excerpt_disclosure == "none"`). Metered
          `observe_only` runs (e.g., Wave 2 observe-only fleet supervisor using classifier /
          blind-check calls) require an explicit operator or **Approval Inbox (Tier A)**
-         `WorkflowRunLease` and pause on restart under Option A
+         `WorkflowRunLease` at start. On daemon restart (maintainer decision 2026-11-28, principle
+         of least surprise): Wave 1 auto-resumes strictly `$0`-spend effect-allowlisted
+         `observe_only` runs (Wave 1 rejects all spend caps `> 0`); in Wave 2+, metered
+         `observe_only` runs may also auto-resume within their remaining spend caps and unexpired
+         `lease_expires_at` (after `.coord_degraded` / `confirm_recovery()` clears and subject to
+         Wave 2 Gate 1 review), and enabling metered `observe_only` / auto-resume MUST prominently
+         warn the operator that restart can resume long-running LLM calls incurring cost
          ([restart decision](#concrete-checkboxes-and-open-decisions)).
   - `-o` can invoke `workflow_pause`, `workflow_resume`, `workflow_stop`, or `workflow_signal`
     **only** on `-o`-owned runs (or signals explicitly listed in
@@ -494,7 +500,10 @@ for the crew pipeline.
       `workflow_spec_snapshots`, lockfile publication) in `oc_plan.py`.
 - [ ] Add `WorkflowRunLease` and `CoordRole.WORKFLOW` (`TrustClass.SYSTEM_ALERT`) to
       `oc_controller.py` / `oc_coord_contract.py` with `<1s` revocation cascade and `InputLease`
-      auto-suspend.
+      auto-suspend. *(Maintainer exception 2026-11-28: **PRD N workflows & supervision** is
+      explicitly authorized to implement the `WorkflowRunLease` and batched-resume adapter in
+      `oc_controller.py` as a separate, focused follow-up PR after the `oc_workflow/` PRs;
+      `oc-sandbox` and `oc-bridge.py` remain untouched.)*
 - [ ] Implement the event-sourced `WorkflowEngine` in `oc_daemon` (`workflow_runs`,
       `workflow_step_log`, `workflow_timers`, `workflow_awakeables`, `workflow_lane_leases`,
       nonexclusive `workflow_observer_subscriptions`) with the unified migration/restart
@@ -506,19 +515,26 @@ for the crew pipeline.
       first slice.** It also covers the crew pipeline's run lease. Option B is not rejected. It
       is a Wave 3 decision in the [delivery order](prd_n.md#wave-3-later), to be taken once
       unattended overnight runs are real, and it still needs its own Gate 1 review.
-  - **Option A (chosen):** Effect-allowlisted `$0`-spend `observe_only` runs auto-resume; all
-    other runs boot into `paused` with `lease_reconfirm_required` in `pause_reasons` and present a
-    **single batched "Resume N paused workflows" card** in `Approval Inbox (Tier A)`. As chosen, it
-    carries these rules:
-    - **Effect-set auto-resume predicate (every other run pauses).** A run auto-resumes **only** if
-      its pinned plan still satisfies the `$0`-spend `observe_only` allowlist at boot (compiled
-      reachable effects are a subset of `OBSERVE_ONLY_ALLOWED_EFFECTS`, zero spend caps,
-      `excerpt_disclosure == "none"`, and valid `SubtreeBudget` for `-o` runs)—with
-      non-observational/mutating effects rejected on both operator and `-o` `observe_only`
-      admission per §5. Every other run pauses, including non-spend
-      statechart runs (such as the Wave 1 synthetic crew pipeline) and any metered `observe_only`
-      run *(flagging metered `observe_only` pause for maintainer confirmation alongside the settled
-      Option A rule)*.
+  - **Option A (chosen):** Effect-allowlisted `observe_only` runs auto-resume; all
+    non-`observe_only` runs boot into `paused` with `lease_reconfirm_required` in `pause_reasons`
+    and present a **single batched "Resume N paused workflows" card** in `Approval Inbox (Tier A)`.
+    As chosen, it carries these rules:
+    - **Effect-set auto-resume predicate (every non-`observe_only` run pauses).** A run
+      auto-resumes **only** if it has `autonomy == "observe_only"`, non-observational / mutating
+      effects are absent at boot (re-verified against `workflow_spec_snapshots`), `survives_restart`
+      is true, no `needs_reconcile` / `digest_mismatch` / `operator_paused` reason applies, and its
+      lease has not expired (`lease_expires_at > boot_now`). In Wave 1, spend caps `> 0` and
+      `[supervision.*]` are rejected at compile time, so Wave 1 auto-resume covers strictly
+      `$0`-spend `OBSERVE_ONLY_ALLOWED_EFFECTS` runs with `excerpt_disclosure == "none"`.
+      **Maintainer decision (2026-11-28, Option B for metered `observe_only`):** by principle of
+      least surprise, when Wave 2+ introduces operator-leased metered `observe_only` supervision
+      (or optional auto-resume), metered `observe_only` runs also auto-resume on restart within
+      their remaining spend caps and unexpired `lease_expires_at` (subject to Wave 2 Gate 1 review
+      and `.coord_degraded` halting first), and the UI/Approval card enabling metered
+      `observe_only` / auto-resume **MUST warn the operator** that enabling it can resume
+      long-running LLM calls incurring cost after a restart. Every non-`observe_only` run pauses
+      under Option A, including non-spend statechart runs such as the Wave 1 synthetic crew
+      pipeline.
     - **`survives_restart = false` revokes cleanly at boot.** Runs with `survives_restart = false`
       are not placed on the resume card: boot recovery transitions them to `revoked`, releases
       their lane leases / observer subscriptions, and cancels their pending outbox rows and

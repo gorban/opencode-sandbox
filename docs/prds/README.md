@@ -45,7 +45,12 @@ reservation explicitly in this index.
     `builtin/prd-delivery-pipeline` and its skill, the Human Inbox store, read projection and
     resolve path, and the Wave 1 restart path with its batched Tier A resume approval
     ([prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions)) — **PRD N workflows &
-    supervision**. PRD N does not edit `oc_controller.py`; it defines the interface.
+    supervision**. Module home decided 2026-11-28: root package `oc_workflow/` (registered in
+    `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). **Maintainer
+    exception (2026-11-28):** PRD N leaves `oc_controller.py` untouched during the `oc_workflow/`
+    PRs (defining `WorkflowLeasePort` and `WorkflowResumeBatchCard`), and is explicitly authorized
+    to implement the `WorkflowRunLease` and batched-resume adapter in `oc_controller.py` as a
+    separate, focused follow-up PR (`oc-sandbox` and `oc-bridge.py` remain untouched).
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.
@@ -87,22 +92,28 @@ reservation explicitly in this index.
      live route and limits in Wave 2 is likewise a schema change and returns N1 to Gate 1; add it
      to the Wave 2 decision list. A "route kind" cannot be bound into the digest until the
      schema binds a lane route.
-  3. **The restart path is unscheduled, and the Tier A host side has no owner.** Schedule the
-     Wave 1 pause rule, the batched resume card, the degraded-store gate and the second-restart
-     test in the Wave 1 lists of `prd_n` and `prd_m`. `prd_m` Wave 1 "host side of the Tier A
-     Approval Inbox in `oc_controller`" needs a named owner. PRD N does not edit
-     `oc_controller.py`.
+  3. **The restart path is unscheduled, and the `oc_controller` exception needs to be reflected.**
+     Schedule the Wave 1 pause rule, the batched resume card, the degraded-store gate and the
+     second-restart test in the Wave 1 lists of `prd_n` and `prd_m`. Under the maintainer's
+     2026-11-28 exception, **PRD N workflows & supervision** owns the `WorkflowRunLease` and
+     batched-resume adapter in `oc_controller.py` as a separate follow-up PR (`prd_m` Wave 1
+     "host side of the Tier A Approval Inbox in `oc_controller`" should record that owner).
   4. **Align Wave 1 prerequisites.** `prd_n` Wave 1 host prerequisites list only the review,
      the decisions and Gate 1. `prd_m` Wave 1 also requires the Gap M3.6 contract, the
-     [prd_k](prd_k.md#later-runtime-layout) module home, and the production ports of the daemon
-     core and local worker transport (PRD M coordination); the kernel also depends on the
-     `prd_l` `oc_schema`, `oc_store` and `oc_plan` production port.
+     [prd_k](prd_k.md#later-runtime-layout) module home (settled 2026-11-28 for PRD N as root
+     package `oc_workflow/`), and the production ports of the daemon core and local worker
+     transport (PRD M coordination); the kernel also depends on the `prd_l` `oc_schema`,
+     `oc_store` and `oc_plan` production port.
   5. **Wave 1 and Wave 2 route and tool scope.** State that the synthetic route has no upstream
      credentials or egress and that a live route is refused for a plan compiled as synthetic.
      State that a Wave 2 "observe-only" supervisor with a paid blind check is not auto-admissible,
-     because `health_nudge_lane` is a nudge effect and `observe_only` needs `$0` caps. Its live
-     route and nudge-free tool subset need Tier A and Gate 1. Metered `observe_only` runs pause
-     on restart. Only `$0`, effect-allowlisted `observe_only` runs auto-resume.
+     because `health_nudge_lane` is a nudge effect and `observe_only` needs `$0` caps for
+     auto-admission. Its live route and nudge-free tool subset need Tier A and Gate 1. On daemon
+     restart (decided 2026-11-28), Wave 1 auto-resumes `$0` effect-allowlisted `observe_only` runs
+     (Wave 1 rejects all spend caps `> 0`); Wave 2+ metered `observe_only` runs may also
+     auto-resume by principle of least surprise, subject to an explicit operator warning when
+     enabling the feature/lease that restart can resume long-running LLM calls incurring cost
+     (bounded by remaining caps and TTL, `.coord_degraded` gate first, and Wave 2 Gate 1 review).
   6. **Wave 2 live-run conditions.** Anchor the spend limits to the durable first-write
      reservation and pre-dispatch quota admission in [prd_m1](prd_m1.md). Say what "accepted
      route" means (the staged live acceptance of the exact provider, model and placement). Say
@@ -159,7 +170,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), production port, and final review open |
 | [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
-| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | proposed; Rank #1 direction selected; initial Gate 1 external security & PR-style review cleared (`e155caf2`); [delivery order](prd_n.md#delivery-order) proposed with a minimal crew pipeline first; N0 reciprocal review recorded with challenges ([README](#workstream-reservations)); [Wave 1 Gate 1 walkthrough](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) drafted for review (`prd_k` module home open); open decisions & human review pending |
+| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | proposed; Rank #1 direction selected; initial Gate 1 external security & PR-style review cleared (`e155caf2`); [delivery order](prd_n.md#delivery-order) proposed with a minimal crew pipeline first; N0 reciprocal review recorded with challenges ([README](#workstream-reservations)); [Wave 1 Gate 1 walkthrough](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) external security & PR-style review cleared (`beaae65`); `oc_workflow/` module home, `oc_controller.py` follow-up exception, and Wave 2+ metered `observe_only` auto-resume with cost warning decided (2026-11-28); Codex reciprocal review, open Wave 2/3 decisions & human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
 
 The imported findings are evidence, not production implementation:

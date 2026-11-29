@@ -44,8 +44,15 @@ minimal kernel and Human Inbox must build and pass without any piece below:
   ([prd_m1](prd_m1.md)), the `oc_hub` / `oc_coord_contract.py` nudge path
   ([prd_m2](prd_m2.md)), the `oc_daemon` registry ([prd_m3](prd_m3.md)), and the production
   `oc_schema` / `oc_store` / `oc_plan` port ([prd_l](prd_l.md)). None of them is on `main` today
-  except as spikes, and the module home is open in
+  except as spikes; the maintainer selected root package `oc_workflow/` for PRD N on 2026-11-28,
+  while shared `prd_l`/`prd_m` module homes remain coordinated under
   [prd_k](prd_k.md#later-runtime-layout).
+- **Wave 2 metered `observe_only` restart warning (decided 2026-11-28):** Under the maintainer's
+  least-surprise decision in [prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions), when
+  Wave 2 enables an operator-leased metered `observe_only` fleet supervisor that auto-resumes on
+  restart, enabling that feature/lease MUST prominently warn the operator that auto-resume can
+  start long-running LLM calls incurring cost (bounded by remaining spend caps and unexpired
+  `lease_expires_at`, subject to `.coord_degraded` halting first and Wave 2 Gate 1 review).
 - **Wave 1 interface reservations** (so Wave 2 needs no migration): the Wave 1
   `human_inbox_items` schema carries a nullable `auto_resolve_guard` and a reserved host-internal
   `source_kind` for supervisor escalations ([prd_n3](prd_n3.md)).
