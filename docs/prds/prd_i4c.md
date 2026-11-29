@@ -80,6 +80,9 @@ The readiness-only check and production launch commands retain their existing sc
   request authentication. Keep identity, plan tier and billing unknown where unsupported.
 - [ ] Record sign-in and reuse evidence. Review the exact route, host tool boundary, provider
   scope and first live prompt separately before enabling Antigravity in a managed worker.
+- [x] Add the offline synthetic CLI artifact verifier and its malformed-bundle controls
+  (`codex/google-native-artifact-verifier`, `0122094`). Its native admission path refuses
+  before inspecting a supplied artifact; pinned vendor execution remains open.
 
 ## First native holder with synthetic credentials
 
