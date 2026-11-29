@@ -78,6 +78,25 @@ The readiness-only check and production launch commands retain their existing sc
 - [ ] Record sign-in and reuse evidence. Review the exact route, host tool boundary, provider
   scope and first live prompt separately before enabling Antigravity in a managed worker.
 
+## First native holder with synthetic credentials
+
+The [Gate 1 native holder walkthrough](spikes/i4c/native-holder/WALKTHROUGH.md) extends the
+offline ACP child with one pinned `agy acp` process and isolated fake upstream. I4c owns this
+provider-local proof. I4f/I4fa retain real-account readiness and inference authorization,
+prepared public admission, and picker rollout.
+
+- [x] Clear general and security Gate 1 review of the private synthetic holder and its exact
+      qualification boundaries before implementation. The reviewed walkthrough is SHA-256
+      `2d37db8e5661c3bd843e7f716304400eccbc529a952cdd7355b9c98ecc453874`.
+- [ ] Pin the real CLI, prove the private profile/keyring lineage and synthetic credential
+      presentation. Verify holder-generation isolation and worker/relay denial with readable
+      job-data controls under a continuously enforced guest attachment policy.
+- [ ] Show a causally bound native ACP turn through the bounded fake upstream. Require the
+      complete fresh response challenge in the first text event, loss-free terminal tool
+      accounting, one owner-written inference attempt, verified retirement and a one-use
+      host result slot that honors stop through final release. Record the negative controls,
+      exact candidate and evidence reviewed at Gate 2.
+
 [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp/#authentication)
 
 ## Offline cold-catalog guest fixture
