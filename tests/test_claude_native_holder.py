@@ -226,11 +226,12 @@ class NativeDispatchTests(unittest.TestCase):
             if name == "binding":
                 signal.raise_signal(signal.SIGTERM)
 
+        deadline = time.monotonic() + 10
         with (patch.object(OfflineAuthorization, "_publish", interrupted_publish),
               patch.object(fixture, "bounded_receive", side_effect=HolderRefused())):
             with self.assertRaisesRegex(HolderRefused, REFUSED):
                 fixture.owner_turn(None, self.directory, io, channel, "ordinary", GRANT,
-                                   time.monotonic() + 10, lambda: stopped)
+                                   deadline, lambda: stopped)
         self.assertTrue(stopped)
         channel.send.assert_not_called()
         self.assertTrue(journal.joinpath(GRANT, "binding").is_file())
@@ -287,10 +288,11 @@ class NativeDispatchTests(unittest.TestCase):
                     receive.side_effect = cancelled_packet
                 else:
                     getattr(fixture, point).side_effect = interrupt
+                deadline = time.monotonic() + 10
                 with self.assertRaisesRegex(HolderRefused, REFUSED):
                     fixture.custodian(None, leaf, self.directory, profile, (20, 21, 22),
                                       (23, 24, 25, 26), fake_channel, None, 27, "ordinary",
-                                      time.monotonic() + 10, lambda: stopped)
+                                      deadline, lambda: stopped)
                 self.assertTrue(stopped)
                 self.assertEqual(clone.call_count, int(point != "bounded_receive"))
                 self.assertEqual(fake_os.write.call_args_list, expected_writes)
