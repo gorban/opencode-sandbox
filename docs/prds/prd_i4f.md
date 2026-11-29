@@ -60,6 +60,17 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+## Synthetic stock text envelope measurement
+
+- [x] Prepare the zero-tool stock Full first-turn capture design and offline harness in
+  [the synthetic envelope spike](spikes/i4f/stock-text-envelope/WALKTHROUGH.md)
+  (`codex/stock-text-envelope-capture`). Fourteen synthetic checks passed, including regressions
+  that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
+  in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [ ] Measure the pinned stock binary in a sealed guest with independently reconciled TCP bytes,
+  process attribution and phase timestamps; review the exact observed envelope before using it
+  to implement public text admission. No real provider or subscription is part of this capture.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
