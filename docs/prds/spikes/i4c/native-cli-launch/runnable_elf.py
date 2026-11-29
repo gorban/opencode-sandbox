@@ -13,6 +13,7 @@ _ENTRY = "/bin/holder-fixture"
 _MARKER = "/lib64/libfixture-marker.so.1"
 _LIBC = "/lib64/libc.so.6"
 _LOADER = "/lib64/ld-linux-x86-64.so.2"
+_REFUSAL_MESSAGE = "Inert ELF fixture refused"
 _MANIFEST_SHA256 = "4ab1f5c8c3d65367a9a7e25668aedced879e160220b020fbafb7b28f8d4af009"
 _MAX_MANIFEST = 8192
 _ELF_TOTAL = 3_577_704
@@ -149,7 +150,7 @@ class StaticMember:
 
 def _require(condition):
     if not condition:
-        raise Refused("Inert ELF fixture refused")
+        raise Refused(_REFUSAL_MESSAGE)
 
 
 def _distinct_keys(items):
@@ -161,7 +162,7 @@ def _distinct_keys(items):
 
 
 def _reject_number(_text):
-    raise Refused("Inert ELF fixture refused")
+    raise Refused(_REFUSAL_MESSAGE)
 
 
 def _object_name(name):
@@ -175,7 +176,7 @@ def _manifest(data):
         document = json.loads(data.decode("utf-8"), object_pairs_hook=_distinct_keys,
                               parse_float=_reject_number, parse_constant=_reject_number)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
-        raise Refused("Inert ELF fixture refused") from None
+        raise Refused(_REFUSAL_MESSAGE) from None
     _require(type(document) is dict and document.keys() == {
         "schema", "kind", "architecture", "argv", "cwd", "environment", "files",
     })

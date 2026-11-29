@@ -86,8 +86,9 @@ class PinnedMemberTests(unittest.TestCase):
             elf.inspect_member(MANIFEST, MARKER, self.files[LOADER])
         manifest = json.loads(MANIFEST)
         manifest["files"][ENTRY]["sha256"] = "0" * 64
+        repinned_manifest = json.dumps(manifest).encode()
         with self.assertRaises(elf.Refused):
-            elf.inspect_member(json.dumps(manifest).encode(), ENTRY, self.files[ENTRY])
+            elf.inspect_member(repinned_manifest, ENTRY, self.files[ENTRY])
 
     def test_truncation_header_bounds_and_program_order(self):
         data = self.files[ENTRY]
@@ -154,3 +155,7 @@ class PinnedMemberTests(unittest.TestCase):
 
         data = self.files[MARKER]
         self.assert_parser_refuses(MARKER, data.replace(b"libfixture-marker.so.1\0", b"libfixture-markeX.so.1\0", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
