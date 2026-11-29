@@ -4,6 +4,7 @@
 from array import array
 from contextlib import ExitStack, suppress
 import ctypes
+import mmap
 import os
 from pathlib import Path
 import select
@@ -30,14 +31,13 @@ from oc_claude.native_text import (
 PROFILE = b"offline-only-credential"
 CASES = {
     "ordinary": 0, "invalid": 1, "nonzero": 1, "detached": 1, "blocked": -signal.SIGKILL,
-    "registration": -signal.SIGKILL, "checkpoint": -signal.SIGKILL, "custodian-exit": 1,
+    "registration": -signal.SIGKILL, "checkpoint": -signal.SIGKILL, "checkpoint-stop": 1, "custodian-exit": 1,
 }
-STOP = False
 
 
-def checked_until(test, deadline, owner=None):
+def checked_until(test, deadline, allowed=lambda: True):
     while not test():
-        require(time.monotonic() < deadline and (owner is None or live(owner)))
+        require(time.monotonic() < deadline and allowed())
         time.sleep(0.01)
 
 
@@ -174,7 +174,10 @@ def signal_if_live(fd, signum):
         signal.pidfd_send_signal(fd, signum)
 
 
-def custodian(library, leaf, root, native, pipes, controls, channel, guard, owner, scenario, deadline):
+def custodian(library, leaf, root, native, pipes, controls, channel, guard, owner, scenario, deadline, stopped):
+    def owner_active():
+        return time.monotonic() < deadline and live(owner) and not stopped()
+
     with ExitStack() as owned:
         checkpoint_fds = {
             fd: (pipe_identity(descriptor, mode), mode)
@@ -187,7 +190,7 @@ def custodian(library, leaf, root, native, pipes, controls, channel, guard, owne
         native_identity = identity(os.fstat(binary_fd))
         profile_identity = identity((root / "profile").stat())
         require(bounded_receive(channel, deadline) == b"admitted")
-        require(live(owner) and leaf.empty())
+        require(leaf.empty() and owner_active())
         pid, pidfd = start_native(library, leaf, root, native, [*pipes, gate1_read, gate2_read], scenario)
         owned.callback(os.close, pidfd)
         for fd in (*pipes, gate1_read, gate2_read):
@@ -201,12 +204,12 @@ def custodian(library, leaf, root, native, pipes, controls, channel, guard, owne
                         Path("/proc/self/exe").stat().st_ino)
                 signal_if_live(owner, signal.SIGKILL)
                 checked_until(lambda: not live(owner), deadline)
-            require(live(owner))
+            require(owner_active())
             process = Path("/proc") / str(pid)
             require(live(pidfd) and leaf.member(process))
             put_uid_map(process)
-            require(live(owner) and os.write(gate1_write, b"1") == 1)
-            checked_until(lambda: stage_ready(process) or not live(pidfd), deadline, owner)
+            require(owner_active() and os.write(gate1_write, b"1") == 1)
+            checked_until(lambda: stage_ready(process) or not live(pidfd), deadline, owner_active)
             require(live(pidfd))
             mounts(process, native_identity, profile_identity)
             process_evidence(process, leaf, checkpoint_fds, checkpoint=True)
@@ -214,17 +217,21 @@ def custodian(library, leaf, root, native, pipes, controls, channel, guard, owne
                 require(identity(process.joinpath("exe").stat()) != native_identity)
                 signal_if_live(owner, signal.SIGKILL)
                 checked_until(lambda: not live(owner), deadline)
+            if scenario == "checkpoint-stop":
+                signal_if_live(owner, signal.SIGTERM)
+                checked_until(stopped, deadline, lambda: live(owner))
+                (root / "saw-checkpoint-stop").touch(mode=0o600, exist_ok=False)
             if scenario == "custodian-exit":
                 os.kill(os.getpid(), signal.SIGKILL)
-            require(live(owner) and os.write(gate2_write, b"1") == 1)
+            require(owner_active() and os.write(gate2_write, b"1") == 1)
             channel.send(f"ready:{pid}".encode("ascii"))
-            while live(owner) and live(pidfd) and time.monotonic() < deadline:
+            while live(pidfd) and owner_active():
                 if scenario == "detached":
                     others = leaf.pids() - {pid}
                     if len(others) == 1 and os.getsid(next(iter(others))) == next(iter(others)):
                         (root / "saw-detached").touch(mode=0o600, exist_ok=True)
                 time.sleep(0.01)
-            require(live(owner) and not live(pidfd))
+            require(not live(pidfd) and owner_active())
             status = retire(pidfd, leaf, deadline)
             reaped = True
             if scenario == "nonzero":
@@ -243,10 +250,11 @@ def custodian(library, leaf, root, native, pipes, controls, channel, guard, owne
 
 
 class Frames:
-    def __init__(self, stdout, stderr, deadline):
+    def __init__(self, stdout, stderr, deadline, stopped):
         self.stdout = stdout
         self.stderr = stderr
         self.deadline = deadline
+        self.stopped = stopped
         self.buffer = b""
         self.counts = {stdout: 0, stderr: 0}
         self.limits = {stdout: MAX_STDOUT, stderr: MAX_STDERR}
@@ -257,7 +265,7 @@ class Frames:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 yield line + b"\n"
                 continue
-            require(len(self.buffer) < MAX_LINE and not STOP)
+            require(len(self.buffer) < MAX_LINE and not self.stopped())
             ready, _, _ = select.select(self.counts, [], [], max(0, self.deadline - time.monotonic()))
             require(ready)
             for fd in ready:
@@ -272,13 +280,7 @@ class Frames:
         require(not self.buffer)
 
 
-def latch_stop(_signal, _frame):
-    global STOP
-    STOP = True
-
-
-
-def owner_turn(leaf, root, io, channel, scenario, grant_id, deadline):
+def owner_turn(leaf, root, io, channel, scenario, grant_id, deadline, stopped):
     stdin, stdout, stderr = io
     with ExitStack() as owned:
         owner = os.pidfd_open(os.getpid())
@@ -291,7 +293,9 @@ def owner_turn(leaf, root, io, channel, scenario, grant_id, deadline):
         authorization = owned.enter_context(OfflineAuthorization(
             root / "journal", grant_id, b"offline/claude-fixture/fixed-ok", deadline,
         ))
-        channel.send(b"admitted")
+        require(time.monotonic() < deadline and not stopped())
+        require(channel.send(b"admitted", socket.MSG_DONTWAIT) == len(b"admitted"))
+        require(not stopped())
         settled = bounded_receive(channel, deadline)
         prefix, _, raw_pid = settled.partition(b":")
         require(prefix == b"ready" and raw_pid.isdigit())
@@ -299,7 +303,7 @@ def owner_turn(leaf, root, io, channel, scenario, grant_id, deadline):
         holder = os.pidfd_open(pid)
         owned.callback(os.close, holder)
         process = Path("/proc") / str(pid)
-        messages = iter(Frames(stdout, stderr, deadline))
+        messages = iter(Frames(stdout, stderr, deadline, stopped))
         session = verify_init(next(messages))
         message_id = str(uuid4())
         frame = native_user_frame(message_id)
@@ -321,14 +325,14 @@ def owner_turn(leaf, root, io, channel, scenario, grant_id, deadline):
             os.kill(os.getpid(), signal.SIGKILL)
 
         authorization.send(frame, owner_fd=owner, holder_fd=holder, stdin_fd=stdin,
-                           stdin_identity=fd_ids[0][0], check_binding=binding, stopped=lambda: STOP)
+                           stdin_identity=fd_ids[0][0], check_binding=binding, stopped=stopped)
         os.close(stdin)
         usage = verify_turn(messages, session, message_id)
         if scenario == "nonzero":
             (root / "saw-clean-eof").touch(mode=0o600, exist_ok=False)
         require(bounded_receive(channel, deadline) == b"retired")
-        require(not STOP and not live(holder) and leaf.empty())
-        authorization.settle(usage, holder_fd=holder, retirement_verified=leaf.empty, stopped=lambda: STOP)
+        require(not stopped() and not live(holder) and leaf.empty())
+        authorization.settle(usage, holder_fd=holder, retirement_verified=leaf.empty, stopped=stopped)
     return 0
 
 
@@ -349,6 +353,18 @@ def run_case(leaf, root, library, native, scenario):
     depth = 3 if scenario == "detached" else 8
     deadline = time.monotonic() + depth
     with ExitStack() as stack:
+        # This mapping belongs to the trusted fixture and is shared only until
+        # the fake native exec. The owner handler can set the byte but never
+        # clear it. Holder launch and broker work sample the same sticky value.
+        stop = stack.enter_context(mmap.mmap(-1, 1, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS))
+        require(stop[0] == 0)
+
+        def stopped():
+            return stop[0] != 0
+
+        def latch_stop(_signal, _frame):
+            stop[0] = 1
+
         stdin_read, stdin_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
         os.set_blocking(stdin_read, True)
         stdout_read, stdout_write = os.pipe2(os.O_CLOEXEC)
@@ -370,7 +386,7 @@ def run_case(leaf, root, library, native, scenario):
                 os.close(fd)
             signal.signal(signal.SIGINT, latch_stop)
             signal.signal(signal.SIGTERM, latch_stop)
-            child(lambda: owner_turn(leaf, root, owner_io, one, scenario, grant_id, deadline))
+            child(lambda: owner_turn(leaf, root, owner_io, one, scenario, grant_id, deadline, stopped))
         owner_fd = os.pidfd_open(owner)
         stack.callback(os.close, owner_fd)
         one.close()
@@ -380,7 +396,7 @@ def run_case(leaf, root, library, native, scenario):
         if watcher == 0:
             guard.close()
             child(lambda: custodian(
-                library, leaf, root, native, holder_io, controls, two, worker, owner_fd, scenario, deadline,
+                library, leaf, root, native, holder_io, controls, two, worker, owner_fd, scenario, deadline, stopped,
             ))
         watcher_fd = os.pidfd_open(watcher)
         stack.callback(os.close, watcher_fd)
@@ -480,6 +496,7 @@ def run():
                             require(journal.joinpath("binding").exists())
                             require((root / "saw-blocked").exists() == (scenario == "blocked"))
                             require((root / "saw-detached").exists() == (scenario == "detached"))
+                            require((root / "saw-checkpoint-stop").exists() == (scenario == "checkpoint-stop"))
                             for witness in ("saw-clean-eof", "saw-nonzero-exit"):
                                 require((root / witness).exists() == (scenario == "nonzero"))
                             for record in journal.iterdir():

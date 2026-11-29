@@ -166,10 +166,10 @@ class OfflineAuthorization:
         require(live(owner_fd) and live(holder_fd))
         require(pipe_identity(stdin_fd, os.O_WRONLY) == stdin_identity)
         require(check_binding() is True)
-        require(self._can_send(stopped))
+        require(self._still_authorized(stopped))
 
-    def _can_send(self, stopped):
-        return not self.stopped and not stopped() and time.monotonic() < self.deadline
+    def _still_authorized(self, stopped):
+        return time.monotonic() < self.deadline and not self.stopped and not stopped()
 
     def send(self, payload, *, owner_fd, holder_fd, stdin_fd, stdin_identity, check_binding, stopped):
         with self._fence():
@@ -189,14 +189,14 @@ class OfflineAuthorization:
             self._publish("possibly-sent", self.claim)
             self._check(owner_fd, holder_fd, stdin_fd, stdin_identity, check_binding, stopped)
             require(identity(os.fstat(holder_fd)) == self.holder)
-            nonrestarting_write(stdin_fd, payload, lambda: self._can_send(stopped))
+            nonrestarting_write(stdin_fd, payload, lambda: self._still_authorized(stopped))
             self.written = True
 
     def settle(self, usage, *, holder_fd, retirement_verified, stopped):
         with self._fence():
             require(self.written and self.claim is not None)
             require(identity(os.fstat(holder_fd)) == self.holder and pidfd_pid(holder_fd) <= 0 and not live(holder_fd))
-            require(not self.stopped and time.monotonic() < self.deadline and not stopped())
+            require(self._still_authorized(stopped))
             require(retirement_verified() is True)
             self._readback("possibly-sent", self.claim)
             body = json.dumps({
@@ -205,5 +205,8 @@ class OfflineAuthorization:
                 "reply_sha256": hashlib.sha256(b"ok").hexdigest(),
                 "usage": usage,
             }, sort_keys=True, separators=(",", ":")).encode("ascii")
-            require(not self.stopped and time.monotonic() < self.deadline and not stopped())
+            require(self._still_authorized(stopped))
             self._publish("settled", body)
+            # The durable record survives cancellation. Only the post-readback
+            # authority sample can make this call successful.
+            require(self._still_authorized(stopped))

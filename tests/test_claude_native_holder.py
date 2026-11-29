@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import errno
+import importlib.util
 import json
 import os
 import signal
@@ -9,7 +10,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from oc_claude.native_dispatch import OfflineAuthorization, pipe_identity
 from oc_claude.native_text import HolderRefused, MODEL, native_user_frame, verify_init, verify_turn
@@ -24,6 +25,14 @@ REFUSED = "Offline Claude holder refused the turn"
 
 def line(data):
     return json.dumps(data).encode("utf-8") + b"\n"
+
+
+def holder_fixture():
+    path = Path(__file__).with_name("e2e") / "claude_native_holder.py"
+    spec = importlib.util.spec_from_file_location("claude_native_holder_fixture", path)
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
 
 
 def transcript():
@@ -193,6 +202,145 @@ class NativeDispatchTests(unittest.TestCase):
                 self.send(grant, check=evidence, stopped=lambda: stop)
             self.assertTrue(stop and samples == 2)
             self.no_write()
+        self.restart_refused()
+
+    def test_real_sigterm_during_binding_publication_sends_no_admission_marker(self):
+        fixture = holder_fixture()
+        stopped = False
+
+        def latch(_signum, _frame):
+            nonlocal stopped
+            stopped = True
+
+        previous = signal.signal(signal.SIGTERM, latch)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        stderr, _ = self.pipe()
+        io = (self.write_fd, self.read_fd, stderr)
+        channel = Mock()
+        publish = OfflineAuthorization._publish
+
+        def interrupted_publish(grant, name, data):
+            publish(grant, name, data)
+            if name == "binding":
+                signal.raise_signal(signal.SIGTERM)
+
+        with (patch.object(OfflineAuthorization, "_publish", interrupted_publish),
+              patch.object(fixture, "bounded_receive", side_effect=HolderRefused())):
+            with self.assertRaisesRegex(HolderRefused, REFUSED):
+                fixture.owner_turn(None, self.directory, io, channel, "ordinary", GRANT,
+                                   time.monotonic() + 10, lambda: stopped)
+        self.assertTrue(stopped)
+        channel.send.assert_not_called()
+        self.assertTrue(journal.joinpath(GRANT, "binding").is_file())
+        self.assertFalse(journal.joinpath(GRANT, "possibly-sent").exists())
+        restart = OfflineAuthorization(journal, GRANT, b"synthetic", time.monotonic() + 10)
+        with self.assertRaisesRegex(HolderRefused, REFUSED), restart:
+            self.fail("cancelled pre-admission restarted")
+
+    def test_custodian_samples_stop_before_clone_and_both_release_writes(self):
+        fixture = holder_fixture()
+        profile = self.directory / "profile"
+        profile.touch()
+        stopped = False
+
+        def latch(_signum, _frame):
+            nonlocal stopped
+            stopped = True
+
+        def interrupt(*_args, **_kwargs):
+            signal.raise_signal(signal.SIGTERM)
+
+        previous = signal.signal(signal.SIGTERM, latch)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        cut_points = {
+            "before clone": ("bounded_receive", [b"admitted", b"armed"], []),
+            "before first release": ("put_uid_map", [b"admitted", b"armed"], []),
+            "before second release": ("process_evidence", [b"admitted", b"armed"], [call(24, b"1")]),
+        }
+        for name, (point, packets, expected_writes) in cut_points.items():
+            with self.subTest(name=name), ExitStack() as stack:
+                stopped = False
+                leaf = Mock()
+                leaf.empty.return_value = True
+                fake_os = Mock()
+                fake_os.fstat.return_value = profile.stat()
+                fake_os.write.return_value = 1
+                fake_channel = Mock()
+                fake_channel.send.side_effect = HolderRefused()
+                for function, value in (
+                    ("os", fake_os), ("pipe_identity", Mock(return_value=(1, 1))),
+                    ("freeze_fd", Mock(return_value=31)), ("live", Mock(return_value=True)),
+                    ("stage_ready", Mock(return_value=True)), ("retire", Mock(return_value=-9)),
+                    ("mounts", Mock()), ("put_uid_map", Mock()), ("process_evidence", Mock()),
+                ):
+                    stack.enter_context(patch.object(fixture, function, value))
+                stack.enter_context(patch.object(fixture.socket, "send_fds"))
+                clone = stack.enter_context(patch.object(fixture, "start_native", return_value=(33, 34)))
+                receive = stack.enter_context(patch.object(fixture, "bounded_receive", side_effect=packets))
+                if point == "bounded_receive":
+                    def cancelled_packet(*_args):
+                        interrupt()
+                        return b"admitted"
+
+                    receive.side_effect = cancelled_packet
+                else:
+                    getattr(fixture, point).side_effect = interrupt
+                with self.assertRaisesRegex(HolderRefused, REFUSED):
+                    fixture.custodian(None, leaf, self.directory, profile, (20, 21, 22),
+                                      (23, 24, 25, 26), fake_channel, None, 27, "ordinary",
+                                      time.monotonic() + 10, lambda: stopped)
+                self.assertTrue(stopped)
+                self.assertEqual(clone.call_count, int(point != "bounded_receive"))
+                self.assertEqual(fake_os.write.call_args_list, expected_writes)
+                fake_channel.send.assert_not_called()
+
+    def test_real_sigterm_during_settlement_readback_refuses_success(self):
+        stopped = False
+
+        def latch(_signum, _frame):
+            nonlocal stopped
+            stopped = True
+
+        previous = signal.signal(signal.SIGTERM, latch)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        usage = transcript()[-1]["usage"]
+        possibly_sent = self.directory / GRANT / "possibly-sent"
+        settled = self.directory / GRANT / "settled"
+        with self.authorization() as grant:
+            keepalive_read, keepalive_write = os.pipe2(os.O_CLOEXEC)
+            pid = os.fork()
+            if pid == 0:
+                os.close(keepalive_write)
+                os._exit(0 if os.read(keepalive_read, 1) == b"" else 1)
+            os.close(keepalive_read)
+            try:
+                holder = os.pidfd_open(pid)
+                self.stack.callback(os.close, holder)
+                self.send(grant, holder=holder)
+            finally:
+                os.close(keepalive_write)
+                _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            claim = possibly_sent.read_bytes()
+            readback = grant._readback
+
+            def stop_in_readback(name, data, expected=None):
+                readback(name, data, expected)
+                if name == "settled":
+                    signal.raise_signal(signal.SIGTERM)
+
+            with patch.object(grant, "_readback", side_effect=stop_in_readback):
+                with self.assertRaisesRegex(HolderRefused, REFUSED):
+                    grant.settle(usage, holder_fd=holder, retirement_verified=lambda: True,
+                                 stopped=lambda: stopped)
+            self.assertTrue(stopped)
+            self.assertTrue(settled.is_file())
+            self.assertEqual(possibly_sent.read_bytes(), claim)
+            with self.assertRaisesRegex(HolderRefused, REFUSED):
+                grant.settle(usage, holder_fd=holder, retirement_verified=lambda: True,
+                             stopped=lambda: stopped)
         self.restart_refused()
 
     def test_stop_pending_in_final_mask_writes_no_bytes(self):
