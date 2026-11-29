@@ -56,10 +56,10 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 | `.pin-anomaly.approve` | `pl-gate-pin-anomaly`, `approve` (the stored `mark_reviewed` id) with the matching tag; and `choose_option` | `INVALID_ACTION_FOR_REVISION`, zero receipt, nothing consumed |
 | `.pin-anomaly.request-changes` | `pl-gate-pin-anomaly` and `pl-gate-pin-anomaly-norun`, `request_changes` with the matching tag | `INVALID_ACTION_FOR_REVISION`, zero receipt, nothing consumed |
 | `.pin-anomaly.lane-moved` | `pl-gate-pin-anomaly`, the item left pending and its awakeable invalidated (a tamper; a second row with it consumed, a third expired), `reject` | `STEP_SUPERSEDED` (`AWAKEABLE_EXPIRED` for the expired one), nothing consumed |
-| `reject.pin-anomaly-norun.ok` | `pl-gate-pin-anomaly-norun`, `reject`, the same binding | ok, receipt as above; no run, lane or lease value was read |
+| `reject.pin-anomaly-norun.ok` | `pl-gate-pin-anomaly-norun`, `reject`, the same binding | ok, receipt as above; no lane or lease value was read, and the run row only for the pause test (it is missing) |
 | `reject.pin-anomaly-badid.ok` | `pl-gate-pin-anomaly-badid`, `reject`, the same binding | ok, receipt as above; the bad `repo_id` is only the `observed_*` row value, in no frame |
 | `.pin-anomaly.nine-pin-frame` | `pl-gate-pin-anomaly`, `reject` with the six pins in the frame, tagged `anomaly` | `FRAME_INVALID`, zero receipt |
-| `.pin-anomaly.tag-mismatch` | `pl-gate-pin-anomaly`, a frame tagged `normal` with the six pins | `TARGET_CHANGED`, nothing consumed |
+| `.pin-anomaly.tag-mismatch` | `pl-gate-pin-anomaly`, `pl-gate-pin-anomaly-norun` and `pl-gate-pin-anomaly-badid`, `reject` with a frame tagged `normal` and the six pins | `TARGET_CHANGED` from the first section, nothing consumed, no spool hashed, no `safe_run`, and no `RUN_PAUSED` or `STEP_SUPERSEDED` for `-norun` (no run value is read beyond `pin_state`'s own lookup) |
 | `.pin-anomaly.tag-forged` | `pl-gate-open` (a normal row), `reject` and then `mark_reviewed`, each with the revision, digest and `pin_state: "anomaly"` | `reject`: `TARGET_CHANGED`, nothing consumed, no spool hashed; `mark_reviewed`: `INVALID_ACTION_FOR_REVISION` at the kind check |
 | `decision.ok` | `pl-decision-open`, `choose_option` ordinal 2, no pins | ok, receipt |
 | `decision.STALE_ITEM_REVISION` | rev 1 displayed against a revised `hi-pl-03` | error |
@@ -99,7 +99,7 @@ covered by `Payload.digest()` (DP-47) have only the head anchors.
 | `calibration_replay_grant` | `candidate_rubric_digest`; one `choices` item; `sample_scope`; the disclosure policy | cards differ |
 | `config_propose_revision` | `after_sha256`; one trigger code; the proposer role | cards differ |
 | `input_lease` | `connection_id`; `surface_kind`; `target_addr` | cards differ |
-| `workflow_resume_batch` | one run's `target_scope`; one run's `remaining_limits`; one run's `route_kind`; one run's `reachable_effects` entry; a run added; a held-apart run's reason code | cards differ at that run |
+| `workflow_resume_batch` | one run's `instance_name`; one run's `target_scope`; one run's `remaining_limits`; one run's `route_kind`; one run's `reachable_effects` entry; a run added; a held-apart run's reason code | cards differ at that run |
 | Tier B `code_review` | one of `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `lane_key`, `step_id`, `spec_digest`, `workflow_plan_digest`, `target_addr` or `target_incarnation_id` | cards differ; `review_pin_v2_sha256` differs (not `content_digest`), except for `target_addr` and `target_incarnation_id`, which change it only once PRD N adds them to the pin (`PENDING(prdn-pin-target)`: until then the card differs and `item_revision` bumps) |
 | omitted | `pin.alias_generation`, `incarnation`, the tick `expires_at` alone; Tier B `expected_lane_seq` alone (`fence`); a resume card's `daemon_incarnation` alone; a batch run's `state_version`, `last_event_seq` or `head_hash` alone | identical card text; the covering digest differs (`review_pin_v2_sha256` for Tier B) |
 | Tier B `inbox.get` | per `gate_kind`, `item_revision`, `workflow_run_id`, `target_incarnation_id`; on a 40960-byte, 3-page descriptor, `size_bytes` 40959 and `total_pages` 4 (not `content_too_large`, which is derived) | cards differ; for a `code_review` gate `workflow_run_id` and `item_revision` also change `review_pin_v2_sha256`, and so does `target_incarnation_id` once `prdn-pin-target` lands (`PENDING(prdn-pin-target)`: until then the card differs and `item_revision` bumps) |
@@ -117,9 +117,11 @@ its own branch.
 
 Generations come from one sequence per world and are logged in `crew/generation-log.json`, one
 record per allocation: `{n, branch, kind: first_lease | auto_resume | card_entry, run_id,
-generation, at, approved_at}`. `approved_at` is the time the record's card (or lease) was approved;
-it is null while the card is pending or after it was superseded, and a reservation is current only
-from `approved_at`. Branches are alternative timelines, so 1, 2 and 9 repeat across them by design:
+generation, at, approved_at}`. `approved_at` is the time the record's card (or lease) was approved
+(a `first_lease` generation is minted at invoke, so its `at` is the approval time and the pending
+lease card shows none); it is null while the card is pending or after it was superseded, and a
+reservation is current only from `approved_at`. Branches are alternative timelines, so 1, 2 and 9
+repeat across them by design:
 
 | Branch | Parent, fork time | Allocations (`at`) | Scenarios |
 |---|---|---|---|
