@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 import hashlib
 from http.client import HTTPException
 import json
@@ -23,7 +24,7 @@ from oc_openai.connection_state import ConnectionError as ProviderConnectionErro
 from oc_openai.session_protocol import ReasoningVault, StreamAborted, encode_chunk
 from stock_worker_tools_capture import FakeUpstream
 from stock_worker_tools_history import (
-    MAX_BATCH, MAX_INPUT, MAX_OUTPUT, classify, digest, stock_history, stock_pair,
+    CaptureDate, MAX_BATCH, MAX_INPUT, MAX_OUTPUT, classify, digest, stock_history, stock_pair,
 )
 from stock_worker_tools_protocol import (
     MODEL, PROMPT, TITLE_PROMPT, FixtureMismatch, encode_sse, expected_result, response_events,
@@ -86,25 +87,33 @@ class HistoryTests(unittest.TestCase):
                 "stream": True, "store": False, "prompt_cache_key": SESSION,
                 "include": ["reasoning.encrypted_content"]}
         with patch("stock_worker_tools_history._TITLE_INSTRUCTIONS", hashlib.sha256(instructions.encode()).hexdigest()):
-            self.assertIsNone(classify(body))
+            self.assertIsNone(classify(body, date_line=None))
             for bad in ({"instructions": instructions + " "}, {"tools": []}, {"prompt_cache_key": "alien"},
                         {"input": [user("Summarize the restored conversation.")]}, {"input": [user(TITLE_PROMPT)] * 2}):
                 with self.subTest(bad=bad), self.assertRaises(FixtureMismatch):
-                    classify({**body, **bad})
+                    classify({**body, **bad}, date_line=None)
 
     def test_rejects_hosted_mutated_or_extra_tool_declarations(self):
-        instructions = "Synthetic exact ordinary instructions"
+        date_line = b"Mon Oct 05 2026"
+        prefix = b"Today's date: "
+        reference = prefix + b"Sat Nov 28 2026"
+        instructions = b"Synthetic exact ordinary instructions\n" + prefix + date_line
         tool = {"type": "function", "name": "read", "parameters": {"type": "object"}}
-        body = {"model": MODEL, "input": [user("ordinary")], "instructions": instructions,
+        body = {"model": MODEL, "input": [user("ordinary")], "instructions": instructions.decode(),
                 "stream": True, "store": False, "prompt_cache_key": SESSION, "max_output_tokens": 16_384,
                 "include": ["reasoning.encrypted_content"], "tools": [tool]}
         with patch.multiple("stock_worker_tools_history",
-                            _CHAT_INSTRUCTIONS=hashlib.sha256(instructions.encode()).hexdigest(),
+                            _CHAT_INSTRUCTIONS=hashlib.sha256(instructions.replace(prefix + date_line, reference)).hexdigest(),
                             _TOOL_DEFINITIONS={"read": digest(tool)}):
-            self.assertEqual(classify(body), stock_history(body["input"]))
+            self.assertEqual(classify(body, date_line=prefix + date_line), stock_history(body["input"]))
             for tools in ([], [tool, tool], [{**tool, "type": "web_search"}], [{**tool, "strict": True}]):
                 with self.subTest(tools=tools), self.assertRaises(FixtureMismatch):
-                    classify({**body, "tools": tools})
+                    classify({**body, "tools": tools}, date_line=prefix + date_line)
+
+    def test_bound_utc_date_format(self):
+        capture_date = CaptureDate(lambda: date(2026, 10, 5))
+        self.assertEqual(capture_date.line, b"Today's date: Mon Oct 05 2026")
+        self.assertEqual(capture_date.clock_mode, "injected")
 
 
 class SocketHandoffTests(unittest.TestCase):
@@ -122,6 +131,7 @@ class SocketHandoffTests(unittest.TestCase):
         patch_tool = {"type": "function", "name": "patch", "parameters": {"properties": {"patchText": {}}}}
         read_tool = {"type": "function", "name": "read", "parameters": {"properties": {"path": {}}}}
         self.body = {"model": MODEL, "input": [user(PROMPT)], "stream": True, "store": False,
+                     "instructions": "Synthetic stock instructions",
                      "max_output_tokens": MAX_OUTPUT,
                      "tools": [patch_tool, read_tool, {"type": "function", "name": "shell"}]}
         self.request, stream = self.turns.dispatch(

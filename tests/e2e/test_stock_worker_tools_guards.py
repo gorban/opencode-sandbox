@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from copy import deepcopy
+from datetime import date
 import errno
 import hashlib
 from http.client import HTTPConnection
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -26,12 +28,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
 from oc_openai.session_broker import SessionBroker
-from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
+from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted, encode_chunk
 import stock_worker_tools_capture as capture_fixture
 from stock_worker_tools_capture import AUTHORITY, Observer, Terminal, WireHandler, await_idle, capture, verify_scope
-from stock_worker_tools_history import digest, stock_history
+from stock_worker_tools_history import CaptureDate, digest, stock_history, upstream_body
 from stock_worker_tools_stream import project_stream, scripted_response
-from stock_worker_tools_turns import FixtureTurns, PinnedLedger
+from stock_worker_tools_turns import HANDOFF_END, FixtureTurns, PinnedLedger
 from stock_worker_tools_guest import (
     HOLD_READER, TCP_CONNECT, WIRE, broker_exchange, confirm_foreground, reap_held_child, run_cleanup,
     verify_direct_broker, verify_loopback_listener, verify_outside_candidates, verify_relay_mcs,
@@ -42,6 +44,340 @@ from stock_worker_tools_protocol import (
     LABEL, MODEL, PROMPT, PROVIDER, REFUSED_FILE, TITLE, TITLE_PROMPT, TOOL_NAMES, FixtureMismatch, ToolScript, call_id,
     expected_result, refused_events, response_events,
 )
+
+
+class StockDateFenceTests(unittest.TestCase):
+    day = date(2026, 10, 5)
+    next_day = date(2026, 10, 6)
+
+    def setUp(self):
+        self.clock = MagicMock(return_value=self.day)
+        self.capture_date = CaptureDate(self.clock)
+        self.history = stock_history([{
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": PROMPT}],
+        }])
+
+    def pinned_turns(self, scratch):
+        ledger = PinnedLedger("date-exposure.sqlite", scratch)
+        return FixtureTurns(scratch.root / ledger.name, AUTHORITY, ledger=ledger,
+                            capture_date=self.capture_date), ledger
+
+    def claimed_turn(self, scratch):
+        turns, ledger = self.pinned_turns(scratch)
+        broker, worker = socket.socketpair()
+        self.addCleanup(broker.close)
+        self.addCleanup(worker.close)
+        broker.settimeout(2)
+        worker.settimeout(2)
+        upstream = MagicMock()
+        request, _ = turns.dispatch(AUTHORITY, "ses_capture", self.history, upstream, worker=broker)
+        events = response_events(0, {"patchText": "synthetic"})
+        frames, usage = project_stream(scripted_response(events), ReasoningVault(), ("patch",), "resp_local_date")
+        return turns, ledger, broker, worker, upstream, request, frames, usage
+
+    def assert_retired(self, turns, upstream, *, writes):
+        self.assertTrue(self.capture_date.retired)
+        self.clock.side_effect = None
+        self.clock.return_value = self.day
+        self.clock.reset_mock()
+        with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+            turns.dispatch(AUTHORITY, "ses_capture", self.history, upstream)
+
+        def publish_after_retirement():
+            with turns.report_link():
+                self.fail("Retired capture regained publication authority")
+
+        self.assertRaisesRegex(FixtureMismatch, "already retired", publish_after_retirement)
+        self.clock.assert_not_called()
+        self.assertEqual(upstream.call_count, writes)
+
+    def assert_receipt(self, scratch, turns, ledger, error, *, name="success.json"):
+        observer = SimpleNamespace(turns=turns)
+        self.assertTrue(capture_fixture.record_capture_failure(scratch, name, observer, True,
+                                                              error, ledger, (None, None)))
+        receipt = json.loads((scratch.root / "recovery.json").read_text())
+        journal = (scratch.root / ledger.name).stat()
+        self.assertIn({"device": journal.st_dev, "inode": journal.st_ino}, receipt["owned_ledger_identities"])
+        self.assertFalse((scratch.root.parent / name).exists())
+
+    def test_bad_date_and_changed_prompt_bytes_authorize_no_claim_or_send(self):
+        prefix = "Measured preface\n"
+        date_line = "Today's date: Mon Oct 05 2026"
+        tail = "\nMeasured tail\n"
+        original = prefix + date_line + tail
+        reference = prefix + "Today's date: Sat Nov 28 2026" + tail
+        tools = [{"type": "function", "name": name, "parameters": {"properties": properties}}
+                 for name, properties in (("patch", {"patchText": {}}), ("read", {"path": {}}), ("shell", {}))]
+        body = {"model": MODEL, "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": PROMPT}]}], "stream": True,
+                "store": False, "prompt_cache_key": "ses_capture", "max_output_tokens": 16_384,
+                "include": ["reasoning.encrypted_content"], "tools": tools}
+        bad_prompts = (
+            reference,
+            original.replace("Mon Oct", "Tue Oct"),
+            original.replace("Oct 05", "Oct 5"),
+            original.replace("05 2026", "05 ２０２６"),
+            original.replace(date_line, date_line + "\r"),
+            prefix + date_line + "\n" + date_line + tail,
+            prefix + date_line + "\nToday's date: invalid" + tail,
+            original.replace("tail", "táil"),
+            prefix + tail + date_line,
+            prefix + tail,
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(capture_fixture, "PORT", 0), \
+                patch.multiple("stock_worker_tools_history", _CHAT_INSTRUCTIONS=hashlib.sha256(reference.encode()).hexdigest(),
+                               _TOOL_DEFINITIONS={tool["name"]: digest(tool) for tool in tools}), \
+                Observer("tools", Path(directory) / "exposure.sqlite", capture_date=self.capture_date) as observer:
+            for instructions in bad_prompts:
+                with self.subTest(instructions=instructions), self.assertRaisesRegex(FixtureMismatch, "inference envelope"):
+                    candidate = {**body, "instructions": instructions}
+                    observer.dispatch(candidate, upstream_body(SimpleNamespace(body=candidate)))
+                self.assertEqual((observer.turns.records(), observer.upstream.writes), ([], 0))
+            candidate = {**body, "instructions": original}
+            observer.dispatch(candidate, upstream_body(SimpleNamespace(body=candidate)))
+            self.assertEqual(observer.upstream.instructions, [original.encode("utf-8")])
+            self.assertEqual((len(observer.turns.records()), observer.upstream.writes), (1, 1))
+
+    def test_initial_clock_failure_precedes_scratch_and_child_authority(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(capture_fixture, "Observer") as observe, \
+                patch.object(capture_fixture, "Terminal") as terminal:
+            root = Path(directory)
+            self.clock.side_effect = OSError("clock failed")
+            with self.assertRaisesRegex(FixtureMismatch, "Unable to read"):
+                capture(("/unused-stock-fixture",), root / "success.json", "tools", date_clock=self.clock)
+            self.assertEqual(list(root.iterdir()), [])
+            observe.assert_not_called()
+            terminal.assert_not_called()
+
+    def test_clock_changes_after_claim_and_send_prerequisites(self):
+        for gate in ("claim", "first send"):
+            for failure in (False, True):
+                with self.subTest(gate=gate, clock_failure=failure), tempfile.TemporaryDirectory() as directory, \
+                        capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                    self.capture_date = CaptureDate(self.clock)
+                    turns, ledger = self.pinned_turns(scratch)
+                    upstream = MagicMock()
+                    owner, member = ((turns, "_verify_handoffs") if gate == "claim"
+                                     else (scratch, "authorize_first_write"))
+                    verify = getattr(owner, member)
+
+                    def verify_then_change(*args, **kwargs):
+                        verify(*args, **kwargs)
+                        if failure:
+                            self.clock.side_effect = OSError("clock failed")
+                        else:
+                            self.clock.return_value = self.next_day
+
+                    with patch.object(owner, member, side_effect=verify_then_change), \
+                            self.assertRaisesRegex(FixtureMismatch, "read|changed") as raised:
+                        turns.dispatch(AUTHORITY, "ses_capture", self.history, upstream)
+                    records, handoffs = turns.verified_evidence()
+                    self.assertEqual((len(records), upstream.call_count), (int(gate == "first send"), 0))
+                    self.assertEqual(handoffs, [])
+                    if records:
+                        self.assertEqual((records[0]["actual_input"], records[0]["actual_output"]), (None, None))
+                    self.assert_retired(turns, upstream, writes=0)
+                    self.assert_receipt(scratch, turns, ledger, raised.exception)
+
+    def test_retirement_preserves_only_previously_authorized_pending_effects(self):
+        for phase in ("before pending", "during pending publication"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                self.capture_date = CaptureDate(self.clock)
+                turns, ledger, _broker, worker, upstream, request, frames, usage = self.claimed_turn(scratch)
+                owner, member = ((turns, "_verify_handoffs") if phase == "before pending" else (ledger, "publish"))
+                verify = getattr(owner, member)
+
+                def verify_then_roll(*args, **kwargs):
+                    verify(*args, **kwargs)
+                    self.clock.return_value = self.next_day
+
+                with patch.object(owner, member, side_effect=verify_then_roll):
+                    if phase == "before pending":
+                        with self.assertRaisesRegex(FixtureMismatch, "UTC day changed") as raised:
+                            turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
+                    else:
+                        pending = turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
+                        with self.assertRaisesRegex(FixtureMismatch, "UTC day changed") as raised:
+                            turns.deliver_handoff(AUTHORITY, request, pending, headers=b"headers\r\n\r\n")
+                records, handoffs = turns.verified_evidence()
+                observed = (records[0]["actual_input"], records[0]["actual_output"])
+                settled = phase == "during pending publication"
+                self.assertEqual(observed, usage[:2] if settled else (None, None))
+                self.assertEqual([row[-1] for row in handoffs], ["pending"] if settled else [])
+                worker.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    worker.recv(1)
+                self.assert_retired(turns, upstream, writes=1)
+                self.assert_receipt(scratch, turns, ledger, raised.exception)
+
+    def test_each_bounded_write_and_submission_follow_the_last_valid_sample(self):
+        headers = b"headers\r\n\r\n"
+        for phase in ("headers", "first chunk", "terminator", "submitted publication", "submitted readback"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                self.capture_date = CaptureDate(self.clock)
+                turns, ledger, broker, worker, upstream, request, frames, usage = self.claimed_turn(scratch)
+                pending = turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
+                first_chunk = encode_chunk(frames[0])
+                full_wire = headers + b"".join(map(encode_chunk, frames)) + HANDOFF_END
+                submitted = False
+                publish, submit = ledger.publish, turns._submit_handoff
+                verify_send, send = scratch.authorize_first_write, socket.socket.sendall
+
+                def witness_write(peer, payload):
+                    send(peer, payload)
+                    if peer is broker and payload == {"headers": headers, "first chunk": first_chunk,
+                                                       "terminator": HANDOFF_END}.get(phase):
+                        self.clock.return_value = self.next_day
+
+                def publish_then_roll(*args, **kwargs):
+                    publish(*args, **kwargs)
+                    if phase == "submitted publication":
+                        self.clock.return_value = self.next_day
+
+                def witness_submit(*args):
+                    nonlocal submitted
+                    submit(*args)
+                    submitted = True
+
+                def readback_then_roll(**kwargs):
+                    verify_send(**kwargs)
+                    if submitted and phase == "submitted readback":
+                        self.clock.return_value = self.next_day
+
+                with patch.object(socket.socket, "sendall", witness_write), \
+                        patch.object(ledger, "publish", side_effect=publish_then_roll), \
+                        patch.object(turns, "_submit_handoff", side_effect=witness_submit), \
+                        patch.object(scratch, "authorize_first_write", side_effect=readback_then_roll), \
+                        self.assertRaisesRegex(FixtureMismatch, "UTC day changed"):
+                    turns.deliver_handoff(AUTHORITY, request, pending, headers=headers)
+                expected = {"headers": headers, "first chunk": headers + first_chunk}.get(phase, full_wire)
+                with worker.makefile("rb") as received:
+                    self.assertEqual(received.read(len(expected)), expected)
+                worker.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    worker.recv(1)
+                _, handoffs = turns.verified_evidence()
+                self.assertEqual([row[-1] for row in handoffs], ["submitted" if phase.startswith("submitted") else "pending"])
+                self.assert_retired(turns, upstream, writes=1)
+
+    def test_terminator_race_cannot_open_a_continuation_across_midnight(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, _ledger, broker, worker, upstream, request, frames, usage = self.claimed_turn(scratch)
+            pending = turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
+            wire = b"".join(map(encode_chunk, frames)) + HANDOFF_END
+            continuation = stock_history([{
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": PROMPT}],
+            }, {
+                "type": "function_call", "id": "fc_local_1", "call_id": call_id(0),
+                "name": "patch", "arguments": '{"patchText":"synthetic"}',
+            }, {
+                "type": "function_call_output", "call_id": call_id(0), "output": "synthetic result",
+            }])
+            attempting = Event()
+            send = socket.socket.sendall
+
+            def roll_during_terminator(peer, payload):
+                send(peer, payload)
+                if peer is broker and payload == HANDOFF_END:
+                    self.assertTrue(attempting.wait(2))
+                    self.clock.return_value = self.next_day
+
+            def dispatch_from_worker():
+                with worker.makefile("rb") as received:
+                    self.assertEqual(received.read(len(wire)), wire)
+                attempting.set()
+                return turns.dispatch(AUTHORITY, "ses_capture", continuation, upstream)
+
+            with patch.object(socket.socket, "sendall", roll_during_terminator), ThreadPoolExecutor() as pool:
+                result = pool.submit(dispatch_from_worker)
+                with self.assertRaisesRegex(FixtureMismatch, "UTC day changed"):
+                    turns.deliver_handoff(AUTHORITY, request, pending)
+                with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+                    result.result(timeout=2)
+            records, handoffs = turns.verified_evidence()
+            self.assertEqual(len(records), 1)
+            self.assertEqual([row[-1] for row in handoffs], ["pending"])
+            self.assert_retired(turns, upstream, writes=1)
+
+    def test_title_writes_check_the_same_sticky_date_latch(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, _ledger = self.pinned_turns(scratch)
+            peer = MagicMock()
+            turns.send_local(peer, b"title headers")
+            self.clock.side_effect = OSError("clock failed")
+            with self.assertRaisesRegex(FixtureMismatch, "Unable to read"):
+                turns.send_local(peer, b"title frame")
+            self.assert_retired(turns, MagicMock(), writes=0)
+            with self.assertRaisesRegex(FixtureMismatch, "already retired"):
+                turns.send_local(peer, HANDOFF_END)
+            peer.sendall.assert_called_once_with(b"title headers")
+            self.assertEqual(turns.verified_evidence(), ([], []))
+
+    def test_report_clock_gate_runs_after_staging_and_journal_verification(self):
+        for phase in ("staging", "journal verification"):
+            for failure in (False, True):
+                with self.subTest(phase=phase, clock_failure=failure), tempfile.TemporaryDirectory() as directory, \
+                        capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                    self.capture_date = CaptureDate(self.clock)
+                    turns, ledger = self.pinned_turns(scratch)
+                    owner, member = ((capture_fixture, "write_capture_evidence") if phase == "staging"
+                                     else (ledger, "verify_published"))
+                    action = getattr(owner, member)
+                    calls = 0
+
+                    def act_then_change(*args, **kwargs):
+                        nonlocal calls
+                        result = action(*args, **kwargs)
+                        calls += 1
+                        if calls == (1 if phase == "staging" else 2):
+                            if failure:
+                                self.clock.side_effect = OSError("clock failed")
+                            else:
+                                self.clock.return_value = self.next_day
+                        return result
+
+                    with patch.object(owner, member, side_effect=act_then_change), \
+                            self.assertRaisesRegex(FixtureMismatch, "read|changed") as raised:
+                        capture_fixture.write_verified_capture_evidence(scratch, ledger, "success.json", {}, turns=turns)
+                    self.assertEqual(turns.verified_evidence(), ([], []))
+                    self.assert_retired(turns, MagicMock(), writes=0)
+                    self.assert_receipt(scratch, turns, ledger, raised.exception)
+                    self.assertEqual(list(Path(directory).iterdir()), [scratch.root])
+
+    def test_rollover_during_final_link_or_sync_preserves_checked_publication(self):
+        for sync_error in (False, True):
+            with self.subTest(sync_error=sync_error), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                self.capture_date = CaptureDate(self.clock)
+                turns, ledger = self.pinned_turns(scratch)
+                link, sync = os.link, os.fsync
+                linked = False
+
+                def link_after_rollover(*args, **kwargs):
+                    nonlocal linked
+                    if not sync_error:
+                        self.clock.return_value = self.next_day
+                    link(*args, **kwargs)
+                    linked = True
+
+                def sync_after_rollover(fd):
+                    if linked and sync_error:
+                        self.clock.return_value = self.next_day
+                        raise OSError("uncertain directory sync")
+                    sync(fd)
+
+                expected = self.assertRaisesRegex(OSError, "uncertain directory sync") if sync_error else nullcontext()
+                with patch.object(capture_fixture.os, "link", side_effect=link_after_rollover), \
+                        patch.object(capture_fixture.os, "fsync", side_effect=sync_after_rollover), expected:
+                    capture_fixture.write_verified_capture_evidence(scratch, ledger, "success.json", {}, turns=turns)
+                self.assertEqual(scratch.evidence_commit, "uncertain" if sync_error else "durable")
+                self.assertEqual(json.loads((Path(directory) / "success.json").read_text()), {})
+                with self.assertRaisesRegex(FixtureMismatch, "UTC day changed"):
+                    capture_fixture.write_verified_capture_evidence(scratch, ledger, "second.json", {}, turns=turns)
+                self.assertFalse((Path(directory) / "second.json").exists())
+                self.assert_retired(turns, MagicMock(), writes=0)
 
 
 class CaptureGuardTests(unittest.TestCase):
@@ -607,14 +943,15 @@ class CaptureGuardTests(unittest.TestCase):
                                "content": [{"type": "input_text", "text": PROMPT}]}])
 
     def test_loopback_observer_publishes_pending_before_worker_response(self):
-        instructions = "Synthetic stock tool instructions"
+        prefix = "Synthetic stock tool instructions\n"
+        reference = prefix + "Today's date: Sat Nov 28 2026"
         tools = [
             {"type": "function", "name": name, "parameters": {"properties": props}}
             for name, props in (("patch", {"patchText": {}}), ("read", {"path": {}}), ("shell", {}))
         ]
         body = {"model": MODEL, "input": [{"type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": PROMPT}]}],
-                "instructions": instructions, "stream": True, "store": False, "prompt_cache_key": "ses_capture",
+                "stream": True, "store": False, "prompt_cache_key": "ses_capture",
                 "include": ["reasoning.encrypted_content"], "max_output_tokens": 16_384, "tools": tools}
         observed = []
         send_headers = WireHandler._stream_headers
@@ -622,18 +959,19 @@ class CaptureGuardTests(unittest.TestCase):
         def witness_headers(handler):
             with closing(sqlite3.connect(journal)) as db:
                 observed.extend(db.execute("SELECT sequence, state FROM handoff").fetchall())
-            send_headers(handler)
+            return send_headers(handler)
 
         with tempfile.TemporaryDirectory() as directory, patch.object(capture_fixture, "PORT", 0):
             journal = Path(directory) / "exposure.sqlite"
             with Observer("tools", journal) as observer:
+                body["instructions"] = prefix + observer.capture_date.line.decode("ascii")
                 port = observer.server_address[1]
                 serving = Thread(target=observer.serve_until_stopped, daemon=True)
                 serving.start()
                 try:
                     with patch.object(capture_fixture, "PORT", port), patch.object(WireHandler, "_stream_headers", witness_headers), \
                             patch.multiple("stock_worker_tools_history",
-                                           _CHAT_INSTRUCTIONS=hashlib.sha256(instructions.encode()).hexdigest(),
+                                           _CHAT_INSTRUCTIONS=hashlib.sha256(reference.encode()).hexdigest(),
                                            _TOOL_DEFINITIONS={tool["name"]: digest(tool) for tool in tools}), \
                             closing(HTTPConnection("127.0.0.1", port, timeout=3)) as connection:
                         connection.request("POST", AUTHORITY.route, json.dumps(body), {
@@ -819,6 +1157,8 @@ class CaptureGuardTests(unittest.TestCase):
                 observer.turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), lambda _: None)
                 observer.abort = "unsupported_event"
                 observer.upstream.writes = observer.local_titles = 1
+                observer.chat_ingress.append(b"synthetic ingress")
+                observer.upstream.instructions.append(b"synthetic ingress")
                 observed["journal"] = observer.turns._path
 
             def drift_in_export(_exported):
@@ -1144,9 +1484,9 @@ class CaptureGuardTests(unittest.TestCase):
             finally:
                 writer_done.set()
 
-        def observe_scope(command, evidence_name, case, scratch):
+        def observe_scope(command, evidence_name, case, scratch, *, capture_date):
             observed["scratch"] = scratch
-            return original_scope(command, evidence_name, case, scratch)
+            return original_scope(command, evidence_name, case, scratch, capture_date=capture_date)
 
         def start_terminal(term, *_args):
             socket_path = Path(term.command[4])

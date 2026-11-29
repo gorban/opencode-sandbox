@@ -20,7 +20,15 @@ python3 -IB tests/e2e/test_stock_worker_tools_guards.py
 ```
 
 The capture applies the stock request validator, pins the measured tool declarations and
-uses the strict stream parser and projector against a fake upstream. It answers the
+uses the strict stream parser and projector against a fake upstream. The fixture runs
+stock OpenCode with `TZ=UTC` and checks its generated date against the controller's
+bound UTC day. The full instruction digest uses the original measured date in a
+temporary copy. The fake upstream receives the original instructions. The report
+records the bound ISO UTC day, clock mode, stock binary SHA-256 and SHA-256 of the
+instructions actually received upstream. For qualification, record the UTC day
+independently, compare those hashes to the ordinary requests in the evidence, and
+repeat on a second UTC day. Include a single-digit calendar day across the two runs.
+In-process injected clocks are used for fixture tests. The capture answers the
 exact measured title envelope with a fixed local stream. The independent upstream
 counter and private scratch exposure ledger must show exactly four writes and three
 distinct continuation claims. Each continuation must repeat the ordered accepted
@@ -51,6 +59,9 @@ journal publication, or settlement cannot be confirmed,
 the capture retains the journal and an owner-only recovery receipt in a private
 child of the persistent evidence directory. The raised diagnostic gives that
 location and the requested failure evidence gives only the unavailable status.
+A UTC rollover or unreadable clock observed at a fenced effect permanently retires
+the run. The journal and recovery receipt survive and the requested success path
+remains absent if report publication had yet to be authorized.
 On the host, the same run directory is under the evidence bind's source path.
 Terminal scratch uses the namespace's short local path while it may still be
 in use. It can disappear with the namespace while the journal and receipt

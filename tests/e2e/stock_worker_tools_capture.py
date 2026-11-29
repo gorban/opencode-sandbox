@@ -1,10 +1,11 @@
 """Capture and validate an actual stock OpenCode write, read and shell turn offline."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_openai.session_protocol import ReasoningVault, StreamAborted, encode_chunk, parse_worker_request
 from oc_providers.catalog import ResolvedLaunchPlan, build_multi_provider_opencode_config
 from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
-from stock_worker_tools_history import MAX_OUTPUT, MAX_WIRE, classify, upstream_body
+from stock_worker_tools_history import CaptureDate, MAX_OUTPUT, MAX_WIRE, classify, upstream_body
 from stock_worker_tools_protocol import (
     FILE_NAME, FILE_TEXT, LABEL, MODEL, PROMPT, PROVIDER, REPLY, REFUSED_FILE, TITLE, TOOL_NAMES,
     FixtureMismatch, ToolScript, refused_events, require, response_events, validate_export,
@@ -54,6 +55,7 @@ JOB_ENV = {
     "PATH": "/usr/bin:/bin",
     "TERM": "xterm-256color",
     "LANG": "C.UTF-8",
+    "TZ": "UTC",
     "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
     "OPENCODE_DISABLE_MODELS_FETCH": "true",
     "OPENCODE_DISABLE_FREE_MODELS": "true",
@@ -161,9 +163,11 @@ class FakeUpstream:
         self.case = case
         self.script = ToolScript(str(WORKSPACE))
         self.writes = 0
+        self.instructions = []
 
     def start(self, body):
         self.writes += 1
+        self.instructions.append(body["instructions"].encode("utf-8"))
         require(body["max_output_tokens"] == MAX_OUTPUT and {tool["name"] for tool in body["tools"]} == set(TOOL_NAMES),
                 "Unexpected synthetic upstream output budget or tools")
         if self.case == "tools":
@@ -178,13 +182,15 @@ class Observer(ThreadingHTTPServer):
     block_on_close = False
     timeout = .1
 
-    def __init__(self, case, ledger=None, *, bind_and_activate=True):
+    def __init__(self, case, ledger=None, *, bind_and_activate=True, capture_date=None):
         self.case = case
+        self.capture_date = CaptureDate() if capture_date is None else capture_date
         self.abort = None
         self.upstream = FakeUpstream(case)
-        self.turns = None if ledger is None else FixtureTurns(ledger, AUTHORITY)
+        self.turns = None if ledger is None else FixtureTurns(ledger, AUTHORITY, capture_date=self.capture_date)
         self.vault = ReasoningVault()
         self.requests = []
+        self.chat_ingress = []
         self.local_titles = 0
         self.prefix_refusals = 0
         self.error = None
@@ -220,8 +226,9 @@ class Observer(ThreadingHTTPServer):
                     raise TimeoutError("Capture observer request handlers did not stop")
 
     def dispatch(self, body, outbound, *, worker=None):
-        history = classify(body)
+        history = classify(body, date_line=self.capture_date.line)
         require(history is not None, "Local title reached first-write boundary")
+        require(outbound["instructions"] == body["instructions"], "Synthetic upstream instructions changed")
         return self.turns.dispatch(AUTHORITY, body["prompt_cache_key"], history,
                                    lambda _request: self.upstream.start(outbound), worker=worker)
 
@@ -269,11 +276,25 @@ class WireHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
-        self.end_headers()
+        return self._header_bytes()
 
-    def _send_frame(self, frame):
-        self.wfile.write(frame)
-        self.wfile.flush()
+    def _header_bytes(self):
+        headers = b"".join(self._headers_buffer) + b"\r\n"
+        self._headers_buffer.clear()
+        return headers
+
+    def _send_refusal(self):
+        # Prepare the existing HTTP error without writing to the socket until
+        # the date gate authorizes the bounded response.
+        original = self.wfile
+        with BytesIO() as wire:
+            self.wfile = wire
+            try:
+                self.send_error(401)
+            finally:
+                self.wfile = original
+            payload = wire.getvalue()
+        self.server.turns.send_local(self.connection, payload)
 
     def do_POST(self):
         request = None
@@ -285,39 +306,45 @@ class WireHandler(BaseHTTPRequestHandler):
             parsed = parse_worker_request(raw, expected_token=FIXTURE_BEARER, allowed_models=frozenset({MODEL}),
                                           vault=self.server.vault, expected_port=PORT)
             body = decode_json(wire)
-            history = classify(body)
+            ingress_instructions = body.get("instructions") if type(body) is dict else None
+            history = classify(body, date_line=self.server.capture_date.line)
             with self.server.lock:
                 self.server.requests.append(body)
             if history is None:
                 frames, _ = project_stream(scripted_response(response_events("title", reply=TITLE)),
                                            ReasoningVault(), (), "resp_local_title")
-                self._stream_headers()
+                self.server.turns.send_local(self.connection, self._stream_headers())
                 for frame in frames:
-                    self._send_frame(encode_chunk(frame))
-                self._send_frame(HANDOFF_END)
+                    self.server.turns.send_local(self.connection, encode_chunk(frame))
+                self.server.turns.send_local(self.connection, HANDOFF_END)
                 with self.server.lock:
                     self.server.local_titles += 1
                 return
 
             if self.server.case != "tools" and self.server.abort is not None:
-                self.send_error(401)
+                self._send_refusal()
                 return
             outbound = upstream_body(parsed)
             if self.server.case == "tools" and len(history.pairs) == 3:
                 self.server.check_prior_prefix(body, outbound)
             request, upstream = self.server.dispatch(body, outbound, worker=self.connection)
+            with self.server.lock:
+                self.server.chat_ingress.append(ingress_instructions.encode("utf-8"))
             frames, usage = project_stream(upstream, self.server.vault, (tool["name"] for tool in outbound["tools"]),
                                            f"resp_local_{request.sequence}")
             pending = self.server.turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
-            self._stream_headers()
-            self.server.turns.deliver_handoff(AUTHORITY, request, pending)
+            self.server.turns.deliver_handoff(AUTHORITY, request, pending, headers=self._stream_headers())
         except StreamAborted as error:
             self.server.turns.fail(request)
             if self.server.case == "tools":
                 self.server.error = error
             else:
                 self.server.abort = error.code
-            self.send_error(401)
+            try:
+                self._send_refusal()
+            except (FixtureMismatch, OSError) as refusal_error:
+                self.server.error = refusal_error
+                self.close_connection = True
         except Exception as error:
             self.server.turns.fail(request)
             self.server.error = error
@@ -531,7 +558,7 @@ def _remove_owned_evidence(directory, name, identity):
     os.unlink(name, dir_fd=directory)
 
 
-def write_verified_capture_evidence(scratch, ledger, name, data):
+def write_verified_capture_evidence(scratch, ledger, name, data, *, turns=None):
     """Commit a checked report snapshot without changing its journal."""
     directory = scratch.parent
     stage = f".capture-report-{token_hex(12)}"
@@ -546,11 +573,21 @@ def write_verified_capture_evidence(scratch, ledger, name, data):
     with preserving_cleanup(remove_stage, "verified report staging cleanup"):
         scratch.verify()
         ledger.verify_published(scratch.directory)
+        payload = (json.dumps(data, allow_nan=False) + "\n").encode("ascii")
+        fd = os.open(stage, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as staged:
+            observed = os.fstat(staged.fileno())
+            require(stat.S_ISREG(observed.st_mode) and observed.st_uid == os.geteuid()
+                    and stat.S_IMODE(observed.st_mode) == 0o600 and os.path.samestat(observed, identity)
+                    and staged.read(len(payload) + 1) == payload, "Staged capture evidence changed")
+        require(PinnedLedger._same_version(observed, os.stat(stage, dir_fd=directory, follow_symlinks=False)),
+                "Staged capture evidence changed")
         # The fixture owner and its helpers are stopped. The exclusive final
         # link commits the snapshot checked above, before any journal retirement.
-        scratch.evidence_commit = "uncertain"
         try:
-            os.link(stage, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            with nullcontext() if turns is None else turns.report_link():
+                scratch.evidence_commit = "uncertain"
+                os.link(stage, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         except FileExistsError:
             actual = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if not os.path.samestat(actual, identity):
@@ -607,6 +644,9 @@ def save_failed_capture(scratch, evidence_name, observer, stopped, primary, ledg
 
 def capture_report(observer, case, exported):
     records, handoffs = observer.turns.verified_evidence()
+    require(observer.chat_ingress == observer.upstream.instructions
+            and len(observer.chat_ingress) == observer.upstream.writes,
+            "Synthetic upstream instructions differ from worker ingress")
     if case == "tools":
         script = observer.upstream.script
         require(len(script.requests) == len(records) == observer.upstream.writes == 4
@@ -631,6 +671,9 @@ def capture_report(observer, case, exported):
                 and records[0]["actual_input"] is None and records[0]["parent"] is None and not handoffs,
                 "A refused upstream tool acquired extra synthetic exposure")
     return {"binary_sha256": STOCK_SHA256, "model": f"{PROVIDER}/{MODEL}", "tools": TOOL_NAMES,
+            "utc_day": observer.capture_date.day.isoformat(), "clock_mode": observer.capture_date.clock_mode,
+            "upstream_instruction_sha256": [hashlib.sha256(value).hexdigest()
+                                           for value in observer.upstream.instructions],
             "requests": summarize(observer.requests), "stock_export": exported, "abort": observer.abort,
             "synthetic_claims": records, "synthetic_writes": observer.upstream.writes, "handoffs": handoffs,
             "local_titles": observer.local_titles, "earlier_prefix_refusals": observer.prefix_refusals}
@@ -639,10 +682,12 @@ def capture_report(observer, case, exported):
 def record_capture_failure(scratch, evidence_name, observer, stopped, primary, ledger, local):
     turns = observer.turns if observer is not None else None
     publication_uncertain = ledger.publication_uncertain or (turns is not None and turns.settlement_uncertain)
-    retain = (not stopped or publication_uncertain or scratch.evidence_commit is not None or not scratch.still_named())
+    date_retired = turns is not None and turns.capture_date.retired
+    retain = (date_retired or not stopped or publication_uncertain
+              or scratch.evidence_commit is not None or not scratch.still_named())
     if retain:
         scratch.revoke()
-    if scratch.evidence_commit is None:
+    if scratch.evidence_commit is None and not date_retired:
         try:
             save_failed_capture(scratch, evidence_name, observer, not retain and turns is not None, primary, ledger)
         except BaseException as evidence_error:
@@ -664,12 +709,13 @@ def record_capture_failure(scratch, evidence_name, observer, stopped, primary, l
     return retain
 
 
-def capture(command, evidence_path, case):
+def capture(command, evidence_path, case, *, date_clock=None):
+    capture_date = CaptureDate(date_clock)
     with make_exposure_scratch(evidence_path.parent) as scratch:
-        capture_in_scope(command, evidence_path.name, case, scratch)
+        capture_in_scope(command, evidence_path.name, case, scratch, capture_date=capture_date)
 
 
-def capture_in_scope(command, evidence_name, case, scratch):
+def capture_in_scope(command, evidence_name, case, scratch, *, capture_date):
     ledger = PinnedLedger("synthetic-exposure.sqlite", scratch)
     local_root = None
     local_identity = None
@@ -703,9 +749,10 @@ def capture_in_scope(command, evidence_name, case, scratch):
                 terminal_stopped = True
 
         try:
-            observer = Observer(case, bind_and_activate=False)
+            observer = Observer(case, bind_and_activate=False, capture_date=capture_date)
             with preserving_cleanup(stop_observer, "observer shutdown"):
-                observer.turns = FixtureTurns(scratch.root / ledger.name, AUTHORITY, ledger=ledger)
+                observer.turns = FixtureTurns(scratch.root / ledger.name, AUTHORITY, ledger=ledger,
+                                              capture_date=capture_date)
                 observer.server_bind()
                 observer.server_activate()
                 local_root = Path(tempfile.mkdtemp(prefix="oc-tools-"))
@@ -733,7 +780,7 @@ def capture_in_scope(command, evidence_name, case, scratch):
             scratch.verify()
             report = capture_report(observer, case, exported)
             write_verified_capture_evidence(scratch, ledger, evidence_name,
-                                            {"requests": observer.requests, "report": report})
+                                            {"requests": observer.requests, "report": report}, turns=observer.turns)
             scratch.discard(ledger, require_published=True)
         except BaseException as primary:
             retain = record_capture_failure(scratch, evidence_name, observer, observer_stopped and terminal_stopped,

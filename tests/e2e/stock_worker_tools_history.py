@@ -1,6 +1,7 @@
 """Exact request grammar for the pinned stock tool-loop capture."""
 
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import re
@@ -19,6 +20,10 @@ MAX_WIRE = 2 * MAX_INPUT
 # From the pinned binary's ordinary request in the empty fixture workspace.
 _CHAT_INSTRUCTIONS = "ee1deb1f04992697a1a09fde5d559e9c714c1ea55ecaeba3d5081857bbde0bcd"
 _TITLE_INSTRUCTIONS = "a8382db91f60f816e5a7c3057edc771476ae817e2bd53273577e4bf4ab3add02"
+_DATE_PREFIX = b"Today's date: "
+_REFERENCE_DATE_LINE = _DATE_PREFIX + b"Sat Nov 28 2026"
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _TOOL_DEFINITIONS = {
     "glob": "f9f143749d1dd079b8ea60b647d56247c0f61a975cd6987d3c66539e270126c1",
     "grep": "f8f58a66e6cbbe26f5ec4ee606a96125d6534d533167740a771ce25df851edbd",
@@ -42,6 +47,48 @@ _SESSION = re.compile(r"ses_[a-zA-Z0-9]{1,64}\Z")
 _CALL = re.compile(r"[a-zA-Z0-9_-]{1,128}\Z")
 _LOCAL_CALL = re.compile(r"fc_local_[1-9][0-9]*\Z")
 _LOCAL_MESSAGE = re.compile(r"msg_local_[1-9][0-9]*\Z")
+
+
+def controller_utc_day():
+    return datetime.now(timezone.utc).date()
+
+
+class CaptureDate:
+    """Bind the controller's UTC day before creating any run authority."""
+
+    def __init__(self, clock=None):
+        self.clock_mode = "real" if clock is None else "injected"
+        self._clock = controller_utc_day if clock is None else clock
+        self.day = self._read()
+        line = f"{_WEEKDAYS[self.day.weekday()]} {_MONTHS[self.day.month - 1]} {self.day.day:02d} {self.day.year:04d}"
+        self.line = _DATE_PREFIX + line.encode("ascii")
+        self.retired = False
+
+    def _read(self):
+        try:
+            day = self._clock()
+        except Exception:
+            raise FixtureMismatch("Unable to read the stock fixture UTC day") from None
+        require(type(day) is date, "Unable to read the stock fixture UTC day")
+        return day
+
+    def require_current(self):
+        # The caller holds the turn fence, including for the final report link.
+        require(not self.retired, "Stock fixture UTC day already retired")
+        try:
+            require(self._read() == self.day, "Stock fixture UTC day changed")
+        except FixtureMismatch:
+            self.retired = True
+            raise
+
+
+def _chat_instructions_match(instructions, date_line):
+    lines = instructions.split(b"\n")
+    found = [index for index, line in enumerate(lines) if line.startswith(_DATE_PREFIX)]
+    if len(found) != 1 or lines[found[0]] != date_line:
+        return False
+    lines[found[0]] = _REFERENCE_DATE_LINE
+    return hashlib.sha256(b"\n".join(lines)).hexdigest() == _CHAT_INSTRUCTIONS
 
 
 def canonical(value):
@@ -158,28 +205,28 @@ def stock_history(items):
     return TurnInput(tuple(closed), user, tuple(pairs))
 
 
-def classify(body):
+def classify(body, *, date_line):
     """Admit only the measured title and ordinary stock envelopes."""
     require(type(body) is dict and _COMMON <= body.keys()
             and body["model"] == MODEL and body["stream"] is True and body["store"] is False
             and body["include"] == ["reasoning.encrypted_content"]
             and type(body["prompt_cache_key"]) is str and _SESSION.fullmatch(body["prompt_cache_key"]),
             "Unmeasured stock envelope")
-    instructions = body["instructions"]
-    require(type(instructions) is str and len(instructions) <= MAX_INPUT, "Unmeasured stock instructions")
+    text = body["instructions"]
+    require(type(text) is str and len(text) <= MAX_INPUT, "Unmeasured stock instructions")
     try:
-        instructions_hash = hashlib.sha256(instructions.encode("utf-8")).hexdigest()
+        instructions = text.encode("utf-8")
     except UnicodeError:
         raise FixtureMismatch("Unmeasured stock instructions") from None
     items = body["input"]
     require(type(items) is list and 0 < len(items) <= 2 * MAX_BATCH * MAX_CONTINUATIONS * MAX_TURNS + 3
             and all(type(item) is dict for item in items), "Unmeasured stock input")
-    if body.keys() == _COMMON and instructions_hash == _TITLE_INSTRUCTIONS:
+    if body.keys() == _COMMON and hashlib.sha256(instructions).hexdigest() == _TITLE_INSTRUCTIONS:
         require(len(items) == 1 and message_text(items[0]) == TITLE_PROMPT, "Unmeasured stock title")
         return None
 
     require(body.keys() == _COMMON | {"tools", "max_output_tokens"}
-            and instructions_hash == _CHAT_INSTRUCTIONS and type(body["max_output_tokens"]) is int
+            and _chat_instructions_match(instructions, date_line) and type(body["max_output_tokens"]) is int
             and body["max_output_tokens"] == 16_384, "Unmeasured stock inference envelope")
     tools = body["tools"]
     require(type(tools) is list and len(tools) == len(_TOOL_DEFINITIONS)
