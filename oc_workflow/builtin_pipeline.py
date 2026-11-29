@@ -1306,7 +1306,43 @@ def _validate_stage_step_slugs(run_id: str, lane_key: str, step_id: str) -> None
         )
 
 
-def _read_verified_step_input_file(dir_fd: int, filename: str, *, uid: int) -> bytes:
+_FileStatTuple = tuple[int, int, int, int, int, int, int, int]
+_GATE_ROW_HASH_COLS: tuple[str, ...] = (
+    "workflow_run_id",
+    "lane_key",
+    "step_id",
+    "source_kind",
+    "kind",
+    "lane_paused",
+    "awakeable_ref",
+    "status",
+    "item_revision",
+    "resolution_decision",
+    "resolution_note",
+    "expected_artifact_digest",
+    "expected_commit_sha",
+    "expected_tree_oid",
+    "expected_base_commit_sha",
+    "expected_repo_id",
+)
+
+
+def _file_stat_tuple(st: os.stat_result) -> _FileStatTuple:
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_mode,
+        st.st_nlink,
+        st.st_uid,
+    )
+
+
+def _read_verified_step_input_file(
+    dir_fd: int, filename: str, *, uid: int
+) -> tuple[bytes, _FileStatTuple]:
     fd = -1
     try:
         fd = os.open(filename, _ASSET_OPEN_FLAGS, dir_fd=dir_fd)
@@ -1317,7 +1353,7 @@ def _read_verified_step_input_file(dir_fd: int, filename: str, *, uid: int) -> b
                 _ERR_STEP_INPUT_REUSE_MISMATCH,
                 f"Existing {filename} has invalid type, nlink, owner, or mode {oct(mode)}",
             )
-        return read_exact_bounded(fd, _MAX_STEP_INPUT_FILE_BYTES)
+        return read_exact_bounded(fd, _MAX_STEP_INPUT_FILE_BYTES), _file_stat_tuple(st)
     except MaterializationError:
         raise
     except (OSError, WorkspaceProbeError) as exc:
@@ -1422,10 +1458,6 @@ def _dir_stat_tuple(st: os.stat_result) -> DirStatTuple:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
 
 
-def _file_stat_tuple(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-
-
 def _list_dir_entries_fresh(dir_fd: int) -> frozenset[str]:
     """Re-open '.' relative to dir_fd (same dev/ino) before listdir for Btrfs freshness."""
     orig_st = os.fstat(dir_fd)
@@ -1449,7 +1481,7 @@ def _verify_open_step_input_dir_fd(
     uid: int,
     expected_brief_bytes: bytes,
     expected_feedback_bytes: bytes | None,
-) -> tuple[bytes, bytes | None, dict[str, tuple[int, int, int, int, int]]]:
+) -> tuple[bytes, bytes | None, dict[str, _FileStatTuple]]:
     entries = _list_dir_entries_fresh(existing_fd)
     expected_entries = (
         frozenset({_TASK_BRIEF_FILENAME, _FEEDBACK_FILENAME})
@@ -1461,7 +1493,7 @@ def _verify_open_step_input_dir_fd(
             _ERR_STEP_INPUT_REUSE_MISMATCH,
             f"Existing step input dir {step_id!r} file set mismatch",
         )
-    existing_brief_bytes = _read_verified_step_input_file(
+    existing_brief_bytes, brief_stat = _read_verified_step_input_file(
         existing_fd, _TASK_BRIEF_FILENAME, uid=uid
     )
     _assert_logical_payload_match(
@@ -1470,14 +1502,10 @@ def _verify_open_step_input_dir_fd(
         nonce_pairs=_BRIEF_NONCE_PAIRS,
         label=_TASK_BRIEF_FILENAME,
     )
-    file_stats: dict[str, tuple[int, int, int, int, int]] = {
-        _TASK_BRIEF_FILENAME: _file_stat_tuple(
-            os.stat(_TASK_BRIEF_FILENAME, dir_fd=existing_fd, follow_symlinks=False)
-        )
-    }
+    file_stats: dict[str, _FileStatTuple] = {_TASK_BRIEF_FILENAME: brief_stat}
     existing_feedback_bytes: bytes | None = None
     if expected_feedback_bytes is not None:
-        existing_feedback_bytes = _read_verified_step_input_file(
+        existing_feedback_bytes, feedback_stat = _read_verified_step_input_file(
             existing_fd, _FEEDBACK_FILENAME, uid=uid
         )
         _assert_logical_payload_match(
@@ -1486,9 +1514,7 @@ def _verify_open_step_input_dir_fd(
             nonce_pairs=_FEEDBACK_NONCE_PAIRS,
             label=_FEEDBACK_FILENAME,
         )
-        file_stats[_FEEDBACK_FILENAME] = _file_stat_tuple(
-            os.stat(_FEEDBACK_FILENAME, dir_fd=existing_fd, follow_symlinks=False)
-        )
+        file_stats[_FEEDBACK_FILENAME] = feedback_stat
     return existing_brief_bytes, existing_feedback_bytes, file_stats
 
 
@@ -1661,6 +1687,29 @@ def stage_step_inputs(
 
 
 @dataclass(frozen=True, slots=True)
+class _InTxHandoffRef:
+    """Exact-PK references and raw-payload digests rechecked O(1) inside write_tx."""
+
+    run_spec_digest: str
+    started_by_role: str
+    run_parameters_json_sha256: str
+    step_order: int
+    prev_step_id: str | None = None
+    prev_step_kind: str | None = None
+    prev_step_status: str | None = None
+    prev_step_outcome_code: str | None = None
+    prev_step_output_digest: str | None = None
+    gate_item_id: str | None = None
+    gate_row_sha256: str | None = None
+    gate_audit_log_id: int | None = None
+    gate_audit_entry_hash: str | None = None
+    gate_audit_detail_sha256: str | None = None
+    verify_event_seq: int | None = None
+    verify_event_entry_hash: str | None = None
+    verify_event_payload_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _SuccessorHandoffSnapshot:
     step_order: int
     started_by_role: Role
@@ -1669,7 +1718,7 @@ class _SuccessorHandoffSnapshot:
     gate_handoff_pins: GateHandoffPins | None
     gate_anomaly_handoff: GateAnomalyHandoff | None
     verify_failure_handoff: VerifyFailureHandoff | None
-    handoff_fingerprint: str
+    in_tx_ref: _InTxHandoffRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -1682,11 +1731,20 @@ class StepInputVerificationStamp:
     lane_fd: int
     step_fd: int
     dir_stat: DirStatTuple
-    file_stats: Mapping[str, tuple[int, int, int, int, int]]
+    file_stats: Mapping[str, _FileStatTuple]
     spool_relpath: str
     task_brief_sha256: str
     feedback_sha256: str | None
-    handoff_fingerprint: str
+    in_tx_ref: _InTxHandoffRef
+
+
+def _hash_gate_row(row: Mapping[str, Any]) -> str:
+    doc = {col: row[col] for col in _GATE_ROW_HASH_COLS}
+    return hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode(_UTF8)).hexdigest()
 
 
 def close_step_input_stamp(stamp: StepInputVerificationStamp | None) -> None:
@@ -1782,7 +1840,7 @@ def _load_verified_gate_receipt_in_conn(
     expected_receipt_digest: str,
     gate_row: Mapping[str, Any],
     feedback_note: str | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int, str, str]:
     item_id = str(gate_row["item_id"])
     awakeable_ref = str(gate_row["awakeable_ref"])
     expected_note_digest = (
@@ -1790,7 +1848,7 @@ def _load_verified_gate_receipt_in_conn(
     )
     audit_rows = conn.execute(
         """
-        SELECT detail_json
+        SELECT id, entry_hash, detail_json
           FROM audit_log
          WHERE action = 'HumanDecisionReceipt'
            AND target = ?
@@ -1801,7 +1859,8 @@ def _load_verified_gate_receipt_in_conn(
         (f"inbox_item:{item_id}", _DECISION_REQUEST_CHANGES),
     ).fetchall()
     for row in audit_rows:
-        detail = _parse_audit_detail_dict(row["detail_json"])
+        raw_detail_json = str(row["detail_json"])
+        detail = _parse_audit_detail_dict(raw_detail_json)
         if detail is None or not _safe_str_equal(
             detail.get(_KEY_RECEIPT_DIGEST), expected_receipt_digest
         ):
@@ -1817,7 +1876,12 @@ def _load_verified_gate_receipt_in_conn(
             awakeable_ref=awakeable_ref,
             expected_note_digest=expected_note_digest,
         )
-        return detail
+        return (
+            detail,
+            int(row["id"]),
+            str(row["entry_hash"]),
+            _sha256_text(raw_detail_json),
+        )
     raise WorkflowStoreError(
         _ERR_GATE_RECEIPT_INVALID,
         f"Committed HumanDecisionReceipt not found for gate step {prev_step_id!r}",
@@ -1909,6 +1973,26 @@ def _extract_anomaly_handoff_from_receipt(
     return handoff
 
 
+@dataclass(frozen=True, slots=True)
+class _PriorGateLoaded:
+    feedback_note: str | None
+    gate_pins: GateHandoffPins | None
+    gate_anomaly: GateAnomalyHandoff | None
+    gate_item_id: str
+    gate_row_sha256: str
+    audit_log_id: int
+    audit_entry_hash: str
+    audit_detail_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PriorVerifyLoaded:
+    handoff: VerifyFailureHandoff
+    event_seq: int
+    event_entry_hash: str
+    event_payload_sha256: str
+
+
 def _load_prior_gate_handoff_in_conn(
     conn: sqlite3.Connection,
     *,
@@ -1917,7 +2001,7 @@ def _load_prior_gate_handoff_in_conn(
     prev_step: Mapping[str, Any],
     run_spec_digest: str,
     params: Mapping[str, str],
-) -> tuple[str | None, GateHandoffPins | None, GateAnomalyHandoff | None]:
+) -> _PriorGateLoaded:
     prev_step_id = str(prev_step["step_id"])
     raw_receipt_digest = prev_step[_KEY_OUTPUT_DIGEST]
     if type(raw_receipt_digest) is not str:
@@ -1932,7 +2016,15 @@ def _load_prior_gate_handoff_in_conn(
     gate_row = conn.execute(
         """
         SELECT item_id,
+               workflow_run_id,
+               lane_key,
+               step_id,
+               source_kind,
+               kind,
+               lane_paused,
                awakeable_ref,
+               status,
+               item_revision,
                resolution_decision,
                resolution_note,
                expected_artifact_digest,
@@ -1961,15 +2053,17 @@ def _load_prior_gate_handoff_in_conn(
             f"Completed gate_request_changes step {prev_step_id!r} has no resolved inbox row",
         )
     feedback_note = _extract_gate_note(gate_row)
-    detail = _load_verified_gate_receipt_in_conn(
-        conn,
-        run_id=run_id,
-        lane_key=lane_key,
-        prev_step_id=prev_step_id,
-        run_spec_digest=run_spec_digest,
-        expected_receipt_digest=raw_receipt_digest,
-        gate_row=gate_row,
-        feedback_note=feedback_note,
+    detail, audit_log_id, audit_entry_hash, audit_detail_sha256 = (
+        _load_verified_gate_receipt_in_conn(
+            conn,
+            run_id=run_id,
+            lane_key=lane_key,
+            prev_step_id=prev_step_id,
+            run_spec_digest=run_spec_digest,
+            expected_receipt_digest=raw_receipt_digest,
+            gate_row=gate_row,
+            feedback_note=feedback_note,
+        )
     )
     pin_anomaly = detail.get(_KEY_PIN_ANOMALY_RECOVERY)
     if type(pin_anomaly) is not bool:
@@ -1977,23 +2071,28 @@ def _load_prior_gate_handoff_in_conn(
             _ERR_GATE_RECEIPT_INVALID,
             "Committed HumanDecisionReceipt missing strict bool pin_anomaly_recovery",
         )
+    gate_pins: GateHandoffPins | None = None
+    gate_anomaly: GateAnomalyHandoff | None = None
     if pin_anomaly:
-        return (
-            feedback_note,
-            None,
-            _extract_anomaly_handoff_from_receipt(
-                detail=detail, receipt_digest=raw_receipt_digest
-            ),
+        gate_anomaly = _extract_anomaly_handoff_from_receipt(
+            detail=detail, receipt_digest=raw_receipt_digest
         )
-    return (
-        feedback_note,
-        _extract_normal_gate_pins_from_receipt(
+    else:
+        gate_pins = _extract_normal_gate_pins_from_receipt(
             detail=detail,
             gate_row=gate_row,
             params=params,
             receipt_digest=raw_receipt_digest,
-        ),
-        None,
+        )
+    return _PriorGateLoaded(
+        feedback_note=feedback_note,
+        gate_pins=gate_pins,
+        gate_anomaly=gate_anomaly,
+        gate_item_id=str(gate_row["item_id"]),
+        gate_row_sha256=_hash_gate_row(gate_row),
+        audit_log_id=audit_log_id,
+        audit_entry_hash=audit_entry_hash,
+        audit_detail_sha256=audit_detail_sha256,
     )
 
 
@@ -2004,7 +2103,7 @@ def _load_prior_verify_failure_in_conn(
     lane_key: str,
     prev_step: Mapping[str, Any],
     expected_base_commit_sha: str,
-) -> VerifyFailureHandoff:
+) -> _PriorVerifyLoaded:
     prev_step_id = str(prev_step["step_id"])
     expected_digest = prev_step[_KEY_OUTPUT_DIGEST]
     if type(expected_digest) is not str:
@@ -2018,7 +2117,7 @@ def _load_prior_verify_failure_in_conn(
         raise WorkflowStoreError(_ERR_MISSING_PRIOR_VERIFY, exc.detail) from exc
     ev_row = conn.execute(
         """
-        SELECT payload_json
+        SELECT seq, entry_hash, payload_json
           FROM workflow_event_log
          WHERE run_id = ?
            AND lane_key = ?
@@ -2034,8 +2133,9 @@ def _load_prior_verify_failure_in_conn(
             _ERR_MISSING_PRIOR_VERIFY,
             f"Missing step_completed journal entry for verify step {prev_step_id!r}",
         )
+    raw_payload_json = str(ev_row["payload_json"])
     try:
-        payload = json.loads(str(ev_row["payload_json"]), parse_constant=_reject_json_constant)
+        payload = json.loads(raw_payload_json, parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise WorkflowStoreError(
             _ERR_MISSING_PRIOR_VERIFY, "Invalid JSON in verify step_completed event"
@@ -2089,70 +2189,12 @@ def _load_prior_verify_failure_in_conn(
         output_excerpt=reconstructed.output_excerpt,
     )
     _validate_verify_failure_handoff(handoff)
-    return handoff
-
-
-def _compute_handoff_fingerprint(
-    *,
-    run_id: str,
-    lane_key: str,
-    step_id: str,
-    step_order: int,
-    started_by_role: Role,
-    run_parameters: Mapping[str, str],
-    feedback_note: str | None,
-    gate_handoff_pins: GateHandoffPins | None,
-    gate_anomaly_handoff: GateAnomalyHandoff | None,
-    verify_failure_handoff: VerifyFailureHandoff | None,
-) -> str:
-    doc: dict[str, Any] = {
-        "feedback_note": feedback_note,
-        "gate_anomaly_handoff": (
-            {
-                "observed_pins": dict(gate_anomaly_handoff.observed_pins),
-                "source_gate_item_id": gate_anomaly_handoff.source_gate_item_id,
-                "source_receipt_digest": gate_anomaly_handoff.source_receipt_digest,
-                "source_resolution_decision": gate_anomaly_handoff.source_resolution_decision,
-            }
-            if gate_anomaly_handoff is not None
-            else None
-        ),
-        "gate_handoff_pins": (
-            {
-                "source_artifact_digest": gate_handoff_pins.source_artifact_digest,
-                "source_base_commit_sha": gate_handoff_pins.source_base_commit_sha,
-                "source_commit_sha": gate_handoff_pins.source_commit_sha,
-                "source_gate_item_id": gate_handoff_pins.source_gate_item_id,
-                "source_receipt_digest": gate_handoff_pins.source_receipt_digest,
-                "source_repo_id": gate_handoff_pins.source_repo_id,
-                "source_resolution_decision": gate_handoff_pins.source_resolution_decision,
-                "source_tree_oid": gate_handoff_pins.source_tree_oid,
-            }
-            if gate_handoff_pins is not None
-            else None
-        ),
-        "lane_key": lane_key,
-        "run_id": run_id,
-        "run_parameters": dict(run_parameters),
-        "started_by_role": started_by_role.value,
-        "step_id": step_id,
-        "step_order": step_order,
-        "verify_failure_handoff": (
-            {
-                "output_excerpt": verify_failure_handoff.output_excerpt,
-                "source_base_commit_sha": verify_failure_handoff.source_base_commit_sha,
-                "source_candidate_commit_sha": verify_failure_handoff.source_candidate_commit_sha,
-                "source_candidate_tree_oid": verify_failure_handoff.source_candidate_tree_oid,
-                "source_verify_exit_code": verify_failure_handoff.source_verify_exit_code,
-                "source_verify_output_digest": verify_failure_handoff.source_verify_output_digest,
-                "source_verify_passed": verify_failure_handoff.source_verify_passed,
-                "source_verify_step_id": verify_failure_handoff.source_verify_step_id,
-            }
-            if verify_failure_handoff is not None
-            else None
-        ),
-    }
-    return hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
+    return _PriorVerifyLoaded(
+        handoff=handoff,
+        event_seq=int(ev_row["seq"]),
+        event_entry_hash=str(ev_row["entry_hash"]),
+        event_payload_sha256=_sha256_text(raw_payload_json),
+    )
 
 
 def _load_predecessor_handoff_in_conn(
@@ -2165,13 +2207,12 @@ def _load_predecessor_handoff_in_conn(
     run_spec_digest: str,
     params: Mapping[str, str],
 ) -> tuple[
-    str | None,
-    GateHandoffPins | None,
-    GateAnomalyHandoff | None,
-    VerifyFailureHandoff | None,
+    Mapping[str, Any] | None,
+    _PriorGateLoaded | None,
+    _PriorVerifyLoaded | None,
 ]:
     if step_order <= 1:
-        return None, None, None, None
+        return None, None, None
     prev_step = conn.execute(
         """
         SELECT step_id, step_kind, status, outcome_code, output_digest
@@ -2191,7 +2232,7 @@ def _load_predecessor_handoff_in_conn(
         prev_step[_KEY_OUTCOME_CODE],
     )
     if prev_triple == ("await_human_gate", "completed", "gate_request_changes"):
-        feedback_note, gate_pins, gate_anomaly = _load_prior_gate_handoff_in_conn(
+        gate_loaded = _load_prior_gate_handoff_in_conn(
             conn,
             run_id=run_id,
             lane_key=lane_key,
@@ -2199,17 +2240,66 @@ def _load_predecessor_handoff_in_conn(
             run_spec_digest=run_spec_digest,
             params=params,
         )
-        return feedback_note, gate_pins, gate_anomaly, None
+        return prev_step, gate_loaded, None
     if prev_triple == ("execute", "completed", _OUTCOME_VERIFY_FAILED):
-        verify_handoff = _load_prior_verify_failure_in_conn(
+        verify_loaded = _load_prior_verify_failure_in_conn(
             conn,
             run_id=run_id,
             lane_key=lane_key,
             prev_step=prev_step,
             expected_base_commit_sha=params[_KEY_BASE_COMMIT_SHA],
         )
-        return None, None, None, verify_handoff
-    return None, None, None, None
+        return prev_step, None, verify_loaded
+    return prev_step, None, None
+
+
+def _build_in_tx_handoff_ref(
+    *,
+    run_spec_digest: str,
+    started_by_role: Role,
+    run_parameters_json: str,
+    step_order: int,
+    prev_step: Mapping[str, Any] | None,
+    gate_loaded: _PriorGateLoaded | None,
+    verify_loaded: _PriorVerifyLoaded | None,
+) -> _InTxHandoffRef:
+    fields: dict[str, Any] = {
+        "run_spec_digest": run_spec_digest,
+        "started_by_role": started_by_role.value,
+        "run_parameters_json_sha256": _sha256_text(run_parameters_json),
+        "step_order": step_order,
+    }
+    if prev_step is not None:
+        raw_outcome = prev_step[_KEY_OUTCOME_CODE]
+        raw_digest = prev_step[_KEY_OUTPUT_DIGEST]
+        fields.update(
+            {
+                "prev_step_id": str(prev_step["step_id"]),
+                "prev_step_kind": str(prev_step["step_kind"]),
+                "prev_step_status": str(prev_step[_KEY_STATUS]),
+                "prev_step_outcome_code": str(raw_outcome) if raw_outcome is not None else None,
+                "prev_step_output_digest": str(raw_digest) if raw_digest is not None else None,
+            }
+        )
+    if gate_loaded is not None:
+        fields.update(
+            {
+                "gate_item_id": gate_loaded.gate_item_id,
+                "gate_row_sha256": gate_loaded.gate_row_sha256,
+                "gate_audit_log_id": gate_loaded.audit_log_id,
+                "gate_audit_entry_hash": gate_loaded.audit_entry_hash,
+                "gate_audit_detail_sha256": gate_loaded.audit_detail_sha256,
+            }
+        )
+    if verify_loaded is not None:
+        fields.update(
+            {
+                "verify_event_seq": verify_loaded.event_seq,
+                "verify_event_entry_hash": verify_loaded.event_entry_hash,
+                "verify_event_payload_sha256": verify_loaded.event_payload_sha256,
+            }
+        )
+    return _InTxHandoffRef(**fields)
 
 
 def _load_successor_handoff_in_conn(
@@ -2255,10 +2345,9 @@ def _load_successor_handoff_in_conn(
             f"Step {successor_step_id!r} ({step_row['step_kind']}/{step_row[_KEY_STATUS]}) is not stageable",
         )
     started_by_role = _parse_store_started_by_role(run_row["started_by_role"])
+    raw_params_json = str(run_row["run_parameters_json"])
     try:
-        parsed_params = json.loads(
-            str(run_row["run_parameters_json"]), parse_constant=_reject_json_constant
-        )
+        parsed_params = json.loads(raw_params_json, parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise WorkflowStoreError(
             "RUN_PARAMETERS_JSON_INVALID", f"Invalid run_parameters_json for {run_id!r}"
@@ -2270,38 +2359,34 @@ def _load_successor_handoff_in_conn(
     params = validate_run_parameters_wave1(parsed_params)
 
     step_order = int(step_row["step_order"])
-    feedback_note, gate_handoff_pins, gate_anomaly_handoff, verify_failure_handoff = (
-        _load_predecessor_handoff_in_conn(
-            conn,
-            run_id=run_id,
-            lane_key=lane_key,
-            successor_step_id=successor_step_id,
-            step_order=step_order,
-            run_spec_digest=str(run_row["spec_digest"]),
-            params=params,
-        )
-    )
-    fingerprint = _compute_handoff_fingerprint(
+    run_spec_digest = str(run_row["spec_digest"])
+    prev_step, gate_loaded, verify_loaded = _load_predecessor_handoff_in_conn(
+        conn,
         run_id=run_id,
         lane_key=lane_key,
-        step_id=successor_step_id,
+        successor_step_id=successor_step_id,
         step_order=step_order,
+        run_spec_digest=run_spec_digest,
+        params=params,
+    )
+    in_tx_ref = _build_in_tx_handoff_ref(
+        run_spec_digest=run_spec_digest,
         started_by_role=started_by_role,
-        run_parameters=params,
-        feedback_note=feedback_note,
-        gate_handoff_pins=gate_handoff_pins,
-        gate_anomaly_handoff=gate_anomaly_handoff,
-        verify_failure_handoff=verify_failure_handoff,
+        run_parameters_json=raw_params_json,
+        step_order=step_order,
+        prev_step=prev_step,
+        gate_loaded=gate_loaded,
+        verify_loaded=verify_loaded,
     )
     return _SuccessorHandoffSnapshot(
         step_order=step_order,
         started_by_role=started_by_role,
         run_parameters=params,
-        feedback_note=feedback_note,
-        gate_handoff_pins=gate_handoff_pins,
-        gate_anomaly_handoff=gate_anomaly_handoff,
-        verify_failure_handoff=verify_failure_handoff,
-        handoff_fingerprint=fingerprint,
+        feedback_note=gate_loaded.feedback_note if gate_loaded is not None else None,
+        gate_handoff_pins=gate_loaded.gate_pins if gate_loaded is not None else None,
+        gate_anomaly_handoff=gate_loaded.gate_anomaly if gate_loaded is not None else None,
+        verify_failure_handoff=verify_loaded.handoff if verify_loaded is not None else None,
+        in_tx_ref=in_tx_ref,
     )
 
 
@@ -2551,11 +2636,189 @@ def precheck_step_inputs_for_dispatch(
                 if actual_feedback is not None
                 else None
             ),
-            handoff_fingerprint=snapshot.handoff_fingerprint,
+            in_tx_ref=snapshot.in_tx_ref,
         )
     except Exception:
         _close_fds((step_fd, lane_fd))
         raise
+
+
+def _optional_str_equal(actual: object, expected: str | None) -> bool:
+    if expected is None:
+        return actual is None
+    return _safe_str_equal(actual, expected)
+
+
+def _verify_run_and_steps_ref_in_tx(
+    conn: sqlite3.Connection,
+    stamp: StepInputVerificationStamp,
+) -> None:
+    ref = stamp.in_tx_ref
+    run_row = conn.execute(
+        """
+        SELECT status, started_by_role, spec_digest, run_parameters_json
+          FROM workflow_runs
+         WHERE run_id = ?
+        """,
+        (stamp.run_id,),
+    ).fetchone()
+    if (
+        run_row is None
+        or str(run_row[_KEY_STATUS]) != "running"
+        or not _safe_str_equal(run_row["started_by_role"], ref.started_by_role)
+        or not _safe_str_equal(run_row["spec_digest"], ref.run_spec_digest)
+        or not _safe_str_equal(
+            _sha256_text(str(run_row["run_parameters_json"])),
+            ref.run_parameters_json_sha256,
+        )
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed workflow_runs state changed between precheck and lease transaction",
+        )
+    step_row = conn.execute(
+        """
+        SELECT lane_key, step_order, step_kind, status
+          FROM workflow_steps
+         WHERE run_id = ? AND step_id = ?
+        """,
+        (stamp.run_id, stamp.step_id),
+    ).fetchone()
+    if (
+        step_row is None
+        or str(step_row["lane_key"]) != stamp.lane_key
+        or int(step_row["step_order"]) != ref.step_order
+        or str(step_row["step_kind"]) != "execute"
+        or str(step_row[_KEY_STATUS]) not in ("pending", "leased")
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed successor step state changed between precheck and lease transaction",
+        )
+    if ref.prev_step_id is None:
+        return
+    prev_row = conn.execute(
+        """
+        SELECT lane_key, step_order, step_kind, status, outcome_code, output_digest
+          FROM workflow_steps
+         WHERE run_id = ? AND step_id = ?
+        """,
+        (stamp.run_id, ref.prev_step_id),
+    ).fetchone()
+    if (
+        prev_row is None
+        or str(prev_row["lane_key"]) != stamp.lane_key
+        or int(prev_row["step_order"]) != ref.step_order - 1
+        or not _optional_str_equal(prev_row["step_kind"], ref.prev_step_kind)
+        or not _optional_str_equal(prev_row[_KEY_STATUS], ref.prev_step_status)
+        or not _optional_str_equal(prev_row[_KEY_OUTCOME_CODE], ref.prev_step_outcome_code)
+        or not _optional_str_equal(prev_row[_KEY_OUTPUT_DIGEST], ref.prev_step_output_digest)
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed predecessor step changed between precheck and lease transaction",
+        )
+
+
+def _verify_gate_ref_in_tx(
+    conn: sqlite3.Connection,
+    stamp: StepInputVerificationStamp,
+) -> None:
+    ref = stamp.in_tx_ref
+    if ref.gate_item_id is None:
+        return
+    gate_row = conn.execute(
+        """
+        SELECT workflow_run_id,
+               lane_key,
+               step_id,
+               source_kind,
+               kind,
+               lane_paused,
+               awakeable_ref,
+               status,
+               item_revision,
+               resolution_decision,
+               resolution_note,
+               expected_artifact_digest,
+               expected_commit_sha,
+               expected_tree_oid,
+               expected_base_commit_sha,
+               expected_repo_id
+          FROM human_inbox_items
+         WHERE item_id = ?
+        """,
+        (ref.gate_item_id,),
+    ).fetchone()
+    if (
+        gate_row is None
+        or ref.gate_row_sha256 is None
+        or not _safe_str_equal(_hash_gate_row(gate_row), ref.gate_row_sha256)
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed human_inbox_items row changed between precheck and lease transaction",
+        )
+    audit_row = conn.execute(
+        """
+        SELECT id, action, target, outcome, entry_hash, detail_json
+          FROM audit_log
+         WHERE id = ?
+        """,
+        (ref.gate_audit_log_id,),
+    ).fetchone()
+    if (
+        audit_row is None
+        or ref.gate_audit_entry_hash is None
+        or ref.gate_audit_detail_sha256 is None
+        or str(audit_row["action"]) != "HumanDecisionReceipt"
+        or str(audit_row["target"]) != f"inbox_item:{ref.gate_item_id}"
+        or str(audit_row["outcome"]) != _DECISION_REQUEST_CHANGES
+        or not _safe_str_equal(audit_row["entry_hash"], ref.gate_audit_entry_hash)
+        or not _safe_str_equal(
+            _sha256_text(str(audit_row["detail_json"])),
+            ref.gate_audit_detail_sha256,
+        )
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed HumanDecisionReceipt changed between precheck and lease transaction",
+        )
+
+
+def _verify_verify_event_ref_in_tx(
+    conn: sqlite3.Connection,
+    stamp: StepInputVerificationStamp,
+) -> None:
+    ref = stamp.in_tx_ref
+    if ref.verify_event_seq is None:
+        return
+    ev_row = conn.execute(
+        """
+        SELECT seq, event_type, run_id, lane_key, step_id, entry_hash, payload_json
+          FROM workflow_event_log
+         WHERE seq = ?
+        """,
+        (ref.verify_event_seq,),
+    ).fetchone()
+    if (
+        ev_row is None
+        or ref.verify_event_entry_hash is None
+        or ref.verify_event_payload_sha256 is None
+        or str(ev_row["event_type"]) != "step_completed"
+        or str(ev_row["run_id"]) != stamp.run_id
+        or str(ev_row["lane_key"]) != stamp.lane_key
+        or not _optional_str_equal(ev_row["step_id"], ref.prev_step_id)
+        or not _safe_str_equal(ev_row["entry_hash"], ref.verify_event_entry_hash)
+        or not _safe_str_equal(
+            _sha256_text(str(ev_row["payload_json"])),
+            ref.verify_event_payload_sha256,
+        )
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_CHANGED,
+            "Committed verify step_completed event changed between precheck and lease transaction",
+        )
 
 
 def verify_step_inputs_unchanged_in_tx(
@@ -2564,19 +2827,11 @@ def verify_step_inputs_unchanged_in_tx(
     *,
     expected_uid: int | None = None,
 ) -> None:
-    """O(1) TOCTOU verification inside schedule_next_step's write_tx."""
+    """O(1) exact-PK DB and filesystem TOCTOU verification inside schedule_next_step's write_tx."""
     uid = os.geteuid() if expected_uid is None else expected_uid
-    live_snapshot = _load_successor_handoff_in_conn(
-        conn,
-        run_id=stamp.run_id,
-        lane_key=stamp.lane_key,
-        successor_step_id=stamp.step_id,
-    )
-    if not _safe_str_equal(live_snapshot.handoff_fingerprint, stamp.handoff_fingerprint):
-        raise MaterializationError(
-            _ERR_STEP_INPUT_CHANGED,
-            "Committed step handoff state changed between precheck and lease transaction",
-        )
+    _verify_run_and_steps_ref_in_tx(conn, stamp)
+    _verify_gate_ref_in_tx(conn, stamp)
+    _verify_verify_event_ref_in_tx(conn, stamp)
     try:
         dir_st = os.fstat(stamp.step_fd)
         linked_st = os.stat(stamp.step_id, dir_fd=stamp.lane_fd, follow_symlinks=False)

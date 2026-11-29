@@ -36,11 +36,14 @@ from oc_workflow.builtin_pipeline import (
     WAVE1_SYNTHETIC_ROUTE_ID,
     Wave1SyntheticRouteDispatcher,
     build_wave1_synthetic_catalog,
+    close_step_input_stamp,
     compile_builtin_prd_delivery_pipeline,
     hash_broker_auth_token,
     load_builtin_workflow_asset_nofollow,
+    precheck_step_inputs_for_dispatch,
     stage_step_inputs,
     stage_successor_step_inputs_from_store,
+    verify_step_inputs_unchanged_in_tx,
     wrap_untrusted_data,
 )
 from oc_workflow.canonical import (
@@ -2535,6 +2538,344 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
                 successor_step_id=d_lane.step_id,
             )
         self.assertEqual(ctx_run.exception.code, "RUN_NOT_RUNNING")
+
+    def _assert_in_tx_queries_are_o1_exact_pk(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        expected_table_plan_substring: str,
+    ) -> list[str]:
+        stamp = precheck_step_inputs_for_dispatch(
+            self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            require_materialized=True,
+        )
+        self.assertIsNotNone(stamp)
+        assert stamp is not None
+        traced_sql: list[str] = []
+        plans: list[str] = []
+        try:
+            with self.store.write_tx() as conn:
+                conn.set_trace_callback(traced_sql.append)
+                try:
+                    with mock.patch(
+                        "oc_workflow.builtin_pipeline.json.loads",
+                        side_effect=AssertionError("json.loads forbidden inside write_tx"),
+                    ):
+                        verify_step_inputs_unchanged_in_tx(conn, stamp)
+                finally:
+                    conn.set_trace_callback(None)
+                for sql in traced_sql:
+                    if not sql.lstrip().upper().startswith("SELECT"):
+                        continue
+                    eqp_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+                    for row in eqp_rows:
+                        detail = str(row["detail"])
+                        plans.append(detail)
+                        self.assertNotIn("SCAN ", detail, f"Unbounded SCAN in write_tx: {sql}")
+                        self.assertNotIn(
+                            "idx_workflow_event_log_run_seq",
+                            detail,
+                            f"Range scan over run history in write_tx: {sql}",
+                        )
+        finally:
+            close_step_input_stamp(stamp)
+        self.assertTrue(
+            any(expected_table_plan_substring in p for p in plans),
+            f"Expected {expected_table_plan_substring!r} in plans: {plans}",
+        )
+        return plans
+
+    def test_r4_p2_in_tx_recheck_is_o1_exact_pk_with_unrelated_history_and_catches_mutations(
+        self,
+    ) -> None:
+        # 1. Advance through gate_request_changes to get a gate-backed successor
+        run_id, params = self._admit_pipeline_run("inst-r4-o1-pk")
+        d1 = self.engine.schedule_next_step(run_id=run_id)
+        assert d1 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_completed",
+        )
+        dv1 = self.engine.schedule_next_step(run_id=run_id)
+        assert dv1 is not None
+        tr_v1 = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=dv1.step_id,
+            lease_epoch=dv1.lease_epoch,
+            grant_generation=dv1.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr_v1.next_step_id is not None
+        item_id, _, _, resolved = self._post_and_resolve_inbox_gate(
+            run_id=run_id,
+            params=params,
+            gate_step_id=tr_v1.next_step_id,
+            action_id="request_changes",
+            note="Please tighten edge case",
+            commit_sha="5" * 40,
+            tree_oid="6" * 40,
+        )
+        assert resolved.transition.next_step_id is not None
+        gate_succ_step_id = resolved.transition.next_step_id
+
+        # Seed 2,000 unrelated audit_log rows and 2,000 unrelated workflow_event_log rows
+        # on the existing database (no schema migration!) after the old predecessor receipt.
+        with self.store.write_tx() as conn:
+            audit_noise = [
+                (
+                    "operator:noise",
+                    "noise.event",
+                    f"noise:{idx}",
+                    "ok",
+                    "{}",
+                    1700000000.0 + idx,
+                    "0" * 64,
+                    f"{idx:064x}",
+                )
+                for idx in range(2000)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO audit_log
+                    (actor, action, target, outcome, detail_json, created_at, prev_hash, entry_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                audit_noise,
+            )
+            event_noise = [
+                (
+                    1,
+                    "noise_event",
+                    run_id,
+                    "other_lane",
+                    f"other_lane.s{idx}",
+                    "{}",
+                    1700000000000000 + idx,
+                    "0" * 64,
+                    f"{idx + 100000:064x}",
+                )
+                for idx in range(2000)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO workflow_event_log
+                    (supervisor_epoch, event_type, run_id, lane_key, step_id,
+                     payload_json, created_at_us, prev_hash, entry_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                event_noise,
+            )
+            max_seq = int(
+                conn.execute("SELECT MAX(seq) AS max_seq FROM workflow_event_log").fetchone()[
+                    "max_seq"
+                ]
+            )
+            conn.execute(
+                "UPDATE supervisor_meta SET last_event_seq = ? WHERE id = 1",
+                (max_seq,),
+            )
+
+        stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id=gate_succ_step_id,
+        )
+        gate_plans = self._assert_in_tx_queries_are_o1_exact_pk(
+            run_id=run_id,
+            step_id=gate_succ_step_id,
+            expected_table_plan_substring="SEARCH audit_log USING INTEGER PRIMARY KEY (rowid=?)",
+        )
+        self.assertTrue(
+            any("human_inbox_items" in p and "item_id=?" in p for p in gate_plans),
+            f"Expected exact PK lookup on human_inbox_items: {gate_plans}",
+        )
+
+        # Before-commit mutation checks on gate handoff (audit_log.detail_json & human_inbox_items)
+        stamp_gate = precheck_step_inputs_for_dispatch(
+            self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            step_id=gate_succ_step_id,
+            require_materialized=True,
+        )
+        assert stamp_gate is not None
+        try:
+            with self.store.write_tx() as conn:
+                orig_detail = str(
+                    conn.execute(
+                        "SELECT detail_json FROM audit_log WHERE id = ?",
+                        (stamp_gate.in_tx_ref.gate_audit_log_id,),
+                    ).fetchone()["detail_json"]
+                )
+                conn.execute(
+                    "UPDATE audit_log SET detail_json = ? WHERE id = ?",
+                    ('{"tampered":true}', stamp_gate.in_tx_ref.gate_audit_log_id),
+                )
+                with self.assertRaises(MaterializationError) as ctx_audit_mut:
+                    verify_step_inputs_unchanged_in_tx(conn, stamp_gate)
+                self.assertEqual(ctx_audit_mut.exception.code, "STEP_INPUT_CHANGED_BEFORE_COMMIT")
+                conn.execute(
+                    "UPDATE audit_log SET detail_json = ? WHERE id = ?",
+                    (orig_detail, stamp_gate.in_tx_ref.gate_audit_log_id),
+                )
+
+                conn.execute(
+                    "UPDATE human_inbox_items SET resolution_note = ? WHERE item_id = ?",
+                    ("mutated note before commit", item_id),
+                )
+                with self.assertRaises(MaterializationError) as ctx_row_mut:
+                    verify_step_inputs_unchanged_in_tx(conn, stamp_gate)
+                self.assertEqual(ctx_row_mut.exception.code, "STEP_INPUT_CHANGED_BEFORE_COMMIT")
+                conn.execute(
+                    "UPDATE human_inbox_items SET resolution_note = ? WHERE item_id = ?",
+                    ("Please tighten edge case", item_id),
+                )
+        finally:
+            close_step_input_stamp(stamp_gate)
+
+        # 2. Schedule gate successor and advance through verify_failed with 2,000 more unrelated events
+        d2 = self.engine.schedule_next_step(run_id=run_id)
+        assert d2 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d2.step_id,
+            lease_epoch=d2.lease_epoch,
+            grant_generation=d2.grant_generation,
+            outcome_code="lane_completed",
+        )
+        dv2 = self.engine.schedule_next_step(run_id=run_id)
+        assert dv2 is not None
+        ev_fail = VerifyEvidence(
+            exit_code=1,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="7" * 40,
+            candidate_tree_oid="8" * 40,
+            output_excerpt="r4 verify failure under heavy history",
+        )
+        tr_v2 = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=dv2.step_id,
+            lease_epoch=dv2.lease_epoch,
+            grant_generation=dv2.grant_generation,
+            outcome_code="verify_failed",
+            verify_evidence=ev_fail,
+        )
+        assert tr_v2.next_step_id is not None
+        verify_succ_step_id = tr_v2.next_step_id
+
+        with self.store.write_tx() as conn:
+            more_events = [
+                (
+                    1,
+                    "noise_event_after_verify",
+                    run_id,
+                    "main",
+                    f"main.noise{idx}",
+                    "{}",
+                    1700001000000000 + idx,
+                    "0" * 64,
+                    f"{idx + 200000:064x}",
+                )
+                for idx in range(2000)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO workflow_event_log
+                    (supervisor_epoch, event_type, run_id, lane_key, step_id,
+                     payload_json, created_at_us, prev_hash, entry_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                more_events,
+            )
+
+        staged_v = stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id=verify_succ_step_id,
+        )
+        self._assert_in_tx_queries_are_o1_exact_pk(
+            run_id=run_id,
+            step_id=verify_succ_step_id,
+            expected_table_plan_substring=(
+                "SEARCH workflow_event_log USING INTEGER PRIMARY KEY (rowid=?)"
+            ),
+        )
+
+        # Before-commit mutation checks on verify handoff (payload_json, output_digest, disk file)
+        stamp_v = precheck_step_inputs_for_dispatch(
+            self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            step_id=verify_succ_step_id,
+            require_materialized=True,
+        )
+        assert stamp_v is not None
+        try:
+            with self.store.write_tx() as conn:
+                orig_payload = str(
+                    conn.execute(
+                        "SELECT payload_json FROM workflow_event_log WHERE seq = ?",
+                        (stamp_v.in_tx_ref.verify_event_seq,),
+                    ).fetchone()["payload_json"]
+                )
+                conn.execute(
+                    "UPDATE workflow_event_log SET payload_json = ? WHERE seq = ?",
+                    ('{"tampered":true}', stamp_v.in_tx_ref.verify_event_seq),
+                )
+                with self.assertRaises(MaterializationError) as ctx_ev_mut:
+                    verify_step_inputs_unchanged_in_tx(conn, stamp_v)
+                self.assertEqual(ctx_ev_mut.exception.code, "STEP_INPUT_CHANGED_BEFORE_COMMIT")
+                conn.execute(
+                    "UPDATE workflow_event_log SET payload_json = ? WHERE seq = ?",
+                    (orig_payload, stamp_v.in_tx_ref.verify_event_seq),
+                )
+
+                orig_digest = str(
+                    conn.execute(
+                        "SELECT output_digest FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                        (run_id, dv2.step_id),
+                    ).fetchone()["output_digest"]
+                )
+                conn.execute(
+                    "UPDATE workflow_steps SET output_digest = ? WHERE run_id = ? AND step_id = ?",
+                    ("f" * 64, run_id, dv2.step_id),
+                )
+                with self.assertRaises(MaterializationError) as ctx_step_mut:
+                    verify_step_inputs_unchanged_in_tx(conn, stamp_v)
+                self.assertEqual(ctx_step_mut.exception.code, "STEP_INPUT_CHANGED_BEFORE_COMMIT")
+                conn.execute(
+                    "UPDATE workflow_steps SET output_digest = ? WHERE run_id = ? AND step_id = ?",
+                    (orig_digest, run_id, dv2.step_id),
+                )
+
+            # Filesystem TOCTOU mutation between precheck and write_tx fails closed
+            assert staged_v.feedback_path is not None
+            os.chmod(staged_v.step_dir, 0o700)
+            os.chmod(staged_v.feedback_path, 0o600)
+            staged_v.feedback_path.write_bytes(b'{"tampered":true}')
+            os.chmod(staged_v.feedback_path, 0o400)
+            os.chmod(staged_v.step_dir, 0o500)
+            with self.store.write_tx() as conn:
+                with self.assertRaises(MaterializationError) as ctx_fs_mut:
+                    verify_step_inputs_unchanged_in_tx(conn, stamp_v)
+                self.assertEqual(ctx_fs_mut.exception.code, "STEP_INPUT_CHANGED_BEFORE_COMMIT")
+        finally:
+            close_step_input_stamp(stamp_v)
 
 
 if __name__ == "__main__":
