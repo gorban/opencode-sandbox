@@ -119,6 +119,9 @@ calls, and verified container/scratch cleanup.
     fixture pins the workspace, passes one request to the inert child, verifies exact
     retirement, and protects uncertain workspace bindings for the controller lifetime.
     See `codex/claude-bounded-text-fixture`.
+  - [x] Record the [offline fake-upstream admission walkthrough](spikes/i4f/claude-live-route/OFFLINE_UPSTREAM_WALKTHROUGH.md)
+    with one-use request, fenced peer acceptance and private settlement controls
+    (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
