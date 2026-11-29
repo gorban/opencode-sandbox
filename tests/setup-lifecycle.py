@@ -175,6 +175,167 @@ for i in $(seq 1 100); do [ -s "$4" ] && break; sleep .02; done
         p=self.guard(); self.assertNotEqual(p.wait(timeout=3),0)
 
 
+class LaunchRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name) / "new" / "share" / "state"
+        self.directory = self.state / "worktrees"
+        self.directory.mkdir(parents=True, mode=0o700)
+        self.receipt = self.directory / "default.launch-rollback"
+        self.args = [str(self.state), "default", "oc", "a" * 32]
+        self.pod_id = "b" * 64
+        path = ROOT / "oc-launch-recovery.py"
+        recovery_spec = importlib.util.spec_from_file_location("launch_recovery", path)
+        self.recovery = importlib.util.module_from_spec(recovery_spec)
+        recovery_spec.loader.exec_module(self.recovery)
+
+    def run_recovery(self, mode, *extra):
+        return self.recovery.main([mode, *self.args, *extra])
+
+    def test_retries_durability_of_existing_directories_after_ancestor_failure(self):
+        ancestor = self.state.parent
+        fsync = os.fsync
+
+        def fail_ancestor(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == ancestor:
+                raise OSError("ancestor not synced")
+            fsync(fd)
+
+        with patch.object(self.recovery.os, "fsync", side_effect=fail_ancestor):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "ancestor"):
+                    self.run_recovery("intent")
+                self.assertFalse(self.receipt.exists())
+                self.assertTrue(self.directory.exists())
+        self.assertEqual(self.run_recovery("intent"), 0)
+        self.assertTrue(self.receipt.exists())
+
+    def test_publication_faults_leave_a_hold_without_dispatch(self):
+        fsync = os.fsync
+        for mode in ("intent", "bind"):
+            for fault in ("file", "directory", "readback"):
+                with self.subTest(mode=mode, fault=fault):
+                    self.receipt.unlink(missing_ok=True)
+                    if mode == "bind":
+                        self.assertEqual(self.run_recovery("intent"), 0)
+
+                    def fail_sync(fd):
+                        target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                        if fault == "file" and target.is_file():
+                            raise OSError("receipt file sync")
+                        if fault == "directory" and target == self.directory:
+                            raise OSError("receipt directory sync")
+                        fsync(fd)
+
+                    original_verify = self.recovery._verify_entry
+
+                    def fail_readback(directory, name, data, original=None):
+                        if fault == "readback" and original is not None:
+                            raise OSError("receipt readback")
+                        original_verify(directory, name, data, original)
+
+                    with (
+                        patch.object(self.recovery.os, "fsync", side_effect=fail_sync),
+                        patch.object(self.recovery, "_verify_entry", side_effect=fail_readback),
+                        patch.object(self.recovery.subprocess, "run") as run,
+                    ):
+                        args = (self.pod_id,) if mode == "bind" else ()
+                        with self.assertRaisesRegex(OSError, "receipt"):
+                            self.run_recovery(mode, *args)
+                        run.assert_not_called()
+                    self.assertEqual(self.recovery.main(["check", str(self.state), "default"]), 1)
+                    self.assertEqual(self.recovery.main(["check", str(self.state), "*"]), 1)
+
+    def test_host_cleanup_requires_full_exact_receipt(self):
+        self.run_recovery("intent")
+        with patch.object(self.recovery.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "exact readback"):
+                self.run_recovery("run", self.pod_id, "pod", self.pod_id)
+            run.assert_not_called()
+        self.run_recovery("bind", self.pod_id)
+        with patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(self.run_recovery("run", self.pod_id, "exists", self.pod_id), 0)
+            self.assertEqual(output.getvalue(), "COMPLETE 1\n")
+            self.assertEqual(run.call_args.args[0][-5:], ["--remote=false", "pod", "exists", "--", self.pod_id])
+        self.run_recovery("clear", self.pod_id)
+        self.assertFalse(self.receipt.exists())
+
+
+class RollbackReviewTests(unittest.TestCase):
+    def test_missing_proc_stat_needs_readable_supervisor_pidfd(self):
+        source = (ROOT / "oc-sandbox").read_text()
+        waiter = source.split("wait_for_managed_exit() {", 1)[1]
+        python = waiter.split("if /usr/bin/python3 -I -c '\n", 1)[1].split("\n' ", 1)[0]
+        for exited, expected in ((True, 0), (False, 1)):
+            with self.subTest(exited=exited), io.BytesIO() as pidfd:
+                ready = [pidfd] if exited else []
+                with (
+                    patch.object(sys, "argv", ["-c", "123", "456"]),
+                    patch.object(os, "pidfd_open", return_value=99),
+                    patch.object(os, "fdopen", return_value=pidfd),
+                    patch("builtins.open", side_effect=FileNotFoundError("/proc/123/stat")),
+                    patch.object(select, "select", side_effect=[([], [], []), (ready, [], [])]),
+                    patch.object(signal, "pidfd_send_signal") as send,
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    exec(compile(python, "managed supervisor wait", "exec"), {})
+                self.assertEqual(result.exception.code, expected)
+                send.assert_not_called()
+
+    def test_early_security_exit_preserves_inherited_fixture_path(self):
+        security = ROOT / "tests/security.sh"
+        setup = security.read_text().split("pass=0 fail=0", 1)[0]
+        self.assertIn("trap ", setup)
+        with tempfile.TemporaryDirectory(prefix="oc-security-early-exit-") as temp:
+            scratch = Path(temp)
+            owner = scratch / "caller-owned"
+            owner.mkdir()
+            canary = owner / "canary"
+            canary.write_text("keep")
+            result = subprocess.run(
+                ["/usr/bin/bash", "-c", setup + "\nexit 17\n", str(security)],
+                env={**os.environ, "TMPDIR": str(scratch), "MANAGED_REPO": str(owner),
+                     "OC_TEST_AGENT_IMAGE": "oc-agent"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertTrue(canary.exists(), "early EXIT removed the inherited fixture path")
+            self.assertEqual(list(scratch.glob("oc-sec.*")), [])
+
+
+    def test_podman_fixture_ignores_only_inventory_rows_retired_after_listing(self):
+        source = ROOT / "tests/managed-launch-podman-fixture.py"
+        spec = importlib.util.spec_from_file_location("rollback_podman_fixture", source)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        with tempfile.TemporaryDirectory(prefix="oc-fixture-inventory-") as temp:
+            home = Path(temp)
+            (home / "rollback-mode").write_text("safe")
+            store = home / "stub-pods"
+            store.mkdir()
+            retired = store / "oc.json"
+            other = store / "oc-parallel.json"
+            retired.write_text(json.dumps({"Name": "oc", "Containers": []}))
+            other.write_text(json.dumps({"Name": "oc-parallel", "Containers": []}))
+            read_text = Path.read_text
+
+            def read_after_retirement(path, *args, **kwargs):
+                if path == retired:
+                    retired.unlink()
+                return read_text(path, *args, **kwargs)
+
+            with patch.dict(os.environ, {"HOME": temp}):
+                with patch.object(Path, "read_text", read_after_retirement), patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(fixture.main(["pod", "ls"]), 0)
+                self.assertEqual(output.getvalue().splitlines(), ["oc-parallel"])
+                self.assertFalse(retired.exists())
+                other.write_text("malformed")
+                with self.assertRaises(json.JSONDecodeError):
+                    fixture.main(["pod", "ls"])
+
+
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.home=Path(self.tmp.name)/'home'; self.home.mkdir()
@@ -590,7 +751,7 @@ class LaunchHandoffTests(unittest.TestCase):
             host.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$OBSERVED"\ntest -e "$REPLACED"\n'); host.chmod(0o755)
             prefix='''set -e
 pm() { printf '%064d\\n' 1; }
-release_lifecycle_lock() { : > "$REPLACED"; }
+release_launch_guards() { : > "$REPLACED"; }
 log() { :; }; die() { exit 2; }
 AGENT=shared-name POD=p ILABEL=i LEVEL=l AGENT_MEM=1 SB=/sandbox HOMEVOL=v CWD=. AGENT_IMG=img
 envargs=(); H=("$HOST")

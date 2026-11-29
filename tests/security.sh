@@ -11,8 +11,9 @@ SCRIPT=$REPO/oc-sandbox BRIDGE=$REPO/oc-bridge.py
 TEST_AGENT_IMG=${OC_TEST_AGENT_IMAGE:-oc-agent}
 [[ $TEST_AGENT_IMG == oc-agent || $TEST_AGENT_IMG =~ ^(sha256:)?[0-9a-f]{64}$ ]] \
   || { echo "OC_TEST_AGENT_IMAGE must be a complete image ID" >&2; exit 2; }
-T=$(mktemp -d "${TMPDIR:-/tmp}/oc-sec.XXXXXX")
-trap 'jobs -p | xargs -r kill 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/oc-sec.XXXXXX") || exit 2
+MANAGED_REPO=
+trap 'jobs -p | xargs -r kill 2>/dev/null; rm -rf "$T"; [[ -z ${MANAGED_REPO:-} ]] || rm -rf -- "$MANAGED_REPO"' EXIT
 pass=0 fail=0
 ok()   { pass=$((pass + 1)); printf '  ok    %s\n' "$*"; }
 bad()  { fail=$((fail + 1)); printf '  FAIL  %s\n' "$*"; }
@@ -56,6 +57,8 @@ ISOLATED = r"(?:-I|-IB)"
 DISPATCH = '"$HOST_DISPATCH"'
 BINDING = "readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec"
 DISPATCH_PATH = "PATH=/usr/bin:/bin"
+CLIENT_TIMEOUT = "/usr/bin/timeout --kill-after=1s 14s"
+HOST_PODMAN_READ = "/usr/bin/timeout --kill-after=1s 8s /usr/bin/podman --remote=false"
 MENTION = re.compile(r"python[0-9.]*(?![\w-])")
 NAME = re.compile(r"python[0-9.]*")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
@@ -85,6 +88,9 @@ def command_prefix(before):
     dispatched = bool(words) and words[-1] == DISPATCH
     if dispatched:
         words.pop()
+        timeout = CLIENT_TIMEOUT.split()
+        if words[-len(timeout):] == timeout:
+            del words[-len(timeout):]
         if not words or words[-1] != DISPATCH_PATH:
             return True, "dispatcher runs without the fixed search path"
         words.pop()
@@ -123,13 +129,19 @@ def audit(text):
         if "HOST_DISPATCH" in rest:
             defined.append((scope, number, line))
         if DISPATCH in line:
-            used.append((number, line))
+            used.append((scope, number, line))
     bound = len(defined) == 1 and defined[0][0] == "" and defined[0][2].strip() == BINDING
     if (defined or used) and not bound:
-        number, line = (defined[0][1:] if defined else used[0])
+        number, line = (defined[0][1:] if defined else used[0][1:])
         report(number, line, "dispatcher is not bound once, read-only, to its installed path")
-    approved = re.compile(re.escape(f"{DISPATCH_PATH} {DISPATCH} {INTERPRETER} ") + ISOLATED + r"(\s|$)")
-    for number, line in used:
+    approved = re.compile(re.escape(DISPATCH_PATH) + r"\s+(?:" + re.escape(CLIENT_TIMEOUT) +
+                          r"\s+)?" + re.escape(DISPATCH) + r"\s+" + re.escape(INTERPRETER) +
+                          r"\s+" + ISOLATED + r"(\s|$)")
+    podman_read = re.compile(re.escape(f"{DISPATCH_PATH} {CLIENT_TIMEOUT} {DISPATCH}") + r"\s+" +
+                             re.escape(HOST_PODMAN_READ) + r' "\$@" </dev/null$')
+    for scope, number, line in used:
+        if scope == "cleanup_pm" and line.count(DISPATCH) == 1 and podman_read.fullmatch(line.strip()):
+            continue
         if len(approved.findall(line)) != line.count(DISPATCH):
             report(number, line, "dispatcher is used for something other than an isolated host Python call")
 
@@ -1173,7 +1185,16 @@ check "race: at least one save was published or retained privately" \
 mkdir -p "$T/stub" "$T/dhome"
 cat > "$T/stub/podman" <<EOF
 #!/bin/sh
+if [ "\${0##*/}" = podman ] && [ "\${1:-}" = --remote=false ]; then
+  printf '%s\n' 'host-local Podman' >> "$T/stub.log"
+  shift
+fi
 echo "\${0##*/} \$*" >> "$T/stub.log"
+if [ "\${0##*/}" = podman ] && [ -n "\${STUB_ROLLBACK:-}" ]; then
+  /usr/bin/python3 -IB "$REPO/tests/managed-launch-podman-fixture.py" "\$@"
+  rc=\$?
+  [ "\$rc" -eq 100 ] || exit "\$rc"
+fi
 list_volume_fixture() {
   mode=\$1 target=\${2:-}
   count=\$(grep -c '^podman volume ls -q\$' "$T/stub.log")
@@ -1346,6 +1367,33 @@ if [[ $1 == /usr/bin/bash ]]; then
     args[-1]=$STUB_HOST_UNITS_PATH
   fi
   exec "${args[@]}"
+fi
+if [[ -n ${STUB_ROLLBACK_STUB_PATH:-} ]]; then
+  export PATH="$STUB_ROLLBACK_STUB_PATH:/usr/bin:/bin"
+  if [[ $1 == timeout && ${2:-} == -k && ${3:-} == 5s &&
+        ${4:-} == 70s && ${5:-} == podman ]]; then
+    shift 5
+    exec podman "$@"
+  fi
+  if [[ $1 == /usr/bin/timeout && ${4:-} == /usr/bin/podman ]]; then
+    shift 4
+    exec podman "$@"
+  fi
+  if [[ $1 == /usr/bin/python3 && ${3:-} == */oc-launch-recovery.py &&
+        ${4:-} == run && ${STUB_ROLLBACK_DELAY_HOST:-} == 1 ]]; then
+    (
+      : > "$HOME/transport-dispatched"
+      for _ in {1..400}; do
+        if [[ -e $HOME/transport-continue ]]; then
+          "$@"
+          : > "$HOME/transport-finished"
+          exit
+        fi
+        sleep .02
+      done
+    ) </dev/null >/dev/null 2>&1 &
+    exit 124
+  fi
 fi
 case $1 in
   cat|podman|systemctl|/usr/bin/python3) exec "$@" ;;
@@ -1887,6 +1935,299 @@ check "teardown proceeds after instance creation" test -e "$T/lifecycle/deleted"
 check "setup lock inode survives global teardown" test "$setup_inode" = "$(stat -c '%d:%i' "$LSTATE/setup.lock" 2>/dev/null || true)"
 check "lifecycle lock inode survives global teardown" test "$life_inode" = "$(stat -c '%d:%i' "$LSTATE/lifecycle.lock" 2>/dev/null || true)"
 kill "$LSOCK" 2>/dev/null || true; wait "$LSOCK" 2>/dev/null || true
+
+echo "new pod rollback on failed managed launch (Podman stubbed; scratch HOME)"
+MANAGED_REPO=$(mktemp -d /tmp/oc-managed-launch.XXXXXX) || exit 2
+sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
+  "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
+chmod +x "$MANAGED_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$MANAGED_REPO/"
+if [[ -f $MANAGED_REPO/oc-launch-recovery.py ]]; then
+  python3 -B - "$MANAGED_REPO/oc-launch-recovery.py" <<'PYCODE'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1])
+code = source.read_text()
+fault = """
+if os.environ.get("STUB_ANCESTOR_SYNC_FAILURE") == "1":
+    real_sync = os.fsync
+
+    def fixture_sync(fd):
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("/.local/share"):
+            raise OSError("fixture ancestor sync failure")
+        real_sync(fd)
+
+    os.fsync = fixture_sync
+
+"""
+source.write_text(code.replace('if __name__ == "__main__":', fault + 'if __name__ == "__main__":'))
+PYCODE
+fi
+cat > "$MANAGED_REPO/oc-openai-session.py" <<'PYCODE'
+import json, os, pathlib, signal, sys, time
+
+home = pathlib.Path(os.environ["HOME"])
+(home / "launcher-pid").write_text(str(os.getppid()))
+mode = (home / "rollback-mode").read_text().strip()
+with os.fdopen(3, "rb") as owner:
+    json.loads(owner.readline())
+    if mode == "early-failure":
+        sys.exit(19)
+    os.write(4, b"ADMITTED\n")
+    placement = owner.readline()
+    if not placement:
+        sys.exit(19)
+    (home / "placement-arrived").write_bytes(placement)
+    if mode == "ambiguous":
+        sys.exit(19)
+    if mode == "guard-lost":
+        lock = home / ".local/share/oc-sandbox/worktrees/default.lock"
+        guard = int(lock.read_text().split("guard=", 1)[1].strip())
+        try:
+            pidfd = os.pidfd_open(guard)
+        except ProcessLookupError:
+            pass  # Previous launchers release this guard before reaching the fixture.
+        else:
+            try:
+                process = pathlib.Path(f"/proc/{guard}")
+                parent = int((process / "stat").read_text().rpartition(") ")[2].split()[1])
+                command = (process / "cmdline").read_bytes().split(b"\0")
+                if (parent == os.getppid() and b"worktree" in command
+                        and os.fsencode(pathlib.Path(__file__).with_name("oc-setup-lock.py")) in command):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            finally:
+                os.close(pidfd)
+    if mode == "created":
+        os.write(4, b"CREATED\n")
+        os.close(4)
+        time.sleep(.25)
+        sys.exit(23)
+    child_failure = b"FAILED_SAFE\n" if mode != "malformed" else b"FAILED_SAFE\nEXTRA"
+    os.write(4, child_failure)
+    os.close(4)
+    owner.read()
+    print("fixture: session lock failure after placement", file=sys.stderr)
+    sys.exit(19)
+PYCODE
+
+rollback_case() {
+  local name=$1 mode=$2 rc=0; shift 2
+  local -a transport=()
+  if [[ -n ${STUB_ROLLBACK_DELAY_HOST:-} ]]; then
+    transport=(CONTAINER_ID=fixture STUB_ROLLBACK_STUB_PATH="$T/stub")
+  fi
+  local scratch="$T/managed-homes/$name" state="$T/managed-homes/$name/.local/share/oc-sandbox"
+  mkdir -p "$scratch/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$state/policy" "$scratch/.config/oc-sandbox"
+  sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$state/policy/installed"
+  printf '# Fixture enables managed launch without a provider flag.\n' > "$scratch/.config/oc-sandbox/providers.toml"
+  printf '%s\n' "$mode" > "$scratch/rollback-mode"
+  : > "$T/stub.log"
+  life_run env HOME="$scratch" STUB_ROLLBACK=1 OC_CHROMIUM_MODE=headless "${transport[@]}" \
+    OC_PG_IMAGE=fixture OC_PG_USER=fixture OC_PG_PASSWORD=fixture OC_PG_DB=fixture OC_PG_INIT_DIR=/nonexistent \
+    timeout 35 "$MANAGED_REPO/oc-sandbox" "$@" > "$scratch/launch.out" 2>&1 </dev/null || rc=$?
+  printf '%s\n' "$rc" > "$scratch/launch.rc"
+}
+
+rollback_case safe safe
+safe_home=$T/managed-homes/safe
+check 'managed failure reaches accepted placement' test -s "$safe_home/placement-arrived"
+check 'managed failure keeps the broker exit status' grep -qx 19 "$safe_home/launch.rc"
+check 'managed pre-create broker failure retires the new pod and Chromium' test ! -e "$safe_home/stub-pods/oc.json"
+check 'fresh rollback selects Chromium by full ID and launch token' grep -Eq \
+  '^podman rm -f --filter id=\^([0-9a-f]{64})\$ --filter label=oc.launch=[0-9a-f]{32}$' "$T/stub.log"
+check 'fresh rollback removes only the full-ID pod without force' grep -Eq '^podman pod rm -- [0-9a-f]{64}$' "$T/stub.log"
+check 'fresh rollback preserves storage and secrets' ! grep -Eq '^podman (volume|secret|image) rm' "$T/stub.log"
+check 'fresh rollback confirms exact absence on host-local Podman' grep -Eq '^podman pod exists -- [0-9a-f]{64}$' "$T/stub.log"
+check 'fresh rollback clears the recovery receipt after exact absence' \
+  test ! -e "$safe_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+
+rollback_case sidecar safe -D
+sidecar_home=$T/managed-homes/sidecar
+check 'managed failure retires the new pod with Chromium and DinD' test ! -e "$sidecar_home/stub-pods/oc.json"
+check 'each newly created sidecar gets its own verified removal' test "$(grep -c '^podman rm -f --filter id=' "$T/stub.log")" -eq 2
+
+rollback_case chromium chromium-failed
+chrome_home=$T/managed-homes/chromium
+check 'Chromium setup failure never delivers placement' test ! -e "$chrome_home/placement-arrived"
+check 'Chromium setup failure keeps the Podman exit status' grep -qx 125 "$chrome_home/launch.rc"
+check 'Chromium setup failure retires its partially created pod' test ! -e "$chrome_home/stub-pods/oc.json"
+
+for mode in ambiguous malformed foreign collision guard-lost; do
+  rollback_case "$mode" "$mode"
+  fixture_home=$T/managed-homes/$mode
+  check "managed failure retains the pod on $mode" test -e "$fixture_home/stub-pods/oc.json"
+  check "managed failure does not attempt removal on $mode" ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
+  check "managed failure reports incomplete cleanup on $mode" grep -Fq 'Managed launch cleanup incomplete' "$fixture_home/launch.out"
+done
+
+rollback_case remove-failed remove-failed
+failed_home=$T/managed-homes/remove-failed
+check 'cleanup removal failure and second signal preserve broker status' grep -qx 19 "$failed_home/launch.rc"
+check 'failed removal and second signal preserve the labelled pod' test -e "$failed_home/stub-pods/oc.json"
+check 'failed removal and second signal still report incomplete cleanup' \
+  grep -Fq 'Managed launch cleanup incomplete' "$failed_home/launch.out"
+
+rollback_case inspect inspect-failed
+inspect_home=$T/managed-homes/inspect
+inspect_hold=$inspect_home/.local/share/oc-sandbox/worktrees/default.launch-rollback
+check 'failed post-create inspection retains the durable pre-create intent' test -s "$inspect_hold"
+check 'failed inspection makes no cleanup mutation' ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
+rollback_case inspect safe
+check 'relaunch with an unresolved pre-create intent refuses setup' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'relaunch with a recovery intent performs no pod create' ! grep -Fq 'podman pod create' "$T/stub.log"
+rollback_case inspect empty-inventory -d -a -y
+check 'global teardown respects the receipt with an omitted Podman row' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'global teardown keeps a receipt despite empty inventory' test -s "$inspect_hold"
+check 'global teardown refuses before disarm or Podman mutation' \
+  ! grep -Eq '^systemctl|^podman (pod rm|volume rm|secret rm|rmi)' "$T/stub.log"
+printf '%s\n' malformed > "$inspect_hold"
+rollback_case inspect empty-inventory -d -a -y
+check 'global teardown refuses on a malformed receipt' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'global teardown retains malformed recovery evidence' grep -qx malformed "$inspect_hold"
+
+rollback_case partial partial -p
+partial_home=$T/managed-homes/partial
+check 'partial rollback keeps the original broker status' grep -qx 19 "$partial_home/launch.rc"
+check 'partial rollback removes only Chromium before Postgres fails' \
+  grep -q 'oc-postgres' "$partial_home/stub-pods/oc.json"
+check 'partial rollback no longer has a Chromium member' \
+  ! grep -q 'oc-chromium' "$partial_home/stub-pods/oc.json"
+check 'completed removal failure retains the recovery hold' \
+  test -s "$partial_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+rollback_case partial safe -i default -d -y
+check 'named teardown respects the partial rollback hold' \
+  grep -Fq 'unresolved managed launch recovery' "$partial_home/launch.out"
+
+rollback_case retained retained-pod
+retained_home=$T/managed-homes/retained
+check 'a surviving full ID retains recovery after reported pod removal success' \
+  test -s "$retained_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+
+STUB_ANCESTOR_SYNC_FAILURE=1 rollback_case ancestor safe
+ancestor_home=$T/managed-homes/ancestor
+check 'ancestor fsync failure prevents Podman pod create and cleanup'   ! grep -Eq '^podman (pod create|pod rm|rm -f --filter)' "$T/stub.log"
+check 'ancestor fault reaches receipt durability before creating a pod'   grep -Fq 'fixture ancestor sync failure' "$ancestor_home/launch.out"
+check 'ancestor fault leaves the new receipt directory in place'   test -d "$ancestor_home/.local/share/oc-sandbox/worktrees"
+rollback_case ancestor created
+check 'removing ancestor fault lets the same installation start' grep -qx 23 "$ancestor_home/launch.rc"
+check 'retry creates the pod and reaches CREATED after syncing the existing directories'   test -s "$ancestor_home/placement-arrived"
+
+group_home=$T/managed-homes/group
+mkdir -p "$group_home/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$group_home/.config/oc-sandbox"   "$group_home/.local/share/oc-sandbox/policy"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16   > "$group_home/.local/share/oc-sandbox/policy/installed"
+touch "$group_home/.config/oc-sandbox/providers.toml"
+printf '%s\n' group-signal > "$group_home/rollback-mode"
+group_signal_rollback() {
+  life_run env HOME="$group_home" STUB_ROLLBACK=1 OC_CHROMIUM_MODE=headless     python3 -B - "$MANAGED_REPO/oc-sandbox" <<'PYCODE'
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+state = home / ".local/share/oc-sandbox"
+
+def wait_marker(marker, timeout):
+    deadline = time.monotonic() + timeout
+    while not (home / marker).exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert (home / marker).exists(), f"missing {marker}"
+
+with (home / "launch.out").open("w") as log:
+    launch = subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                              start_new_session=True)
+    launchers = [launch]
+    try:
+        wait_marker("chromium-started", 12)
+        os.killpg(launch.pid, signal.SIGTERM)
+        wait_marker("cleanup-started", 8)
+        for path in (state / "lifecycle.lock", state / "worktrees/default.lock"):
+            with path.open("rb") as guard:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                raise RuntimeError(f"guard released during cleanup: {path.name}")
+        with (home / "same-launch.out").open("w") as same_log, (home / "other-launch.out").open("w") as other_log:
+            same = subprocess.Popen(
+                [sys.argv[1], "-n"], env={**os.environ, "STUB_SAME_INSTANCE": "1"},
+                stdin=subprocess.DEVNULL, stdout=same_log, stderr=same_log, start_new_session=True,
+            )
+            launchers.append(same)
+            other = subprocess.Popen(
+                [sys.argv[1], "-n", "-i", "parallel"], stdin=subprocess.DEVNULL,
+                stdout=other_log, stderr=other_log, start_new_session=True,
+            )
+            launchers.append(other)
+            deadline = time.monotonic() + 6
+            while "Waiting for worktree" not in (home / "same-launch.out").read_text():
+                assert same.poll() is None and time.monotonic() < deadline, "same launch did not wait for rollback"
+                time.sleep(.02)
+            wait_marker("other-create-attempt", max(0, deadline - time.monotonic()))
+            assert same.poll() is None
+            assert not (home / "same-create-attempt").exists()
+            assert (home / "stub-pods/oc.json").exists(), "rollback is no longer paused"
+            os.kill(launch.pid, signal.SIGTERM)
+            (home / "cleanup-continue").touch()
+            assert launch.wait(timeout=10) == 143
+            assert same.wait(timeout=10) == 38
+            assert other.wait(timeout=10) == 0
+            assert (home / "same-create-attempt").exists()
+            assert not (home / "stub-pods/oc.json").exists()
+            assert (home / "stub-pods/oc-parallel.json").exists()
+    finally:
+        for process in launchers:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+PYCODE
+}
+check 'public launches serialize by instance during group-signal rollback' group_signal_rollback
+
+STUB_ROLLBACK_DELAY_HOST=1 rollback_case delayed safe
+delayed_home=$T/managed-homes/delayed
+delayed_hold=$delayed_home/.local/share/oc-sandbox/worktrees/default.launch-rollback
+check 'timeout in distrobox leaves a dispatched host mutation and holds recovery' \
+  test -e "$delayed_home/transport-dispatched" -a -s "$delayed_hold"
+check 'timeout in distrobox retains original broker status' grep -qx 19 "$delayed_home/launch.rc"
+rollback_case delayed safe
+check 'late host mutation is fenced from new launches' \
+  grep -Fq 'unresolved managed launch recovery' "$delayed_home/launch.out"
+rollback_case delayed empty-inventory -d -a -y
+check 'late host mutation is fenced from global teardown' \
+  grep -Fq 'unresolved managed launch recovery' "$delayed_home/launch.out"
+touch "$delayed_home/transport-continue"
+for _ in {1..100}; do [[ -e $delayed_home/transport-finished ]] && break; sleep .02; done
+check 'a late host command cannot clear the hold on its own' \
+  test -e "$delayed_home/transport-finished" -a -s "$delayed_hold"
+
+LAUNCH_TOKEN=forged NEW_POD_CONFIRMED=1 MANAGED_QUIESCENT=1 MANAGED_FAILED_SAFE=1 \
+  PLACEMENT_SENT=1 MANAGED_PHASE_ERROR=forged rollback_case inherited early-failure
+check 'inherited phase state cannot dispatch pod mutation after admission failure' \
+  ! grep -Eq '^podman (pod create|pod rm|rm -f --filter)' "$T/stub.log"
+
+rollback_case created created
+created_home=$T/managed-homes/created
+check 'successful handoff keeps later worker exit status' grep -qx 23 "$created_home/launch.rc"
+check 'successful handoff retains the prepared pod on later worker exit' test -e "$created_home/stub-pods/oc.json"
+
+rollback_case reused safe -n
+reuse_home=$T/managed-homes/reused
+check 'managed setup-only still succeeds and keeps its pod' grep -qx 0 "$reuse_home/launch.rc"
+reuse_pod=$(< "$reuse_home/stub-pods/oc.json")
+rollback_case reused safe
+check 'broker failure does not alter an existing pod or Chromium config' \
+  test "$(cat "$reuse_home/stub-pods/oc.json")" = "$reuse_pod"
+check 'failed worker launch never rolls back an existing pod' ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
 
 echo "SELinux module teardown (all calls stubbed; scratch HOME)"
 # No privileged mutation or real -d/-a occurs in these cases.

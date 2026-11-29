@@ -2151,6 +2151,7 @@ class SessionBrokerTests(unittest.TestCase):
         fake_podman = stub_dir / "podman"
         fake_podman.write_text(
             f"""#!/usr/bin/bash
+if [[ ${{1:-}} == --remote=false ]]; then shift; fi
 echo "podman $*" >> "{podman_log}"
 case "$1 $2" in
   "pod create"|"exec oc-chromium")
@@ -2180,8 +2181,27 @@ case "$1 $2" in
   "pod exists")
     if [[ -n "${{STUB_POD_EXISTS_RC:-}}" ]]; then exit "$STUB_POD_EXISTS_RC"; fi
     if [[ -n "${{STUB_POD_PRESENT:-}}" && "$3" == "oc" ]]; then exit 0; fi
+    if [[ -f "$HOME/pod-launch-token" && ! -f "$HOME/pod-removed" ]]; then
+      [[ "${{@: -1}}" != "oc-openai-relay" ]] && exit 0
+    fi
     exit 1 ;;
   "pod inspect")
+    if [[ "$*" == *"{{{{json .}}}}"* ]]; then
+      pod_id="{('c' * 64)}"
+      if [[ -f "$HOME/pod-replaced" ]]; then pod_id="{('9' * 64)}"; fi
+      token=$(< "$HOME/pod-launch-token")
+      infra="{('1' * 64)}"
+      chromium="{('2' * 64)}"
+      members='{{"Id":"'"$infra"'","Name":"infra"}}'
+      count=1
+      if [[ -f "$HOME/chromium-started" ]]; then
+        members+=',{{"Id":"'"$chromium"'","Name":"oc-chromium"}}'
+        count=2
+      fi
+      printf '{{"Id":"%s","Name":"oc","InfraContainerID":"%s","NumContainers":%s,"Labels":{{"oc.sandbox":"1","oc.instance":"default","oc.launch":"%s"}},"Containers":[%s]}}\n' \
+        "$pod_id" "$infra" "$count" "$token" "$members"
+      exit 0
+    fi
     if [[ "$*" == *"{{{{.Id}}}}"* ]]; then
       if [[ -f "$HOME/pod-replaced" ]]; then echo "{('9' * 64)}"; else echo "{('c' * 64)}"; fi
       exit 0
@@ -2201,8 +2221,14 @@ case "$1 $2" in
       done
       [[ -f "$HOME/duplicate-sent" ]] || exit 98
     fi
+    for argument in "$@"; do
+      if [[ $argument == oc.launch=* ]]; then
+        printf '%s' "${{argument#oc.launch=}}" > "$HOME/pod-launch-token"
+      fi
+    done
     echo "{('c' * 64)}"; exit 0 ;;
-  "pod rm"|"pod ls") exit 0 ;;
+  "pod rm") : > "$HOME/pod-removed"; exit 0 ;;
+  "pod ls") exit 0 ;;
   "volume ls"|"secret ls") exit 0 ;;
   "container exists")
     target="${{@: -1}}"
@@ -2213,6 +2239,10 @@ case "$1 $2" in
     if [[ "$*" == *"oc.role"* && "$*" != *"{{{{.Id}}}}"* ]]; then
       if [[ "$target" == *-relay-* ]]; then echo "provider-relay"; exit 0; fi
       echo ""; exit 0
+    fi
+    if [[ "$*" == *"{{{{.Id}}}} {{{{.Pod}}}}"* && "$target" == "{('2' * 64)}" ]]; then
+      echo "{('2' * 64)} {('c' * 64)} oc-chromium 1 default $(< "$HOME/pod-launch-token") chromium"
+      exit 0
     fi
     if [[ "$*" == *"{{{{.Id}}}}"* ]]; then
       if [[ -n "${{STUB_RUNNING_RELAY:-}}" && "$target" == "$STUB_RUNNING_RELAY" ]]; then
@@ -2241,7 +2271,12 @@ case "$1 $2" in
   "exec oc-chromium")
     if [[ -n "${{STUB_REPLACE_POD_AFTER_CHROMIUM_READY:-}}" ]]; then : > "$HOME/pod-replaced"; fi
     exit 0 ;;
+  "run -d")
+    if [[ "$*" == *"--name oc-chromium"* ]]; then : > "$HOME/chromium-started"; fi
+    exit 0 ;;
   "run "*) exit 0 ;;
+  "rm -f") /usr/bin/unlink "$HOME/chromium-started" 2>/dev/null || :; exit 0 ;;
+  "ps -a") echo '[]'; exit 0 ;;
   "create "*) echo "{('e' * 64)}"; exit 0 ;;
   *) exit 0 ;;
 esac
@@ -2351,7 +2386,7 @@ esac
         checkout.mkdir(mode=0o700)
         for filename in (
             "oc-sandbox", "oc-setup-lock.py", "oc-bridge.py", "oc-bridge-unit.py",
-            "oc-opencode-update.py", "oc-opencode-run.py",
+            "oc-opencode-update.py", "oc-opencode-run.py", "oc-launch-recovery.py",
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
         (checkout / "oc-openai-session.py").write_text(
@@ -2518,7 +2553,9 @@ with os.fdopen(3) as requests:
         self.assertIn("prepared pod 'oc' changed during setup", result.stderr)
         self.assertIn("Chromium ready.", result.stdout)
         self.assertFalse((home / "handoff.json").exists())
-        self.assertEqual(podman_log.read_text().splitlines()[-1], "supervisor observed owner pipe close")
+        trace = podman_log.read_text().splitlines()
+        self.assertIn("supervisor observed owner pipe close", trace)
+        self.assertFalse(any(line.startswith(("podman rm -f --filter", "podman pod rm")) for line in trace))
 
     def test_managed_launcher_rejects_chromium_in_a_different_pod(self):
         script, prepare_home, podman_log = self._managed_launcher_with_supervisor_fixture()
