@@ -1,9 +1,11 @@
 """Host-side interactive ChatGPT Responses broker and foreground pod supervisor."""
 
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
 import hmac
+import inspect
 import json
 import os
 from pathlib import Path
@@ -27,14 +29,24 @@ from oc_providers.catalog import (
     build_multi_provider_opencode_config,
     parse_provider_filter,
     plan_interactive_launch,
+    validate_opencode_config,
 )
-from oc_providers.config import load_provider_config
+from oc_providers.config import (
+    ProviderConfigError,
+    _account_home,
+    _check_dir_stat,
+    _inside_sandbox,
+    default_config_dir,
+    load_provider_config,
+)
 from oc_providers.contracts import (
     ProviderIntegrityError,
     RELAY_PORT_MAX,
     RELAY_PORT_MIN,
+    RelayMountPaths,
     SlotHandle,
 )
+from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
 from .connection import ConnectionError
 from .connection_state import decode_json
@@ -97,6 +109,9 @@ _IMAGE_DIGEST_PREFIX = "sha256:"
 _SANDBOX_LABEL = "oc.sandbox"
 _INSTANCE_LABEL = "oc.instance"
 _ROLE_LABEL = "oc.role"
+_ERR_UNTRUSTED_LOCK = "Untrusted session lock directory"
+_ERR_LOCK_CHANGED = "Session lock directory changed during acquisition"
+_ERR_CLEANUP_DEADLINE = "Provider session cleanup deadline expired"
 _RESERVED_INSTANCES = frozenset({
     "agent", "chromium", "chrome", "postgres", "pg", "dind", "home",
     "openai-relay", "openai-home", "relay",
@@ -266,27 +281,76 @@ class SessionBroker:
         self._revoke_notified = False
         self._lock = threading.Lock()
         self._clients: dict[socket.socket, threading.Thread] = {}
+        self._client_arrivals: dict[socket.socket, object] = {}
         self._streaming_peers: set[socket.socket] = set()
         self._cancels: set[threading.Event] = set()
         self._listener: socket.socket | None = None
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
         self._accept_thread: threading.Thread | None = None
         self._watch_thread: threading.Thread | None = None
         self._socket_id: tuple[int, int] | None = None
 
-    def start(self) -> None:
+    def _wake_accept_loop(self) -> None:
+        wake_w = self._wake_w
+        if wake_w is not None:
+            with suppress(OSError):
+                os.write(wake_w, b"\x01")
+
+    def _drain_wakeup(self) -> None:
+        wake_r = self._wake_r
+        if wake_r is None:
+            return
+        with suppress(OSError):
+            os.read(wake_r, 64)
+
+    def _bind_nonblocking_listener(self, path: Path) -> tuple[socket.socket, tuple[int, int]]:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound_id: tuple[int, int] | None = None
         try:
-            listener.bind(str(self.socket_path))
-            self.socket_path.chmod(0o600)
-            info = self.socket_path.lstat()
-            self._socket_id = (info.st_dev, info.st_ino)
+            listener.bind(str(path))
+            info = path.lstat()
+            bound_id = (info.st_dev, info.st_ino)
+            path.chmod(0o600)
             listener.listen(MAX_CLIENTS)
-            listener.settimeout(relay_mod.GRANT_POLL)
+            listener.setblocking(False)
+            return listener, bound_id
         except BaseException:
             with suppress(OSError):
                 listener.close()
+            if bound_id is not None:
+                with suppress(OSError):
+                    cur = path.lstat()
+                    if (cur.st_dev, cur.st_ino) == bound_id:
+                        path.unlink()
             raise
+
+    def _revoke_listener_on_publication_failure(self) -> None:
+        self._trigger_revocation()
+        old = self._listener
+        self._listener = None
+        if old is not None:
+            with suppress(OSError):
+                old.close()
+        self._wake_accept_loop()
+
+    def start(self) -> None:
+        wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            listener, self._socket_id = self._bind_nonblocking_listener(self.socket_path)
+        except BaseException:
+            os.close(wake_r)
+            os.close(wake_w)
+            raise
+        self._wake_r = wake_r
+        self._wake_w = wake_w
         self._listener = listener
+        reg_drain = getattr(self._proof_gate, "register_accept_drain", None)
+        if callable(reg_drain):
+            try:
+                reg_drain(self._rotate_listener_locked, self._revoke_listener_on_publication_failure)
+            except TypeError:
+                reg_drain(self._rotate_listener_locked)
         self._accept_thread = threading.Thread(target=self._accept_loop, name="oc-chat-broker", daemon=True)
         self._watch_thread = threading.Thread(target=self._watch_revocation, name="oc-chat-watch", daemon=True)
         self._accept_thread.start()
@@ -352,25 +416,131 @@ class SessionBroker:
                 with suppress(OSError):
                     peer.shutdown(socket.SHUT_RDWR)
 
+    def _try_accept_from(self, listener: socket.socket | None) -> tuple[socket.socket | None, bool]:
+        """Return (peer, fatal_error). BlockingIOError/EINTR/ECONNABORTED are non-fatal empty drains."""
+        if listener is None or self._stopped.is_set():
+            return None, False
+        try:
+            peer, _ = listener.accept()
+            return peer, False
+        except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+            return None, False
+        except OSError:
+            if self._stopped.is_set() or listener is not self._listener:
+                return None, False
+            return None, True
+
+    def _try_accept_nonblocking(self) -> socket.socket | None:
+        peer, fatal = self._try_accept_from(self._listener)
+        if fatal:
+            self._trigger_revocation()
+        return peer
+
+    def _dispatch_accepted_peer(self, peer: socket.socket, arrival) -> None:
+        with suppress(OSError):
+            peer.setblocking(True)
+        with self._lock:
+            if self._stopped.is_set() or len(self._clients) >= MAX_CLIENTS:
+                peer.close()
+                return
+            worker = threading.Thread(target=self._handle_peer, args=(peer,), daemon=True)
+            self._clients[peer] = worker
+            self._client_arrivals[peer] = arrival
+            try:
+                worker.start()
+            except RuntimeError:
+                self._clients.pop(peer, None)
+                self._client_arrivals.pop(peer, None)
+                peer.close()
+
+    def _rotate_listener_locked(self, pre_snapshot=None) -> None:
+        """Atomically replace UDS listener (os.replace) and drain old backlog with pre_snapshot."""
+        if self._stopped.is_set() or self._listener is None:
+            return
+        old_listener = self._listener
+        tmp_path = self.socket_path.parent / f"s.{secrets.token_hex(4)}"
+        new_listener, tmp_id = self._bind_nonblocking_listener(tmp_path)
+        try:
+            os.replace(tmp_path, self.socket_path)
+            info = self.socket_path.lstat()
+        except BaseException:
+            with suppress(OSError):
+                new_listener.close()
+            with suppress(OSError):
+                cur = tmp_path.lstat()
+                if (cur.st_dev, cur.st_ino) == tmp_id:
+                    tmp_path.unlink()
+            raise
+        self._listener = new_listener
+        self._socket_id = (info.st_dev, info.st_ino)
+        self._wake_accept_loop()
+        # Every connection enqueued by the kernel BEFORE os.replace landed on old_listener.
+        drain_arrival = pre_snapshot
+        if drain_arrival is None and self._proof_gate is not None:
+            drain_arrival = self._proof_gate.snapshot_arrival()
+        try:
+            while not self._stopped.is_set():
+                peer, _ = self._try_accept_from(old_listener)
+                if peer is None:
+                    break
+                self._dispatch_accepted_peer(peer, drain_arrival)
+        finally:
+            with suppress(OSError):
+                old_listener.close()
+
+    def _accept_one_serialized(self) -> tuple[socket.socket | None, object]:
+        accept_fenced = getattr(self._proof_gate, "accept_with_snapshot", None)
+        if callable(accept_fenced):
+            return accept_fenced(self._try_accept_nonblocking)
+        peer = self._try_accept_nonblocking()
+        if peer is None:
+            return None, None
+        arrival = self._proof_gate.snapshot_arrival() if self._proof_gate is not None else None
+        return peer, arrival
+
+    def _handle_poll_events(self, events, listener, wake_r: int | None) -> bool:
+        for fd, mask in events:
+            if wake_r is not None and fd == wake_r:
+                self._drain_wakeup()
+            elif mask & (select.POLLERR | select.POLLNVAL) and listener is self._listener and not self._stopped.is_set():
+                self._trigger_revocation()
+                return False
+        return True
+
+    def _poll_listener_once(self) -> bool:
+        listener = self._listener
+        wake_r = self._wake_r
+        if listener is None:
+            return False
+        poller = select.poll()
+        try:
+            listen_fd = listener.fileno()
+            if listen_fd < 0:
+                return False
+            poller.register(listen_fd, select.POLLIN)
+            if wake_r is not None:
+                poller.register(wake_r, select.POLLIN)
+            events = poller.poll(int(relay_mod.GRANT_POLL * 1000))
+        except (OSError, ValueError):
+            if self._stopped.is_set():
+                return False
+            if listener is not self._listener:
+                return True
+            self._trigger_revocation()
+            return False
+        return self._handle_poll_events(events, listener, wake_r)
+
     def _accept_loop(self) -> None:
         while not self._stopped.is_set():
-            try:
-                peer, _ = self._listener.accept()
-            except TimeoutError:
+            if not self._poll_listener_once():
+                if self._stopped.is_set() or self._revoked.is_set():
+                    return
                 continue
-            except OSError:
-                return
-            with self._lock:
-                if self._stopped.is_set() or len(self._clients) >= MAX_CLIENTS:
-                    peer.close()
-                    continue
-                worker = threading.Thread(target=self._handle_peer, args=(peer,), daemon=True)
-                self._clients[peer] = worker
-                try:
-                    worker.start()
-                except RuntimeError:
-                    self._clients.pop(peer, None)
-                    peer.close()
+            while not self._stopped.is_set():
+                peer, arrival = self._accept_one_serialized()
+                if peer is None:
+                    break
+                self._dispatch_accepted_peer(peer, arrival)
 
     def _record_usage(self, *, model: str | None, outcome: str, usage: tuple[int, int, int] | None = None) -> None:
         if self._usage_dir is None:
@@ -547,10 +717,12 @@ class SessionBroker:
                 peer.sendall(format_error_response(status, code, message))
 
     def _handle_peer(self, peer: socket.socket) -> None:
-        arrival = self._proof_gate.snapshot_arrival() if self._proof_gate is not None else None
         cancel = threading.Event()
         with self._lock:
+            arrival = self._client_arrivals.pop(peer, None)
             self._cancels.add(cancel)
+        if arrival is None and self._proof_gate is not None:
+            arrival = self._proof_gate.snapshot_arrival()
         state = {"headers_sent": False}
         model: str | None = None
         outcome = "error"
@@ -614,9 +786,22 @@ class SessionBroker:
                 with suppress(OSError):
                     peer.close()
                 self._clients.pop(peer, None)
+                self._client_arrivals.pop(peer, None)
+
+    def _close_wake_pipe(self) -> None:
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                with suppress(OSError):
+                    os.close(fd)
 
     def close(self) -> None:
         self._stopped.set()
+        unreg_drain = getattr(self._proof_gate, "unregister_accept_drain", None)
+        if callable(unreg_drain):
+            unreg_drain(self._rotate_listener_locked)
+        self._wake_accept_loop()
         self._cancel_active_turns()
         if self._listener is not None:
             with suppress(OSError):
@@ -626,6 +811,7 @@ class SessionBroker:
             self._accept_thread.join(timeout=limited_operation_wait(1.5))
         if self._watch_thread is not None and self._watch_thread is not current:
             self._watch_thread.join(timeout=limited_operation_wait(1.5))
+        self._close_wake_pipe()
         with self._lock:
             threads = list(self._clients.values())
         deadline = time.monotonic() + limited_operation_wait(2)
@@ -857,12 +1043,290 @@ def _verify_pod(spec: dict) -> str:
     return pod_id
 
 
-def _verify_relay_mounts(details: dict, job: _SessionJob) -> None:
+_VALID_SLOT_ROUTE_STATES = frozenset({"pending", "active", "retired"})
+_REQUIRED_CALLABLE_SLOT_HOOKS = (
+    "revoke_grant",
+    "close_broker",
+    "activate_route",
+    "route_state",
+    "is_revoked",
+    "has_active_clients",
+    "mark_relay_created",
+    "confirm_relay_removed",
+    "authorize_lease_release",
+    "deny_lease_release",
+    "bind_release_authority",
+    "lease_release_confirmed",
+)
+
+
+_OPTIONAL_CALLABLE_SLOT_HOOKS: tuple[str, ...] = ()
+
+
+def _is_openai_slot_identity(handle: SlotHandle) -> bool:
+    return (
+        type(handle.scoped_id) is str
+        and handle.scoped_id.startswith("openai--")
+        and type(handle.provider_label) is str
+        and handle.provider_label.startswith(("openai/", "openai--"))
+    )
+
+
+def _adapter_allows_legacy(adapter: object, kind: str) -> bool:
+    return kind == "openai" and getattr(adapter, "kind", "openai") == "openai"
+
+
+def _is_legacy_openai_handle(handle: SlotHandle, *, allow_legacy: bool = True) -> bool:
+    if not allow_legacy or not _is_openai_slot_identity(handle):
+        return False
+    if isinstance(handle.job, _SessionJob) and isinstance(handle.broker, SessionBroker):
+        return True
+    has_legacy_broker = hasattr(handle.broker, "close") and hasattr(handle.broker, "_revoked")
+    if isinstance(handle.job, _SessionJob) and has_legacy_broker:
+        return True
+    return hasattr(handle.job, "revoke") and has_legacy_broker
+
+
+def _validate_relay_paths(paths: object, provider_label: str) -> RelayMountPaths:
+    if not isinstance(paths, RelayMountPaths):
+        raise ProviderIntegrityError(
+            "incomplete_slot_handle",
+            f"Slot handle for '{provider_label}' must provide RelayMountPaths.",
+        )
+    for field_name in ("source_dir", "provider_socket", "grant_dir", "proof_file"):
+        if not isinstance(getattr(paths, field_name), Path):
+            raise ProviderIntegrityError(
+                "incomplete_slot_handle",
+                f"Slot handle for '{provider_label}' has invalid relay path '{field_name}'.",
+            )
+    return paths
+
+
+def _path_within_root(path: Path, root: Path) -> bool:
+    if not path.is_absolute() or ".." in path.parts or "." in path.parts:
+        return False
+    if not path.is_relative_to(root):
+        return False
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_parent = path.parent.resolve(strict=True)
+    except OSError:
+        return False
+    if not (resolved_parent == resolved_root or resolved_parent.is_relative_to(resolved_root)):
+        return False
+    with suppress(OSError):
+        if path.is_symlink():
+            return False
+    return True
+
+
+def _verify_slot_handle_identity(
+    handle: SlotHandle,
+    *,
+    expected_slot_index: int,
+    expected_scoped_id: str,
+    expected_provider_label: str,
+    expected_port: int,
+    expected_slot_root: Path,
+    allow_legacy: bool = False,
+) -> None:
+    if (
+        type(handle.slot_index) is not int
+        or type(handle.scoped_id) is not str
+        or type(handle.provider_label) is not str
+        or type(handle.port) is not int
+        or handle.slot_index != expected_slot_index
+        or handle.scoped_id != expected_scoped_id
+        or handle.provider_label != expected_provider_label
+        or handle.port != expected_port
+    ):
+        raise ProviderIntegrityError(
+            "slot_identity_mismatch",
+            f"Slot handle identity did not match planned slot '{expected_provider_label}'.",
+        )
+    if (
+        handle.relay_paths is None
+        and _is_legacy_openai_handle(handle, allow_legacy=allow_legacy)
+        and not hasattr(handle.job, "source_dir")
+    ):
+        return
+    paths = _slot_relay_paths(handle, allow_legacy=allow_legacy)
+    for field_name in ("source_dir", "provider_socket", "grant_dir", "proof_file"):
+        candidate = getattr(paths, field_name)
+        if not _path_within_root(candidate, expected_slot_root):
+            raise ProviderIntegrityError(
+                "slot_identity_mismatch",
+                f"Slot handle relay path '{field_name}' escaped planned slot root.",
+            )
+
+
+def _validate_slot_handle(handle: SlotHandle, *, allow_legacy: bool = False) -> None:
+    for opt_hook in _OPTIONAL_CALLABLE_SLOT_HOOKS:
+        val = getattr(handle, opt_hook, None)
+        if val is not None and not callable(val):
+            raise ProviderIntegrityError(
+                "invalid_slot_hook",
+                f"Slot handle for '{handle.provider_label}' has non-callable hook '{opt_hook}'.",
+            )
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        if handle.relay_paths is not None:
+            _validate_relay_paths(handle.relay_paths, handle.provider_label)
+        return
+    _validate_relay_paths(handle.relay_paths, handle.provider_label)
+    for hook_name in _REQUIRED_CALLABLE_SLOT_HOOKS:
+        if not callable(getattr(handle, hook_name, None)):
+            raise ProviderIntegrityError(
+                "incomplete_slot_handle",
+                f"Slot handle for '{handle.provider_label}' is missing required hook '{hook_name}'.",
+            )
+
+
+def _slot_relay_paths(handle: SlotHandle, *, allow_legacy: bool = False) -> RelayMountPaths:
+    if handle.relay_paths is not None:
+        return _validate_relay_paths(handle.relay_paths, handle.provider_label)
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy) and hasattr(handle.job, "source_dir"):
+        return RelayMountPaths(
+            source_dir=handle.job.source_dir,
+            provider_socket=handle.job.provider_socket,
+            grant_dir=handle.job.grant,
+            proof_file=handle.job.proof_file,
+        )
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing relay_paths.",
+    )
+
+
+def _slot_is_revoked(handle: SlotHandle, *, allow_legacy: bool = False) -> bool:
+    if handle.is_revoked is not None:
+        result = handle.is_revoked()
+        if type(result) is not bool:
+            raise ProviderIntegrityError("invalid_slot_hook", "Slot is_revoked hook must return bool.")
+        return result
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        return bool(handle.broker._revoked.is_set())
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing is_revoked hook.",
+    )
+
+
+def _legacy_lease_route_state(lease) -> str:
+    if lease is None:
+        return "retired"
+    status = lease.status()
+    if status == "pending":
+        return "pending" if lease.deadline_ns > time.monotonic_ns() else "retired"
+    if status == "active":
+        return "active" if lease.active() else "retired"
+    return "retired"
+
+
+def _slot_route_state(handle: SlotHandle, *, allow_legacy: bool = False) -> str:
+    if handle.route_state is not None:
+        result = handle.route_state()
+        if type(result) is not str or result not in _VALID_SLOT_ROUTE_STATES:
+            raise ProviderIntegrityError("invalid_slot_hook", "Slot route_state hook returned invalid state.")
+        return result
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        return _legacy_lease_route_state(getattr(handle.job, "lease", None))
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing route_state hook.",
+    )
+
+
+def _slot_has_active_clients(handle: SlotHandle, *, allow_legacy: bool = False) -> bool:
+    if handle.has_active_clients is not None:
+        result = handle.has_active_clients()
+        if type(result) is not bool:
+            raise ProviderIntegrityError("invalid_slot_hook", "Slot has_active_clients hook must return bool.")
+        return result
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        if isinstance(handle.broker, SessionBroker):
+            with handle.broker._lock:
+                return bool(handle.broker._clients)
+        return False
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing has_active_clients hook.",
+    )
+
+
+def _slot_revoke_grant(handle: SlotHandle, *, allow_legacy: bool = False) -> None:
+    if handle.revoke_grant is not None:
+        handle.revoke_grant()
+        return
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        handle.job.revoke()
+        return
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing revoke_grant hook.",
+    )
+
+
+def _slot_close_broker(handle: SlotHandle, *, allow_legacy: bool = False) -> None:
+    if handle.close_broker is not None:
+        handle.close_broker()
+        return
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        handle.broker.close()
+        return
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing close_broker hook.",
+    )
+
+
+def _slot_activate_route(handle: SlotHandle, *, allow_legacy: bool = False) -> None:
+    if handle.activate_route is not None:
+        handle.activate_route()
+        return
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        handle.job.activate()
+        return
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing activate_route hook.",
+    )
+
+
+def _slot_lease_release_confirmed(handle: SlotHandle, *, allow_legacy: bool = False) -> bool:
+    checker = handle.lease_release_confirmed
+    if checker is not None:
+        result = checker()
+        if type(result) is not bool:
+            raise ProviderIntegrityError(
+                "invalid_slot_hook", "Slot lease_release_confirmed hook must return bool.",
+            )
+        return result
+    if _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        return True
+    raise ProviderIntegrityError(
+        "incomplete_slot_handle",
+        f"Slot handle for '{handle.provider_label}' is missing lease_release_confirmed hook.",
+    )
+
+
+def _extract_mount_paths(job_or_paths: _SessionJob | RelayMountPaths) -> RelayMountPaths:
+    if isinstance(job_or_paths, RelayMountPaths):
+        return job_or_paths
+    return RelayMountPaths(
+        source_dir=job_or_paths.source_dir,
+        provider_socket=job_or_paths.provider_socket,
+        grant_dir=job_or_paths.grant,
+        proof_file=job_or_paths.proof_file,
+    )
+
+
+def _verify_relay_mounts(details: dict, job: _SessionJob | RelayMountPaths) -> None:
+    paths = _extract_mount_paths(job)
     expected = {
-        "/source": job.source_dir,
-        "/provider": job.provider_socket.parent,
-        "/grant": job.grant,
-        "/proof": job.proof_file.parent,
+        "/source": paths.source_dir,
+        "/provider": paths.provider_socket.parent,
+        "/grant": paths.grant_dir,
+        "/proof": paths.proof_file.parent,
     }
     actual_mounts = details.get("Mounts") or []
     if len(actual_mounts) != len(expected) or {m.get("Destination") for m in actual_mounts} != set(expected):
@@ -877,20 +1341,23 @@ def _verify_relay_mounts(details: dict, job: _SessionJob) -> None:
             raise RuntimeError("Relay bind mount failed verification")
 
 
-def _verify_relay_labels(relay_id: str, details: dict, job: _SessionJob, *, prepared=False) -> None:
+def _verify_relay_labels(
+    relay_id: str, details: dict, job: _SessionJob | RelayMountPaths, *, prepared: bool = False,
+) -> None:
     if not prepared:
         expected_proc = (details.get("ProcessLabel") or "").encode("ascii")
         effective_proc = podman("exec", relay_id, "cat", "/proc/self/attr/current").stdout.removesuffix(b"\0")
         if effective_proc != expected_proc:
             raise RuntimeError("Unexpected effective relay SELinux process label")
     expected_mount = (details.get("MountLabel") or "").encode("ascii")
+    mount_paths = _extract_mount_paths(job)
     paths = (
-        job.source_dir,
-        job.provider_socket.parent,
-        job.provider_socket,
-        job.grant,
-        job.proof_file.parent,
-        job.proof_file,
+        mount_paths.source_dir,
+        mount_paths.provider_socket.parent,
+        mount_paths.provider_socket,
+        mount_paths.grant_dir,
+        mount_paths.proof_file.parent,
+        mount_paths.proof_file,
     )
     for path in paths:
         label = host_output("getfattr", "--only-values", "-n", "security.selinux", "--", str(path)).removesuffix(b"\0")
@@ -924,28 +1391,113 @@ def _verify_sibling_mcs(other_containers: list[str], relay_mcs: set[int]) -> Non
             raise RuntimeError(f"Relay MCS collided with sibling container {name}")
 
 
-def _verify_relay_isolation(relay_id: str, relay_image: str, pod_id: str, agent_level: str,
-                            job: _SessionJob, other_containers: list[str], *, prepared=False) -> bytes:
-    details = inspected("container", "inspect", relay_id)
+def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
+    if not isinstance(sec_opt, list) or type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
+        return False
+    if sec_opt == ["no-new-privileges"]:
+        return True
+    return len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}"}
+
+
+def _random_relay_mcs_level(forbidden_level: str) -> str:
+    forbidden_match = _LEVEL_RE.fullmatch(forbidden_level or "")
+    forbidden_pair = set(map(int, forbidden_match.groups())) if forbidden_match else set()
+    while True:
+        first = secrets.randbelow(1024)
+        second = secrets.randbelow(1024)
+        if first != second and {first, second} != forbidden_pair:
+            low, high = (first, second) if first < second else (second, first)
+            return f"s0:c{low},c{high}"
+
+
+def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool) -> bool:
     host = details["HostConfig"]
     config = details["Config"]
+    caps_ok = (not details.get("EffectiveCaps")) if require_effective_caps else True
+    return (
+        bool(host.get("ReadonlyRootfs"))
+        and not host.get("Privileged")
+        and host.get("IpcMode") == "private"
+        and host.get("PidMode") == "private"
+        and host.get("CgroupMode") == "private"
+        and config.get("User") == "0:0"
+        and caps_ok
+        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level)
+    )
+
+
+def _verify_relay_static_config(
+    details: dict,
+    relay_image: str,
+    pod_id: str,
+    agent_level: str,
+    *,
+    require_effective_caps: bool,
+    expected_id: str | None = None,
+) -> set[int]:
     relay_mcs = _mcs_pair(details.get("ProcessLabel") or "")
     mount_label = details.get("MountLabel") or ""
-    if ((prepared and details.get("Id") != relay_id) or not relay_mcs
-            or not MOUNT_LABEL.fullmatch(mount_label)
-            or (details.get("ProcessLabel") or "").split(":", 3)[-1] != mount_label.split(":", 3)[-1]
-            or details.get("Pod") != pod_id
-            or details.get("Image", "").removeprefix(_IMAGE_DIGEST_PREFIX) != relay_image.removeprefix(_IMAGE_DIGEST_PREFIX)
-            or not host.get("ReadonlyRootfs") or host.get("Privileged")
-            or host.get("IpcMode") != "private" or host.get("PidMode") != "private"
-            or host.get("CgroupMode") != "private" or config.get("User") != "0:0"
-            or details.get("EffectiveCaps") or host.get("SecurityOpt") != ["no-new-privileges"]):
+    relay_level = (details.get("ProcessLabel") or "").split(":", 3)[-1]
+    image_ok = (
+        details.get("Image", "").removeprefix(_IMAGE_DIGEST_PREFIX)
+        == relay_image.removeprefix(_IMAGE_DIGEST_PREFIX)
+    )
+    labels_ok = bool(relay_mcs) and bool(MOUNT_LABEL.fullmatch(mount_label)) and relay_level == mount_label.split(":", 3)[-1]
+    if (
+        (expected_id is not None and details.get("Id") != expected_id)
+        or not labels_ok
+        or details.get("Pod") != pod_id
+        or not image_ok
+        or not _verify_relay_host_flags(details, relay_level, require_effective_caps=require_effective_caps)
+    ):
         raise RuntimeError("Relay container failed isolation verification")
     agent_match = _LEVEL_RE.fullmatch(agent_level)
     if not agent_match or set(map(int, agent_match.groups())) == relay_mcs:
         raise RuntimeError("Relay MCS collided with agent level")
+    return relay_mcs
+
+
+def _verify_relay_prestart(
+    relay_id: str,
+    relay_image: str,
+    pod_id: str,
+    agent_level: str,
+    job: _SessionJob | RelayMountPaths,
+    other_containers: list[str],
+    *,
+    expected_id: str | None = None,
+) -> None:
+    """Verify relay config, mounts, and non-colliding MCS against agent and siblings BEFORE start."""
+    details = inspected("container", "inspect", relay_id)
+    relay_mcs = _verify_relay_static_config(
+        details, relay_image, pod_id, agent_level,
+        require_effective_caps=False, expected_id=expected_id,
+    )
+    _verify_relay_mounts(details, job)
+    _verify_sibling_mcs(other_containers, relay_mcs)
+
+
+def _verify_relay_isolation(
+    relay_id: str,
+    relay_image: str,
+    pod_id: str,
+    agent_level: str,
+    job: _SessionJob | RelayMountPaths,
+    other_containers: list[str],
+    *,
+    prepared: bool = False,
+    ready_path: Path | None = None,
+) -> bytes:
+    details = inspected("container", "inspect", relay_id)
+    relay_mcs = _verify_relay_static_config(
+        details, relay_image, pod_id, agent_level,
+        require_effective_caps=True, expected_id=relay_id if prepared else None,
+    )
     if prepared:
-        _verify_prepared_relay_log(details, job.ready_path)
+        resolved_ready = ready_path if ready_path is not None else getattr(job, "ready_path", None)
+        if resolved_ready is None:
+            raise RuntimeError("Missing prepared provider relay readiness path")
+        _verify_prepared_relay_log(details, resolved_ready)
     _verify_relay_mounts(details, job)
     _verify_relay_labels(relay_id, details, job, prepared=prepared)
     _verify_sibling_mcs(other_containers, relay_mcs)
@@ -957,6 +1509,139 @@ def _remove_container_verified(container_id: str) -> None:
     exists = podman("container", "exists", container_id, check=False, timeout=4)
     if exists.returncode != 1:
         raise RuntimeError(f"Could not confirm container removal ({container_id[:12]})")
+
+
+def _normalize_lock_root(state_dir: Path) -> Path:
+    path = Path(state_dir)
+    if not path.is_absolute():
+        raise RuntimeError("Session lock directory must be absolute")
+    parts = [part for part in path.parts[1:] if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise RuntimeError("Session lock directory is not normalized")
+    if parts[0] == "home":
+        home_path = Path("/home")
+        var_home = Path("/var/home")
+        try:
+            home_stat = os.lstat(home_path)
+            if stat.S_ISLNK(home_stat.st_mode) and home_stat.st_uid == 0 and home_path.resolve(strict=True) == var_home:
+                vh_stat = os.lstat(var_home)
+                if stat.S_ISDIR(vh_stat.st_mode) and vh_stat.st_uid == 0:
+                    return var_home.joinpath(*parts[1:])
+        except OSError:
+            raise RuntimeError(_ERR_UNTRUSTED_LOCK) from None
+    return Path("/", *parts)
+
+
+_SESSION_LOCK_DIRNAME = "session-locks"
+_LEGACY_SESSION_LOCK_DIRNAME = "openai"
+
+
+def _default_session_lock_dir() -> Path:
+    """Resolve the provider-neutral host-private session lock root (~/.config/oc-sandbox/session-locks)."""
+    try:
+        cfg_dir = default_config_dir()
+    except ProviderConfigError as exc:
+        raise RouteUnavailable(Reason.PROOF_FAILED) from exc
+    return cfg_dir / _SESSION_LOCK_DIRNAME
+
+
+def _legacy_companion_lock_dir(state_dir: Path) -> Path | None:
+    """Return the legacy ~/.config/oc-sandbox/openai lock root when locking the default root."""
+    try:
+        home = _normalize_lock_root(_account_home())
+    except ProviderConfigError:
+        return None
+    target = _normalize_lock_root(state_dir)
+    default_root = _normalize_lock_root(home / ".config" / "oc-sandbox" / _SESSION_LOCK_DIRNAME)
+    if target != default_root:
+        return None
+    return default_root.parent / _LEGACY_SESSION_LOCK_DIRNAME
+
+
+def _creatable_lock_ancestors(target: Path, home: Path) -> frozenset[Path]:
+    default_root = _normalize_lock_root(home / ".config" / "oc-sandbox" / _SESSION_LOCK_DIRNAME)
+    if target != default_root:
+        return frozenset()
+    return frozenset({default_root.parent.parent, default_root.parent, default_root})
+
+
+def _open_or_create_lock_component(dir_fd: int, part: str, *, allow_create: bool) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(part, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not allow_create:
+            raise
+        try:
+            os.mkdir(part, 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+        return os.open(part, flags, dir_fd=dir_fd)
+
+
+def _open_lock_parent_fd(state_dir: Path, *, create_default: bool = False) -> int:
+    target = _normalize_lock_root(state_dir)
+    uid = os.geteuid()
+    try:
+        home = _normalize_lock_root(_account_home())
+        sandbox = home / "opencode-sandbox"
+    except ProviderConfigError as exc:
+        raise RuntimeError(f"Untrusted account home for session lock: {exc}") from None
+    creatable = _creatable_lock_ancestors(target, home) if create_default else frozenset()
+    parts = [part for part in target.parts[1:] if part]
+    dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    current = Path("/")
+    try:
+        for index, part in enumerate(parts):
+            current = current / part
+            is_last = index == len(parts) - 1
+            if _inside_sandbox(current, sandbox, check_contains=is_last):
+                raise RuntimeError("Session lock directory overlaps agent sandbox")
+            next_fd = _open_or_create_lock_component(dir_fd, part, allow_create=(current in creatable))
+            os.close(dir_fd)
+            dir_fd = next_fd
+            try:
+                info = os.fstat(dir_fd)
+                _check_dir_stat(info, current=current, is_target=is_last, uid=uid)
+            except ProviderConfigError:
+                raise RuntimeError(_ERR_UNTRUSTED_LOCK) from None
+            if is_last and (info.st_mode & 0o077):
+                raise RuntimeError(_ERR_UNTRUSTED_LOCK)
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def _verify_locked_path_identity(
+    state_dir: Path, parent_fd: int, sess_fd: int, lock_fd: int, lock_name: str, uid: int,
+) -> None:
+    """Recheck parent, sessions dir, and lock file inodes against their live paths after flock."""
+    live_parent_fd = _open_lock_parent_fd(state_dir)
+    try:
+        if not os.path.samestat(os.fstat(parent_fd), os.fstat(live_parent_fd)):
+            raise RuntimeError(_ERR_LOCK_CHANGED)
+        try:
+            live_sess = os.stat("sessions", dir_fd=live_parent_fd, follow_symlinks=False)
+        except OSError:
+            raise RuntimeError(_ERR_LOCK_CHANGED) from None
+        pinned_sess = os.fstat(sess_fd)
+        if (
+            not stat.S_ISDIR(live_sess.st_mode)
+            or live_sess.st_uid != uid
+            or live_sess.st_mode & 0o077
+            or not os.path.samestat(pinned_sess, live_sess)
+        ):
+            raise RuntimeError(_ERR_LOCK_CHANGED)
+        post_fd = os.fstat(lock_fd)
+        try:
+            post_path = os.stat(lock_name, dir_fd=sess_fd, follow_symlinks=False)
+        except OSError:
+            raise RuntimeError("Session lock file changed during acquisition") from None
+        if not os.path.samestat(post_fd, post_path) or post_fd.st_nlink != 1:
+            raise RuntimeError("Session lock file changed during acquisition")
+    finally:
+        os.close(live_parent_fd)
 
 
 def _id_filter(container_id: str) -> str:
@@ -999,35 +1684,78 @@ def _remove_filtered_container(container_id: str, selector: tuple[str, ...], *, 
         raise RuntimeError("Could not confirm removal by the exact container selector")
 
 
-def _open_instance_lock(state_dir: Path, instance: str):
-    """Acquire an exclusive per-instance launch lock under the private OpenAI state dir."""
-    parent_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def _open_instance_lock_at_parent(state_dir: Path, parent_fd: int, instance: str, uid: int) -> int:
     try:
+        os.mkdir("sessions", 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    sess_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        sinfo = os.fstat(sess_fd)
+        if sinfo.st_uid != uid or sinfo.st_mode & 0o077:
+            raise RuntimeError(_ERR_UNTRUSTED_LOCK)
+        lock_name = f"{instance}.lock"
+        lock_fd = os.open(
+            lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sess_fd
+        )
         try:
-            os.mkdir("sessions", 0o700, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-        sess_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
-        try:
-            sinfo = os.fstat(sess_fd)
-            if sinfo.st_uid != os.getuid() or sinfo.st_mode & 0o077:
-                raise RuntimeError("Untrusted session lock directory")
-            lock_fd = os.open(
-                f"{instance}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sess_fd
-            )
-            try:
-                linfo = os.fstat(lock_fd)
-                if not stat.S_ISREG(linfo.st_mode) or linfo.st_uid != os.getuid() or linfo.st_mode & 0o077:
-                    raise RuntimeError("Untrusted session lock file")
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BaseException:
-                os.close(lock_fd)
-                raise
-            return lock_fd
-        finally:
-            os.close(sess_fd)
+            linfo = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(linfo.st_mode)
+                or linfo.st_uid != uid
+                or linfo.st_mode & 0o077
+                or linfo.st_nlink != 1
+            ):
+                raise RuntimeError("Untrusted session lock file")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _verify_locked_path_identity(state_dir, parent_fd, sess_fd, lock_fd, lock_name, uid)
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        return lock_fd
+    finally:
+        os.close(sess_fd)
+
+
+def _open_instance_lock(state_dir: Path, instance: str):
+    """Acquire an exclusive per-instance launch lock under a host-private lock root."""
+    if type(instance) is not str or not _INSTANCE_NAME.fullmatch(instance):
+        raise RuntimeError("Malformed instance name for session lock")
+    uid = os.geteuid()
+    parent_fd = _open_lock_parent_fd(state_dir, create_default=True)
+    try:
+        return _open_instance_lock_at_parent(state_dir, parent_fd, instance, uid)
     finally:
         os.close(parent_fd)
+
+
+def _open_optional_legacy_lock(legacy_dir: Path, instance: str) -> int | None:
+    """Acquire the legacy openai/sessions/<instance>.lock when legacy_dir exists; skip only if absent."""
+    uid = os.geteuid()
+    try:
+        parent_fd = _open_lock_parent_fd(legacy_dir, create_default=False)
+    except FileNotFoundError:
+        return None
+    try:
+        return _open_instance_lock_at_parent(legacy_dir, parent_fd, instance, uid)
+    finally:
+        os.close(parent_fd)
+
+
+def _open_instance_locks(state_dir: Path, instance: str) -> list[int]:
+    """Acquire the primary lock and, for the default root, coordinate with any existing legacy lock."""
+    primary_fd = _open_instance_lock(state_dir, instance)
+    legacy_dir = _legacy_companion_lock_dir(state_dir)
+    if legacy_dir is None:
+        return [primary_fd]
+    try:
+        legacy_fd = _open_optional_legacy_lock(legacy_dir, instance)
+    except BaseException:
+        os.close(primary_fd)
+        raise
+    if legacy_fd is None:
+        return [primary_fd]
+    return [primary_fd, legacy_fd]
 
 
 def _wait_relay_bound(relay_id: str, port: int = RELAY_PORT_MIN) -> None:
@@ -1335,6 +2063,7 @@ def _build_relay_args(
     if slot_index is None:
         relay_name = relay_name_override or spec["relay"]
         role_labels = ["--label", "oc.role=openai-relay"]
+        mcs_args: list[str] = []
         port_args: list[str] = [str(port), "--defer-bind"] if defer_bind else []
     else:
         relay_name = relay_name_override or f"{spec['pod']}-relay-{slot_index}"
@@ -1343,6 +2072,7 @@ def _build_relay_args(
             "--label", f"oc.provider-slot={slot_index}",
             "--label", f"oc.provider={provider_label}",
         ]
+        mcs_args = ["--security-opt", f"label=level:{_random_relay_mcs_level(spec.get('level', ''))}"]
         port_args = [str(port), "--defer-bind"] if defer_bind else [str(port)]
     log_args = ["--log-driver=none"]
     if "_prepared_pod" in spec:
@@ -1356,7 +2086,7 @@ def _build_relay_args(
         *role_labels,
         "--http-proxy=false", "--image-volume=ignore", *log_args, "--restart=no",
         "--user=0:0", "--ipc=private", "--pid=private", "--cgroupns=private",
-        "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args,
         "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
@@ -1515,15 +2245,24 @@ def _launch_agent_tty(
 
 
 class _SlotState:
-    def __init__(self, slot_cm, handle: SlotHandle, slot_root: Path):
+    def __init__(self, slot_cm, handle: SlotHandle, slot_root: Path, *, allow_legacy: bool = False):
         self.slot_cm = slot_cm
         self.handle = handle
         self.slot_root = slot_root
+        self.allow_legacy = allow_legacy
         self.relay_id: str | None = None
         self.creating_relay = False
+        self.create_unconfirmed = False
         self.retiring = False
         self.retired = False
+        self.retire_owner_active = False
+        self.retire_timed_out = False
+        self.grant_revoked = False
+        self.broker_closed = False
+        self.revoke_or_close_failed = False
+        self.release_gate_opened = False
         self.exited = False
+        self.store_released = False
         self.lease_confirmed_released = False
 
 
@@ -1543,6 +2282,7 @@ class _SessionSlotCoordinator:
         self._pending_creates: dict[_PreparedCreateReceipt, int | None] = {}
         self._verified_creates: dict[str, _PreparedCreateReceipt] = {}
         self._retire_threads: list[threading.Thread] = []
+        self._retire_thread_slots: dict[threading.Thread, int] = {}
         self._cleanup_error: Exception | None = None
         self.guarded_creation = False
         self.prepared_scope = False
@@ -1577,16 +2317,57 @@ class _SessionSlotCoordinator:
                 self._slot_root_ids[slot_root] = (dev, ino)
                 self._slot_root_fds[slot_root] = (parent_fd, fd)
 
-    def register_slot(self, slot_cm, handle: SlotHandle, slot_root: Path | None = None) -> _SlotState:
-        resolved_root = slot_root if slot_root is not None else handle.job.root
-        state = _SlotState(slot_cm, handle, resolved_root)
-        should_revoke = False
+    def slot_allows_legacy(self, slot_index: int) -> bool:
         with self._lock:
+            state = self._slots.get(slot_index)
+            return bool(state.allow_legacy) if state is not None else False
+
+    def _bind_registered_authority(self, state: _SlotState) -> None:
+        if state.handle.bind_release_authority is None:
+            return
+        try:
+            state.handle.bind_release_authority(lambda s=state: self._is_release_authorized(s))
+        except Exception:
+            with self._lock:
+                self._slots.pop(state.handle.slot_index, None)
+            raise
+
+    def register_slot(
+        self,
+        slot_cm,
+        handle: SlotHandle,
+        slot_root: Path | None = None,
+        *,
+        allow_legacy: bool | None = None,
+    ) -> _SlotState:
+        effective_legacy = _is_openai_slot_identity(handle) if allow_legacy is None else bool(allow_legacy)
+        _validate_slot_handle(handle, allow_legacy=effective_legacy)
+        if slot_root is not None:
+            resolved_root = slot_root
+        elif _is_legacy_openai_handle(handle, allow_legacy=effective_legacy):
+            resolved_root = handle.job.root
+        else:
+            raise ProviderIntegrityError(
+                "incomplete_slot_handle",
+                f"Slot handle for '{handle.provider_label}' requires explicit slot_root.",
+            )
+        state = _SlotState(slot_cm, handle, resolved_root, allow_legacy=effective_legacy)
+        try:
+            already_revoked = _slot_is_revoked(handle, allow_legacy=effective_legacy)
+        except Exception as exc:
+            self._record_error(exc)
+            already_revoked = True
+        with self._lock:
+            if handle.slot_index in self._slots:
+                raise ProviderIntegrityError(
+                    "duplicate_slot_registration",
+                    f"Slot index {handle.slot_index} is already registered.",
+                )
             self._slots[handle.slot_index] = state
             self._remember_slot_root_locked(resolved_root)
-            if handle.slot_index in self._pre_revoked or handle.broker._revoked.is_set():
-                self._pre_revoked.discard(handle.slot_index)
-                should_revoke = True
+            should_revoke = handle.slot_index in self._pre_revoked or already_revoked
+            self._pre_revoked.discard(handle.slot_index)
+        self._bind_registered_authority(state)
         if should_revoke:
             self.on_revoke(handle.slot_index)
         return state
@@ -1640,6 +2421,8 @@ class _SessionSlotCoordinator:
             return True
 
     def finish_relay_create(self, slot_index: int, relay_id: str | None) -> bool:
+        deny_state: _SlotState | None = None
+        result = False
         with self._lock:
             state = self._slots.get(slot_index)
             if state is None:
@@ -1650,12 +2433,17 @@ class _SessionSlotCoordinator:
                 state.relay_id = relay_id
                 if state.handle.mark_relay_created is not None:
                     state.handle.mark_relay_created()
-                return not state.retiring
-            if self._cleanup_error is None:
-                self._cleanup_error = RuntimeError(
-                    "Podman relay create did not complete with a verified container ID"
-                )
-            return False
+                result = not state.retiring
+            else:
+                state.create_unconfirmed = True
+                deny_state = state
+                if self._cleanup_error is None:
+                    self._cleanup_error = RuntimeError(
+                        "Podman relay create did not complete with a verified container ID"
+                    )
+        if deny_state is not None:
+            self._deny_slot_release(deny_state)
+        return result
 
     def verify_create_receipt(self, receipt: _PreparedCreateReceipt, *, slot_index: int | None = None) -> None:
         with self._lock:
@@ -1714,62 +2502,292 @@ class _SessionSlotCoordinator:
                         return False
             return True
 
+    def _record_error_locked(self, exc: Exception) -> None:
+        if self._cleanup_error is None:
+            self._cleanup_error = exc
+
     def _record_error(self, exc: Exception) -> None:
         with self._lock:
-            if self._cleanup_error is None:
-                self._cleanup_error = exc
+            self._record_error_locked(exc)
 
-    def _exit_slot_lease(self, state: _SlotState) -> None:
+    def _is_release_authorized_locked(self, state: _SlotState) -> bool:
+        relay_gone = state.relay_id is None or state.relay_id in self._removed_containers
+        return (
+            state.exited
+            and not state.creating_relay
+            and not state.create_unconfirmed
+            and not state.retire_timed_out
+            and state.grant_revoked
+            and state.broker_closed
+            and not state.revoke_or_close_failed
+            and relay_gone
+        )
+
+    def _is_release_authorized(self, state: _SlotState) -> bool:
+        with self._lock:
+            return self._is_release_authorized_locked(state)
+
+    def _claim_slot_settlement(self, state: _SlotState, leaf_claim: Callable[[], bool]) -> bool:
+        """Authorize publication under state.lock -> coordinator._lock -> release_gate._lock (zero I/O)."""
+        with self._lock:
+            if (
+                not self._is_release_authorized_locked(state)
+                or not state.store_released
+                or state.lease_confirmed_released
+            ):
+                return False
+            return leaf_claim() is True
+
+    def _deny_slot_release(self, state: _SlotState) -> None:
+        if state.handle.deny_lease_release is not None:
+            try:
+                state.handle.deny_lease_release()
+            except Exception as exc:
+                self._record_error(exc)
+
+    def _invoke_slot_finalize(self, state: _SlotState, finalize: Callable[..., bool]) -> bool:
         try:
-            state.slot_cm.__exit__(None, None, None)
+            if "authorizer" in inspect.signature(finalize).parameters:
+                settled = finalize(
+                    authorizer=lambda leaf_claim, s=state: self._claim_slot_settlement(s, leaf_claim),
+                )
+            else:
+                settled = finalize()
+        except Exception as exc:
+            self._deny_slot_release(state)
+            self._record_error(exc)
+            return False
+        if settled is not True:
+            self._record_error(
+                RuntimeError("Slot durable lease hold could not be settled after retirement")
+            )
+            return False
+        return True
+
+    def _finalize_slot_hold(self, state: _SlotState) -> None:
+        with self._lock:
+            if state.retire_timed_out or state.revoke_or_close_failed or not state.store_released:
+                return
+            if state.lease_confirmed_released:
+                return
+        finalize = getattr(state.handle, "finalize_lease_release", None)
+        if callable(finalize) and not self._invoke_slot_finalize(state, finalize):
+            return
+        try:
+            confirmed = _slot_lease_release_confirmed(state.handle, allow_legacy=state.allow_legacy)
         except Exception as exc:
             self._record_error(exc)
             return
-        checker = state.handle.lease_release_confirmed
-        if checker is not None and not checker():
+        if not confirmed:
             self._record_error(
                 RuntimeError("Slot lease release was not confirmed in the connection store")
             )
             return
         with self._lock:
-            state.lease_confirmed_released = True
+            if not state.retire_timed_out:
+                state.lease_confirmed_released = True
+                state.retired = True
 
-    def _finish_slot_retirement(self, state: _SlotState) -> None:
+    def _exit_slot_lease(self, state: _SlotState, *, finalize_hold: bool) -> None:
         try:
-            state.handle.job.revoke()
+            state.slot_cm.__exit__(None, None, None)
         except Exception as exc:
+            self._deny_slot_release(state)
             self._record_error(exc)
+            return
+        with self._lock:
+            if state.retire_timed_out:
+                return
+            state.store_released = True
+        if finalize_hold or getattr(state.handle, "finalize_lease_release", None) is None:
+            self._finalize_slot_hold(state)
+
+    def _claim_retire_ownership(self, state: _SlotState) -> tuple[bool, bool, str | None]:
+        """Return (already_done, claimed, fallback_relay_id_to_remove)."""
+        timed_out = False
+        fallback_rid: str | None = None
+        with self._lock:
+            if state.exited and state.lease_confirmed_released and not state.retire_timed_out:
+                return True, False, None
+            if state.retire_owner_active or state.retire_timed_out:
+                state.retire_timed_out = True
+                timed_out = True
+                rid = state.relay_id
+                fallback_rid = rid if (rid is not None and rid not in self._removed_containers) else None
+            else:
+                state.retire_owner_active = True
+                return False, True, None
+        if timed_out:
+            self._deny_slot_release(state)
+        return False, False, fallback_rid
+
+    def _run_slot_shutdown_step(self, state: _SlotState, action: Callable[[], None], flag_attr: str) -> None:
         try:
-            state.handle.broker.close()
+            action()
+            with self._lock:
+                setattr(state, flag_attr, True)
         except Exception as exc:
+            with self._lock:
+                state.revoke_or_close_failed = True
+            self._deny_slot_release(state)
             self._record_error(exc)
+
+    def _revoke_and_close_slot(self, state: _SlotState) -> None:
+        with self._lock:
+            need_revoke = not state.grant_revoked
+            need_close = not state.broker_closed
+        if need_revoke:
+            self._run_slot_shutdown_step(
+                state, lambda: _slot_revoke_grant(state.handle, allow_legacy=state.allow_legacy), "grant_revoked",
+            )
+        if need_close:
+            self._run_slot_shutdown_step(
+                state, lambda: _slot_close_broker(state.handle, allow_legacy=state.allow_legacy), "broker_closed",
+            )
+
+    def _remove_slot_relay_if_needed(self, state: _SlotState) -> bool:
         with self._lock:
             relay_id = state.relay_id
             creating = state.creating_relay
+            already_removed = relay_id in self._removed_containers if relay_id is not None else True
         if creating and relay_id is None:
-            # Relay creation is still in flight; retain the durable lease until creation finishes and is cleaned up.
-            return
-        relay_removed = True
-        if relay_id is not None:
+            return False
+        if relay_id is not None and not already_removed:
             try:
                 self.remove_created_container(relay_id)
                 with self._lock:
                     self._removed_containers.add(relay_id)
-                if state.handle.confirm_relay_removed is not None:
-                    state.handle.confirm_relay_removed()
             except Exception as exc:
-                relay_removed = False
                 self._record_error(exc)
-        if not relay_removed:
-            # Retain the session lease on disk when relay container removal cannot be confirmed.
+        return True
+
+    def _check_broker_quiescent(self, state: _SlotState) -> bool:
+        try:
+            has_clients = _slot_has_active_clients(state.handle, allow_legacy=state.allow_legacy)
+        except Exception as exc:
+            self._deny_slot_release(state)
+            self._record_error(exc)
+            return False
+        if has_clients:
+            self._deny_slot_release(state)
+            self._record_error(RuntimeError("Slot broker still has active clients during teardown"))
+            return False
+        return True
+
+    def _can_release_slot_locked(self, state: _SlotState, *, broker_quiescent: bool) -> bool:
+        relay_gone = state.relay_id is None or state.relay_id in self._removed_containers
+        return (
+            not state.creating_relay
+            and not state.create_unconfirmed
+            and not state.retire_timed_out
+            and state.grant_revoked
+            and state.broker_closed
+            and not state.revoke_or_close_failed
+            and broker_quiescent
+            and relay_gone
+        )
+
+    def _remove_timed_out_fallback_relay(self, fallback_rid: str | None, *, remove_relay_if_timed_out: bool) -> None:
+        self._record_error(RuntimeError("Slot retirement worker is still active"))
+        if not remove_relay_if_timed_out or fallback_rid is None:
             return
+        try:
+            self.remove_created_container(fallback_rid)
+            with self._lock:
+                self._removed_containers.add(fallback_rid)
+        except Exception as exc:
+            self._record_error(exc)
+
+    def _open_relay_confirm_gate(self, state: _SlotState, *, broker_quiescent: bool) -> bool:
+        open_confirm_relay = False
+        invariants_ok = True
         with self._lock:
-            should_exit = not state.exited
-            state.exited = True
-        if should_exit:
-            self._exit_slot_lease(state)
+            if not self._can_release_slot_locked(state, broker_quiescent=broker_quiescent):
+                self._record_error_locked(RuntimeError("Slot release invariants were not satisfied during teardown"))
+                invariants_ok = False
+            elif state.relay_id is not None and not state.release_gate_opened:
+                state.release_gate_opened = True
+                open_confirm_relay = True
+        if not invariants_ok:
+            self._deny_slot_release(state)
+            return False
+        if open_confirm_relay and state.handle.confirm_relay_removed is not None:
+            try:
+                state.handle.confirm_relay_removed()
+            except Exception as exc:
+                with self._lock:
+                    state.revoke_or_close_failed = True
+                self._deny_slot_release(state)
+                self._record_error(exc)
+                return False
+        return True
+
+    def _authorize_slot_release(self, state: _SlotState) -> bool:
+        if state.handle.authorize_lease_release is not None:
+            try:
+                state.handle.authorize_lease_release()
+            except Exception as exc:
+                with self._lock:
+                    state.revoke_or_close_failed = True
+                self._deny_slot_release(state)
+                self._record_error(exc)
+                return False
+        if not self._is_release_authorized(state):
+            self._deny_slot_release(state)
+            self._record_error(RuntimeError("Slot release authority lapsed before lease exit"))
+            return False
+        return True
+
+    def _complete_slot_release(
+        self, state: _SlotState, *, broker_quiescent: bool, finalize_hold: bool,
+    ) -> None:
+        if not self._open_relay_confirm_gate(state, broker_quiescent=broker_quiescent):
+            return
+        should_exit = False
+        invariants_ok = True
         with self._lock:
-            state.retired = True
+            if not self._can_release_slot_locked(state, broker_quiescent=broker_quiescent):
+                self._record_error_locked(RuntimeError("Slot release invariants changed before lease exit"))
+                invariants_ok = False
+            elif not state.exited:
+                state.exited = True
+                should_exit = True
+        if not invariants_ok:
+            self._deny_slot_release(state)
+            return
+        if should_exit and self._authorize_slot_release(state):
+            self._exit_slot_lease(state, finalize_hold=finalize_hold)
+        with self._lock:
+            if state.lease_confirmed_released and not state.retire_timed_out:
+                state.retired = True
+
+    def _try_release_slot_lease(
+        self,
+        state: _SlotState,
+        *,
+        remove_relay_if_timed_out: bool = False,
+        finalize_hold: bool = True,
+    ) -> None:
+        done, claimed, fallback_rid = self._claim_retire_ownership(state)
+        if done:
+            return
+        if not claimed:
+            self._remove_timed_out_fallback_relay(
+                fallback_rid, remove_relay_if_timed_out=remove_relay_if_timed_out,
+            )
+            return
+        try:
+            self._revoke_and_close_slot(state)
+            if not self._remove_slot_relay_if_needed(state):
+                return
+            broker_quiescent = self._check_broker_quiescent(state)
+            self._complete_slot_release(state, broker_quiescent=broker_quiescent, finalize_hold=finalize_hold)
+        finally:
+            with self._lock:
+                state.retire_owner_active = False
+
+    def _finish_slot_retirement(self, state: _SlotState, *, finalize_hold: bool = True) -> None:
+        self._try_release_slot_lease(state, finalize_hold=finalize_hold)
 
     def _start_slot_retirement(self, slot_index: int, *, stop_if_last: bool) -> None:
         with self._lock:
@@ -1789,14 +2807,17 @@ class _SessionSlotCoordinator:
             worker = threading.Thread(
                 target=self._finish_slot_retirement,
                 args=(state,),
+                kwargs={"finalize_hold": False},
                 name=f"oc-slot-retire-{slot_index}",
                 daemon=False,
             )
             self._retire_threads.append(worker)
+            self._retire_thread_slots[worker] = slot_index
             try:
                 worker.start()
             except RuntimeError as exc:
                 self._retire_threads.remove(worker)
+                self._retire_thread_slots.pop(worker, None)
                 state.retiring = False
                 if self._cleanup_error is None:
                     self._cleanup_error = exc
@@ -1815,52 +2836,77 @@ class _SessionSlotCoordinator:
 
     def any_active(self) -> bool:
         with self._lock:
-            return any(
-                not state.retiring
-                and not state.handle.broker._revoked.is_set()
-                and state.handle.job.lease is not None
-                and state.handle.job.lease.active()
-                for state in self._slots.values()
-            )
+            candidates = [state for state in self._slots.values() if not state.retiring]
+        for state in candidates:
+            try:
+                if (
+                    _slot_is_revoked(state.handle, allow_legacy=state.allow_legacy) is False
+                    and _slot_route_state(state.handle, allow_legacy=state.allow_legacy) == "active"
+                ):
+                    return True
+            except Exception:
+                continue
+        return False
 
     def _remove_leftover_container(self, cid: str, slot: _SlotState | None) -> None:
+        if slot is not None:
+            self._try_release_slot_lease(slot, remove_relay_if_timed_out=True)
+            return
         try:
             self.remove_created_container(cid)
             with self._lock:
                 self._removed_containers.add(cid)
-            if slot is None:
-                return
-            if slot.handle.confirm_relay_removed is not None:
-                slot.handle.confirm_relay_removed()
-            with self._lock:
-                should_exit = not slot.exited
-                slot.exited = True
-            if should_exit:
-                self._exit_slot_lease(slot)
         except Exception as exc:
             self._record_error(exc)
 
     def _exit_uncreated_slots(self) -> None:
         with self._lock:
-            unexited = [
+            pending = [
                 s for s in self._slots.values()
-                if not s.exited and s.relay_id is None and not s.creating_relay
+                if not s.exited or not s.lease_confirmed_released
             ]
-        for slot in unexited:
+        for slot in pending:
             if not limited_operation_wait(1):
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
-            with self._lock:
-                if slot.exited:
-                    continue
-                slot.exited = True
-            self._exit_slot_lease(slot)
+            self._try_release_slot_lease(slot, remove_relay_if_timed_out=True)
         with self._lock:
             still_unconfirmed = any(
-                s.creating_relay or not s.exited or not s.lease_confirmed_released
+                s.creating_relay
+                or s.create_unconfirmed
+                or s.retire_timed_out
+                or not s.exited
+                or not s.lease_confirmed_released
                 for s in self._slots.values()
             )
         if still_unconfirmed:
             self._record_error(RuntimeError("Slot relay state remained unconfirmed during teardown"))
+
+    def _handle_retire_thread_result(self, thread: threading.Thread, *, timed_out: bool) -> None:
+        state: _SlotState | None = None
+        with self._lock:
+            slot_idx = self._retire_thread_slots.get(thread)
+            if slot_idx is not None and slot_idx in self._slots:
+                state = self._slots[slot_idx]
+                if timed_out:
+                    state.retire_timed_out = True
+        if timed_out:
+            if state is not None:
+                self._deny_slot_release(state)
+            self._record_error(
+                RuntimeError(
+                    f"Slot retirement thread '{thread.name}' did not finish; "
+                    "durable lease publication state is uncertain"
+                )
+            )
+            return
+        if state is not None:
+            self._finalize_slot_hold(state)
+
+    def _join_retire_threads(self, threads: list[threading.Thread]) -> None:
+        for thread in threads:
+            thread.join(timeout=limited_operation_wait(15))
+            self._handle_retire_thread_result(thread, timed_out=thread.is_alive())
 
     def teardown_all(self, agent_id: str | None) -> Exception | None:
         self._recover_pending_creates()
@@ -1878,14 +2924,11 @@ class _SessionSlotCoordinator:
             for state in remaining_slots:
                 state.retiring = True
 
-        for thread in threads:
-            thread.join(timeout=limited_operation_wait(15))
-            if thread.is_alive():
-                self._record_error(RuntimeError(f"Slot retirement thread '{thread.name}' did not finish"))
+        self._join_retire_threads(threads)
 
         for state in remaining_slots:
             if not limited_operation_wait(1):
-                self._record_error(RuntimeError("Provider session cleanup deadline expired"))
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
             self._finish_slot_retirement(state)
 
@@ -1894,7 +2937,7 @@ class _SessionSlotCoordinator:
             slots_by_relay = {state.relay_id: state for state in self._slots.values() if state.relay_id is not None}
         for cid in reversed(leftover):
             if not limited_operation_wait(1):
-                self._record_error(RuntimeError("Provider session cleanup deadline expired"))
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
             self._remove_leftover_container(cid, slots_by_relay.get(cid))
 
@@ -1914,6 +2957,15 @@ def _write_session_opencode_config(root: Path, config_payload: dict) -> Path:
     return cfg_path
 
 
+def _relay_create_name(args: Sequence[str], default: str) -> str:
+    for idx, arg in enumerate(args):
+        if arg == "--name" and idx + 1 < len(args):
+            return args[idx + 1]
+        if arg.startswith("--name="):
+            return arg.removeprefix("--name=")
+    return default
+
+
 def _start_slot_relay_deferred(
     spec: dict,
     pod_id: str,
@@ -1923,7 +2975,9 @@ def _start_slot_relay_deferred(
     started_relay_ids: list[str],
     stop_event: threading.Event,
 ) -> str:
-    """Create, start, and verify a deferred-bind relay before activation or TCP bind."""
+    """Create, pre-verify, start, and post-verify a deferred-bind relay before activation or TCP bind."""
+    effective_legacy = coordinator.slot_allows_legacy(handle.slot_index)
+    _validate_slot_handle(handle, allow_legacy=effective_legacy)
     if not coordinator.begin_relay_create(handle.slot_index):
         raise ConnectionError("connection_retired")
     receipt = None
@@ -1936,8 +2990,9 @@ def _start_slot_relay_deferred(
         if not IMAGE_ID.fullmatch(relay_id):
             raise RuntimeError("Podman did not return a complete relay container ID")
         if marker is not None:
+            relay_name = _relay_create_name(args, f"{spec['pod']}-relay-{handle.slot_index}")
             receipt = _PreparedCreateReceipt(
-                relay_id, spec["instance"], spec["_prepared_pod"], f"{spec['pod']}-relay-{handle.slot_index}",
+                relay_id, spec["instance"], spec["_prepared_pod"], relay_name,
                 "provider-relay", spec["relay_image"], marker,
             )
             coordinator.verify_create_receipt(receipt, slot_index=handle.slot_index)
@@ -1949,23 +3004,34 @@ def _start_slot_relay_deferred(
         raise
     if not coordinator.finish_relay_create(handle.slot_index, relay_id):
         raise ConnectionError("connection_retired")
+    relay_paths = _slot_relay_paths(handle, allow_legacy=effective_legacy)
+    other_containers = [*siblings, *started_relay_ids]
+    _verify_relay_prestart(
+        relay_id,
+        spec["relay_image"],
+        pod_id,
+        spec["level"],
+        relay_paths,
+        other_containers,
+        expected_id=relay_id if receipt is not None else None,
+    )
     _start_verified_relay(relay_id, receipt)
     process_label = _verify_relay_isolation(
         relay_id,
         spec["relay_image"],
         pod_id,
         spec["level"],
-        handle.job,
-        [*siblings, *started_relay_ids],
-        **({"prepared": True} if receipt is not None else {}),
+        relay_paths,
+        other_containers,
+        prepared=receipt is not None,
+        ready_path=handle.job.ready_path if receipt is not None else None,
     )
     if receipt is not None:
         _wait_prepared_relay_bound(handle.job, process_label, handle.port, stop_event)
     if (
         stop_event.is_set()
-        or handle.broker._revoked.is_set()
-        or handle.job.lease.status() != "pending"
-        or time.monotonic_ns() >= handle.job.lease.deadline_ns
+        or _slot_is_revoked(handle, allow_legacy=effective_legacy)
+        or _slot_route_state(handle, allow_legacy=effective_legacy) != "pending"
     ):
         raise ConnectionError("connection_retired")
     return relay_id
@@ -1981,17 +3047,20 @@ def _start_verified_relay(relay_id: str, receipt: _PreparedCreateReceipt | None)
         raise RuntimeError("Podman did not confirm the verified relay start")
 
 
-def _check_relay_activation(handle: SlotHandle, stop_event: threading.Event) -> None:
+def _check_relay_activation(
+    handle: SlotHandle, stop_event: threading.Event, *, allow_legacy: bool = True,
+) -> None:
     if (
         stop_event.is_set()
-        or handle.broker._revoked.is_set()
-        or handle.job.lease.status() != "pending"
-        or time.monotonic_ns() >= handle.job.lease.deadline_ns
+        or _slot_is_revoked(handle, allow_legacy=allow_legacy)
+        or _slot_route_state(handle, allow_legacy=allow_legacy) != "pending"
     ):
         raise ConnectionError("connection_retired")
 
 
-def _activate_prepared_relay(handle: SlotHandle, receipt: _PreparedCreateReceipt, stop_event) -> None:
+def _activate_prepared_relay(
+    handle: SlotHandle, receipt: _PreparedCreateReceipt, stop_event, *, allow_legacy: bool = True,
+) -> None:
     job = handle.job
     details = _inspect_prepared_identity(receipt)
     _verify_prepared_relay_log(details, job.ready_path)
@@ -2000,7 +3069,7 @@ def _activate_prepared_relay(handle: SlotHandle, receipt: _PreparedCreateReceipt
 
     def verify():
         _require_relay_ready_record(job, process_label, handle.port)
-        _check_relay_activation(handle, stop_event)
+        _check_relay_activation(handle, stop_event, allow_legacy=allow_legacy)
 
     job.activate(verify)
 
@@ -2014,7 +3083,10 @@ def _start_and_verify_slot_relay(
     started_relay_ids: list[str],
     stop_event: threading.Event,
 ) -> str:
+    effective_legacy = coordinator.slot_allows_legacy(handle.slot_index)
     prepared = "_prepared_pod" in spec
+    if prepared and not hasattr(handle.job, "relay_ready_log"):
+        raise RuntimeError("Prepared relay requires a session job with readiness log")
     guard = handle.job.relay_ready_log() if prepared else nullcontext()
     with guard:
         relay_id = _start_slot_relay_deferred(
@@ -2024,11 +3096,11 @@ def _start_and_verify_slot_relay(
             receipt = coordinator.verified_receipt(relay_id)
             if receipt is None:
                 raise RuntimeError("Prepared relay has no verified create receipt")
-            _activate_prepared_relay(handle, receipt, stop_event)
+            _activate_prepared_relay(handle, receipt, stop_event, allow_legacy=effective_legacy)
         else:
             _wait_relay_bound(relay_id, port=handle.port)
-            _check_relay_activation(handle, stop_event)
-            handle.job.activate()
+            _check_relay_activation(handle, stop_event, allow_legacy=effective_legacy)
+            _slot_activate_route(handle, allow_legacy=effective_legacy)
     return relay_id
 
 
@@ -2094,9 +3166,8 @@ class _ProofTurnCutover:
         # Step A: completely retire discovery listener, join every discovery thread, verify relay & lease gone.
         self._coordinator.retire_slot_for_cutover(idx)
         with self._coordinator._lock:
-            retire_threads = tuple(self._coordinator._retire_threads)
-        for thread in retire_threads:
-            thread.join(timeout=15)
+            retire_entries = list(self._coordinator._retire_threads)
+        self._coordinator._join_retire_threads(retire_entries)
         with self._coordinator._lock:
             disc_state = self._coordinator._slots.get(idx)
             still_running = any(t.is_alive() for t in self._coordinator._retire_threads)
@@ -2109,10 +3180,13 @@ class _ProofTurnCutover:
                 or self._coordinator._cleanup_error is not None
             ):
                 raise ProofGateError(_ERR_PROOF_NOT_ARMED)
-            with disc_state.handle.broker._lock:
-                active_disc_clients = bool(disc_state.handle.broker._clients)
-            if active_disc_clients:
-                raise ProofGateError(_ERR_PROOF_NOT_ARMED)
+        try:
+            active_disc_clients = _slot_has_active_clients(disc_state.handle, allow_legacy=disc_state.allow_legacy)
+        except Exception:
+            raise ProofGateError(_ERR_PROOF_NOT_ARMED) from None
+        if active_disc_clients:
+            raise ProofGateError(_ERR_PROOF_NOT_ARMED)
+        with self._coordinator._lock:
             if disc_state.relay_id in self._started_relay_ids:
                 self._started_relay_ids.remove(disc_state.relay_id)
         disc_key = f"disc-{idx}"
@@ -2132,6 +3206,7 @@ class _ProofTurnCutover:
         port = int(self._approved_info["port"])
         worker_token = str(self._approved_info["worker_token"])
         ack_digest = self._approved_info["ack_digest"]
+        allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
         slot_cm = adapter.open_slot(
             item,
             slot_index=turn_slot_index,
@@ -2142,14 +3217,28 @@ class _ProofTurnCutover:
             on_revoke=self._coordinator.on_revoke,
         )
         handle = slot_cm.__enter__()
-        self._coordinator.register_slot(slot_cm, handle, turn_root)
+        try:
+            _validate_slot_handle(handle, allow_legacy=allow_legacy)
+            _verify_slot_handle_identity(
+                handle,
+                expected_slot_index=turn_slot_index,
+                expected_scoped_id=item.spec.scoped_id,
+                expected_provider_label=item.spec.qualified_name,
+                expected_port=port,
+                expected_slot_root=turn_root,
+                allow_legacy=allow_legacy,
+            )
+            self._coordinator.register_slot(slot_cm, handle, turn_root, allow_legacy=allow_legacy)
+        except BaseException:
+            slot_cm.__exit__(None, None, None)
+            raise
         # Arm BEFORE creating or starting the deferred-bind replacement turn relay.
         arm_nonce = gate.arm(observed_row=observed_row, observed_screen_digest=observed_screen_digest)
         _notify_slot_begin(
             self._proof_options,
             slot_key,
             container_name=turn_cname,
-            grant_dir=str(handle.job.grant),
+            grant_dir=str(_slot_relay_paths(handle, allow_legacy=allow_legacy).grant_dir),
             slot_root=str(turn_root),
         )
         # B4: relay runs with --defer-bind (127.0.0.1:<port> stays unbound throughout isolation verification).
@@ -2161,7 +3250,7 @@ class _ProofTurnCutover:
         self._started_relay_ids.append(turn_relay_id)
         # B5: mark verified -> activate (enables bind) -> wait bound.
         gate.mark_relay_verified(turn_relay_id)
-        handle.job.activate()
+        _slot_activate_route(handle, allow_legacy=allow_legacy)
         _wait_relay_bound(turn_relay_id, port=handle.port)
         return arm_nonce
 
@@ -2185,6 +3274,7 @@ def _open_single_admitted_slot(
     worker_token = session_ctx["slot_tokens"][item.spec.scoped_id]
 
     adapter = adapters[item.spec.kind]
+    allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
     ack_digest = (
         session_ctx["plan"].acknowledged_digests.get(item.exposure_hold.scope_id)
         if item.exposure_hold is not None
@@ -2210,10 +3300,29 @@ def _open_single_admitted_slot(
         on_revoke=coordinator.on_revoke,
     )
     handle = slot_cm.__enter__()
-    coordinator.register_slot(slot_cm, handle, slot_root)
+    try:
+        _validate_slot_handle(handle, allow_legacy=allow_legacy)
+        _verify_slot_handle_identity(
+            handle,
+            expected_slot_index=idx,
+            expected_scoped_id=item.spec.scoped_id,
+            expected_provider_label=item.spec.qualified_name,
+            expected_port=port,
+            expected_slot_root=slot_root,
+            allow_legacy=allow_legacy,
+        )
+        coordinator.register_slot(slot_cm, handle, slot_root, allow_legacy=allow_legacy)
+    except BaseException:
+        slot_cm.__exit__(None, None, None)
+        raise
+    grant_dir = ""
+    if handle.relay_paths is not None:
+        grant_dir = str(handle.relay_paths.grant_dir)
+    elif _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+        grant_dir = str(getattr(handle.job, "grant", ""))
     _notify_slot_begin(
         proof_options, slot_key, container_name=cname,
-        grant_dir=str(getattr(handle.job, "grant", "")), slot_root=str(slot_root),
+        grant_dir=grant_dir, slot_root=str(slot_root),
     )
     relay_id = _start_and_verify_slot_relay(
         spec, pod_id, handle, coordinator, sidecars, started_relay_ids, stop_event,
@@ -2253,7 +3362,7 @@ def _start_session_agent(
                 agent_id, spec["instance"], spec["_prepared_pod"], spec["agent"], None, spec["agent_image"], marker,
             )
             coordinator.verify_create_receipt(receipt)
-    except Exception:
+    except BaseException:
         if "_prepared_pod" in spec and receipt is None:
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise
@@ -2279,6 +3388,17 @@ def _all_proof_slots_lease_confirmed(
     return True
 
 
+def _release_pins_and_fail_teardown(
+    coordinator: _SessionSlotCoordinator,
+    root: Path,
+    terminal: StreamTerminal,
+) -> bool:
+    if hasattr(coordinator, "release_slot_root_pins"):
+        coordinator.release_slot_root_pins()
+    terminal.error(f"Provider session cleanup needs verification. Retained directory {root}")
+    return False
+
+
 def _finalize_session_teardown(
     coordinator: _SessionSlotCoordinator,
     agent_id: str | None,
@@ -2290,12 +3410,10 @@ def _finalize_session_teardown(
 ) -> bool:
     cleanup_error = coordinator.teardown_all(agent_id)
     if cleanup_error is not None:
-        terminal.error(f"Provider session cleanup needs verification. Retained directory {root}")
-        return False
+        return _release_pins_and_fail_teardown(coordinator, root, terminal)
     if proof_options is not None and cutover is not None:
         if not _all_proof_slots_lease_confirmed(coordinator, cutover):
-            terminal.error(f"Provider session cleanup needs verification. Retained directory {root}")
-            return False
+            return _release_pins_and_fail_teardown(coordinator, root, terminal)
         for key in (*cutover.tracked_slot_keys, "agent"):
             _notify_slot_lease_released(proof_options, key)
     if proof_options is None or proof_options.on_slot_lease_released is None:
@@ -2382,6 +3500,15 @@ def _run_multi_slot_session(
         )
         if proof_options is not None:
             config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
+            approval = proof_options.proof_gate.approval
+            validate_opencode_config(
+                config_payload,
+                plan=plan,
+                slot_ports=slot_ports,
+                slot_tokens=slot_tokens,
+                proof_hardened=True,
+                expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
+            )
         config_path = _write_session_opencode_config(root, config_payload)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
@@ -2454,7 +3581,27 @@ def _validate_plan_entries_against_config(plan, config, err_plan_mismatch: str, 
     return enabled_by_scoped
 
 
-def _validate_preconfirmed_plan(plan, proof_gate, config, live_config_digest: str | None) -> None:
+def _validate_plan_adapters_qualified(plan, active_adapters: dict | None) -> None:
+    if active_adapters is None:
+        return
+    for item in plan.admitted:
+        adapter = active_adapters.get(item.spec.kind)
+        is_qual = getattr(adapter, "is_qualified", None)
+        if not callable(is_qual) or is_qual(item.spec.auth_mode, "sandbox") is not True:
+            raise LaunchRefusedError(
+                "provider_unqualified",
+                f"Provider '{item.spec.qualified_name}' is not qualified for sandbox execution.",
+            )
+
+
+def _validate_preconfirmed_plan(
+    plan,
+    proof_gate,
+    config,
+    live_config_digest: str | None,
+    *,
+    active_adapters: dict | None = None,
+) -> None:
     err_plan_mismatch = "proof_plan_mismatch"
     err_config_mismatch = "proof_config_mismatch"
     approval = proof_gate.approval
@@ -2472,6 +3619,7 @@ def _validate_preconfirmed_plan(plan, proof_gate, config, live_config_digest: st
     if config is None:
         raise LaunchRefusedError(err_config_mismatch, "Current provider configuration does not admit the approved proof route.")
     enabled_by_scoped = _validate_plan_entries_against_config(plan, config, err_plan_mismatch, err_config_mismatch)
+    _validate_plan_adapters_qualified(plan, active_adapters)
     approved_cfg = enabled_by_scoped.get(approval.scoped_provider_id)
     if approved_cfg is None or approved_cfg.auth_mode != approval.auth_mode:
         raise LaunchRefusedError(err_config_mismatch, "Approved proof route is no longer enabled in current providers.toml.")
@@ -2500,6 +3648,7 @@ def _resolve_session_plan(
             proof_options.proof_gate,
             config,
             live_config_digest,
+            active_adapters=active_adapters,
         )
         return proof_options.preconfirmed_plan
     return plan_interactive_launch(
@@ -2526,11 +3675,14 @@ def _resolve_adapters_and_lock_dir(
     proof_options: ProofSessionOptions | None,
 ) -> tuple[dict, Path]:
     proof_gate = proof_options.proof_gate if proof_options is not None else None
+    resolved_lock = lock_dir if lock_dir is not None else _default_session_lock_dir()
     if adapters is None:
         backend = make_backend()
-        from .session_adapter import OpenAISessionAdapter
-        return {"openai": OpenAISessionAdapter(backend, proof_gate=proof_gate)}, (lock_dir or backend._state)
-    return adapters, (lock_dir if lock_dir is not None else make_backend()._state)
+        return (
+            default_session_adapters(backend_factory=lambda: backend, proof_gate=proof_gate),
+            resolved_lock,
+        )
+    return adapters, resolved_lock
 
 
 def _qualify_session(terminal: StreamTerminal) -> int:
@@ -2595,7 +3747,7 @@ def _run_admitted_session(
     try:
         if checkpoint is not None:
             checkpoint()
-        instance_lock_fd = _open_instance_lock(lock_dir, spec["instance"])
+        instance_lock_fds = _open_instance_locks(lock_dir, spec["instance"])
     except BlockingIOError:
         terminal.error(f"Instance '{spec['instance']}' already has an active provider session launch.")
         return 1
@@ -2623,8 +3775,9 @@ def _run_admitted_session(
     except Exception as error:
         return _report_session_error(terminal, error)
     finally:
-        with suppress(OSError):
-            os.close(instance_lock_fd)
+        for lock_fd in reversed(instance_lock_fds):
+            with suppress(OSError):
+                os.close(lock_fd)
         if root is not None and cleanup_state["clean"] and not owner_removes_session_root:
             with suppress(OSError):
                 shutil.rmtree(root)

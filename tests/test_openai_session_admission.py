@@ -25,7 +25,54 @@ from oc_openai.cli import StreamTerminal
 from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_providers.catalog import LaunchRefusedError, ResolvedLaunchPlan, revalidate_interactive_launch
-from oc_providers.contracts import ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ReadinessState
+from oc_providers.contracts import (
+    ExposureHoldSummary,
+    InstancePreflight,
+    ProviderInstanceSpec,
+    ReadinessState,
+    RelayMountPaths,
+    SlotHandle,
+)
+
+
+def _test_slot_handle(
+    slot_root: Path,
+    *,
+    slot_index: int = 0,
+    scoped_id: str = "openai--personal",
+    provider_label: str = "personal",
+    port: int = 18100,
+    build_relay_args=None,
+) -> SlotHandle:
+    revoked = threading.Event()
+    return SlotHandle(
+        slot_index=slot_index,
+        scoped_id=scoped_id,
+        provider_label=provider_label,
+        port=port,
+        job=SimpleNamespace(revoke=Mock(), lease=SimpleNamespace(active=lambda: True)),
+        broker=SimpleNamespace(_revoked=revoked, close=Mock()),
+        lease=None,
+        build_relay_args=build_relay_args or (lambda _: ["create"]),
+        mark_relay_created=Mock(),
+        confirm_relay_removed=Mock(),
+        authorize_lease_release=Mock(),
+        deny_lease_release=Mock(),
+        bind_release_authority=Mock(),
+        lease_release_confirmed=lambda: True,
+        relay_paths=RelayMountPaths(
+            source_dir=slot_root / "source",
+            provider_socket=slot_root / "provider" / "provider.sock",
+            grant_dir=slot_root / "grant",
+            proof_file=slot_root / "proof" / "relay",
+        ),
+        revoke_grant=Mock(),
+        close_broker=Mock(),
+        activate_route=Mock(),
+        route_state=lambda: "active",
+        is_revoked=revoked.is_set,
+        has_active_clients=lambda: False,
+    )
 
 
 POD_ID = "a" * 64
@@ -409,15 +456,16 @@ class AdmissionTests(unittest.TestCase):
             finally:
                 retired.append(idx)
 
-        def open_slot(idx, _route, context):
+        def open_slot(idx, route, context):
             opened.append(idx)
             slot_root = self.state / f"slot-{idx}"
             slot_root.mkdir(mode=0o700)
-            handle = SimpleNamespace(
-                slot_index=idx, mark_relay_created=None, confirm_relay_removed=None,
-                lease_release_confirmed=None,
-                broker=SimpleNamespace(_revoked=threading.Event(), close=Mock()),
-                job=SimpleNamespace(revoke=Mock(), lease=SimpleNamespace(active=lambda: True)),
+            handle = _test_slot_handle(
+                slot_root,
+                slot_index=idx,
+                scoped_id=route.spec.scoped_id,
+                provider_label=route.spec.label,
+                port=18100 + idx,
             )
             slot = lease(idx)
             slot.__enter__()
@@ -550,10 +598,10 @@ class AdmissionTests(unittest.TestCase):
         cancel = threading.Event()
         coordinator = broker._SessionSlotCoordinator(cancel)
         coordinator.guarded_creation = True
-        handle = SimpleNamespace(
-            slot_index=0, build_relay_args=lambda _: ["create", "--name", name, "--pod", POD_ID],
-            mark_relay_created=Mock(), confirm_relay_removed=Mock(), lease_release_confirmed=None,
-            broker=Mock(), job=Mock(),
+        handle = _test_slot_handle(
+            self.state,
+            slot_index=0,
+            build_relay_args=lambda _: ["create", "--name", name, "--pod", POD_ID],
         )
         if is_relay:
             coordinator._slots[0] = broker._SlotState(nullcontext(), handle, self.state)
