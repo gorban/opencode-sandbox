@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .connection_job import LeaseHostProof, LeaseSetHostProof, PhysicalHost, WorkerLease
-from .connection_state import ConnectionError, LeaseHoldToken, MAX_WORKER_LEASES, Store
+from .connection_state import ConnectionError, HOLD_FENCE, LeaseHoldToken, MAX_WORKER_LEASES, Store
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
@@ -370,20 +370,28 @@ class Connection:
         with self._store.locked() as directory:
             return self._uncertain(self._store.read(directory))
 
+    def _check_holds_and_refresh(self, directory, record, *, require_existing: bool = False):
+        if self._store.has_lease_holds(directory, self._active_lease_roots(record)):
+            return True, record
+        if record.get("worker_lease") == HOLD_FENCE:
+            record = self._store.read(directory, require_existing=require_existing)
+        return False, record
+
     def reclaimable_registration(self, *, abandoned_attempt=False):
         """Check label eligibility. Abandonment requires the exclusive Connect lifetime lock."""
         with self._store.locked() as directory:
             record = self._store.read(directory)
             if "pending" in record and abandoned_attempt is not True:
                 return False
+            has_holds, record = self._check_holds_and_refresh(directory, record)
             return (
-                not self._uncertain(record)
+                not has_holds
+                and not self._uncertain(record)
                 and not {
                     "client", "pending_client", "tokens", "refresh_pending",
                     "worker_lease", "worker_leases", "worker_retiring", "retiring",
                 }.intersection(record)
                 and record.get("registration_observed") is not True
-                and not self._store.has_lease_holds(directory, self._active_lease_roots(record))
             )
 
     def binding(self, *, expected_client: str | None = None):
@@ -435,11 +443,12 @@ class Connection:
                 record = self._store.read(directory, require_existing=bound)
                 if effective_client is not None and record.get("client") != effective_client:
                     return True
+                has_holds, record = self._check_holds_and_refresh(directory, record, require_existing=bound)
                 return bool(
-                    record.get("worker_lease") is not None
+                    has_holds
+                    or record.get("worker_lease") is not None
                     or record.get("worker_leases")
                     or record.get("worker_retiring") is True
-                    or self._store.has_lease_holds(directory, self._active_lease_roots(record))
                 )
         except ConnectionError as error:
             if bound and error.code == "managed_retirement_incomplete":
@@ -455,11 +464,12 @@ class Connection:
         lease = WorkerLease.capture(job, self._host_probe())
         with self._store.locked() as directory:
             record = self._store.read(directory)
+            has_holds, record = self._check_holds_and_refresh(directory, record)
             if (
-                not _active(record, binding)
+                has_holds
+                or not _active(record, binding)
                 or "worker_lease" in record
                 or record.get("worker_leases")
-                or self._store.has_lease_holds(directory, self._active_lease_roots(record))
             ):
                 raise ConnectionError("managed_retirement_incomplete")
             record["worker_lease"] = lease.record()
@@ -515,7 +525,7 @@ class Connection:
         if release_gate is not None and not release_gate():
             return "retained_gate_closed", None
         lease.confirm_terminal()
-        # Persist a durable v2 state fence and hold marker BEFORE any os.replace() removes worker_leases.
+        # Persist a durable v1 hold fence (worker_lease) and hold marker BEFORE any os.replace() removes worker_leases.
         hold_token = self._store.write_lease_hold(lease.root, lease.incarnation, directory=directory)
         remaining = dict(leases)
         remaining.pop(lease.root, None)
@@ -609,10 +619,10 @@ class Connection:
         lease_record = lease.record()
         with self._store.locked() as directory:
             record = self._store.read(directory)
+            has_holds, record = self._check_holds_and_refresh(directory, record)
             leases = dict(record.get("worker_leases") or {})
-            if (not _active(record, binding) or "worker_lease" in record
-                    or lease.root in leases or len(leases) >= MAX_WORKER_LEASES
-                    or self._store.has_lease_holds(directory, self._active_lease_roots(record))):
+            if (has_holds or not _active(record, binding) or "worker_lease" in record
+                    or lease.root in leases or len(leases) >= MAX_WORKER_LEASES):
                 raise ConnectionError("managed_retirement_incomplete")
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
@@ -1231,6 +1241,9 @@ class Connection:
         """Collect host evidence for active leases without holding the store lock."""
         with self._store.locked() as directory:
             record = self._store.read(directory)
+            has_holds, record = self._check_holds_and_refresh(directory, record)
+            if has_holds:
+                raise ConnectionError("managed_retirement_incomplete")
             single = WorkerLease.parse(record["worker_lease"]) if "worker_lease" in record else None
             multi = tuple(
                 WorkerLease.parse(item)
@@ -1293,9 +1306,10 @@ class Connection:
                 return None
             if record.get("retiring", 0) > self._clock():
                 raise ConnectionError("openai_disconnect_in_progress")
-            self._retire_leases(directory, record, physical_host)
-            if self._store.has_lease_holds(directory, self._active_lease_roots(record)):
+            has_holds, record = self._check_holds_and_refresh(directory, record, require_existing=bound)
+            if has_holds:
                 raise ConnectionError("managed_retirement_incomplete")
+            self._retire_leases(directory, record, physical_host)
             record.pop("worker_retiring", None)
             previous = record.get("generation")
             client = record.get("client")

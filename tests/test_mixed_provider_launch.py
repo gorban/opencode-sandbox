@@ -6175,13 +6175,12 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Binding, Connection
         from oc_openai.connection_job import PhysicalHost
-        from oc_openai.connection_state import ConnectionError as ConnError, Store
+        from oc_openai.connection_state import ConnectionError as ConnError, HOLD_FENCE, Store
 
-        def read_as_v1_only(store_dir: Path) -> dict:
+        def v1_is_blocked_from_new_work(store_dir: Path) -> bool:
             data = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
-            if data.get("version") != 1:
-                raise ConnError("invalid_connection_state")
-            return data
+            self.assertEqual(data["version"], 1)
+            return data.get("worker_lease") is not None
 
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
         home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -6198,7 +6197,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             }
             with store.locked(create=True) as directory:
                 store.write(directory, base_record)
-            self.assertEqual(read_as_v1_only(store_dir)["version"], 1)
+            self.assertFalse(v1_is_blocked_from_new_work(store_dir))
 
             # Part A: Coordinated lease release interrupted before settlement.
             conn = Connection(store_dir, host_probe=lambda: host)
@@ -6228,15 +6227,14 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             cm.__exit__(None, None, None)
             self.assertEqual(outcomes, ["removed"])
 
-            # Lease is removed from state.json, hold is on disk, and version MUST be 2 so v1 readers fail closed.
+            # Lease is removed from worker_leases, hold is on disk, and v1 HOLD_FENCE blocks old readers.
             raw_after_release = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
-            self.assertEqual(raw_after_release["version"], 2)
+            self.assertEqual(raw_after_release["version"], 1)
+            self.assertEqual(raw_after_release.get("worker_lease"), HOLD_FENCE)
             self.assertNotIn("worker_leases", raw_after_release)
             holds_before = sorted(p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-"))
             self.assertEqual(len(holds_before), 1)
-            with self.assertRaises(ConnError) as v1_err:
-                read_as_v1_only(store_dir)
-            self.assertEqual(v1_err.exception.code, "invalid_connection_state")
+            self.assertTrue(v1_is_blocked_from_new_work(store_dir))
 
             # Candidate admission & switchability also refuse while hold is unsettled.
             new_job_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
@@ -6254,7 +6252,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                 blocked_cm.__enter__()
             self.assertEqual(adm_err.exception.code, "managed_retirement_incomplete")
 
-            # Settle the hold -> hold is removed and state.json cleanly returns to version 1.
+            # Settle the hold -> hold and HOLD_FENCE are removed cleanly.
             hold_id = holds_before[0].removeprefix(".lease-hold-")
             hold_payload = json.loads((store_dir / holds_before[0]).read_text(encoding="utf-8"))
             token = cs_mod.LeaseHoldToken(
@@ -6262,17 +6260,15 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             )
             with store.locked(require_existing=True) as directory:
                 self.assertTrue(store.settle_lease_hold(token, directory=directory))
-            self.assertEqual(read_as_v1_only(store_dir)["version"], 1)
+            self.assertFalse(v1_is_blocked_from_new_work(store_dir))
             self.assertEqual([p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-")], [])
             self.assertFalse(fresh_conn.has_active_leases())
             fresh_conn.require_switchable()
 
-            # Part B: Direct Store.write_lease_hold on an existing v1 store also bumps state.json to version 2,
+            # Part B: Direct Store.write_lease_hold on an existing v1 store publishes HOLD_FENCE,
             # and repeated lease_hold_names() calls on the same open dir_fd stay non-empty (dir_fd rewound).
             direct_token = store.write_lease_hold("oc-chat-direct", "inc-direct-1")
-            with self.assertRaises(ConnError) as direct_v1_err:
-                read_as_v1_only(store_dir)
-            self.assertEqual(direct_v1_err.exception.code, "invalid_connection_state")
+            self.assertTrue(v1_is_blocked_from_new_work(store_dir))
             self.assertTrue((store_dir / f".lease-hold-{direct_token.hold_id}").exists())
             with store.locked(require_existing=True) as directory:
                 first_scan = store.lease_hold_names(directory)
@@ -6288,7 +6284,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Binding, Connection
         from oc_openai.connection_job import PhysicalHost
-        from oc_openai.connection_state import ConnectionError as ConnError, Store
+        from oc_openai.connection_state import ConnectionError as ConnError, HOLD_FENCE, Store
 
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
         home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -6327,12 +6323,12 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                         def commit_fence(self):
                             yield False
 
-                    versions_at_hold_write: list[int] = []
+                    fences_at_hold_write: list[object] = []
                     orig_write_hold = cs_mod._write_hold_in_dir
 
                     def spy_write_hold(dir_fd, token, data):
                         on_disk = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
-                        versions_at_hold_write.append(on_disk["version"])
+                        fences_at_hold_write.append(on_disk.get("worker_lease"))
                         return orig_write_hold(dir_fd, token, data)
 
                     orig_write = store.write
@@ -6360,29 +6356,28 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                                 cm.__exit__(None, None, None)
                             self.assertEqual(wr_err.exception.code, "connection_storage_unavailable")
 
-                    # Durable v2 fence MUST already be on disk BEFORE .lease-hold-* was created.
-                    self.assertEqual(versions_at_hold_write, [2])
+                    # Durable v1 HOLD_FENCE MUST already be on disk BEFORE .lease-hold-* was created.
+                    self.assertEqual(fences_at_hold_write, [HOLD_FENCE])
                     state_data = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
-                    self.assertEqual(state_data["version"], 2)
+                    self.assertEqual(state_data["version"], 1)
+                    self.assertEqual(state_data.get("worker_lease"), HOLD_FENCE)
                     self.assertIn(job_root.name, state_data.get("worker_leases", {}))
                     holds = [p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-")]
                     self.assertEqual(len(holds), 1)
-                    # A v1-only reader MUST reject state.json (blocking distinct-root admission & disconnect).
-                    self.assertNotEqual(state_data["version"], 1)
-                    # Candidate reader also stays blocked.
+                    # Candidate reader stays blocked.
                     fresh = Connection(store_dir, host_probe=lambda: host)
                     self.assertTrue(fresh.has_active_leases())
                     with self.assertRaises(ConnError) as sw_err:
                         fresh.require_switchable()
                     self.assertEqual(sw_err.exception.code, "managed_retirement_incomplete")
 
-    def test_mixed_version_profiles_store_stays_v1_under_listdir_eio_and_post_gc_v2_repairs(self):
+    def test_mixed_version_profiles_store_stays_v1_under_listdir_eio_and_post_gc_fence_repairs(self):
         import errno
         import pwd
         from oc_openai import connection_state as cs_mod
-        from oc_openai.connection import Connection
+        from oc_openai.connection import Binding, Connection
         from oc_openai.connection_job import PhysicalHost
-        from oc_openai.connection_state import ConnectionError as ConnError, Store
+        from oc_openai.connection_state import ConnectionError as ConnError, HOLD_FENCE, Store
         from oc_openai.profiles import Profiles
 
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -6391,7 +6386,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             os.chmod(tmp_root, 0o700)
             root = Path(tmp_root)
 
-            # Part A: Profiles uses Store(allow_held_version=False) so os.listdir EIO NEVER writes v2.
+            # Part A: Profiles uses Store(allow_lease_holds=False) so os.listdir EIO NEVER mutates it.
             profiles = Profiles(root / "openai")
             orig_listdir = cs_mod.os.listdir
 
@@ -6405,6 +6400,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             self.assertEqual(snap.unpublished[0].label, "personal")
             prof_state = json.loads((root / "openai" / "profiles" / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(prof_state["version"], 1)
+            self.assertNotIn("worker_lease", prof_state)
 
             # Part B: Connection Store.write under os.listdir EIO fails closed without mutating state.json.
             conn_dir = root / "conn"
@@ -6428,14 +6424,82 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             self.assertEqual(write_err.exception.code, "connection_storage_unavailable")
             self.assertEqual((conn_dir / "state.json").read_bytes(), before_bytes)
 
-            # Part C: Post-GC v2/no-hold state is repaired back to v1 on fresh idle/switchability check.
+            # Part C: Post-GC orphan HOLD_FENCE (zero .lease-hold-*) is repaired on fresh idle check.
             with conn_store.locked(require_existing=True) as directory:
-                conn_store._write_record(directory, base_rec, version=2)
-            self.assertEqual(json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))["version"], 2)
+                conn_store._write_record(directory, {**base_rec, "worker_lease": dict(HOLD_FENCE)})
+            self.assertEqual(
+                json.loads((conn_dir / "state.json").read_text(encoding="utf-8")).get("worker_lease"),
+                HOLD_FENCE,
+            )
             conn = Connection(conn_dir, host_probe=lambda: host)
             conn.require_switchable()
-            self.assertEqual(json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))["version"], 1)
+            repaired = json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(repaired["version"], 1)
+            self.assertNotIn("worker_lease", repaired)
             self.assertEqual([n for n in orig_listdir(conn_dir) if n.startswith(".lease-hold-")], [])
+
+            # Part D: Active v1 coexistence — an existing worker_leases entry can be released while
+            # HOLD_FENCE is active (preserving HOLD_FENCE until settlement), then settlement leaves idle.
+            binding = Binding("gen-eio-1", "personal", client="client-eio-1")
+            old_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
+            new_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
+            self.addCleanup(lambda: shutil.rmtree(old_root, ignore_errors=True))
+            self.addCleanup(lambda: shutil.rmtree(new_root, ignore_errors=True))
+            old_job = _SessionJob(old_root, "inc_" + secrets.token_hex(16))
+            new_job = _SessionJob(new_root, "inc_" + secrets.token_hex(16))
+            old_job.prepare(config_payload=None)
+            new_job.prepare(config_payload=None)
+            self.addCleanup(old_job.revoke)
+            self.addCleanup(new_job.revoke)
+            old_job.activate()
+            new_job.activate()
+
+            class _HoldOnlyGate:
+                def __call__(self) -> bool:
+                    return True
+
+                def is_coordinated(self) -> bool:
+                    return True
+
+                def claim_settlement_publish(self, *, require_outcome: bool = True, allow_absent: bool = False) -> bool:
+                    return False
+
+            cm_old = conn.session_lease(binding, old_job)
+            cm_new = conn.session_lease(binding, new_job, release_gate=_HoldOnlyGate())
+            cm_old.__enter__()
+            cm_new.__enter__()
+            # New session publishes HOLD_FENCE + hold and removes new_root; old_root remains active.
+            new_job.revoke()
+            cm_new.__exit__(None, None, None)
+            mid = json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(mid["version"], 1)
+            self.assertEqual(mid.get("worker_lease"), HOLD_FENCE)
+            self.assertIn(old_root.name, mid.get("worker_leases", {}))
+            self.assertNotIn(new_root.name, mid.get("worker_leases", {}))
+            # Simulated archived v1 normal shutdown pops old_root while preserving HOLD_FENCE.
+            old_job.revoke()
+            with conn_store.locked(require_existing=True) as directory:
+                v1_rec = conn_store.read(directory)
+                v1_leases = dict(v1_rec.get("worker_leases") or {})
+                v1_leases.pop(old_root.name)
+                v1_rec.pop("worker_leases", None)
+                conn_store._write_record(directory, v1_rec)
+            after_old_exit = json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("worker_leases", after_old_exit)
+            self.assertEqual(after_old_exit.get("worker_lease"), HOLD_FENCE)
+            # Settlement clears HOLD_FENCE and leaves the store completely idle (zero stale leases).
+            hold_files = [p.name for p in conn_dir.iterdir() if p.name.startswith(".lease-hold-")]
+            self.assertEqual(len(hold_files), 1)
+            hp = json.loads((conn_dir / hold_files[0]).read_text(encoding="utf-8"))
+            tok = cs_mod.LeaseHoldToken(
+                hold_id=hold_files[0].removeprefix(".lease-hold-"), root=hp["root"], incarnation=hp["incarnation"],
+            )
+            with conn_store.locked(require_existing=True) as directory:
+                self.assertTrue(conn_store.settle_lease_hold(tok, directory=directory))
+            final_state = json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("worker_lease", final_state)
+            self.assertNotIn("worker_leases", final_state)
+            conn.require_switchable()
 
 
 if __name__ == "__main__":

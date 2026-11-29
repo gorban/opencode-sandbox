@@ -106,7 +106,7 @@ def _validate(state):
 class Profiles:
     def __init__(self, root: Path):
         self._root = Path(root)
-        self._store = Store(self._root / "profiles", allow_held_version=False)
+        self._store = Store(self._root / "profiles", allow_lease_holds=False)
 
     @contextmanager
     def _state(self, *, create=False):
