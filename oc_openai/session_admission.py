@@ -418,6 +418,11 @@ def _verify_admission_snapshot(intent, config, digest, adapters, selection):
         raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
 
 
+def _require_open_admission_window(deadline):
+    if time.monotonic() >= deadline:
+        raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
+
+
 def _run_admission_session(channel, terminal, *, prepare_route=None):
     deadline = time.monotonic() + ADMISSION_SECONDS
     intent = _validate_intent(channel.read_frame(deadline))
@@ -439,8 +444,7 @@ def _run_admission_session(channel, terminal, *, prepare_route=None):
         _verify_admission_snapshot(intent, config, digest, adapters, selection)
 
     verify_config_and_selection()
-    if time.monotonic() >= deadline:
-        raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
+    _require_open_admission_window(deadline)
     channel.finish()
     channel.acknowledge(b"ADMITTED\n")
     spec, pod_id, pid = _validate_placement(channel.read_frame(time.monotonic() + SETUP_SECONDS))
