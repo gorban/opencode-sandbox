@@ -15,6 +15,7 @@ RUN_PARAMS_DIGEST_DOMAIN = "oc-wf-params-v1:"
 RESUME_CARD_DIGEST_DOMAIN = "oc-wf-resume-batch-v1:"
 WORKFLOW_EVENT_HASH_DOMAIN = "oc-wf-event-v1:"
 INBOX_ARTIFACT_DIGEST_DOMAIN = "oc-inbox-artifact-v1:"
+RECEIPT_DIGEST_DOMAIN = "oc-n3-human-decision-receipt-v1:"
 AUDIT_GENESIS_HASH = "0" * 64
 
 FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")

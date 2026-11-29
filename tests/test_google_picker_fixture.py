@@ -82,8 +82,13 @@ class SourceProjectionTests(unittest.TestCase):
         self.assertIn(b"broker._resolve_adapters_and_lock_dir(adapters, None, None)", admission)
         self.assertNotIn(PLAN_SEAM.encode(), admission)
         self.assertNotIn(CONFIRM_SEAM.encode(), admission)
-        self.assertLess(admission.index(b"    verify_config_and_selection()\n    confirm_fixture_plan(plan)"),
-                        admission.index(b'channel.acknowledge(b"ADMITTED'))
+        self.assertIn(b"return config, digest, adapters, lock_dir, selection, plan, confirm_fixture_plan", admission)
+        self.assertIn(b"selection, plan, confirm_fixture_plan = _plan_admitted_launch(", admission)
+        self.assertLess(
+            admission.index(b"    verify_config_and_selection()\n    confirm_fixture_plan(plan)\n"
+                            b"    _require_open_admission_window(deadline)"),
+            admission.index(b'channel.acknowledge(b"ADMITTED'),
+        )
         self.assertEqual(files[ADAPTER], files[SUPPORT])
         self.assertEqual(files["oc-sandbox"], (Path(__file__).resolve().parents[1] / "oc-sandbox").read_bytes())
 

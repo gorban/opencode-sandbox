@@ -24,15 +24,21 @@ from oc_openai import session_broker as broker
 from oc_openai.cli import StreamTerminal
 from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
-from oc_providers.catalog import LaunchRefusedError, ResolvedLaunchPlan, revalidate_interactive_launch
+from oc_providers.catalog import (
+    LaunchRefusedError, ResolvedLaunchPlan, plan_interactive_launch, revalidate_interactive_launch,
+)
+from oc_providers.config import LaunchDefaults, ProviderConfig
 from oc_providers.contracts import (
+    ActiveBinding,
     ExposureHoldSummary,
     InstancePreflight,
+    ProviderIntegrityError,
     ProviderInstanceSpec,
     ReadinessState,
     RelayMountPaths,
     SlotHandle,
 )
+from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
 
 
 def _test_slot_handle(
@@ -121,6 +127,134 @@ class AdmissionTests(unittest.TestCase):
             "worktree_repo": "", "worktree_branch": "",
         }
         self.terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+
+    def _run_attach_case(self, cli_mode, config_mini, expected_source, *, prepared, outcome=0):
+        provider = ProviderInstanceSpec("openai", "personal", True, "subscription")
+        ready = InstancePreflight(provider, ReadinessState.READY, ("choice",), route_policy="subscription")
+        config = ProviderConfig((provider,), {}, LaunchDefaults(mini=config_mini))
+        adapter = SimpleNamespace(is_qualified=lambda _auth, _placement: True)
+        with patch.object(self.terminal, "confirm", return_value=True):
+            plan = plan_interactive_launch(
+                instance_name="default", cwd="construct", provider_filter="openai/personal",
+                cli_ui_mode=cli_mode, config=config, adapters={"openai": adapter},
+                preflight=lambda _adapter, _spec: ready, terminal=self.terminal,
+            )
+        self.assertEqual(plan.ui_source, expected_source)
+        stop_event = threading.Event()
+        home = self.state / "home"
+        home.mkdir(exist_ok=True)
+        worker = "e" * 64
+        receipt = broker._PreparedCreateReceipt(worker, "default", POD_ID, "oc-agent", None, "c" * 64, "marker")
+        selector = (
+            "--filter", f"id=^{worker}$", "--filter", "label=oc.sandbox=1",
+            "--filter", "label=oc.instance=default", "--filter", r"name=^oc\-agent$",
+            "--filter", "label=oc.session.create=marker",
+        ) if prepared else (worker,)
+        guard_released = Mock()
+        cleanup_state = {"prepared_pod": POD_ID, "created": guard_released, "checkpoint": Mock()} if prepared else {}
+        evidence = SimpleNamespace(
+            variables={"CONTAINERS_CONF_OVERRIDE": str(self.state / "worker-attach.conf")},
+            options=("--events-backend=file",), verify=Mock(),
+        )
+        child = Mock(spec=("poll", "wait", "terminate"))
+        child.poll.return_value = None if outcome == "cancel" else outcome
+        child.wait.return_value = 0
+
+        def create(_spec, _plan, _config, coordinator, _proof):
+            if prepared:
+                coordinator._verified_creates[worker] = receipt
+            return worker
+
+        def spawn(*_args, **_kwargs):
+            if prepared:
+                verified.assert_called_once_with(receipt)
+                guard_released.assert_called_once_with()
+            if outcome == "cancel":
+                stop_event.set()
+            return child
+
+        with (
+            patch.object(broker, "_verify_pod_with_containers", return_value=(POD_ID, [])),
+            patch.object(broker, "build_multi_provider_opencode_config", return_value={}),
+            patch.object(broker, "_ensure_containers_idle"),
+            patch.object(broker, "_open_single_admitted_slot"),
+            patch.object(broker._SessionSlotCoordinator, "any_active", return_value=True),
+            patch.object(broker, "_start_session_agent", side_effect=create),
+            patch.object(broker, "_verify_prepared_create") as verified,
+            patch.object(broker, "filtered_attach_evidence", return_value=nullcontext(evidence)),
+            patch.object(broker, "_filtered_container_exists", return_value=True),
+            patch.object(broker, "_inspect_prepared_identity"),
+            patch.object(broker, "_remove_filtered_container") as remove_prepared,
+            patch.object(broker, "_remove_container_verified") as remove_unprepared,
+            patch.object(broker, "account_home", return_value=home),
+            patch.dict(os.environ, {"TERM": "xterm", "OPENAI_API_KEY": "synthetic-ambient-key"}, clear=True),
+            patch.object(broker.subprocess, "Popen", side_effect=spawn) as popen,
+            patch.object(broker, "podman", return_value=subprocess.CompletedProcess([], 0)) as podman,
+        ):
+            run_session = partial(
+                broker._run_multi_slot_session, valid_spec(self.sandbox), plan, {},
+                self.state, stop_event, self.terminal, cleanup_state,
+            )
+            if outcome == "cancel":
+                with self.assertRaisesRegex(broker.ConnectionError, "connection_retired"):
+                    run_session()
+            else:
+                self.assertEqual(run_session(), outcome)
+
+        self.assertTrue(cleanup_state["clean"])
+        if prepared:
+            remove_prepared.assert_called_once_with(worker, selector, force=True)
+            remove_unprepared.assert_not_called()
+        else:
+            remove_unprepared.assert_called_once_with(worker)
+            remove_prepared.assert_not_called()
+        if outcome == 0 and prepared:
+            evidence.verify.assert_called_once_with()
+        else:
+            evidence.verify.assert_not_called()
+        if outcome == "cancel":
+            podman.assert_called_once_with("stop", "-t", "2", *selector, check=False, timeout=6)
+            child.terminate.assert_called_once_with()
+            child.wait.assert_called_once_with(timeout=broker._ATTACH_REAP_SECONDS)
+        else:
+            podman.assert_not_called()
+            child.terminate.assert_not_called()
+            child.wait.assert_not_called()
+
+        runtime_dir = f"/run/user/{os.getuid()}"
+        host_overrides = [f"CONTAINERS_CONF_OVERRIDE={self.state / 'worker-attach.conf'}"] if prepared else []
+        event_options = ["--events-backend=file"] if prepared else []
+        detach_options = ["--detach-keys="] if expected_source in ("--mini", "providers.toml") else []
+        popen.assert_called_once_with(
+            [
+                "/usr/bin/host-spawn", "--env=", "/usr/bin/env", "-i",
+                "PATH=/usr/bin:/bin", f"HOME={home}", "TERM=xterm", f"XDG_RUNTIME_DIR={runtime_dir}",
+                f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus", *host_overrides,
+                "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null", *event_options,
+                "start", "-ai", *detach_options, *selector,
+            ],
+            env={
+                "PATH": "/usr/bin:/bin", "HOME": str(home), "TERM": "xterm",
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/host{runtime_dir}/bus",
+            },
+        )
+
+    def test_attach_argv_enables_palette_for_resolved_mini_only(self):
+        for cli, configured_mini, source in (
+            ("mini", False, "--mini"),
+            ("default", True, "providers.toml"),
+            ("full", True, "--no-mini"),
+            ("default", False, "default"),
+        ):
+            for prepared in (False, True):
+                with self.subTest(cli=cli, configured_mini=configured_mini, prepared=prepared):
+                    self._run_attach_case(cli, configured_mini, source, prepared=prepared)
+
+    def test_attach_argv_option_rejection_tears_down_without_retry(self):
+        self._run_attach_case("mini", False, "--mini", prepared=True, outcome=125)
+
+    def test_attach_argv_cancellation_stops_exact_worker_and_reaps_without_retry(self):
+        self._run_attach_case("mini", False, "--mini", prepared=True, outcome="cancel")
 
     def test_bootstrap_requires_launcher_and_does_not_inherit_control_descriptors(self):
         helper = self.state / "oc-openai-session.py"
@@ -423,6 +557,131 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(replies, [b"ADMITTED\n", b"CREATED\n", b""])
             self.assertEqual(stages, ["guard held", "created", "guard released", "attached"])
 
+    def test_prepared_owner_opens_only_the_approved_named_text_route(self):
+        self._assert_prepared_route_config_binding("8" * 64)
+
+    def test_prepared_digest_mismatch_stops_before_broker_effects(self):
+        self._assert_prepared_route_config_binding("a" * 64, expect_refused=True)
+
+    def _assert_prepared_route_config_binding(self, grant_digest, *, expect_refused=False):
+        active = ProviderInstanceSpec("google", "personal", True, "subscription")
+        sibling = ProviderInstanceSpec("google", "work", True, "subscription")
+        plan = ResolvedLaunchPlan(
+            tuple(InstancePreflight(row, ReadinessState.READY, ("shared", "other"), route_policy="synthetic")
+                  for row in (active, sibling)),
+            (), {}, active.scoped_id, "shared", "mini", "cli",
+        )
+        grants = []
+        opened = []
+        replies = []
+        adapter = Mock(requires_prepared_grant=True)
+
+        def prepare_route(_plan, _digest, _spec, cancelled):
+            binding = PreparedRouteBinding(
+                ActiveBinding("google", "lineage", "generation", "personal", "epoch"),
+                "subscription", "shared", "synthetic", "worker", "turn", grant_digest, "9" * 64, None,
+            )
+            grant = PreparedRouteGrant(
+                binding, fence=threading.Lock(), pending_stop=cancelled,
+                current_binding=lambda: binding, deadline=time.monotonic() + 10,
+            )
+            grants.append((grant, binding))
+            return grant
+
+        def provider_config_entry(item, *, port, worker_token, display_label):
+            return {
+                "name": f"Google Subscription ({display_label})",
+                "package": "@opencode/ai/providers/openai-compatible/chat",
+                "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token},
+                "models": {
+                    slug: {"name": slug, "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                           "limit": {"context": 32, "output": 12}}
+                    for slug in item.models
+                },
+            }
+
+        @contextmanager
+        def open_slot(item, *, slot_index, slot_root, port, worker_token, prepared_grant, **_kwargs):
+            grant, binding = grants[0]
+            grant.require_prepared(prepared_grant, binding)
+            opened.append((item.spec, item.models, worker_token))
+            for subdir in ("provider", "proof"):
+                (slot_root / subdir).mkdir()
+            handle = _test_slot_handle(
+                slot_root, slot_index=slot_index, scoped_id=item.spec.scoped_id,
+                provider_label=item.spec.qualified_name, port=port,
+            )
+            yield handle
+
+        def start_worker(_spec, worker_plan, cfg, _coordinator, proof_options):
+            self.assertIsNone(proof_options)
+            self.assertEqual(tuple(item.spec for item in worker_plan.admitted), (active,))
+            self.assertEqual(worker_plan.ui_mode, "mini")
+            config = json.loads(cfg.read_bytes())
+            self.assertEqual(tuple(config["providers"]), (active.scoped_id,))
+            route = config["providers"][active.scoped_id]
+            self.assertEqual(route["settings"]["apiKey"], opened[0][2])
+            self.assertEqual(tuple(route["models"]), ("shared",))
+            self.assertFalse(route["models"]["shared"]["capabilities"]["tools"])
+            self.assertNotIn("mcp", config)
+            self.assertNotIn(grants[0][0].reference.value, cfg.read_text())
+            return "e" * 64
+
+        def attach(_agent, coordinator, stopped, _root, cleanup, cutover, *, ui_mode):
+            self.assertIsNone(cutover)
+            self.assertEqual(ui_mode, plan.ui_mode)
+            broker._release_session_creation_guard(coordinator, stopped, cleanup)
+            return 0
+
+        adapter.provider_config_entry = provider_config_entry
+        adapter.open_slot = open_slot
+        placement = {
+            "spec": {**valid_spec(self.sandbox), "provider_filter": ""},
+            "pod_id": POD_ID, "lifecycle_pid": 1234,
+        }
+        with make_channel() as (channel, send, receive):
+            def owner():
+                if select.select([receive], [], [], 2)[0]:
+                    replies.append(os.read(receive, 64))
+                    send_frame(send, placement)
+                if select.select([receive], [], [], 2)[0]:
+                    replies.append(os.read(receive, 64))
+
+            send_frame(send, {**self.intent, "provider_filter": ""})
+            owner_thread = threading.Thread(target=owner, daemon=True)
+            owner_thread.start()
+            with (
+                patch.object(broker, "_qualify_session", return_value=0),
+                patch.object(admission, "load_provider_config_with_digest", return_value=(None, "8" * 64)),
+                patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({"google": adapter}, self.state)),
+                patch.object(admission, "plan_interactive_launch", return_value=plan),
+                patch.object(admission, "revalidate_interactive_launch"),
+                patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
+                patch.object(admission, "_report_prepared_workspace"),
+                patch.object(broker, "SHARED_TMP", self.state),
+                patch.object(broker, "_verify_pod_with_containers", return_value=(POD_ID, [])) as verify_pod,
+                patch.object(broker, "_ensure_containers_idle"),
+                patch.object(broker, "_start_and_verify_slot_relay", return_value="d" * 64) as relay,
+                patch.object(broker, "_start_session_agent", side_effect=start_worker) as worker,
+                patch.object(broker, "_attach_session_worker", side_effect=attach),
+                patch.object(broker._SessionSlotCoordinator, "remove_created_container"),
+            ):
+                result = admission.run_admission_session(channel, self.terminal, prepare_route=prepare_route)
+            owner_thread.join(timeout=3)
+        if expect_refused:
+            self.assertEqual((result, replies, opened), (1, [b"ADMITTED\n"], []))
+            verify_pod.assert_not_called()
+            relay.assert_not_called()
+            worker.assert_not_called()
+        else:
+            self.assertEqual((result, replies), (0, [b"ADMITTED\n", b"CREATED\n"]))
+            self.assertEqual([(item, models) for item, models, _ in opened], [(active, ("shared",))])
+            relay.assert_called_once()
+        grant, binding = grants[0]
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            grant.require_prepared(grant.reference, binding)
+        self.assertEqual(list(self.state.glob("oc-chat-*")), [])
+
     def test_hold_drift_closes_guarded_launch_at_each_lease_and_before_ack(self):
         providers = [ProviderInstanceSpec("openai", label, True, "subscription") for label in ("personal", "work")]
         approved = tuple(
@@ -552,7 +811,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(broker, "podman", side_effect=runtime.JobRuntimeError("Podman stop failed")) as stop,
                 self.assertRaises(runtime.JobRuntimeError),
             ):
-                broker._launch_agent_tty("e" * 64, stop_event)
+                broker._launch_agent_tty("e" * 64, stop_event, ui_mode="full")
             stop.assert_called_once_with("stop", "-t", "2", "e" * 64, check=False, timeout=6)
             self.assertIsNotNone(process.returncode, "Owned transport survived failed Podman stop")
         finally:
@@ -580,7 +839,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker, "podman", return_value=rejected_stop),
             self.assertRaisesRegex(broker._AgentTransportUnverified, "Could not reap"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None)
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None, ui_mode="full")
         child.terminate.assert_called_once()
         child.kill.assert_called_once()
         self.assertEqual(child.wait.call_count, 2)
@@ -800,7 +1059,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker.subprocess, "Popen", return_value=child),
             self.assertRaisesRegex(broker._AgentAttachUnverified, "attached worker selection"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None)
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None, ui_mode="full")
         self.assertIsNone(coordinator._cleanup_error)
         evidence.verify.assert_called_once()
 
