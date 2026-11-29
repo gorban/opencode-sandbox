@@ -562,7 +562,7 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, proc.stderr.decode("utf-8", errors="replace"))
-            self.assertIn(b"attended foreground workstation terminal", proc.stderr)
+            self.assertIn(b"isolated workstation supervisor invocation required", proc.stderr)
 
     def test_ordinary_oc_sandbox_ignores_fds_4_5_and_matches_session_spec_schema(self) -> None:
         with tempfile.TemporaryDirectory(prefix="oc-sb-parity-") as td_raw:

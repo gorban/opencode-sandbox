@@ -118,6 +118,33 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(direct.returncode, 1)
         self.assertIn(b"trusted workstation supervisor unavailable", direct.stderr)
 
+        no_arg = subprocess.run(
+            ["/usr/bin/python3", "-IB", str(helper)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+        )
+        self.assertEqual(no_arg.returncode, 2)
+        self.assertIn(b"isolated workstation supervisor invocation required", no_arg.stderr)
+
+        # Non-shebang bash forms (-s, omitted -p, option-argument like -o pipefail) must be refused.
+        check_cmd = (
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'wait "$!"\n'
+        )
+        for label, argv, stdin_bytes in (
+            ("stdin_s", ["/usr/bin/bash", "-s", str(launcher)], check_cmd.replace('"$1"', f'"{helper}"').encode()),
+            ("missing_p", ["/usr/bin/bash", str(launcher), str(helper)], b""),
+            ("option_arg", ["/usr/bin/bash", "-o", "pipefail", str(launcher), str(helper)], b""),
+        ):
+            with self.subTest(form=label):
+                rejected = subprocess.run(
+                    argv,
+                    input=stdin_bytes,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn(b"trusted workstation supervisor unavailable", rejected.stderr)
+
     def test_frame_rejects_duplicates_and_oversize(self):
         for payload in (b'{"key":1,"key":2}\n', b"{}\n{}\n", b"\n"):
             with self.subTest(payload=payload), make_channel() as (channel, send, _):
