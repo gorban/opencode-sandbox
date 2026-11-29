@@ -22,6 +22,8 @@ measured client. Existing zero-tool admission and live defaults stay in force.
   owns durable handoff evidence for the tool batches. Refresh its diff against current main,
   resolve its conflict, clear exact-head review, and repeat the sealed run before reusing
   its evidence. This walkthrough proposes broker admission beyond that fixture delta.
+  See the [fixture date replay addendum](DATE-NORMALIZATION.md) for a proposed way to
+  preserve the pinned stock prompt check across calendar days.
 - [#125](https://github.com/gorban/opencode-sandbox/pull/125) owns failed-launch retirement.
   [#133](https://github.com/gorban/opencode-sandbox/pull/133) supplies private prepared
   text-only admission and a separate original-worker descriptor fixture. Its [public
