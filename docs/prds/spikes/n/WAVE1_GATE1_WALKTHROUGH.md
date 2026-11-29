@@ -1,7 +1,7 @@
 # PRD N Wave 1 Gate 1 Walkthrough: Minimal Crew Pipeline Kernel, Human Inbox Resolve & Option A Restart
 
 **Base:** `origin/main` at `bdaa26e020` + N0 reciprocal review commit `7b2ea66` (`agy/prd-n-wave0-gate1`, PR #116).
-**UI contract dependency:** The DP references below follow PR #115 at `c4b6c5df6704310ce144d0874819244fee7d29fe`. Recheck the referenced decisions against its final reviewed revision before closing Gate 1.
+**UI contract dependency:** The DP references below track the merged UI contract [`docs/prds/spikes/m/ui-contract/WALKTHROUGH.md`](../m/ui-contract/WALKTHROUGH.md) (merged at `e944d62`, head `902d228`). The four joint wire deltas tracked in [Section 3 §3.1](#31-canonical-wire-contract-ocdashboard1--joint-ui-contract-reconciliation-table) (`inputs`, `reject`, `CONTENT_TOO_LARGE_NO_APPROVE`, and the 9 `code_review` pins with `expected_lane_seq`) remain open for the UI contract follow-up commit before either side freezes its wire schema.
 **PRD Anchors:** [prd_n.md](../../prd_n.md), [prd_n1.md](../../prd_n1.md), [prd_n2.md](../../prd_n2.md), [prd_n3.md](../../prd_n3.md), [prd_k.md](../../prd_k.md#later-runtime-layout), [prd_m.md](../../prd_m.md#delivery-order), [prd_m3.md](../../prd_m3.md#concrete-gaps-and-checkboxes).
 **Gate 1 Review Scope:** Pre-implementation pseudocode walkthrough and explicit Wave 1 schema-delta review covering the four Wave 1 backend deliverables:
 1. [Section 1: Minimal Statechart Kernel, Closed Wave 1 Schema Delta, Run Lease Interface & Event-Sourced Engine with Awakeables](#section-1-minimal-statechart-kernel-closed-wave-1-schema-delta-run-lease-interface--event-sourced-engine-with-awakeables)
@@ -11,7 +11,7 @@
 
 > [!IMPORTANT]
 > **Gate 1 External Review Status & Maintainer Decisions (Recorded 2026-11-28):**
-> - **External Gate 1 security & PR-style review:** **CLEARED** at `beaae65` and carried forward to `27599d9`; `r4` (`39a6a81`) addressed all 4 Codex reciprocal review P2 findings (PR #115 `oc.dashboard@1` wire reconciliation, host-side `EvidenceCoverageLedger`, non-dispatchable `admitted_staging` 3-phase Flow A, and post-lock trusted clock evaluation); this `r5` revision resolves all 3 P2 + 2 P3 delta review findings on `39a6a81` (canonical `$STATE/staging` + Boot Step 3b lease release & event/audit parity, `0`-byte diff rejection & zero-action `content_too_large` compile/runtime guards, unified `oc-wf-params-v1:` `run_parameters_digest` & UTF-8 codepoint-boundary `partition_utf8_pages`, `inbox.artifact` degraded-store guard, and `MAX_ACTIVE_WORKFLOW_RUNS = 16` admission cap + non-deadlock recovery).
+> - **External Gate 1 security & PR-style review:** **CLEARED** at `beaae65` and carried forward to `27599d9`; `r4` (`39a6a81`) addressed all 4 Codex reciprocal review P2 findings ([`oc.dashboard@1`](../m/ui-contract/WALKTHROUGH.md) wire reconciliation, host-side `EvidenceCoverageLedger`, non-dispatchable `admitted_staging` 3-phase Flow A, and post-lock trusted clock evaluation); `r5` (`7b9763c`) resolved all 3 P2 + 2 P3 delta review findings on `39a6a81` (canonical `$STATE/staging` + Boot Step 3b lease release & event/audit parity, `0`-byte diff rejection & zero-action `content_too_large` compile/runtime guards, unified `oc-wf-params-v1:` `run_parameters_digest` & UTF-8 codepoint-boundary `partition_utf8_pages`, `inbox.artifact` degraded-store guard, and `MAX_ACTIVE_WORKFLOW_RUNS = 16` admission cap + non-deadlock recovery); this follow-up aligns all UI contract references to merged [`WALKTHROUGH.md`](../m/ui-contract/WALKTHROUGH.md) (`e944d62` / `902d228`) and specifies `verified_cgroup_retired_or_unpopulated` together with the end-to-end host `LaneWorktreeProbeFence` across snapshot capture and verification.
 > 1. **Production module home (`prd_k.md#later-runtime-layout`, Section 4.5) — DECIDED (Option B):** Root package **`oc_workflow/`** (registered in `tools/ci/run.py`), relocating cleanly into `src/oc_sandbox/` once `prd_k` qualifies the layout move.
 > 2. **Owner of the Tier-A host side in `oc_controller.py` (`prd_m.md:289-290`) — DECIDED (Option B, Maintainer Exception):** PRD N leaves `oc_controller.py` untouched during the `oc_workflow/` PRs (implementing against `WorkflowLeasePort` and `WorkflowResumeBatchCard`), and is explicitly authorized to implement the `WorkflowRunLease` and batched-resume adapter in `oc_controller.py` in a separate, focused follow-up PR (`oc-sandbox` and `oc-bridge.py` remain untouched).
 > 3. **Metered `observe_only` restart behavior (Section 4.5 / `prd_n1.md` Option A) — DECIDED (Option B, Wave 2+):** By principle of least surprise, when Wave 2+ enables metered `observe_only` supervision / optional auto-resume, metered `observe_only` runs auto-resume on restart within remaining spend caps and unexpired `lease_expires_at` (after `.coord_degraded` clears and subject to Wave 2 Gate 1 review), and enabling it **MUST warn the operator** that restart can resume long-running LLM calls incurring cost. Because Wave 1 rejects all spend caps `> 0` and `[supervision.*]` at compile time, Wave 1 runtime auto-resume remains strictly `$0`-spend `OBSERVE_ONLY_ALLOWED_EFFECTS`.
@@ -25,11 +25,11 @@ All four sections bind to one unified storage, authority, wire, and spool contra
 | **Database & Pragmas** | Single host SQLite WAL store `$STATE/registry.sqlite` (`0o600`, `O_NOFOLLOW`, `STRICT` tables, `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;`). Adds 14 kernel/restart tables + 2 inbox tables = **16 workflow/inbox tables** alongside `oc_registry`'s 13 tables (29 total). Retains `main.sqlite_schema` trigger/view/virtual-table rejection on open. |
 | **Degraded-Store Predicate** | Runtime `daemon.is_store_degraded()` / `assert_store_not_degraded()` enforces the exact 3-part predicate across Sections 1, 3, and 4 (including `inbox.artifact` before spool read and under `daemon.decision_mutex` before `record_page`): `hub.is_degraded or degraded_marker_present_or_unsafe(state_dir, ".coord_degraded") or not engine.boot_barrier_completed` (catching unclean `.coord_session_active` crashes even when no `.coord_degraded` file exists). Boot Step 1 checks `hub.is_degraded`, `.coord_degraded`, and unclean `.coord_session_active` / `dirty_shutdown`, setting `boot_barrier_completed = True` only after Boot Steps 1–6 commit. |
 | **Post-Lock Trusted Clock & Incarnation** | All workflow/inbox timestamps and TTLs are `INTEGER` UTC microseconds (`*_at_us`, `*_ttl_us`). Every authorization, expiry, and consume decision (`Flow A/B/C`, `inbox_resolve`, `approve_resume_batch`, `workflow_resume`, `apply_step_or_tool_result`, boot recovery) samples fresh `decision_now_us = clock.wall_us()` **inside** `BEGIN IMMEDIATE` AFTER any blocking spool hashing or lock acquisition (never accepting based on a pre-lock sample). Shared `audit_log` writes delegate to `append_audit_log_in_tx` using `oc_registry._compute_audit_hash` (`created_at = now_us / 1_000_000.0`, exact `ts_us = now_us` in `detail_json`). `daemon_incarnation` (`== oc.dashboard@1 epoch`) is a 256-bit CSPRNG 64-char lowercase hex token (`^[0-9a-f]{64}$`) held strictly in memory. |
-| **3-Phase Admission (`admitted_staging`), Canonical `$STATE/staging` & Cap Parity** | Dashboard `command.workflow.start` validates `inputs` via `validate_run_parameters_wave1(inputs)` (closed 5-field set, deriving `instance_name = run_parameters["instance_name"]`) and strictly creates a pending Tier A `workflow_run_lease` proposal (never starting a run directly); direct `mint_operator_lease` is restricted to separately authenticated, display-confirmed `local_cli_attended` operator entry. Flow A Phase 1 enforces `MAX_ACTIVE_WORKFLOW_RUNS = 16` (`admitted_staging`/`running`/`paused`, failing closed with `MAX_ACTIVE_RUNS_EXCEEDED`, matching `MAX_BATCH_CARD_ACTIVE_RUNS = 16`, with `stop_paused_run()` / subset card recovery for pre-seeded `> 16` rows). Admitted runs start non-dispatchable (`status = 'admitted_staging'`, zero lane/step rows), publish and verify both `SKILL.md` and `<plan_digest>.lock.json` under canonical `staging_root = state_dir / "staging"` (`$STATE/staging/skills/...` and `$STATE/staging/plans/...`) outside SQLite lock under per-digest `staging_digest_lock` (unique `.tmp.<16-hex>` files), then promote `'admitted_staging' -> 'running'` under a fresh lease/file/degraded check; Flow B dispatches strictly `status = 'running'`. Boot Step 3b/3d fails crashed `admitted_staging` runs (`STAGING_INCOMPLETE_ON_CRASH`), atomically calls `lease_port.release_run_lease_in_tx(...)`, emits `event_type="run_staging_failed"` + `action="workflow.staging_failed"`, and unlinks shared digest files under `$STATE/staging` only when `live_refcount == 0`. `run_parameters_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))` is unified across Sections 1 & 2. `workflow_spec_snapshots` uses `workflow_plan_digest TEXT PRIMARY KEY` storing canonical `plan.to_lock_dict()`; `verify_snapshot_integrity(snap, run)` recomputes `domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)` with top-level/`plan_body`/`run` parity on boot, `approve_resume_batch()`, and `workflow_resume()`. Every run lifecycle mutation appends `workflow_event_log` and sets `workflow_runs.last_event_seq = next_seq`. |
-| **Dashboard Wire Contract (`oc.dashboard@1`), UTF-8 Paging & Evidence Coverage** | Canonical dashboard wire contract is **`oc.dashboard@1`** (reconciled jointly with PR #115 / Gap M3.6: `inbox.list`, `inbox.get`, `inbox.artifact(item_id, blob_sha256, cursor?)` via `partition_utf8_pages(raw_bytes, 16384)` stepping back `<= 3` bytes to preserve UTF-8 codepoints up to `MAX_APPROVABLE_PAGES = 16` / `256 KiB` cap, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide` incl. `workflow_resume_batch` capped at 16 active runs, `open <-> pending` status bijection, `2 KiB` `note` cap, zero optional `code_review` pins). `total_pages` is pinned in `evidence_with_spool` (`content_digest` + `review_pin_v2_sha256`) and cross-checked across `list`/`get`/`artifact`/`resolve`. Host enforces in-memory **`EvidenceCoverageLedger`** (`(session_id, session_generation, item_id, item_revision, artifact_digest) -> fetched_pages`, cleared on session retirement or revision change/supersession) inside `inbox_resolve`'s `BEGIN IMMEDIATE` for approving actions (`mark_reviewed` / `approve`), failing closed with `EVIDENCE_NOT_VIEWED` if any page is unfetched. Diffs `> 256 KiB` or `> 16` pages (`<= 4 MiB`) mark `content_too_large` with zero approving actions (`CONTENT_TOO_LARGE_NO_APPROVE`); `human_gate_async` with `require_commit_pin = true` requires `>= 1` non-approving action at compile time (`GATE_MISSING_NON_APPROVING_ACTION`), and `post_gate` fails closed with `CONTENT_TOO_LARGE_NO_ACTIONS` before any DB write if stripping approving actions yields empty actions. Empty `0`-byte diffs (`--allow-empty`) fail closed (`EMPTY_DIFF_NO_CHANGES`) in both Section 2 (`probe_snapshot_inside_container`, `compute_spool_artifact_digest`, `publish_gate_spool`) and Section 3 (`post_gate`, `partition_utf8_pages`). |
+| **3-Phase Admission (`admitted_staging`), Canonical `$STATE/staging` & Cap Parity** | Dashboard `command.workflow.start` validates `inputs` via `validate_run_parameters_wave1(inputs)` (closed 5-field set, deriving `instance_name = run_parameters["instance_name"]`), records a durable `dashboard_ops` operation row + controller receipt ([DP-49/DP-50](../m/ui-contract/WALKTHROUGH.md#operation-record)), refuses duplicate pending leases for `(requested_by, workflow_id, workflow_plan_digest, inputs)` with `START_ALREADY_PENDING` ([§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)), and strictly creates a pending Tier A `workflow_run_lease` proposal (inserting zero `workflow_runs` rows before Tier-A approval); direct `mint_operator_lease` is restricted to separately authenticated, display-confirmed `local_cli_attended` operator entry. Flow A Phase 1 enforces `MAX_ACTIVE_WORKFLOW_RUNS = 16` (`admitted_staging`/`running`/`paused`, failing closed with `MAX_ACTIVE_RUNS_EXCEEDED`, matching `MAX_BATCH_CARD_ACTIVE_RUNS = 16`, with `stop_paused_run()` / subset card recovery for pre-seeded `> 16` rows). Admitted runs start non-dispatchable (`status = 'admitted_staging'`, zero lane/step rows), publish and verify both `SKILL.md` and `<plan_digest>.lock.json` under canonical `staging_root = state_dir / "staging"` (`$STATE/staging/skills/...` and `$STATE/staging/plans/...`) outside SQLite lock under per-digest `staging_digest_lock` (unique `.tmp.<16-hex>` files), then promote `'admitted_staging' -> 'running'` under a fresh lease/file/degraded check; Flow B dispatches strictly `status = 'running'`. Boot Step 3b/3d fails crashed `admitted_staging` runs (`STAGING_INCOMPLETE_ON_CRASH`), atomically calls `lease_port.release_run_lease_in_tx(...)`, emits `event_type="run_staging_failed"` + `action="workflow.staging_failed"`, and unlinks shared digest files under `$STATE/staging` only when `live_refcount == 0`. `run_parameters_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))` is unified across Sections 1 & 2. `workflow_spec_snapshots` uses `workflow_plan_digest TEXT PRIMARY KEY` storing canonical `plan.to_lock_dict()`; `verify_snapshot_integrity(snap, run)` recomputes `domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)` with top-level/`plan_body`/`run` parity on boot, `approve_resume_batch()`, and `workflow_resume()`. Every run lifecycle mutation appends `workflow_event_log` and sets `workflow_runs.last_event_seq = next_seq`. |
+| **Dashboard Wire Contract (`oc.dashboard@1`), UTF-8 Paging & Evidence Coverage** | Canonical dashboard wire contract is **`oc.dashboard@1`** ([UI contract](../m/ui-contract/WALKTHROUGH.md) / Gap M3.6: `inbox.list`, `inbox.get`, `inbox.artifact(item_id, blob_sha256, cursor?)` via `partition_utf8_pages(raw_bytes, 16384)` stepping back `<= 3` bytes to preserve UTF-8 codepoints up to `MAX_APPROVABLE_PAGES = 16` / `256 KiB` cap, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide` incl. `workflow_resume_batch` capped at 16 active runs, `open <-> pending` status bijection, `2 KiB` `note` cap, zero optional `code_review` pins; native UDS transport authenticates via bidirectional `bridge.hello_begin`/`bridge.hello` proofs keyed by derived `K = HKDF-SHA-256(...)`, [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)). `total_pages` is pinned in `evidence_with_spool` (`content_digest` + `review_pin_v2_sha256`) and cross-checked across `list`/`get`/`artifact`/`resolve`. Session retirement distinguishes `retired` (immediately rejects new commands and evicts `EvidenceCoverageLedger`) from `quiesced` (all in-flight Tier-A `dashboard_ops` rows settled via controller-locked `receipt_for` + tombstones, [§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)). Host enforces in-memory **`EvidenceCoverageLedger`** (`(session_id, session_generation, item_id, item_revision, artifact_digest) -> fetched_pages`, cleared on session retirement or revision change/supersession) inside `inbox_resolve`'s `BEGIN IMMEDIATE` for approving actions (`mark_reviewed` / `approve`), failing closed with `EVIDENCE_NOT_VIEWED` if any page is unfetched. Diffs `> 256 KiB` or `> 16` pages (`<= 4 MiB`) mark `content_too_large` with zero approving actions (`CONTENT_TOO_LARGE_NO_APPROVE`); `human_gate_async` with `require_commit_pin = true` requires `>= 1` non-approving action at compile time (`GATE_MISSING_NON_APPROVING_ACTION`), and `post_gate` fails closed with `CONTENT_TOO_LARGE_NO_ACTIONS` before any DB write if stripping approving actions yields empty actions. Empty `0`-byte diffs (`--allow-empty`) fail closed (`EMPTY_DIFF_NO_CHANGES`) in both Section 2 (`probe_snapshot_inside_container`, `compute_spool_artifact_digest`, `publish_gate_spool`) and Section 3 (`post_gate`, `partition_utf8_pages`). |
 | **Step & Loop Identity** | `step_id = f"{lane_key}.s{lane_seq}"` (`<= 64` bytes), strictly decoupled from run-cumulative back-edge `edge_counts` (`max_iterations` + explicit `on_exhausted_dst`), bounded by `MAX_STEPS_PER_RUN = 64` and `max_spawns >= 1 + sum(back_edge max_iterations)`. |
 | **Awakeable Single Ownership & Timeouts** | `post_gate(txn, *, ..., spool, gate_ttl_us, ...)` (Section 3) is the sole inserter of `workflow_awakeables` + `human_inbox_items`; `inbox_resolve(...)` (Section 3) is the sole consumer (`consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > decision_now_us`, `rowcount == 1`) before calling `consume_gate(txn, ...)` (Section 1); `supersede_gate(txn, *, run_id=..., ...)` sets `invalidated_at_us = now_us`, marks items `superseded`/`expired`, and returns affected `item_id`s for `EvidenceCoverageLedger` eviction. Wave 1 `prd_human_review` uses `on_timeout = "fail"` + `gate_timeout_fail -> failed` (`supersede_gate(..., new_status="expired")`). Non-terminal `on_timeout = "escalate"` stays in-place (`dst == src`), sets `escalated_at_us = now_us`, extends `expires_at_us` once by `ttl_us`, and hard-expires via `gate_timeout_fail` on second expiry. `inbox_resolution` forwarding via `oc_hub` is explicitly absent in Wave 1. |
-| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs only after host-verified `ship_lane` container exit/quiescence, copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`1 <= len(base_diff.patch) <= 4 MiB` probe ceiling / `<= 256 KiB` & `<= 16` UTF-8 pages dashboard-approvable, `verify_evidence.json <= 64 KiB`, closed 10-key `manifest.json <= 64 KiB` incl. `diff_size_bytes` and `diff_too_large_for_dashboard`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and 8-tuple `st_ctime_ns`/`st_mode`/`st_nlink` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
+| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs strictly inside a held host-owned `LaneWorktreeProbeFence` (exclusive `workflow_lane_leases` ownership + in-process `worktree_lifecycle_mutex[worktree_id]` + permanent `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)` held continuously across managed `--restart=no` / `AutoRemove=false` / ownership-label quiescence verification, container capture, `fsck --strict --no-dangling`, and post-capture defense-in-depth fence re-verification, refusing unproven or post-restart dirfd-less pre-gate probes with `LANE_PROBE_FENCE_UNPROVABLE`), copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`1 <= len(base_diff.patch) <= 4 MiB` probe ceiling / `<= 256 KiB` & `<= 16` UTF-8 pages dashboard-approvable, `verify_evidence.json <= 64 KiB`, closed 10-key `manifest.json <= 64 KiB` incl. `diff_size_bytes` and `diff_too_large_for_dashboard`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and 8-tuple `st_ctime_ns`/`st_mode`/`st_nlink` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
 | **Wave 1 Closed Enums & Routes** | Effects: `run_safe_verify`, `spawn_lane`, `acquire_lane_lease`, `post_human_gate`, `terminal_complete`, `terminal_reject`, `terminal_fail`, `terminal_cancel`. `verify_profile`: `pytest_unit`. Outcomes: `lane_completed`, `lane_turn_limit`, `lane_spawn_limit`, `lane_error`, `verify_passed`, `verify_failed`, `verify_probe_error`, `gate_approve`, `gate_request_changes`, `gate_reject`, `gate_timeout_escalate`, `gate_timeout_fail`, `gate_timeout_cancel`. `resolved_routes`: `dict[str, PinnedLaneRouteBinding]` keyed by `route_id`. |
 | **Code Boundaries** | Zero edits to `oc-sandbox` or `oc-bridge.py`; zero edits to `oc_controller.py` in the `oc_workflow/` PRs (under the maintainer's 2026-11-28 exception, PRD N implements the `WorkflowRunLease` / batched-resume adapter in `oc_controller.py` as a separate follow-up PR). All Wave 2 features (`fleet_supervisor`, `[supervision.*]`, `route_kind = "live"`, `config_propose_revision`, live migration, `-o` MCP tools, `inbox_resolution` forwarding) fail closed in Wave 1. |
 
@@ -967,12 +967,12 @@ def consume_gate(
 
 ##### Flow A: Split Entry Points, 3-Phase Non-Dispatchable `admitted_staging`, & Materialization (No Disk `fsync` Inside `BEGIN IMMEDIATE`)
 
-Flow A strictly separates its two operator entry points (aligned with `oc.dashboard@1` `WALKTHROUGH.md` §1.3):
-1. **Dashboard entry (`oc.dashboard@1` `command.workflow.start`):** **NEVER** starts a run or mints a lease directly. It compiles `compile_workflow_plan(...)` (verifying `plan.workflow_plan_digest == displayed_workflow_plan_digest`), creates a **pending Tier-A `workflow_run_lease` proposal** via `WorkflowLeasePort.propose_run_lease(...)`, and returns `{request_id, workflow_plan_digest, snapshot_seq}`. Flow A Phase 1–3 (`admit_and_start_run(..., tier_a_grant=grant)`) executes **ONLY** after the operator approves via `command.approval.decide(decision="approve")` and the controller invokes the granted lease.
+Flow A strictly separates its two operator entry points (aligned with [`oc.dashboard@1` §1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)):
+1. **Dashboard entry (`oc.dashboard@1` `command.workflow.start`):** **NEVER** starts a run or mints a lease directly. Under the durable operation record (`dashboard_ops`, [DP-49/DP-50](../m/ui-contract/WALKTHROUGH.md#operation-record)), it compiles `compile_workflow_plan(...)` (verifying `plan.workflow_plan_digest == displayed_workflow_plan_digest`), commits a `pending` operation row, calls `WorkflowLeasePort.propose_run_lease(...)` outside the decision mutex to create a **pending Tier-A `workflow_run_lease` proposal** + controller receipt (refusing duplicate pending leases for `(requested_by, workflow_id, workflow_plan_digest, inputs)` with `START_ALREADY_PENDING`, [§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.6](../m/ui-contract/WALKTHROUGH.md#16-error-codes)), and inserts **zero** `workflow_runs` rows before Tier-A approval, returning `{request_id, workflow_plan_digest, snapshot_seq}`. Flow A Phase 1–3 (`admit_and_start_run(..., tier_a_grant=grant)`) executes **ONLY** after the operator approves via `command.approval.decide(decision="approve")` and the controller invokes the granted lease.
 2. **Direct operator mint entry (`mint_operator_lease`):** Strictly restricted to a separately authenticated, display-confirmed local CLI / attended host entry point (**never** exposed on `oc.dashboard@1` or `-o` MCP), requiring explicit operator display-confirmation of `(workflow_plan_digest, spec_digest, reachable_effects, route_kind, limits, run_parameters_digest)` before minting inside Phase 1.
 
 ```python
-MAX_ACTIVE_WORKFLOW_RUNS = 16  # Aligned with MAX_BATCH_CARD_ACTIVE_RUNS = 16 (Section 4) and PR #115 DP-04
+MAX_ACTIVE_WORKFLOW_RUNS = 16  # Aligned with MAX_BATCH_CARD_ACTIVE_RUNS = 16 (Section 4) and oc.dashboard@1 DP-04
 
 def handle_dashboard_workflow_start(
     actor: Principal,
@@ -981,9 +981,12 @@ def handle_dashboard_workflow_start(
     *,
     displayed_workflow_plan_digest: str,
 ) -> WorkflowLeaseProposalReceipt:
-    """oc.dashboard@1 command.workflow.start handler: proposal-only, NEVER starts a run or mints a lease.
-    Reconciled joint PR #115 update: accepts the closed 5-field Wave 1 run_parameters set
-    {instance_name, repo_id, base_commit_sha, task_title, task_brief_md} (replacing placeholder inputs == {})."""
+    """oc.dashboard@1 command.workflow.start handler: proposal-only, NEVER inserts a workflow_runs row or mints a lease.
+    Joint UI contract delta (docs/prds/spikes/m/ui-contract/WALKTHROUGH.md §1.3): accepts the closed 5-field
+    Wave 1 run_parameters set {instance_name, repo_id, base_commit_sha, task_title, task_brief_md}
+    (replacing placeholder inputs == {}). Runs through the durable dashboard_ops operation record (DP-49/DP-50);
+    duplicate pending proposals for (requested_by, workflow_id, workflow_plan_digest, inputs) fail closed with
+    START_ALREADY_PENDING."""
     assert_store_not_degraded()
     if actor.role != Role.OPERATOR:
         raise AdmissionDeniedError("OPERATOR_CHANNEL_REQUIRED")
@@ -994,8 +997,10 @@ def handle_dashboard_workflow_start(
         raise AdmissionDeniedError("STALE_WORKFLOW_PLAN_DIGEST")
     params_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))
     req = build_lease_req(plan, instance_name, params_digest)
-    # Creates pending Tier-A workflow_run_lease proposal; Flow A Phase 1-3 runs ONLY after
-    # command.approval.decide(decision="approve") and controller invoke().
+    # Creates pending Tier-A workflow_run_lease proposal + controller receipt (zero workflow_runs rows inserted);
+    # controller refuses duplicate pending (requested_by, workflow_id, workflow_plan_digest, inputs) with
+    # START_ALREADY_PENDING. Flow A Phase 1-3 runs ONLY after command.approval.decide(decision="approve")
+    # and controller invoke().
     return lease_port.propose_run_lease(
         actor, req, expected_workflow_plan_digest=displayed_workflow_plan_digest
     )
@@ -1387,8 +1392,8 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
   4. For every lingering `workflow_runs` row with `status = 'admitted_staging'`: deterministically transition `status` from `'admitted_staging'` to `'failed'` (`STAGING_INCOMPLETE_ON_CRASH`), call `lease_port.release_run_lease_in_tx(txn, run_id=..., grant_generation=..., reason='STAGING_INCOMPLETE_ON_CRASH', now_us=boot_now_us)`, append `workflow_event_log` (`event_type="run_staging_failed"`) + `append_audit_log_in_tx(..., action="workflow.staging_failed", ...)`, and (still under the single-threaded boot barrier before any concurrent admission/ticks start) clean up any partial staged files under `staging_root = state_dir / "staging"` (`$STATE/staging/skills/wf-...` and `$STATE/staging/plans/...`, `O_NOFOLLOW`, unlinking digest-addressed files only if unreferenced by any other active run).
   5. For every `workflow_steps` row with `status = 'leased'` from `lease_epoch < current_epoch`:
      - If `side_effecting == 1`: mark `uncertain_needs_reconcile` and atomically set `status = 'paused'` + add `"needs_reconcile"` to `workflow_runs.pause_reasons_json` in the **same `UPDATE`** (preserving the `workflow_runs` `CHECK` constraint).
-     - If `side_effecting == 0` and `attempt_no < max_attempts`: requeue to `'pending'`; else `'failed_terminal'`.
-  6. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`).
+     - If `side_effecting == 0` and `attempt_no < max_attempts`: requeue to `'pending'`; else `'failed_terminal'`. (For Wave 1 pre-gate probe steps — `safe_run_verify`, or `prd_human_review` before Phase 2 `post_gate` commits, including a crash immediately after Phase 1 `rename_noreplace` where boot GC discards the unreferenced finalized spool — once the run resumes under Option A, the lost launch-time `cgroup2fs` `dir_fd` causes `run_workspace_probe(...)` to fail closed deterministically with `LANE_PROBE_FENCE_UNPROVABLE`: `safe_run_verify` transitions via `verify_probe_error -> failed`, and pre-commit `prd_human_review` calls `fail_gate_probe_atomically(...)` -> `failed_terminal` + run `failed` + release `workflow_lane_leases`, never reading an unfenced live worktree; see Section 2 §4.2 and Section 3 §2.1.)
+  6. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`). Because the immutable `$STATE/inbox-spool/<run_id>/gates/<item_id>/` was already sealed before `post_gate` committed, post-resume `inbox.artifact` and `inbox_resolve` succeed cleanly without invoking `WorkspaceProbe` or needing the launch-time cgroup `dir_fd`.
   7. Apply Option A boot pause rules (Section 4): revoke `survives_restart = 0` runs; auto-resume strictly Tier-2 `$0`-spend `observe_only` runs; pause all other runs (`lease_reconfirm_required`) while retaining their `workflow_lane_leases`. Only after Boot Steps 1–7 commit cleanly does the engine set `engine.boot_barrier_completed = True`.
 - **Wave 1 Fail-Closed Stubs:**
   - `config_propose_revision(kind="workflow", ...)` -> `Wave1UnsupportedError("CONFIG_MUTATION_DEFERRED_TO_WAVE2")`.
@@ -1665,8 +1670,8 @@ Wave 1 delivers task instructions and `request_changes` / `verify_failed` feedba
      - `repo_id`: host-validated repository identifier matching `^[a-z0-9][a-z0-9._-]{0,63}$`.
      - `base_commit_sha`: 40- or 64-character lowercase hex commit SHA.
      - `task_title`: single-line clean UTF-8 (`<= 200` bytes, no NUL/BiDi/control chars).
-     - `task_brief_md`: clean UTF-8 (`<= 16 KiB`, no NUL/BiDi/control chars).
-   - `run_parameters` are stored in `workflow_runs.run_parameters_json` and bound by `run_parameters_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))` into the Tier-A `WorkflowRunLease` (`target_scope`), **never** into `workflow_plan_digest`. *(Joint PR #115 wire note: `command.workflow.start`'s `inputs` payload carries these 5 validated `run_parameters` for `builtin/prd-delivery-pipeline`, superseding the placeholder `inputs = {}` in `WALKTHROUGH.md` L196 prior to wire freeze.)*
+     - `task_brief_md`: clean UTF-8 (`<= 8,192 bytes` / `8 KiB`, no NUL/BiDi/control chars).
+   - `run_parameters` are stored in `workflow_runs.run_parameters_json` and bound by `run_parameters_digest = domain_sha256("oc-wf-params-v1:", canonical_run_parameters(run_parameters))` into the Tier-A `WorkflowRunLease` (`target_scope`), **never** into `workflow_plan_digest`. *(Joint UI contract wire delta: `command.workflow.start`'s `inputs` payload carries these 5 validated `run_parameters` for `builtin/prd-delivery-pipeline`, superseding the placeholder `inputs = {}` in [`oc.dashboard@1` §1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes) prior to wire freeze.)*
 2. **Strict namespace separation & anti-laundering provenance framing:**
    - Step inputs live at `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/` (with `step_id = f"{lane_key}.s{lane_seq}"` `<= 64` bytes; immutable `0o500` dir per step, `0o400` files, mounted `:ro` at `/run/oc-inbox/`), completely separate from gate spools at `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`^gate_[0-9a-f]{24}$`, NEVER mounted in agent containers).
    - All input staging uses descriptor-anchored `_open_trusted_root_fd` (`O_NOFOLLOW`, `check_not_in_sandbox`, `0o700` parent dirs, atomic temp + `fsync(fd)` + `fchmod(0o400)` + `fsync(stage_fd)` + `fchmod(0o500)` + `renameat2(RENAME_NOREPLACE)` + `fsync(parent_fd)`).
@@ -1674,7 +1679,7 @@ Wave 1 delivers task instructions and `request_changes` / `verify_failed` feedba
      - If `started_by_role == "operator"`: `provenance = "operator_input"` with raw validated `task_title` and `task_brief_md`.
      - If `started_by_role == "orchestrator"`: `provenance = "orchestrator_proposed_input"` and both `task_title` and `task_brief_md` are wrapped inside a fresh 128-bit random-nonce `<oc-untrusted-data nonce="...">...</oc-untrusted-data>` envelope (asserting the payload does not contain the generated nonce or closing tag, re-rolling if needed).
    - On a `gate_request_changes` or `verify_failed` back-edge, `feedback.json` in the new step's `inputs/<lane_key>/<step_id>/` dir contains:
-     - Operator `resolution_note` (scrubbed of NUL/BiDi/control chars, capped at `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB`) UTF-8 bytes matching PR #115 `oc.dashboard@1` DP-04 and Section 3 verbatim), tagged `provenance = "operator_directive"`.
+     - Operator `resolution_note` (scrubbed of NUL/BiDi/control chars, capped at `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB`) UTF-8 bytes matching [`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope) and Section 3 verbatim), tagged `provenance = "operator_directive"`.
      - Bounded `safe_run_verify` failure output (unified cap `MAX_VERIFY_OUTPUT_BYTES = 8 KiB`, scrubbed), wrapped inside a fresh 128-bit random-nonce `<oc-untrusted-data nonce="...">...</oc-untrusted-data>` envelope (nonce-absence verified) tagged `provenance = "worker_influenced_evidence"`.
 3. **Container UID & SELinux mount semantics (never `:Z` on `$STATE`):**
    - Rootless `ship_lane` containers run with `--userns=keep-id` so host-owned `0o500` dirs / `0o400` files are readable by the mapped container UID without loosening host permissions.
@@ -1760,7 +1765,7 @@ starts a run directly until the operator approves that Tier-A lease.
 - `repo_id`: host-validated repository identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`).
 - `base_commit_sha`: exact 40- or 64-character lowercase hex base commit SHA.
 - `task_title`: single-line summary (`<= 200` bytes).
-- `task_brief_md`: bounded task description (`<= 16 KiB`, staged `:ro` at
+- `task_brief_md`: bounded task description (`<= 8,192 bytes` / `8 KiB`, staged `:ro` at
   `/run/oc-inbox/task_brief.json`).
 
 ## 3. Trust Boundaries & Synthetic-Route Containment
@@ -1982,8 +1987,8 @@ requirements. The launcher's general-purpose helper serves a different workflow.
 
 ```python
 MAX_PROBE_DIFF_BYTES = 4 * 1024 * 1024          # 4 MiB probe container OOM/DoS hard ceiling (fail closed: PROBE_DIFF_TOO_LARGE)
-MAX_DASHBOARD_ARTIFACT_BYTES = 256 * 1024       # 256 KiB dashboard reviewable cap (16 pages x 16 KiB inbox.artifact; PR #115 DP-04/DP-44)
-MAX_RESOLUTION_NOTE_BYTES = 2048                # 2 KiB UTF-8 operator resolution_note cap (PR #115 DP-04 & Section 3)
+MAX_DASHBOARD_ARTIFACT_BYTES = 256 * 1024       # 256 KiB dashboard reviewable cap (16 pages x 16 KiB inbox.artifact; oc.dashboard@1 DP-04/DP-44)
+MAX_RESOLUTION_NOTE_BYTES = 2048                # 2 KiB UTF-8 operator resolution_note cap (oc.dashboard@1 DP-04 & Section 3)
 MAX_VERIFY_OUTPUT_BYTES = 8 * 1024              # 8 KiB unified evidence snippet cap
 MAX_STDERR_BYTES = 16 * 1024                    # 16 KiB host stderr read cap
 MAX_COMMITS_IN_RANGE = 256                      # anti-DoS cap before fsck/diff
@@ -1996,8 +2001,10 @@ HEX_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 FANOUT_DIR_RE = re.compile(r"^[0-9a-f]{2}$")
 LOOSE_OBJ_RE = re.compile(r"^[0-9a-f]{38}([0-9a-f]{24})?$")
 PACK_FILE_RE = re.compile(r"^pack-[0-9a-f]{40}([0-9a-f]{24})?\.(pack|idx)$")
-IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-GATE_ITEM_ID_RE = re.compile(r"^gate_[0-9a-f]{24}$")
+IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}\Z")             # full 64-hex container ID; never a mutable container name
+GATE_ITEM_ID_RE = re.compile(r"^gate_[0-9a-f]{24}\Z")
+WORKTREE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")  # safe single-segment filename; rejects '.', '..', '/', '\n'
 ARTIFACT_DIGEST_DOMAIN = "oc-inbox-artifact-v1:"
 FORBIDDEN_CANDIDATE_CONFIG_FILES = frozenset({
     "conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg",
@@ -2033,39 +2040,366 @@ VERIFY_PROFILE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
     ),
 }
 
+def _matches_recorded_cgroup_dir(
+    st: os.stat_result,
+    recorded_cgroup: VerifiedCgroupIdentity,
+) -> bool:
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and (st.st_dev, st.st_ino) == (recorded_cgroup.st_dev, recorded_cgroup.st_ino)
+    )
+
+
+def verified_cgroup_retired_or_unpopulated(
+    recorded_cgroup: VerifiedCgroupIdentity,
+) -> bool:
+    """Read cgroup.events through the cgroup dir_fd held open since container start (never re-opening
+    by path). `recorded_cgroup` is captured at container start on cgroup2fs (`O_DIRECTORY`, verified
+    `CGROUP2_SUPER_MAGIC` + readable `cgroup.events`; `cgroup.events` is a non-removable base file on
+    non-root cgroupv2 dirs, and `cgroup_rmdir` rejects populated or child-bearing cgroups with EBUSY).
+    Returns True only if the held descriptor still proves the original cgroup directory
+    (`S_ISDIR` + matching `(st_dev, st_ino)`) and either `populated 0` is parsed from `cgroup.events`
+    or the original cgroup has been removed (`st_nlink == 0`, or `ENOENT`/`ENODEV` on `openat`/`read`
+    of `cgroup.events` re-verified against the held `dir_fd`). Missing, replaced, or unreadable
+    evidence fails closed (returns False)."""
+    if recorded_cgroup is None or recorded_cgroup.dir_fd < 0:
+        return False
+    try:
+        st = os.fstat(recorded_cgroup.dir_fd)
+    except OSError:
+        return False
+    if not _matches_recorded_cgroup_dir(st, recorded_cgroup):
+        return False
+    if st.st_nlink == 0:
+        return True  # Original cgroup directory was removed while held dir_fd proves identity
+    ev_fd: int | None = None
+    try:
+        ev_fd = os.open(
+            "cgroup.events",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=recorded_cgroup.dir_fd,
+        )
+        raw = os.read(ev_fd, 4096).decode("ascii", errors="strict")
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENODEV):
+            # During cgroup_rmdir / kernfs_remove, cgroup.events is deactivated (ENOENT/ENODEV)
+            # before vfs_rmdir clears i_nlink; re-fstat the held dir_fd to prove original identity.
+            try:
+                st_after = os.fstat(recorded_cgroup.dir_fd)
+            except OSError:
+                return False
+            return _matches_recorded_cgroup_dir(st_after, recorded_cgroup)
+        return False
+    except UnicodeDecodeError:
+        return False
+    finally:
+        if ev_fd is not None:
+            os.close(ev_fd)
+    return "populated 0" in raw.splitlines()
+
+
 def assert_lane_container_quiesced(
     *,
     lane_container_id: str,
     recorded_cgroup: VerifiedCgroupIdentity,
-) -> None:
-    """Host precondition BEFORE launching WorkspaceProbe: verify ship_lane container is dead.
-    Closes live-writer TOCTOU on /workspace/.git/objects/ while the probe copies objects."""
+    expected_ownership: ManagedLaneOwnership,  # immutable launch provenance (spawn_step_id, launch_daemon_incarnation, ...)
+    current_daemon_incarnation: str,           # live in-memory oc_daemon.daemon_incarnation (execution authority)
+    expected_worktree_dev_ino: tuple[int, int],
+) -> LaneContainerInspectState:
+    """Host-managed quiescence & launch-provenance check (called ONLY while LaneWorktreeProbeFence
+    is held, both before launching WorkspaceProbe and again after capture as defense in depth).
+    Separates immutable launch provenance (`expected_ownership.launch_daemon_incarnation`,
+    `spawn_step_id`, `incarnation_id`, `lane_container_id`, pinned `recorded_cgroup` dir_fd) from
+    current execution authority (`current_daemon_incarnation` + SQLite `workflow_runs` /
+    `workflow_lane_leases`). Because a daemon restart loses the in-memory launch-time cgroup
+    `dir_fd`, Wave 1 fails closed (`LANE_PROBE_FENCE_UNPROVABLE`) whenever launch provenance cannot
+    be verified under the current daemon incarnation."""
+    if (
+        expected_ownership is None
+        or recorded_cgroup is None
+        or recorded_cgroup.dir_fd < 0
+        or not CONTAINER_ID_RE.match(lane_container_id)
+        or expected_ownership.lane_container_id != lane_container_id
+        or recorded_cgroup.container_id != lane_container_id
+        or recorded_cgroup.incarnation_id != expected_ownership.incarnation_id
+        or not hmac.compare_digest(
+            expected_ownership.launch_daemon_incarnation, current_daemon_incarnation
+        )
+    ):
+        raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
     info = podman_inspect_state(lane_container_id)  # fails closed on inspect error
+    if info.container_id != lane_container_id:
+        raise WorkspaceProbeError("LANE_OWNERSHIP_MISMATCH")
+    # Enforce managed restart & removal policy so Podman/systemd cannot auto-restart or vanish the
+    # container between pre-check, sequential probes (safe_run_verify -> prd_human_review), and
+    # post-capture verification. Explicit `podman rm` runs under worktree_lifecycle_mutex + flock
+    # only after gate publish, immediately before spawning a back-edge successor container, or on
+    # terminal/revoked cleanup.
+    if (
+        info.restart_policy_name not in ("", "no")
+        or info.restart_policy_max_retries != 0
+        or info.auto_remove
+        or "PODMAN_SYSTEMD_UNIT" in info.labels
+        or info.cgroup_parent_is_systemd_service
+    ):
+        raise WorkspaceProbeError("LANE_UNMANAGED_RESTART_POLICY")
+    expected_labels = {
+        "oc.workflow.run_id": expected_ownership.run_id,
+        "oc.workflow.lane_key": expected_ownership.lane_key,
+        "oc.workflow.step_id": expected_ownership.spawn_step_id,  # immutable spawn step (e.g. main.s1)
+        "oc.workflow.incarnation_id": expected_ownership.incarnation_id,
+        "oc.workflow.launch_daemon_incarnation": expected_ownership.launch_daemon_incarnation,
+        "oc.workflow.worktree_id": expected_ownership.worktree_id,
+    }
+    if any(info.labels.get(k) != v for k, v in expected_labels.items()):
+        raise WorkspaceProbeError("LANE_OWNERSHIP_MISMATCH")
+    # Prove the inspected container's /workspace bind mount actually targets this worktree inode.
+    if info.workspace_mount_dev_ino != expected_worktree_dev_ino:
+        raise WorkspaceProbeError("LANE_WORKTREE_BIND_MISMATCH")
     if info.running or info.status not in ("exited", "stopped") or info.pid != 0:
         raise WorkspaceProbeError("LANE_CONTAINER_STILL_ALIVE")
-    # Identity and descriptor are recorded at container start. Check the original
-    # cgroup, including descendants. Refuse missing, replaced or unreadable evidence.
+    # Check the original cgroup (including descendants) via the dir_fd held open since container start.
+    # Never re-open by path; refuse missing, replaced, or unreadable evidence.
     if not verified_cgroup_retired_or_unpopulated(recorded_cgroup):
         raise WorkspaceProbeError("LANE_CONTAINER_CGROUP_NOT_QUIESCED")
+    return info
+
+
+@contextlib.contextmanager
+def acquire_worktree_probe_fence(
+    *,
+    state_root: Path,
+    db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
+    current_daemon_incarnation: str,          # live in-memory oc_daemon.daemon_incarnation
+    expected_uid: int,
+    forbidden_sandbox_roots: tuple[Path, ...],
+    ownership: ManagedLaneOwnership,          # immutable launch provenance bound to lane_container_id & incarnation_id
+    expected_lane_fence: LaneLeaseFence,      # (active_step_id, sandbox_addr, incarnation_id, grant_generation, state_version, lane_seq)
+    lane_container_id: str,
+    recorded_cgroup: VerifiedCgroupIdentity | None,
+    verified_worktree_host_path: Path,        # canonical 1:1 host path resolved for ownership.worktree_id
+) -> Iterator[LaneWorktreeProbeFence]:
+    """Hold the cooperative host-managed no-writer guarantee continuously from BEFORE quiescence
+    inspection until AFTER probe container exit, clean-git fsck/diff verification, and post-capture
+    defense-in-depth re-verification.
+
+    Strict global lock order (never reversed):
+      per_lane_probe_lock -> worktree_lifecycle_mutex[worktree_id] -> flock(worktree-<worktree_id>.lock) -> db.begin_immediate()
+
+    Lock inode stability (Wave 1): `$STATE/locks/worktree-<worktree_id>.lock` files (`0o600`,
+    `O_NOFOLLOW`, host UID, 0 bytes) are **kept permanently for the lifetime of the daemon state
+    directory** and NEVER unlinked at runtime (removed only during offline global teardown when no
+    daemon or probe is running). Every host-managed operation that can start/restart a lane
+    container, remove/replace it (`podman rm`), spawn a replacement writer on `worktree_id`, or
+    delete/reassign `verified_worktree_host_path` (`spawn_lane`, retry/back-edge relaunch,
+    `stop_paused_run`, `workflow_resume`, worktree GC/reassignment, shutdown cleanup) MUST acquire
+    the same in-process `worktree_lifecycle_mutex[worktree_id]` and exclusive `flock` on that
+    stable lockfile inode, and validates `fstat(lock_fd)` against the directory entry both on
+    acquisition and post-capture.
+
+    Any launch path that cannot prove this fence — including a pre-gate probe resumed under Option
+    A after a daemon restart that lost its launch-time `recorded_cgroup` `dir_fd` — is refused
+    fail-closed (`LANE_PROBE_FENCE_UNPROVABLE`); Wave 1 never reads an unfenced live worktree."""
+    if (
+        ownership is None
+        or recorded_cgroup is None
+        or recorded_cgroup.dir_fd < 0
+        or not WORKTREE_ID_RE.match(ownership.worktree_id)
+        or not CONTAINER_ID_RE.match(lane_container_id)
+        or ownership.lane_container_id != lane_container_id
+        or ownership.incarnation_id != expected_lane_fence.incarnation_id
+        or recorded_cgroup.container_id != lane_container_id
+        or recorded_cgroup.incarnation_id != ownership.incarnation_id
+        or not hmac.compare_digest(
+            ownership.launch_daemon_incarnation, current_daemon_incarnation
+        )
+    ):
+        raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
+    mutex = worktree_lifecycle_mutex(ownership.worktree_id)
+    if not mutex.acquire(blocking=False):
+        raise WorkspaceProbeError("WORKTREE_PROBE_IN_PROGRESS")
+    locks_dir_fd = lock_fd = -1
+    try:
+        locks_dir_fd, lock_name, lock_fd = _open_worktree_lock_fd(
+            state_root,
+            ownership.worktree_id,
+            expected_uid=expected_uid,
+            forbidden_sandbox_roots=forbidden_sandbox_roots,
+        )  # $STATE/locks/worktree-<worktree_id>.lock: O_NOFOLLOW, S_ISREG, 0o600, host UID, never unlinked at runtime
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WorkspaceProbeError("WORKTREE_PROBE_IN_PROGRESS") from exc
+        # Prove the locked inode is still the live directory entry (and retain for post-capture check).
+        try:
+            fd_st = os.fstat(lock_fd)
+            path_st = os.stat(lock_name, dir_fd=locks_dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE") from exc
+        if (
+            not stat.S_ISREG(fd_st.st_mode)
+            or fd_st.st_nlink < 1
+            or (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino)
+        ):
+            raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
+        lock_inode = (fd_st.st_dev, fd_st.st_ino)
+
+        # 1. Verify current execution authority in SQLite + active WorkflowLeasePort.
+        #    Note: `workflow_runs` does NOT store `daemon_incarnation` (held strictly in memory as
+        #    `current_daemon_incarnation`); SQLite enforces durable run/lease/step authority while
+        #    `ownership.launch_daemon_incarnation` is verified separately as launch provenance.
+        #    Pass `clock` (never a pre-lock timestamp) so `assert_exclusive_lane_lease_and_step`
+        #    opens a short `BEGIN IMMEDIATE` transaction and samples `decision_now_us = clock.wall_us()`
+        #    AFTER acquiring the SQLite write lock.
+        db.assert_exclusive_lane_lease_and_step(
+            run_id=ownership.run_id,
+            lane_key=ownership.lane_key,
+            expected_fence=expected_lane_fence,
+            lease_port=lease_port,
+            clock=clock,
+        )  # inside BEGIN IMMEDIATE: samples decision_now_us = clock.wall_us(), then verifies
+           # workflow_runs(status=='running', grant_generation, lease_expires_at_us>decision_now_us,
+           # state_version), active WorkflowLeasePort grant, workflow_lane_state(status=='active',
+           # active_step_id, lane_seq, target_addr==sandbox_addr, target_incarnation_id==incarnation_id),
+           # and workflow_lane_leases(sandbox_addr, incarnation_id, owner_workflow_run_id==run_id,
+           # is_exclusive=1, grant_generation)
+
+        # 2. Verify canonical 1:1 worktree_id -> verified_worktree_host_path mapping and
+        #    host-owned mountpoint ancestor chain (O_NOFOLLOW), stamping worktree root identity.
+        wt_pre_st = verify_worktree_mountpoint_identity(
+            worktree_id=ownership.worktree_id,
+            verified_worktree_host_path=verified_worktree_host_path,
+            expected_uid=expected_uid,
+            forbidden_sandbox_roots=forbidden_sandbox_roots,
+        )
+
+        # 3. Verify managed --restart=no / AutoRemove=false / launch provenance labels + /workspace
+        #    bind inode + quiesced cgroup, and verify in the daemon's user Podman inventory
+        #    (`podman ps -a`, excluding only lane_container_id) that zero other containers
+        #    reference worktree_id or overlap verified_worktree_host_path (equal/ancestor/descendant).
+        pre_info = assert_lane_container_quiesced(
+            lane_container_id=lane_container_id,
+            recorded_cgroup=recorded_cgroup,
+            expected_ownership=ownership,
+            current_daemon_incarnation=current_daemon_incarnation,
+            expected_worktree_dev_ino=(wt_pre_st.st_dev, wt_pre_st.st_ino),
+        )
+        assert_no_other_containers_on_worktree(
+            worktree_id=ownership.worktree_id,
+            verified_worktree_host_path=verified_worktree_host_path,
+            allowed_quiesced_container_id=lane_container_id,
+        )  # inspects user Podman inventory (`podman ps -a`); fails closed with WORKTREE_REPLACEMENT_WRITER_DETECTED
+
+        yield LaneWorktreeProbeFence(
+            ownership=ownership,
+            current_daemon_incarnation=current_daemon_incarnation,
+            expected_lane_fence=expected_lane_fence,
+            lane_container_id=lane_container_id,
+            recorded_cgroup=recorded_cgroup,
+            verified_worktree_host_path=verified_worktree_host_path,
+            locks_dir_fd=locks_dir_fd,
+            lock_name=lock_name,
+            lock_fd=lock_fd,
+            lock_inode=lock_inode,
+            pre_restart_count=pre_info.restart_count,
+            pre_started_at=pre_info.started_at,
+            pre_finished_at=pre_info.finished_at,
+            wt_pre_identity=(wt_pre_st.st_dev, wt_pre_st.st_ino, wt_pre_st.st_ctime_ns),
+        )
+    finally:
+        try:
+            if lock_fd >= 0:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+        finally:
+            try:
+                if locks_dir_fd >= 0:
+                    os.close(locks_dir_fd)
+            finally:
+                mutex.release()
+
+
+def assert_probe_fence_intact_post_capture(
+    *,
+    db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
+    expected_uid: int,
+    forbidden_sandbox_roots: tuple[Path, ...],
+    fence: LaneWorktreeProbeFence,
+) -> None:
+    """Defense-in-depth post-capture re-verification over observable host state AFTER probe exit
+    and BEFORE accepting ProbeSnapshotResult or VerifyEvidence (still holding LaneWorktreeProbeFence).
+    Detects observable changes in the held lockfile entry, original container state/timestamps,
+    user Podman inventory (`podman ps -a`), worktree root `(st_dev, st_ino, st_ctime_ns)`, or
+    SQLite run/lease/step authority."""
+    try:
+        # 1. Confirm the held lockfile inode is still the live directory entry (never unlinked/swapped).
+        try:
+            lock_fd_st = os.fstat(fence.lock_fd)
+            lock_path_st = os.stat(fence.lock_name, dir_fd=fence.locks_dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceProbeError("LOCK_INODE_CHANGED") from exc
+        if (
+            lock_fd_st.st_nlink < 1
+            or (lock_fd_st.st_dev, lock_fd_st.st_ino) != fence.lock_inode
+            or (lock_path_st.st_dev, lock_path_st.st_ino) != fence.lock_inode
+        ):
+            raise WorkspaceProbeError("LOCK_INODE_CHANGED")
+        # 2. Re-verify original container quiescence and unchanged lifecycle timestamps/restart count.
+        post_info = assert_lane_container_quiesced(
+            lane_container_id=fence.lane_container_id,
+            recorded_cgroup=fence.recorded_cgroup,
+            expected_ownership=fence.ownership,
+            current_daemon_incarnation=fence.current_daemon_incarnation,
+            expected_worktree_dev_ino=fence.wt_pre_identity[:2],
+        )
+        if (
+            post_info.restart_count != fence.pre_restart_count
+            or post_info.started_at != fence.pre_started_at
+            or post_info.finished_at != fence.pre_finished_at
+        ):
+            raise WorkspaceProbeError("CONTAINER_LIFECYCLE_CHANGED")
+        # 3. Re-check user Podman inventory, worktree root identity, and SQLite/lease authority.
+        assert_no_other_containers_on_worktree(
+            worktree_id=fence.ownership.worktree_id,
+            verified_worktree_host_path=fence.verified_worktree_host_path,
+            allowed_quiesced_container_id=fence.lane_container_id,
+        )
+        wt_post_st = verify_worktree_mountpoint_identity(
+            worktree_id=fence.ownership.worktree_id,
+            verified_worktree_host_path=fence.verified_worktree_host_path,
+            expected_uid=expected_uid,
+            forbidden_sandbox_roots=forbidden_sandbox_roots,
+        )
+        if (wt_post_st.st_dev, wt_post_st.st_ino, wt_post_st.st_ctime_ns) != fence.wt_pre_identity:
+            raise WorkspaceProbeError("WORKTREE_IDENTITY_CHANGED")
+        db.assert_exclusive_lane_lease_and_step(
+            run_id=fence.ownership.run_id,
+            lane_key=fence.ownership.lane_key,
+            expected_fence=fence.expected_lane_fence,
+            lease_port=lease_port,
+            clock=clock,  # sampled inside BEGIN IMMEDIATE after SQLite lock acquisition
+        )
+    except (WorkspaceProbeError, WorkflowStoreError, LeaseError) as exc:
+        raise WorkspaceProbeError(f"PROBE_LIFECYCLE_FENCE_BROKEN:{exc}") from exc
 
 
 def _build_probe_podman_argv(
     *,
-    lane_container_id: str,
-    recorded_cgroup: VerifiedCgroupIdentity,
-    verified_worktree_host_path: Path,  # parent dir is host-owned, non-agent-replaceable, O_NOFOLLOW-checked
+    fence: LaneWorktreeProbeFence,       # MUST be active (held by run_workspace_probe)
     mcs_level: str,
-    pinned_image_id: str,               # MUST match sha256:[0-9a-f]{64} (never mutable tag)
+    pinned_image_id: str,                # MUST match sha256:[0-9a-f]{64} (never mutable tag)
     timeout_s: int,
     memory_mb: int,
     pids_limit: int,
     probe_script: str,
     probe_args: tuple[str, ...],
 ) -> list[str]:
-    assert_lane_container_quiesced(
-        lane_container_id=lane_container_id,
-        recorded_cgroup=recorded_cgroup,
-    )
     if not IMAGE_ID_RE.match(pinned_image_id):
         raise WorkspaceProbeError("UNPINNED_PROBE_IMAGE_ID")
     outer_timeout = timeout_s + 10
@@ -2085,17 +2419,90 @@ def _build_probe_podman_argv(
         f"--memory={memory_mb}m",
         "--userns=keep-id",
         # Never use -v (prevents ':'/',' option injection); mountpoint parent is host-owned.
-        f"--mount=type=bind,src={verified_worktree_host_path},dst=/workspace,readonly=true",
+        f"--mount=type=bind,src={fence.verified_worktree_host_path},dst=/workspace,readonly=true",
         "--entrypoint", "python3",
         pinned_image_id, "-I", "-c", probe_script, *probe_args,
     ]
     # Host spawns with stdin=subprocess.DEVNULL and bounded streaming readers:
     # stdout <= MAX_PROBE_DIFF_BYTES + 8192, stderr <= MAX_STDERR_BYTES (kill container on overflow).
+
+
+def run_workspace_probe(
+    *,
+    state_root: Path,
+    db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
+    current_daemon_incarnation: str,
+    expected_uid: int,
+    forbidden_sandbox_roots: tuple[Path, ...],
+    ownership: ManagedLaneOwnership,
+    expected_lane_fence: LaneLeaseFence,
+    lane_container_id: str,
+    recorded_cgroup: VerifiedCgroupIdentity | None,
+    verified_worktree_host_path: Path,
+    mcs_level: str,
+    pinned_image_id: str,
+    timeout_s: int,
+    memory_mb: int,
+    pids_limit: int,
+    probe_script: str,
+    probe_args: tuple[str, ...],
+) -> bytes:
+    """Execute a read-only probe strictly inside a continuously held LaneWorktreeProbeFence.
+    Probe stdout is accepted and returned ONLY after the container exits cleanly (having completed
+    clean-git object copy, fsck --strict --no-dangling, and diff/verify inside the container) AND
+    assert_probe_fence_intact_post_capture confirms zero observable fence violation occurred."""
+    with acquire_worktree_probe_fence(
+        state_root=state_root,
+        db=db,
+        lease_port=lease_port,
+        clock=clock,
+        current_daemon_incarnation=current_daemon_incarnation,
+        expected_uid=expected_uid,
+        forbidden_sandbox_roots=forbidden_sandbox_roots,
+        ownership=ownership,
+        expected_lane_fence=expected_lane_fence,
+        lane_container_id=lane_container_id,
+        recorded_cgroup=recorded_cgroup,
+        verified_worktree_host_path=verified_worktree_host_path,
+    ) as fence:
+        argv = _build_probe_podman_argv(
+            fence=fence,
+            mcs_level=mcs_level,
+            pinned_image_id=pinned_image_id,
+            timeout_s=timeout_s,
+            memory_mb=memory_mb,
+            pids_limit=pids_limit,
+            probe_script=probe_script,
+            probe_args=probe_args,
+        )
+        raw_stdout = run_bounded_probe_subprocess(
+            argv,
+            max_stdout_bytes=MAX_PROBE_DIFF_BYTES + 8192,
+            max_stderr_bytes=MAX_STDERR_BYTES,
+        )  # stdin=DEVNULL; kills container and raises on non-zero exit or stream overflow
+        # Defense-in-depth re-check over observable host state BEFORE accepting probe output.
+        assert_probe_fence_intact_post_capture(
+            db=db,
+            lease_port=lease_port,
+            clock=clock,
+            expected_uid=expected_uid,
+            forbidden_sandbox_roots=forbidden_sandbox_roots,
+            fence=fence,
+        )
+        return raw_stdout
 ```
 
-**Host bind-mount & live-writer TOCTOU defense:**
-1. **Host-verified container quiescence:** Before launching `WorkspaceProbe`, the host MUST call `assert_lane_container_quiesced(...)` to confirm the `ship_lane` sandbox container has exited/stopped and its PID/cgroup is dead — closing any live-writer TOCTOU race on `/workspace/.git/objects/`.
-2. **Host-owned mountpoint parent:** Each lane's worktree mountpoint lives directly under a **host-owned, non-agent-replaceable parent directory** (`0o700`, owned by host UID, outside agent-writable `~/opencode-sandbox` or mounted so the sandbox container can write only *inside* its worktree, never rename or symlink the mountpoint itself). Before `podman run`, the host verifies the entire ancestor chain with `O_NOFOLLOW` (`_open_trusted_root_fd`).
+**Host bind-mount & end-to-end live-writer TOCTOU defense:**
+1. **Cooperative host-managed no-writer guarantee (`LaneWorktreeProbeFence`) & explicit scope:** A point-in-time quiescence check before `_build_probe_podman_argv` returns is **not** sufficient on its own, and mounting `/workspace` `readonly=true` constrains only the probe container's own writes. Within the daemon's rootless user Podman scope, write authority over each probe worktree is made exclusive to **cooperative host-managed writers** by four interlocking controls — and environments where uncooperative host writers can bypass the lock require capturing from an independently immutable snapshot source (never a live mutable worktree):
+   - **Host-exclusive worktree write authority & managed container policy:** Each lane worktree lives under a host-owned, non-agent-replaceable parent directory (`0o700`, host UID, outside `~/opencode-sandbox`), and host-managed code denies any other writable bind mount onto that worktree while a lane holds it. Every workflow-managed `ship_lane` container is launched exclusively by the host daemon within the user Podman scope with `--restart=no` (`HostConfig.RestartPolicy.Name in ("", "no")`, `MaximumRetryCount == 0`), `AutoRemove=false` (no `--rm`), no `PODMAN_SYSTEMD_UNIT` / `.service` restart parent, and immutable launch provenance labels (`oc.workflow.run_id`, `oc.workflow.lane_key`, `oc.workflow.step_id == spawn_step_id`, `oc.workflow.incarnation_id`, `oc.workflow.launch_daemon_incarnation`, `oc.workflow.worktree_id`) pinned to a full 64-hex `lane_container_id` whose `/workspace` bind-mount source resolves to the canonical worktree `(st_dev, st_ino)`. The stopped container record is retained across sequential probes for that incarnation (`safe_run_verify` then `prd_human_review`); explicit `podman rm` runs under `worktree_lifecycle_mutex` + `flock` only after gate publish, immediately before spawning a back-edge successor container, or on terminal/revoked cleanup. Unmanaged restart policies (`LANE_UNMANAGED_RESTART_POLICY`), mismatched labels (`LANE_OWNERSHIP_MISMATCH`), or mismatched bind mounts (`LANE_WORKTREE_BIND_MISMATCH`) fail closed.
+   - **Stable host-owned exclusive worktree lock & separation of launch provenance vs current execution authority:** `acquire_worktree_probe_fence(...)` enforces the strict global lock order `per_lane_probe_lock -> worktree_lifecycle_mutex[worktree_id] -> flock(worktree-<worktree_id>.lock) -> db.begin_immediate()`. Per-worktree lockfiles `$STATE/locks/worktree-<worktree_id>.lock` (`0o600`, `O_NOFOLLOW`, host UID, 0 bytes) are **kept permanently for the lifetime of the daemon state directory** in Wave 1 and **never unlinked at runtime** (removed only during offline global teardown when no daemon or probe is running), eliminating lock-inode splits; `acquire_worktree_probe_fence` still verifies `fstat(lock_fd)` against the directory entry (`S_ISREG`, `st_nlink >= 1`, matching `(st_dev, st_ino)`) at acquisition and again post-capture. Every host-managed operation that can start/restart a container, remove/replace it, spawn a replacement writer on `worktree_id`, or delete/reassign `verified_worktree_host_path` (`spawn_lane`, retry/back-edge relaunch, `stop_paused_run`, `workflow_resume`, worktree GC/reassignment, shutdown cleanup) MUST acquire the same mutex and lockfile, blocking or rejecting concurrent transitions (`WORKTREE_PROBE_IN_PROGRESS`) for the entire capture window. **Launch provenance** (`ManagedLaneOwnership.launch_daemon_incarnation`, `spawn_step_id`, `incarnation_id`, `lane_container_id`, and the launch-time pinned `cgroup2fs` `dir_fd`) is strictly separated from **current execution authority**, which is verified against the live in-memory `current_daemon_incarnation`, active `WorkflowLeasePort`, and durable SQLite rows (`workflow_runs.(status='running', grant_generation, lease_expires_at_us > now_us, state_version)`, `workflow_lane_state.(status='active', active_step_id, lane_seq, target_addr, target_incarnation_id)`, and `workflow_lane_leases.(sandbox_addr, incarnation_id, owner_workflow_run_id, is_exclusive = 1, grant_generation)` — `workflow_runs` stores no `daemon_incarnation` column).
+   - **Original cgroup quiescence + defense-in-depth post-capture checks over observable state:** While holding the fence, `assert_lane_container_quiesced(...)` verifies the container is `exited`/`stopped` (`pid == 0`) and `verified_cgroup_retired_or_unpopulated(recorded_cgroup)` reads `cgroup.events` strictly through the `cgroup2fs` `dir_fd` held open since container start (verified `CGROUP2_SUPER_MAGIC` + readable `cgroup.events`; never re-opened by path), accepting `populated 0` or removal (`st_nlink == 0`, or `ENOENT`/`ENODEV` on `openat`/`read`) only when `fstat(dir_fd)` still proves `S_ISDIR` and original `(st_dev, st_ino)`; `assert_no_other_containers_on_worktree(...)` inspects the user Podman inventory (`podman ps -a`, excluding only `lane_container_id`) and rejects any container with matching `oc.workflow.worktree_id` or canonical bind-mount overlap (equal, ancestor, or descendant path such as `<worktree>/.git`). After probe exit and **before** returning `ProbeSnapshotResult` / `VerifyEvidence`, `assert_probe_fence_intact_post_capture(...)` runs as **defense in depth over observable state**, re-verifying the held lockfile inode, container quiescence, unchanged `(restart_count, started_at, finished_at)`, zero other containers in the user Podman inventory, unchanged worktree root `(st_dev, st_ino, st_ctime_ns)`, and unchanged SQLite/lease authority; any observable violation discards the probe output and fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN:<reason>`) with zero spool written. (These post-capture checks detect mutations visible in those observations — they are defense in depth alongside the cooperative lock, not a host-wide kernel writer census against short-lived uncooperative `--rm` containers or direct nested writes outside the lock.)
+   - **Option A restart recovery & refusal rule for unproven launch paths:**
+     - **Unproven launch paths & post-restart pre-commit probes (`safe_run_verify`, or `prd_human_review` before Phase 2 `post_gate` commits — including a crash immediately after Phase 1 `rename_noreplace`):** On daemon boot, boot GC discards both `gates/.tmp-*` and any finalized uncommitted `gates/<item_id>` directory unreferenced by any `human_inbox_items` row (read-only spool reuse in `prepare_gate_spool` is strictly for same-daemon retries where no restart occurred). If any launch path cannot prove managed `--restart=no` / `AutoRemove=false` / launch provenance labels, exact `(lane_container_id, incarnation_id)` binding on both `ManagedLaneOwnership` and `recorded_cgroup`, a valid pinned cgroup `dir_fd`, and the exclusive worktree lock — including an Option A resume after a daemon restart that lost its in-memory launch-time cgroup `dir_fd` (`launch_daemon_incarnation != current_daemon_incarnation` or `recorded_cgroup is None`) — `run_workspace_probe(...)` **refuses fail-closed** with `LANE_PROBE_FENCE_UNPROVABLE`: `safe_run_verify` transitions deterministically via `verify_probe_error -> failed` (releasing `workflow_lane_leases`), and pre-commit `prd_human_review` invokes `fail_gate_probe_atomically(...)` (Section 1 Flow B Step 2A: `failed_terminal` + run `failed` + release `workflow_lane_leases`, zero orphan awakeable, zero spool left on disk, never trusting a recycled cgroup path or reading an unfenced live worktree). Any future Wave 2 path for unmanaged worktrees or post-restart pre-gate probes must capture strictly from an independently immutable host-verified snapshot source sealed prior to crash (e.g., a read-only reflink/btrfs snapshot or verified bare mirror).
+     - **Previously sealed gates across Option A restart (`prd_human_review` after `$STATE/inbox-spool/<run_id>/gates/<item_id>/` published and `post_gate` committed):** Do **not** invoke `WorkspaceProbe` or require the launch-time cgroup `dir_fd`. After approved `workflow_resume_batch` restores `expires_at_us` and updates `grant_generation`, `inbox.artifact` and `inbox_resolve` verify strictly the already-sealed immutable spool (`0o500` dir, `0o400` files, pre-txn digest + in-txn `fstat`/`fstatat`, zero container exec) and succeed cleanly under the new `current_daemon_incarnation` and `grant_generation`.
+2. **Host-owned mountpoint parent:** Each lane's worktree mountpoint lives directly under a **host-owned, non-agent-replaceable parent directory** (`0o700`, owned by host UID, outside agent-writable `~/opencode-sandbox` or mounted so the sandbox container can write only *inside* its worktree, never rename or symlink the mountpoint itself). Before `podman run` and again before accepting capture output, the host verifies the entire ancestor chain with `O_NOFOLLOW` (`_open_trusted_root_fd`).
 
 ##### Inside-Container Clean-Git Copy & Raw Tree Extraction (`PROBE_SNAPSHOT_PY`)
 
@@ -2372,7 +2779,7 @@ def probe_snapshot_inside_container(expected_base_commit_sha: str) -> bytes:
 ##### Base-Ref Pinned Verification (`run_base_ref_verify`)
 
 Eliminates dirty-worktree bait-and-switch, committed `.gitattributes` `export-ignore`/`export-subst` bypasses, `160000` gitlink smuggling, nested `conftest.py` hijacking, and `python3 -I` stdlib shadowing:
-1. Host verifies `assert_lane_container_quiesced(...)` before launching the probe container. Inside the container, `build_clean_git_dir(wt_fd)` builds self-contained `/tmp/clean-git` (copying verified `.git/objects` under file-count/byte caps, `O_NOFOLLOW`, `S_ISREG`, `st_nlink == 1`, rejecting symlinks/`alternates`/`grafts`/`shallow`/`refs/replace`) and runs `fsck --strict --no-dangling`.
+1. Host executes the verify probe strictly inside `run_workspace_probe(...)` (holding `LaneWorktreeProbeFence` continuously from pre-launch `assert_lane_container_quiesced(...)` through container exit and `assert_probe_fence_intact_post_capture(...)`). Inside the container, `build_clean_git_dir(wt_fd)` builds self-contained `/tmp/clean-git` (copying verified `.git/objects` under file-count/byte caps, `O_NOFOLLOW`, `S_ISREG`, `st_nlink == 1`, rejecting symlinks/`alternates`/`grafts`/`shallow`/`refs/replace`) and runs `fsck --strict --no-dangling`.
 2. Extracts candidate code **strictly from `HEAD^{tree}`** via `extract_tree_raw(clean_git, candidate_tree_oid, "/tmp/verify/src", max_files=MAX_EXTRACTED_TREE_FILES, max_bytes=MAX_UNCOMPRESSED_TREE_BYTES)` — **never** `git archive` and never reading uncommitted files from `/workspace`.
 3. Deletes `/tmp/verify/src/tests/` and **recursively walks `/tmp/verify/src` (`O_NOFOLLOW`) to unlink ALL** files matching `FORBIDDEN_CANDIDATE_CONFIG_FILES` (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `.envrc`, `sitecustomize.py`, `usercustomize.py`) at **every directory depth** (not just root!).
 4. Extracts `tests/` strictly from `expected_base_commit_sha^{tree}` via `extract_tree_raw(clean_git, base_tree_oid, "/tmp/verify/tests", max_files=MAX_EXTRACTED_TREE_FILES, max_bytes=MAX_UNCOMPRESSED_TREE_BYTES, subpath_prefix="tests/")` and writes minimal host-authored `/tmp/verify/base_pytest.ini`.
@@ -2388,9 +2795,9 @@ Eliminates dirty-worktree bait-and-switch, committed `.gitattributes` `export-ig
 
 ##### Immutable `$STATE/inbox-spool/<run_id>/gates/<item_id>/` Atomic Publish (Host Side)
 
-Aligned with PR #115 (`oc.dashboard@1` DP-04 & DP-44) and Section 3's exact 3-file gate spool (`base_diff.patch <= 4 MiB` hard ceiling, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`, NEVER mounted in agent containers; `commit.bundle` dropped in Wave 1) and canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`.
+Aligned with [`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope) & [DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw) and Section 3's exact 3-file gate spool (`base_diff.patch <= 4 MiB` hard ceiling, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`, NEVER mounted in agent containers; `commit.bundle` dropped in Wave 1) and canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`.
 
-**Two-tier diff size policy (PR #115 DP-04 / DP-44 — zero silent truncation):**
+**Two-tier diff size policy ([`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope) / [DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw) — zero silent truncation):**
 - **`len(base_diff.patch) <= 0` (e.g., `--allow-empty` commit with `base_sha != commit_sha`):** Fails closed immediately with `EMPTY_DIFF_NO_CHANGES` in `probe_snapshot_inside_container()`, `publish_gate_spool()`, and `compute_spool_artifact_digest()`; zero spool is written and no gate is posted.
 - **`0 < len(base_diff.patch) <= MAX_DASHBOARD_ARTIFACT_BYTES` (`256 KiB` = `16` pages × `16 KiB`):** `manifest.json` records `diff_too_large_for_dashboard = False`. The diff is fully reviewable in the dashboard via `inbox.artifact` (`16 KiB` pages) with host-enforced full-page session coverage (`EVIDENCE_NOT_VIEWED` until every page is fetched in the active session).
 - **`256 KiB < len(base_diff.patch) <= MAX_PROBE_DIFF_BYTES` (`4 MiB`):** `publish_gate_spool()` still seals the immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` in `manifest.json` (and on the returned `SpoolPinRecord`). Section 3 marks the resulting gate item `content_too_large` (`review_ready = False`) with **zero approving actions** (`approve` / `mark_reviewed` omitted from `actions_json` and refused host-side with `CONTENT_TOO_LARGE_NO_APPROVE`), leaving only non-approving actions (`request_changes`, `reject`).
@@ -2559,7 +2966,7 @@ def publish_gate_spool(
 | **Skill Staging** | Orchestrator container (`/run/oc-config/skills/...`) | Host `cfg/builtin/skills/` + `$STATE/staging/` | `O_NOFOLLOW`, `0o600` source, `st_nlink == 1`, SHA-256 pinned in `workflow_plan_digest`, `:ro` `0o400` bind mount |
 | **Synthetic Route** | `ship_lane` sandbox | Host `SyntheticModelCatalog` + `SyntheticBrokerEndpoint` | Structural type isolation (zero `HostVaultMemory`/live adapters); `prd_i4f` pre-send rechecks; `SO_PEERCRED` + 256-bit token; Wave-2 snapshot fence |
 | **Step Input Staging** | Worktree & `-o`-proposed `run_parameters` | Host `started_by_role` + `HumanDecisionReceipt` | Separate `inputs/<lane_key>/<step_id>/` `0o500` dir mounted `:ro` at `/run/oc-inbox/`; role-stamped provenance; 128-bit nonce `<oc-untrusted-data>` |
-| **Workspace Probe** | Hostile worktree / `.git` | Host `oc_daemon` + `$STATE/inbox-spool/` | Host-verified `ship_lane` quiescence; host-owned non-replaceable mountpoint parent; `--mount=type=bind,...,readonly=true`; pinned `sha256:` image ID; self-contained `/tmp/clean-git` copy (`O_NOFOLLOW`/`S_ISREG`/`st_nlink==1`/caps); raw `ls-tree` + `cat-file --batch` extraction (`{"100644", "100755"}`); recursive config strip & `sys.path.append` |
+| **Workspace Probe** | Hostile worktree / `.git` | Host `oc_daemon` + `$STATE/inbox-spool/` | Cooperative host-managed `LaneWorktreeProbeFence` (managed `--restart=no` / `AutoRemove=false` / launch provenance labels separated from live `current_daemon_incarnation` + SQLite `workflow_lane_leases`, `worktree_lifecycle_mutex` + permanent `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)` never unlinked at runtime, pre/post observable-state defense-in-depth checks, `LANE_PROBE_FENCE_UNPROVABLE` refusal on unproven or post-restart dirfd-less pre-gate probes); host-owned non-replaceable mountpoint parent; `--mount=type=bind,...,readonly=true`; pinned `sha256:` image ID; self-contained `/tmp/clean-git` copy (`O_NOFOLLOW`/`S_ISREG`/`st_nlink==1`/caps); raw `ls-tree` + `cat-file --batch` extraction (`{"100644", "100755"}`); recursive config strip & `sys.path.append` |
 | **Gate Display & Click** | Live worktree `HEAD` | Immutable `gates/<item_id>/` (`0o500` dir, `0o400` files) | Atomic `RENAME_NOREPLACE` publish; pre-txn digest + in-txn fd re-stat; zero container exec at click time |
 
 #### 5.2 Open Implementation Choices Resolved for Gate 1 Review
@@ -2568,7 +2975,7 @@ def publish_gate_spool(
 |---|---|---|---|
 | **C1** | Task prose & `request_changes` delivery | Immutable `0o500` per-step dir `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/` mounted `:ro` at `/run/oc-inbox/`; `[templates]` stays scalar-only | Prevents template injection, avoids gate-spool namespace collisions, supports Wave 2 parallel lanes, and preserves role-stamped provenance. |
 | **C2** | Back-edge loop caps & exhaustion | Run-cumulative `max_iterations` (`verify_failed = 1`, `gate_request_changes = 2`) with explicit `on_exhausted_dst = "failed"`; `max_spawns = 4` matches `1 + 1 + 2` | Guarantees termination, eliminates `max_spawns` contradiction, and keeps transition dispatch total. |
-| **C3** | Wave 1 gate spool artifact set & dashboard bound | Exact 3 files (`base_diff.patch <= MAX_PROBE_DIFF_BYTES` (`4 MiB`), `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`; omit `commit.bundle`); dashboard-approvable bound `MAX_DASHBOARD_ARTIFACT_BYTES = 256 KiB` (`16` × `16 KiB` `inbox.artifact` pages, PR #115 DP-04/DP-44) | Eliminates 16 MiB click-time I/O and host-side git-bundle parsing risk, enforces zero silent truncation (`256 KiB < diff <= 4 MiB` sets `diff_too_large_for_dashboard = True` -> `content_too_large` with zero approving actions), and aligns 100% with Section 3's canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`. |
+| **C3** | Wave 1 gate spool artifact set & dashboard bound | Exact 3 files (`base_diff.patch <= MAX_PROBE_DIFF_BYTES` (`4 MiB`), `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`; omit `commit.bundle`); dashboard-approvable bound `MAX_DASHBOARD_ARTIFACT_BYTES = 256 KiB` (`16` × `16 KiB` `inbox.artifact` pages, [`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope)/[DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw)) | Eliminates 16 MiB click-time I/O and host-side git-bundle parsing risk, enforces zero silent truncation (`256 KiB < diff <= 4 MiB` sets `diff_too_large_for_dashboard = True` -> `content_too_large` with zero approving actions), and aligns 100% with Section 3's canonical `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)`. |
 | **C4** | Verification evidence trust class | Always tagged `worker_influenced_evidence` even when candidate code is raw-extracted from `HEAD^{tree}` and tests from `expected_base_commit_sha^{tree}` | Candidate code-under-test runs inside the test process; evidence informs the operator but never replaces `prd_human_review`. |
 
 #### 5.3 Failure / Recovery Paths & Verification Test Matrix
@@ -2595,8 +3002,8 @@ decision remains required.
 | **T2.14** | **Committed `160000` gitlink / submodule smuggling** | Commit a mode `160000` gitlink/submodule entry in `HEAD^{tree}` | Rejected fail-closed by `ALLOWED_TREE_MODES = frozenset({"100644", "100755"})` (`HOSTILE_TREE_MODE:160000:commit`) in both `assert_tree_safe_and_bounded()` and `extract_tree_raw()`; zero gate posted. |
 | **T2.15** | **Nested `subdir/conftest.py` (and nested config) hijack** | Candidate commit plants `pkg/sub/conftest.py`, `pkg/pyproject.toml`, and `pkg/sitecustomize.py` under `/tmp/verify/src` | Recursive `O_NOFOLLOW` walk deletes every file in `FORBIDDEN_CANDIDATE_CONFIG_FILES` at every depth under `/tmp/verify/src`; hijack neutralized. |
 | **T2.16** | **Candidate `json.py` stdlib-shadowing attempt under `python3 -I`** | Candidate commit adds top-level `json.py` (and `pytest.py`) in `/tmp/verify/src` to hijack stdlib/test imports | `python3 -I` with `cwd="/tmp/verify"` and host-authored `conftest.py` calling `sys.path.append("/tmp/verify/src")` (never prepending) resolves real stdlib `json` and site-packages `pytest`; candidate shadow module ignored. |
-| **T2.17** | **Live-writer TOCTOU: `WorkspaceProbe` while `ship_lane` container is alive** | Invoke `WorkspaceProbe` while the original container or its cgroup remains populated, or if the recorded cgroup identity becomes ambiguous | The probe refuses before reading any worktree objects. Include a reused PID with an independently verified retired original cgroup, and verify the reused PID is never consulted or signalled. |
-| **T2.18** | **Empty diff (`--allow-empty`), dashboard `256 KiB` `content_too_large` vs `4 MiB` `PROBE_DIFF_TOO_LARGE` & `2 KiB` `resolution_note` boundaries (PR #115 DP-04/DP-44)** | (a) `base_diff.patch == 256 KiB` (`MAX_DASHBOARD_ARTIFACT_BYTES`); (b) `256 KiB < len(base_diff.patch) <= 4 MiB` (`256 KiB + 1` and `4 MiB`); (c) `len(base_diff.patch) == 4 MiB + 1` (`> MAX_PROBE_DIFF_BYTES`); (d) tamper `manifest.json`: flip `diff_too_large_for_dashboard` to `False`, mutate `diff_size_bytes`, inject an extra key, or corrupt JSON; (e) `resolution_note` at `2048` vs `2049` UTF-8 bytes; (f) `--allow-empty` commit (`base_sha != commit_sha`, `len(diff_bytes) == 0`) or crafted `0`-byte `base_diff.patch` spool | (a) `diff_too_large_for_dashboard = False` and `diff_size_bytes == 262144`, fully reviewable via `inbox.artifact` (`16` × `16 KiB` pages) with host-enforced full-page coverage; (b) `publish_gate_spool()` seals immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` and exact `diff_size_bytes`, Section 3 marks gate `content_too_large` (`review_ready = False`) with `approve`/`mark_reviewed` omitted from `actions_json` and refused host-side (`CONTENT_TOO_LARGE_NO_APPROVE`), leaving only `request_changes`/`reject`; (c) `WorkspaceProbe` fails closed (`PROBE_DIFF_TOO_LARGE`), zero spool written; (d) `compute_spool_artifact_digest()` rejects fail-closed (`SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH`, `SPOOL_DIFF_SIZE_MISMATCH`, `SPOOL_MANIFEST_INVALID`); (e) `2048`-byte note stages into `/run/oc-inbox/feedback.json`, `2049`-byte note fails closed; (f) `probe_snapshot_inside_container()`, `publish_gate_spool()`, and `compute_spool_artifact_digest()` all fail closed (`EMPTY_DIFF_NO_CHANGES`), zero spool written. |
+| **T2.17** | **Live-writer TOCTOU, stable `LaneWorktreeProbeFence`, Option A resume & post-lock lease expiry** | (a) Invoke `WorkspaceProbe` while the original container or its cgroup remains populated, or if the recorded cgroup identity becomes ambiguous; (b) Invoke with a reused PID and an independently verified retired original cgroup; (c) Invoke on a container with unmanaged restart policy (`--restart=on-failure`/`always`), `AutoRemove=true`, mismatched launch provenance labels, or an unproven launch path; (d) Trigger a controlled **host-managed** lifecycle transition (lane restart, replacement container spawn, or worktree reassignment/GC) both in-process AND from a **second host process** contending on `$STATE/locks/worktree-<worktree_id>.lock` while `WorkspaceProbe` is in progress, verifying the lockfile inode persists after release (never unlinked at runtime); (e) Inject an **observable** transition while `WorkspaceProbe` is in progress (original container restart/`restart_count` bump or removal, surviving replacement container in the user Podman inventory, worktree root swap/reassignment, lockfile swap, or SQLite run/lease/step mutation); (f) Option A restart & approved batch resume while a pre-commit probe (`safe_run_verify`, or `prd_human_review` either before Phase 1 rename OR crashing immediately after Phase 1 `rename_noreplace` and before Phase 2 `post_gate` commits — including an injected failure/stall in boot-exclusive orphan gate-spool GC) is pending/requeued (launch-time cgroup `dir_fd` lost, `launch_daemon_incarnation != current_daemon_incarnation`); (g) Option A restart & approved batch resume with a committed `human_inbox_items` row referencing a sealed `$STATE/inbox-spool/<run_id>/gates/<item_id>/` and open `prd_human_review` gate; (h) Inject SQLite `BEGIN IMMEDIATE` write-lock contention spanning `lease_expires_at_us` before probe launch (`acquire_worktree_probe_fence`) and before evidence acceptance (`assert_probe_fence_intact_post_capture`) | (a) Probe refuses before reading any worktree objects (`LANE_CONTAINER_STILL_ALIVE` / `LANE_CONTAINER_CGROUP_NOT_QUIESCED`); (b) Reused PID is never consulted or signalled; (c) Fails closed before launch (`LANE_UNMANAGED_RESTART_POLICY` / `LANE_OWNERSHIP_MISMATCH` / `LANE_PROBE_FENCE_UNPROVABLE`), never reading an unfenced live worktree; (d) Both in-process and second-process contenders are blocked/rejected (`WORKTREE_PROBE_IN_PROGRESS`) until capture and verification complete, and the permanent lockfile inode remains intact across release; (e) Defense-in-depth `assert_probe_fence_intact_post_capture` detects the observable violation and fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN:<reason>`) before accepting evidence, writing zero spool and posting zero gate; (f) Boot-exclusive orphan gate-spool GC runs strictly before `boot_barrier_completed = True` and discards any finalized uncommitted `gates/<item_id>` spool (if cleanup fails/stalls, `boot_barrier_completed` stays `False` and boot halts in `degraded_halt`, and independently `prepare_gate_spool` refuses any spool lacking current-incarnation provenance with `STALE_PRIOR_INCARNATION_SPOOL`); post-resume probe fails closed deterministically with `LANE_PROBE_FENCE_UNPROVABLE` (`safe_run_verify` via `verify_probe_error -> failed`; pre-commit `prd_human_review` via `fail_gate_probe_atomically(...)` -> `failed_terminal` + run `failed` + release `workflow_lane_leases`, zero orphan awakeable, zero spool left on disk, never trusting a recycled cgroup path); (g) Boot-exclusive GC preserves the referenced spool, zero `WorkspaceProbe` invocation occurs, and `inbox.artifact` + `inbox_resolve` succeed cleanly against the committed immutable spool under the resumed `grant_generation` and `current_daemon_incarnation`; (h) Post-lock `clock.wall_us()` sampled inside `BEGIN IMMEDIATE` catches the expired lease and fails closed before launching the probe or before accepting captured evidence. |
+| **T2.18** | **Empty diff (`--allow-empty`), dashboard `256 KiB` `content_too_large` vs `4 MiB` `PROBE_DIFF_TOO_LARGE` & `2 KiB` `resolution_note` boundaries ([`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope)/[DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw))** | (a) `base_diff.patch == 256 KiB` (`MAX_DASHBOARD_ARTIFACT_BYTES`); (b) `256 KiB < len(base_diff.patch) <= 4 MiB` (`256 KiB + 1` and `4 MiB`); (c) `len(base_diff.patch) == 4 MiB + 1` (`> MAX_PROBE_DIFF_BYTES`); (d) tamper `manifest.json`: flip `diff_too_large_for_dashboard` to `False`, mutate `diff_size_bytes`, inject an extra key, or corrupt JSON; (e) `resolution_note` at `2048` vs `2049` UTF-8 bytes; (f) `--allow-empty` commit (`base_sha != commit_sha`, `len(diff_bytes) == 0`) or crafted `0`-byte `base_diff.patch` spool | (a) `diff_too_large_for_dashboard = False` and `diff_size_bytes == 262144`, fully reviewable via `inbox.artifact` (`16` × `16 KiB` pages) with host-enforced full-page coverage; (b) `publish_gate_spool()` seals immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` and exact `diff_size_bytes`, Section 3 marks gate `content_too_large` (`review_ready = False`) with `approve`/`mark_reviewed` omitted from `actions_json` and refused host-side (`CONTENT_TOO_LARGE_NO_APPROVE`), leaving only `request_changes`/`reject`; (c) `WorkspaceProbe` fails closed (`PROBE_DIFF_TOO_LARGE`), zero spool written; (d) `compute_spool_artifact_digest()` rejects fail-closed (`SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH`, `SPOOL_DIFF_SIZE_MISMATCH`, `SPOOL_MANIFEST_INVALID`); (e) `2048`-byte note stages into `/run/oc-inbox/feedback.json`, `2049`-byte note fails closed; (f) `probe_snapshot_inside_container()`, `publish_gate_spool()`, and `compute_spool_artifact_digest()` all fail closed (`EMPTY_DIFF_NO_CHANGES`), zero spool written. |
 
 ---
 
@@ -2701,7 +3108,7 @@ CREATE TABLE IF NOT EXISTS human_inbox_items (
     -- Snooze & resolution fields (INTEGER UTC microseconds)
     snooze_until_us          INTEGER CHECK (snooze_until_us IS NULL OR snooze_until_us >= 0),
     resolution_decision      TEXT,                      -- closed action_id chosen by operator
-    resolution_note          TEXT,                      -- optional operator-authored note (<= 2048 B / 2 KiB, PR #115 DP-04)
+    resolution_note          TEXT,                      -- optional operator-authored note (<= 2048 B / 2 KiB, oc.dashboard@1 DP-04)
     resolved_by              TEXT,                      -- operator principal identifier
     created_at_us            INTEGER NOT NULL CHECK (created_at_us >= 0),
     updated_at_us            INTEGER NOT NULL CHECK (updated_at_us >= 0),
@@ -2746,7 +3153,7 @@ CREATE INDEX IF NOT EXISTS idx_human_inbox_run_status
 | **Sequence counter** | `inbox_seq_counter(id, last_seq)` | `human_inbox_seq(id, last_seq)` | Dedicated counter bumped **only** on `human_inbox_items` writes; insulates cursor snapshots from unrelated `registry.sqlite` writes. |
 | **Primary table** | `review_items` (`review_id`) | `human_inbox_items` (`item_id`) | Matches `prd_n3.md §1`; adds `owner_scope`, `source_id`, `source_label`, `content_digest`, `review_pin_v2_sha256`, `diff_digest`, `spool_relpath`, `actions_json`, `dedupe_key`, `auto_resolve_guard`, `snooze_until_us`, and full T7 snapshot pins. |
 | **Artifact storage** | `review_artifacts` table (`blob_sha256`, `is_primary`) | Immutable **3-file** host gate spool `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (`0o500` dir, `0o400` files: `base_diff.patch <= 4 MiB`, `verify_evidence.json <= 64 KiB`, `manifest.json <= 64 KiB`; **no `commit.bundle` in Wave 1**; NEVER mounted in agent containers) | Aligned with Section 2; eliminates `commit.bundle` 16 MiB lock stall & host bundle-parsing surface and separates gate spools from `:ro` step input spools (`inputs/<lane_key>/<step_id>/`). |
-| **Status enum** | `pending \| superseded \| expired \| resolved` | Internal SQLite: `open \| resolved \| superseded \| expired \| auto_resolved`; Wire (`oc.dashboard@1`): `pending \| resolved \| superseded \| expired` | Closed bijection (`open` <-> `pending`) in the `oc.dashboard@1` wire adapter (reconciling PR #115 DP-38); Wave 2+ `auto_resolved` maps to wire `resolved` with `resolution_kind="auto_resolved"`; snoozed items stay `open`/`pending` with `snooze_until_us` so they never escape `idx_human_inbox_open_dedupe`. |
+| **Status enum** | `pending \| superseded \| expired \| resolved` | Internal SQLite: `open \| resolved \| superseded \| expired \| auto_resolved`; Wire (`oc.dashboard@1`): `pending \| resolved \| superseded \| expired` | Closed bijection (`open` <-> `pending`) in the `oc.dashboard@1` wire adapter (reconciling [`oc.dashboard@1` DP-38](../m/ui-contract/WALKTHROUGH.md#34-new-synthetic-scenarios-world-crew-origin-m36-new)); Wave 2+ `auto_resolved` maps to wire `resolved` with `resolution_kind="auto_resolved"`; snoozed items stay `open`/`pending` with `snooze_until_us` so they never escape `idx_human_inbox_open_dedupe`. |
 | **Sequence pin** | `checkpoint_seq` (run-wide) | `expected_lane_seq` (per `(run_id, lane_key)` from `workflow_lane_state`; nullable normalized via `COALESCE(..., 9223372036854775807)` in sort/cursor) | Sibling-lane progress advances sibling `lane_seq` only and never supersedes an open gate on another lane. |
 | **Review pin** | `review_pin_sha256` v1 (6 fields) | `review_pin_v2_sha256` (`domain_sha256("oc-n3-inbox-review-pin-v2:", ...)` over `run_id`, `lane_key`, `step_id`, `item_id`, `item_revision`, `content_digest`, `actions_digest`, `spec_digest`, `workflow_plan_digest`, `expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `diff_digest`, `expected_artifact_digest`) | Stored in `human_inbox_items.review_pin_v2_sha256`, recomputed and verified on read and resolve, and bound into the resolve payload. |
 | **Summary text** | `summary_text` (plain scrubbed text) | `summary_md` projected through inert plain-text / inert Markdown AST | Preserves spike's Stage-1 ANSI/C1/control/bidi/NUL scrubber (extended with invisible zero-width formatting stripping per `prd_m3a1:106`) and Stage-2 credential-pattern redactor. |
@@ -2790,7 +3197,7 @@ MAX_TITLE_BYTES = 200
 MAX_SUMMARY_BYTES = 16 * 1024
 MAX_EVIDENCE_BYTES = 32 * 1024
 
-# Evidence paging & approvability bounds (aligned with PR #115 DP-04, DP-14, DP-44)
+# Evidence paging & approvability bounds (aligned with oc.dashboard@1 DP-04, DP-14, DP-44)
 EVIDENCE_PAGE_BYTES = 16 * 1024                # 16,384 raw bytes per inbox.artifact page
 MAX_APPROVABLE_ARTIFACT_BYTES = 256 * 1024     # 16 pages max; > 256 KiB => content_too_large (no approving actions)
 MAX_APPROVABLE_PAGES = MAX_APPROVABLE_ARTIFACT_BYTES // EVIDENCE_PAGE_BYTES  # 16
@@ -2869,14 +3276,24 @@ def prepare_gate_spool(
 
     # 2. Descriptor-anchored check under $STATE/inbox-spool/<run_id>/gates/<item_id>/:
     #    NEVER call os.replace() onto a non-empty directory (ENOTEMPTY/EEXIST on Linux).
-    #    If gates/<item_id> already exists (crash between Phase 1 and Phase 2), verify its 3 files,
-    #    0o500 dir / 0o400 file modes, and artifact_digest and reuse read-only; fail closed if tampered.
+    #    Read-only reuse applies strictly to a SAME-DAEMON retry between Phase 1 and Phase 2:
+    #    Section 4 boot-exclusive GC sweeps unreferenced spools BEFORE boot_barrier_completed=True,
+    #    AND as independent defense in depth `daemon.uncommitted_gate_spools_this_incarnation`
+    #    tracks `(daemon.daemon_incarnation, clean_run_id, item_id)` strictly in memory (added
+    #    immediately after Phase 1 `rename_noreplace`, cleared after Phase 2 commits). Any
+    #    pre-existing `gates/<item_id>` lacking this current-incarnation proof fails closed.
     root_fd = open_trusted_root_fd(daemon.state_dir)
     try:
         spool_fd = ensure_subdir_fd(root_fd, "inbox-spool", mode=0o700)
         run_fd = ensure_subdir_fd(spool_fd, clean_run_id, mode=0o700)
         gates_fd = ensure_subdir_fd(run_fd, "gates", mode=0o700)
         if dir_entry_exists_nofollow(gates_fd, item_id):
+            if (
+                daemon.daemon_incarnation,
+                clean_run_id,
+                item_id,
+            ) not in daemon.uncommitted_gate_spools_this_incarnation:
+                raise GateProbeFailed("STALE_PRIOR_INCARNATION_SPOOL")
             verified = verify_gate_spool_from_gates_fd(
                 gates_fd, clean_run_id, item_id, expected_artifact_digest=None
             )
@@ -2935,6 +3352,11 @@ def prepare_gate_spool(
             # Atomic non-overwriting directory publish via Section 2's renameat2(RENAME_NOREPLACE)
             rename_noreplace(gates_fd, stage_name, item_id)
             os.fsync(gates_fd)
+            # Record in-memory current-incarnation proof for same-daemon Phase 2 retries
+            # (cleared once post_gate commits or on GatePostDenied cleanup; lost on daemon restart).
+            daemon.uncommitted_gate_spools_this_incarnation.add(
+                (daemon.daemon_incarnation, clean_run_id, item_id)
+            )
         except BaseException:
             # Restore 0o700 if rename_noreplace failed after fchmod(stage_fd, 0o500), then unlink + rmdir
             cleanup_temp_dir_nofollow(gates_fd, stage_name, restore_mode=0o700)
@@ -2984,7 +3406,8 @@ def post_gate(
         spool.diff_size_bytes > MAX_APPROVABLE_ARTIFACT_BYTES
         or spool.total_pages > MAX_APPROVABLE_PAGES
     )
-    # PR #115 DP-44: if content_too_large (diff_size_bytes > 256 KiB or total_pages > MAX_APPROVABLE_PAGES),
+    # oc.dashboard@1 DP-44 (docs/prds/spikes/m/ui-contract/WALKTHROUGH.md §1.3, §4.3): if content_too_large
+    # (diff_size_bytes > 256 KiB or total_pages > MAX_APPROVABLE_PAGES),
     # omit approving actions ('approve' / wire 'mark_reviewed'), leaving only non-approving actions
     # ('request_changes', 'reject'). Fail closed BEFORE any DB query or write if zero actions remain
     # (complementing Section 1's compile-time check requiring at least one non-approving action on pinned gates).
@@ -3154,7 +3577,7 @@ def post_gate(
     return PostedGateResult(item_id=item_id, awakeable_ref=token_hash, idempotent_replay=False)
 ```
 
-**Orphan spool cleanup:** If Phase 2 raises `GatePostDenied` (e.g., lane revoked/advanced between Phase 1 and Phase 2) and no `human_inbox_items` row references `item_id`, the caller unlinks `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (temporarily `chmod 0o700` to unlink files + `rmdir`). On daemon boot (only after Section 4's 3-part `daemon.is_store_degraded()` check clears — i.e., `not hub.is_degraded`, `.coord_degraded` absent/safe, and `engine.boot_barrier_completed` ready for Step 4 cleanup), boot GC sweeps both `gates/.tmp-*` staging directories and any finalized `gates/<item_id>` directory unreferenced by any `human_inbox_items` row.
+**Orphan spool cleanup & boot-barrier ordering:** If Phase 2 raises `GatePostDenied` (e.g., lane revoked/advanced between Phase 1 and Phase 2) and no `human_inbox_items` row references `item_id`, the caller unlinks `$STATE/inbox-spool/<run_id>/gates/<item_id>/` (temporarily `chmod 0o700` to unlink files + `rmdir`) and clears `(daemon.daemon_incarnation, run_id, item_id)` from `daemon.uncommitted_gate_spools_this_incarnation`. On daemon boot, descriptor-anchored, idempotent orphan gate-spool GC (`cleanup_orphan_gate_spools_nofollow`) runs inside **Section 4's boot-exclusive phase** — strictly AFTER Step 1–2 hub/marker checks clear and Step 3's atomic boot transaction commits (supplying the committed `referenced_gate_spools` set), and strictly **BEFORE** setting `engine.boot_barrier_completed = True` or enabling resume/dispatch. It **unconditionally discards** both `gates/.tmp-*` staging directories and every finalized uncommitted `gates/<item_id>` directory not referenced by any `human_inbox_items` row (preserving every referenced committed-gate spool for Option A resume per `T2.17(g)` / `V9(c)`). If orphan gate-spool GC fails (e.g., permission/IO error or symlink anomaly under `$STATE/inbox-spool/`), boot **fails closed**: `engine.boot_barrier_completed` remains `False` (keeping runtime `is_store_degraded() == True`, blocking all dispatch, resume cards, `inbox.artifact`, and `inbox_resolve`) and returns `BootResult(mode="degraded_halt", ...)`. Independently, `prepare_gate_spool`'s read-only reuse branch requires an in-memory current-incarnation entry in `daemon.uncommitted_gate_spools_this_incarnation` (failing closed with `STALE_PRIOR_INCARNATION_SPOOL` otherwise), so a prior-daemon uncommitted spool can never be reused even if cleanup stalled; any post-resume attempt of that pending gate fails closed via `LANE_PROBE_FENCE_UNPROVABLE` -> `fail_gate_probe_atomically(...)` (`T2.17(f)`, `V9(b)`).
 
 #### 2.2 Transactional Supersede / Expire / Revoke Cleanup (`supersede_gate`)
 
@@ -3229,20 +3652,20 @@ def supersede_gate(
 
 ### 3. Read Projection, `oc.dashboard@1` Wire Reconciliation & `EvidenceCoverageLedger`
 
-#### 3.1 Canonical Wire Contract (`oc.dashboard@1`) & Joint PR #115 Reconciliation Table
+#### 3.1 Canonical Wire Contract (`oc.dashboard@1`) & Joint UI Contract Reconciliation Table
 
-`oc.dashboard@1` (PR #115, Gap M3.6) is the **sole canonical dashboard wire contract**. Host-internal `oc_workflow` / `human_inbox_items` SQLite rows and Python domain dataclasses (`InboxItemRecord`, `InboxResolveCommand`, `SpoolPinRecord`) remain internal host types and are translated at the daemon boundary by a **closed `oc.dashboard@1` wire adapter** (replacing any standalone `oc.n3.inbox@1` dashboard wire schema).
+`oc.dashboard@1` ([`docs/prds/spikes/m/ui-contract/WALKTHROUGH.md`](../m/ui-contract/WALKTHROUGH.md), Gap M3.6, merged at `e944d62` / `902d228`) is the **sole canonical dashboard wire contract**. Host-internal `oc_workflow` / `human_inbox_items` SQLite rows and Python domain dataclasses (`InboxItemRecord`, `InboxResolveCommand`, `SpoolPinRecord`) remain internal host types and are translated at the daemon boundary by a **closed `oc.dashboard@1` wire adapter** (replacing any standalone `oc.n3.inbox@1` dashboard wire schema). Native UDS transport authenticates via bidirectional `bridge.hello_begin` / `bridge.hello` proofs keyed by derived `K = HKDF-SHA-256(...)` ([§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports), DP-54), and session retirement distinguishes `retired` (stops accepting new commands immediately and evicts `EvidenceCoverageLedger`) from `quiesced` (all in-flight Tier-A `dashboard_ops` rows settled via controller-locked `receipt_for` + tombstones, [§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports), DP-49/DP-50).
 
-The table below enumerates the exact translation rules and the **joint deltas that PR #115 (`oc.dashboard@1`) and PR #116 (Wave 1 backend) must align before either side freezes its wire schema**:
+The table below enumerates the exact translation rules and the **four joint deltas that the merged UI contract (`oc.dashboard@1`) and the Wave 1 backend must align before either side freezes its wire schema**:
 
-| Dimension | Host-Internal (`oc_workflow` / `registry.sqlite`) | Canonical Wire (`oc.dashboard@1`) | Joint Delta to Align with PR #115 Before Freeze |
+| Dimension | Host-Internal (`oc_workflow` / `registry.sqlite`) | Canonical Wire (`oc.dashboard@1`) | Joint Delta to Align with Merged UI Contract Before Freeze |
 |---|---|---|---|
-| **Operations** | `inbox_list`, `inbox_get`, `inbox_artifact_read`, `inbox_summary`, `inbox_resolve`, `workflow_start`, `approval_decide` | **`inbox.list`**, **`inbox.get`**, **`inbox.artifact(item_id, blob_sha256, cursor?)`** (replaces `inbox_get_diff_chunk`), **`workspace.header`** (carries `inbox_summary` counts), **`command.inbox.resolve`**, **`command.workflow.start`** (creates pending Tier-A `workflow_run_lease` proposal only; never starts a run), **`command.approval.decide`** (`workflow_run_lease` & `workflow_resume_batch`) | Drop `inbox_get_diff_chunk` and standalone `inbox_summary` wire ops in favor of `inbox.artifact` and `workspace.header`. **Joint PR #115 update (`command.workflow.start` `inputs`):** PR #115 (`WALKTHROUGH.md` L196) currently specifies `inputs = {}` in Wave 1, whereas Section 2 (`builtin/prd-delivery-pipeline`) requires 5 `run_parameters` (`instance_name`, `repo_id`, `base_commit_sha`, `task_title`, `task_brief_md`) bound via `run_parameters_digest` into `WorkflowRunLease`; align `command.workflow.start` `inputs` schema to carry these 5 required parameters before wire freeze. |
-| **Status bijection (PR #115 DP-38)** | `open`, `resolved`, `superseded`, `expired`, `auto_resolved` (Wave 2+) | `pending`, `resolved`, `superseded`, `expired` | Closed bijection in wire adapter: `open` <-> `pending`, `resolved` <-> `resolved`, `superseded` <-> `superseded`, `expired` <-> `expired`. Wave 2+ `auto_resolved` maps to wire `status="resolved"` with `resolution_kind="auto_resolved"` (or added jointly in M3.6 v1.1). Snoozed items remain `open` / `pending` with `snooze_until_us`. |
-| **Action `kind` mapping (PR #115 DP-13)** | Wave 1 host gate `action_id`: `approve`, `request_changes`, `reject` | Closed `kind` enum: `approve` -> **`mark_reviewed`** (approving, requires full evidence coverage), `request_changes` -> **`request_changes`** (non-approving), `reject` -> **`reject`** (non-approving, canonical host-derived label only) | **Joint PR #115 update:** add **`reject`** to `oc.dashboard@1`'s closed `kind` enum so terminal host-gate rejection stays distinct from advisory `dismiss`. Button text and accessible name derive strictly from `kind`. |
-| **Evidence paging & bounds (PR #115 DP-04, DP-14, DP-44)** | `base_diff.patch` probe ceiling `<= 4 MiB`; `EVIDENCE_PAGE_BYTES = 16 KiB` (`16,384` raw bytes, UTF-8 codepoint-boundary aligned via `partition_utf8_pages`); `MAX_APPROVABLE_ARTIFACT_BYTES = 256 KiB` (`MAX_APPROVABLE_PAGES = 16`) | `inbox.artifact` serves strictly one `<= 16 KiB` UTF-8-boundary page per call up to `16` pages (`<= 256 KiB`). If `size_bytes > 256 KiB` or `len(pages) > 16` (even with boundary step-backs just under `256 KiB`), item sets `content_too_large = true`, `review_ready = false`, omits `mark_reviewed` (leaving only `request_changes` / `reject`), and host rejects any approving resolve or `inbox.artifact` read with `CONTENT_TOO_LARGE_NO_APPROVE`. | Aligned with PR #115 DP-04 & DP-44 (zero silent truncation); **joint PR #115 update:** add `CONTENT_TOO_LARGE_NO_APPROVE` to the error-code table alongside `EVIDENCE_NOT_VIEWED`. |
-| **Operator note cap (PR #115 DP-04)** | `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB` UTF-8, fail-closed) | `note?: string` (`<= 2048` UTF-8 bytes) | Aligned directly with PR #115 DP-04 (reduced from `4096` B to `2048` B). |
-| **Required `code_review` pins (PR #115 DP-10)** | `expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`, `review_pin_v2_sha256` | `command.inbox.resolve` (`gate_kind: "code_review"`) carries all 9 required binding fields with **zero optional pin fields**; transport session carries `epoch == daemon_incarnation` and `session_generation` under the daemon decision mutex. | **Joint PR #115 update:** expand `code_review` binding in PR #115 §1.3 to replace/alias `expected_workflow_seq` with per-lane `expected_lane_seq` and require `expected_repo_id`, `expected_base_commit_sha`, and `review_pin_v2_sha256` alongside `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`. |
+| **Operations** | `inbox_list`, `inbox_get`, `inbox_artifact_read`, `inbox_summary`, `inbox_resolve`, `workflow_start`, `approval_decide` | **`inbox.list`**, **`inbox.get`**, **`inbox.artifact(item_id, blob_sha256, cursor?)`** (replaces `inbox_get_diff_chunk`), **`workspace.header`** (carries `inbox_summary` counts), **`command.inbox.resolve`** (commits `dashboard_ops` row in same `BEGIN IMMEDIATE`), **`command.workflow.start`** (commits `dashboard_ops` `pending` row + controller receipt, refuses duplicate pending `(requested_by, workflow_id, workflow_plan_digest, inputs)` with `START_ALREADY_PENDING`, creates pending Tier-A `workflow_run_lease` proposal only, inserting zero `workflow_runs` rows before Tier-A approval; [§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.6](../m/ui-contract/WALKTHROUGH.md#16-error-codes)), **`command.approval.decide`** (`workflow_run_lease` & `workflow_resume_batch`) | Drop `inbox_get_diff_chunk` and standalone `inbox_summary` wire ops in favor of `inbox.artifact` and `workspace.header`. **Joint UI contract update (`command.workflow.start` `inputs`):** [`oc.dashboard@1` §1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes) currently specifies `inputs = {}` in Wave 1, whereas Section 2 (`builtin/prd-delivery-pipeline`) requires 5 `run_parameters` (`instance_name`, `repo_id`, `base_commit_sha`, `task_title`, `task_brief_md`) bound via `run_parameters_digest` into `WorkflowRunLease`; align `command.workflow.start` `inputs` schema to carry these 5 required parameters before wire freeze. |
+| **Status bijection ([DP-38](../m/ui-contract/WALKTHROUGH.md#34-new-synthetic-scenarios-world-crew-origin-m36-new))** | `open`, `resolved`, `superseded`, `expired`, `auto_resolved` (Wave 2+) | `pending`, `resolved`, `superseded`, `expired` | Closed bijection in wire adapter: `open` <-> `pending`, `resolved` <-> `resolved`, `superseded` <-> `superseded`, `expired` <-> `expired`. Wave 2+ `auto_resolved` maps to wire `status="resolved"` with `resolution_kind="auto_resolved"` (or added jointly in M3.6 v1.1). Snoozed items remain `open` / `pending` with `snooze_until_us`. |
+| **Action `kind` mapping ([DP-13](../m/ui-contract/WALKTHROUGH.md#13-commands-writes))** | Wave 1 host gate `action_id`: `approve`, `request_changes`, `reject` | Closed `kind` enum: `approve` -> **`mark_reviewed`** (approving, requires full evidence coverage), `request_changes` -> **`request_changes`** (non-approving), `reject` -> **`reject`** (non-approving, canonical host-derived label only) | **Joint UI contract update:** add **`reject`** to `oc.dashboard@1`'s closed `kind` enum ([§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)) so terminal host-gate rejection stays distinct from advisory `dismiss`. Button text and accessible name derive strictly from `kind`. |
+| **Evidence paging & bounds ([DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope), [DP-14](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw))** | `base_diff.patch` probe ceiling `<= 4 MiB`; `EVIDENCE_PAGE_BYTES = 16 KiB` (`16,384` raw bytes, UTF-8 codepoint-boundary aligned via `partition_utf8_pages`); `MAX_APPROVABLE_ARTIFACT_BYTES = 256 KiB` (`MAX_APPROVABLE_PAGES = 16`) | `inbox.artifact` serves strictly one `<= 16 KiB` UTF-8-boundary page per call up to `16` pages (`<= 256 KiB`). If `size_bytes > 256 KiB` or `len(pages) > 16` (even with boundary step-backs just under `256 KiB`), item sets `content_too_large = true`, `review_ready = false`, omits `mark_reviewed` (leaving only `request_changes` / `reject`), and host rejects any approving resolve or `inbox.artifact` read with `CONTENT_TOO_LARGE_NO_APPROVE`. | Aligned with [`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope) & [DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw) (zero silent truncation); **joint UI contract update:** add `CONTENT_TOO_LARGE_NO_APPROVE` to the [error-code table](../m/ui-contract/WALKTHROUGH.md#16-error-codes) alongside `EVIDENCE_NOT_VIEWED`. |
+| **Operator note cap ([DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope))** | `MAX_RESOLUTION_NOTE_BYTES = 2048` (`2 KiB` UTF-8, fail-closed) | `note?: string` (`<= 2048` UTF-8 bytes) | Aligned directly with [`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope) (reduced from `4096` B to `2048` B). |
+| **Required `code_review` pins ([DP-10](../m/ui-contract/WALKTHROUGH.md#13-commands-writes))** | `expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`, `review_pin_v2_sha256` | `command.inbox.resolve` (`gate_kind: "code_review"`) carries all 9 required binding fields with **zero optional pin fields**; transport session carries `epoch == daemon_incarnation` and `session_generation` under the daemon decision mutex. | **Joint UI contract update:** expand `code_review` binding in [`oc.dashboard@1` §1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes) to replace/alias `expected_workflow_seq` with per-lane `expected_lane_seq` and require `expected_repo_id`, `expected_base_commit_sha`, and `review_pin_v2_sha256` alongside `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`. |
 
 #### 3.2 `oc.dashboard@1` Wire DTOs (Translated by Closed Host Adapter)
 
@@ -3264,14 +3687,14 @@ export type SourceProvenanceLabel =
   | "sandbox-output";
 export type SpoolVerificationScope = "list_stat_only" | "full_spool_digest";
 
-// Wave 1 host gate wire action kinds (PR #115 DP-13 + joint 'reject' addition; button text from kind only)
+// Wave 1 host gate wire action kinds (oc.dashboard@1 DP-13 + joint 'reject' addition; button text from kind only)
 export type Wave1GateActionKind = "mark_reviewed" | "request_changes" | "reject";
 // Host-internal action_id echoed back on command.inbox.resolve
 export type Wave1GateActionId = "approve" | "request_changes" | "reject";
 
 export interface ReadSessionEchoDTO {
   readonly read_session_id: string;
-  readonly epoch: string;                       // == daemon_incarnation (64-hex in-memory token, PR #115 DP-12)
+  readonly epoch: string;                       // == daemon_incarnation (64-hex in-memory token, oc.dashboard@1 DP-12)
   readonly session_generation: number;
 }
 
@@ -3287,7 +3710,7 @@ export interface InboxEvidenceArtifactDTO {
   readonly blob_sha256: string;                 // == diff_digest (64-hex SHA-256 of raw base_diff.patch bytes)
   readonly size_bytes: number;                  // exact raw byte length of base_diff.patch
   readonly media_type: "text_plain";            // host-sniffed closed HostCode
-  readonly page_bytes: 16384;                   // max 16 KiB raw bytes per inbox.artifact page (UTF-8 codepoint-boundary aligned, PR #115 DP-04)
+  readonly page_bytes: 16384;                   // max 16 KiB raw bytes per inbox.artifact page (UTF-8 codepoint-boundary aligned, oc.dashboard@1 DP-04)
   readonly total_pages: number;                 // len(partition_utf8_pages(raw_diff)); > 16 => content_too_large = true
   readonly content_too_large: boolean;          // true iff size_bytes > 256 KiB or total_pages > 16; zero approving actions allowed
 }
@@ -3394,7 +3817,7 @@ export interface WorkspaceHeaderInboxSummaryDTO {
 
 #### 3.3 Host-Side Full-Evidence Coverage Ledger (`EvidenceCoverageLedger`)
 
-To enforce WYSIWYS server-side rather than trusting the WebView alone (PR #115 DP-14), `oc_daemon` maintains an in-memory **`EvidenceCoverageLedger`** scoped strictly to the live `daemon_incarnation` (never persisted to SQLite; cleared completely on daemon restart):
+To enforce WYSIWYS server-side rather than trusting the WebView alone ([`oc.dashboard@1` DP-14](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)), `oc_daemon` maintains an in-memory **`EvidenceCoverageLedger`** scoped strictly to the live `daemon_incarnation` (never persisted to SQLite; cleared completely on daemon restart):
 
 ```python
 @dataclass
@@ -3531,10 +3954,10 @@ def partition_utf8_pages(
 2. Validates `hmac.compare_digest(blob_sha256, live_item["diff_digest"])` and verifies the 3-file gate spool via `verify_gate_spool_before_txn` (`expected_artifact_digest == live_item["expected_artifact_digest"]`), retaining the exact verified `base_diff.patch` bytes (or `pread` from that same verified `fd` with `fstatat` stamp) so the page slice is **never** re-opened by path; mismatches fail closed with `DIGEST_MISMATCH` / `TARGET_CHANGED`.
 3. Partitions the exact verified `base_diff.patch` bytes deterministically with `pages = partition_utf8_pages(verified_diff_bytes, EVIDENCE_PAGE_BYTES)` (each raw slice `<= 16,384` bytes without splitting any valid multi-byte UTF-8 sequence; `b"".join(pages) == verified_diff_bytes`, so `blob_sha256` pins the exact raw spool bytes) and cross-checks `len(pages) == evidence_json["total_pages"]` (failing closed with `TARGET_CHANGED` on mismatch). Enforces `size_bytes > 0` (`EMPTY_DIFF_NO_CHANGES`), `size_bytes <= MAX_APPROVABLE_ARTIFACT_BYTES`, AND `1 <= len(pages) <= MAX_APPROVABLE_PAGES` (`16`) — if `size_bytes > MAX_APPROVABLE_ARTIFACT_BYTES` or `len(pages) > MAX_APPROVABLE_PAGES` (even if `size_bytes` was just under `256 KiB` with UTF-8 boundary step-backs), fails closed immediately with **`CONTENT_TOO_LARGE_NO_APPROVE`** and **zero ledger writes**. Decodes `cursor` bound strictly to `(op="inbox.artifact", item_id, blob_sha256, item_revision)` (preventing cross-item/revision cursor replay) into a single `page_index` (`0` when omitted; rejects out-of-range `page_index >= len(pages)`).
 4. Selects `raw_slice = pages[page_index]` directly from the verified `base_diff.patch` bytes hashed in Step 2, decodes it with `raw_slice.decode("utf-8", errors="replace")` (replacing only genuinely invalid UTF-8 / binary patch hunks, never valid multi-byte codepoints), and applies the Stage-1/Stage-2 sanitizer to produce `page_text`. Then acquires `daemon.decision_mutex`, **re-checks `if daemon.is_store_degraded(): raise CoordPolicyError("STORE_DEGRADED_HALT")` right before `record_page(...)`**, and **re-verifies under the mutex** that `(session_id, session_generation, epoch == daemon_incarnation)` is still live (not retired during I/O) AND `live_item` is still `status = 'open'` at the exact same `(item_revision, expected_artifact_digest)` before calling `daemon.evidence_coverage_ledger.record_page(..., total_pages=len(pages))` — else aborts with `STORE_DEGRADED_HALT` / `SESSION_RETIRED` / `STALE_ITEM_REVISION` and writes **zero zombie ledger entries**.
-5. **Eviction hooks:**
-   - **Session retirement:** Logout, session expiry, WebView reload (`dashboard_open`), UDS disconnect, and daemon restart immediately invoke `evict_session(session_id, session_generation)` under `daemon.decision_mutex` (and restart starts with an empty ledger).
+5. **Eviction hooks & retired vs. quiesced session states:**
+   - **Session retirement ([§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)):** Logout, session expiry, WebView reload (`dashboard_open`), UDS disconnect, and daemon restart immediately mark the session `retired` under `daemon.decision_mutex` (rejecting any new commands and invoking `evict_session(session_id, session_generation)`; restart starts with an empty ledger). In-flight Tier-A decisions settle outside the mutex via controller-locked `receipt_for` + tombstones (rather than a timing bound), reporting `quiesced` only once all such `dashboard_ops` rows are settled ([DP-49/DP-50](../m/ui-contract/WALKTHROUGH.md#operation-record)).
    - **Item mutation:** Any `item_revision` bump, `inbox_resolve` commit, or `supersede_gate` (which returns `affected_item_ids: list[str]` via `RETURNING item_id`) invokes `evict_item(item_id)` under `daemon.decision_mutex` immediately after commit.
-6. **Residual risk (matching PR #115 DP-14):** The host ledger proves **"every `16 KiB` page of this exact artifact revision was fetched by this live authenticated session"**; it cannot cryptographically prove human eyeball visibility. Viewport visibility (`IntersectionObserver` + visible dwell, zero prefetch, trusted input activation, and a `data-agent-hidden` pager outside the UI SDK bridge) remains owned by Trusted Chrome.
+6. **Residual risk (matching [`oc.dashboard@1` DP-14](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw)):** The host ledger proves **"every `16 KiB` page of this exact artifact revision was fetched by this live authenticated session"**; it cannot cryptographically prove human eyeball visibility. Viewport visibility (`IntersectionObserver` + visible dwell, zero prefetch, trusted input activation, and a `data-agent-hidden` pager outside the UI SDK bridge) remains owned by Trusted Chrome.
 
 #### 3.4 Key Projection Invariants
 
@@ -3542,17 +3965,17 @@ def partition_utf8_pages(
 2. **List vs. Detail spool verification scope (prevents `inbox.list` read-deadline DoS):**
    - `inbox.list` (`spool_verification_scope = "list_stat_only"`) performs fast `O_NOFOLLOW` `fstatat` checks on the 3 gate spool files (verifying `0o500` dir, `0o400` files, `st_uid == euid`, `st_nlink == 1`, `st_size <= cap`) without hashing multi-MB diffs for up to 100 items, populating `evidence_artifact.total_pages` from the `content_digest`-pinned `evidence_json["total_pages"]` and keeping list latency well inside the `2000ms` deadline.
    - `inbox.get`, `inbox.artifact`, and `command.inbox.resolve` (`spool_verification_scope = "full_spool_digest"`) verify full SHA-256 digests of all 3 gate spool files against `manifest.json` and `expected_artifact_digest` and cross-check `evidence_json["total_pages"] == len(partition_utf8_pages(verified_diff_bytes, 16384))`.
-3. **Bounded WYSIWYS evidence paging & `content_too_large` (PR #115 DP-04, DP-14, DP-44):** `inbox.get` returns `evidence_artifact` metadata (`blob_sha256`, `size_bytes`, `page_bytes: 16384`, `total_pages`, `content_too_large`) where `total_pages = len(partition_utf8_pages(raw_diff, 16384))`. For `size_bytes <= 256 KiB` and `total_pages <= 16`, Trusted Chrome fetches pages `0..total_pages-1` via `inbox.artifact` as each page enters the viewport (no prefetch), while `inbox_resolve` enforces full coverage in `EvidenceCoverageLedger` before accepting `approve` / `mark_reviewed`. If `size_bytes > 256 KiB` or `total_pages > 16` (even when UTF-8 boundary step-backs push a `<= 256 KiB` diff to `17` pages), `content_too_large = true` and `review_ready = false`: `mark_reviewed` is omitted and rejected host-side with `CONTENT_TOO_LARGE_NO_APPROVE`, leaving only `request_changes` and `reject` (and `post_gate` fails closed with `CONTENT_TOO_LARGE_NO_ACTIONS` if zero actions remain). Zero silent truncation.
+3. **Bounded WYSIWYS evidence paging & `content_too_large` ([`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope), [DP-14](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw)):** `inbox.get` returns `evidence_artifact` metadata (`blob_sha256`, `size_bytes`, `page_bytes: 16384`, `total_pages`, `content_too_large`) where `total_pages = len(partition_utf8_pages(raw_diff, 16384))`. For `size_bytes <= 256 KiB` and `total_pages <= 16`, Trusted Chrome fetches pages `0..total_pages-1` via `inbox.artifact` as each page enters the viewport (no prefetch), while `inbox_resolve` enforces full coverage in `EvidenceCoverageLedger` before accepting `approve` / `mark_reviewed`. If `size_bytes > 256 KiB` or `total_pages > 16` (even when UTF-8 boundary step-backs push a `<= 256 KiB` diff to `17` pages), `content_too_large = true` and `review_ready = false`: `mark_reviewed` is omitted and rejected host-side with `CONTENT_TOO_LARGE_NO_APPROVE`, leaving only `request_changes` and `reject` (and `post_gate` fails closed with `CONTENT_TOO_LARGE_NO_ACTIONS` if zero actions remain). Zero silent truncation.
 4. **Durable `source_label` (built-in & mutable configs):** Immutable `builtin/*` workflows have no revision-journal entries; therefore `workflow_spec_snapshots.source_provenance` (`'built-in' | 'operator-authored' | 'proposed-by-o' | 'operator-edited'`) is stamped at compile/admission time (never inferred from disk path at read time) and copied onto `human_inbox_items.source_label`.
 5. **Closed action enums & zero `inbox_resolution` forwarding in Wave 1:** Wave 1 host gates emit only `mark_reviewed | request_changes | reject` (`approve | request_changes | reject` internally) with canonical host-derived labels. `oc_hub` `inbox_resolution` forwarding is explicitly **absent** in Wave 1.
 
 #### 3.5 Joint End-to-End Shared Fixture Specification (`world-crew` on `oc.dashboard@1`)
 
-To prevent drift between PR #115 (`apps/dashboard/src/lib/fixtures/`) and PR #116 (backend integration tests), both lanes run against one shared deterministic fixture sequence aligned with PR #115's `world-crew` (`run-pl-01`, `apr-pl-01`, `hi-pl-01`, `apr-pl-02`):
+To prevent drift between the merged UI contract fixtures ([`fixtures.md`](../m/ui-contract/fixtures.md#crew-scenarios), `apps/dashboard/src/lib/fixtures/`) and backend integration tests, both lanes run against one shared deterministic fixture sequence aligned with [`world-crew`](../m/ui-contract/WALKTHROUGH.md#34-new-synthetic-scenarios-world-crew-origin-m36-new) (`run-pl-01`, `apr-pl-01`, `hi-pl-01`, `apr-pl-02`):
 
 | Step | `oc.dashboard@1` Op | Fixture Scenario (`world-crew`) | Key Request / Wire Binding | Expected Host / Wire Result |
 |---|---|---|---|---|
-| **1** | `command.workflow.start` | `pl-idle` -> `pl-lease-pending` | `{workflow_id: "builtin/prd-delivery-pipeline", inputs: {instance_name: "crew-ship-01", repo_id: "oc-sandbox", base_commit_sha: "<40-hex>", task_title: "Ship Wave 1 gate", task_brief_md: "..."}, workflow_plan_digest}` (5 required `run_parameters`, joint PR #115 delta) | Creates pending Tier-A `workflow_run_lease` proposal `apr-pl-01` (rev 1) bound to `run_parameters_digest`; starts **zero** runs. |
+| **1** | `command.workflow.start` | `pl-idle` -> `pl-lease-pending` | `{workflow_id: "builtin/prd-delivery-pipeline", inputs: {instance_name: "crew-ship-01", repo_id: "oc-sandbox", base_commit_sha: "<40-hex>", task_title: "Ship Wave 1 gate", task_brief_md: "..."}, workflow_plan_digest}` (5 required `run_parameters`, joint UI contract delta vs [`§1.3`](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)) | Records durable `dashboard_ops` row + controller receipt ([DP-49/DP-50](../m/ui-contract/WALKTHROUGH.md#operation-record)), creates pending Tier-A `workflow_run_lease` proposal `apr-pl-01` (rev 1) bound to `run_parameters_digest`, refuses duplicate pending `(requested_by, workflow_id, workflow_plan_digest, inputs)` with `START_ALREADY_PENDING` ([§1.6](../m/ui-contract/WALKTHROUGH.md#16-error-codes)), and inserts **zero** `workflow_runs` rows before Tier-A approval. |
 | **2** | `command.approval.decide` | `pl-lease-pending` -> `pl-ship-running` | `{request_id: "apr-pl-01", revision: 1, digest, decision: "approve"}` | Consumes Tier-A lease approval, launches `run-pl-01` (`status: "running"`, `grant_generation: 1`). |
 | **3** | `inbox.get` | `pl-gate-evidence-spooled` (`hi-pl-01`) | `{item_id: "hi-pl-01"}` | Returns `status: "pending"`, `item_revision: 1`, `gate_kind: "code_review"`, `evidence_artifact: {blob_sha256: diff_digest, size_bytes: 40960, page_bytes: 16384, total_pages: 3, content_too_large: false}`, `actions: [mark_reviewed, request_changes, reject]`, all 9 required `code_review` pins (`expected_lane_seq`, `expected_repo_id`, `expected_base_commit_sha`, `expected_commit_sha`, `expected_tree_oid`, `expected_artifact_digest`, `displayed_item_revision`, `displayed_content_digest`, `review_pin_v2_sha256`). |
 | **4** | `inbox.artifact` (pages `0..2`) | `pl-gate-evidence-spooled` | Call 1: `{item_id: "hi-pl-01", blob_sha256}` -> page `0`; Call 2: cursor -> page `1` (**probe:** `command.inbox.resolve(approve)` here fails closed with `EVIDENCE_NOT_VIEWED`); Call 3: cursor -> page `2` (`has_more: false`) | Each call serves `<= 16 KiB` raw bytes from verified spool bytes and (after re-verifying session & live item under `decision_mutex`) records `page_index` into `EvidenceCoverageLedger` for `(session_id, session_generation, "hi-pl-01", 1, expected_artifact_digest)`. |
@@ -3572,7 +3995,7 @@ To prevent drift between PR #115 (`apps/dashboard/src/lib/fixtures/`) and PR #11
 
 #### 4.2 Wire Command Binding (`oc.dashboard@1` `command.inbox.resolve`, `code_review` Variant)
 
-Every pin field below is **required** (zero optional pin fields, matching PR #115 DP-10). The transport session carries `epoch == daemon_incarnation` and `session_generation` under `daemon.decision_mutex`, which the closed wire adapter binds into the host-internal `InboxResolveCommand`:
+Every pin field below is **required** (zero optional pin fields, matching [`oc.dashboard@1` DP-10](../m/ui-contract/WALKTHROUGH.md#13-commands-writes)). The transport session (authenticated on native UDS via bidirectional `bridge.hello_begin`/`bridge.hello` proofs keyed by derived `K`, [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)) carries `epoch == daemon_incarnation` and `session_generation` under `daemon.decision_mutex`, which the closed wire adapter binds into the host-internal `InboxResolveCommand`:
 
 ```typescript
 export interface InboxResolveCommandDTO {
@@ -3590,7 +4013,7 @@ export interface InboxResolveCommandDTO {
   readonly expected_tree_oid: string;              // 9 (40/64-hex)
   readonly expected_artifact_digest: string;       // 10 (64-hex)
   readonly review_pin_v2_sha256: string;           // 11 (binds full pin_v2 incl. diff_digest & workflow_plan_digest)
-  readonly note?: string;                          // optional operator note (fail-closed <= 2048 B / 2 KiB, PR #115 DP-04)
+  readonly note?: string;                          // optional operator note (fail-closed <= 2048 B / 2 KiB, oc.dashboard@1 DP-04)
   // Transport session echo verified under daemon.decision_mutex:
   //   epoch (== daemon_incarnation, 64-hex in-memory token) & session_generation
 }
@@ -3599,7 +4022,7 @@ export interface InboxResolveCommandDTO {
 #### 4.3 Operator Note Validation & Pre-Txn Bounded 3-File Gate Spool Verification
 
 ```python
-MAX_RESOLUTION_NOTE_BYTES = 2048  # 2 KiB UTF-8 hard cap (aligned with PR #115 DP-04)
+MAX_RESOLUTION_NOTE_BYTES = 2048  # 2 KiB UTF-8 hard cap (aligned with oc.dashboard@1 DP-04)
 
 
 def validate_and_normalize_operator_note(raw: str | None) -> str | None:
@@ -3978,7 +4401,7 @@ def inbox_resolve(
                 ):
                     raise _ResolveReject("TARGET_CHANGED", "spool_tampered_or_swapped")
 
-                # Check 8: Host-side full-evidence coverage for approving actions ONLY (PR #115 DP-14, DP-44)
+                # Check 8: Host-side full-evidence coverage for approving actions ONLY (oc.dashboard@1 DP-14, DP-44)
                 #          Non-approving actions ('request_changes', 'reject') bypass page coverage.
                 if cmd.action_id in APPROVING_GATE_ACTIONS:
                     verified_diff_size = spool_handle.file_stamps["base_diff.patch"][2]  # st_size from fstatat
@@ -4123,14 +4546,16 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 
 1. **Single awakeable ownership (`post_gate` inserts; `inbox_resolve` consumes; `consume_gate` advances lane):** Eliminates double-consume bugs across Sections 1 and 3 while keeping both operations atomic inside one `BEGIN IMMEDIATE` transaction.
 2. **Pre-txn bounded 3-file gate spool hash + in-txn `O(1)` `fstatat` TOCTOU re-verify + post-lock `TrustedClock`:** Keeps up to `4.1 MiB` of spool hashing outside SQLite's write lock (protecting `oc_hub` and `<1s` revocations) while pinning `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode, st_nlink, st_uid)` per file plus `dir_st.st_nlink >= 2` and `dir_st.st_ctime_ns` on `item_fd` AND sampling `decision_now_us = clock.wall_us()` ONCE inside `BEGIN IMMEDIATE` after lock acquisition so spool-hash or lock-contention stalls cannot bypass lease/awakeable expiry.
-3. **Canonical `oc.dashboard@1` wire adapter + host-side `EvidenceCoverageLedger`:** Aligns operations (`inbox.list`, `inbox.get`, `inbox.artifact`, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide`), status bijection (`open` <-> `pending`), `16 KiB` UTF-8-boundary artifact paging up to `256 KiB` / `16` pages (`content_too_large` with zero approving actions above `256 KiB` or `16` pages), `2048 B` note cap, and host-side `EVIDENCE_NOT_VIEWED` enforcement with PR #115.
+3. **Canonical `oc.dashboard@1` wire adapter + host-side `EvidenceCoverageLedger`:** Aligns operations (`inbox.list`, `inbox.get`, `inbox.artifact`, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide`), status bijection (`open` <-> `pending`), `16 KiB` UTF-8-boundary artifact paging up to `256 KiB` / `16` pages (`content_too_large` with zero approving actions above `256 KiB` or `16` pages), `2048 B` note cap, and host-side `EVIDENCE_NOT_VIEWED` enforcement with the merged UI contract ([`WALKTHROUGH.md`](../m/ui-contract/WALKTHROUGH.md)).
 4. **Split `spool_verification_scope` (`"list_stat_only"` vs `"full_spool_digest"`):** Prevents `inbox.list` (up to 100 items) from blowing the `2000ms` read deadline while preserving full digest verification on `inbox.get`, `inbox.artifact`, and `command.inbox.resolve`.
 5. **Allowlisted, degraded-safe, rate-limited `inbox_resolve_rejected` audit write:** Uses the unified `append_audit_log_in_tx` adapter (`oc_registry.py:344-355`), commits in a separate transaction after rollback with zero raw `resolution_note` or `daemon_incarnation`, skips writes whenever Section 4's 3-part `daemon.is_store_degraded()` predicate holds, and rate-limits stale-tab `SESSION_FENCED` floods.
 
 #### 5.3 Failure & Recovery Paths
 
 - **Probe failure in Phase 1:** `prepare_gate_spool` cleans up `gates/.tmp-*` and raises `GateProbeFailed`; zero awakeable or inbox row is inserted and the step fails closed.
-- **Crash between Phase 1 and Phase 2:** Replay validates `gates/<item_id>` via `verify_gate_spool_from_gates_fd` (cross-pinning `manifest.json` `run_id`/`item_id`/`repo_id`/`base_commit_sha` AND `verify_evidence.json` `base_commit_sha`/`candidate_commit_sha`/`candidate_tree_oid`/`verify_evidence_digest`, and publishing new spools strictly via Section 2's `rename_noreplace` / `renameat2(RENAME_NOREPLACE)`) and proceeds to Phase 2; if tampered or mismatched, fails closed and boot GC sweeps unreferenced `gates/<item_id>`.
+- **Retry vs daemon crash between Phase 1 (`rename_noreplace`) and Phase 2 (`post_gate` commit):**
+  - *Same-daemon retry* (transient Phase 2 retry without a daemon restart): `prepare_gate_spool` validates existing `gates/<item_id>` via `verify_gate_spool_from_gates_fd` (cross-pinning `manifest.json` `run_id`/`item_id`/`repo_id`/`base_commit_sha` AND `verify_evidence.json` `base_commit_sha`/`candidate_commit_sha`/`candidate_tree_oid`/`verify_evidence_digest`, and publishing new spools strictly via Section 2's `rename_noreplace` / `renameat2(RENAME_NOREPLACE)`) and proceeds read-only to Phase 2; if tampered or mismatched, fails closed.
+  - *Daemon crash / restart before Phase 2 commits*: boot GC deterministically discards the unreferenced finalized `gates/<item_id>` spool on restart; once resumed under Option A, the requeued pending gate has no launch-time cgroup `dir_fd` and fails closed via `LANE_PROBE_FENCE_UNPROVABLE` -> `fail_gate_probe_atomically(...)` (`failed_terminal` + run `failed` + release `workflow_lane_leases`, `T2.17(f)`).
 - **Crash after Phase 2 commit:** Pre-Phase-1 read check finds the open gate by `dedupe_key` and returns it without re-probing live `HEAD`; Phase 2 also enforces `idempotent_replay=True` with `expected_artifact_digest` equality.
 - **Phase 2 `GatePostDenied` (lane revoked/advanced mid-probe):** Unreferenced `gates/<item_id>` is unlinked immediately; boot GC also sweeps `gates/.tmp-*` and unreferenced finalized `gates/<item_id>` dirs.
 - **Daemon restart while gate is open:** Option A pauses the run, snapshots `paused_remaining_ttl_us` (guarded by `IS NULL` against double-pause overwrite), and rejects clicks with `RUN_PAUSED`. After Tier-A resume approval, `expires_at_us` extends by `paused_remaining_ttl_us` and the operator resolves with a fresh `daemon_incarnation` and `session_generation`.
@@ -4148,7 +4573,7 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 | **V6** | `AWAKEABLE_EXPIRED` | Advance `now_us >= awakeable.expires_at_us` while run is `running` | Rollback, `reason_code="AWAKEABLE_EXPIRED"`, 0 consumption, 0 receipt, 1 `inbox_resolve_rejected`. |
 | **V7** | `TARGET_CHANGED` (pin mismatch, tampered/swapped gate spool, `ctime` TOCTOU, extra file) | (a) Mutate `expected_*` or `displayed_review_pin_v2_sha256`; (b) modify 1 byte of `base_diff.patch`, swap file with symlink/FIFO, relax mode to `0o644`, add 4th file, swap inode, or run `chmod 0o600` + overwrite + `utimensat` + `chmod 0o400` / unlink dir between pre-txn hash and `BEGIN IMMEDIATE` | All fail closed with `TARGET_CHANGED` (caught by `st_ctime_ns`, `dir_st.st_nlink >= 2`, and `dir_st.st_ctime_ns`), 0 container exec, 0 consumption, 0 receipt, 1 `inbox_resolve_rejected(TARGET_CHANGED)`. |
 | **V8** | Sibling-lane isolation (`expected_lane_seq`) | Open gate on `lane_a` (`lane_seq=3`); advance `lane_b` (`lane_seq=1..10`) and run-level `last_event_seq`; resolve `lane_a` gate | `lane_a` gate resolves cleanly (`ok=True`), writes `HumanDecisionReceipt`, binds verified spool snapshot to `lane_a`. |
-| **V9** | Crash-replay idempotency & orphan GC | (a) Crash after Phase 1 before Phase 2; (b) crash after Phase 2 and replay after live `HEAD` moves; (c) Phase 2 `GatePostDenied` | (a) Reuses verified `gates/<item_id>` without `ENOTEMPTY`; (b) pre-Phase-1 short-circuit returns existing gate without clobbering spool; (c) orphan `gates/<item_id>` cleaned up; zero duplicate awakeables/items. |
+| **V9** | Same-daemon retry, crash-after-rename, stalled GC & orphan cleanup | (a) Same-daemon retry after Phase 1 `rename_noreplace` before Phase 2 commit (current-incarnation entry present); (b) daemon crash immediately after Phase 1 `rename_noreplace` before Phase 2 commit, followed by boot-exclusive GC + Option A resume (plus a subcase where boot-exclusive GC stalls/fails or a stale prior-daemon `gates/<item_id>` remains); (c) crash after Phase 2 commit and replay after live `HEAD` moves; (d) Phase 2 `GatePostDenied` | (a) Same-daemon replay verifies current-incarnation provenance + spool contents and reuses `gates/<item_id>` read-only without `ENOTEMPTY`, then commits Phase 2; (b) boot-exclusive GC discards the unreferenced finalized `gates/<item_id>` spool before `boot_barrier_completed = True` and post-resume pending gate fails closed (`LANE_PROBE_FENCE_UNPROVABLE` -> `fail_gate_probe_atomically`, `T2.17(f)`); if GC fails/stalls, `boot_barrier_completed` stays `False` (`degraded_halt`, blocking dispatch/resume), and `prepare_gate_spool` independently refuses any spool lacking current-incarnation provenance (`STALE_PRIOR_INCARNATION_SPOOL`); (c) committed-gate spool is preserved across boot-exclusive GC and restart (`T2.17(g)`), and pre-Phase-1 short-circuit returns existing gate without clobbering spool; (d) orphan `gates/<item_id>` cleaned up; zero duplicate awakeables/items. |
 | **V10** | Ownership, dedupe squatting & nullable cursor | Insert `orchestrator_advisory` with `lane_paused=1`, duplicate `awakeable_ref`, advisory colliding with host `dedupe_key`, snoozed open item, and `NULL` `expected_lane_seq` pagination | SQLite `CHECK` & unique indexes reject violations; partitioned partial unique index isolates advisory from host gate; snoozed item stays covered; `COALESCE(expected_lane_seq, 9223372036854775807)` paginates cleanly. |
 | **V11** | `human_inbox_seq` isolation & `inbox_list` perf | Open `inbox_list` cursor at `snapshot_seq=S` over 100 items with `4 MiB` spools; commit 50 writes to `workflow_event_log` / `oc_hub`; fetch next page | `list_stat_only` completes well under `2000ms`; unrelated writes do NOT trigger `cursor_snapshot_changed`; mutating `human_inbox_items` bumps `human_inbox_seq` and triggers `cursor_snapshot_changed`. |
 | **V12** | `oc.dashboard@1` UTF-8-boundary paged diff, `content_too_large`, zero-action guard, `note` cap & agent-bridge denial | (a) `40 KiB` (`3` pages) spool diff containing a multi-byte UTF-8 codepoint straddling byte `16383..16384` (plus a `<= 256 KiB` diff whose boundary step-backs yield `17` pages) fetched via `inbox.get` + `inbox.artifact` (`partition_utf8_pages`, `<= 16 KiB`/page); (b) `512 KiB` (`> 256 KiB`, `<= 4 MiB`) spool diff, plus a gate whose `actions` contains only `("approve",)` when `content_too_large=true`; (c) `note` `> 2048 B` or containing BiDi/NUL; (d) `channel="agent_bridge"`, `auto_resolve_guard` on `lane_paused=1`, or `.coord_degraded` marker present | (a) `blob_sha256` pins the exact raw verified spool bytes: re-concatenating the raw `partition_utf8_pages` slices reproduces `diff_digest` byte-for-byte with zero split multi-byte UTF-8 codepoints across `16383..16384`, while each `page_text` is the `utf-8` (`errors="replace"`) decoded + Stage-1/Stage-2 scrubbed display text; `mark_reviewed` succeeds only after all `3` pages; the `17`-page `<= 256 KiB` diff is treated identically to `content_too_large` (`CONTENT_TOO_LARGE_NO_APPROVE`, zero ledger writes, zero approving actions); (b) `content_too_large=true`, `review_ready=false`, `mark_reviewed` omitted, forced `approve` rejected with `CONTENT_TOO_LARGE_NO_APPROVE`, `request_changes`/`reject` still allowed, and approve-only `post_gate` fails closed with `GatePostDenied("CONTENT_TOO_LARGE_NO_ACTIONS")`; (c) rejected fail-closed without silent truncation; (d) `CoordAuthError` / SQLite `CHECK` / `STORE_DEGRADED_HALT`, 0 `oc_hub` forwards, 0 Tier-A grants. |
@@ -4184,7 +4609,7 @@ To avoid dual-owner `.coord_session_active` conflicts with `oc_hub.__init__()` (
            or not engine.boot_barrier_completed
        )
    ```
-   Checking `hub.is_degraded` catches in-memory degradation even if a disk marker write failed; checking `.coord_degraded` catches on-disk degradation; checking `not engine.boot_barrier_completed` prevents any approval, resume, or callback from slipping through before Step 3 has fenced prior-epoch state. It **never** treats `.coord_session_active` as degraded once the daemon is live.
+   Checking `hub.is_degraded` catches in-memory degradation even if a disk marker write failed; checking `.coord_degraded` catches on-disk degradation; checking `not engine.boot_barrier_completed` prevents any approval, resume, dispatch, or callback from slipping through before Step 3 has fenced prior-epoch state and the boot-exclusive `$STATE/staging` + orphan `$STATE/inbox-spool/` gate cleanup has completed cleanly. It **never** treats `.coord_session_active` as degraded once the daemon is live.
 
 #### Boot Barrier & Post-Recovery Handoff Pseudocode
 
@@ -4278,6 +4703,12 @@ def _execute_boot_steps_2_to_4(
                 uncertain_run_ids.add(step.run_id)
             elif step.attempt_no < step.max_attempts:
                 requeue_pure_step_pending(conn, step, reason="prior_epoch_pure_step_requeued", now_us=boot_now_us)
+                # Note (Section 2 §4.2): if this requeued step is a Wave 1 pre-gate probe
+                # (safe_run_verify or pre-publish prd_human_review) whose launch-time cgroup dir_fd
+                # was lost on restart, post-resume run_workspace_probe fails closed with
+                # LANE_PROBE_FENCE_UNPROVABLE (verify_probe_error -> failed, or
+                # fail_gate_probe_atomically -> failed_terminal + run failed). By contrast,
+                # already-sealed awaiting_gate steps resume cleanly against $STATE/inbox-spool/.
             else:
                 fail_step_terminal(conn, step, reason="max_attempts_exceeded_on_recovery", now_us=boot_now_us)
 
@@ -4406,19 +4837,38 @@ def _execute_boot_steps_2_to_4(
             },
             now_us=boot_now_us,
         )
+        # Collect committed gate spool references before COMMIT so boot-exclusive GC preserves
+        # every committed awaiting_gate / historical spool and discards every unreferenced one.
+        referenced_gate_spools = select_referenced_gate_spool_keys(conn)
         # COMMIT atomic boot transaction
 
-    # Outside the SQLite write lock (while boot_barrier_completed is still False, so no
-    # Phase 2 staging writer is running): clean up leftover temp files and, when no live
-    # running/paused run references the digest, unlink shared SKILL.md / <digest>.lock.json
-    # under canonical $STATE/staging (matching Sections 1 & 2: staging/skills/wf-... and staging/plans/...).
-    staging_root = state_dir / "staging"
-    for plan_digest, skill_slug, unlink_shared_digest_files in staging_cleanup_targets:
-        cleanup_partial_staging_files_nofollow(
-            staging_root,
-            workflow_plan_digest=plan_digest,
-            skill_slug=skill_slug,
-            unlink_shared_digest_files=unlink_shared_digest_files,
+    # Outside the SQLite write lock (while boot_barrier_completed is still False, so zero
+    # dispatch, resume, or Phase 2 staging/gate writer can run):
+    # 1. Clean up leftover temp files and unreferenced shared digest files under $STATE/staging.
+    # 2. Run descriptor-anchored, idempotent orphan gate-spool GC under $STATE/inbox-spool/
+    #    sweeping every gates/.tmp-* and every finalized gates/<item_id> absent from
+    #    referenced_gate_spools (preserving all committed-gate spools for T2.17(g) / V9(c)).
+    # Fail closed on cleanup error: keep boot_barrier_completed = False and halt in degraded_halt
+    # without starting engine loops or enabling resume/dispatch.
+    try:
+        staging_root = state_dir / "staging"
+        for plan_digest, skill_slug, unlink_shared_digest_files in staging_cleanup_targets:
+            cleanup_partial_staging_files_nofollow(
+                staging_root,
+                workflow_plan_digest=plan_digest,
+                skill_slug=skill_slug,
+                unlink_shared_digest_files=unlink_shared_digest_files,
+            )
+        cleanup_orphan_gate_spools_nofollow(
+            state_dir,
+            referenced_gate_spools=referenced_gate_spools,
+        )
+    except (OSError, WorkflowStoreError) as exc:
+        return BootResult(
+            mode="degraded_halt",
+            daemon_incarnation=None,
+            paused_run_ids=(),
+            error_code=f"ORPHAN_GATE_SPOOL_GC_FAILED:{exc}",
         )
 
     # ------------------------------------------------------------------
@@ -4985,8 +5435,9 @@ PRD N defines this typed interface without modifying `oc_controller.py`. The `oc
 
 > **Incarnation width contract note:** `daemon_incarnation` is a **64-hex (256-bit)** lowercase ASCII string (`^[0-9a-f]{64}$`), exceeding `prd_n1.md:547`'s 128-bit floor; the `oc_controller` Tier-A host adapter validates 64-hex rather than `oc_controller.py:261`'s 32-hex fixture regex.
 >
-> **`oc.dashboard@1` (PR #115) `workflow_resume_batch` Wire-Contract Alignment:**
-> - **Tier A approval kind:** On `oc.dashboard@1` (PR #115), `WorkflowResumeBatchCard` maps to Tier A approval kind **`workflow_resume_batch`** where **`daemon_incarnation == epoch`** (the exact 64-hex live daemon incarnation token bound to the transport session).
+> **[`oc.dashboard@1`](../m/ui-contract/WALKTHROUGH.md#13-commands-writes) `workflow_resume_batch` Wire-Contract Alignment:**
+> - **Tier A approval kind:** On [`oc.dashboard@1` §1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes) ([DP-12](../m/ui-contract/WALKTHROUGH.md#decisions-proposed-in-this-walkthrough)), `WorkflowResumeBatchCard` maps to Tier A approval kind **`workflow_resume_batch`** where **`daemon_incarnation == epoch`** (the exact 64-hex live daemon incarnation token bound to the transport session; native UDS authenticates via bidirectional hello proofs keyed by derived `K`, [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)).
+> - **Two-clock expiry & operation settling ([DP-47](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [DP-49/DP-50](../m/ui-contract/WALKTHROUGH.md#operation-record)):** Per merged `oc.dashboard@1` DP-47, Tier A `Payload` carries a covered wall-clock `expires_at_ms` and the controller enforces `min(expires_at_ms, CLOCK_BOOTTIME tick_deadline)` from one `(ticks, ms)` clock read. In-flight `command.approval.decide` calls execute through `dashboard_ops` outside the daemon decision mutex; session retirement immediately marks the session `retired` and settles in-flight decisions via controller-locked `receipt_for` + tombstones before reporting `quiesced` ([§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)).
 > - **Hard 16-run cap & recovery non-deadlock:** `build_resume_batch_card()` enforces the host's maximum of **16 active runs** (`MAX_BATCH_CARD_ACTIVE_RUNS = 16`), matching Flow A Phase 1's admission cap (`MAX_ACTIVE_WORKFLOW_RUNS = 16`). If the candidate active/paused run set exceeds `16`, the host **refuses full-batch card creation** (fail-closed) rather than silently truncating or paginating a Tier A batch card. If a database ever contains `> 16` pre-seeded or migrated paused runs, operators can reduce the active set via `stop_paused_run()` — or render a bounded subset card via `build_resume_batch_card(..., include_run_ids=<subset of <= 16>)` — so restart recovery never deadlocks.
 > - **Closed view & separated exclusions:** Every run in `eligible_entries` renders `run_id`, `workflow_id`, `spec_digest`, `workflow_plan_digest`, `owner_role` (`started_by_role`), `autonomy`, `remaining_limits` (`remaining_limits_json`), and fresh `grant_generation` (`reserved_grant_generation`). Runs held apart (`excluded_runs_with_reasons`: changed digests, unsettled effects / `needs_reconcile`, `operator_paused`, etc.) are displayed separately and cannot be bulk-resumed.
 > - **Canonical `oc.dashboard@1` error mapping:**
