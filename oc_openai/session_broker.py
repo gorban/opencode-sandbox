@@ -1,6 +1,6 @@
 """Host-side interactive ChatGPT Responses broker and foreground pod supervisor."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl

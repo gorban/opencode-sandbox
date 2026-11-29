@@ -85,6 +85,13 @@ class ProviderContractsTests(unittest.TestCase):
         self.assertEqual(params["display_label"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertIsNone(params["display_label"].default)
 
+    def test_session_broker_annotations_evaluate_eagerly_for_python_312(self):
+        from oc_openai import session_broker
+
+        annotations = inspect.get_annotations(session_broker._relay_create_name, eval_str=True)
+        self.assertIn("args", annotations)
+        self.assertIs(annotations["return"], str)
+
 
 if __name__ == "__main__":
     unittest.main()
