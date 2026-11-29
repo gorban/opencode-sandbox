@@ -55,6 +55,7 @@ from oc_workflow.ports import (
     OBSERVE_ONLY_ALLOWED_EFFECTS,
     OperatorSession,
     Principal,
+    ResumedGrantSpec,
     Role,
     WorkflowLeasePort,
     WorkflowResumeBatchCard,
@@ -72,16 +73,30 @@ from oc_workflow.store import (
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
     ensure_supervisor_meta_in_tx,
-    supersede_gate_in_tx,
+    revoke_run_in_tx,
+    verify_audit_chain,
     verify_sqlite_schema_hygiene,
+    verify_workflow_event_chain,
 )
+
+_REASON_LEASE_RECONFIRM = "lease_reconfirm_required"
+_REASON_NEEDS_RECONCILE = "needs_reconcile"
+_REASON_DIGEST_MISMATCH = "digest_mismatch"
+_REASON_OPERATOR_PAUSED = "operator_paused"
+_AUTONOMY_OBSERVE_ONLY = "observe_only"
+_MODE_DEGRADED_HALT = "degraded_halt"
+_SYSTEM_ACTOR = "system:workflow_engine"
+_COL_LEASE_CAPS_JSON = "lease_caps_json"
+_KEY_MAX_SPEND_MICROUSD = "max_spend_microusd"
+_SQL_DELETE_LANE_LEASES = "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?"
+_SQL_SELECT_RUN_BY_ID = "SELECT * FROM workflow_runs WHERE run_id = ?"
 
 PAUSE_REASONS: frozenset[str] = frozenset(
     {
-        "lease_reconfirm_required",
-        "needs_reconcile",
-        "digest_mismatch",
-        "operator_paused",
+        _REASON_LEASE_RECONFIRM,
+        _REASON_NEEDS_RECONCILE,
+        _REASON_DIGEST_MISMATCH,
+        _REASON_OPERATOR_PAUSED,
     }
 )
 
@@ -183,7 +198,7 @@ class _BootTxSummary:
     supervisor_epoch: int
     boot_now_us: int
     failed_staging_run_ids: list[str]
-    auto_resumed_rows: list[tuple[sqlite3.Row, int]]
+    auto_resumed_rows: list[tuple[Mapping[str, Any], int]]
     paused_run_ids: list[str]
     revoked_run_ids: list[str]
     fenced_step_keys: list[tuple[str, str]]
@@ -199,7 +214,7 @@ def _is_zero_usd(value: Any) -> bool:
     """Strict zero check for legacy float/int USD cap fields."""
     if type(value) is int:
         return value == 0
-    return type(value) is float and math.isfinite(value) and value == 0.0
+    return type(value) is float and math.isfinite(value) and not value
 
 
 def _parse_json_object(raw_json: str, label: str) -> dict[str, Any]:
@@ -248,13 +263,13 @@ _NESTED_CAP_MAP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "decisions_caps",
         (
-            ("max_spend_microusd", "max_decisions_spend_microusd"),
+            (_KEY_MAX_SPEND_MICROUSD, "max_decisions_spend_microusd"),
             ("max_calls_per_hour", "max_decisions_calls_per_hour"),
         ),
     ),
     (
         "blind_check_caps",
-        (("max_spend_microusd", "max_blind_check_spend_microusd"),),
+        ((_KEY_MAX_SPEND_MICROUSD, "max_blind_check_spend_microusd"),),
     ),
     (
         "nudge_caps",
@@ -288,7 +303,7 @@ def _normalize_caps_dict(caps: Mapping[str, Any]) -> dict[str, Any]:
 
 def compute_remaining_limits_json(lease_caps_json: str, cumulative_usage_json: str) -> str:
     """Compute canonical remaining limits JSON from lease caps minus cumulative usage."""
-    raw_caps = _parse_json_object(lease_caps_json, "lease_caps_json")
+    raw_caps = _parse_json_object(lease_caps_json, _COL_LEASE_CAPS_JSON)
     caps = _normalize_caps_dict(raw_caps)
     usage = _parse_json_object(cumulative_usage_json, "cumulative_usage_json")
     remaining: dict[str, Any] = {}
@@ -347,7 +362,9 @@ def _has_uncertain_steps_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
     return row is not None
 
 
-def _verify_run_snapshot_in_tx(conn: sqlite3.Connection, run: sqlite3.Row) -> dict[str, Any] | None:
+def _verify_run_snapshot_in_tx(
+    conn: sqlite3.Connection, run: Mapping[str, Any]
+) -> dict[str, Any] | None:
     """Verify workflow_spec_snapshots integrity and full run-row parity."""
     plan_digest = str(run["workflow_plan_digest"])
     snap = conn.execute(
@@ -410,8 +427,8 @@ def _nested_subdict_is_zero(sub: object, required_key: str) -> bool:
 
 def _nested_lease_caps_are_zero_dollar(caps: Mapping[str, Any]) -> bool:
     if not (
-        _nested_subdict_is_zero(caps.get("decisions_caps"), "max_spend_microusd")
-        and _nested_subdict_is_zero(caps.get("blind_check_caps"), "max_spend_microusd")
+        _nested_subdict_is_zero(caps.get("decisions_caps"), _KEY_MAX_SPEND_MICROUSD)
+        and _nested_subdict_is_zero(caps.get("blind_check_caps"), _KEY_MAX_SPEND_MICROUSD)
         and _nested_subdict_is_zero(caps.get("nudge_caps"), "max_total")
     ):
         return False
@@ -433,11 +450,11 @@ def _lease_caps_are_zero_dollar(caps: Mapping[str, Any]) -> bool:
 
 def _satisfies_zero_dollar_observe_only_in_tx(
     conn: sqlite3.Connection,
-    run: sqlite3.Row,
+    run: Mapping[str, Any],
     lock_dict: Mapping[str, Any],
 ) -> bool:
     """Strict Wave 1 $0 observe_only auto-resume predicate."""
-    if str(run["autonomy"]) != "observe_only" or int(run["is_exclusive"]) != 0:
+    if str(run["autonomy"]) != _AUTONOMY_OBSERVE_ONLY or int(run["is_exclusive"]) != 0:
         return False
     if _has_exclusive_lane_lease_in_tx(conn, str(run["run_id"])):
         return False
@@ -447,8 +464,8 @@ def _satisfies_zero_dollar_observe_only_in_tx(
     if not isinstance(plan_body, Mapping):
         return False
     if (
-        lock_dict.get("autonomy") != "observe_only"
-        or plan_body.get("autonomy") != "observe_only"
+        lock_dict.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
+        or plan_body.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
         or lock_dict.get("excerpt_disclosure") != "none"
         or plan_body.get("excerpt_disclosure") != "none"
     ):
@@ -459,7 +476,7 @@ def _satisfies_zero_dollar_observe_only_in_tx(
     if not set(raw_effects).issubset(OBSERVE_ONLY_ALLOWED_EFFECTS):
         return False
     try:
-        caps = _parse_json_object(str(run["lease_caps_json"]), "lease_caps_json")
+        caps = _parse_json_object(str(run[_COL_LEASE_CAPS_JSON]), _COL_LEASE_CAPS_JSON)
     except WorkflowStoreError:
         return False
     plan_limits = plan_body.get("limits")
@@ -535,7 +552,7 @@ def _restore_open_awakeables_in_tx(
 
 def _pause_run_in_tx(
     conn: sqlite3.Connection,
-    run: sqlite3.Row,
+    run: Mapping[str, Any],
     *,
     add_reasons: set[str],
     now_us: int,
@@ -573,10 +590,7 @@ def _pause_run_in_tx(
         (effective_paused_at_us, run_id),
     )
     if release_exclusive_leases:
-        conn.execute(
-            "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
-            (run_id,),
-        )
+        conn.execute(_SQL_DELETE_LANE_LEASES, (run_id,))
     _suspend_and_coalesce_timers_in_tx(
         conn, run_id=run_id, now_us=now_us, wake_grace_us=wake_grace_us
     )
@@ -596,96 +610,27 @@ def _pause_run_in_tx(
 
 def _revoke_run_in_tx(
     conn: sqlite3.Connection,
-    run: sqlite3.Row,
+    run: Mapping[str, Any],
     *,
     lease_port: WorkflowLeasePort,
     reason: str,
     now_us: int,
-    actor: str = "system:workflow_engine",
+    actor: str = _SYSTEM_ACTOR,
 ) -> list[str]:
-    """Commit deterministic revocation preserving uncertain_needs_reconcile steps."""
-    run_id = str(run["run_id"])
-    conn.execute(
-        """
-        UPDATE workflow_runs
-           SET status = 'revoked',
-               pause_reasons_json = '[]',
-               paused_at_us = NULL,
-               state_version = state_version + 1,
-               updated_at_us = ?
-         WHERE run_id = ?
-        """,
-        (now_us, run_id),
-    )
-    conn.execute(
-        """
-        UPDATE workflow_lane_state
-           SET status = 'revoked',
-               awaiting_awakeable_ref = NULL,
-               updated_at_us = ?
-         WHERE run_id = ?
-        """,
-        (now_us, run_id),
-    )
-    conn.execute(
-        """
-        UPDATE workflow_steps
-           SET status = 'cancelled',
-               failure_reason = ?,
-               updated_at_us = ?
-         WHERE run_id = ?
-           AND status IN ('pending', 'awaiting_gate')
-        """,
-        (reason, now_us, run_id),
-    )
-    affected_items = supersede_gate_in_tx(
+    """Delegate deterministic revocation to shared store.revoke_run_in_tx."""
+    return revoke_run_in_tx(
         conn,
-        run_id=run_id,
-        new_status="superseded",
+        run_id=str(run["run_id"]),
+        actor_id=actor,
         reason=reason,
         now_us=now_us,
+        lease_port=lease_port,
     )
-    conn.execute(
-        """
-        UPDATE workflow_timers
-           SET status = 'cancelled',
-               suspended_at_us = NULL
-         WHERE run_id = ?
-           AND status IN ('pending', 'suspended')
-        """,
-        (run_id,),
-    )
-    lease_port.release_run_lease_in_tx(
-        conn,
-        run_id=run_id,
-        grant_generation=int(run["grant_generation"]),
-        reason=reason,
-        now_us=now_us,
-    )
-    conn.execute("DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,))
-    conn.execute("DELETE FROM workflow_observer_subscriptions WHERE run_id = ?", (run_id,))
-    append_workflow_event_in_tx(
-        conn,
-        run_id=run_id,
-        event_type="run_revoked",
-        payload={"reason": reason, "actor": actor},
-        now_us=now_us,
-    )
-    append_audit_log_in_tx(
-        conn,
-        actor=actor,
-        action="run_revoked",
-        target=run_id,
-        outcome="revoked",
-        detail={"run_id": run_id, "reason": reason},
-        now_us=now_us,
-    )
-    return affected_items
 
 
 def _fail_incomplete_staging_run_in_tx(
     conn: sqlite3.Connection,
-    run: sqlite3.Row,
+    run: Mapping[str, Any],
     *,
     lease_port: WorkflowLeasePort,
     reason: str,
@@ -713,7 +658,7 @@ def _fail_incomplete_staging_run_in_tx(
         reason=reason,
         now_us=now_us,
     )
-    conn.execute("DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,))
+    conn.execute(_SQL_DELETE_LANE_LEASES, (run_id,))
     conn.execute("DELETE FROM workflow_observer_subscriptions WHERE run_id = ?", (run_id,))
     conn.execute(
         """
@@ -734,7 +679,7 @@ def _fail_incomplete_staging_run_in_tx(
     )
     append_audit_log_in_tx(
         conn,
-        actor="system:workflow_engine",
+        actor=_SYSTEM_ACTOR,
         action="workflow.staging_failed",
         target=run_id,
         outcome="failed",
@@ -775,7 +720,7 @@ def _fence_leased_steps_in_tx(
 
 def _mark_step_uncertain_in_tx(
     conn: sqlite3.Connection,
-    step: sqlite3.Row,
+    step: Mapping[str, Any],
     *,
     boot_now_us: int,
 ) -> None:
@@ -816,7 +761,7 @@ def _mark_step_uncertain_in_tx(
 
 def _requeue_pure_step_in_tx(
     conn: sqlite3.Connection,
-    step: sqlite3.Row,
+    step: Mapping[str, Any],
     *,
     boot_now_us: int,
 ) -> None:
@@ -859,7 +804,7 @@ def _requeue_pure_step_in_tx(
 
 def _fail_step_terminal_in_tx(
     conn: sqlite3.Connection,
-    step: sqlite3.Row,
+    step: Mapping[str, Any],
     *,
     boot_now_us: int,
 ) -> None:
@@ -898,9 +843,56 @@ def _fail_step_terminal_in_tx(
         )
 
 
+def _extract_resumed_cap_jsons(
+    raw_caps: Mapping[str, Any],
+    flat_caps: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    """Extract canonical nudge, decisions, and blind-check cap JSON strings from lease_caps_json."""
+    raw_nudge = raw_caps.get("nudge_caps")
+    if isinstance(raw_nudge, Mapping):
+        nudge_caps_json = canonical_json_str(dict(raw_nudge))
+    else:
+        nudge_dict: dict[str, Any] = {
+            "max_total": _strict_nonneg_int(flat_caps, "max_total_nudges_per_run")
+        }
+        if "max_nudges_per_target_per_hour" in flat_caps:
+            nudge_dict["max_per_target_per_hour"] = _strict_nonneg_int(
+                flat_caps, "max_nudges_per_target_per_hour"
+            )
+        nudge_caps_json = canonical_json_str(nudge_dict)
+
+    raw_decisions = raw_caps.get("decisions_caps")
+    if isinstance(raw_decisions, Mapping):
+        decisions_caps_json = canonical_json_str(dict(raw_decisions))
+    else:
+        decisions_dict: dict[str, Any] = {
+            _KEY_MAX_SPEND_MICROUSD: _strict_nonneg_int(
+                flat_caps, "max_decisions_spend_microusd"
+            )
+        }
+        if "max_decisions_calls_per_hour" in flat_caps:
+            decisions_dict["max_calls_per_hour"] = _strict_nonneg_int(
+                flat_caps, "max_decisions_calls_per_hour"
+            )
+        decisions_caps_json = canonical_json_str(decisions_dict)
+
+    raw_blind = raw_caps.get("blind_check_caps")
+    if isinstance(raw_blind, Mapping):
+        blind_check_caps_json = canonical_json_str(dict(raw_blind))
+    else:
+        blind_check_caps_json = canonical_json_str(
+            {
+                _KEY_MAX_SPEND_MICROUSD: _strict_nonneg_int(
+                    flat_caps, "max_blind_check_spend_microusd"
+                )
+            }
+        )
+    return nudge_caps_json, decisions_caps_json, blind_check_caps_json
+
+
 def _record_grant_if_supported(
     lease_port: WorkflowLeasePort,
-    run: sqlite3.Row,
+    run: Mapping[str, Any],
     *,
     grant_generation: int,
     issued_at_us: int,
@@ -913,40 +905,48 @@ def _record_grant_if_supported(
     scope_dict = _parse_json_object(
         str(run["effective_target_scope_json"]), "effective_target_scope_json"
     )
-    caps_dict = _normalize_caps_dict(
-        _parse_json_object(str(run["lease_caps_json"]), "lease_caps_json")
-    )
+    raw_caps = _parse_json_object(str(run[_COL_LEASE_CAPS_JSON]), _COL_LEASE_CAPS_JSON)
+    caps_dict = _normalize_caps_dict(raw_caps)
     selector = str(scope_dict.get("target_selector", "launched_targets"))
     bound_raw = scope_dict.get("bound_targets", [])
     bound = tuple(str(x) for x in bound_raw) if isinstance(bound_raw, list) else ()
+    raw_allow_remote = scope_dict.get("allow_remote_workers", False)
+    allow_remote = raw_allow_remote if type(raw_allow_remote) is bool else False
     scope = EffectiveTargetScope(
         target_selector="bound_targets" if selector == "bound_targets" else "launched_targets",
         bound_targets=bound,
-        allow_remote_workers=False,
+        allow_remote_workers=allow_remote,
     )
     lane_caps = LaneCaps(
         max_turns=_strict_nonneg_int(caps_dict, "max_turns"),
         max_review_rounds=_strict_nonneg_int(caps_dict, "max_review_rounds"),
         max_spawns=_strict_nonneg_int(caps_dict, "max_spawns"),
     )
-    recorder(
+    nudge_caps_json, decisions_caps_json, blind_check_caps_json = _extract_resumed_cap_jsons(
+        raw_caps, caps_dict
+    )
+    spec = ResumedGrantSpec(
         run_id=str(run["run_id"]),
         workflow_id=str(run["workflow_id"]),
         spec_digest=str(run["spec_digest"]),
         workflow_plan_digest=str(run["workflow_plan_digest"]),
         semantics_version=str(run["semantics_version"]),
-        route_kind=str(run["route_kind"]),
+        route_kind=str(run["route_kind"]),  # type: ignore[arg-type]
         instance_name=str(run["instance_name"]),
         run_parameters_digest=str(run["run_parameters_digest"]),
         grant_generation=grant_generation,
         owner_principal=str(run["owner_principal"]),
-        owner_role=str(run["owner_role"]),
-        autonomy=str(run["autonomy"]),
+        owner_role=str(run["owner_role"]),  # type: ignore[arg-type]
+        autonomy=str(run["autonomy"]),  # type: ignore[arg-type]
         effective_target_scope=scope,
         lane_caps=lane_caps,
         issued_at_us=issued_at_us,
         expires_at_us=expires_at_us,
+        nudge_caps_json=nudge_caps_json,
+        decisions_caps_json=decisions_caps_json,
+        blind_check_caps_json=blind_check_caps_json,
     )
+    recorder(spec)
 
 
 def _verify_optional_digest_pin(
@@ -978,6 +978,11 @@ def verify_callback_fence_in_tx(
     expected_plan_digest: str | None = None,
 ) -> CallbackFenceOutcome:
     """Enforce epoch, grant_generation, digest, and post-lock lease expiry inside BEGIN IMMEDIATE."""
+    if not conn.in_transaction:
+        raise WorkflowStoreError(
+            "TRANSACTION_REQUIRED",
+            "verify_callback_fence_in_tx must be called inside an active SQLite transaction",
+        )
     require_strict_int(lease_epoch, label="lease_epoch", min_value=0)
     require_strict_int(grant_generation, label="grant_generation", min_value=0)
     require_strict_int(current_epoch, label="current_epoch", min_value=1)
@@ -994,7 +999,7 @@ def verify_callback_fence_in_tx(
             ERR_STALE_SUPERVISOR_EPOCH,
             f"supervisor_meta.current_epoch {meta['current_epoch']} != {current_epoch}",
         )
-    run = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+    run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
     if run is None or str(run["status"]) != "running":
         raise WorkflowStaleError(
             ERR_STALE_GRANT_GENERATION_OR_LEASE,
@@ -1077,13 +1082,29 @@ class WorkflowRestartController:
             or not self.boot_barrier_completed
         )
 
-    def _is_boot_gate_blocked(self, *, dirty_shutdown: bool = False) -> bool:
-        return (
+    def _persisted_dirty_shutdown_flag(self) -> bool:
+        with self.store.read_conn() as conn:
+            row = conn.execute(
+                "SELECT dirty_shutdown FROM supervisor_meta WHERE id = 1"
+            ).fetchone()
+        return row is not None and int(row["dirty_shutdown"]) == 1
+
+    def _is_boot_gate_blocked(
+        self,
+        *,
+        dirty_shutdown: bool = False,
+        check_persisted_dirty_shutdown: bool = True,
+    ) -> bool:
+        if (
             bool(self.degraded_port and self.degraded_port.hub_is_degraded)
             or degraded_marker_present_or_unsafe(self.store.state_dir, ".coord_degraded")
             or degraded_marker_present_or_unsafe(self.store.state_dir, ".coord_session_active")
             or bool(dirty_shutdown)
-        )
+        ):
+            return True
+        if check_persisted_dirty_shutdown:
+            return self._persisted_dirty_shutdown_flag()
+        return False
 
     def _require_not_degraded(self) -> None:
         if self.is_store_degraded():
@@ -1097,11 +1118,13 @@ class WorkflowRestartController:
         self.boot_barrier_completed = False
         self._live_cards.clear()
         self._card_cache_index.clear()
-        if self._is_boot_gate_blocked(dirty_shutdown=dirty_shutdown):
-            self.boot_mode = "degraded_halt"
+        if self._is_boot_gate_blocked(
+            dirty_shutdown=dirty_shutdown, check_persisted_dirty_shutdown=True
+        ):
+            self.boot_mode = _MODE_DEGRADED_HALT
             self.daemon_incarnation = None
             return BootResult(
-                mode="degraded_halt",
+                mode=_MODE_DEGRADED_HALT,
                 daemon_incarnation=None,
                 supervisor_epoch=self.supervisor_epoch,
             )
@@ -1109,7 +1132,9 @@ class WorkflowRestartController:
 
     def complete_post_recovery_boot(self) -> BootResult:
         """Complete Boot Steps 2-6 strictly after degraded & unclean markers are cleared."""
-        if self._is_boot_gate_blocked(dirty_shutdown=False):
+        if self._is_boot_gate_blocked(
+            dirty_shutdown=False, check_persisted_dirty_shutdown=False
+        ):
             raise WorkflowDegradedError(
                 ERR_DEGRADED_HALT_RECOVERY_REQUIRED,
                 "Degraded or unclean session marker still present; recovery incomplete",
@@ -1167,6 +1192,17 @@ class WorkflowRestartController:
             boot_now_us = self.clock.wall_us()
             verify_sqlite_schema_hygiene(conn)
             ensure_supervisor_meta_in_tx(conn, now_us=boot_now_us)
+            try:
+                verify_audit_chain(conn)
+                verify_workflow_event_chain(conn)
+            except WorkflowStoreError as exc:
+                self.boot_barrier_completed = False
+                self.boot_mode = _MODE_DEGRADED_HALT
+                self.daemon_incarnation = None
+                raise WorkflowDegradedError(
+                    ERR_DEGRADED_HALT_RECOVERY_REQUIRED,
+                    f"Journal or audit chain verification failed at boot: {exc}",
+                ) from exc
             epoch_row = conn.execute(
                 """
                 UPDATE supervisor_meta
@@ -1196,7 +1232,7 @@ class WorkflowRestartController:
             staging_targets = self._compute_staging_refcounts_in_tx(conn, failed_digests)
             append_audit_log_in_tx(
                 conn,
-                actor="system:workflow_engine",
+                actor=_SYSTEM_ACTOR,
                 action="daemon_boot_option_a",
                 target=f"epoch:{new_epoch}",
                 outcome="ok",
@@ -1258,7 +1294,7 @@ class WorkflowRestartController:
         *,
         uncertain_run_ids: set[str],
         boot_now_us: int,
-    ) -> tuple[list[tuple[sqlite3.Row, int]], list[str], list[str]]:
+    ) -> tuple[list[tuple[Mapping[str, Any], int]], list[str], list[str]]:
         rows = conn.execute(
             """
             SELECT *
@@ -1267,7 +1303,7 @@ class WorkflowRestartController:
              ORDER BY run_id ASC
             """
         ).fetchall()
-        auto_resumed: list[tuple[sqlite3.Row, int]] = []
+        auto_resumed: list[tuple[Mapping[str, Any], int]] = []
         paused_ids: list[str] = []
         revoked_ids: list[str] = []
         for run in rows:
@@ -1290,7 +1326,7 @@ class WorkflowRestartController:
     def _handle_single_boot_run_in_tx(
         self,
         conn: sqlite3.Connection,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         *,
         uncertain_run_ids: set[str],
         boot_now_us: int,
@@ -1316,35 +1352,37 @@ class WorkflowRestartController:
             return "revoked", 0
 
         needs_reconcile = run_id in uncertain_run_ids or _has_uncertain_steps_in_tx(conn, run_id)
-        boot_add = {"needs_reconcile"} if needs_reconcile else set()
+        boot_add = {_REASON_NEEDS_RECONCILE} if needs_reconcile else set()
         lock_dict = _verify_run_snapshot_in_tx(conn, run)
         if lock_dict is None:
             _pause_run_in_tx(
                 conn,
                 run,
-                add_reasons=boot_add | {"digest_mismatch"},
+                add_reasons=boot_add | {_REASON_DIGEST_MISMATCH},
                 now_us=boot_now_us,
                 wake_grace_us=self.wake_grace_us,
                 release_exclusive_leases=True,
             )
             return "paused", 0
 
-        if str(run["autonomy"]) == "observe_only" and _has_exclusive_lane_lease_in_tx(conn, run_id):
+        if str(run["autonomy"]) == _AUTONOMY_OBSERVE_ONLY and _has_exclusive_lane_lease_in_tx(
+            conn, run_id
+        ):
             _pause_run_in_tx(
                 conn,
                 run,
-                add_reasons=boot_add | {"digest_mismatch"},
+                add_reasons=boot_add | {_REASON_DIGEST_MISMATCH},
                 now_us=boot_now_us,
                 wake_grace_us=self.wake_grace_us,
                 release_exclusive_leases=True,
             )
             append_audit_log_in_tx(
                 conn,
-                actor="system:workflow_engine",
+                actor=_SYSTEM_ACTOR,
                 action="observe_only_exclusive_lease_violation",
                 target=run_id,
                 outcome="paused",
-                detail={"run_id": run_id, "pause_reason": "digest_mismatch"},
+                detail={"run_id": run_id, "pause_reason": _REASON_DIGEST_MISMATCH},
                 now_us=boot_now_us,
             )
             return "paused", 0
@@ -1360,7 +1398,7 @@ class WorkflowRestartController:
     def _decide_auto_resume_or_pause_in_tx(
         self,
         conn: sqlite3.Connection,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         *,
         lock_dict: Mapping[str, Any],
         boot_add: set[str],
@@ -1369,7 +1407,11 @@ class WorkflowRestartController:
         run_id = str(run["run_id"])
         existing_reasons = _parse_pause_reasons(str(run["pause_reasons_json"])) | boot_add
         is_zero_dollar = _satisfies_zero_dollar_observe_only_in_tx(conn, run, lock_dict)
-        blocking = existing_reasons & {"needs_reconcile", "digest_mismatch", "operator_paused"}
+        blocking = existing_reasons & {
+            _REASON_NEEDS_RECONCILE,
+            _REASON_DIGEST_MISMATCH,
+            _REASON_OPERATOR_PAUSED,
+        }
         if is_zero_dollar and not blocking:
             fresh_gen = allocate_generations_in_tx(conn, count=1)[0]
             conn.execute(
@@ -1400,8 +1442,8 @@ class WorkflowRestartController:
 
         add_reasons = (
             set(boot_add)
-            if (is_zero_dollar and "operator_paused" in existing_reasons)
-            else (boot_add | {"lease_reconfirm_required"})
+            if (is_zero_dollar and _REASON_OPERATOR_PAUSED in existing_reasons)
+            else (boot_add | {_REASON_LEASE_RECONFIRM})
         )
         _pause_run_in_tx(
             conn,
@@ -1468,13 +1510,13 @@ class WorkflowRestartController:
         with self.store.write_tx() as conn:
             self._require_not_degraded()
             now_us = self.clock.wall_us()
-            run = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             if run is None or str(run["status"]) not in ("running", "paused"):
                 raise WorkflowPolicyError("RUN_NOT_PAUSABLE", f"Run {run_id!r} cannot be paused")
             reasons = _pause_run_in_tx(
                 conn,
                 run,
-                add_reasons={"operator_paused"},
+                add_reasons={_REASON_OPERATOR_PAUSED},
                 now_us=now_us,
                 wake_grace_us=self.wake_grace_us,
             )
@@ -1503,7 +1545,7 @@ class WorkflowRestartController:
         with self.store.write_tx() as conn:
             self._require_not_degraded()
             now_us = self.clock.wall_us()
-            run = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+            run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             if run is None or str(run["status"]) != "paused":
                 raise WorkflowPolicyError("RUN_NOT_PAUSED", f"Run {run_id!r} is not paused")
             return _revoke_run_in_tx(
@@ -1618,15 +1660,15 @@ class WorkflowRestartController:
     def _build_eligible_entry_tuple_in_tx(
         self,
         conn: sqlite3.Connection,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         *,
         mint_now_us: int,
         fresh_lease_ttl_us: int | None,
-    ) -> tuple[sqlite3.Row, str, str, int]:
+    ) -> tuple[Mapping[str, Any], str, str, int]:
         run_id = str(run["run_id"])
         head_hash = _read_run_latest_event_hash_in_tx(conn, run_id)
         rem_json = compute_remaining_limits_json(
-            str(run["lease_caps_json"]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
         )
         fresh_exp = (
             mint_now_us + fresh_lease_ttl_us
@@ -1647,11 +1689,11 @@ class WorkflowRestartController:
         mint_now_us: int,
         normalized_include: tuple[str, ...] | None,
         fresh_lease_ttl_us: int | None,
-    ) -> tuple[list[tuple[sqlite3.Row, str, str, int]], tuple[ExcludedPausedRun, ...]]:
+    ) -> tuple[list[tuple[Mapping[str, Any], str, str, int]], tuple[ExcludedPausedRun, ...]]:
         rows = conn.execute(
             "SELECT * FROM workflow_runs WHERE status = 'paused' ORDER BY run_id ASC"
         ).fetchall()
-        eligible: list[tuple[sqlite3.Row, str, str, int]] = []
+        eligible: list[tuple[Mapping[str, Any], str, str, int]] = []
         excluded: list[ExcludedPausedRun] = []
         include_set = set(normalized_include) if normalized_include is not None else None
         for run in rows:
@@ -1685,7 +1727,7 @@ class WorkflowRestartController:
     def _verify_include_subset_resolved(
         self,
         include_set: set[str] | None,
-        eligible: list[tuple[sqlite3.Row, str, str, int]],
+        eligible: list[tuple[Mapping[str, Any], str, str, int]],
     ) -> None:
         if include_set is None:
             return
@@ -1700,7 +1742,7 @@ class WorkflowRestartController:
     def _paused_run_exclusion_reasons_in_tx(
         self,
         conn: sqlite3.Connection,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         *,
         mint_now_us: int,
     ) -> tuple[str, ...]:
@@ -1709,18 +1751,17 @@ class WorkflowRestartController:
         if int(run["lease_expires_at_us"]) <= mint_now_us:
             excl.add("lease_expired")
         if _verify_run_snapshot_in_tx(conn, run) is None:
-            excl.add("digest_mismatch")
+            excl.add(_REASON_DIGEST_MISMATCH)
         if _has_uncertain_steps_in_tx(conn, str(run["run_id"])):
-            excl.add("needs_reconcile")
-        for reason in reasons - {"lease_reconfirm_required"}:
-            excl.add(reason)
-        if "lease_reconfirm_required" not in reasons and not excl:
+            excl.add(_REASON_NEEDS_RECONCILE)
+        excl.update(reasons - {_REASON_LEASE_RECONFIRM})
+        if _REASON_LEASE_RECONFIRM not in reasons and not excl:
             excl.add("not_reconfirm_paused")
         return tuple(sorted(excl))
 
     def _compute_card_fingerprint(
         self,
-        eligible_specs: Sequence[tuple[sqlite3.Row, str, str, int]],
+        eligible_specs: Sequence[tuple[Mapping[str, Any], str, str, int]],
         excluded: tuple[ExcludedPausedRun, ...],
         fresh_lease_ttl_us: int | None,
     ) -> str:
@@ -1775,7 +1816,7 @@ class WorkflowRestartController:
         conn: sqlite3.Connection,
         *,
         operator_session: OperatorSession,
-        eligible_specs: Sequence[tuple[sqlite3.Row, str, str, int]],
+        eligible_specs: Sequence[tuple[Mapping[str, Any], str, str, int]],
         excluded: tuple[ExcludedPausedRun, ...],
         mint_now_us: int,
     ) -> WorkflowResumeBatchCard:
@@ -1860,7 +1901,7 @@ class WorkflowRestartController:
         )
         card = rec.card
         expired_run_ids: list[str] = []
-        resumed_rows: list[tuple[sqlite3.Row, WorkflowResumeBatchEntry]] = []
+        resumed_rows: list[tuple[Mapping[str, Any], WorkflowResumeBatchEntry]] = []
         receipts: list[ResumedRunReceipt] = []
         decision_now_us = 0
 
@@ -2023,7 +2064,7 @@ class WorkflowRestartController:
         card: WorkflowResumeBatchCard,
         operator_session: OperatorSession,
         decision_now_us: int,
-    ) -> tuple[list[ResumedRunReceipt], list[tuple[sqlite3.Row, WorkflowResumeBatchEntry]]]:
+    ) -> tuple[list[ResumedRunReceipt], list[tuple[Mapping[str, Any], WorkflowResumeBatchEntry]]]:
         seq_row = conn.execute(
             "SELECT next_generation FROM workflow_generation_seq WHERE id = 1"
         ).fetchone()
@@ -2031,7 +2072,7 @@ class WorkflowRestartController:
             raise WorkflowStoreError("GENERATION_SEQ_MISSING", "workflow_generation_seq missing")
         seq_high_water = int(seq_row["next_generation"])
         receipts: list[ResumedRunReceipt] = []
-        resumed_rows: list[tuple[sqlite3.Row, WorkflowResumeBatchEntry]] = []
+        resumed_rows: list[tuple[Mapping[str, Any], WorkflowResumeBatchEntry]] = []
 
         for entry in card.eligible_entries:
             run = self._validate_batch_entry_in_tx(
@@ -2080,17 +2121,15 @@ class WorkflowRestartController:
         entry: WorkflowResumeBatchEntry,
         seq_high_water: int,
         decision_now_us: int,
-    ) -> sqlite3.Row:
-        run = conn.execute(
-            "SELECT * FROM workflow_runs WHERE run_id = ?", (entry.run_id,)
-        ).fetchone()
+    ) -> Mapping[str, Any]:
+        run = conn.execute(_SQL_SELECT_RUN_BY_ID, (entry.run_id,)).fetchone()
         if run is None or str(run["status"]) != "paused":
             raise WorkflowStaleError(
                 ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
                 f"Run {entry.run_id!r} is no longer paused",
             )
         reasons = _parse_pause_reasons(str(run["pause_reasons_json"]))
-        if reasons != {"lease_reconfirm_required"} or _has_uncertain_steps_in_tx(
+        if reasons != {_REASON_LEASE_RECONFIRM} or _has_uncertain_steps_in_tx(
             conn, entry.run_id
         ):
             raise WorkflowStaleError(
@@ -2122,7 +2161,7 @@ class WorkflowRestartController:
                 f"Proposed lease already expired for {entry.run_id!r}",
             )
         expected_rem = compute_remaining_limits_json(
-            str(run["lease_caps_json"]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
         )
         if not hmac.compare_digest(expected_rem, entry.remaining_limits_json):
             raise WorkflowStaleError(
@@ -2213,9 +2252,7 @@ class WorkflowRestartController:
             self._require_not_degraded()
             revoke_now_us = self.clock.wall_us()
             for run_id in run_ids:
-                run = conn.execute(
-                    "SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)
-                ).fetchone()
+                run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
                 if (
                     run is not None
                     and str(run["status"]) == "paused"
@@ -2229,6 +2266,27 @@ class WorkflowRestartController:
                         now_us=revoke_now_us,
                     )
 
+    def _commit_lease_revocation(
+        self,
+        run_id: str,
+        *,
+        actor_id: str,
+        reason: str,
+    ) -> None:
+        with self.store.write_tx() as conn:
+            self._require_not_degraded()
+            revoke_now_us = self.clock.wall_us()
+            run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
+            if run is not None and str(run["status"]) == "paused":
+                _revoke_run_in_tx(
+                    conn,
+                    run,
+                    lease_port=self.lease_port,
+                    reason=reason,
+                    now_us=revoke_now_us,
+                    actor=actor_id,
+                )
+
     def workflow_resume(self, actor: Principal, *, run_id: str) -> WorkflowResumeOutcome:
         """Role-allowlisted fail-closed resume clearing only operator_paused for Role.OPERATOR."""
         if not isinstance(actor, Principal) or actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
@@ -2238,27 +2296,30 @@ class WorkflowRestartController:
         validate_opaque_id(run_id, label="run_id")
 
         expired = False
-        resumed_run_row: sqlite3.Row | None = None
         outcome: WorkflowResumeOutcome | None = None
+        record_grant_row: Mapping[str, Any] | None = None
         decision_now_us = 0
 
-        with self.store.write_tx() as conn:
-            self._require_not_degraded()
-            decision_now_us = self.clock.wall_us()
-            run = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
-            if run is None:
-                raise WorkflowSchemaError("UNKNOWN_RUN", f"Unknown run_id {run_id!r}")
-            reasons = self._check_workflow_resume_authority(actor, run)
-            if int(run["lease_expires_at_us"]) <= decision_now_us:
-                expired = True
-            else:
-                outcome, resumed_run_row = self._execute_operator_resume_in_tx(
-                    conn,
-                    actor=actor,
-                    run=run,
-                    reasons=reasons,
-                    decision_now_us=decision_now_us,
-                )
+        try:
+            with self.store.write_tx() as conn:
+                self._require_not_degraded()
+                decision_now_us = self.clock.wall_us()
+                run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
+                if run is None:
+                    raise WorkflowSchemaError("UNKNOWN_RUN", f"Unknown run_id {run_id!r}")
+                reasons = self._check_workflow_resume_authority(actor, run)
+                if int(run["lease_expires_at_us"]) <= decision_now_us:
+                    expired = True
+                else:
+                    outcome, record_grant_row = self._execute_operator_resume_in_tx(
+                        conn,
+                        actor=actor,
+                        run=run,
+                        reasons=reasons,
+                        decision_now_us=decision_now_us,
+                    )
+        except WorkflowLeaseError as exc:
+            self._handle_resume_lease_error(run_id, exc)
 
         if expired:
             self._commit_expired_revocations((run_id,), reason="lease_expired_before_resume")
@@ -2269,20 +2330,38 @@ class WorkflowRestartController:
 
         if outcome is None:
             raise WorkflowStoreError("RESUME_OUTCOME_MISSING", f"Resume failed for run {run_id!r}")
-        if resumed_run_row is not None:
+        if record_grant_row is not None:
             _record_grant_if_supported(
                 self.lease_port,
-                resumed_run_row,
+                record_grant_row,
                 grant_generation=outcome.grant_generation,
                 issued_at_us=decision_now_us,
-                expires_at_us=int(resumed_run_row["lease_expires_at_us"]),
+                expires_at_us=int(record_grant_row["lease_expires_at_us"]),
             )
         return outcome
+
+    def _handle_resume_lease_error(self, run_id: str, exc: WorkflowLeaseError) -> None:
+        if exc.code not in ("LEASE_REVOKED_OR_MISSING", "LEASE_EXPIRED"):
+            raise exc
+        self._commit_lease_revocation(
+            run_id,
+            actor_id="host:lease_revoked_or_expired",
+            reason=exc.code,
+        )
+        if exc.code == "LEASE_EXPIRED":
+            raise WorkflowLeaseError(
+                ERR_LEASE_EXPIRED_REVOKE_REQUIRED,
+                f"Lease expired for run {run_id!r}",
+            ) from exc
+        raise WorkflowLeaseError(
+            "LEASE_REVOKED_OR_MISSING",
+            f"Lease revoked or missing for run {run_id!r}",
+        ) from exc
 
     def _check_orchestrator_resume_authority(
         self,
         actor: Principal,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         reasons: set[str],
     ) -> None:
         if (
@@ -2290,16 +2369,16 @@ class WorkflowRestartController:
             or str(run["owner_principal"]) != actor.identifier
         ):
             raise WorkflowAuthError("FORBIDDEN_NOT_OWNER", "Orchestrator does not own this run")
-        if "digest_mismatch" in reasons:
+        if _REASON_DIGEST_MISMATCH in reasons:
             raise WorkflowPolicyError(ERR_SNAPSHOT_INTEGRITY_FAILED, "Run blocked by digest_mismatch")
-        if "needs_reconcile" in reasons:
+        if _REASON_NEEDS_RECONCILE in reasons:
             raise WorkflowPolicyError(ERR_RECONCILE_REQUIRED, "Run requires operator reconciliation")
-        if "lease_reconfirm_required" in reasons:
+        if _REASON_LEASE_RECONFIRM in reasons:
             raise WorkflowPolicyError(
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "Orchestrator cannot bypass Option A operator reconfirmation",
             )
-        if "operator_paused" in reasons:
+        if _REASON_OPERATOR_PAUSED in reasons:
             raise WorkflowAuthError(
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "Orchestrator cannot clear operator_paused",
@@ -2309,71 +2388,162 @@ class WorkflowRestartController:
     def _check_workflow_resume_authority(
         self,
         actor: Principal,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
     ) -> set[str]:
         reasons = _parse_pause_reasons(str(run["pause_reasons_json"]))
         if actor.role == Role.ORCHESTRATOR:
             self._check_orchestrator_resume_authority(actor, run, reasons)
-        if "digest_mismatch" in reasons:
+        if _REASON_DIGEST_MISMATCH in reasons:
             raise WorkflowPolicyError(ERR_SNAPSHOT_INTEGRITY_FAILED, "Run blocked by digest_mismatch")
-        if str(run["status"]) != "paused" or "operator_paused" not in reasons:
+        if str(run["status"]) != "paused" or _REASON_OPERATOR_PAUSED not in reasons:
             raise WorkflowPolicyError("RUN_NOT_OPERATOR_PAUSED", "Run is not operator_paused")
         return reasons
+
+    def _clear_operator_paused_partial_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        actor: Principal,
+        run: Mapping[str, Any],
+        remaining: list[str],
+        next_version: int,
+        decision_now_us: int,
+    ) -> WorkflowResumeOutcome:
+        run_id = str(run["run_id"])
+        conn.execute(
+            """
+            UPDATE workflow_runs
+               SET pause_reasons_json = ?,
+                   state_version = state_version + 1,
+                   updated_at_us = ?
+             WHERE run_id = ?
+            """,
+            (canonical_json_str(remaining), decision_now_us, run_id),
+        )
+        append_workflow_event_in_tx(
+            conn,
+            run_id=run_id,
+            event_type="pause_reason_cleared",
+            payload={
+                "cleared_reason": _REASON_OPERATOR_PAUSED,
+                "remaining_reasons": remaining,
+                "actor": actor.identifier,
+            },
+            now_us=decision_now_us,
+        )
+        append_audit_log_in_tx(
+            conn,
+            actor=actor.identifier,
+            action="pause_reason_cleared",
+            target=run_id,
+            outcome="paused",
+            detail={
+                "run_id": run_id,
+                "cleared_reason": _REASON_OPERATOR_PAUSED,
+                "remaining": remaining,
+            },
+            now_us=decision_now_us,
+        )
+        return WorkflowResumeOutcome(
+            run_id=run_id,
+            status="paused",
+            remaining_reasons=tuple(remaining),
+            grant_generation=int(run["grant_generation"]),
+            state_version=next_version,
+        )
+
+    def _verify_run_active_lease_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run: Mapping[str, Any],
+        grant_generation: int,
+        decision_now_us: int,
+    ) -> None:
+        self.lease_port.verify_active_lease(
+            conn,
+            run_id=str(run["run_id"]),
+            grant_generation=grant_generation,
+            expected_plan_digest=str(run["workflow_plan_digest"]),
+            expected_spec_digest=str(run["spec_digest"]),
+            expected_route_kind=str(run["route_kind"]),
+            expected_semantics_version=str(run["semantics_version"]),
+            expected_instance_name=str(run["instance_name"]),
+            expected_run_parameters_digest=str(run["run_parameters_digest"]),
+            now_us=decision_now_us,
+        )
+
+    def _resolve_resume_generation_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run: Mapping[str, Any],
+        is_zero_dollar: bool,
+        decision_now_us: int,
+    ) -> tuple[int, bool]:
+        current_gen = int(run["grant_generation"])
+        if not is_zero_dollar:
+            self._verify_run_active_lease_in_tx(
+                conn, run=run, grant_generation=current_gen, decision_now_us=decision_now_us
+            )
+            return current_gen, False
+
+        getter = getattr(self.lease_port, "get_grant", None)
+        if not callable(getter):
+            self._verify_run_active_lease_in_tx(
+                conn, run=run, grant_generation=current_gen, decision_now_us=decision_now_us
+            )
+            return current_gen, False
+
+        run_id = str(run["run_id"])
+        existing = getter(run_id)
+        if existing is not None:
+            if existing.revoked:
+                raise WorkflowLeaseError(
+                    "LEASE_REVOKED_OR_MISSING",
+                    f"Lease revoked for run {run_id!r}",
+                )
+            if existing.expires_at_us <= decision_now_us:
+                raise WorkflowLeaseError(
+                    "LEASE_EXPIRED",
+                    f"Lease expired for run {run_id!r}",
+                )
+            if (
+                self.daemon_incarnation is not None
+                and type(existing.daemon_incarnation) is str
+                and existing.daemon_incarnation.isascii()
+                and self.daemon_incarnation.isascii()
+                and hmac.compare_digest(existing.daemon_incarnation, self.daemon_incarnation)
+            ):
+                self._verify_run_active_lease_in_tx(
+                    conn, run=run, grant_generation=current_gen, decision_now_us=decision_now_us
+                )
+                return current_gen, False
+
+        fresh_gen = allocate_generations_in_tx(conn, count=1)[0]
+        return fresh_gen, True
 
     def _execute_operator_resume_in_tx(
         self,
         conn: sqlite3.Connection,
         *,
         actor: Principal,
-        run: sqlite3.Row,
+        run: Mapping[str, Any],
         reasons: set[str],
         decision_now_us: int,
-    ) -> tuple[WorkflowResumeOutcome, sqlite3.Row | None]:
+    ) -> tuple[WorkflowResumeOutcome, Mapping[str, Any] | None]:
         run_id = str(run["run_id"])
-        remaining = sorted(reasons - {"operator_paused"})
+        remaining = sorted(reasons - {_REASON_OPERATOR_PAUSED})
         next_version = int(run["state_version"]) + 1
         if remaining:
-            conn.execute(
-                """
-                UPDATE workflow_runs
-                   SET pause_reasons_json = ?,
-                       state_version = state_version + 1,
-                       updated_at_us = ?
-                 WHERE run_id = ?
-                """,
-                (canonical_json_str(remaining), decision_now_us, run_id),
-            )
-            append_workflow_event_in_tx(
-                conn,
-                run_id=run_id,
-                event_type="pause_reason_cleared",
-                payload={
-                    "cleared_reason": "operator_paused",
-                    "remaining_reasons": remaining,
-                    "actor": actor.identifier,
-                },
-                now_us=decision_now_us,
-            )
-            append_audit_log_in_tx(
-                conn,
-                actor=actor.identifier,
-                action="pause_reason_cleared",
-                target=run_id,
-                outcome="paused",
-                detail={
-                    "run_id": run_id,
-                    "cleared_reason": "operator_paused",
-                    "remaining": remaining,
-                },
-                now_us=decision_now_us,
-            )
             return (
-                WorkflowResumeOutcome(
-                    run_id=run_id,
-                    status="paused",
-                    remaining_reasons=tuple(remaining),
-                    grant_generation=int(run["grant_generation"]),
-                    state_version=next_version,
+                self._clear_operator_paused_partial_in_tx(
+                    conn,
+                    actor=actor,
+                    run=run,
+                    remaining=remaining,
+                    next_version=next_version,
+                    decision_now_us=decision_now_us,
                 ),
                 None,
             )
@@ -2383,26 +2553,27 @@ class WorkflowRestartController:
                 ERR_RECONCILE_REQUIRED,
                 f"Run {run_id!r} has unresolved uncertain steps requiring reconciliation",
             )
-        if _verify_run_snapshot_in_tx(conn, run) is None:
+        lock_dict = _verify_run_snapshot_in_tx(conn, run)
+        if lock_dict is None:
             raise WorkflowPolicyError(
                 ERR_SNAPSHOT_INTEGRITY_FAILED,
                 f"Snapshot integrity failed for {run_id!r}",
             )
-        fresh_gen = allocate_generations_in_tx(conn, count=1)[0]
+
+        is_zero_dollar = _satisfies_zero_dollar_observe_only_in_tx(conn, run, lock_dict)
+        effective_gen, needs_record_grant = self._resolve_resume_generation_in_tx(
+            conn,
+            run=run,
+            is_zero_dollar=is_zero_dollar,
+            decision_now_us=decision_now_us,
+        )
+
         _restore_open_awakeables_in_tx(conn, run_id=run_id, resume_now_us=decision_now_us)
         _reschedule_timers_after_resume_in_tx(
             conn,
             run_id=run_id,
             resume_now_us=decision_now_us,
             wake_grace_us=self.wake_grace_us,
-        )
-        conn.execute(
-            """
-            UPDATE workflow_lane_leases
-               SET grant_generation = ?
-             WHERE owner_workflow_run_id = ?
-            """,
-            (fresh_gen, run_id),
         )
         conn.execute(
             """
@@ -2415,7 +2586,7 @@ class WorkflowRestartController:
                    updated_at_us = ?
              WHERE run_id = ?
             """,
-            (fresh_gen, decision_now_us, run_id),
+            (effective_gen, decision_now_us, run_id),
         )
         append_workflow_event_in_tx(
             conn,
@@ -2424,7 +2595,7 @@ class WorkflowRestartController:
             payload={
                 "actor": actor.identifier,
                 "role": actor.role.value,
-                "grant_generation": fresh_gen,
+                "grant_generation": effective_gen,
             },
             now_us=decision_now_us,
         )
@@ -2437,7 +2608,7 @@ class WorkflowRestartController:
             detail={
                 "run_id": run_id,
                 "role": actor.role.value,
-                "grant_generation": fresh_gen,
+                "grant_generation": effective_gen,
             },
             now_us=decision_now_us,
         )
@@ -2446,10 +2617,10 @@ class WorkflowRestartController:
                 run_id=run_id,
                 status="running",
                 remaining_reasons=(),
-                grant_generation=fresh_gen,
+                grant_generation=effective_gen,
                 state_version=next_version,
             ),
-            run,
+            run if needs_record_grant else None,
         )
 
     def apply_step_callback_fence(

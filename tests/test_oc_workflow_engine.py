@@ -27,6 +27,7 @@ from oc_workflow.errors import (
     ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN,
     ERR_OPERATOR_RECONFIRM_REQUIRED,
     ERR_PLAN_DIGEST_MISMATCH,
+    ERR_SNAPSHOT_INTEGRITY_FAILED,
     ERR_STALE_GRANT_GENERATION_OR_LEASE,
     ERR_STALE_SUPERVISOR_EPOCH,
     ERR_STORE_DEGRADED_HALT,
@@ -287,8 +288,23 @@ class _EngineTestBase(unittest.TestCase):
             boot_barrier_completed=True,
             supervisor_epoch=1,
         )
-        self.operator = Principal(role=Role.OPERATOR, identifier="op-alice", session_id="sess-1")
-        self.orchestrator = Principal(role=Role.ORCHESTRATOR, identifier="orch-1")
+        self.operator = Principal(
+            role=Role.OPERATOR,
+            identifier="op-alice",
+            session_id="sess-1",
+            channel="local_cli_attended",
+        )
+        self.dashboard_operator = Principal(
+            role=Role.OPERATOR,
+            identifier="op-alice",
+            session_id="sess-dash",
+            channel="dashboard_http",
+        )
+        self.orchestrator = Principal(
+            role=Role.ORCHESTRATOR,
+            identifier="orch-1",
+            channel="orchestrator_mcp",
+        )
         self.job = Principal(role=Role.JOB, identifier="job-1")
         self.catalog = SyntheticModelCatalog(
             (
@@ -373,7 +389,6 @@ class _EngineTestBase(unittest.TestCase):
         plan: CompiledWorkflowPlan | None = None,
         skill_bytes: bytes = SKILL_BYTES,
         ttl_us: int = 3_600_000_000,
-        inject_crash_after_phase1: bool = False,
     ) -> str:
         chosen_plan = plan or self.plan
         params = self._make_params(instance_name)
@@ -385,7 +400,6 @@ class _EngineTestBase(unittest.TestCase):
             run_parameters=params,
             requested_ttl_us=ttl_us,
             display_confirmation=conf,
-            inject_crash_after_phase1=inject_crash_after_phase1,
         )
 
     def _advance_to_human_gate(
@@ -506,11 +520,12 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         # 2. hub_is_degraded = True
         self.degraded_port.hub_is_degraded = True
         self.assertTrue(self.engine.is_store_degraded())
+        degraded_params = self._make_params()
         with self.assertRaises(WorkflowDegradedError):
             self.engine.handle_dashboard_workflow_start(
-                self.operator,
+                self.dashboard_operator,
                 plan=self.plan,
-                inputs=self._make_params(),
+                inputs=degraded_params,
                 requested_ttl_us=60_000_000,
             )
         self.degraded_port.hub_is_degraded = False
@@ -527,7 +542,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
     def test_dashboard_workflow_start_is_strictly_proposal_only_t1_14(self) -> None:
         params = self._make_params("dash-inst-1")
         receipt = self.engine.handle_dashboard_workflow_start(
-            self.operator,
+            self.dashboard_operator,
             plan=self.plan,
             inputs=params,
             requested_ttl_us=1_800_000_000,
@@ -538,7 +553,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         self.assertEqual(len(self.lease_port.proposals), 1)
         # Strictly zero workflow_runs inserted!
         with self.store.read_conn() as conn:
-            count = conn.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0]
+            count = conn.execute("SELECT COUNT(*) AS cnt FROM workflow_runs").fetchone()["cnt"]
         self.assertEqual(count, 0)
 
         # Reject non-operator role
@@ -554,7 +569,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         # Reject stale displayed plan digest
         with self.assertRaises(WorkflowPolicyError) as ctx2:
             self.engine.handle_dashboard_workflow_start(
-                self.operator,
+                self.dashboard_operator,
                 plan=self.plan,
                 inputs=params,
                 requested_ttl_us=1_800_000_000,
@@ -567,7 +582,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         bad_params["extra_field"] = "nope"
         with self.assertRaises(WorkflowSchemaError):
             self.engine.handle_dashboard_workflow_start(
-                self.operator,
+                self.dashboard_operator,
                 plan=self.plan,
                 inputs=bad_params,
                 requested_ttl_us=1_800_000_000,
@@ -606,23 +621,33 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         )
         self.assertNotEqual(run_id, run_id_2)
         with self.store.read_conn() as conn:
-            snaps = conn.execute("SELECT COUNT(*) FROM workflow_spec_snapshots").fetchone()[0]
+            snaps = conn.execute("SELECT COUNT(*) AS cnt FROM workflow_spec_snapshots").fetchone()["cnt"]
         self.assertEqual(snaps, 2)
 
     def test_flow_a_phase1_crash_leaves_non_dispatchable_admitted_staging_t1_14(self) -> None:
-        run_id = self._admit_default_run(
-            instance_name="inst-crash", inject_crash_after_phase1=True
-        )
+        orig_materialize = self.staging.materialize_and_verify
+
+        def _crash_after_phase1(*args, **kwargs):
+            raise SystemExit("simulated process crash after phase 1")
+
+        self.staging.materialize_and_verify = _crash_after_phase1  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(SystemExit):
+                self._admit_default_run(instance_name="inst-crash")
+        finally:
+            self.staging.materialize_and_verify = orig_materialize  # type: ignore[method-assign]
+
         with self.store.read_conn() as conn:
             run = conn.execute(
-                "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+                "SELECT run_id, status FROM workflow_runs WHERE instance_name = 'inst-crash'"
             ).fetchone()
+            run_id = str(run["run_id"])
             lanes = conn.execute(
-                "SELECT COUNT(*) FROM workflow_lane_state WHERE run_id = ?", (run_id,)
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM workflow_lane_state WHERE run_id = ?", (run_id,)
+            ).fetchone()["cnt"]
             steps = conn.execute(
-                "SELECT COUNT(*) FROM workflow_steps WHERE run_id = ?", (run_id,)
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM workflow_steps WHERE run_id = ?", (run_id,)
+            ).fetchone()["cnt"]
         self.assertEqual(run["status"], "admitted_staging")
         self.assertEqual(lanes, 0)
         self.assertEqual(steps, 0)
@@ -748,7 +773,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         with self.store.read_conn() as conn:
             gen_before = conn.execute(
                 "SELECT next_generation FROM workflow_generation_seq WHERE id = 1"
-            ).fetchone()[0]
+            ).fetchone()["next_generation"]
 
         # 17th active run fails closed BEFORE minting or incrementing generation_seq
         with self.assertRaises(WorkflowPolicyError) as cap_ctx:
@@ -757,7 +782,7 @@ class TestDegradedBarrierAndFlowA(_EngineTestBase):
         with self.store.read_conn() as conn:
             gen_after = conn.execute(
                 "SELECT next_generation FROM workflow_generation_seq WHERE id = 1"
-            ).fetchone()[0]
+            ).fetchone()["next_generation"]
         self.assertEqual(gen_after, gen_before)
 
 
@@ -846,8 +871,8 @@ class TestFlowBAndFlowC(_EngineTestBase):
         with self.store.read_conn() as conn:
             run = conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
             leases = conn.execute(
-                "SELECT COUNT(*) FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,)
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,)
+            ).fetchone()["cnt"]
         self.assertEqual(run["status"], "revoked")
         self.assertEqual(leases, 0)
 
@@ -855,7 +880,9 @@ class TestFlowBAndFlowC(_EngineTestBase):
         run_id = self._admit_default_run(instance_name="inst-loop")
         # Round 1: implement_and_review (main.s1) -> safe_run_verify (main.s2) -> verify_failed -> implement_and_review (main.s3)
         d1 = self.engine.schedule_next_step(run_id=run_id)
-        assert d1 is not None and d1.step_id == "main.s1"
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        self.assertEqual(d1.step_id, "main.s1")
         tr1 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d1.step_id,
@@ -866,7 +893,9 @@ class TestFlowBAndFlowC(_EngineTestBase):
         self.assertEqual(tr1.next_step_id, "main.s2")
 
         d2 = self.engine.schedule_next_step(run_id=run_id)
-        assert d2 is not None and d2.step_id == "main.s2"
+        self.assertIsNotNone(d2)
+        assert d2 is not None
+        self.assertEqual(d2.step_id, "main.s2")
         tr2 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d2.step_id,
@@ -889,7 +918,9 @@ class TestFlowBAndFlowC(_EngineTestBase):
 
         # Round 2: implement_and_review (main.s3) -> safe_run_verify (main.s4) -> verify_failed (exhausted -> failed!)
         d3 = self.engine.schedule_next_step(run_id=run_id)
-        assert d3 is not None and d3.step_id == "main.s3"
+        self.assertIsNotNone(d3)
+        assert d3 is not None
+        self.assertEqual(d3.step_id, "main.s3")
         self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d3.step_id,
@@ -898,7 +929,9 @@ class TestFlowBAndFlowC(_EngineTestBase):
             outcome_code="lane_completed",
         )
         d4 = self.engine.schedule_next_step(run_id=run_id)
-        assert d4 is not None and d4.step_id == "main.s4"
+        self.assertIsNotNone(d4)
+        assert d4 is not None
+        self.assertEqual(d4.step_id, "main.s4")
         tr4 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d4.step_id,
@@ -924,7 +957,7 @@ class TestFlowBAndFlowC(_EngineTestBase):
             run = conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
         self.assertEqual(run["status"], "failed")
 
-        # Test MAX_STEPS_PER_RUN (64) enforcement
+        # Test MAX_STEPS_PER_RUN (64) settles cleanly to failed without rolling back step completion
         run_cap = self._admit_default_run(instance_name="inst-stepcap")
         d1 = self.engine.schedule_next_step(run_id=run_cap)
         assert d1 is not None
@@ -942,22 +975,37 @@ class TestFlowBAndFlowC(_EngineTestBase):
                     """,
                     (run_cap, f"main.s{idx}", idx, now_us),
                 )
-        with self.assertRaises(WorkflowPolicyError) as ctx:
-            self.engine.apply_step_or_tool_result(
-                run_id=run_cap,
-                step_id=d1.step_id,
-                lease_epoch=d1.lease_epoch,
-                grant_generation=d1.grant_generation,
-                outcome_code="lane_completed",
-            )
-        self.assertEqual(ctx.exception.code, ERR_MAX_STEPS_PER_RUN_EXCEEDED)
+        tr_cap = self.engine.apply_step_or_tool_result(
+            run_id=run_cap,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_completed",
+        )
+        self.assertTrue(tr_cap.terminal)
+        self.assertEqual(tr_cap.run_status, "failed")
+        self.assertEqual(tr_cap.next_state_name, "failed")
+        self.assertIsNone(tr_cap.next_step_id)
+        with self.store.read_conn() as conn:
+            cap_run = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = ?", (run_cap,)
+            ).fetchone()
+            cap_step = conn.execute(
+                "SELECT status, failure_reason FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                (run_cap, d1.step_id),
+            ).fetchone()
+        self.assertEqual(cap_run["status"], "failed")
+        self.assertEqual(cap_step["status"], "completed")
+        self.assertEqual(cap_step["failure_reason"], ERR_MAX_STEPS_PER_RUN_EXCEEDED)
 
     def test_late_result_fence_rejects_stale_epoch_gen_and_post_lock_expiry_t1_9(self) -> None:
         run_id = self._admit_default_run(instance_name="inst-fence", ttl_us=60_000_000)
         d1 = self.engine.schedule_next_step(run_id=run_id)
         assert d1 is not None
         with self.store.read_conn() as conn:
-            seq_before = conn.execute("SELECT last_event_seq FROM supervisor_meta WHERE id = 1").fetchone()[0]
+            seq_before = conn.execute(
+                "SELECT last_event_seq FROM supervisor_meta WHERE id = 1"
+            ).fetchone()["last_event_seq"]
 
         # 1. Stale supervisor epoch
         with self.assertRaises(WorkflowStaleError) as e1:
@@ -995,7 +1043,9 @@ class TestFlowBAndFlowC(_EngineTestBase):
 
         # Zero DB mutations occurred across all 3 rejections!
         with self.store.read_conn() as conn:
-            seq_after = conn.execute("SELECT last_event_seq FROM supervisor_meta WHERE id = 1").fetchone()[0]
+            seq_after = conn.execute(
+                "SELECT last_event_seq FROM supervisor_meta WHERE id = 1"
+            ).fetchone()["last_event_seq"]
             step = conn.execute(
                 "SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
                 (run_id, d1.step_id),
@@ -1032,16 +1082,18 @@ class TestFlowBAndFlowC(_EngineTestBase):
                 step_id=d1.step_id,
                 resolution_outcome="completed",
                 evidence_digest=EVIDENCE_SHA,
+                outcome_code="lane_completed",
             )
         self.assertEqual(ctx.exception.code, ERR_UNSUPPORTED_ROLE)
 
-        # Operator reconciles -> clears needs_reconcile, keeps lease_reconfirm_required!
+        # Operator reconciles completed -> advances statechart, clears needs_reconcile, keeps lease_reconfirm_required!
         self.engine.reconcile_step(
             self.operator,
             run_id=run_id,
             step_id=d1.step_id,
             resolution_outcome="completed",
             evidence_digest=EVIDENCE_SHA,
+            outcome_code="lane_completed",
             note="verified via host receipt",
         )
         with self.store.read_conn() as conn:
@@ -1049,9 +1101,17 @@ class TestFlowBAndFlowC(_EngineTestBase):
                 "SELECT status, pause_reasons_json, state_version FROM workflow_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
+            lane = conn.execute(
+                "SELECT current_state, active_step_id, lane_seq FROM workflow_lane_state WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
             step = conn.execute(
-                "SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                "SELECT status, outcome_code, output_digest FROM workflow_steps WHERE run_id = ? AND step_id = ?",
                 (run_id, d1.step_id),
+            ).fetchone()
+            next_step = conn.execute(
+                "SELECT status, state_name FROM workflow_steps WHERE run_id = ? AND step_id = 'main.s2'",
+                (run_id,),
             ).fetchone()
             rec = conn.execute(
                 "SELECT resolution, evidence_digest FROM step_reconciliations WHERE run_id = ?",
@@ -1060,6 +1120,13 @@ class TestFlowBAndFlowC(_EngineTestBase):
             verify_workflow_event_chain(conn, run_id=run_id)
             verify_audit_chain(conn)
         self.assertEqual(step["status"], "completed")
+        self.assertEqual(step["outcome_code"], "lane_completed")
+        self.assertEqual(step["output_digest"], EVIDENCE_SHA)
+        self.assertEqual(lane["current_state"], "safe_run_verify")
+        self.assertEqual(lane["active_step_id"], "main.s2")
+        self.assertEqual(lane["lane_seq"], 2)
+        self.assertEqual(next_step["status"], "pending")
+        self.assertEqual(next_step["state_name"], "safe_run_verify")
         self.assertEqual(run["status"], "paused")
         self.assertEqual(json.loads(run["pause_reasons_json"]), ["lease_reconfirm_required"])
         self.assertEqual(rec["resolution"], "completed")
@@ -1260,7 +1327,10 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
             sg = conn.execute("SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?", (run_id, step_id)).fetchone()
             aw = conn.execute("SELECT invalidated_at_us FROM workflow_awakeables WHERE token_hash = ?", (tok,)).fetchone()
             it = conn.execute("SELECT status FROM human_inbox_items WHERE item_id = ?", (item_id,)).fetchone()
-            leases = conn.execute("SELECT COUNT(*) FROM workflow_lane_leases WHERE owner_workflow_run_id = ?", (run_id,)).fetchone()[0]
+            leases = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+                (run_id,),
+            ).fetchone()["cnt"]
             verify_workflow_event_chain(conn, run_id=run_id)
             verify_audit_chain(conn)
         self.assertEqual(run["status"], "revoked")
@@ -1363,7 +1433,7 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                 "UPDATE human_inbox_items SET snooze_until_us = ? WHERE item_id = ?",
                 (self.clock.wall_us() + 999_000_000, item_ok),
             )
-            seq_before = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[0]
+            seq_before = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()["last_seq"]
         self.clock.advance_us(65_000_000)
         self.assertEqual(self.engine.check_gate_timeouts(), [tok_ok])
         with self.store.read_conn() as conn:
@@ -1371,7 +1441,7 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                 "SELECT severity, snooze_until_us, item_revision, status FROM human_inbox_items WHERE item_id = ?",
                 (item_ok,),
             ).fetchone()
-            seq_after = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[0]
+            seq_after = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()["last_seq"]
         self.assertEqual(it["status"], "open")
         self.assertEqual(it["severity"], "high")
         self.assertIsNone(it["snooze_until_us"])
@@ -1528,6 +1598,770 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     conn, run_id=run_id, actor_id="op-alice", reason="test", now_us=now_us
                 )
         self.degraded_port.hub_is_degraded = False
+
+
+class TestGate2Regressions(_EngineTestBase):
+    def test_s2_channel_boundary_and_actor_identifier_validation(self) -> None:
+        params = self._make_params("inst-s2")
+        conf = self._make_confirmation(self.plan, params)
+
+        # dashboard_http rejected on admit_run_operator_cli
+        with self.assertRaises(WorkflowAuthError) as ctx_dash:
+            self.engine.admit_run_operator_cli(
+                self.dashboard_operator,
+                plan=self.plan,
+                skill_bytes=SKILL_BYTES,
+                run_parameters=params,
+                requested_ttl_us=3_600_000_000,
+                display_confirmation=conf,
+            )
+        self.assertEqual(ctx_dash.exception.code, "UNSUPPORTED_CHANNEL")
+
+        # orchestrator_mcp rejected on admit_run_operator_cli (even with OPERATOR role)
+        mcp_op = Principal(
+            role=Role.OPERATOR,
+            identifier="op-alice",
+            session_id="sess-mcp",
+            channel="orchestrator_mcp",
+        )
+        with self.assertRaises(WorkflowAuthError) as ctx_mcp:
+            self.engine.admit_run_operator_cli(
+                mcp_op,
+                plan=self.plan,
+                skill_bytes=SKILL_BYTES,
+                run_parameters=params,
+                requested_ttl_us=3_600_000_000,
+                display_confirmation=conf,
+            )
+        self.assertEqual(ctx_mcp.exception.code, "UNSUPPORTED_CHANNEL")
+
+        # orchestrator_mcp rejected on handle_dashboard_workflow_start
+        with self.assertRaises(WorkflowAuthError) as ctx_dash_mcp:
+            self.engine.handle_dashboard_workflow_start(
+                mcp_op,
+                plan=self.plan,
+                inputs=params,
+                requested_ttl_us=3_600_000_000,
+            )
+        self.assertEqual(ctx_dash_mcp.exception.code, "UNSUPPORTED_CHANNEL")
+
+        # Invalid actor.identifier rejected on both entry points
+        bad_actor = Principal(
+            role=Role.OPERATOR,
+            identifier="bad/actor\nid",
+            channel="local_cli_attended",
+        )
+        with self.assertRaises(WorkflowSchemaError):
+            self.engine.admit_run_operator_cli(
+                bad_actor,
+                plan=self.plan,
+                skill_bytes=SKILL_BYTES,
+                run_parameters=params,
+                requested_ttl_us=3_600_000_000,
+                display_confirmation=conf,
+            )
+        with self.assertRaises(WorkflowSchemaError):
+            self.engine.handle_dashboard_workflow_start(
+                bad_actor,
+                plan=self.plan,
+                inputs=params,
+                requested_ttl_us=3_600_000_000,
+            )
+
+    def test_s4_flow_b_rejects_missing_lane_lease_on_bound_target(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-s4")
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_lane_state
+                   SET target_addr = 'sandbox-s4', target_incarnation_id = 'inc-s4'
+                 WHERE run_id = ? AND lane_key = 'main'
+                """,
+                (run_id,),
+            )
+        with self.assertRaises(WorkflowStaleError) as ctx:
+            self.engine.schedule_next_step(run_id=run_id)
+        self.assertEqual(ctx.exception.code, ERR_STALE_GRANT_GENERATION_OR_LEASE)
+
+    def test_g1_reconcile_completed_outcome_validation_and_terminal_settlement(self) -> None:
+        # 1. completed requires declared outcome_code
+        run_c = self._admit_default_run(instance_name="inst-g1-comp")
+        d1 = self.engine.schedule_next_step(run_id=run_c)
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_c, d1.step_id),
+            )
+        with self.assertRaises(WorkflowSchemaError) as ctx_miss:
+            self.engine.reconcile_step(
+                self.operator,
+                run_id=run_c,
+                step_id=d1.step_id,
+                resolution_outcome="completed",
+                evidence_digest=EVIDENCE_SHA,
+            )
+        self.assertEqual(ctx_miss.exception.code, "INVALID_RECONCILE_OUTCOME_CODE")
+
+        with self.assertRaises(WorkflowSchemaError) as ctx_bad:
+            self.engine.reconcile_step(
+                self.operator,
+                run_id=run_c,
+                step_id=d1.step_id,
+                resolution_outcome="completed",
+                evidence_digest=EVIDENCE_SHA,
+                outcome_code="verify_passed",
+            )
+        self.assertEqual(ctx_bad.exception.code, "INVALID_RECONCILE_OUTCOME_CODE")
+
+        # 2. failed_terminal terminates run, cancels timers, supersedes gates, releases lease
+        run_f = self._admit_default_run(instance_name="inst-g1-fail")
+        df = self.engine.schedule_next_step(run_id=run_f)
+        self.assertIsNotNone(df)
+        assert df is not None
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_f, df.step_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_timers (
+                    timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                    kind, payload_json, status, suspended_at_us, created_at_us
+                ) VALUES ('tmr-g1-fail', ?, 'main', 1000, ?, 'tick', '{}', 'pending', NULL, ?)
+                """,
+                (run_f, now_us + 60_000_000, now_us),
+            )
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_f,
+            step_id=df.step_id,
+            resolution_outcome="failed_terminal",
+            evidence_digest=EVIDENCE_SHA,
+            note="step failed permanently",
+        )
+        with self.store.read_conn() as conn:
+            rf = conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?", (run_f,)).fetchone()
+            tf = conn.execute("SELECT status FROM workflow_timers WHERE timer_id = 'tmr-g1-fail'").fetchone()
+        self.assertEqual(rf["status"], "failed")
+        self.assertEqual(tf["status"], "cancelled")
+        grant_f = self.lease_port.get_grant(run_f)
+        self.assertIsNotNone(grant_f)
+        assert grant_f is not None
+        self.assertTrue(grant_f.revoked)
+
+        # 3. cancelled terminates run cleanly as cancelled
+        run_x = self._admit_default_run(instance_name="inst-g1-cancel")
+        dx = self.engine.schedule_next_step(run_id=run_x)
+        self.assertIsNotNone(dx)
+        assert dx is not None
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_x, dx.step_id),
+            )
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_x,
+            step_id=dx.step_id,
+            resolution_outcome="cancelled",
+            evidence_digest=EVIDENCE_SHA,
+            note="operator cancelled",
+        )
+        with self.store.read_conn() as conn:
+            rx = conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?", (run_x,)).fetchone()
+            sx = conn.execute(
+                "SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                (run_x, dx.step_id),
+            ).fetchone()
+        self.assertEqual(rx["status"], "cancelled")
+        self.assertEqual(sx["status"], "cancelled")
+
+    def test_g1_max_attempts_enforcement_and_sole_reconcile_timer_awakeable_restore(self) -> None:
+        # 1. requeue_pending rejected when attempt_no >= max_attempts
+        run_ma = self._admit_default_run(instance_name="inst-g1-ma")
+        d1 = self.engine.schedule_next_step(run_id=run_ma)
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_steps
+                   SET status = 'uncertain_needs_reconcile', attempt_no = max_attempts
+                 WHERE run_id = ? AND step_id = ?
+                """,
+                (run_ma, d1.step_id),
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_rq:
+            self.engine.reconcile_step(
+                self.operator,
+                run_id=run_ma,
+                step_id=d1.step_id,
+                resolution_outcome="requeue_pending",
+                evidence_digest=EVIDENCE_SHA,
+            )
+        self.assertEqual(ctx_rq.exception.code, "REQUEUE_DISALLOWED")
+
+        # 2. Flow B refuses pending step with attempt_no >= max_attempts and settles cleanly to failed
+        run_fb = self._admit_default_run(instance_name="inst-g1-fbma")
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_steps
+                   SET attempt_no = max_attempts
+                 WHERE run_id = ? AND step_id = 'main.s1'
+                """,
+                (run_fb,),
+            )
+        self.assertIsNone(self.engine.schedule_next_step(run_id=run_fb))
+        with self.store.read_conn() as conn:
+            r_fb = conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?", (run_fb,)).fetchone()
+            s_fb = conn.execute(
+                "SELECT status, failure_reason FROM workflow_steps WHERE run_id = ? AND step_id = 'main.s1'",
+                (run_fb,),
+            ).fetchone()
+        self.assertEqual(r_fb["status"], "failed")
+        self.assertEqual(s_fb["status"], "failed_terminal")
+        self.assertEqual(s_fb["failure_reason"], "MAX_ATTEMPTS_EXCEEDED")
+
+        # 3. Sole needs_reconcile transitioning paused -> running restores awakeable TTL & suspended timers
+        run_res = self._admit_default_run(instance_name="inst-g1-restore")
+        dr = self.engine.schedule_next_step(run_id=run_res)
+        self.assertIsNotNone(dr)
+        assert dr is not None
+        pause_us = self.clock.wall_us()
+        tok_hash = hashlib.sha256(b"tok-g1-restore").hexdigest()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_res, dr.step_id),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["needs_reconcile"]',
+                       paused_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (pause_us, run_res),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_awakeables (
+                    token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
+                    paused_remaining_ttl_us
+                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                """,
+                (tok_hash, run_res, dr.step_id, pause_us, pause_us + 10_000_000, 45_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_timers (
+                    timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                    kind, payload_json, status, suspended_at_us, created_at_us
+                ) VALUES ('tmr-g1-susp', ?, 'main', 1000, ?, 'tick', '{}', 'suspended', ?, ?)
+                """,
+                (run_res, pause_us + 5_000_000, pause_us, pause_us),
+            )
+        self.clock.advance_us(20_000_000)
+        resume_us = self.clock.wall_us()
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_res,
+            step_id=dr.step_id,
+            resolution_outcome="requeue_pending",
+            evidence_digest=EVIDENCE_SHA,
+        )
+        with self.store.read_conn() as conn:
+            r_res = conn.execute(
+                "SELECT status, pause_reasons_json FROM workflow_runs WHERE run_id = ?", (run_res,)
+            ).fetchone()
+            aw_res = conn.execute(
+                "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+            tmr_res = conn.execute(
+                "SELECT status, suspended_at_us, fire_at_wall_us FROM workflow_timers WHERE timer_id = 'tmr-g1-susp'"
+            ).fetchone()
+        self.assertEqual(r_res["status"], "running")
+        self.assertEqual(r_res["pause_reasons_json"], "[]")
+        self.assertEqual(aw_res["expires_at_us"], resume_us + 45_000_000)
+        self.assertIsNone(aw_res["paused_remaining_ttl_us"])
+        self.assertEqual(tmr_res["status"], "pending")
+        self.assertIsNone(tmr_res["suspended_at_us"])
+        self.assertEqual(tmr_res["fire_at_wall_us"], resume_us)
+
+        # 4. Sole needs_reconcile with tampered snapshot stays paused with ["digest_mismatch"]
+        plan_tamper = self._compile_plan(skill_bytes=SKILL_BYTES_V2)
+        run_tamp = self._admit_default_run(
+            instance_name="inst-g1-tamper", plan=plan_tamper, skill_bytes=SKILL_BYTES_V2
+        )
+        dt = self.engine.schedule_next_step(run_id=run_tamp)
+        self.assertIsNotNone(dt)
+        assert dt is not None
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_tamp, dt.step_id),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["needs_reconcile"]',
+                       paused_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (self.clock.wall_us(), run_tamp),
+            )
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                (plan_tamper.workflow_plan_digest,),
+            )
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_tamp,
+            step_id=dt.step_id,
+            resolution_outcome="requeue_pending",
+            evidence_digest=EVIDENCE_SHA,
+        )
+        with self.store.read_conn() as conn:
+            r_tamp = conn.execute(
+                "SELECT status, pause_reasons_json FROM workflow_runs WHERE run_id = ?", (run_tamp,)
+            ).fetchone()
+        self.assertEqual(r_tamp["status"], "paused")
+        self.assertEqual(json.loads(r_tamp["pause_reasons_json"]), ["digest_mismatch"])
+
+    def test_g2_head_of_line_skip_when_run1_has_active_human_input_lease(self) -> None:
+        run_1 = self._admit_default_run(instance_name="inst-hol-1")
+        self.clock.advance_us(1_000_000)
+        run_2 = self._admit_default_run(instance_name="inst-hol-2")
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_lane_state
+                   SET target_addr = 'sandbox-hol-1', target_incarnation_id = 'inc-hol-1'
+                 WHERE run_id = ? AND lane_key = 'main'
+                """,
+                (run_1,),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_leases (
+                    sandbox_addr, incarnation_id, owner_workflow_run_id,
+                    is_exclusive, grant_generation, acquired_at_us
+                ) VALUES ('sandbox-hol-1', 'inc-hol-1', ?, 1, 1, ?)
+                """,
+                (run_1, now_us),
+            )
+        # Human input lease active on Run 1's target
+        self.lease_port.set_human_input_lease("sandbox-hol-1", "inc-hol-1", True)
+
+        # Explicit run_id=run_1 still raises ERR_HUMAN_INPUT_LEASE_ACTIVE
+        with self.assertRaises(WorkflowLeaseError) as ctx:
+            self.engine.schedule_next_step(run_id=run_1)
+        self.assertEqual(ctx.exception.code, ERR_HUMAN_INPUT_LEASE_ACTIVE)
+
+        # Unfiltered schedule_next_step(run_id=None) skips Run 1 and schedules Run 2!
+        dispatch = self.engine.schedule_next_step()
+        self.assertIsNotNone(dispatch)
+        assert dispatch is not None
+        self.assertEqual(dispatch.run_id, run_2)
+
+        # LeaseCheckUnavailableError still fails closed immediately even when run_id=None
+        self.lease_port.human_input_lease_unavailable = True
+        with self.assertRaises(LeaseCheckUnavailableError):
+            self.engine.schedule_next_step()
+        self.lease_port.human_input_lease_unavailable = False
+
+    def test_g3_revocation_and_terminal_settlement_cancel_workflow_timers(self) -> None:
+        # 1. Terminal settlement cancels pending & suspended timers
+        run_term = self._admit_default_run(instance_name="inst-g3-term")
+        d1 = self.engine.schedule_next_step(run_id=run_term)
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_timers (
+                    timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                    kind, payload_json, status, suspended_at_us, created_at_us
+                ) VALUES
+                    ('tmr-term-1', ?, 'main', 1000, ?, 'tick', '{}', 'pending', NULL, ?),
+                    ('tmr-term-2', ?, 'main', 2000, ?, 'tick', '{}', 'suspended', ?, ?)
+                """,
+                (run_term, now_us + 10_000, now_us, run_term, now_us + 20_000, now_us, now_us),
+            )
+        tr = self.engine.apply_step_or_tool_result(
+            run_id=run_term,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_error",
+        )
+        self.assertTrue(tr.terminal)
+        with self.store.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT status, suspended_at_us FROM workflow_timers WHERE run_id = ?", (run_term,)
+            ).fetchall()
+        self.assertEqual([r["status"] for r in rows], ["cancelled", "cancelled"])
+        self.assertEqual([r["suspended_at_us"] for r in rows], [None, None])
+
+        # 2. revoke_run_in_tx cancels timers via unified store.revoke_run_in_tx
+        run_rev = self._admit_default_run(instance_name="inst-g3-rev")
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_timers (
+                    timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                    kind, payload_json, status, suspended_at_us, created_at_us
+                ) VALUES ('tmr-rev-1', ?, 'main', 1000, ?, 'tick', '{}', 'pending', NULL, ?)
+                """,
+                (run_rev, now_us + 10_000, now_us),
+            )
+            self.engine.revoke_run_in_tx(
+                conn, run_id=run_rev, actor_id="op-alice", reason="manual_revoke", now_us=now_us
+            )
+        with self.store.read_conn() as conn:
+            tmr = conn.execute(
+                "SELECT status FROM workflow_timers WHERE timer_id = 'tmr-rev-1'"
+            ).fetchone()
+        self.assertEqual(tmr["status"], "cancelled")
+
+    def test_g4_escalation_preserves_critical_and_tx_and_result_validation(self) -> None:
+        # 1. Escalation preserves 'critical' severity
+        plan_esc = self._compile_plan(on_timeout="escalate", gate_ttl_s=60)
+        run_crit = self._admit_default_run(
+            instance_name="inst-g4-crit", plan=plan_esc, ttl_us=10_000_000_000
+        )
+        _, tok_crit, item_crit = self._advance_to_human_gate(
+            run_crit, on_timeout="escalate", ttl_us=60_000_000
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET severity = 'critical' WHERE item_id = ?",
+                (item_crit,),
+            )
+        self.clock.advance_us(65_000_000)
+        self.assertEqual(self.engine.check_gate_timeouts(), [tok_crit])
+        with self.store.read_conn() as conn:
+            it = conn.execute(
+                "SELECT severity FROM human_inbox_items WHERE item_id = ?", (item_crit,)
+            ).fetchone()
+        self.assertEqual(it["severity"], "critical")
+
+        # 2. apply_step_or_tool_result rejects invalid outcome_code and BiDi failure_reason
+        with self.assertRaises(WorkflowSchemaError) as ctx_oc:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_crit,
+                step_id="main.s1",
+                lease_epoch=1,
+                grant_generation=1,
+                outcome_code="BAD-OUTCOME!",
+            )
+        self.assertEqual(ctx_oc.exception.code, "INVALID_OUTCOME_CODE")
+
+        with self.assertRaises(WorkflowSchemaError) as ctx_fr:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_crit,
+                step_id="main.s1",
+                lease_epoch=1,
+                grant_generation=1,
+                outcome_code="lane_completed",
+                failure_reason="bad\u202ereason",
+            )
+        self.assertEqual(ctx_fr.exception.code, "FORBIDDEN_CONTROL_OR_BIDI")
+
+        # 3. consume_gate_in_tx and revoke_run_in_tx fail outside a transaction
+        now_us = self.clock.wall_us()
+        with self.assertRaises(WorkflowStoreError) as ctx_cg:
+            self.engine.consume_gate_in_tx(
+                self.store.conn,
+                run_id=run_crit,
+                lane_key="main",
+                step_id="main.s3",
+                awakeable_token_hash=tok_crit,
+                action_id="approve",
+                now_us=now_us,
+            )
+        self.assertEqual(ctx_cg.exception.code, "TRANSACTION_REQUIRED")
+
+        with self.assertRaises(WorkflowStoreError) as ctx_rv:
+            self.engine.revoke_run_in_tx(
+                self.store.conn,
+                run_id=run_crit,
+                actor_id="op-alice",
+                reason="outside_tx",
+                now_us=now_us,
+            )
+        self.assertEqual(ctx_rv.exception.code, "TRANSACTION_REQUIRED")
+
+    def test_rev_p2_non_ascii_snapshot_parity_fails_with_store_error(self) -> None:
+        self._admit_default_run(instance_name="inst-nonascii-1")
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_spec_snapshots
+                   SET plan_json = '{"tamper":"café"}'
+                 WHERE workflow_plan_digest = ?
+                """,
+                (self.plan.workflow_plan_digest,),
+            )
+        with self.assertRaises(WorkflowStoreError) as ctx_json:
+            self._admit_default_run(instance_name="inst-nonascii-2")
+        self.assertEqual(ctx_json.exception.code, ERR_SNAPSHOT_INTEGRITY_FAILED)
+
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_spec_snapshots
+                   SET spec_digest = ?
+                 WHERE workflow_plan_digest = ?
+                """,
+                ("é" * 64, self.plan.workflow_plan_digest),
+            )
+        with self.assertRaises(WorkflowStoreError) as ctx_spec:
+            self._admit_default_run(instance_name="inst-nonascii-3")
+        self.assertEqual(ctx_spec.exception.code, ERR_SNAPSHOT_INTEGRITY_FAILED)
+
+    def test_rev_p2_multi_lane_terminal_settlement_and_non_active_reconcile(self) -> None:
+        # 1. Multi-lane terminal settlement cancels other lanes' leased steps & preserves uncertain steps
+        run_ml = self._admit_default_run(instance_name="inst-ml-term")
+        d1 = self.engine.schedule_next_step(run_id=run_ml)
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq,
+                    spawns_used, iteration_counts_json, status, updated_at_us
+                ) VALUES
+                    (?, 'lane_b', 'safe_run_verify', 'lane_b.s1', 1, 0, '{}', 'active', ?),
+                    (?, 'lane_c', 'implement_and_review', 'lane_c.s1', 1, 0, '{}', 'active', ?)
+                """,
+                (run_ml, now_us, run_ml, now_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, max_attempts, status,
+                    attempt_no, lease_epoch, grant_generation, updated_at_us
+                ) VALUES
+                    (?, 'lane_b.s1', 'lane_b', 1, 'safe_run_verify', 'execute', '["run_safe_verify"]',
+                     0, 3, 'leased', 1, 1, 1, ?),
+                    (?, 'lane_c.s1', 'lane_c', 1, 'implement_and_review', 'execute', '["spawn_lane"]',
+                     1, 3, 'uncertain_needs_reconcile', 1, 1, 1, ?)
+                """,
+                (run_ml, now_us, run_ml, now_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_leases (
+                    sandbox_addr, incarnation_id, owner_workflow_run_id,
+                    is_exclusive, grant_generation, acquired_at_us
+                ) VALUES ('sb-ml', 'inc-ml', ?, 1, 1, ?)
+                """,
+                (run_ml, now_us),
+            )
+        tr = self.engine.apply_step_or_tool_result(
+            run_id=run_ml,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_error",
+        )
+        self.assertTrue(tr.terminal)
+        with self.store.read_conn() as conn:
+            lanes = conn.execute(
+                "SELECT lane_key, status FROM workflow_lane_state WHERE run_id = ? ORDER BY lane_key",
+                (run_ml,),
+            ).fetchall()
+            sb = conn.execute(
+                "SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = 'lane_b.s1'",
+                (run_ml,),
+            ).fetchone()
+            sc = conn.execute(
+                "SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = 'lane_c.s1'",
+                (run_ml,),
+            ).fetchone()
+            lease_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+                (run_ml,),
+            ).fetchone()["cnt"]
+        self.assertEqual([(r["lane_key"], r["status"]) for r in lanes], [("lane_b", "failed"), ("lane_c", "failed"), ("main", "failed")])
+        self.assertEqual(sb["status"], "cancelled")
+        self.assertEqual(sc["status"], "uncertain_needs_reconcile")
+        self.assertEqual(lease_cnt, 0)
+
+        # 2. Non-active step reconcile: requeue_pending rejected; completed does not clobber active step
+        run_na = self._admit_default_run(instance_name="inst-nonactive-rec")
+        dna1 = self.engine.schedule_next_step(run_id=run_na)
+        self.assertIsNotNone(dna1)
+        assert dna1 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_na,
+            step_id=dna1.step_id,
+            lease_epoch=dna1.lease_epoch,
+            grant_generation=dna1.grant_generation,
+            outcome_code="lane_completed",
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = 'main.s1'",
+                (run_na,),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["needs_reconcile"]',
+                       paused_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (self.clock.wall_us(), run_na),
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_na:
+            self.engine.reconcile_step(
+                self.operator,
+                run_id=run_na,
+                step_id="main.s1",
+                resolution_outcome="requeue_pending",
+                evidence_digest=EVIDENCE_SHA,
+            )
+        self.assertEqual(ctx_na.exception.code, "REQUEUE_DISALLOWED")
+
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_na,
+            step_id="main.s1",
+            resolution_outcome="completed",
+            evidence_digest=EVIDENCE_SHA,
+            outcome_code="lane_completed",
+        )
+        with self.store.read_conn() as conn:
+            lane_na = conn.execute(
+                "SELECT current_state, active_step_id, lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_na,),
+            ).fetchone()
+            run_na_row = conn.execute(
+                "SELECT status, pause_reasons_json FROM workflow_runs WHERE run_id = ?", (run_na,)
+            ).fetchone()
+        self.assertEqual(lane_na["current_state"], "safe_run_verify")
+        self.assertEqual(lane_na["active_step_id"], "main.s2")
+        self.assertEqual(lane_na["lane_seq"], 2)
+        self.assertEqual(run_na_row["status"], "running")
+        self.assertEqual(run_na_row["pause_reasons_json"], "[]")
+
+    def test_rev_p3_reconcile_completed_unpause_restore_and_expired_run1_hol(self) -> None:
+        # (a) reconcile_step(completed) on sole ["needs_reconcile"] advances statechart + unpauses + restores awakeables/timers
+        run_rc = self._admit_default_run(instance_name="inst-rec-comp-unpause")
+        d1 = self.engine.schedule_next_step(run_id=run_rc)
+        self.assertIsNotNone(d1)
+        assert d1 is not None
+        pause_us = self.clock.wall_us()
+        tok_hash = hashlib.sha256(b"tok-rec-comp-unpause").hexdigest()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                (run_rc, d1.step_id),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["needs_reconcile"]',
+                       paused_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (pause_us, run_rc),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_awakeables (
+                    token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
+                    paused_remaining_ttl_us
+                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                """,
+                (tok_hash, run_rc, d1.step_id, pause_us, pause_us + 10_000_000, 30_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_timers (
+                    timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                    kind, payload_json, status, suspended_at_us, created_at_us
+                ) VALUES ('tmr-rec-comp', ?, 'main', 1000, ?, 'tick', '{}', 'suspended', ?, ?)
+                """,
+                (run_rc, pause_us + 1_000_000, pause_us, pause_us),
+            )
+        self.clock.advance_us(15_000_000)
+        resume_us = self.clock.wall_us()
+        self.engine.reconcile_step(
+            self.operator,
+            run_id=run_rc,
+            step_id=d1.step_id,
+            resolution_outcome="completed",
+            evidence_digest=EVIDENCE_SHA,
+            outcome_code="lane_completed",
+        )
+        with self.store.read_conn() as conn:
+            rr = conn.execute(
+                "SELECT status, pause_reasons_json FROM workflow_runs WHERE run_id = ?", (run_rc,)
+            ).fetchone()
+            lr = conn.execute(
+                "SELECT current_state, active_step_id FROM workflow_lane_state WHERE run_id = ?", (run_rc,)
+            ).fetchone()
+            aw = conn.execute(
+                "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+            tmr = conn.execute(
+                "SELECT status, suspended_at_us, fire_at_wall_us FROM workflow_timers WHERE timer_id = 'tmr-rec-comp'"
+            ).fetchone()
+        self.assertEqual(rr["status"], "running")
+        self.assertEqual(rr["pause_reasons_json"], "[]")
+        self.assertEqual(lr["current_state"], "safe_run_verify")
+        self.assertEqual(lr["active_step_id"], "main.s2")
+        self.assertEqual(aw["expires_at_us"], resume_us + 30_000_000)
+        self.assertIsNone(aw["paused_remaining_ttl_us"])
+        self.assertEqual(tmr["status"], "pending")
+        self.assertIsNone(tmr["suspended_at_us"])
+        self.assertEqual(tmr["fire_at_wall_us"], resume_us)
+
+        # (b) schedule_next_step(run_id=None) revokes expired Run 1 cleanly and schedules Run 2 on next call
+        # Clean up run_rc first so only run_exp1 and run_ok2 are pending
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id=run_rc, actor_id="op-alice", reason="cleanup", now_us=self.clock.wall_us()
+            )
+        run_exp1 = self._admit_default_run(instance_name="inst-exp-hol1", ttl_us=30_000_000)
+        self.clock.advance_us(10_000_000)
+        run_ok2 = self._admit_default_run(instance_name="inst-exp-hol2", ttl_us=300_000_000)
+        self.clock.advance_us(30_000_000)
+
+        with self.assertRaises(WorkflowLeaseError) as ctx_exp:
+            self.engine.schedule_next_step()
+        self.assertEqual(ctx_exp.exception.code, ERR_LEASE_EXPIRED_REVOKE_REQUIRED)
+        with self.store.read_conn() as conn:
+            r1_row = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = ?", (run_exp1,)
+            ).fetchone()
+        self.assertEqual(r1_row["status"], "revoked")
+
+        d_ok2 = self.engine.schedule_next_step()
+        self.assertIsNotNone(d_ok2)
+        assert d_ok2 is not None
+        self.assertEqual(d_ok2.run_id, run_ok2)
 
 
 if __name__ == "__main__":

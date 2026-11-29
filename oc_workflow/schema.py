@@ -438,16 +438,20 @@ def _validate_builtin_origin(workflow_id: str, is_builtin: bool) -> tuple[str, s
     return namespace, slug
 
 
+_WORKFLOW_SCHEMA_VERSION = "workflow@1"
+
+
 def _validate_schema_version_and_kind(raw: Mapping[str, Any]) -> tuple[str, str]:
     sv = raw.get("schema_version")
     kind = raw.get("kind")
-    if sv == "workflow@1" and kind in (None, "workflow@1"):
-        return "workflow@1", "workflow@1"
-    if type(sv) is int and sv == 1 and kind == "workflow@1":
-        return "workflow@1", "workflow@1"
+    if sv == _WORKFLOW_SCHEMA_VERSION and kind in (None, _WORKFLOW_SCHEMA_VERSION):
+        return _WORKFLOW_SCHEMA_VERSION, _WORKFLOW_SCHEMA_VERSION
+    if type(sv) is int and sv == 1 and kind == _WORKFLOW_SCHEMA_VERSION:
+        return _WORKFLOW_SCHEMA_VERSION, _WORKFLOW_SCHEMA_VERSION
     raise WorkflowSchemaError(
         "INVALID_SCHEMA_VERSION",
-        f"Expected schema_version='workflow@1' (or schema_version=1 with kind='workflow@1'), got {sv!r}/{kind!r}",
+        f"Expected schema_version={_WORKFLOW_SCHEMA_VERSION!r} "
+        f"(or schema_version=1 with kind={_WORKFLOW_SCHEMA_VERSION!r}), got {sv!r}/{kind!r}",
     )
 
 
@@ -559,7 +563,7 @@ def _check_n2_zero_spend_field(table: Mapping[str, Any], field: str) -> None:
         return
     val = table[field]
     is_zero_int = type(val) is int and val == 0
-    is_zero_float = type(val) is float and math.isfinite(val) and val == 0.0
+    is_zero_float = type(val) is float and math.isfinite(val) and not val
     if not (is_zero_int or is_zero_float):
         raise WorkflowPolicyError(
             ERR_WAVE1_N2_LIMIT_FORBIDDEN,

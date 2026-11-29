@@ -62,7 +62,7 @@ def check_no_control_or_bidi(
     allow_newlines: bool = False,
 ) -> str:
     """Reject non-strings, surrogates, NUL, BiDi controls, and disallowed control chars."""
-    if type(text) is not str:
+    if not isinstance(text, str) or type(text) is not str:
         raise WorkflowSchemaError("INVALID_TEXT_TYPE", f"{label} must be str")
     for ch in text:
         if _is_forbidden_control_or_bidi(ch, allow_newlines=allow_newlines):
@@ -147,7 +147,7 @@ def require_strict_int(
     max_value: int | None = None,
 ) -> int:
     """Require an exact int (rejecting bool) within optional inclusive bounds."""
-    if type(value) is not int:
+    if isinstance(value, bool) or not isinstance(value, int) or type(value) is not int:
         raise WorkflowSchemaError("INVALID_INT", f"{label} must be an integer")
     if min_value is not None and value < min_value:
         raise WorkflowSchemaError("INT_OUT_OF_RANGE", f"{label} must be >= {min_value}")
@@ -158,21 +158,21 @@ def require_strict_int(
 
 def require_strict_bool(value: object, *, label: str) -> bool:
     """Require an exact bool."""
-    if type(value) is not bool:
+    if not isinstance(value, bool) or type(value) is not bool:
         raise WorkflowSchemaError("INVALID_BOOL", f"{label} must be a boolean")
     return value
 
 
 def validate_opaque_id(value: object, *, label: str = "id") -> str:
     """Validate an opaque ASCII identifier."""
-    if type(value) is not str or OPAQUE_ID_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or type(value) is not str or OPAQUE_ID_RE.fullmatch(value) is None:
         raise WorkflowSchemaError("INVALID_OPAQUE_ID", f"Invalid {label}: {value!r}")
     return value
 
 
 def validate_hex_sha256(value: object, *, label: str = "sha256") -> str:
     """Validate a 64-character lowercase hex SHA-256 digest."""
-    if type(value) is not str or HEX_SHA256_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or type(value) is not str or HEX_SHA256_RE.fullmatch(value) is None:
         raise WorkflowSchemaError("INVALID_SHA256", f"Invalid {label}")
     return value
 
@@ -184,7 +184,7 @@ def validate_daemon_incarnation(value: object) -> str:
 
 def validate_git_sha40(value: object, *, label: str = "commit_sha") -> str:
     """Validate a 40-character lowercase hex Git commit SHA."""
-    if type(value) is not str or HEX_SHA40_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or type(value) is not str or HEX_SHA40_RE.fullmatch(value) is None:
         raise WorkflowSchemaError("INVALID_COMMIT_SHA", f"Invalid {label}")
     return value
 

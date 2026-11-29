@@ -1,7 +1,9 @@
 """Typed ports, constants, and frozen domain records for the Wave 1 workflow kernel."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
+import hmac
 import secrets
 import sqlite3
 import time
@@ -11,6 +13,7 @@ from oc_workflow.canonical import (
     RESUME_CARD_DIGEST_DOMAIN,
     canonical_json_str,
     domain_sha256,
+    require_strict_int,
     validate_daemon_incarnation,
     validate_hex_sha256,
     validate_opaque_id,
@@ -18,6 +21,7 @@ from oc_workflow.canonical import (
 from oc_workflow.errors import (
     ERR_OPERATOR_RECONFIRM_REQUIRED,
     ERR_UNSUPPORTED_ROLE,
+    LeaseCheckUnavailableError,
     WorkflowAuthError,
     WorkflowLeaseError,
     WorkflowSchemaError,
@@ -87,6 +91,10 @@ ALL_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
 AutonomyMode = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
 OwnerRoleLiteral = Literal["operator", "orchestrator"]
 RouteKindLiteral = Literal["synthetic", "live"]
+PrincipalChannel = Literal["local_cli_attended", "dashboard_http", "orchestrator_mcp", "host_internal"]
+VALID_PRINCIPAL_CHANNELS = frozenset(
+    {"local_cli_attended", "dashboard_http", "orchestrator_mcp", "host_internal"}
+)
 
 
 class Role(StrEnum):
@@ -100,6 +108,7 @@ class Principal:
     role: Role
     identifier: str
     session_id: str | None = None
+    channel: PrincipalChannel = "dashboard_http"
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +191,30 @@ class WorkflowRunLeaseRequest:
     requested_ttl_us: int
     is_resume_batch: bool = False
     resume_from_run_id: str | None = None
+    limits_digest: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResumedGrantSpec:
+    run_id: str
+    workflow_id: str
+    spec_digest: str
+    workflow_plan_digest: str
+    semantics_version: str
+    route_kind: RouteKindLiteral
+    instance_name: str
+    run_parameters_digest: str
+    grant_generation: int
+    owner_principal: str
+    owner_role: OwnerRoleLiteral
+    autonomy: AutonomyMode
+    effective_target_scope: EffectiveTargetScope
+    lane_caps: LaneCaps
+    issued_at_us: int
+    expires_at_us: int
+    nudge_caps_json: str = "{}"
+    decisions_caps_json: str = "{}"
+    blind_check_caps_json: str = "{}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +418,21 @@ class WorkflowLeasePort(Protocol):
         ...
 
 
+_LABEL_ACTOR_IDENTIFIER = "actor.identifier"
+
+
+def _digest_matches(actual: object, expected: object) -> bool:
+    return (
+        isinstance(actual, str)
+        and type(actual) is str
+        and isinstance(expected, str)
+        and type(expected) is str
+        and actual.isascii()
+        and expected.isascii()
+        and hmac.compare_digest(actual, expected)
+    )
+
+
 def _allocate_single_generation_in_tx(txn: sqlite3.Connection) -> int:
     txn.execute(
         "INSERT OR IGNORE INTO workflow_generation_seq (id, next_generation) VALUES (1, 1)"
@@ -395,7 +443,7 @@ def _allocate_single_generation_in_tx(txn: sqlite3.Connection) -> int:
     ).fetchone()
     if row is None:
         raise WorkflowLeaseError("GENERATION_SEQ_MISSING", "workflow_generation_seq missing row 1")
-    return int(row[0])
+    return int(row["allocated"] if isinstance(row, Mapping) else row[0])
 
 
 class InMemoryWorkflowLeasePort:
@@ -440,53 +488,34 @@ class InMemoryWorkflowLeasePort:
     def get_grant(self, run_id: str) -> WorkflowRunLeaseGrant | None:
         return self._grants.get(run_id)
 
-    def record_resumed_grant(
-        self,
-        *,
-        run_id: str,
-        workflow_id: str,
-        spec_digest: str,
-        workflow_plan_digest: str,
-        semantics_version: str,
-        route_kind: RouteKindLiteral,
-        instance_name: str,
-        run_parameters_digest: str,
-        grant_generation: int,
-        owner_principal: str,
-        owner_role: OwnerRoleLiteral,
-        autonomy: AutonomyMode,
-        effective_target_scope: EffectiveTargetScope,
-        lane_caps: LaneCaps,
-        issued_at_us: int,
-        expires_at_us: int,
-    ) -> WorkflowRunLeaseGrant:
+    def record_resumed_grant(self, spec: ResumedGrantSpec) -> WorkflowRunLeaseGrant:
         """Record a freshly re-confirmed or auto-resumed grant for the active incarnation."""
         grant = WorkflowRunLeaseGrant(
             lease_request_id=f"wfres_{secrets.token_hex(12)}",
-            run_id=run_id,
-            workflow_id=workflow_id,
-            spec_digest=spec_digest,
-            workflow_plan_digest=workflow_plan_digest,
-            semantics_version=semantics_version,
-            route_kind=route_kind,
-            instance_name=instance_name,
-            run_parameters_digest=run_parameters_digest,
-            grant_generation=grant_generation,
+            run_id=spec.run_id,
+            workflow_id=spec.workflow_id,
+            spec_digest=spec.spec_digest,
+            workflow_plan_digest=spec.workflow_plan_digest,
+            semantics_version=spec.semantics_version,
+            route_kind=spec.route_kind,
+            instance_name=spec.instance_name,
+            run_parameters_digest=spec.run_parameters_digest,
+            grant_generation=spec.grant_generation,
             daemon_incarnation=self._daemon_incarnation,
-            owner_principal=owner_principal,
-            owner_role=owner_role,
-            autonomy=autonomy,
-            effective_target_scope=effective_target_scope,
+            owner_principal=spec.owner_principal,
+            owner_role=spec.owner_role,
+            autonomy=spec.autonomy,
+            effective_target_scope=spec.effective_target_scope,
             allowed_orchestrator_signals=frozenset(),
-            lane_caps=lane_caps,
-            nudge_caps_json="{}",
-            decisions_caps_json="{}",
-            blind_check_caps_json="{}",
-            issued_at_us=issued_at_us,
-            expires_at_us=expires_at_us,
+            lane_caps=spec.lane_caps,
+            nudge_caps_json=spec.nudge_caps_json,
+            decisions_caps_json=spec.decisions_caps_json,
+            blind_check_caps_json=spec.blind_check_caps_json,
+            issued_at_us=spec.issued_at_us,
+            expires_at_us=spec.expires_at_us,
             revoked=False,
         )
-        self._grants[run_id] = grant
+        self._grants[spec.run_id] = grant
         return grant
 
     def propose_run_lease(
@@ -496,8 +525,9 @@ class InMemoryWorkflowLeasePort:
         *,
         expected_workflow_plan_digest: str,
     ) -> WorkflowLeaseProposalReceipt:
+        validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         validate_hex_sha256(expected_workflow_plan_digest, label="expected_workflow_plan_digest")
-        if req.workflow_plan_digest != expected_workflow_plan_digest:
+        if not _digest_matches(req.workflow_plan_digest, expected_workflow_plan_digest):
             raise WorkflowLeaseError("PLAN_DIGEST_MISMATCH", "proposal digest mismatch")
         self._snapshot_seq += 1
         request_id = f"wfprop_{secrets.token_hex(16)}"
@@ -519,7 +549,13 @@ class InMemoryWorkflowLeasePort:
     ) -> WorkflowRunLeaseGrant:
         if actor.role != Role.OPERATOR:
             raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
-        self._verify_display_confirmation(req, display_confirmation)
+        validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
+        if actor.channel != "local_cli_attended":
+            raise WorkflowAuthError(
+                "UNSUPPORTED_CHANNEL",
+                "Direct mint_operator_lease requires local_cli_attended channel",
+            )
+        self._verify_display_confirmation(actor, req, display_confirmation)
         return self._mint_grant_in_tx(txn, req, now_us=now_us)
 
     def mint_auto_observer_lease(
@@ -531,6 +567,7 @@ class InMemoryWorkflowLeasePort:
     ) -> WorkflowRunLeaseGrant:
         if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
             raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "unsupported auto-observer role")
+        validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         if req.autonomy != "observe_only":
             raise WorkflowLeaseError("OBSERVE_ONLY_REQUIRED", "auto-observer requires observe_only")
         if not req.reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS:
@@ -541,15 +578,30 @@ class InMemoryWorkflowLeasePort:
 
     def _verify_display_confirmation(
         self,
+        actor: Principal,
         req: WorkflowRunLeaseRequest,
         conf: OperatorDisplayConfirmation,
     ) -> None:
+        if not isinstance(conf, OperatorDisplayConfirmation):
+            raise WorkflowAuthError(
+                ERR_OPERATOR_RECONFIRM_REQUIRED,
+                "OperatorDisplayConfirmation is required",
+            )
+        validate_hex_sha256(conf.limits_digest, label="limits_digest")
+        validate_opaque_id(conf.confirmed_by, label="confirmed_by")
+        require_strict_int(conf.confirmed_at_us, label="confirmed_at_us", min_value=0)
+        if req.limits_digest is not None and not _digest_matches(conf.limits_digest, req.limits_digest):
+            raise WorkflowAuthError(
+                ERR_OPERATOR_RECONFIRM_REQUIRED,
+                "OperatorDisplayConfirmation limits_digest does not match request",
+            )
         mismatches = (
-            conf.workflow_plan_digest != req.workflow_plan_digest,
-            conf.spec_digest != req.spec_digest,
+            not _digest_matches(conf.workflow_plan_digest, req.workflow_plan_digest),
+            not _digest_matches(conf.spec_digest, req.spec_digest),
             conf.reachable_effects != req.reachable_effects,
             conf.route_kind != req.route_kind,
-            conf.run_parameters_digest != req.run_parameters_digest,
+            not _digest_matches(conf.run_parameters_digest, req.run_parameters_digest),
+            not hmac.compare_digest(conf.confirmed_by, actor.identifier),
         )
         if any(mismatches):
             raise WorkflowAuthError(
@@ -622,21 +674,22 @@ class InMemoryWorkflowLeasePort:
             raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease expired for {run_id}")
         if grant.grant_generation != grant_generation:
             raise WorkflowLeaseError("GRANT_GENERATION_MISMATCH", f"Stale generation for {run_id}")
-        if grant.daemon_incarnation != self._daemon_incarnation:
+        if not _digest_matches(grant.daemon_incarnation, self._daemon_incarnation):
             raise WorkflowLeaseError("DAEMON_INCARNATION_MISMATCH", "Incarnation mismatch")
         expected_pins = (
-            grant.workflow_plan_digest == expected_plan_digest,
-            grant.spec_digest == expected_spec_digest,
+            _digest_matches(grant.workflow_plan_digest, expected_plan_digest),
+            _digest_matches(grant.spec_digest, expected_spec_digest),
             grant.route_kind == expected_route_kind,
             grant.semantics_version == expected_semantics_version,
             grant.instance_name == expected_instance_name,
-            grant.run_parameters_digest == expected_run_parameters_digest,
+            _digest_matches(grant.run_parameters_digest, expected_run_parameters_digest),
         )
         if not all(expected_pins):
             raise WorkflowLeaseError("LEASE_PIN_MISMATCH", f"Pinned lease field mismatch for {run_id}")
         return grant
 
     def revoke_lease(self, actor: Principal, run_id: str, reason: str) -> WorkflowLeaseRevocation:
+        validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         grant = self._grants.get(run_id)
         if grant is None:
             raise WorkflowLeaseError("LEASE_NOT_FOUND", f"Unknown lease {run_id}")
@@ -685,8 +738,6 @@ class InMemoryWorkflowLeasePort:
 
     def has_active_human_input_lease(self, sandbox_addr: str, incarnation_id: str) -> bool:
         if self.human_input_lease_unavailable:
-            from oc_workflow.errors import LeaseCheckUnavailableError
-
             raise LeaseCheckUnavailableError(
                 "INPUT_LEASE_CHECK_UNAVAILABLE", "Human input lease store unavailable"
             )

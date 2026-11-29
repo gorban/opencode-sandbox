@@ -3,6 +3,7 @@
 import copy
 from dataclasses import replace
 import json
+import sqlite3
 import unittest
 
 from oc_workflow.canonical import (
@@ -17,7 +18,9 @@ from oc_workflow.canonical import (
 from oc_workflow.errors import (
     ERR_GATE_MISSING_NON_APPROVING_ACTION,
     ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN,
+    ERR_OPERATOR_RECONFIRM_REQUIRED,
     ERR_SNAPSHOT_INTEGRITY_FAILED,
+    ERR_UNSUPPORTED_ROLE,
     ERR_WAVE1_CONSTRUCT_UNSUPPORTED,
     ERR_WAVE1_LIVE_ROUTE_FORBIDDEN,
     ERR_WAVE1_MODE_UNSUPPORTED,
@@ -27,6 +30,8 @@ from oc_workflow.errors import (
     ERR_WAVE1_SUPERVISION_UNSUPPORTED,
     ERR_WAVE1_SURFACE_UNSUPPORTED,
     ERR_WAVE1_USER_WORKFLOW_UNSUPPORTED,
+    WorkflowAuthError,
+    WorkflowLeaseError,
     WorkflowPolicyError,
     WorkflowSchemaError,
     WorkflowStoreError,
@@ -41,7 +46,18 @@ from oc_workflow.plan import (
     require_snapshot_integrity,
     verify_snapshot_integrity,
 )
-from oc_workflow.ports import SEMANTICS_VERSION_WAVE1
+from oc_workflow.ports import (
+    EffectiveTargetScope,
+    InMemoryWorkflowLeasePort,
+    LaneCaps,
+    OperatorDisplayConfirmation,
+    Principal,
+    ResumedGrantSpec,
+    Role,
+    SEMANTICS_VERSION_WAVE1,
+    VALID_PRINCIPAL_CHANNELS,
+    WorkflowRunLeaseRequest,
+)
 from oc_workflow.schema import (
     N2_ZERO_LIMIT_FIELDS,
     parse_and_validate_workflow_toml_wave1,
@@ -340,34 +356,38 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
 
         # Bad schema_version
         for bad_sv in ('schema_version = 2', 'schema_version = "workflow@2"', 'schema_version = true'):
+            bad_sv_toml = PRD_PIPELINE_TOML.replace("schema_version = 1", bad_sv)
             with self.assertRaises(WorkflowSchemaError):
                 parse_and_validate_workflow_toml_wave1(
-                    PRD_PIPELINE_TOML.replace("schema_version = 1", bad_sv),
+                    bad_sv_toml,
                     workflow_id="builtin/prd-delivery-pipeline",
                     is_builtin=True,
                 )
 
         # Unknown top-level key
+        extra_toml = 'extra_field = "nope"\n' + PRD_PIPELINE_TOML
         with self.assertRaises(WorkflowSchemaError):
             parse_and_validate_workflow_toml_wave1(
-                'extra_field = "nope"\n' + PRD_PIPELINE_TOML,
+                extra_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
 
         # Unsupported mode
+        bad_mode_toml = PRD_PIPELINE_TOML.replace('mode = "statechart"', 'mode = "fleet_supervisor"')
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace('mode = "statechart"', 'mode = "fleet_supervisor"'),
+                bad_mode_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
         self.assertEqual(ctx.exception.code, ERR_WAVE1_MODE_UNSUPPORTED)
 
         # Supervision table forbidden
+        sup_toml = PRD_PIPELINE_TOML + "\n[supervision]\nmode = 'none'\n"
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML + "\n[supervision]\nmode = 'none'\n",
+                sup_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -379,20 +399,22 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
             "\n[[timers]]\nname = 't1'\ninterval_s = 60\n",
             "\n[[signal_handlers]]\nsignal = 's1'\n",
         ):
+            construct_toml = PRD_PIPELINE_TOML + construct
             with self.assertRaises(WorkflowPolicyError) as ctx:
                 parse_and_validate_workflow_toml_wave1(
-                    PRD_PIPELINE_TOML + construct,
+                    construct_toml,
                     workflow_id="builtin/prd-delivery-pipeline",
                     is_builtin=True,
                 )
             self.assertEqual(ctx.exception.code, ERR_WAVE1_CONSTRUCT_UNSUPPORTED)
 
+        factory_toml = PRD_PIPELINE_TOML.replace(
+            'name = "safe_run_verify"',
+            'name = "safe_run_verify"\nfactory_id = "builtin/f1"',
+        )
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'name = "safe_run_verify"',
-                    'name = "safe_run_verify"\nfactory_id = "builtin/f1"',
-                ),
+                factory_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -411,11 +433,12 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, ERR_WAVE1_N2_LIMIT_FORBIDDEN)
 
         # Bool False for int N2 limit must also be rejected
+        bool_limit_toml = PRD_PIPELINE_TOML.replace(
+            "max_total_nudges_per_run = 0", "max_total_nudges_per_run = false"
+        )
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    "max_total_nudges_per_run = 0", "max_total_nudges_per_run = false"
-                ),
+                bool_limit_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -436,33 +459,36 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
             self.assertEqual(ctx.exception.code, ERR_WAVE1_SURFACE_UNSUPPORTED)
 
         # Disallowed state shape
+        bad_shape_toml = PRD_PIPELINE_TOML.replace('shape = "ship_lane"', 'shape = "scout_lane"')
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace('shape = "ship_lane"', 'shape = "scout_lane"'),
+                bad_shape_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
         self.assertEqual(ctx.exception.code, ERR_WAVE1_STATE_SHAPE_UNSUPPORTED)
 
         # verify_argv forbidden
+        verify_argv_toml = PRD_PIPELINE_TOML.replace(
+            'verify_profile = "pytest_unit"',
+            'verify_profile = "pytest_unit"\nverify_argv = ["pytest"]',
+        )
         with self.assertRaises(WorkflowSchemaError):
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'verify_profile = "pytest_unit"',
-                    'verify_profile = "pytest_unit"\nverify_argv = ["pytest"]',
-                ),
+                verify_argv_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
 
         # Predicate and transition-level effects forbidden
         for tr_extra in ('predicate = "true"', 'effects = ["spawn_lane"]'):
+            bad_tr_toml = PRD_PIPELINE_TOML.replace(
+                'when = "lane_completed"',
+                f'when = "lane_completed"\n{tr_extra}',
+            )
             with self.assertRaises(WorkflowPolicyError) as ctx:
                 parse_and_validate_workflow_toml_wave1(
-                    PRD_PIPELINE_TOML.replace(
-                        'when = "lane_completed"',
-                        f'when = "lane_completed"\n{tr_extra}',
-                    ),
+                    bad_tr_toml,
                     workflow_id="builtin/prd-delivery-pipeline",
                     is_builtin=True,
                 )
@@ -470,9 +496,10 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
 
     def test_t1_3_synthetic_containment_and_run_parameters_digest(self) -> None:
         # Live route in TOML rejected
+        live_toml = PRD_PIPELINE_TOML.replace('route_kind = "synthetic"', 'route_kind = "live"')
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace('route_kind = "synthetic"', 'route_kind = "live"'),
+                live_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -483,32 +510,30 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
             workflow_id="builtin/prd-delivery-pipeline",
             is_builtin=True,
         )
+        catalog = _make_catalog()
         # Live route_kind passed to compiler rejected
         with self.assertRaises(WorkflowPolicyError) as ctx:
             compile_workflow_plan_wave1(
                 spec,
                 skill_bytes=SKILL_BYTES,
-                model_catalog=_make_catalog(),
+                model_catalog=catalog,
                 route_kind="live",
             )
         self.assertEqual(ctx.exception.code, ERR_WAVE1_LIVE_ROUTE_FORBIDDEN)
 
         # Catalog containment checks
+        live_entry = ModelCatalogEntry(
+            route="synthetic:local-crew-v1",
+            route_kind="live",
+            provider_id="synthetic",
+            model_id="local-crew-v1",
+            capabilities=frozenset({"ship_lane_implementor"}),
+            requires_credentials=False,
+            egress_allowed=False,
+            max_call_cost_microusd=0,
+        )
         with self.assertRaises(WorkflowPolicyError) as ctx:
-            SyntheticModelCatalog(
-                (
-                    ModelCatalogEntry(
-                        route="synthetic:local-crew-v1",
-                        route_kind="live",
-                        provider_id="synthetic",
-                        model_id="local-crew-v1",
-                        capabilities=frozenset({"ship_lane_implementor"}),
-                        requires_credentials=False,
-                        egress_allowed=False,
-                        max_call_cost_microusd=0,
-                    ),
-                )
-            )
+            SyntheticModelCatalog((live_entry,))
         self.assertEqual(ctx.exception.code, ERR_WAVE1_LIVE_ROUTE_FORBIDDEN)
 
         for bad_kwargs in (
@@ -527,8 +552,9 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
                 "max_call_cost_microusd": 0,
             }
             entry_kwargs.update(bad_kwargs)
+            bad_entry = ModelCatalogEntry(**entry_kwargs)
             with self.assertRaises(WorkflowPolicyError):
-                SyntheticModelCatalog((ModelCatalogEntry(**entry_kwargs),))
+                SyntheticModelCatalog((bad_entry,))
 
         # Hostile run_parameters override rejected
         bad_params = dict(VALID_RUN_PARAMS, route_kind="live")
@@ -536,7 +562,7 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
             compile_workflow_plan_wave1(
                 spec,
                 skill_bytes=SKILL_BYTES,
-                model_catalog=_make_catalog(),
+                model_catalog=catalog,
                 run_parameters=bad_params,
             )
 
@@ -632,46 +658,50 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
             'target_selector = "all_running_sandboxes"',
             "allow_remote_workers = true",
         ):
+            bad_scope_toml = PRD_PIPELINE_TOML.replace(
+                'target_selector = "launched_targets"'
+                if "target_selector" in bad_scope
+                else "allow_remote_workers = false",
+                bad_scope,
+            )
             with self.assertRaises(WorkflowPolicyError):
                 parse_and_validate_workflow_toml_wave1(
-                    PRD_PIPELINE_TOML.replace(
-                        'target_selector = "launched_targets"'
-                        if "target_selector" in bad_scope
-                        else "allow_remote_workers = false",
-                        bad_scope,
-                    ),
+                    bad_scope_toml,
                     workflow_id="builtin/prd-delivery-pipeline",
                     is_builtin=True,
                 )
 
         # Non-empty bound_targets with launched_targets rejected
+        unexpected_bound_toml = PRD_PIPELINE_TOML.replace(
+            'target_selector = "launched_targets"',
+            'target_selector = "launched_targets"\nbound_targets = ["sb-1"]',
+        )
         with self.assertRaises(WorkflowSchemaError):
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'target_selector = "launched_targets"',
-                    'target_selector = "launched_targets"\nbound_targets = ["sb-1"]',
-                ),
+                unexpected_bound_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
 
         # Empty bound_targets with target_selector = "bound_targets" rejected
+        empty_bound_toml = PRD_PIPELINE_TOML.replace(
+            'target_selector = "launched_targets"',
+            'target_selector = "bound_targets"',
+        )
         with self.assertRaises(WorkflowSchemaError):
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'target_selector = "launched_targets"',
-                    'target_selector = "bound_targets"',
-                ),
+                empty_bound_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
 
         # observe_only with ship_lane rejected
+        observe_toml = PRD_PIPELINE_TOML.replace(
+            'autonomy = "nudge_bounded"', 'autonomy = "observe_only"'
+        )
         with self.assertRaises(WorkflowPolicyError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'autonomy = "nudge_bounded"', 'autonomy = "observe_only"'
-                ),
+                observe_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -757,10 +787,14 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
                     require_snapshot_integrity(tampered, **verify_kwargs)
                 self.assertEqual(ctx.exception.code, ERR_SNAPSHOT_INTEGRITY_FAILED)
 
-        # Tamper workflow_plan_digest top-level field
+        # Tamper workflow_plan_digest top-level field (including non-ASCII input)
         tampered_pd = copy.deepcopy(lock_dict)
         tampered_pd["workflow_plan_digest"] = "0" * 64
         self.assertFalse(verify_snapshot_integrity(tampered_pd, **verify_kwargs))
+
+        non_ascii_pd = copy.deepcopy(lock_dict)
+        non_ascii_pd["workflow_plan_digest"] = "é" * 64
+        self.assertFalse(verify_snapshot_integrity(non_ascii_pd, **verify_kwargs))
 
         # Tamper plan_body directly
         tampered_body = copy.deepcopy(lock_dict)
@@ -957,12 +991,13 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
         # P2-6: Huge TOML int / float / NaN / Inf / negative N2 spend limits fail closed (no OverflowError)
         for bad_spend in ("0.0001", "-1", "nan", "inf", "1" + "0" * 400):
             with self.subTest(bad_spend=bad_spend):
+                bad_spend_toml = PRD_PIPELINE_TOML.replace(
+                    "max_decisions_spend_usd = 0",
+                    f"max_decisions_spend_usd = {bad_spend}",
+                )
                 with self.assertRaises(WorkflowPolicyError) as ctx:
                     parse_and_validate_workflow_toml_wave1(
-                        PRD_PIPELINE_TOML.replace(
-                            "max_decisions_spend_usd = 0",
-                            f"max_decisions_spend_usd = {bad_spend}",
-                        ),
+                        bad_spend_toml,
                         workflow_id="builtin/prd-delivery-pipeline",
                         is_builtin=True,
                     )
@@ -980,33 +1015,36 @@ class TestWave1SchemaAndPlan(unittest.TestCase):
 
     def test_review_regressions_graph_and_lifecycle_edges(self) -> None:
         # 0 initial states
+        zero_init_toml = PRD_PIPELINE_TOML.replace("initial = true", "initial = false")
         with self.assertRaises(WorkflowSchemaError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace("initial = true", "initial = false"),
+                zero_init_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
         self.assertEqual(ctx.exception.code, "INVALID_INITIAL_COUNT")
 
         # 2 initial states
+        two_init_toml = PRD_PIPELINE_TOML.replace(
+            'name = "safe_run_verify"\nshape = "deterministic"\ninitial = false',
+            'name = "safe_run_verify"\nshape = "deterministic"\ninitial = true',
+        )
         with self.assertRaises(WorkflowSchemaError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'name = "safe_run_verify"\nshape = "deterministic"\ninitial = false',
-                    'name = "safe_run_verify"\nshape = "deterministic"\ninitial = true',
-                ),
+                two_init_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
         self.assertEqual(ctx.exception.code, "INVALID_INITIAL_COUNT")
 
         # initial=true and terminal=true on same state
+        init_term_toml = PRD_PIPELINE_TOML.replace(
+            'name = "completed"\nshape = "deterministic"\ninitial = false\nterminal = true',
+            'name = "completed"\nshape = "deterministic"\ninitial = true\nterminal = true',
+        )
         with self.assertRaises(WorkflowSchemaError) as ctx:
             parse_and_validate_workflow_toml_wave1(
-                PRD_PIPELINE_TOML.replace(
-                    'name = "completed"\nshape = "deterministic"\ninitial = false\nterminal = true',
-                    'name = "completed"\nshape = "deterministic"\ninitial = true\nterminal = true',
-                ),
+                init_term_toml,
                 workflow_id="builtin/prd-delivery-pipeline",
                 is_builtin=True,
             )
@@ -1189,6 +1227,298 @@ when = "gate_timeout_fail"
             is_builtin=True,
         )
         self.assertEqual(ok_indirect.state_map["implement"].max_spawns, 3)
+
+
+def _dict_row_factory(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> dict[str, object]:
+    return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
+
+
+class TestLeasePortSecurityAndResumedGrantSpec(unittest.TestCase):
+    def setUp(self) -> None:
+        self.incarnation = "a" * 64
+        self.port = InMemoryWorkflowLeasePort(self.incarnation)
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.execute(
+            "CREATE TABLE workflow_generation_seq (id INTEGER PRIMARY KEY, next_generation INTEGER NOT NULL)"
+        )
+        self.limits_digest = "d" * 64
+        self.req = WorkflowRunLeaseRequest(
+            workflow_id="builtin/prd-delivery-pipeline",
+            spec_digest="1" * 64,
+            workflow_plan_digest="2" * 64,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind="synthetic",
+            instance_name="prd-run-01",
+            owner_principal="op-local-1",
+            owner_role="operator",
+            autonomy="nudge_bounded",
+            requested_target_scope=EffectiveTargetScope(target_selector="launched_targets"),
+            run_parameters_digest="3" * 64,
+            reachable_effects=frozenset({"spawn_lane", "acquire_lane_lease"}),
+            lane_caps=LaneCaps(max_turns=12, max_review_rounds=2, max_spawns=4),
+            max_decisions_spend_microusd=0,
+            max_blind_check_spend_microusd=0,
+            requested_ttl_us=300_000_000,
+            limits_digest=self.limits_digest,
+        )
+        self.valid_conf = OperatorDisplayConfirmation(
+            workflow_plan_digest=self.req.workflow_plan_digest,
+            spec_digest=self.req.spec_digest,
+            reachable_effects=self.req.reachable_effects,
+            route_kind=self.req.route_kind,
+            run_parameters_digest=self.req.run_parameters_digest,
+            limits_digest=self.limits_digest,
+            confirmed_by="op-local-1",
+            confirmed_at_us=1_760_000_000_000_000,
+        )
+
+    def tearDown(self) -> None:
+        self.conn.close()
+
+    def test_s2_principal_channel_defaults_closed_and_enforced(self) -> None:
+        self.assertEqual(
+            VALID_PRINCIPAL_CHANNELS,
+            frozenset({"local_cli_attended", "dashboard_http", "orchestrator_mcp", "host_internal"}),
+        )
+        default_op = Principal(role=Role.OPERATOR, identifier="op-local-1")
+        self.assertEqual(default_op.channel, "dashboard_http")
+
+        for forbidden_channel in ("dashboard_http", "orchestrator_mcp", "host_internal"):
+            actor = Principal(
+                role=Role.OPERATOR,
+                identifier="op-local-1",
+                channel=forbidden_channel,  # type: ignore[arg-type]
+            )
+            with self.assertRaises(WorkflowAuthError) as ctx:
+                self.port.mint_operator_lease(
+                    self.conn,
+                    actor,
+                    self.req,
+                    display_confirmation=self.valid_conf,
+                    now_us=1_760_000_000_000_000,
+                )
+            self.assertEqual(ctx.exception.code, "UNSUPPORTED_CHANNEL")
+
+        non_op = Principal(
+            role=Role.ORCHESTRATOR,
+            identifier="orch-1",
+            channel="local_cli_attended",
+        )
+        with self.assertRaises(WorkflowAuthError) as ctx:
+            self.port.mint_operator_lease(
+                self.conn,
+                non_op,
+                self.req,
+                display_confirmation=self.valid_conf,
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(ctx.exception.code, ERR_UNSUPPORTED_ROLE)
+
+    def test_s2_display_confirmation_validation_and_success_with_dict_row_factory(self) -> None:
+        attended_op = Principal(
+            role=Role.OPERATOR,
+            identifier="op-local-1",
+            channel="local_cli_attended",
+        )
+
+        # Forged / non-hex limits_digest rejected
+        bad_hex_conf = replace(self.valid_conf, limits_digest="not-a-sha256")
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=bad_hex_conf,
+                now_us=1_760_000_000_000_000,
+            )
+
+        # Mismatched limits_digest against req.limits_digest rejected
+        mismatched_limits_conf = replace(self.valid_conf, limits_digest="e" * 64)
+        with self.assertRaises(WorkflowAuthError) as ctx:
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=mismatched_limits_conf,
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(ctx.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+
+        # Wrong confirmed_by rejected
+        wrong_actor_conf = replace(self.valid_conf, confirmed_by="op-other-2")
+        with self.assertRaises(WorkflowAuthError) as ctx:
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=wrong_actor_conf,
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(ctx.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+
+        # Negative confirmed_at_us rejected
+        neg_time_conf = replace(self.valid_conf, confirmed_at_us=-1)
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=neg_time_conf,
+                now_us=1_760_000_000_000_000,
+            )
+
+        # Non-OperatorDisplayConfirmation rejected
+        with self.assertRaises(WorkflowAuthError) as ctx:
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=None,  # type: ignore[arg-type]
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(ctx.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+
+        # Valid local_cli_attended mint succeeds with default tuple row_factory
+        grant1 = self.port.mint_operator_lease(
+            self.conn,
+            attended_op,
+            self.req,
+            display_confirmation=self.valid_conf,
+            now_us=1_760_000_000_000_000,
+        )
+        self.assertEqual(grant1.grant_generation, 1)
+        self.assertEqual(grant1.daemon_incarnation, self.incarnation)
+
+        # Also works seamlessly with dict row_factory
+        self.conn.row_factory = _dict_row_factory
+        grant2 = self.port.mint_operator_lease(
+            self.conn,
+            attended_op,
+            self.req,
+            display_confirmation=self.valid_conf,
+            now_us=1_760_000_000_000_000,
+        )
+        self.assertEqual(grant2.grant_generation, 2)
+
+    def test_s2_actor_identifier_validated_across_lease_methods(self) -> None:
+        bad_actor = Principal(
+            role=Role.OPERATOR,
+            identifier="bad/id with spaces",
+            channel="local_cli_attended",
+        )
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.propose_run_lease(
+                bad_actor,
+                self.req,
+                expected_workflow_plan_digest=self.req.workflow_plan_digest,
+            )
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.mint_operator_lease(
+                self.conn,
+                bad_actor,
+                self.req,
+                display_confirmation=self.valid_conf,
+                now_us=1_760_000_000_000_000,
+            )
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.mint_auto_observer_lease(
+                self.conn,
+                bad_actor,
+                self.req,
+                1_760_000_000_000_000,
+            )
+        with self.assertRaises(WorkflowSchemaError):
+            self.port.revoke_lease(bad_actor, "wfrun_missing", "test")
+
+    def test_g4_resumed_grant_spec_preserves_sub_caps_and_remote_workers(self) -> None:
+        scope = EffectiveTargetScope(
+            target_selector="bound_targets",
+            bound_targets=("sb-1",),
+            allow_remote_workers=True,
+        )
+        spec = ResumedGrantSpec(
+            run_id="wfrun_resumed_1",
+            workflow_id="builtin/prd-delivery-pipeline",
+            spec_digest="1" * 64,
+            workflow_plan_digest="2" * 64,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind="synthetic",
+            instance_name="prd-run-01",
+            run_parameters_digest="3" * 64,
+            grant_generation=7,
+            owner_principal="op-local-1",
+            owner_role="operator",
+            autonomy="nudge_bounded",
+            effective_target_scope=scope,
+            lane_caps=LaneCaps(max_turns=12, max_review_rounds=2, max_spawns=4),
+            issued_at_us=1_760_000_000_000_000,
+            expires_at_us=1_760_000_300_000_000,
+            nudge_caps_json='{"max_total":3}',
+            decisions_caps_json='{"max_spend_microusd":0}',
+            blind_check_caps_json='{"max_spend_microusd":500}',
+        )
+        grant = self.port.record_resumed_grant(spec)
+        self.assertEqual(grant.run_id, "wfrun_resumed_1")
+        self.assertEqual(grant.grant_generation, 7)
+        self.assertTrue(grant.effective_target_scope.allow_remote_workers)
+        self.assertEqual(grant.effective_target_scope.bound_targets, ("sb-1",))
+        self.assertEqual(grant.nudge_caps_json, '{"max_total":3}')
+        self.assertEqual(grant.decisions_caps_json, '{"max_spend_microusd":0}')
+        self.assertEqual(grant.blind_check_caps_json, '{"max_spend_microusd":500}')
+        self.assertEqual(self.port.get_grant("wfrun_resumed_1"), grant)
+
+    def test_s2_non_ascii_digests_fail_closed_without_type_error(self) -> None:
+        attended_op = Principal(
+            role=Role.OPERATOR,
+            identifier="op-local-1",
+            channel="local_cli_attended",
+        )
+        non_ascii_digest = "é" * 64
+
+        # propose_run_lease with non-ASCII req.workflow_plan_digest raises WorkflowLeaseError
+        non_ascii_req = replace(self.req, workflow_plan_digest=non_ascii_digest)
+        with self.assertRaises(WorkflowLeaseError) as ctx:
+            self.port.propose_run_lease(
+                attended_op,
+                non_ascii_req,
+                expected_workflow_plan_digest=self.req.workflow_plan_digest,
+            )
+        self.assertEqual(ctx.exception.code, "PLAN_DIGEST_MISMATCH")
+
+        # _verify_display_confirmation with non-ASCII workflow_plan_digest raises WorkflowAuthError
+        non_ascii_conf = replace(self.valid_conf, workflow_plan_digest=non_ascii_digest)
+        with self.assertRaises(WorkflowAuthError) as auth_ctx:
+            self.port.mint_operator_lease(
+                self.conn,
+                attended_op,
+                self.req,
+                display_confirmation=non_ascii_conf,
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(auth_ctx.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+
+        # verify_active_lease with non-ASCII expected_plan_digest raises WorkflowLeaseError
+        grant = self.port.mint_operator_lease(
+            self.conn,
+            attended_op,
+            self.req,
+            display_confirmation=self.valid_conf,
+            now_us=1_760_000_000_000_000,
+        )
+        with self.assertRaises(WorkflowLeaseError) as lease_ctx:
+            self.port.verify_active_lease(
+                self.conn,
+                run_id=grant.run_id,
+                grant_generation=grant.grant_generation,
+                expected_plan_digest=non_ascii_digest,
+                expected_spec_digest=grant.spec_digest,
+                expected_route_kind=grant.route_kind,
+                expected_semantics_version=grant.semantics_version,
+                expected_instance_name=grant.instance_name,
+                expected_run_parameters_digest=grant.run_parameters_digest,
+                now_us=1_760_000_000_000_000,
+            )
+        self.assertEqual(lease_ctx.exception.code, "LEASE_PIN_MISMATCH")
 
 
 if __name__ == "__main__":

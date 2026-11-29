@@ -11,22 +11,34 @@ import sqlite3
 import stat
 import time
 from typing import Any, Literal, Self
+from urllib.parse import quote
 
 from oc_workflow.canonical import (
     AUDIT_GENESIS_HASH,
     WORKFLOW_EVENT_HASH_DOMAIN,
     canonical_audit_json,
     canonical_json_str,
+    check_no_control_or_bidi,
     compute_audit_hash,
     domain_sha256,
     require_strict_int,
 )
 from oc_workflow.errors import WorkflowSchemaError, WorkflowStoreError
+from oc_workflow.ports import WorkflowLeasePort
+from oc_workflow.staging import open_trusted_dir_nofollow
 
 DEFAULT_DB_FILENAME = "registry.sqlite"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _VALID_SUPERSEDE_STATUSES = frozenset({"superseded", "expired"})
+_TERMINAL_NON_REVOKED_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_ERR_UNSAFE_DB_FILE = "UNSAFE_DB_FILE"
+_ERR_UNSAFE_SQLITE_PRAGMA = "UNSAFE_SQLITE_PRAGMA"
+_ERR_UNSAFE_SQLITE_SCHEMA = "UNSAFE_SQLITE_SCHEMA"
+_ERR_AUDIT_CHAIN_BROKEN = "AUDIT_CHAIN_BROKEN"
+_ERR_EVENT_CHAIN_BROKEN = "EVENT_CHAIN_BROKEN"
+_ERR_SUPERVISOR_META_MISSING = "SUPERVISOR_META_MISSING"
+_MSG_SUPERVISOR_META_MISSING = "supervisor_meta row 1 missing"
 
 WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
     {
@@ -470,81 +482,126 @@ _DDL_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def _reject_symlink_components(path: Path) -> Path:
-    if ".." in path.parts:
-        raise WorkflowStoreError("UNSAFE_STATE_DIR", f"Parent traversal not allowed in {path}")
-    full = path if path.is_absolute() else Path(os.getcwd()) / path
-    current = Path(full.anchor)
-    for part in full.parts[1:]:
-        current = current / part
-        try:
-            st = os.lstat(current)
-        except OSError as exc:
-            raise WorkflowStoreError(
-                "UNSAFE_STATE_DIR", f"Cannot stat path component {current}: {exc}"
-            ) from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise WorkflowStoreError("UNSAFE_STATE_DIR", f"Symlink component rejected: {current}")
-    return full
+def _dict_row_factory(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
+    return {col[0]: row[idx] for idx, col in enumerate(cursor.description or ())}
 
 
-def _validate_state_dir(state_dir: Path) -> Path:
-    full = _reject_symlink_components(state_dir)
-    try:
-        st = os.lstat(full)
-    except OSError as exc:
-        raise WorkflowStoreError("UNSAFE_STATE_DIR", f"Cannot stat state_dir {full}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise WorkflowStoreError("UNSAFE_STATE_DIR", f"state_dir must be a real directory: {full}")
-    if st.st_uid != os.getuid():
-        raise WorkflowStoreError("UNSAFE_STATE_DIR", f"state_dir not owned by current uid: {full}")
-    if st.st_mode & 0o022 != 0:
-        raise WorkflowStoreError("UNSAFE_STATE_DIR", f"state_dir is group/other writable: {full}")
-    return full
+def _first_column_value(row: Mapping[str, Any] | None) -> Any:
+    if row is None or not row:
+        return None
+    return next(iter(row.values()))
+
+
+def _require_in_transaction(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        raise WorkflowStoreError(
+            "TRANSACTION_REQUIRED",
+            "Write store helper must be called inside an active SQLite transaction",
+        )
+
+
+def _ascii_digest_equal(left: object, right: str) -> bool:
+    return (
+        type(left) is str
+        and left.isascii()
+        and right.isascii()
+        and hmac.compare_digest(left, right)
+    )
 
 
 def _validate_regular_private_stat(st: os.stat_result, label: str) -> None:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"{label} must be a regular file")
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"{label} must be a regular file")
     if st.st_nlink != 1:
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"{label} must not be hard-linked")
-    if st.st_uid != os.getuid():
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"{label} not owned by current uid")
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"{label} must not be hard-linked")
+    if st.st_uid != os.geteuid():
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"{label} not owned by current uid")
     if stat.S_IMODE(st.st_mode) != 0o600:
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"{label} mode must be 0o600")
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"{label} mode must be 0o600")
 
 
-def _verify_existing_sidecars(db_path: Path) -> None:
+def _verify_existing_sidecars(dir_fd: int, db_filename: str) -> None:
     for suffix in _SIDECAR_SUFFIXES:
-        sidecar = db_path.parent / f"{db_path.name}{suffix}"
+        sidecar_name = f"{db_filename}{suffix}"
         try:
-            fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(sidecar_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise WorkflowStoreError("UNSAFE_DB_FILE", f"Cannot open sidecar {sidecar}: {exc}") from exc
+            raise WorkflowStoreError(
+                _ERR_UNSAFE_DB_FILE, f"Cannot open sidecar {sidecar_name}: {exc}"
+            ) from exc
         try:
-            _validate_regular_private_stat(os.fstat(fd), str(sidecar))
+            _validate_regular_private_stat(os.fstat(fd), sidecar_name)
         finally:
             os.close(fd)
 
 
-def _ensure_private_db_file(db_path: Path) -> None:
+def _ensure_private_db_file(dir_fd: int, db_filename: str) -> tuple[int, int]:
     created = False
     try:
-        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            db_filename,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
         created = True
     except FileExistsError:
         try:
-            fd = os.open(db_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(db_filename, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         except OSError as exc:
-            raise WorkflowStoreError("UNSAFE_DB_FILE", f"Cannot open {db_path}: {exc}") from exc
+            raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"Cannot open {db_filename}: {exc}") from exc
     except OSError as exc:
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"Cannot create {db_path}: {exc}") from exc
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"Cannot create {db_filename}: {exc}") from exc
     try:
         if created:
             os.fchmod(fd, 0o600)
-        _validate_regular_private_stat(os.fstat(fd), str(db_path))
+        st = os.fstat(fd)
+        _validate_regular_private_stat(st, db_filename)
+        return st.st_dev, st.st_ino
+    finally:
+        os.close(fd)
+
+
+def _verify_connected_db_identity(
+    conn: sqlite3.Connection,
+    trusted_dir: Path,
+    dir_fd: int,
+    expected_dev_ino: tuple[int, int],
+) -> None:
+    recheck_fd = open_trusted_dir_nofollow(trusted_dir, max_mode_mask=0o077)
+    try:
+        orig_st = os.fstat(dir_fd)
+        recheck_st = os.fstat(recheck_fd)
+        if (orig_st.st_dev, orig_st.st_ino) != (recheck_st.st_dev, recheck_st.st_ino):
+            raise WorkflowStoreError(
+                _ERR_UNSAFE_DB_FILE,
+                f"state_dir changed identity during open: {trusted_dir}",
+            )
+    finally:
+        os.close(recheck_fd)
+
+    main_file: str | None = None
+    for row in conn.execute("PRAGMA main.database_list").fetchall():
+        if row.get("name") == "main":
+            raw_file = row.get("file")
+            main_file = raw_file if type(raw_file) is str else None
+            break
+    if not main_file:
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, "SQLite main database_list file missing")
+    try:
+        fd = os.open(main_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"Cannot verify connected DB {main_file}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        _validate_regular_private_stat(st, main_file)
+        if (st.st_dev, st.st_ino) != expected_dev_ino:
+            raise WorkflowStoreError(
+                _ERR_UNSAFE_DB_FILE,
+                f"Connected SQLite file identity mismatch: {main_file}",
+            )
     finally:
         os.close(fd)
 
@@ -553,19 +610,19 @@ def _apply_connection_pragmas(conn: sqlite3.Connection, busy_timeout_ms: int) ->
     conn.execute("PRAGMA trusted_schema = OFF")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
-    journal_mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
-    if journal_mode is None or str(journal_mode[0]).lower() != "wal":
-        raise WorkflowStoreError("UNSAFE_SQLITE_PRAGMA", "Failed to enable WAL journal_mode")
+    journal_mode = _first_column_value(conn.execute("PRAGMA journal_mode = WAL").fetchone())
+    if journal_mode is None or str(journal_mode).lower() != "wal":
+        raise WorkflowStoreError(_ERR_UNSAFE_SQLITE_PRAGMA, "Failed to enable WAL journal_mode")
     conn.execute("PRAGMA synchronous = FULL")
-    sync_row = conn.execute("PRAGMA synchronous").fetchone()
-    fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
-    ts_row = conn.execute("PRAGMA trusted_schema").fetchone()
-    if sync_row is None or int(sync_row[0]) != 2:
-        raise WorkflowStoreError("UNSAFE_SQLITE_PRAGMA", "PRAGMA synchronous is not FULL")
-    if fk_row is None or int(fk_row[0]) != 1:
-        raise WorkflowStoreError("UNSAFE_SQLITE_PRAGMA", "PRAGMA foreign_keys is not ON")
-    if ts_row is None or int(ts_row[0]) != 0:
-        raise WorkflowStoreError("UNSAFE_SQLITE_PRAGMA", "PRAGMA trusted_schema is not OFF")
+    sync_val = _first_column_value(conn.execute("PRAGMA synchronous").fetchone())
+    fk_val = _first_column_value(conn.execute("PRAGMA foreign_keys").fetchone())
+    ts_val = _first_column_value(conn.execute("PRAGMA trusted_schema").fetchone())
+    if sync_val is None or int(sync_val) != 2:
+        raise WorkflowStoreError(_ERR_UNSAFE_SQLITE_PRAGMA, "PRAGMA synchronous is not FULL")
+    if fk_val is None or int(fk_val) != 1:
+        raise WorkflowStoreError(_ERR_UNSAFE_SQLITE_PRAGMA, "PRAGMA foreign_keys is not ON")
+    if ts_val is None or int(ts_val) != 0:
+        raise WorkflowStoreError(_ERR_UNSAFE_SQLITE_PRAGMA, "PRAGMA trusted_schema is not OFF")
 
 
 def _is_virtual_table_sql(sql: object) -> bool:
@@ -582,19 +639,19 @@ def verify_sqlite_schema_hygiene(conn: sqlite3.Connection) -> None:
         obj_type = str(row["type"]).lower()
         if obj_type in ("trigger", "view"):
             raise WorkflowStoreError(
-                "UNSAFE_SQLITE_SCHEMA",
+                _ERR_UNSAFE_SQLITE_SCHEMA,
                 f"Disallowed SQLite {obj_type}: {row['name']}",
             )
         if _is_virtual_table_sql(row["sql"]):
             raise WorkflowStoreError(
-                "UNSAFE_SQLITE_SCHEMA",
+                _ERR_UNSAFE_SQLITE_SCHEMA,
                 f"Disallowed SQLite virtual table: {row['name']}",
             )
     for row in conn.execute("PRAGMA main.table_list").fetchall():
         tbl_type = str(row["type"]).lower()
         if tbl_type != "table":
             raise WorkflowStoreError(
-                "UNSAFE_SQLITE_SCHEMA",
+                _ERR_UNSAFE_SQLITE_SCHEMA,
                 f"Disallowed SQLite table_list type {tbl_type!r}: {row['name']}",
             )
 
@@ -608,7 +665,7 @@ def _verify_strict_tables(conn: sqlite3.Connection) -> None:
         entry = strict_map.get(tbl)
         if entry is None or entry != ("table", 1):
             raise WorkflowStoreError(
-                "UNSAFE_SQLITE_SCHEMA",
+                _ERR_UNSAFE_SQLITE_SCHEMA,
                 f"Required STRICT table missing or non-STRICT: {tbl}",
             )
 
@@ -618,8 +675,9 @@ def ensure_supervisor_meta_in_tx(
     *,
     now_us: int,
     journal_id: str | None = None,
-) -> sqlite3.Row:
+) -> dict[str, Any]:
     """Ensure supervisor_meta singleton row (id=1) exists and return it."""
+    _require_in_transaction(conn)
     require_strict_int(now_us, label="now_us", min_value=0)
     resolved_journal_id = journal_id or f"wfj_{secrets.token_hex(16)}"
     conn.execute(
@@ -632,8 +690,8 @@ def ensure_supervisor_meta_in_tx(
     )
     row = conn.execute("SELECT * FROM supervisor_meta WHERE id = 1").fetchone()
     if row is None:
-        raise WorkflowStoreError("SUPERVISOR_META_MISSING", "supervisor_meta row 1 missing")
-    return row
+        raise WorkflowStoreError(_ERR_SUPERVISOR_META_MISSING, _MSG_SUPERVISOR_META_MISSING)
+    return dict(row)
 
 
 def _initialize_schema(
@@ -743,30 +801,38 @@ def open_workflow_store(
         or "\x00" in db_filename
         or db_filename in (".", "..")
     ):
-        raise WorkflowStoreError("UNSAFE_DB_FILE", f"Invalid db_filename: {db_filename!r}")
-    trusted_dir = _validate_state_dir(Path(state_dir))
+        raise WorkflowStoreError(_ERR_UNSAFE_DB_FILE, f"Invalid db_filename: {db_filename!r}")
+    raw_state_dir = Path(state_dir)
+    trusted_dir = raw_state_dir if raw_state_dir.is_absolute() else Path.cwd() / raw_state_dir
     db_path = trusted_dir / db_filename
-    _verify_existing_sidecars(db_path)
-    _ensure_private_db_file(db_path)
-
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    dir_fd = open_trusted_dir_nofollow(trusted_dir, max_mode_mask=0o077)
     try:
-        _apply_connection_pragmas(conn, busy_timeout_ms)
-        verify_sqlite_schema_hygiene(conn)
-        init_ts = time.time_ns() // 1_000 if now_us is None else now_us
-        _initialize_schema(conn, init_supervisor_meta=init_supervisor_meta, now_us=init_ts)
-        verify_sqlite_schema_hygiene(conn)
-        _verify_strict_tables(conn)
-        _verify_existing_sidecars(db_path)
-    except BaseException:
-        conn.close()
-        raise
+        _verify_existing_sidecars(dir_fd, db_filename)
+        expected_dev_ino = _ensure_private_db_file(dir_fd, db_filename)
+
+        db_uri = f"file:{quote(str(db_path), safe='/')}?mode=rw"
+        conn = sqlite3.connect(db_uri, uri=True, isolation_level=None)
+        conn.row_factory = _dict_row_factory
+        try:
+            _verify_connected_db_identity(conn, trusted_dir, dir_fd, expected_dev_ino)
+            _apply_connection_pragmas(conn, busy_timeout_ms)
+            verify_sqlite_schema_hygiene(conn)
+            init_ts = time.time_ns() // 1_000 if now_us is None else now_us
+            _initialize_schema(conn, init_supervisor_meta=init_supervisor_meta, now_us=init_ts)
+            verify_sqlite_schema_hygiene(conn)
+            _verify_strict_tables(conn)
+            _verify_existing_sidecars(dir_fd, db_filename)
+        except BaseException:
+            conn.close()
+            raise
+    finally:
+        os.close(dir_fd)
     return WorkflowStore(state_dir=trusted_dir, db_path=db_path, conn=conn)
 
 
 def allocate_generations_in_tx(conn: sqlite3.Connection, count: int = 1) -> list[int]:
     """Allocate `count` strictly monotonic grant_generation integers from workflow_generation_seq."""
+    _require_in_transaction(conn)
     require_strict_int(count, label="count", min_value=1)
     conn.execute(
         "INSERT OR IGNORE INTO workflow_generation_seq (id, next_generation) VALUES (1, 1)"
@@ -797,6 +863,7 @@ def append_audit_log_in_tx(
     now_us: int,
 ) -> str:
     """Append a hash-chained audit_log entry matching oc_registry._compute_audit_hash and return entry_hash."""
+    _require_in_transaction(conn)
     require_strict_int(now_us, label="now_us", min_value=0)
     last_row = conn.execute(
         "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
@@ -831,17 +898,17 @@ _AUDIT_TEXT_COLUMNS = (
 )
 
 
-def _validate_audit_row_types(row: sqlite3.Row) -> int | float:
+def _validate_audit_row_types(row: Mapping[str, Any]) -> int | float:
     for col in _AUDIT_TEXT_COLUMNS:
         if type(row[col]) is not str:
             raise WorkflowStoreError(
-                "AUDIT_CHAIN_BROKEN",
+                _ERR_AUDIT_CHAIN_BROKEN,
                 f"audit_log non-TEXT column {col} at id={row['id']}",
             )
     created_at = row["created_at"]
     if type(created_at) not in (int, float) or not math.isfinite(float(created_at)):
         raise WorkflowStoreError(
-            "AUDIT_CHAIN_BROKEN",
+            _ERR_AUDIT_CHAIN_BROKEN,
             f"audit_log invalid created_at at id={row['id']}",
         )
     return created_at
@@ -860,9 +927,9 @@ def verify_audit_chain(conn: sqlite3.Connection) -> int:
     count = 0
     for row in rows:
         created_at = _validate_audit_row_types(row)
-        if not hmac.compare_digest(row["prev_hash"], expected_prev):
+        if not _ascii_digest_equal(row["prev_hash"], expected_prev):
             raise WorkflowStoreError(
-                "AUDIT_CHAIN_BROKEN",
+                _ERR_AUDIT_CHAIN_BROKEN,
                 f"audit_log prev_hash mismatch at id={row['id']}",
             )
         recomputed = compute_audit_hash(
@@ -874,9 +941,9 @@ def verify_audit_chain(conn: sqlite3.Connection) -> int:
             row["detail_json"],
             created_at,
         )
-        if not hmac.compare_digest(row["entry_hash"], recomputed):
+        if not _ascii_digest_equal(row["entry_hash"], recomputed):
             raise WorkflowStoreError(
-                "AUDIT_CHAIN_BROKEN",
+                _ERR_AUDIT_CHAIN_BROKEN,
                 f"audit_log entry_hash mismatch at id={row['id']}",
             )
         expected_prev = row["entry_hash"]
@@ -923,12 +990,13 @@ def append_workflow_event_in_tx(
     step_id: str | None = None,
 ) -> tuple[int, str]:
     """Append a hash-chained workflow_event_log row, update supervisor_meta and workflow_runs.last_event_seq."""
+    _require_in_transaction(conn)
     require_strict_int(now_us, label="now_us", min_value=0)
     meta = conn.execute(
         "SELECT current_epoch, last_event_seq, head_hash FROM supervisor_meta WHERE id = 1"
     ).fetchone()
     if meta is None:
-        raise WorkflowStoreError("SUPERVISOR_META_MISSING", "supervisor_meta row 1 missing")
+        raise WorkflowStoreError(_ERR_SUPERVISOR_META_MISSING, _MSG_SUPERVISOR_META_MISSING)
     next_seq = int(meta["last_event_seq"]) + 1
     supervisor_epoch = int(meta["current_epoch"])
     prev_hash = str(meta["head_hash"])
@@ -982,15 +1050,15 @@ def append_workflow_event_in_tx(
     return next_seq, entry_hash
 
 
-def _verify_event_row(row: sqlite3.Row, expected_seq: int, expected_prev: str) -> str:
+def _verify_event_row(row: Mapping[str, Any], expected_seq: int, expected_prev: str) -> str:
     if int(row["seq"]) != expected_seq:
         raise WorkflowStoreError(
-            "EVENT_CHAIN_BROKEN",
+            _ERR_EVENT_CHAIN_BROKEN,
             f"workflow_event_log sequence gap: expected {expected_seq}, got {row['seq']}",
         )
-    if not hmac.compare_digest(str(row["prev_hash"]), expected_prev):
+    if not _ascii_digest_equal(row["prev_hash"], expected_prev):
         raise WorkflowStoreError(
-            "EVENT_CHAIN_BROKEN",
+            _ERR_EVENT_CHAIN_BROKEN,
             f"workflow_event_log prev_hash mismatch at seq={row['seq']}",
         )
     recomputed = _compute_workflow_event_hash(
@@ -1004,12 +1072,61 @@ def _verify_event_row(row: sqlite3.Row, expected_seq: int, expected_prev: str) -
         created_at_us=int(row["created_at_us"]),
         prev_hash=str(row["prev_hash"]),
     )
-    if not hmac.compare_digest(str(row["entry_hash"]), recomputed):
+    if not _ascii_digest_equal(row["entry_hash"], recomputed):
         raise WorkflowStoreError(
-            "EVENT_CHAIN_BROKEN",
+            _ERR_EVENT_CHAIN_BROKEN,
             f"workflow_event_log entry_hash mismatch at seq={row['seq']}",
         )
     return str(row["entry_hash"])
+
+
+def _verify_all_runs_last_event_seq(
+    conn: sqlite3.Connection,
+    run_last_seqs: Mapping[str, int],
+) -> None:
+    run_rows = conn.execute("SELECT run_id, last_event_seq FROM workflow_runs").fetchall()
+    for run_row in run_rows:
+        rid = str(run_row["run_id"])
+        expected_run_seq = run_last_seqs.get(rid, 0)
+        if int(run_row["last_event_seq"]) != expected_run_seq:
+            raise WorkflowStoreError(
+                _ERR_EVENT_CHAIN_BROKEN,
+                f"workflow_runs.last_event_seq mismatch for {rid}",
+            )
+
+
+def _verify_supervisor_meta_head(
+    conn: sqlite3.Connection,
+    expected_seq: int,
+    expected_prev: str,
+) -> None:
+    meta = conn.execute(
+        "SELECT last_event_seq, head_hash FROM supervisor_meta WHERE id = 1"
+    ).fetchone()
+    if meta is None:
+        raise WorkflowStoreError(_ERR_EVENT_CHAIN_BROKEN, _MSG_SUPERVISOR_META_MISSING)
+    if int(meta["last_event_seq"]) != expected_seq or not _ascii_digest_equal(
+        meta["head_hash"], expected_prev
+    ):
+        raise WorkflowStoreError(
+            _ERR_EVENT_CHAIN_BROKEN,
+            "supervisor_meta head does not match workflow_event_log",
+        )
+
+
+def _verify_single_run_last_event_seq(
+    conn: sqlite3.Connection,
+    run_id: str,
+    run_last_seq: int,
+) -> None:
+    run_row = conn.execute(
+        "SELECT last_event_seq FROM workflow_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run_row is not None and int(run_row["last_event_seq"]) != run_last_seq:
+        raise WorkflowStoreError(
+            _ERR_EVENT_CHAIN_BROKEN,
+            f"workflow_runs.last_event_seq mismatch for {run_id}",
+        )
 
 
 def verify_workflow_event_chain(
@@ -1033,35 +1150,22 @@ def verify_workflow_event_chain(
     expected_prev = AUDIT_GENESIS_HASH
     run_last_seq = 0
     run_last_hash = AUDIT_GENESIS_HASH
+    run_last_seqs: dict[str, int] = {}
     for row in rows:
         expected_seq += 1
         expected_prev = _verify_event_row(row, expected_seq, expected_prev)
-        if run_id is not None and row["run_id"] == run_id:
-            run_last_seq = expected_seq
-            run_last_hash = expected_prev
+        row_run_id = row["run_id"]
+        if row_run_id is not None:
+            run_last_seqs[str(row_run_id)] = expected_seq
+            if run_id is not None and row_run_id == run_id:
+                run_last_seq = expected_seq
+                run_last_hash = expected_prev
 
-    meta = conn.execute(
-        "SELECT last_event_seq, head_hash FROM supervisor_meta WHERE id = 1"
-    ).fetchone()
-    if meta is None:
-        raise WorkflowStoreError("EVENT_CHAIN_BROKEN", "supervisor_meta row 1 missing")
-    if int(meta["last_event_seq"]) != expected_seq or not hmac.compare_digest(
-        str(meta["head_hash"]), expected_prev
-    ):
-        raise WorkflowStoreError(
-            "EVENT_CHAIN_BROKEN",
-            "supervisor_meta head does not match workflow_event_log",
-        )
+    _verify_supervisor_meta_head(conn, expected_seq, expected_prev)
     if run_id is not None:
-        run_row = conn.execute(
-            "SELECT last_event_seq FROM workflow_runs WHERE run_id = ?", (run_id,)
-        ).fetchone()
-        if run_row is not None and int(run_row["last_event_seq"]) != run_last_seq:
-            raise WorkflowStoreError(
-                "EVENT_CHAIN_BROKEN",
-                f"workflow_runs.last_event_seq mismatch for {run_id}",
-            )
+        _verify_single_run_last_event_seq(conn, run_id, run_last_seq)
         return run_last_seq, run_last_hash
+    _verify_all_runs_last_event_seq(conn, run_last_seqs)
     return expected_seq, expected_prev
 
 
@@ -1073,7 +1177,7 @@ def _supersede_single_awakeable_in_tx(
     new_status: str,
     reason: str,
     now_us: int,
-) -> list[sqlite3.Row]:
+) -> list[dict[str, Any]]:
     conn.execute(
         """
         UPDATE workflow_awakeables
@@ -1120,7 +1224,7 @@ def _supersede_all_run_awakeables_in_tx(
     new_status: str,
     reason: str,
     now_us: int,
-) -> list[sqlite3.Row]:
+) -> list[dict[str, Any]]:
     conn.execute(
         """
         UPDATE workflow_awakeables
@@ -1168,6 +1272,7 @@ def supersede_gate_in_tx(
     awakeable_ref: str | None = None,
 ) -> list[str]:
     """Atomically invalidate open awakeables, close open inbox items, and bump human_inbox_seq."""
+    _require_in_transaction(conn)
     if type(new_status) is not str or new_status not in _VALID_SUPERSEDE_STATUSES:
         raise WorkflowSchemaError("INVALID_GATE_STATUS", f"Unsupported supersede status: {new_status!r}")
     require_strict_int(now_us, label="now_us", min_value=0)
@@ -1192,3 +1297,150 @@ def supersede_gate_in_tx(
     if affected_item_ids:
         conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
     return affected_item_ids
+
+
+def _cleanup_revoked_run_resources_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    reason: str,
+    now_us: int,
+) -> list[str]:
+    superseded_item_ids = supersede_gate_in_tx(
+        conn,
+        run_id=run_id,
+        new_status="superseded",
+        reason=reason,
+        now_us=now_us,
+    )
+    conn.execute(
+        """
+        UPDATE workflow_lane_state
+           SET status = 'revoked',
+               awaiting_awakeable_ref = NULL,
+               updated_at_us = ?
+         WHERE run_id = ?
+           AND status NOT IN ('completed', 'failed', 'cancelled', 'revoked')
+        """,
+        (now_us, run_id),
+    )
+    conn.execute(
+        """
+        UPDATE workflow_steps
+           SET status = 'cancelled',
+               failure_reason = ?,
+               updated_at_us = ?
+         WHERE run_id = ?
+           AND status IN ('pending', 'leased', 'awaiting_gate')
+        """,
+        (reason, now_us, run_id),
+    )
+    conn.execute(
+        """
+        UPDATE workflow_timers
+           SET status = 'cancelled',
+               suspended_at_us = NULL
+         WHERE run_id = ?
+           AND status IN ('pending', 'suspended')
+        """,
+        (run_id,),
+    )
+    conn.execute(
+        "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+        (run_id,),
+    )
+    conn.execute(
+        "DELETE FROM workflow_observer_subscriptions WHERE run_id = ?",
+        (run_id,),
+    )
+    return superseded_item_ids
+
+
+def revoke_run_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    actor_id: str,
+    reason: str,
+    now_us: int,
+    lease_port: WorkflowLeasePort | None = None,
+) -> list[str]:
+    """Atomically revoke a workflow run, cancel active work/timers, supersede gates, and release leases."""
+    _require_in_transaction(conn)
+    require_strict_int(now_us, label="now_us", min_value=0)
+    check_no_control_or_bidi(reason, label="reason")
+    if not reason.strip():
+        raise WorkflowSchemaError("INVALID_REASON", "reason must be non-empty")
+    check_no_control_or_bidi(actor_id, label="actor_id")
+    if not actor_id.strip():
+        raise WorkflowSchemaError("INVALID_ACTOR_ID", "actor_id must be non-empty")
+
+    run_row = conn.execute(
+        "SELECT run_id, status, grant_generation FROM workflow_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if run_row is None:
+        raise WorkflowStoreError("RUN_NOT_FOUND", f"Workflow run not found: {run_id}")
+
+    current_status = str(run_row["status"])
+    if current_status in _TERMINAL_NON_REVOKED_RUN_STATUSES:
+        return []
+    if current_status == "revoked":
+        return _cleanup_revoked_run_resources_in_tx(
+            conn,
+            run_id=run_id,
+            reason=reason,
+            now_us=now_us,
+        )
+
+    conn.execute(
+        """
+        UPDATE workflow_runs
+           SET status = 'revoked',
+               pause_reasons_json = '[]',
+               paused_at_us = NULL,
+               state_version = state_version + 1,
+               updated_at_us = ?
+         WHERE run_id = ?
+        """,
+        (now_us, run_id),
+    )
+    superseded_item_ids = _cleanup_revoked_run_resources_in_tx(
+        conn,
+        run_id=run_id,
+        reason=reason,
+        now_us=now_us,
+    )
+    if lease_port is not None:
+        lease_port.release_run_lease_in_tx(
+            conn,
+            run_id=run_id,
+            grant_generation=int(run_row["grant_generation"]),
+            reason=reason,
+            now_us=now_us,
+        )
+
+    append_workflow_event_in_tx(
+        conn,
+        run_id=run_id,
+        event_type="run_revoked",
+        payload={
+            "actor_id": actor_id,
+            "reason": reason,
+            "superseded_item_ids": superseded_item_ids,
+        },
+        now_us=now_us,
+    )
+    append_audit_log_in_tx(
+        conn,
+        actor=actor_id,
+        action="workflow.revoked",
+        target=run_id,
+        outcome="revoked",
+        detail={
+            "reason": reason,
+            "superseded_item_ids": superseded_item_ids,
+        },
+        now_us=now_us,
+    )
+    return superseded_item_ids

@@ -587,7 +587,7 @@ def _parse_lock_dict(plan_json_or_dict: str | bytes | Mapping[str, Any]) -> dict
                 parse_constant=_reject_json_constant,
                 object_pairs_hook=_reject_duplicate_json_keys,
             )
-        except (ValueError, UnicodeDecodeError):
+        except ValueError:
             return None
         return parsed if isinstance(parsed, dict) else None
     return None
@@ -637,6 +637,18 @@ def _check_top_level_envelope(lock: Mapping[str, Any]) -> bool:
     return True
 
 
+def _ascii_digest_matches(actual: object, expected: object) -> bool:
+    return (
+        isinstance(actual, str)
+        and type(actual) is str
+        and isinstance(expected, str)
+        and type(expected) is str
+        and actual.isascii()
+        and expected.isascii()
+        and hmac.compare_digest(actual, expected)
+    )
+
+
 def _check_expected_pins(
     lock: Mapping[str, Any],
     *,
@@ -648,18 +660,9 @@ def _check_expected_pins(
     expected_skill_sha256: str | None,
     expected_autonomy: str | None,
 ) -> bool:
-    lock_plan_digest = lock.get("workflow_plan_digest")
-    lock_spec_digest = lock.get("spec_digest")
-    lock_skill_sha = lock.get("skill_sha256")
-    if (
-        type(lock_plan_digest) is not str
-        or type(lock_spec_digest) is not str
-        or type(lock_skill_sha) is not str
-    ):
+    if not _ascii_digest_matches(lock.get("workflow_plan_digest"), expected_plan_digest):
         return False
-    if not hmac.compare_digest(lock_plan_digest, expected_plan_digest):
-        return False
-    if not hmac.compare_digest(lock_spec_digest, expected_spec_digest):
+    if not _ascii_digest_matches(lock.get("spec_digest"), expected_spec_digest):
         return False
     if (
         lock.get("workflow_id") != expected_workflow_id
@@ -668,8 +671,8 @@ def _check_expected_pins(
         or lock.get("excerpt_disclosure") != "none"
     ):
         return False
-    if expected_skill_sha256 is not None and not hmac.compare_digest(
-        lock_skill_sha, expected_skill_sha256
+    if expected_skill_sha256 is not None and not _ascii_digest_matches(
+        lock.get("skill_sha256"), expected_skill_sha256
     ):
         return False
     if expected_autonomy is not None and lock.get("autonomy") != expected_autonomy:

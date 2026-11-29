@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from oc_workflow.canonical import (
     AUDIT_GENESIS_HASH,
@@ -22,7 +23,9 @@ from oc_workflow.store import (
     allocate_generations_in_tx,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
+    ensure_supervisor_meta_in_tx,
     open_workflow_store,
+    revoke_run_in_tx,
     supersede_gate_in_tx,
     verify_audit_chain,
     verify_workflow_event_chain,
@@ -202,15 +205,20 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                 for tbl in WORKFLOW_STRICT_TABLES:
                     self.assertEqual(strict_rows.get(tbl), 1, f"{tbl} must be STRICT")
 
-                self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
-                self.assertEqual(int(conn.execute("PRAGMA synchronous").fetchone()[0]), 2)
-                self.assertEqual(int(conn.execute("PRAGMA foreign_keys").fetchone()[0]), 1)
-                self.assertEqual(int(conn.execute("PRAGMA trusted_schema").fetchone()[0]), 0)
-                self.assertEqual(int(conn.execute("PRAGMA busy_timeout").fetchone()[0]), 5000)
+                self.assertEqual(
+                    str(conn.execute("PRAGMA journal_mode").fetchone()["journal_mode"]).lower(),
+                    "wal",
+                )
+                self.assertEqual(int(conn.execute("PRAGMA synchronous").fetchone()["synchronous"]), 2)
+                self.assertEqual(int(conn.execute("PRAGMA foreign_keys").fetchone()["foreign_keys"]), 1)
+                self.assertEqual(
+                    int(conn.execute("PRAGMA trusted_schema").fetchone()["trusted_schema"]), 0
+                )
+                self.assertEqual(int(conn.execute("PRAGMA busy_timeout").fetchone()["timeout"]), 5000)
 
             # STRICT rejects text in an INTEGER column
-            with self.assertRaises(sqlite3.IntegrityError):
-                with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                with self.assertRaises(sqlite3.IntegrityError):
                     conn.execute(
                         "UPDATE workflow_generation_seq SET next_generation = 'not-an-int' WHERE id = 1"
                     )
@@ -234,8 +242,8 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                 )
 
             # observe_only run cannot acquire exclusive lane lease
-            with self.assertRaises(sqlite3.IntegrityError):
-                with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                with self.assertRaises(sqlite3.IntegrityError):
                     conn.execute(
                         """
                         INSERT INTO workflow_lane_leases
@@ -247,8 +255,8 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                     )
 
             # exclusive run cannot insert observer subscription
-            with self.assertRaises(sqlite3.IntegrityError):
-                with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                with self.assertRaises(sqlite3.IntegrityError):
                     conn.execute(
                         """
                         INSERT INTO workflow_observer_subscriptions
@@ -292,15 +300,15 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                 )
 
             # auto_resolve_guard forbidden when lane_paused = 1 or awakeable_ref IS NOT NULL
-            with self.assertRaises(sqlite3.IntegrityError):
-                with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                with self.assertRaises(sqlite3.IntegrityError):
                     conn.execute(
                         "UPDATE human_inbox_items SET auto_resolve_guard = 'progress' WHERE item_id = 'gate_ok'"
                     )
 
             # lane_paused = 1 requires source_kind = 'host_workflow_engine' and awakeable_ref IS NOT NULL
-            with self.assertRaises(sqlite3.IntegrityError):
-                with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                with self.assertRaises(sqlite3.IntegrityError):
                     conn.execute(
                         """
                         INSERT INTO human_inbox_items
@@ -331,21 +339,47 @@ class TestWorkflowStoreHardening(unittest.TestCase):
 
         with self.assertRaises(WorkflowStoreError) as ctx:
             open_workflow_store(link_dir)
-        self.assertEqual(ctx.exception.code, "UNSAFE_STATE_DIR")
+        self.assertTrue(ctx.exception.code.startswith("UNTRUSTED_"), ctx.exception.code)
 
-        nested = _make_private_dir(real_dir, "child")
-        del nested
+        _make_private_dir(real_dir, "child")
+        linked_child = link_dir / "child"
         with self.assertRaises(WorkflowStoreError) as ctx2:
-            open_workflow_store(link_dir / "child")
-        self.assertEqual(ctx2.exception.code, "UNSAFE_STATE_DIR")
+            open_workflow_store(linked_child)
+        self.assertTrue(ctx2.exception.code.startswith("UNTRUSTED_"), ctx2.exception.code)
 
-    def test_rejects_group_writable_state_dir(self) -> None:
-        bad_dir = self.root / "bad_mode"
-        bad_dir.mkdir()
-        os.chmod(bad_dir, 0o775)
-        with self.assertRaises(WorkflowStoreError) as ctx:
-            open_workflow_store(bad_dir)
-        self.assertEqual(ctx.exception.code, "UNSAFE_STATE_DIR")
+    def test_rejects_group_writable_and_world_readable_state_dir(self) -> None:
+        for mode_label, mode_val in (("group_writable_0775", 0o775), ("group_readable_0755", 0o755)):
+            with self.subTest(mode=mode_label):
+                bad_dir = self.root / f"bad_{mode_label}"
+                bad_dir.mkdir()
+                os.chmod(bad_dir, mode_val)
+                with self.assertRaises(WorkflowStoreError) as ctx:
+                    open_workflow_store(bad_dir)
+                self.assertEqual(ctx.exception.code, "UNTRUSTED_DIR_MODE")
+
+    def test_rejects_world_writable_non_sticky_parent(self) -> None:
+        parent = self.root / "world_parent"
+        parent.mkdir()
+        os.chmod(parent, 0o777)
+        try:
+            child = _make_private_dir(parent, "state")
+            with self.assertRaises(WorkflowStoreError) as ctx:
+                open_workflow_store(child)
+            self.assertEqual(ctx.exception.code, "UNTRUSTED_PARENT_WORLD_WRITABLE")
+        finally:
+            os.chmod(parent, 0o700)
+
+    def test_rejects_opencode_sandbox_home(self) -> None:
+        fake_home = _make_private_dir(self.root, "fake_home")
+        fake_sandbox = _make_private_dir(fake_home, "opencode-sandbox")
+        nested_state = _make_private_dir(fake_sandbox, "state")
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            with self.assertRaises(WorkflowStoreError) as ctx1:
+                open_workflow_store(fake_sandbox)
+            self.assertTrue(ctx1.exception.code.startswith("UNTRUSTED_"), ctx1.exception.code)
+            with self.assertRaises(WorkflowStoreError) as ctx2:
+                open_workflow_store(nested_state)
+            self.assertTrue(ctx2.exception.code.startswith("UNTRUSTED_"), ctx2.exception.code)
 
     def test_rejects_symlink_and_bad_mode_and_hardlink_db_file(self) -> None:
         state_dir = _make_private_dir(self.root, "state_sym")
@@ -459,10 +493,13 @@ class TestWorkflowStorePrimitives(unittest.TestCase):
 
     def test_write_tx_rollback_and_no_nesting(self) -> None:
         with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
-            with self.assertRaises(RuntimeError):
+            def _abort_tx() -> None:
                 with store.write_tx() as conn:
                     allocate_generations_in_tx(conn, count=2)
                     raise RuntimeError("abort tx")
+
+            with self.assertRaises(RuntimeError):
+                _abort_tx()
 
             with store.write_tx() as conn:
                 gens = allocate_generations_in_tx(conn, count=1)
@@ -705,9 +742,9 @@ class TestWorkflowStorePrimitives(unittest.TestCase):
                 )
 
             # Invalid and unhashable status rejected
-            for bad_status in ("resolved", ["superseded"]):
-                with self.assertRaises(WorkflowSchemaError):
-                    with store.write_tx() as conn:
+            with store.write_tx() as conn:
+                for bad_status in ("resolved", ["superseded"]):
+                    with self.assertRaises(WorkflowSchemaError):
                         supersede_gate_in_tx(
                             conn,
                             run_id="wfrun_gate",
@@ -754,7 +791,9 @@ class TestWorkflowStorePrimitives(unittest.TestCase):
                 self.assertEqual(item_b["status"], "open")
 
                 seq1 = int(
-                    conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[0]
+                    conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[
+                        "last_seq"
+                    ]
                 )
                 self.assertEqual(seq1, 1)
 
@@ -786,9 +825,468 @@ class TestWorkflowStorePrimitives(unittest.TestCase):
                 self.assertEqual(int(item_b["item_revision"]), 2)
 
                 seq2 = int(
-                    conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[0]
+                    conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()[
+                        "last_seq"
+                    ]
                 )
                 self.assertEqual(seq2, 2)
+
+    def test_in_tx_helpers_require_active_transaction(self) -> None:
+        with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
+            conn = store.conn
+            self.assertFalse(conn.in_transaction)
+            calls = (
+                ("ensure_supervisor_meta_in_tx", lambda: ensure_supervisor_meta_in_tx(conn, now_us=_NOW_US)),
+                ("allocate_generations_in_tx", lambda: allocate_generations_in_tx(conn, count=1)),
+                (
+                    "append_audit_log_in_tx",
+                    lambda: append_audit_log_in_tx(
+                        conn,
+                        actor="op:alice",
+                        action="workflow.ping",
+                        target="wfrun_1",
+                        outcome="ok",
+                        detail={},
+                        now_us=_NOW_US,
+                    ),
+                ),
+                (
+                    "append_workflow_event_in_tx",
+                    lambda: append_workflow_event_in_tx(
+                        conn,
+                        run_id=None,
+                        event_type="ping",
+                        payload={},
+                        now_us=_NOW_US,
+                    ),
+                ),
+                (
+                    "supersede_gate_in_tx",
+                    lambda: supersede_gate_in_tx(
+                        conn,
+                        run_id="wfrun_1",
+                        new_status="superseded",
+                        reason="test",
+                        now_us=_NOW_US,
+                    ),
+                ),
+                (
+                    "revoke_run_in_tx",
+                    lambda: revoke_run_in_tx(
+                        conn,
+                        run_id="wfrun_1",
+                        actor_id="op:alice",
+                        reason="test",
+                        now_us=_NOW_US,
+                    ),
+                ),
+            )
+            for name, fn in calls:
+                with self.subTest(helper=name):
+                    with self.assertRaises(WorkflowStoreError) as ctx:
+                        fn()
+                    self.assertEqual(ctx.exception.code, "TRANSACTION_REQUIRED")
+
+    def test_verify_workflow_event_chain_global_detects_tampered_run_last_event_seq(self) -> None:
+        with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
+            with store.write_tx() as conn:
+                _seed_snapshot_and_run(conn, run_id="wfrun_with_ev", instance_name="inst-ev")
+                _seed_snapshot_and_run(conn, run_id="wfrun_zero_ev", instance_name="inst-zero")
+                append_workflow_event_in_tx(
+                    conn,
+                    run_id="wfrun_with_ev",
+                    event_type="run_started",
+                    payload={"ok": True},
+                    now_us=_NOW_US + 10,
+                )
+
+            with store.read_conn() as conn:
+                seq, _ = verify_workflow_event_chain(conn)
+                self.assertEqual(seq, 1)
+
+            # Tamper run with events
+            with store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_runs SET last_event_seq = 0 WHERE run_id = 'wfrun_with_ev'"
+                )
+            with store.read_conn() as conn:
+                with self.assertRaises(WorkflowStoreError) as ctx1:
+                    verify_workflow_event_chain(conn)
+                self.assertEqual(ctx1.exception.code, "EVENT_CHAIN_BROKEN")
+            with store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_runs SET last_event_seq = 1 WHERE run_id = 'wfrun_with_ev'"
+                )
+
+            # Tamper run with 0 events
+            with store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_runs SET last_event_seq = 1 WHERE run_id = 'wfrun_zero_ev'"
+                )
+            with store.read_conn() as conn:
+                with self.assertRaises(WorkflowStoreError) as ctx2:
+                    verify_workflow_event_chain(conn)
+                self.assertEqual(ctx2.exception.code, "EVENT_CHAIN_BROKEN")
+
+    def test_revoke_run_in_tx_cancels_active_preserves_terminal_and_uncertain(self) -> None:
+        class _RecordingLeasePort:
+            def __init__(self) -> None:
+                self.released: list[tuple[str, int, str, int]] = []
+
+            def release_run_lease_in_tx(
+                self,
+                txn: sqlite3.Connection,
+                *,
+                run_id: str,
+                grant_generation: int,
+                reason: str,
+                now_us: int,
+            ) -> None:
+                del txn
+                self.released.append((run_id, grant_generation, reason, now_us))
+
+        lease_port = _RecordingLeasePort()
+        with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
+            with store.write_tx() as conn:
+                _seed_snapshot_and_run(conn, run_id="wfrun_rev", instance_name="inst-rev")
+                conn.execute(
+                    """
+                    UPDATE workflow_runs
+                       SET status = 'paused',
+                           pause_reasons_json = '["manual_pause"]',
+                           paused_at_us = ?
+                     WHERE run_id = 'wfrun_rev'
+                    """,
+                    (_NOW_US,),
+                )
+                # Gate lane (lane_paused + awaiting_gate step + awakeable + open inbox item)
+                _seed_lane_step_gate(
+                    conn,
+                    run_id="wfrun_rev",
+                    lane_key="lane-gate",
+                    step_id="step-gate",
+                    token_hash=_SHA_D,
+                    item_id="gate_rev",
+                )
+                # Active lane with pending, leased, uncertain_needs_reconcile, and completed steps
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_state
+                        (run_id, lane_key, current_state, active_step_id, lane_seq,
+                         spawns_used, iteration_counts_json, status, updated_at_us)
+                    VALUES ('wfrun_rev', 'lane-active', 'verify', 'step-leased', 1, 0, '{}', 'active', ?)
+                    """,
+                    (_NOW_US,),
+                )
+                # Already-terminal lanes that MUST be preserved
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_state
+                        (run_id, lane_key, current_state, active_step_id, lane_seq,
+                         spawns_used, iteration_counts_json, status, updated_at_us)
+                    VALUES
+                        ('wfrun_rev', 'lane-done', 'done', 'step-done', 2, 0, '{}', 'completed', ?),
+                        ('wfrun_rev', 'lane-fail', 'err', 'step-fail', 2, 0, '{}', 'failed', ?)
+                    """,
+                    (_NOW_US, _NOW_US),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO workflow_steps
+                        (run_id, step_id, lane_key, step_order, state_name, step_kind,
+                         effects_json, side_effecting, status, updated_at_us)
+                    VALUES
+                        ('wfrun_rev', 'step-pending', 'lane-active', 1, 'verify', 'execute', '["run_safe_verify"]', 0, 'pending', ?),
+                        ('wfrun_rev', 'step-leased', 'lane-active', 2, 'verify', 'execute', '["run_safe_verify"]', 0, 'leased', ?),
+                        ('wfrun_rev', 'step-uncertain', 'lane-active', 3, 'ship', 'execute', '["spawn_lane"]', 1, 'uncertain_needs_reconcile', ?),
+                        ('wfrun_rev', 'step-done', 'lane-done', 4, 'done', 'execute', '["terminal_complete"]', 0, 'completed', ?)
+                    """,
+                    (_NOW_US, _NOW_US, _NOW_US, _NOW_US),
+                )
+                # Timers: pending, suspended (with suspended_at_us), fired
+                conn.execute(
+                    """
+                    INSERT INTO workflow_timers
+                        (timer_id, run_id, lane_key, fire_at_monotonic_offset, fire_at_wall_us,
+                         kind, payload_json, status, suspended_at_us, created_at_us)
+                    VALUES
+                        ('tmr-pending', 'wfrun_rev', 'lane-active', 100, ?, 'tick', '{}', 'pending', NULL, ?),
+                        ('tmr-suspended', 'wfrun_rev', 'lane-active', 200, ?, 'tick', '{}', 'suspended', ?, ?),
+                        ('tmr-fired', 'wfrun_rev', 'lane-done', 50, ?, 'tick', '{}', 'fired', NULL, ?)
+                    """,
+                    (
+                        _NOW_US + 100,
+                        _NOW_US,
+                        _NOW_US + 200,
+                        _NOW_US + 50,
+                        _NOW_US,
+                        _NOW_US + 50,
+                        _NOW_US,
+                    ),
+                )
+                # Exclusive lane lease
+                conn.execute(
+                    """
+                    INSERT INTO workflow_lane_leases
+                        (sandbox_addr, incarnation_id, owner_workflow_run_id,
+                         is_exclusive, grant_generation, acquired_at_us)
+                    VALUES ('lane-active', 'inc-1', 'wfrun_rev', 1, 1, ?)
+                    """,
+                    (_NOW_US,),
+                )
+
+            with store.write_tx() as conn:
+                superseded = revoke_run_in_tx(
+                    conn,
+                    run_id="wfrun_rev",
+                    actor_id="operator:alice",
+                    reason="operator_abort",
+                    now_us=_NOW_US + 500,
+                    lease_port=lease_port,  # type: ignore[arg-type]
+                )
+            self.assertEqual(superseded, ["gate_rev"])
+            self.assertEqual(lease_port.released, [("wfrun_rev", 1, "operator_abort", _NOW_US + 500)])
+
+            with store.read_conn() as conn:
+                run_row = conn.execute(
+                    "SELECT status, pause_reasons_json, paused_at_us, state_version, updated_at_us "
+                    "FROM workflow_runs WHERE run_id = 'wfrun_rev'"
+                ).fetchone()
+                self.assertEqual(run_row["status"], "revoked")
+                self.assertEqual(run_row["pause_reasons_json"], "[]")
+                self.assertIsNone(run_row["paused_at_us"])
+                self.assertEqual(int(run_row["state_version"]), 2)
+                self.assertEqual(int(run_row["updated_at_us"]), _NOW_US + 500)
+
+                lanes = {
+                    row["lane_key"]: (row["status"], row["awaiting_awakeable_ref"])
+                    for row in conn.execute(
+                        "SELECT lane_key, status, awaiting_awakeable_ref FROM workflow_lane_state WHERE run_id = 'wfrun_rev'"
+                    ).fetchall()
+                }
+                self.assertEqual(lanes["lane-active"], ("revoked", None))
+                self.assertEqual(lanes["lane-gate"], ("revoked", None))
+                self.assertEqual(lanes["lane-done"], ("completed", None))
+                self.assertEqual(lanes["lane-fail"], ("failed", None))
+
+                steps = {
+                    row["step_id"]: (row["status"], row["failure_reason"])
+                    for row in conn.execute(
+                        "SELECT step_id, status, failure_reason FROM workflow_steps WHERE run_id = 'wfrun_rev'"
+                    ).fetchall()
+                }
+                self.assertEqual(steps["step-pending"], ("cancelled", "operator_abort"))
+                self.assertEqual(steps["step-leased"], ("cancelled", "operator_abort"))
+                self.assertEqual(steps["step-gate"], ("cancelled", "operator_abort"))
+                self.assertEqual(steps["step-uncertain"], ("uncertain_needs_reconcile", None))
+                self.assertEqual(steps["step-done"], ("completed", None))
+
+                timers = {
+                    row["timer_id"]: (row["status"], row["suspended_at_us"])
+                    for row in conn.execute(
+                        "SELECT timer_id, status, suspended_at_us FROM workflow_timers WHERE run_id = 'wfrun_rev'"
+                    ).fetchall()
+                }
+                self.assertEqual(timers["tmr-pending"], ("cancelled", None))
+                self.assertEqual(timers["tmr-suspended"], ("cancelled", None))
+                self.assertEqual(timers["tmr-fired"], ("fired", None))
+
+                leases = conn.execute(
+                    "SELECT * FROM workflow_lane_leases WHERE owner_workflow_run_id = 'wfrun_rev'"
+                ).fetchall()
+                self.assertEqual(leases, [])
+
+                audit = conn.execute(
+                    "SELECT actor, action, target, outcome, detail_json FROM audit_log ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(audit["actor"], "operator:alice")
+                self.assertEqual(audit["action"], "workflow.revoked")
+                self.assertEqual(audit["target"], "wfrun_rev")
+                self.assertEqual(audit["outcome"], "revoked")
+                self.assertEqual(json.loads(audit["detail_json"])["superseded_item_ids"], ["gate_rev"])
+
+                self.assertEqual(verify_audit_chain(conn), 1)
+                ev_seq, _ = verify_workflow_event_chain(conn)
+                self.assertEqual(ev_seq, 1)
+
+            # Idempotent re-revoke preserves state_version, last_event_seq, audit/event count, and lease_port
+            with store.write_tx() as conn:
+                superseded_again = revoke_run_in_tx(
+                    conn,
+                    run_id="wfrun_rev",
+                    actor_id="operator:alice",
+                    reason="operator_abort",
+                    now_us=_NOW_US + 600,
+                    lease_port=lease_port,  # type: ignore[arg-type]
+                )
+            self.assertEqual(superseded_again, [])
+            self.assertEqual(len(lease_port.released), 1)
+            with store.read_conn() as conn:
+                run_after = conn.execute(
+                    "SELECT state_version, last_event_seq FROM workflow_runs WHERE run_id = 'wfrun_rev'"
+                ).fetchone()
+                self.assertEqual(int(run_after["state_version"]), 2)
+                self.assertEqual(int(run_after["last_event_seq"]), 1)
+                self.assertEqual(verify_audit_chain(conn), 1)
+                ev_seq_after, _ = verify_workflow_event_chain(conn)
+                self.assertEqual(ev_seq_after, 1)
+
+            # Missing run, control/bidi, and blank reason/actor_id fail closed
+            with store.write_tx() as conn:
+                with self.assertRaises(WorkflowStoreError) as ctx_missing:
+                    revoke_run_in_tx(
+                        conn,
+                        run_id="wfrun_missing",
+                        actor_id="operator:alice",
+                        reason="abort",
+                        now_us=_NOW_US + 700,
+                    )
+                self.assertEqual(ctx_missing.exception.code, "RUN_NOT_FOUND")
+                for bad_reason in ("bad\x1breason", "", "   "):
+                    with self.assertRaises(WorkflowSchemaError):
+                        revoke_run_in_tx(
+                            conn,
+                            run_id="wfrun_rev",
+                            actor_id="operator:alice",
+                            reason=bad_reason,
+                            now_us=_NOW_US + 700,
+                        )
+                for bad_actor in ("", " \t "):
+                    with self.assertRaises(WorkflowSchemaError):
+                        revoke_run_in_tx(
+                            conn,
+                            run_id="wfrun_rev",
+                            actor_id=bad_actor,
+                            reason="abort",
+                            now_us=_NOW_US + 700,
+                        )
+
+    def test_revoke_run_in_tx_preserves_terminal_runs_and_cleans_observer_subs(self) -> None:
+        class _RecordingLeasePort:
+            def __init__(self) -> None:
+                self.released: list[str] = []
+
+            def release_run_lease_in_tx(
+                self,
+                txn: sqlite3.Connection,
+                *,
+                run_id: str,
+                grant_generation: int,
+                reason: str,
+                now_us: int,
+            ) -> None:
+                del txn, grant_generation, reason, now_us
+                self.released.append(run_id)
+
+        lease_port = _RecordingLeasePort()
+        with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
+            with store.write_tx() as conn:
+                for terminal_status in ("completed", "failed", "cancelled"):
+                    rid = f"wfrun_{terminal_status}"
+                    _seed_snapshot_and_run(conn, run_id=rid, instance_name=f"inst-{terminal_status}")
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = ? WHERE run_id = ?",
+                        (terminal_status, rid),
+                    )
+                    res = revoke_run_in_tx(
+                        conn,
+                        run_id=rid,
+                        actor_id="operator:alice",
+                        reason="late_revoke",
+                        now_us=_NOW_US + 100,
+                        lease_port=lease_port,  # type: ignore[arg-type]
+                    )
+                    self.assertEqual(res, [])
+                    row = conn.execute(
+                        "SELECT status, state_version, last_event_seq FROM workflow_runs WHERE run_id = ?",
+                        (rid,),
+                    ).fetchone()
+                    self.assertEqual(row["status"], terminal_status)
+                    self.assertEqual(int(row["state_version"]), 1)
+                    self.assertEqual(int(row["last_event_seq"]), 0)
+
+                self.assertEqual(lease_port.released, [])
+                self.assertEqual(verify_audit_chain(conn), 0)
+                self.assertEqual(verify_workflow_event_chain(conn)[0], 0)
+
+                # Observe-only run with observer subscription cleans up subscription on revoke
+                _seed_snapshot_and_run(
+                    conn,
+                    run_id="wfrun_obs_rev",
+                    instance_name="inst-obs-rev",
+                    autonomy="observe_only",
+                    is_exclusive=0,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO workflow_observer_subscriptions
+                        (run_id, is_exclusive, sandbox_addr, incarnation_id, subscribed_at_us)
+                    VALUES ('wfrun_obs_rev', 0, 'lane-obs', 'inc-obs', ?)
+                    """,
+                    (_NOW_US,),
+                )
+                revoke_run_in_tx(
+                    conn,
+                    run_id="wfrun_obs_rev",
+                    actor_id="operator:alice",
+                    reason="stop_observer",
+                    now_us=_NOW_US + 200,
+                )
+                subs = conn.execute(
+                    "SELECT * FROM workflow_observer_subscriptions WHERE run_id = 'wfrun_obs_rev'"
+                ).fetchall()
+                self.assertEqual(subs, [])
+
+    def test_non_ascii_hash_tamper_fails_closed_without_type_error(self) -> None:
+        non_ascii_hash = "\u00e9" * 64
+        with open_workflow_store(self.state_dir, now_us=_NOW_US) as store:
+            with store.write_tx() as conn:
+                append_audit_log_in_tx(
+                    conn,
+                    actor="operator:alice",
+                    action="workflow.ping",
+                    target="wfrun_1",
+                    outcome="ok",
+                    detail={},
+                    now_us=_NOW_US,
+                )
+                append_workflow_event_in_tx(
+                    conn,
+                    run_id=None,
+                    event_type="supervisor_boot",
+                    payload={"epoch": 1},
+                    now_us=_NOW_US + 1,
+                )
+
+            # Non-ASCII audit_log.entry_hash
+            with store.write_tx() as conn:
+                conn.execute("UPDATE audit_log SET entry_hash = ? WHERE id = 1", (non_ascii_hash,))
+            with store.read_conn() as conn:
+                with self.assertRaises(WorkflowStoreError) as ctx_audit:
+                    verify_audit_chain(conn)
+                self.assertEqual(ctx_audit.exception.code, "AUDIT_CHAIN_BROKEN")
+
+            # Non-ASCII supervisor_meta.head_hash
+            with store.write_tx() as conn:
+                orig_head = conn.execute(
+                    "SELECT head_hash FROM supervisor_meta WHERE id = 1"
+                ).fetchone()["head_hash"]
+                conn.execute("UPDATE supervisor_meta SET head_hash = ? WHERE id = 1", (non_ascii_hash,))
+                with self.assertRaises(WorkflowStoreError) as ctx_meta:
+                    verify_workflow_event_chain(conn)
+                self.assertEqual(ctx_meta.exception.code, "EVENT_CHAIN_BROKEN")
+                conn.execute("UPDATE supervisor_meta SET head_hash = ? WHERE id = 1", (orig_head,))
+
+            # Non-ASCII workflow_event_log.entry_hash
+            with store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_event_log SET entry_hash = ? WHERE seq = 1",
+                    (non_ascii_hash,),
+                )
+            with store.read_conn() as conn:
+                with self.assertRaises(WorkflowStoreError) as ctx_ev:
+                    verify_workflow_event_chain(conn)
+                self.assertEqual(ctx_ev.exception.code, "EVENT_CHAIN_BROKEN")
 
 
 if __name__ == "__main__":

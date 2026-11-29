@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import pwd
 import secrets
 import stat
 import threading
@@ -21,6 +22,7 @@ from oc_workflow.errors import (
     ERR_PLAN_DIGEST_MISMATCH,
     WorkflowStoreError,
 )
+from oc_workflow.plan import verify_snapshot_integrity
 
 DEFAULT_MAX_SKILL_BYTES = 256 * 1024
 DEFAULT_MAX_LOCK_BYTES = 1024 * 1024
@@ -29,6 +31,19 @@ _MAX_FILENAME_BYTES = 255
 _HEX_CHARS = frozenset("0123456789abcdef")
 _ANCESTOR_OPEN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
 _LEAF_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_SKILL_FILENAME = "SKILL.md"
+_STAGING_DIRNAME = "staging"
+_SKILLS_DIRNAME = "skills"
+_PLANS_DIRNAME = "plans"
+_SANDBOX_DIRNAME = "opencode-sandbox"
+_SYSTEM_HOME_NAME = "home"
+_SYSTEM_HOME_PREFIX = Path("/home")
+_VAR_HOME_PREFIX = Path("/var/home")
+_ERR_INVALID_FILENAME = "INVALID_FILENAME"
+_ERR_INVALID_LOCK_JSON = "INVALID_LOCK_JSON"
+_ERR_SKILL_SHA_MISMATCH = "STAGED_SKILL_SHA256_MISMATCH"
+_ERR_LOCK_DIGEST_MISMATCH = "LOCK_DIGEST_MISMATCH"
+_ERR_UNTRUSTED_SANDBOX_PATH = "UNTRUSTED_SANDBOX_PATH"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,11 +72,13 @@ class StagingCleanupReport:
 def _validate_filename(filename: str) -> str:
     """Reject empty names, dot entries, NUL bytes, path separators, and >255-byte names."""
     if type(filename) is not str or not filename or filename in (".", ".."):
-        raise WorkflowStoreError("INVALID_FILENAME", f"Invalid filename: {filename!r}")
+        raise WorkflowStoreError(_ERR_INVALID_FILENAME, f"Invalid filename: {filename!r}")
     if "/" in filename or "\\" in filename or "\x00" in filename:
-        raise WorkflowStoreError("INVALID_FILENAME", f"Path separator or NUL in {filename!r}")
+        raise WorkflowStoreError(_ERR_INVALID_FILENAME, f"Path separator or NUL in {filename!r}")
     if len(filename.encode("utf-8")) > _MAX_FILENAME_BYTES:
-        raise WorkflowStoreError("INVALID_FILENAME", f"Filename exceeds {_MAX_FILENAME_BYTES} bytes")
+        raise WorkflowStoreError(
+            _ERR_INVALID_FILENAME, f"Filename exceeds {_MAX_FILENAME_BYTES} bytes"
+        )
     return filename
 
 
@@ -73,14 +90,26 @@ def _validate_file_mode(mode: int) -> int:
 
 
 def _assert_trusted_ancestor_stat(st: os.stat_result, label: str) -> None:
-    """Verify an ancestor directory is a real dir and not world-writable without sticky bit."""
+    """Verify an ancestor dir is root-sticky or owned by root/euid with no group/other write."""
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise WorkflowStoreError("UNTRUSTED_PARENT_TYPE", f"Parent {label} must be a real directory")
     mode = stat.S_IMODE(st.st_mode)
-    if (mode & stat.S_IWOTH) and not (mode & stat.S_ISVTX):
+    if st.st_uid == 0 and bool(mode & stat.S_ISVTX):
+        return
+    if st.st_uid not in (0, os.geteuid()):
         raise WorkflowStoreError(
-            "UNTRUSTED_PARENT_WORLD_WRITABLE",
-            f"Parent {label} is world-writable without sticky bit",
+            "UNTRUSTED_PARENT_OWNER",
+            f"Parent {label} is owned by untrusted uid {st.st_uid}",
+        )
+    if (mode & 0o022) != 0:
+        if mode & stat.S_IWOTH:
+            raise WorkflowStoreError(
+                "UNTRUSTED_PARENT_WORLD_WRITABLE",
+                f"Parent {label} is world-writable without root sticky bit",
+            )
+        raise WorkflowStoreError(
+            "UNTRUSTED_PARENT_MODE",
+            f"Parent {label} has unsafe writable mode {oct(mode)}",
         )
 
 
@@ -90,10 +119,10 @@ def _assert_trusted_dir_stat(
     *,
     max_mode_mask: int,
 ) -> None:
-    """Verify stat result is a non-symlink directory owned by current UID with safe mode."""
+    """Verify stat result is a non-symlink directory owned by current euid with safe mode."""
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise WorkflowStoreError("UNTRUSTED_DIR_TYPE", f"{label} must be a real directory")
-    if st.st_uid != os.getuid():
+    if st.st_uid != os.geteuid():
         raise WorkflowStoreError("UNTRUSTED_DIR_OWNER", f"{label} is not owned by current uid")
     if (stat.S_IMODE(st.st_mode) & max_mode_mask) != 0:
         raise WorkflowStoreError(
@@ -113,6 +142,141 @@ def _prepare_absolute_path(path: Path) -> Path:
     return target if target.is_absolute() else Path.cwd() / target
 
 
+def _home_prefix_alias(candidate: Path) -> Path | None:
+    """Return Fedora Atomic /home <-> /var/home alias for candidate when applicable."""
+    parts = candidate.parts
+    if parts[:2] == ("/", _SYSTEM_HOME_NAME) and len(parts) >= 3:
+        return _VAR_HOME_PREFIX.joinpath(*parts[2:])
+    if parts[:3] == ("/", "var", _SYSTEM_HOME_NAME) and len(parts) >= 4:
+        return _SYSTEM_HOME_PREFIX.joinpath(*parts[3:])
+    return None
+
+
+def _expand_home_variants(base: Path) -> list[Path]:
+    """Return logical, resolved, and Fedora Atomic /home <-> /var/home variants for a home path."""
+    candidates = [base]
+    try:
+        candidates.append(base.resolve(strict=False))
+    except OSError:
+        pass
+    variants: list[Path] = []
+    for candidate in candidates:
+        variants.append(candidate)
+        alias = _home_prefix_alias(candidate)
+        if alias is not None:
+            variants.append(alias)
+    return variants
+
+
+def _collect_home_roots() -> list[Path]:
+    """Collect candidate home directories from Path.home() and pwd; fail closed if both unavailable."""
+    raw_homes: list[Path] = []
+    try:
+        home = Path.home()
+        if home.is_absolute():
+            raw_homes.append(home)
+    except RuntimeError:
+        pass
+    try:
+        pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
+        if pw_dir:
+            pw_path = Path(pw_dir)
+            if pw_path.is_absolute():
+                raw_homes.append(pw_path)
+    except (KeyError, OSError):
+        pass
+    if not raw_homes:
+        raise WorkflowStoreError(
+            _ERR_UNTRUSTED_SANDBOX_PATH,
+            "Cannot determine user home directory for sandbox exclusion",
+        )
+    out: list[Path] = []
+    for base in raw_homes:
+        out.extend(_expand_home_variants(base))
+    return out
+
+
+def _sandbox_roots() -> tuple[Path, ...]:
+    """Return all forbidden logical and resolved sandbox root paths."""
+    raw_roots: list[Path] = [Path("/sandbox")]
+    try:
+        raw_roots.append(Path("/sandbox").resolve(strict=False))
+    except OSError:
+        pass
+    for home_root in _collect_home_roots():
+        sb = home_root / _SANDBOX_DIRNAME
+        raw_roots.append(sb)
+        try:
+            raw_roots.append(sb.resolve(strict=False))
+        except OSError:
+            pass
+    seen: dict[Path, None] = {}
+    for root in raw_roots:
+        seen[root] = None
+    return tuple(seen)
+
+
+def assert_not_in_sandbox(path: Path) -> None:
+    """Reject any path whose logical or resolved location is equal to or inside a sandbox root."""
+    abs_path = _prepare_absolute_path(path)
+    try:
+        resolved_path = abs_path.resolve(strict=False)
+    except OSError as exc:
+        raise WorkflowStoreError(
+            _ERR_UNTRUSTED_SANDBOX_PATH, f"Cannot resolve {abs_path}: {exc}"
+        ) from exc
+    for root in _sandbox_roots():
+        if abs_path.is_relative_to(root) or resolved_path.is_relative_to(root):
+            raise WorkflowStoreError(
+                _ERR_UNTRUSTED_SANDBOX_PATH,
+                f"Path {abs_path} resolves inside forbidden sandbox root {root}",
+            )
+
+
+def _is_fedora_atomic_home_symlink(root_fd: int, comp: str, *, is_root_level: bool) -> bool:
+    """Return True iff comp is the root-owned '/home' symlink pointing to var/home."""
+    if not is_root_level or comp != _SYSTEM_HOME_NAME:
+        return False
+    try:
+        info = os.lstat(comp, dir_fd=root_fd)
+    except OSError:
+        return False
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != 0:
+        return False
+    try:
+        target = os.readlink(comp, dir_fd=root_fd)
+    except OSError:
+        return False
+    return target in ("var/home", "/var/home")
+
+
+def _step_ancestor_nofollow(cur_fd: int, comp: str) -> int:
+    """Open one ancestor component via O_NOFOLLOW | O_DIRECTORY and verify its stat."""
+    try:
+        next_fd = os.open(comp, _ANCESTOR_OPEN_FLAGS, dir_fd=cur_fd)
+    except OSError as exc:
+        raise WorkflowStoreError(
+            "UNTRUSTED_PARENT_OPEN", f"Cannot traverse parent {comp!r}: {exc}"
+        ) from exc
+    try:
+        _assert_trusted_ancestor_stat(os.fstat(next_fd), comp)
+    except Exception:
+        os.close(next_fd)
+        raise
+    return next_fd
+
+
+def _advance_ancestor_fd(cur_fd: int, comp: str, *, is_root_level: bool) -> int:
+    """Advance cur_fd by one component, allowing only root-owned /home -> var/home."""
+    if _is_fedora_atomic_home_symlink(cur_fd, comp, is_root_level=is_root_level):
+        var_fd = _step_ancestor_nofollow(cur_fd, "var")
+        try:
+            return _step_ancestor_nofollow(var_fd, _SYSTEM_HOME_NAME)
+        finally:
+            os.close(var_fd)
+    return _step_ancestor_nofollow(cur_fd, comp)
+
+
 def _walk_ancestors_nofollow(ancestors: tuple[str, ...]) -> int:
     """Traverse from '/' through ancestors using dir_fd + O_NOFOLLOW | O_DIRECTORY."""
     try:
@@ -121,25 +285,20 @@ def _walk_ancestors_nofollow(ancestors: tuple[str, ...]) -> int:
         raise WorkflowStoreError("UNTRUSTED_PARENT_OPEN", f"Cannot open '/': {exc}") from exc
     try:
         _assert_trusted_ancestor_stat(os.fstat(cur_fd), "/")
-        for comp in ancestors:
-            try:
-                next_fd = os.open(comp, _ANCESTOR_OPEN_FLAGS, dir_fd=cur_fd)
-            except OSError as exc:
-                raise WorkflowStoreError(
-                    "UNTRUSTED_PARENT_OPEN", f"Cannot traverse parent {comp!r}: {exc}"
-                ) from exc
+        for idx, comp in enumerate(ancestors):
+            next_fd = _advance_ancestor_fd(cur_fd, comp, is_root_level=(idx == 0))
             os.close(cur_fd)
             cur_fd = next_fd
-            _assert_trusted_ancestor_stat(os.fstat(cur_fd), comp)
         return cur_fd
     except Exception:
         os.close(cur_fd)
         raise
 
 
-def _open_dir_nofollow(path: Path, *, max_mode_mask: int = 0o022) -> int:
-    """Traverse component-by-component from '/' via O_NOFOLLOW and return leaf dir_fd."""
+def open_trusted_dir_nofollow(path: Path, *, max_mode_mask: int = 0o077) -> int:
+    """Verify path is outside sandbox, traverse from '/' via O_NOFOLLOW, and return leaf dir_fd."""
     abs_target = _prepare_absolute_path(path)
+    assert_not_in_sandbox(abs_target)
     parts = abs_target.parts
     if len(parts) == 1 and parts[0] == "/":
         try:
@@ -168,9 +327,9 @@ def _open_dir_nofollow(path: Path, *, max_mode_mask: int = 0o022) -> int:
     return leaf_fd
 
 
-def assert_trusted_dir(path: Path, *, max_mode_mask: int = 0o022) -> None:
+def assert_trusted_dir(path: Path, *, max_mode_mask: int = 0o077) -> None:
     """Fail closed unless path is a real, owned, safely-moded directory with trusted parents."""
-    dir_fd = _open_dir_nofollow(path, max_mode_mask=max_mode_mask)
+    dir_fd = open_trusted_dir_nofollow(path, max_mode_mask=max_mode_mask)
     os.close(dir_fd)
 
 
@@ -297,7 +456,7 @@ def degraded_marker_present_or_unsafe(
     """
     try:
         _validate_filename(filename)
-        dir_fd = _open_dir_nofollow(state_dir, max_mode_mask=0o022)
+        dir_fd = open_trusted_dir_nofollow(state_dir)
     except (WorkflowStoreError, OSError, TypeError, ValueError):
         return True
     try:
@@ -357,7 +516,7 @@ def write_file_atomic_nofollow(
     _validate_file_mode(mode)
     if type(data) is not bytes:
         raise WorkflowStoreError("INVALID_PAYLOAD_TYPE", "data must be bytes")
-    dir_fd = _open_dir_nofollow(parent_dir)
+    dir_fd = open_trusted_dir_nofollow(parent_dir)
     try:
         _write_temp_and_replace(dir_fd, filename, data, mode=mode)
     except WorkflowStoreError:
@@ -379,7 +538,7 @@ def _validate_regular_file_stat(
     """Verify fstat invariants for a host-trusted regular file."""
     if not stat.S_ISREG(st.st_mode):
         raise WorkflowStoreError("NOT_REGULAR_FILE", f"{filename} is not a regular file")
-    if st.st_uid != os.getuid():
+    if st.st_uid != os.geteuid():
         raise WorkflowStoreError("UNTRUSTED_FILE_OWNER", f"{filename} is not owned by current uid")
     if st.st_nlink != 1:
         raise WorkflowStoreError("UNSAFE_HARDLINK", f"{filename} has st_nlink={st.st_nlink} != 1")
@@ -425,7 +584,7 @@ def read_regular_nofollow(
     require_mode: int | None = None,
 ) -> bytes:
     """Open parent_dir/filename via O_NOFOLLOW, verify fstat invariants, and read bounded bytes."""
-    dir_fd = _open_dir_nofollow(parent_dir)
+    dir_fd = open_trusted_dir_nofollow(parent_dir)
     try:
         return _read_regular_dirfd(dir_fd, filename, max_bytes=max_bytes, require_mode=require_mode)
     finally:
@@ -436,7 +595,7 @@ def unlink_nofollow(parent_dir: Path, filename: str) -> bool:
     """Unlink a regular file in parent_dir strictly via dir_fd + O_NOFOLLOW."""
     _validate_filename(filename)
     try:
-        dir_fd = _open_dir_nofollow(parent_dir)
+        dir_fd = open_trusted_dir_nofollow(parent_dir)
     except WorkflowStoreError as exc:
         if exc.code == "UNTRUSTED_DIR_MISSING":
             return False
@@ -448,14 +607,14 @@ def unlink_nofollow(parent_dir: Path, filename: str) -> bool:
 
 
 def _reject_json_constant(token: str) -> Any:
-    raise WorkflowStoreError("INVALID_LOCK_JSON", f"Non-standard JSON constant: {token}")
+    raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, f"Non-standard JSON constant: {token}")
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise WorkflowStoreError("INVALID_LOCK_JSON", f"Duplicate JSON key: {key!r}")
+            raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, f"Duplicate JSON key: {key!r}")
         out[key] = value
     return out
 
@@ -471,9 +630,9 @@ def _parse_strict_lock_json(lock_bytes: bytes) -> dict[str, Any]:
     except WorkflowStoreError:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WorkflowStoreError("INVALID_LOCK_JSON", f"Cannot decode lock JSON: {exc}") from exc
+        raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, f"Cannot decode lock JSON: {exc}") from exc
     if not isinstance(parsed, dict):
-        raise WorkflowStoreError("INVALID_LOCK_JSON", "Lock JSON root must be an object")
+        raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, "Lock JSON root must be an object")
     return parsed
 
 
@@ -484,10 +643,35 @@ def _require_digest_field_match(
     *,
     error_code: str,
 ) -> None:
-    """Require mapping[key] to be a str equal to expected via constant-time compare."""
+    """Require mapping[key] to be an ASCII str equal to expected via constant-time compare."""
     value = mapping.get(key)
-    if type(value) is not str or not hmac.compare_digest(value, expected):
+    if (
+        type(value) is not str
+        or not value.isascii()
+        or not expected.isascii()
+        or not hmac.compare_digest(value, expected)
+    ):
         raise WorkflowStoreError(error_code, f"Lock field {key!r} mismatch or missing")
+
+
+def _extract_plan_body_pins(plan_body: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Extract required string pin fields from plan_body for full snapshot integrity verification."""
+    spec_digest = plan_body.get("spec_digest")
+    workflow_id = plan_body.get("workflow_id")
+    route_kind = plan_body.get("route_kind")
+    semantics_version = plan_body.get("semantics_version")
+    autonomy = plan_body.get("autonomy")
+    fields = (spec_digest, workflow_id, route_kind, semantics_version, autonomy)
+    if any(type(item) is not str for item in fields):
+        raise WorkflowStoreError(
+            _ERR_INVALID_LOCK_JSON, "Lock plan_body missing required string identity fields"
+        )
+    if route_kind != "synthetic":
+        raise WorkflowStoreError(
+            _ERR_INVALID_LOCK_JSON,
+            f"Lock plan_body route_kind must be 'synthetic', got {route_kind!r}",
+        )
+    return spec_digest, workflow_id, route_kind, semantics_version, autonomy
 
 
 def _verify_lock_json_digest(
@@ -496,28 +680,45 @@ def _verify_lock_json_digest(
     expected_plan_digest: str,
     expected_skill_sha256: str,
 ) -> str:
-    """Parse lock JSON strictly and verify top-level and plan_body digest parity."""
+    """Parse lock JSON strictly and enforce full verify_snapshot_integrity() parity."""
     parsed = _parse_strict_lock_json(lock_bytes)
     plan_body = parsed.get("plan_body")
     if not isinstance(plan_body, dict):
-        raise WorkflowStoreError("INVALID_LOCK_JSON", "Lock JSON 'plan_body' must be an object")
+        raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, "Lock JSON 'plan_body' must be an object")
     _require_digest_field_match(
         parsed, "workflow_plan_digest", expected_plan_digest, error_code=ERR_PLAN_DIGEST_MISMATCH
     )
     _require_digest_field_match(
-        parsed, "skill_sha256", expected_skill_sha256, error_code="STAGED_SKILL_SHA256_MISMATCH"
+        parsed, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
     )
     _require_digest_field_match(
-        plan_body, "skill_sha256", expected_skill_sha256, error_code="STAGED_SKILL_SHA256_MISMATCH"
+        plan_body, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
     )
     try:
         computed_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     except (TypeError, ValueError) as exc:
-        raise WorkflowStoreError("INVALID_LOCK_JSON", f"Non-canonical plan_body: {exc}") from exc
+        raise WorkflowStoreError(_ERR_INVALID_LOCK_JSON, f"Non-canonical plan_body: {exc}") from exc
     if not hmac.compare_digest(computed_digest, expected_plan_digest):
         raise WorkflowStoreError(
             ERR_PLAN_DIGEST_MISMATCH,
             f"Lock plan_body digest {computed_digest} != {expected_plan_digest}",
+        )
+    spec_digest, workflow_id, route_kind, semantics_version, autonomy = _extract_plan_body_pins(
+        plan_body
+    )
+    if not verify_snapshot_integrity(
+        parsed,
+        expected_plan_digest=expected_plan_digest,
+        expected_spec_digest=spec_digest,
+        expected_workflow_id=workflow_id,
+        expected_route_kind=route_kind,
+        expected_semantics_version=semantics_version,
+        expected_skill_sha256=expected_skill_sha256,
+        expected_autonomy=autonomy,
+    ):
+        raise WorkflowStoreError(
+            _ERR_LOCK_DIGEST_MISMATCH,
+            "Staged lock JSON failed full snapshot integrity verification",
         )
     return hashlib.sha256(lock_bytes).hexdigest()
 
@@ -536,7 +737,7 @@ def _is_plan_tmp_entry(entry: str, plan_digest: str) -> bool:
 
 def _is_skill_tmp_entry(entry: str) -> bool:
     """Match scoped SKILL.md temp files or legacy .tmp.<16-hex> entries in per-digest dir."""
-    for prefix in (".SKILL.md.tmp.", "SKILL.md.tmp.", ".tmp."):
+    for prefix in (f".{_SKILL_FILENAME}.tmp.", f"{_SKILL_FILENAME}.tmp.", ".tmp."):
         if entry.startswith(prefix) and _is_hex16(entry[len(prefix) :]):
             return True
     return False
@@ -553,9 +754,9 @@ class WorkflowStagingManager:
         max_lock_bytes: int = DEFAULT_MAX_LOCK_BYTES,
     ) -> None:
         self.state_dir = Path(state_dir)
-        self.staging_root = self.state_dir / "staging"
-        self.skills_root = self.staging_root / "skills"
-        self.plans_root = self.staging_root / "plans"
+        self.staging_root = self.state_dir / _STAGING_DIRNAME
+        self.skills_root = self.staging_root / _SKILLS_DIRNAME
+        self.plans_root = self.staging_root / _PLANS_DIRNAME
         self._max_skill_bytes = require_strict_int(
             max_skill_bytes, label="max_skill_bytes", min_value=1
         )
@@ -586,13 +787,13 @@ class WorkflowStagingManager:
         """Re-read both staged files via open dir_fds and verify mode, hashes, and parity."""
         lock_name = f"{plan_digest}.lock.json"
         skill_raw = _read_regular_dirfd(
-            wf_skill_fd, "SKILL.md", max_bytes=self._max_skill_bytes, require_mode=0o400
+            wf_skill_fd, _SKILL_FILENAME, max_bytes=self._max_skill_bytes, require_mode=0o400
         )
         skill_sha = hashlib.sha256(skill_raw).hexdigest()
         if not hmac.compare_digest(skill_sha, expected_skill_sha256):
             raise WorkflowStoreError(
-                "STAGED_SKILL_SHA256_MISMATCH",
-                f"SKILL.md digest {skill_sha} != {expected_skill_sha256}",
+                _ERR_SKILL_SHA_MISMATCH,
+                f"{_SKILL_FILENAME} digest {skill_sha} != {expected_skill_sha256}",
             )
         lock_raw = _read_regular_dirfd(
             plans_fd, lock_name, max_bytes=self._max_lock_bytes, require_mode=0o400
@@ -606,7 +807,7 @@ class WorkflowStagingManager:
         return StagedPlanArtifacts(
             plan_digest=plan_digest,
             skill_dir=skill_dir,
-            skill_path=skill_dir / "SKILL.md",
+            skill_path=skill_dir / _SKILL_FILENAME,
             lock_path=self.plans_root / lock_name,
             skill_sha256=skill_sha,
             lock_sha256=lock_sha,
@@ -633,7 +834,7 @@ class WorkflowStagingManager:
             raise WorkflowStoreError("FILE_TOO_LARGE", "lock_json_bytes exceeds max_lock_bytes")
         if not hmac.compare_digest(hashlib.sha256(skill_bytes).hexdigest(), expected_skill_sha256):
             raise WorkflowStoreError(
-                "STAGED_SKILL_SHA256_MISMATCH",
+                _ERR_SKILL_SHA_MISMATCH,
                 "skill_bytes SHA-256 does not match expected_skill_sha256",
             )
         return _verify_lock_json_digest(
@@ -658,14 +859,14 @@ class WorkflowStagingManager:
             lock_json_bytes=lock_json_bytes,
         )
         with self._get_digest_lock(plan_digest):
-            state_fd = _open_dir_nofollow(self.state_dir)
+            state_fd = open_trusted_dir_nofollow(self.state_dir)
             staging_fd = skills_fd = wf_skill_fd = plans_fd = -1
             try:
-                staging_fd = _ensure_subdir_nofollow(state_fd, "staging", mode=0o700)
-                skills_fd = _ensure_subdir_nofollow(staging_fd, "skills", mode=0o700)
+                staging_fd = _ensure_subdir_nofollow(state_fd, _STAGING_DIRNAME, mode=0o700)
+                skills_fd = _ensure_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, mode=0o700)
                 wf_skill_fd = _ensure_subdir_nofollow(skills_fd, f"wf-{plan_digest}", mode=0o700)
-                plans_fd = _ensure_subdir_nofollow(staging_fd, "plans", mode=0o700)
-                _write_temp_and_replace(wf_skill_fd, "SKILL.md", skill_bytes, mode=0o400)
+                plans_fd = _ensure_subdir_nofollow(staging_fd, _PLANS_DIRNAME, mode=0o700)
+                _write_temp_and_replace(wf_skill_fd, _SKILL_FILENAME, skill_bytes, mode=0o400)
                 _write_temp_and_replace(
                     plans_fd, f"{plan_digest}.lock.json", lock_json_bytes, mode=0o400
                 )
@@ -696,15 +897,15 @@ class WorkflowStagingManager:
         validate_hex_sha256(plan_digest, label="plan_digest")
         validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
         with self._get_digest_lock(plan_digest):
-            state_fd = _open_dir_nofollow(self.state_dir)
+            state_fd = open_trusted_dir_nofollow(self.state_dir)
             staging_fd = skills_fd = wf_skill_fd = plans_fd = -1
             try:
-                staging_fd = _require_subdir_nofollow(state_fd, "staging", max_mode_mask=0o077)
-                skills_fd = _require_subdir_nofollow(staging_fd, "skills", max_mode_mask=0o077)
+                staging_fd = _require_subdir_nofollow(state_fd, _STAGING_DIRNAME, max_mode_mask=0o077)
+                skills_fd = _require_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, max_mode_mask=0o077)
                 wf_skill_fd = _require_subdir_nofollow(
                     skills_fd, f"wf-{plan_digest}", max_mode_mask=0o077
                 )
-                plans_fd = _require_subdir_nofollow(staging_fd, "plans", max_mode_mask=0o077)
+                plans_fd = _require_subdir_nofollow(staging_fd, _PLANS_DIRNAME, max_mode_mask=0o077)
                 return self._verify_staged_fds(
                     wf_skill_fd, plans_fd, plan_digest, expected_skill_sha256=expected_skill_sha256
                 )
@@ -723,7 +924,7 @@ class WorkflowStagingManager:
         removed_shared: list[str],
     ) -> bool:
         """Clean staging/skills/wf-<plan_digest> and rmdir when empty and refcount == 0."""
-        skills_fd = _open_subdir_nofollow(staging_fd, "skills", max_mode_mask=0o077)
+        skills_fd = _open_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, max_mode_mask=0o077)
         if skills_fd is None:
             return False
         skill_dir_name = f"wf-{plan_digest}"
@@ -735,8 +936,8 @@ class WorkflowStagingManager:
                 for entry in sorted(os.listdir(wf_skill_fd)):
                     if _is_skill_tmp_entry(entry) and _unlink_regular_dirfd(wf_skill_fd, entry):
                         removed_tmp.append(entry)
-                if remove_shared and _unlink_regular_dirfd(wf_skill_fd, "SKILL.md"):
-                    removed_shared.append("SKILL.md")
+                if remove_shared and _unlink_regular_dirfd(wf_skill_fd, _SKILL_FILENAME):
+                    removed_shared.append(_SKILL_FILENAME)
             finally:
                 os.close(wf_skill_fd)
             if remove_shared:
@@ -759,7 +960,7 @@ class WorkflowStagingManager:
         removed_shared: list[str],
     ) -> None:
         """Clean only plan_digest-scoped temp files and optionally <plan_digest>.lock.json."""
-        plans_fd = _open_subdir_nofollow(staging_fd, "plans", max_mode_mask=0o077)
+        plans_fd = _open_subdir_nofollow(staging_fd, _PLANS_DIRNAME, max_mode_mask=0o077)
         if plans_fd is None:
             return
         lock_name = f"{plan_digest}.lock.json"
@@ -787,9 +988,9 @@ class WorkflowStagingManager:
         removed_skill_dir = False
 
         with self._get_digest_lock(plan_digest):
-            state_fd = _open_dir_nofollow(self.state_dir)
+            state_fd = open_trusted_dir_nofollow(self.state_dir)
             try:
-                staging_fd = _open_subdir_nofollow(state_fd, "staging", max_mode_mask=0o077)
+                staging_fd = _open_subdir_nofollow(state_fd, _STAGING_DIRNAME, max_mode_mask=0o077)
                 if staging_fd is not None:
                     try:
                         removed_skill_dir = self._cleanup_skill_dir(
