@@ -102,6 +102,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   [public text implementation walkthrough](spikes/i4f/public-text-admission/IMPLEMENTATION_GATE1.md)
   before coding. No real provider or subscription is part of this capture.
 
+- [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
+  The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
+  pidfd. The stock capture and public launcher integration remain open.
 - [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
   against synthetic evidence using the offline packet codec and replay suite
   (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
@@ -127,6 +130,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   crash-collector containment, public routing, worker tool calls, and final human review remain
   open.
 
+- [x] Verify the frozen named-Claude picker source archive offline
+  (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
+  matched all 722 members against the independently pinned Git manifest. Image and outer
+  receipt checks and the three sealed picker runs remain open.
+
 ## Offline stock tool proof
 
 - [x] Define and adversarially review the [stock Full tool admission walkthrough](spikes/i4f/stock-tool-admission/WALKTHROUGH.md)
@@ -136,6 +144,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   reviewed synthetic public-launch text predecessor must be merged before tool implementation.
 - [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
   before admitting stock tools on any live subscription route.
+- [ ] Review and implement the [stock tool coverage receipt checker](spikes/i4f/stock-tool-coverage/WALKTHROUGH.md).
+  The offline checker verifies synthetic evidence consistency for one native tool and
+  continuation. Measure each built-in and route separately before enabling it.
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
   earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
@@ -147,6 +158,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   through the synthetic loopback fixture (`codex/stock-tool-loop-r3-fixture`). Three linked
   continuations settled, the title stayed local, and changes to already accepted history
   produced no additional claims or sends.
+- [x] Check the consistency of pretrusted synthetic two-hop tool receipts
+  (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
+  joins the observed prefix, call, durable handoff, continuation, and request counts.
+  Independent workspace effects and role-matched credential visibility remain open.
 - [x] Record the cumulative synthetic sealed run on #107 at
   `1a7e42955204181a2b630d1ba44effec55f484be` (tree `e993cf51`). The
   sealed public launcher completed patch, read, and shell with three continuations using
