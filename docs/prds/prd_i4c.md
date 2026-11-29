@@ -291,6 +291,10 @@ suites still cover OIDC, LOAD projection and their rejection paths.
   (`codex/google-native-launch-next`). It specifies a guarded guest scope, executable-memory
   closure, an authenticated stop path, and synthetic acceptance in a private fixture. Acceptance
   through the ordinary launcher remains pending.
+- [x] Capture the [inert ELF inventory](spikes/i4c/native-cli-launch/capture_runnable_elf.py)
+  from a trusted directory descriptor. Verify file identities, retained bytes and dependency
+  closure offline. The sealed image and runtime must still prove those bytes are the ones used
+  in the guest.
 - [ ] Obtain external security and general review of the exact walkthrough before implementing
   its guest launcher or enabling any vendor execution.
 - [ ] Implement and qualify the inert synthetic launch, then separately qualify the pinned native
