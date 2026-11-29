@@ -515,11 +515,8 @@ class Connection:
         if release_gate is not None and not release_gate():
             return "retained_gate_closed", None
         lease.confirm_terminal()
-        # Persist a unique durable hold BEFORE any irreversible os.replace() removes worker_leases;
-        # self._store.write() atomically bumps state.json to version 2 while the hold exists.
-        hold_token = self._store.write_lease_hold(
-            lease.root, lease.incarnation, directory=directory, sync_state_version=False,
-        )
+        # Persist a durable v2 state fence and hold marker BEFORE any os.replace() removes worker_leases.
+        hold_token = self._store.write_lease_hold(lease.root, lease.incarnation, directory=directory)
         remaining = dict(leases)
         remaining.pop(lease.root, None)
         if remaining:

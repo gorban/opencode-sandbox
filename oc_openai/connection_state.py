@@ -362,8 +362,9 @@ def _publish_settled_temp(
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, allow_held_version: bool = True):
         self.path = path
+        self._allow_held_version = allow_held_version
 
     @contextlib.contextmanager
     def browser_redirect(self, url):
@@ -448,20 +449,26 @@ class Store:
                 if len(data) > MAX_STATE:
                     raise ValueError
                 record = decode_json(data)
-                if not _valid_record(record):
+                if not _valid_record(record) or (
+                    not self._allow_held_version and record.get("version") != _STATE_VERSION
+                ):
                     raise ValueError
                 return record
             except (ValueError, RecursionError):
                 raise ConnectionError("invalid_connection_state") from None
 
     def _state_version_for_dir(self, directory) -> int:
+        if not self._allow_held_version:
+            return _STATE_VERSION
         holds = self.lease_hold_names(directory)
-        return _STATE_VERSION_HELD if (holds is None or bool(holds)) else _STATE_VERSION
+        if holds is None:
+            raise ConnectionError("connection_storage_unavailable")
+        return _STATE_VERSION_HELD if holds else _STATE_VERSION
 
     def _sync_held_state_version(self, directory: int) -> None:
         record = self.read(directory)
         if record and record.get("version") != _STATE_VERSION_HELD:
-            self.write(directory, record)
+            self._write_record(directory, record, version=_STATE_VERSION_HELD)
 
     def _restore_unheld_state_version(self, directory: int) -> None:
         if self.lease_hold_names(directory) != frozenset():
@@ -469,10 +476,9 @@ class Store:
         with contextlib.suppress(OSError):
             record = self.read(directory)
             if record and record.get("version") == _STATE_VERSION_HELD:
-                self.write(directory, record)
+                self._write_record(directory, record, version=_STATE_VERSION)
 
-    def write(self, directory, record, *, before_commit=None):
-        version = self._state_version_for_dir(directory)
+    def _write_record(self, directory, record, *, version: int, before_commit=None):
         data = json.dumps({**record, "version": version}, allow_nan=False).encode("utf-8")
         if len(data) > MAX_STATE:
             raise ConnectionError("invalid_connection_state")
@@ -497,15 +503,27 @@ class Store:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=directory)
 
+    def write(self, directory, record, *, before_commit=None):
+        version = self._state_version_for_dir(directory)
+        return self._write_record(directory, record, version=version, before_commit=before_commit)
+
+    def _publish_hold_in_dir(self, directory: int, token: LeaseHoldToken, data: bytes) -> None:
+        if not self._allow_held_version:
+            raise ConnectionError("invalid_connection_state")
+        _assert_marker_absent(directory, f"{_SETTLED_PREFIX}{token.hold_id}")
+        # Enforce the durable v2 fence BEFORE creating .lease-hold-* so a failure or refused
+        # commit can never leave an unsettled hold alongside a version-1 state.json.
+        self._sync_held_state_version(directory)
+        _write_hold_in_dir(directory, token, data)
+
     def write_lease_hold(
         self,
         root_name: str,
         incarnation: str,
         *,
         directory: int | None = None,
-        sync_state_version: bool = True,
     ) -> LeaseHoldToken:
-        """Persist a unique durable hold marker before any irreversible lease release."""
+        """Persist a durable v2 state fence and unique hold marker before any lease release."""
         if (
             type(root_name) is not str or not root_name
             or type(incarnation) is not str or not incarnation
@@ -520,16 +538,12 @@ class Store:
         if len(data) > _HOLD_MAX_BYTES:
             raise ConnectionError("managed_retirement_incomplete")
         if directory is not None:
-            _write_hold_in_dir(directory, token, data)
-            if sync_state_version:
-                self._sync_held_state_version(directory)
+            self._publish_hold_in_dir(directory, token, data)
             return token
         with self.locked(require_existing=True) as opened:
             if opened is None:
                 raise ConnectionError("connection_storage_unavailable")
-            _write_hold_in_dir(opened, token, data)
-            if sync_state_version:
-                self._sync_held_state_version(opened)
+            self._publish_hold_in_dir(opened, token, data)
             return token
 
     def settle_lease_hold(
@@ -611,10 +625,13 @@ class Store:
         if holds is None:
             return True
         if not holds:
+            if directory is not None and self._allow_held_version:
+                self._restore_unheld_state_version(directory)
             return False
         active = frozenset(active_roots)
         for name in sorted(holds):
             if not self._reconcile_hold_entry(directory, name, active):
                 return True
-        self._restore_unheld_state_version(directory)
+        if directory is not None and self._allow_held_version:
+            self._restore_unheld_state_version(directory)
         return False

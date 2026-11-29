@@ -3284,13 +3284,15 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
 
             def slow_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
                 if dst == cs_mod._STATE_FILE and not paused_once[0]:
-                    paused_once[0] = True
-                    # Durable hold marker MUST ALREADY exist on disk BEFORE os.replace() executes!
-                    hold_files_before_replace.append(
-                        [p.name for p in personal_dir.iterdir() if p.name.startswith(".lease-hold-")]
-                    )
-                    entered_replace.set()
-                    release_replace.wait(timeout=5.0)
+                    staged = json.loads((personal_dir / src).read_text(encoding="utf-8"))
+                    if "worker_leases" not in staged:
+                        paused_once[0] = True
+                        # Durable hold marker MUST ALREADY exist on disk BEFORE lease-removal os.replace()!
+                        hold_files_before_replace.append(
+                            [p.name for p in personal_dir.iterdir() if p.name.startswith(".lease-hold-")]
+                        )
+                        entered_replace.set()
+                        release_replace.wait(timeout=5.0)
                 return orig_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
             def _fast_join(thread_self, timeout=None):
@@ -6278,6 +6280,162 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                 self.assertEqual(first_scan, frozenset({f".lease-hold-{direct_token.hold_id}"}))
                 self.assertEqual(second_scan, first_scan)
             self.assertTrue(fresh_conn.has_active_leases())
+
+    def test_mixed_version_failed_or_refused_release_commit_fences_v1_before_hold(self):
+        import contextlib
+        import errno
+        import pwd
+        from oc_openai import connection_state as cs_mod
+        from oc_openai.connection import Binding, Connection
+        from oc_openai.connection_job import PhysicalHost
+        from oc_openai.connection_state import ConnectionError as ConnError, Store
+
+        host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+
+        for failure_mode in ("commit_fence_refused", "write_eio_before_replace"):
+            with self.subTest(failure_mode=failure_mode):
+                with tempfile.TemporaryDirectory(prefix="oc-mv-fail-", dir=home) as tmp_root:
+                    os.chmod(tmp_root, 0o700)
+                    store_dir = Path(tmp_root) / "personal"
+                    store_dir.mkdir(mode=0o700)
+                    store = Store(store_dir)
+                    with store.locked(create=True) as directory:
+                        store.write(directory, {
+                            "generation": "gen-mv-f1",
+                            "profile": "personal",
+                            "client": "client-mv-f1",
+                            "tokens": {"access": "tok-a", "refresh": "tok-r", "expiry": time.time() + 3600},
+                        })
+                    conn = Connection(store_dir, host_probe=lambda: host)
+                    binding = Binding("gen-mv-f1", "personal", client="client-mv-f1")
+                    job_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
+                    self.addCleanup(lambda p=job_root: shutil.rmtree(p, ignore_errors=True))
+                    job = _SessionJob(job_root, "inc_" + secrets.token_hex(16))
+                    job.prepare(config_payload=None)
+                    self.addCleanup(job.revoke)
+                    job.activate()
+
+                    class _RefuseCommitGate:
+                        def __call__(self) -> bool:
+                            return True
+
+                        def is_coordinated(self) -> bool:
+                            return True
+
+                        @contextlib.contextmanager
+                        def commit_fence(self):
+                            yield False
+
+                    versions_at_hold_write: list[int] = []
+                    orig_write_hold = cs_mod._write_hold_in_dir
+
+                    def spy_write_hold(dir_fd, token, data):
+                        on_disk = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
+                        versions_at_hold_write.append(on_disk["version"])
+                        return orig_write_hold(dir_fd, token, data)
+
+                    orig_write = store.write
+
+                    def fail_release_write(dir_fd, record, *, before_commit=None):
+                        if "worker_leases" not in record:
+                            raise OSError(errno.EIO, "injected release-write failure")
+                        return orig_write(dir_fd, record, before_commit=before_commit)
+
+                    cm = conn.session_lease(
+                        binding,
+                        job,
+                        release_gate=_RefuseCommitGate() if failure_mode == "commit_fence_refused" else None,
+                    )
+                    cm.__enter__()
+                    job.revoke()
+                    with patch.object(cs_mod, "_write_hold_in_dir", side_effect=spy_write_hold):
+                        if failure_mode == "commit_fence_refused":
+                            cm.__exit__(None, None, None)
+                        else:
+                            with (
+                                patch.object(conn._store, "write", side_effect=fail_release_write),
+                                self.assertRaises(ConnError) as wr_err,
+                            ):
+                                cm.__exit__(None, None, None)
+                            self.assertEqual(wr_err.exception.code, "connection_storage_unavailable")
+
+                    # Durable v2 fence MUST already be on disk BEFORE .lease-hold-* was created.
+                    self.assertEqual(versions_at_hold_write, [2])
+                    state_data = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(state_data["version"], 2)
+                    self.assertIn(job_root.name, state_data.get("worker_leases", {}))
+                    holds = [p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-")]
+                    self.assertEqual(len(holds), 1)
+                    # A v1-only reader MUST reject state.json (blocking distinct-root admission & disconnect).
+                    self.assertNotEqual(state_data["version"], 1)
+                    # Candidate reader also stays blocked.
+                    fresh = Connection(store_dir, host_probe=lambda: host)
+                    self.assertTrue(fresh.has_active_leases())
+                    with self.assertRaises(ConnError) as sw_err:
+                        fresh.require_switchable()
+                    self.assertEqual(sw_err.exception.code, "managed_retirement_incomplete")
+
+    def test_mixed_version_profiles_store_stays_v1_under_listdir_eio_and_post_gc_v2_repairs(self):
+        import errno
+        import pwd
+        from oc_openai import connection_state as cs_mod
+        from oc_openai.connection import Connection
+        from oc_openai.connection_job import PhysicalHost
+        from oc_openai.connection_state import ConnectionError as ConnError, Store
+        from oc_openai.profiles import Profiles
+
+        host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        with tempfile.TemporaryDirectory(prefix="oc-mv-edges-", dir=home) as tmp_root:
+            os.chmod(tmp_root, 0o700)
+            root = Path(tmp_root)
+
+            # Part A: Profiles uses Store(allow_held_version=False) so os.listdir EIO NEVER writes v2.
+            profiles = Profiles(root / "openai")
+            orig_listdir = cs_mod.os.listdir
+
+            def fail_listdir(_path):
+                raise OSError(errno.EIO, "transient listdir failure")
+
+            with patch.object(cs_mod.os, "listdir", side_effect=fail_listdir):
+                profiles.begin("personal")
+            snap = profiles.snapshot()
+            self.assertEqual(len(snap.unpublished), 1)
+            self.assertEqual(snap.unpublished[0].label, "personal")
+            prof_state = json.loads((root / "openai" / "profiles" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(prof_state["version"], 1)
+
+            # Part B: Connection Store.write under os.listdir EIO fails closed without mutating state.json.
+            conn_dir = root / "conn"
+            conn_dir.mkdir(mode=0o700)
+            conn_store = Store(conn_dir)
+            base_rec = {
+                "generation": "gen-eio-1",
+                "profile": "personal",
+                "client": "client-eio-1",
+                "tokens": {"access": "tok-a", "refresh": "tok-r", "expiry": time.time() + 3600},
+            }
+            with conn_store.locked(create=True) as directory:
+                conn_store.write(directory, base_rec)
+            before_bytes = (conn_dir / "state.json").read_bytes()
+            with (
+                patch.object(cs_mod.os, "listdir", side_effect=fail_listdir),
+                conn_store.locked(require_existing=True) as directory,
+            ):
+                with self.assertRaises(ConnError) as write_err:
+                    conn_store.write(directory, {**base_rec, "generation": "gen-eio-2"})
+            self.assertEqual(write_err.exception.code, "connection_storage_unavailable")
+            self.assertEqual((conn_dir / "state.json").read_bytes(), before_bytes)
+
+            # Part C: Post-GC v2/no-hold state is repaired back to v1 on fresh idle/switchability check.
+            with conn_store.locked(require_existing=True) as directory:
+                conn_store._write_record(directory, base_rec, version=2)
+            self.assertEqual(json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))["version"], 2)
+            conn = Connection(conn_dir, host_probe=lambda: host)
+            conn.require_switchable()
+            self.assertEqual(json.loads((conn_dir / "state.json").read_text(encoding="utf-8"))["version"], 1)
+            self.assertEqual([n for n in orig_listdir(conn_dir) if n.startswith(".lease-hold-")], [])
 
 
 if __name__ == "__main__":
