@@ -1,6 +1,7 @@
 """Portable contracts for the closed Claude picker composition."""
 
 from contextlib import ExitStack
+from copy import deepcopy
 import errno
 from hashlib import sha256
 import io
@@ -17,10 +18,12 @@ from unittest.mock import Mock, patch
 from oc_openai import session_attach, session_broker
 from oc_openai.cli import StreamTerminal
 from oc_providers.catalog import build_multi_provider_opencode_config, plan_interactive_launch, validate_opencode_config
-from oc_providers.config import load_provider_config
+from oc_providers.config import hash_providers_config_bytes, load_provider_config
 from oc_providers.registry import default_session_adapters
 from tests import claude_picker_guest as guest
-from tests.claude_picker_fixture import AUDIT_NAME, CONFIG, MODEL, PROMPT, DiscoveryAdapter, disable_tools, fixture_adapters
+from tests.claude_picker_fixture import (
+    AUDIT_NAME, CONFIG, CONFIGS, CONFIG_DIGESTS, MODEL, PROMPT, DiscoveryAdapter, disable_tools, fixture_adapters,
+)
 from tests.test_mixed_provider_launch import _make_http_request, _make_launch_spec, _send_framed_uds
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,8 +135,8 @@ class ClaudePickerTests(unittest.TestCase):
         self.assertEqual(payload["model"], "claude--personal/opal-v2")
         self.assertEqual(set(payload["providers"]), set(PORTS))
         self.assertIn({"action": "integration.connect", "resource": "*", "effect": "deny"}, payload["policies"])
-        for scope, row, provider in (("claude--personal", guest.CLAUDE_ROW, guest.CLAUDE_PROVIDER),
-                                     ("openai--personal", guest.OTHER_ROW, guest.OTHER_PROVIDER)):
+        for scope, row, provider in (("claude--personal", guest.ROWS["claude/personal"], guest.PROVIDERS["claude/personal"]),
+                                     ("openai--personal", guest.ROWS["openai/personal"], guest.PROVIDERS["openai/personal"])):
             with self.subTest(scope=scope):
                 entry = payload["providers"][scope]
                 self.assertEqual(entry["name"], provider)
@@ -169,7 +172,7 @@ class ClaudePickerTests(unittest.TestCase):
                     catalog = _send_framed_uds(relay.provider_socket, proof, request)
                     self.assertIn(b"200 OK", catalog)
                     self.assertIn(MODEL.encode("ascii"), catalog)
-                    self.assertEqual(adapter.attempts, [])
+                    self.assertEqual(adapter.audits[scope].attempts, [])
                     for prompt in (PROMPT, TITLE):
                         for candidate in TOKENS.values():
                             with self.subTest(scope=scope, prompt=prompt, valid_token=candidate == token):
@@ -184,10 +187,10 @@ class ClaudePickerTests(unittest.TestCase):
                     self.assertIsNone(adapter.active_turn_gate)
             self.assertTrue(all(not path.exists() for path in paths))
             expected = [{"slot": scope, "kind": kind} for scope in PORTS for kind in ("ordinary", "title")]
-            guest.check_retired_attempts(audit, expected)
+            guest.check_retired_attempts(audit, expected, PORTS)
             audit.with_name("claude--personal.audit.json").unlink()
             with self.assertRaisesRegex(RuntimeError, "missing or invalid audit completion for claude--personal"):
-                guest.check_retired_attempts(audit, expected)
+                guest.check_retired_attempts(audit, expected, PORTS)
             with self.assertRaisesRegex(RuntimeError, "unexpected authenticated inference attempts"):
                 guest.check_attempts(audit, [{"slot": "openai--personal", "kind": "ordinary"}])
 
@@ -207,7 +210,7 @@ class ClaudePickerTests(unittest.TestCase):
                     handle.activate_route()
                 relay = handle.relay_paths
                 proof = relay.proof_file.read_bytes()
-                with patch.object(adapter, "_append_audit", side_effect=OSError("transient audit failure")):
+                with patch.object(adapter.audits[scope], "_append_audit", side_effect=OSError("transient audit failure")):
                     self.refused_turn(relay.provider_socket, proof, port, TOKENS[scope], "unexpected startup inference")
                 guest.check_attempts(audit, [])
                 for prompt in (PROMPT, TITLE):
@@ -220,7 +223,7 @@ class ClaudePickerTests(unittest.TestCase):
                 "slot": "openai--personal", "count": 3, "audit_failed": True,
             })
             with self.assertRaisesRegex(RuntimeError, "unverified audit completion for openai--personal"):
-                guest.check_retired_attempts(audit, expected)
+                guest.check_retired_attempts(audit, expected, PORTS)
 
     def test_failed_completion_sync_cannot_leave_a_valid_marker(self):
         scope = "openai--personal"
@@ -264,10 +267,10 @@ class ClaudePickerTests(unittest.TestCase):
                     with self.assertRaisesRegex(OSError, "simulated audit completion sync failure"):
                         slot.__exit__(None, None, None)
                 self.assertEqual(failed, [True])
-                guest.check_attempts(audit, guest.FALSE_SELECTION_ATTEMPTS)
+                guest.check_attempts(audit, guest.expected_attempts("openai/personal"))
                 self.assertFalse(marker.exists(), "completion marker survived failed durability")
                 with self.assertRaisesRegex(RuntimeError, "missing or invalid audit completion for openai--personal"):
-                    guest.check_retired_attempts(audit, guest.FALSE_SELECTION_ATTEMPTS)
+                    guest.check_retired_attempts(audit, guest.expected_attempts("openai/personal"), PORTS)
 
     def test_slash_command_waits_for_real_menu_row_before_enter(self):
         terminal = Mock()
@@ -308,19 +311,19 @@ class ClaudePickerTests(unittest.TestCase):
             pane = "Synthetic slot openai--personal refused."
 
             def wait(predicate, description):
-                if description == "the alternate slot's inference refusal":
-                    audit.write_text(json.dumps(guest.FALSE_SELECTION_ATTEMPTS[0]) + "\n", encoding="ascii")
+                if description == "the selected slot's inference refusal":
+                    audit.write_text(json.dumps(guest.expected_attempts("openai/personal")[0]) + "\n", encoding="ascii")
                     self.assertTrue(predicate(pane))
                     return pane
-                self.assertEqual(description, "both alternate-slot journal records")
+                self.assertEqual(description, "both selected-slot journal records")
                 self.assertFalse(predicate(pane))
                 with audit.open("a", encoding="ascii") as stream:
-                    stream.write(json.dumps(guest.FALSE_SELECTION_ATTEMPTS[1]) + "\n")
+                    stream.write(json.dumps(guest.expected_attempts("openai/personal")[1]) + "\n")
                 self.assertTrue(predicate(pane))
                 return pane
 
             terminal.wait.side_effect = wait
-            self.assertEqual(guest.submit_false_selection(terminal, audit, PROMPT), pane)
+            self.assertEqual(guest.submit_refusal(terminal, audit, PROMPT, "openai/personal"), pane)
             self.assertEqual(terminal.wait.call_count, 2)
             terminal.key.assert_called_once_with("Enter")
 
@@ -334,10 +337,119 @@ class ClaudePickerTests(unittest.TestCase):
         raw = _make_http_request(method="POST", path="/v1/responses", port=port, token=token, body=body)
         return _send_framed_uds(path, proof, raw)
 
+    @staticmethod
+    def pane(rows, query="Search", outside=()):
+        header = guest.PICKER_INDENT + "Select model" + " " * 37 + "esc"
+        lines = [
+            header, "", guest.PICKER_INDENT + query, "",
+            *(guest.PICKER_INDENT + row for row in rows), guest.PICKER_WALL, guest.PICKER_FLOOR, *outside,
+        ]
+        return "\n".join(lines + [""] * (guest.LINES - len(lines))) + "\n"
+
     def test_picker_rows_exclude_query_composer_and_stale_text(self):
-        pane = f"Select model      esc\n\n{guest.CLAUDE_ROW}\n\n● {guest.OTHER_ROW}\n · {guest.CLAUDE_ROW}\n"
-        self.assertEqual(guest.picker_rows(pane), [guest.OTHER_ROW])
-        self.assertEqual(guest.picker_rows(f"Search\n{guest.CLAUDE_ROW}"), [])
+        rows = tuple(guest.ROWS.values())
+        for query in ("Search", "Opal v2"):
+            with self.subTest(query=query):
+                self.assertTrue(guest.shows_rows(self.pane(rows, query, (rows[0],)), query, rows))
+        target = "claude/work"
+        self.assertTrue(guest.shows_rows(self.pane((guest.ROWS[target],), target), target, (guest.ROWS[target],)))
+        self.assertFalse(guest.shows_rows(self.pane(rows[:-1]), "Search", rows))
+        self.assertFalse(guest.shows_rows("Search\n" + rows[0], "Search", rows))
+
+    def test_picker_rejects_unknown_clipped_and_duplicate_panel_rows(self):
+        rows = tuple(guest.ROWS.values())
+        for extra in ("unlisted provider", "Opal v2 - claude/wo", rows[0]):
+            with self.subTest(extra=extra):
+                pane = self.pane((*rows, extra))
+                with self.assertRaisesRegex(RuntimeError, "Unknown, clipped or duplicate"):
+                    guest.shows_rows(pane, "Search", rows)
+
+    def test_composer_requires_both_exact_labels_and_transition(self):
+        initial, target = guest.CASES["claude-personal"]
+        initial_pane = f" │ Build · {guest.ROWS[initial]} · {guest.PROVIDERS[initial]} │"
+        target_pane = f" │ Build · {guest.ROWS[target]} · {guest.PROVIDERS[target]} │"
+        self.assertFalse(guest.composer_shows(initial_pane, target))
+        self.assertTrue(guest.composer_shows(target_pane, target))
+        self.assertFalse(guest.composer_shows(target_pane.replace(guest.ROWS[target], "Opal v2"), target))
+        self.assertFalse(guest.composer_shows(target_pane.replace(guest.PROVIDERS[target], guest.PROVIDERS[initial]), target))
+        with self.assertRaisesRegex(ValueError, "different composer"):
+            guest.capture_picker(Mock(), Path("."), target, target)
+
+    def test_named_plan_projects_three_exact_scopes_for_both_defaults(self):
+        adapters = {
+            "claude": DiscoveryAdapter("claude", labels=("personal", "work")),
+            "openai": DiscoveryAdapter("openai"),
+        }
+        ports = dict(zip(guest.AUDIT_SLOTS, (8401, 8402, 8403), strict=True))
+        tokens = dict(zip(guest.AUDIT_SLOTS, ("a" * 43, "b" * 43, "c" * 43), strict=True))
+        for initial, text in CONFIGS.items():
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                path = directory / "providers.toml"
+                path.write_text(text, encoding="ascii")
+                path.chmod(0o600)
+                self.assertEqual(hash_providers_config_bytes(path.read_bytes()), CONFIG_DIGESTS[initial])
+                config = load_provider_config(config_dir=directory)
+                plan = plan_interactive_launch(
+                    instance_name="picker", cwd="construct", provider_filter="", config=config, adapters=adapters,
+                    terminal=Terminal(io.StringIO(), io.StringIO(), io.StringIO()), cli_ui_mode="default",
+                )
+                self.assertEqual(plan.initial_provider_id, initial.replace("/", "--"))
+                self.assertEqual(tuple(item.spec.scoped_id for item in plan.admitted), guest.AUDIT_SLOTS)
+                payload = disable_tools(build_multi_provider_opencode_config(
+                    plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens,
+                ))
+                validate_opencode_config(payload, plan=plan, slot_ports=ports, slot_tokens=tokens, proof_hardened=True)
+                for item in plan.admitted:
+                    entry = payload["providers"][item.spec.scoped_id]
+                    self.assertEqual(entry["name"], guest.PROVIDERS[item.spec.qualified_name])
+                    self.assertEqual(entry["models"][MODEL]["name"], guest.ROWS[item.spec.qualified_name])
+
+    def test_named_claude_slot_refusals_stay_local_and_audits_distinct(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            audit = directory / AUDIT_NAME
+            adapters = {
+                "claude": DiscoveryAdapter("claude", audit, labels=("personal", "work")),
+                "openai": DiscoveryAdapter("openai", audit),
+            }
+            tokens = dict(zip(guest.AUDIT_SLOTS, ("a" * 43, "b" * 43, "c" * 43), strict=True))
+            with ExitStack() as slots:
+                for index, (qualified, scope) in enumerate(zip(guest.ROW_SCOPES, guest.AUDIT_SLOTS, strict=True)):
+                    kind, label = qualified.split("/")
+                    adapter = adapters[kind]
+                    spec = next(spec for spec in adapter.discover_instances() if spec.label == label)
+                    port = 8401 + index
+                    handle = slots.enter_context(adapter.open_slot(
+                        adapter.preflight_instance(spec), slot_index=index, slot_root=directory / scope,
+                        port=port, worker_token=tokens[scope], acknowledged_exposure_digest=None,
+                        on_revoke=lambda _: None,
+                    ))
+                    handle.activate_route()
+                    proof = handle.relay_paths.proof_file.read_bytes()
+                    socket = handle.relay_paths.provider_socket
+                    for peer_scope, token in tokens.items():
+                        with self.subTest(scope=scope, peer_scope=peer_scope):
+                            response = self.refused_turn(socket, proof, port, token, PROMPT)
+                            if peer_scope == scope and scope == "claude--work":
+                                self.assertIn(b"403 Forbidden", response)
+                                self.assertIn(b"Synthetic slot claude--work refused.", response)
+                                title = self.refused_turn(socket, proof, port, token, TITLE)
+                                self.assertIn(b"403 Forbidden", title)
+                            elif peer_scope != scope:
+                                self.assertIn(b"401 Unauthorized", response)
+                            else:
+                                # The other exact same-kind slot must use its own audit and refusal.
+                                self.assertIn(f"Synthetic slot {scope} refused.".encode("ascii"), response)
+                            self.assertNotIn(b"text/event-stream", response)
+                    self.assertEqual(adapter.recorder, [])
+                    self.assertIsNone(adapter.active_turn_gate)
+            expected = [
+                {"slot": "claude--personal", "kind": "ordinary"},
+                *guest.expected_attempts("claude/work"),
+                {"slot": "openai--personal", "kind": "ordinary"},
+            ]
+            guest.check_retired_attempts(audit, expected)
 
 
 class PreparedLaunchTests(unittest.TestCase):
@@ -422,3 +534,159 @@ class PreparedLaunchTests(unittest.TestCase):
         attach.assert_called_once()
         self.assertEqual({call.args[0] for call in remove.call_args_list}, {ident for ident, _, _ in created})
         self.assertTrue(all(not adapter.recorder for adapter in adapters.values()))
+
+
+class GuestCaseTests(unittest.TestCase):
+    @staticmethod
+    def plan(name, index=1):
+        return {
+            "case": name, "run_id": f"{index:032x}", "clone_id": f"{index:064x}",
+            "boot_id": f"00000000-0000-0000-0000-{index:012x}", "archive_sha256": "e" * 64,
+            "config_digest": CONFIG_DIGESTS[guest.CASES[name][0]], "stock_sha256": "f" * 64,
+            "images": {"worker": "a" * 64, "relay": "b" * 64, "chromium": "c" * 64},
+            "devbox_id": None, "baseline": guest.EMPTY_BASELINE.copy(), "seal_sha256": "d" * 64,
+        }
+
+    def test_case_plan_requires_matching_default_source_and_empty_baseline(self):
+        plan = self.plan("claude-personal")
+        self.assertEqual(guest.validate_case_plan(plan, "e" * 64, CONFIG_DIGESTS), ("claude/work", "claude/personal"))
+        with self.assertRaisesRegex(ValueError, "exact source, launch or stock"):
+            guest.validate_case_plan(plan | {"config_digest": CONFIG_DIGESTS["claude/personal"]}, "e" * 64, CONFIG_DIGESTS)
+        with self.assertRaisesRegex(ValueError, "fresh fixture baseline"):
+            guest.validate_case_plan(
+                plan | {"baseline": plan["baseline"] | {"volumes": ["oc-home"]}}, "e" * 64, CONFIG_DIGESTS,
+            )
+
+    def test_fixture_accepts_only_the_two_named_managed_digests(self):
+        from tests import claude_picker_fixture as fixture
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            expected = home / ".oc-claude-picker/source/oc_providers/claude_picker_fixture.py"
+            with (
+                patch.object(fixture.pwd, "getpwuid", return_value=Mock(pw_name=guest.ACCOUNT, pw_dir=home)),
+                patch.object(fixture.os, "geteuid", return_value=1000),
+                patch.object(fixture, "__file__", str(expected)),
+            ):
+                for digest in CONFIG_DIGESTS.values():
+                    adapters = fixture_adapters(digest)
+                    self.assertEqual([item.label for item in adapters["claude"].discover_instances()], ["personal", "work"])
+                with self.assertRaisesRegex(ValueError, "reviewed synthetic configuration"):
+                    fixture_adapters("0" * 64)
+
+    def fixture_pod(self):
+        images = self.plan("claude-personal")["images"]
+        pod_id = "a" * 64
+        marker = "b" * 32
+
+        def item(name, index, role, labels):
+            return {
+                "Name": name, "Id": f"{index:064x}", "Pod": pod_id, "Image": f"sha256:{images[role]}",
+                "Config": {"Labels": {"oc.sandbox": "1", "oc.instance": "default", **labels}},
+                "State": {"Running": True},
+            }
+
+        engine = {
+            "oc-agent": item("oc-agent", 1, "worker", {"oc.provider": "multi", "oc.ui_mode": "full"}),
+            "oc-chromium": item("oc-chromium", 2, "chromium", {"oc.role": "chromium", "oc.launch": marker}),
+        }
+        for slot, scope in enumerate(guest.ROW_SCOPES):
+            name = f"oc-relay-{slot}"
+            engine[name] = item(name, slot + 3, "relay", {
+                "oc.provider": scope, "oc.role": "provider-relay", "oc.provider-slot": str(slot),
+            })
+        infra_id = "d" * 64
+        engine[infra_id] = {"Name": "infra", "Id": infra_id, "Pod": pod_id, "IsInfra": True}
+        engine["oc"] = {
+            "Name": "oc", "Id": pod_id, "InfraContainerID": infra_id,
+            "Labels": {"oc.sandbox": "1", "oc.instance": "default", "oc.launch": marker},
+            "Containers": [{"Name": entry["Name"], "Id": entry["Id"]} for entry in engine.values()],
+        }
+        return engine, images
+
+    def test_placement_rejects_relay_pod_scope_slot_and_membership_drift(self):
+        engine, images = self.fixture_pod()
+
+        def inspect(data):
+            with patch.object(guest, "_inspect", side_effect=lambda _podman, _kind, target: data[target]):
+                return guest.check_placement(Mock(), images)[0]
+
+        placement = inspect(engine)
+        self.assertEqual(list(placement["relays"]), list(guest.AUDIT_SLOTS))
+        for key, value in (("oc.provider", "claude/personal"), ("oc.provider-slot", "0")):
+            with self.subTest(key=key):
+                wrong = deepcopy(engine)
+                wrong["oc-relay-1"]["Config"]["Labels"][key] = value
+                with self.assertRaisesRegex(RuntimeError, "placement for oc-relay-1"):
+                    inspect(wrong)
+        wrong = deepcopy(engine)
+        wrong["oc-relay-1"]["Pod"] = "f" * 64
+        with self.assertRaisesRegex(RuntimeError, "placement for oc-relay-1"):
+            inspect(wrong)
+        for extra in (engine["oc"]["Containers"][2], {"Id": "f" * 64, "Name": "oc-relay-3"}):
+            wrong = deepcopy(engine)
+            wrong["oc"]["Containers"].append(extra)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected or duplicate"):
+                inspect(wrong)
+
+    def test_retirement_rejects_legacy_home_or_exact_worker_remaining(self):
+        engine, images = self.fixture_pod()
+        with patch.object(guest, "_inspect", side_effect=lambda _podman, _kind, target: engine[target]):
+            placement, _ = guest.check_placement(Mock(), images)
+        retained_ids = [placement["infra"], placement["chromium"]]
+        pod = {"Id": placement["pod"], "Containers": [{"Id": value} for value in retained_ids]}
+
+        def podman(*args, **_kwargs):
+            records = {
+                ("ps", "-a"): retained_ids,
+                ("pod", "ps"): [placement["pod"]],
+                ("volume", "ls"): volumes,
+                ("secret", "ls"): [],
+            }
+            if args[:2] == ("container", "exists"):
+                return subprocess.CompletedProcess((), int(args[-1] != stuck))
+            return subprocess.CompletedProcess((), 0, "\n".join(records[args[:2]]).encode("ascii"))
+
+        volumes, stuck = ["oc-chrome", "oc-openai-home"], None
+        with patch.object(guest, "_inspect", return_value=pod):
+            self.assertEqual(guest.verify_retirement(podman, placement, None)["volumes"], volumes)
+            volumes.append("oc-home")
+            with self.assertRaisesRegex(RuntimeError, "Unexpected retained"):
+                guest.verify_retirement(podman, placement, None)
+            stuck = placement["worker"]
+            with self.assertRaisesRegex(RuntimeError, "did not retire"):
+                guest.verify_retirement(podman, placement, None)
+
+    def test_matrix_rejects_crossed_and_reused_cases_and_missing_artifacts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundles = []
+            for index, name in enumerate(guest.CASES, 1):
+                bundle = root / name
+                bundle.mkdir()
+                bundles.append(bundle)
+                plan = self.plan(name, index)
+                seal = f"synthetic seal {name}".encode()
+                plan["seal_sha256"] = sha256(seal).hexdigest()
+                (bundle / "guest-seal.json").write_bytes(seal)
+                for artifact in guest.ARTIFACT_NAMES:
+                    (bundle / artifact).write_bytes(artifact.encode())
+                (bundle / "case-plan.json").write_text(json.dumps(plan))
+                guest.record_evidence(bundle, plan, {"pod": f"{index:064x}"}, {})
+                (bundle / "outer-receipt.json").write_text(json.dumps({
+                    **{key: plan[key] for key in ("case", "run_id", "clone_id", "boot_id", "seal_sha256")},
+                    "verified_cleanup": True, "stopped_or_discarded": True,
+                    "result_sha256": sha256((bundle / "case-result.json").read_bytes()).hexdigest(),
+                    "plan_sha256": sha256((bundle / "case-plan.json").read_bytes()).hexdigest(),
+                }))
+            guest.verify_matrix(bundles)
+            with self.assertRaisesRegex(ValueError, "reused"):
+                guest.verify_matrix([bundles[0], bundles[0], bundles[2]])
+            old_receipt = (bundles[1] / "outer-receipt.json").read_bytes()
+            (bundles[1] / "outer-receipt.json").write_bytes((bundles[0] / "outer-receipt.json").read_bytes())
+            with self.assertRaisesRegex(ValueError, "crossed"):
+                guest.verify_matrix(bundles)
+            (bundles[1] / "outer-receipt.json").write_bytes(old_receipt)
+            (bundles[1] / "selected.txt").write_bytes(b"different trial")
+            with self.assertRaisesRegex(ValueError, "artifact"):
+                guest.verify_matrix(bundles)

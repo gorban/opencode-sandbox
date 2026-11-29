@@ -118,6 +118,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
   crash-collector containment, public routing, worker tool calls, and final human review remain
   open.
+- [x] Extend the [offline picker fixture](spikes/i4f/claude-picker/WALKTHROUGH.md) to two named
+  Claude instances and the OpenAI sibling (`codex/claude-named-picker-fixture`). The fixture
+  validates the scoped rows, separate refusal audits, and independently bound case evidence.
+  All three sealed stock guest runs and live provider qualification remain open.
 
 ## Offline stock tool proof
 

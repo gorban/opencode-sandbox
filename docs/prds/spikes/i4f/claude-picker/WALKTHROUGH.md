@@ -79,6 +79,9 @@ the dedicated account in devbox with the archive and driver visible there.
 python3 -IBS /path/to/claude_picker_guest.py /path/to/source.tar REVIEWED_SHA256
 ```
 
+This command applies to the archived #127 single-case driver. Use the case plan
+in the named-instance runbook below with the current driver.
+
 The driver confirms the exact initial route, verifies the picker and refusal,
 quits through OpenCode's `/exit` command, and requires launcher exit status 0
 before checking retirement by the exact worker and relay IDs. Save the archive digest, terminal evidence, `requests.jsonl`, and both
@@ -94,3 +97,70 @@ native child uses a different host-side fixture boundary. A follow-up can qualif
 one physical upstream write when that fixture can be attached through the public
 launch contract. Mini, live subscription custody, and Claude tool continuations
 have separate gates.
+
+## Named Claude instance qualification
+
+The named-instance design in PR #173 uses one independent sealed clone for each
+of the following cases. This supersedes the single-case launch command above
+for the named fixture.
+
+| Case | Initial composer | Selected refusal target |
+| --- | --- | --- |
+| `claude-work` | `claude/personal` | `claude/work` |
+| `claude-personal` | `claude/work` | `claude/personal` |
+| `openai-personal` | `claude/personal` | `openai/personal` |
+
+For each clone, the outside controller verifies the no-mount baseline, closed
+egress and SELinux Enforcing before launch. Freeze the reviewed source archive,
+stock v2.3.0 ELF and worker, relay and Chromium image IDs. Record the seal in
+`guest-seal.json`. Stage the driver, archive and case plan under a root-owned
+path with no group or other write access from the filesystem root down. Use a
+different plan, run ID, clone ID, boot ID and private bundle directory for each
+case. The controller plan is a JSON object containing:
+
+- `case`, `run_id` (32 lowercase hex characters), `clone_id` (64 lowercase hex
+  characters identifying the externally attested clone) and `boot_id` (the
+  exact physical guest boot UUID).
+- `archive_sha256`, `stock_sha256` and `seal_sha256` for the reviewed source tar,
+  pinned ELF and original controller seal bytes.
+- `config_digest` from the design's managed-config digest column for this case.
+- `images` with exact lower-case 64-hex image IDs under `worker`, `relay` and
+  `chromium`. Strip the `sha256:` prefix.
+- `devbox_id`, which is either null or the full ID of the permitted same-engine
+  devbox. Set `baseline` to an object with empty arrays under `pods`, `volumes` and
+  `secrets`. Its `containers` array is empty or contains only that devbox ID.
+
+From the dedicated devbox account in that sealed clone, run:
+
+```sh
+python3 -IBS /opt/oc-picker/claude_picker_guest.py /opt/oc-picker/source.tar \
+  REVIEWED_SHA256 --case-plan /opt/oc-picker/case-plan.json
+```
+
+Copy the case's `~/.oc-claude-picker` evidence files to the controller without the
+private marker or projected source. Verify the exact retained identities and
+inventory. The normal managed launch retires the four worker and relay roles
+and retains its verified pod, infra and Chromium with `oc-chrome` and
+`oc-openai-home`. The unused `oc-home` volume must be absent. The outside
+controller performs the final cleanup, then verifies the stopped or discarded
+clone. Do not resume or reuse any clone after the case starts. On failure retain
+the evidence and start again with fresh identifiers and a new clone.
+
+After cleanup, independently write `outer-receipt.json` for each bundle. It
+records `case`, `run_id`, `clone_id`, `boot_id`, `seal_sha256`,
+`plan_sha256` for the independently staged plan bytes and `result_sha256` for
+the copied in-guest result. Set `verified_cleanup` and `stopped_or_discarded` to
+true only after the corresponding controller checks succeed and the guest
+driver exited normally. Keep the original `guest-seal.json` with each bundle.
+
+Verify all three bundles outside the guest:
+
+```sh
+python3 -IBS tests/claude_picker_guest.py --verify-matrix WORK_BUNDLE PERSONAL_BUNDLE OPENAI_BUNDLE
+```
+
+This reconciles the copy and case bindings against the controller's receipts.
+The outside controller remains responsible for proving the guest egress seal,
+cleanup and stop. Portable tests cover closed local dispatch, admission and
+case records. Sealed stock acceptance remains open until the three guest
+runs produce complete evidence.
