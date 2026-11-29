@@ -428,7 +428,7 @@ def confirm_foreground(terminal, *, approve):
     prompt = "Start interactive OpenCode session for instance 'default'? [y/N]"
     screen = terminal.await_screen(lambda page: any(line.strip() == prompt for line in page.splitlines()),
                                    "the exact foreground launch confirmation")
-    lines = [line.strip() for line in screen.splitlines()]
+    lines = [stripped for line in screen.splitlines() if (stripped := line.strip())]
     provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                 f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
     launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "

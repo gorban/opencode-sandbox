@@ -1677,7 +1677,7 @@ class DriverGuardTests(unittest.TestCase):
         wrapped = "\n".join(part for line in lines for part in textwrap.wrap(line, width=160))
         self.assertIn("No API-key fallback will be forwarded.", wrapped)
         screen = MagicMock()
-        screen.await_screen.return_value = wrapped
+        screen.await_screen.return_value = wrapped + "\n" * 33
         with patch("stock_worker_tools_guest.assert_no_slot"):
             confirm_foreground(screen, approve=False)
         screen.type_line.assert_called_once_with("n")
