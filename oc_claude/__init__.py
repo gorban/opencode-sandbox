@@ -1,1 +1,1 @@
-"""Private Claude provider experiments."""
+"""Private Claude text-route and offline native-holder components."""
