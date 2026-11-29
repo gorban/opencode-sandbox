@@ -64,6 +64,24 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+### Stock Mini model palette
+
+- [x] Complete security and general review of the
+  [Mini Ctrl-P Gate 1 design](spikes/i4f/mini-model-palette/WALKTHROUGH.md) at
+  `82c3add87c75400499ab02a3ea6622e81bb3d938`.
+- [x] Implement managed Mini Ctrl-P palette access and complete the attended Podman proof.
+  The source follows the [Gate 1 walkthrough](https://github.com/gorban/opencode-sandbox/pull/150).
+  - [x] Verify offline that supervised Mini attach disables Podman's keyboard detach sequence.
+    Cover both Mini entry points, exact Full argv, and cleanup without retry after rejection or
+    cancellation. See `codex/mini-model-palette-attach`.
+  - [x] In a disposable SELinux-enforcing guest, the public `--mini` launcher reached stock
+    OpenCode v2.3.0; lone Ctrl-P opened Commands, and Switch model showed the scoped synthetic
+    Google row. The attach used empty `--detach-keys` and exited 0. All three synthetic provider
+    peers recorded zero writes. The worker, relays, attach and supervisor retired; only the
+    verified disposable pod infra and three managed volumes remained. The guest stopped with its
+    egress filter active. Evidence SHA-256 `f04fe7105b46107b0d0fb7e0cf6ced19d637dc377f60d2c2ee0b0a0240c1cc8d`
+    (`codex/mini-model-palette-attach`). This proves the picker and lifecycle, not inference.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
@@ -227,18 +245,6 @@ calls, and verified container/scratch cleanup.
     (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
-- [x] **Stock Mini palette** — qualify lone Ctrl-P through the public launcher in the attended,
-  inference-free Podman proof from the [Gate 1 walkthrough](https://github.com/gorban/opencode-sandbox/pull/150).
-  - [x] Verify offline that supervised Mini attach disables Podman's keyboard detach sequence.
-    Cover both Mini entry points, exact Full argv, and cleanup without retry after rejection or
-    cancellation. See `codex/mini-model-palette-attach`.
-  - [x] In a disposable SELinux-enforcing guest, the public `--mini` launcher reached stock
-    OpenCode v2.3.0; lone Ctrl-P opened Commands, and Switch model showed the scoped synthetic
-    Google row. The attach used empty `--detach-keys` and exited 0. All three synthetic provider
-    peers recorded zero writes. The worker, relays, attach and supervisor retired; only the
-    verified disposable pod infra and three managed volumes remained. The guest stopped with its
-    egress filter active. Evidence SHA-256 `f04fe7105b46107b0d0fb7e0cf6ced19d637dc377f60d2c2ee0b0a0240c1cc8d`
-    (`codex/mini-model-palette-attach`). This proves the picker and lifecycle, not inference.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
   sandbox, test both `oc-sandbox` and `oc-sandbox --mini` using the same trusted provider
   configuration. Use the fixed live proof's attended authorization for each route, select its
