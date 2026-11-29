@@ -1,0 +1,96 @@
+# Synthetic Claude and OpenAI in the stock Full picker
+
+Parent [I4f staged acceptance](../../../prd_i4f.md). Gate 1 cleared the synthetic
+picker slice. The current fixture is based on the merged mixed-launch PR #120 at
+`edc6be84390c475ee8ed5b40c80d494f4e153068`.
+
+The disposable operator confirms `claude--personal/opal-v2` with the normal
+`oc-sandbox` command. Stock Full OpenCode displays Claude and OpenAI rows for the
+same model ID and name. The exercise opens and dismisses the empty `/connect`
+dialog, searches for the shared display name, cancels the search, and selects
+each named row. For slash commands the driver waits for the stock command
+suggestion before sending Enter through the Podman attachment. The composer identifies the selected provider. An explicit
+text request after selecting the other row receives the refusal from that exact
+slot. The guest checks a bounded host journal for zero parsed, authorized
+Responses requests before submission. It waits for one ordinary and one title
+refusal on the alternate slot before exiting. After retirement it requires both
+brokers' completion records and reconciles the counts with the journal. An audit
+append failure poisons that slot's completion record. A marker file is synced
+before publication. If the containing directory sync fails, the broker removes
+the marker and its supervisor reports failure. The journal covers requests
+accepted by the local parser and authorization checks for the Responses endpoint.
+
+The runner projects a verified archive into a private workstation directory.
+It replaces only the adapter registry composition and adds a no-tools overlay to
+the generated OpenCode config. The existing hardened validator checks that
+overlay. The adapter projection uses the public launcher's normal confirmation,
+configuration drift checks, admission, worker, relay, and cleanup. Both slots
+use the reviewed synthetic lifecycle and have independent route capabilities.
+Neither is eligible to send inference. A stubbed prepared-launch regression exercises both actual job readiness logs before
+the normal CREATED callback. The portable boundary test checks
+authenticated discovery, refusal of ordinary and synthetic title requests with
+both local bearers, zero downstream records, and slot socket retirement.
+
+The worker reads a known job file. The worker and both relays must lack the
+known-present host credential sentinel, OpenCode auth store, and Claude credential file. The runner checks
+that the host source and sentinel are outside their mounts. The worker must
+disable native Claude integration and have no Anthropic or OpenAI credentials in
+its environment. There is no native Claude child in the composition. The
+production Claude registry stays unqualified.
+
+## Portable checks
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_claude_picker_fixture.py'
+```
+
+The local loopback check ran the digest-verified stock Full OpenCode binary
+against both actual synthetic slot brokers. Startup, browsing, and selecting
+rows made zero local requests. Submitting the text on the other row caused an
+ordinary and a title request on that route. Both returned 403 and neither
+broker recorded a downstream write. The loopback check used a local TCP-to-UDS
+forwarder and did not run the public launcher or Podman.
+
+## Disposable guest qualification
+
+Use a fresh unprivileged `oc-claude-picker` account on a disposable Fedora guest
+with devbox, SELinux enforcing, rootless Podman, and a working guest session bus.
+Give the guest no workstation mounts, secrets, or provider egress. Preload the
+pinned images including stock OpenCode 2.3.0. Stage the pinned oh-my-zsh tree
+and plugin with their launcher's build receipt for this account. Install the
+reviewed Chromium SELinux module on the guest and stage the matching
+`~/.local/share/oc-sandbox/policy/installed` receipt before disabling egress.
+Do the image builds and setup in the disposable guest with no workstation data.
+Use a guest-owned 0700 disk-backed runtime directory if tmpfs is too small.
+
+Start with no fixture pods, volumes, secrets, or containers. A dedicated devbox
+that uses the same rootless engine can remain running. Record its full container
+ID on the guest and pass it as `--devbox-id FULL_ID`. The driver accepts only
+that exact, running `devbox` as the engine baseline. Omit the option when devbox
+runs in a separate engine.
+
+Generate a tar with `git archive --format=tar REVIEWED_TREE` and pass its
+independently recorded SHA-256 into the guest. Verify the archive as guest root
+before extracting the driver. Place the archive and driver in a guest-controlled,
+read-only directory whose ancestors the fixture account cannot write. Run from
+the dedicated account in devbox with the archive and driver visible there.
+
+```sh
+python3 -IBS /path/to/claude_picker_guest.py /path/to/source.tar REVIEWED_SHA256
+```
+
+The driver confirms the exact initial route, verifies the picker and refusal,
+quits through OpenCode's `/exit` command, and requires launcher exit status 0
+before checking retirement by the exact worker and relay IDs. Save the archive digest, terminal evidence, `requests.jsonl`, and both
+slot audit completion files under `~/.oc-claude-picker`.
+The guest controller owns the retained pod, Chromium, volumes, and any failed
+resources. Examine the evidence and reset the dedicated engine or discard the
+guest from outside it on success or failure. Guest acceptance is open until
+those checks and teardown have been observed.
+
+The positive owner-armed text turn remains open. PR #120's owner-challenged
+cutover belongs to its separate synthetic proof entry point. PR #112's inert
+native child uses a different host-side fixture boundary. A follow-up can qualify
+one physical upstream write when that fixture can be attached through the public
+launch contract. Mini, live subscription custody, and Claude tool continuations
+have separate gates.
