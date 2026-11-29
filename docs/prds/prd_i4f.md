@@ -44,13 +44,13 @@ routing, exposure or revocation goes through both reviews before use by another 
 ## Testable PR milestones
 
 1. **Connect and list.** On the normal CLI or workstation flow, connect the selected instance and
-   verify readiness from a fresh process. Use inference-free discovery. Enable the available
-   instances in trusted provider configuration, then launch with `oc-sandbox orchestrate` or
-   `oc-sandbox`. Select a model through the
-   [trusted route confirmation](prd_i4fa.md#first-inference-and-model-switches). The
-   [model-first picker](prd_i4d.md#model-first-picker) shows the model name, the configured
+   verify readiness from a fresh process. Discover configured models without inference.
+   The [model-first picker](prd_i4d.md#model-first-picker) shows the model name, the configured
    instance label and billing mode. Discovery leaves account identity and invocation entitlement
-   open until independently verified.
+   open until independently verified. Before any ordinary `oc-sandbox orchestrate` or
+   `oc-sandbox` launch, qualify its exact live placement and publish the
+   [protected standing approval](prd_i4fa.md#standing-approval-for-named-subscription-profiles).
+   Qualification uses the separately authorized fixed proof below.
 2. **Live text.** Qualify and separately authorize a bounded `Reply with exactly: ok` canary on
    the actual orchestrator launch path first, then the same canary on the managed sandbox launch
    path. They may be separate PRs. For each request, review the exact instance, model, placement
@@ -113,6 +113,22 @@ routing, exposure or revocation goes through both reviews before use by another 
   The private guest evidence includes a redacted summary with SHA-256
   `6b2e5a94bb6f4891b53bbb9956b70bf0b4f683a02259af1c2340be9dd6abce4e`.
 - [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
+- [ ] Land the [synthetic public Full text predecessor](spikes/i4f/public-text-admission/WALKTHROUGH.md)
+  before stock tool admission. Verify one approved zero-tool turn on the original worker
+  descriptor, durable settlement before response delivery, and owned-resource retirement in a
+  sealed enforcing guest. The trusted fixture harness supplies the attended test authorization
+  outside the public CLI. Record the merged revision and acceptance evidence for the tool gate.
+- [ ] Review and implement the configured production path under
+  [I4d's standing subscription policy](prd_i4d.md#default-multi-provider-launch-and---mini-ui-mode)
+  and [I4fa's broker and switch checks](prd_i4fa.md#first-inference-and-model-switches).
+  Acceptance requires one-time workstation connection and protected publication of an approval
+  that binds exact route and billing terms, including any accepted credit or overage risk.
+  Verify broker reservations and independent recovery of unresolved usage holds.
+  Initial, default and replacement launches and successive authorized turns proceed without
+  recurring confirmation. Phase 1 replacement requires owner-attested empty history and
+  independent verification of the first projected body within the original placement and
+  provider narrowing. Fixed live proofs keep their explicit authorization and one-use latch.
+  Paid API-key routes require separate explicit authorization.
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
 
@@ -213,7 +229,8 @@ calls, and verified container/scratch cleanup.
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
   sandbox, test both `oc-sandbox` and `oc-sandbox --mini` using the same trusted provider
-  configuration. Pick a model from each instance through trusted confirmation and send
+  configuration. Use the fixed live proof's attended authorization for each route, select its
+  model through the stock picker, and send
   `Reply with exactly: ok` in a fresh conversation. Require exact `ok`, zero tool calls,
   zero upstream requests through the other instances, zero cross-instance credential, token or
   vault visibility, and verified teardown. Start a new launch for each route until trusted
