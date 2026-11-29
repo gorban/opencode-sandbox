@@ -58,6 +58,15 @@ mid-session. Related: [prd_h](prd_h.md) (warm start: shared setup done once unde
       SELinux-enforcing rootless Fedora 45 VM; subsequent follow-up hardened legacy Oh My Zsh
       staging confinement and cache-layout validation with real-Podman `tests/security.sh` (335/0),
       portable CI suites, and locked quality checks (`ShellCheck 0.9.0`).
+- [ ] Qualify the Git-free launcher fallback (`codex/managed-launch-no-git`). With Git
+      absent from the launcher environment, the offline ZIP-launch regression reaches the
+      managed `--mini` handoff and sends commit-pinned image build arguments only for missing
+      shell sources. It covers fresh setup, a host shell without the plugin, and a complete
+      host shell. The real-Podman security suite exercises the existing sandbox and image
+      ownership checks with a local fixture image. Clean Fedora acceptance remains open.
+      The guest must build cold from the public `oc-sandbox -n -K` entry point without host
+      Git, compare both baked shell file hashes, and run the regular headless parallel suite
+      with Git available and verified cleanup. Guest acceptance requires reviewed, scoped egress.
 
 Estimated time: 0.5–1 day.
 
