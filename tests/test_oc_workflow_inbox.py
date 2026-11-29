@@ -1,0 +1,1528 @@
+"""Unit, adversarial, and E2E tests for oc_workflow.inbox (Wave 1B Tier-B Human Inbox)."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from oc_workflow.canonical import compute_run_parameters_digest
+from oc_workflow.engine import WorkflowEngine
+from oc_workflow.errors import (
+    ERR_AWAKEABLE_EXPIRED,
+    ERR_CONTENT_TOO_LARGE_NO_ACTIONS,
+    ERR_CONTENT_TOO_LARGE_NO_APPROVE,
+    ERR_EMPTY_DIFF_NO_CHANGES,
+    ERR_EVIDENCE_NOT_VIEWED,
+    ERR_RUN_PAUSED,
+    ERR_STALE_ITEM_REVISION,
+    ERR_STEP_SUPERSEDED,
+    ERR_STORE_DEGRADED_HALT,
+    ERR_TARGET_CHANGED,
+    ERR_UNAUTHORIZED,
+    GatePostError,
+    InboxResolveError,
+    WorkflowDegradedError,
+    WorkflowSchemaError,
+    WorkspaceProbeError,
+)
+from oc_workflow.inbox import (
+    CodeReviewPinAssertion,
+    ERR_INVALID_ACTION_FOR_REVISION,
+    ERR_INVALID_NOTE,
+    ERR_SESSION_FENCED,
+    EvidenceCoverageLedger,
+    GatePostRequest,
+    HumanInboxService,
+    InboxResolveCommand,
+    InboxSession,
+    compute_gate_dedupe_and_item_id,
+    compute_review_pin_v2_sha256,
+    db_status_to_wire,
+    wire_status_to_db,
+)
+from oc_workflow.plan import (
+    CompiledWorkflowPlan,
+    ModelCatalogEntry,
+    SyntheticModelCatalog,
+    compile_workflow_plan_wave1,
+)
+from oc_workflow.ports import (
+    FakeClock,
+    InMemoryWorkflowLeasePort,
+    OperatorDisplayConfirmation,
+    Principal,
+    Role,
+)
+from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
+from oc_workflow.spool import (
+    EVIDENCE_PAGE_BYTES,
+    MAX_DASHBOARD_ARTIFACT_BYTES,
+    MAX_PROBE_DIFF_BYTES,
+    MAX_RESOLUTION_NOTE_BYTES,
+    ProbeSnapshotResult,
+    SpoolPinRecord,
+    VerifyEvidence,
+    partition_utf8_pages,
+    publish_gate_spool,
+)
+from oc_workflow.staging import WorkflowStagingManager
+from oc_workflow.store import (
+    WorkflowStore,
+    open_workflow_store,
+    verify_audit_chain,
+    verify_workflow_event_chain,
+)
+
+INCARNATION_A = "a" * 64
+INCARNATION_B = "b" * 64
+BASE_SHA = "1" * 40
+COMMIT_SHA = "2" * 40
+TREE_OID = "3" * 40
+SKILL_BYTES = b"# Builtin PRD Delivery Pipeline Guide\nFollow Wave 1 rules.\n"
+_UTF8 = "utf-8"
+_OPERATOR_ID = "op-alice"
+_REPO_ID = "oc-sandbox"
+_WORKFLOW_ID = "builtin/prd-delivery-pipeline"
+_SESS_DASH = "sess-dash-1"
+
+_PIPELINE_TOML = """
+schema_version = 1
+kind = "workflow@1"
+id = "builtin/prd-delivery-pipeline"
+mode = "statechart"
+description = "Wave 1 crew pipeline inbox test spec."
+autonomy = "nudge_bounded"
+orchestrator_skill = "builtin/prd-delivery-pipeline-guide"
+survives_restart = true
+
+[scope]
+target_selector = "launched_targets"
+allow_remote_workers = false
+
+[limits]
+tick_interval_s = 15
+max_open_inbox_items = 4
+defer_nudge_during_human_lease = true
+wake_grace_after_host_sleep_s = 120
+max_decisions_calls_per_hour = 0
+max_decisions_spend_usd = 0
+max_blind_check_spend_usd = 0
+fleet_max_concurrent_checks = 0
+fleet_max_checks_per_hour = 0
+fleet_audit_checks_per_hour = 0
+max_nudges_per_target_per_hour = 0
+max_total_nudges_per_run = 0
+
+[[states]]
+name = "implement_and_review"
+shape = "ship_lane"
+initial = true
+terminal = false
+effects = ["spawn_lane", "acquire_lane_lease"]
+sandbox_profile = "builtin/dev-worker-synthetic"
+route_kind = "synthetic"
+implementor_route = "synthetic:local-crew-v1"
+reviewer_route = "synthetic:local-crew-v1"
+max_turns = 12
+max_review_rounds = 2
+max_spawns = 4
+
+[[states]]
+name = "verify_changes"
+shape = "deterministic"
+initial = false
+terminal = false
+action = "safe_run_verify"
+effects = ["run_safe_verify"]
+verify_profile = "pytest_unit"
+timeout_s = 120
+memory_mb = 512
+pids_limit = 128
+
+[[states]]
+name = "prd_human_review"
+shape = "human_gate_async"
+initial = false
+terminal = false
+effects = ["post_human_gate"]
+ttl_s = 3600
+on_timeout = "fail"
+actions = ["approve", "request_changes", "reject"]
+require_commit_pin = true
+
+[[states]]
+name = "completed"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_complete"
+effects = ["terminal_complete"]
+
+[[states]]
+name = "rejected"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_reject"
+effects = ["terminal_reject"]
+
+[[states]]
+name = "failed"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_fail"
+effects = ["terminal_fail"]
+
+[[transitions]]
+src = "implement_and_review"
+dst = "verify_changes"
+when = "lane_completed"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_error"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_turn_limit"
+
+[[transitions]]
+src = "implement_and_review"
+dst = "failed"
+when = "lane_spawn_limit"
+
+[[transitions]]
+src = "verify_changes"
+dst = "prd_human_review"
+when = "verify_passed"
+
+[[transitions]]
+src = "verify_changes"
+dst = "implement_and_review"
+when = "verify_failed"
+max_iterations = 1
+on_exhausted_dst = "failed"
+
+[[transitions]]
+src = "verify_changes"
+dst = "failed"
+when = "verify_probe_error"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "completed"
+when = "gate_approve"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "implement_and_review"
+when = "gate_request_changes"
+max_iterations = 2
+on_exhausted_dst = "failed"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "rejected"
+when = "gate_reject"
+
+[[transitions]]
+src = "prd_human_review"
+dst = "failed"
+when = "gate_timeout_fail"
+"""
+
+
+class _FakeDegradedPort:
+    def __init__(self, degraded: bool = False) -> None:
+        self.hub_is_degraded = degraded
+
+
+def _make_17_page_under_256k_diff() -> bytes:
+    """Build a <= 256 KiB UTF-8 diff whose 3-byte codepoint step-backs yield 17 pages."""
+    parts: list[bytes] = [b"a" * (EVIDENCE_PAGE_BYTES - 1)]
+    for _ in range(16):
+        parts.append("€".encode(_UTF8) + b"a" * (EVIDENCE_PAGE_BYTES - 4))
+    return b"".join(parts)[:262_131]
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+class _InboxHarness:
+    """Self-contained Wave 1B host harness wiring WorkflowStore, WorkflowEngine, spool, and inbox."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.state_root = tmp_path / "state"
+        self.state_root.mkdir(mode=0o700)
+        self.clock = FakeClock(start_us=1_760_000_000_000_000)
+        self.store: WorkflowStore = open_workflow_store(self.state_root, now_us=self.clock.wall_us())
+        self.staging = WorkflowStagingManager(self.state_root)
+        self.lease_port = InMemoryWorkflowLeasePort(INCARNATION_A)
+        self.degraded_port = _FakeDegradedPort(False)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=INCARNATION_A,
+            degraded_port=self.degraded_port,
+            boot_barrier_completed=True,
+            supervisor_epoch=1,
+        )
+        self.session_validator_fn = None
+        self.inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_root,
+            daemon_incarnation=INCARNATION_A,
+            session_validator=self._validate_session,
+        )
+        self.catalog = SyntheticModelCatalog(
+            entries=(
+                ModelCatalogEntry(
+                    route="synthetic:local-crew-v1",
+                    route_kind="synthetic",
+                    provider_id="synthetic",
+                    model_id="local-crew-v1",
+                    capabilities=frozenset({"ship_lane_implementor", "ship_lane_reviewer"}),
+                    requires_credentials=False,
+                    egress_allowed=False,
+                    max_call_cost_microusd=0,
+                ),
+            )
+        )
+        self.plan: CompiledWorkflowPlan = compile_workflow_plan_wave1(
+            parse_and_validate_workflow_toml_wave1(
+                _PIPELINE_TOML,
+                workflow_id=_WORKFLOW_ID,
+                is_builtin=True,
+            ),
+            skill_bytes=SKILL_BYTES,
+            model_catalog=self.catalog,
+        )
+        self.operator_cli = Principal(
+            role=Role.OPERATOR,
+            identifier=_OPERATOR_ID,
+            session_id="sess-cli-1",
+            channel="local_cli_attended",
+        )
+        self.operator_dash = Principal(
+            role=Role.OPERATOR,
+            identifier=_OPERATOR_ID,
+            session_id=_SESS_DASH,
+            channel="dashboard_http",
+        )
+        self.session = InboxSession(
+            session_id=_SESS_DASH,
+            principal_id=_OPERATOR_ID,
+            daemon_incarnation=INCARNATION_A,
+            session_generation=1,
+            session_audit_id="audit-sess-1",
+        )
+
+    def _validate_session(self, actor: Principal, session: InboxSession) -> bool:
+        if self.session_validator_fn is not None:
+            return self.session_validator_fn(actor, session)
+        return True
+
+    def close(self) -> None:
+        self.store.close()
+
+    def start_run_at_human_gate(
+        self,
+        *,
+        instance_name: str = "crew-ship-01",
+        repo_id: str = _REPO_ID,
+        diff_bytes: bytes = b"diff --git a/app.py b/app.py\n+print('hello')\n",
+        actions: tuple[str, ...] = ("approve", "request_changes", "reject"),
+        gate_ttl_us: int = 3_600_000_000,
+    ) -> tuple[str, str, SpoolPinRecord, object]:
+        inputs = {
+            "instance_name": instance_name,
+            "repo_id": repo_id,
+            "base_commit_sha": BASE_SHA,
+            "task_title": "Ship Wave 1B inbox",
+            "task_brief_md": "Implement Tier-B Human Inbox.",
+        }
+        params_digest = compute_run_parameters_digest(inputs)
+        limits_digest = hashlib.sha256(
+            json.dumps(
+                self.plan.limits_snapshot,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode(_UTF8)
+        ).hexdigest()
+        conf = OperatorDisplayConfirmation(
+            workflow_plan_digest=self.plan.workflow_plan_digest,
+            spec_digest=self.plan.spec_digest,
+            reachable_effects=self.plan.reachable_effects,
+            route_kind="synthetic",
+            run_parameters_digest=params_digest,
+            limits_digest=limits_digest,
+            confirmed_by=self.operator_cli.identifier,
+            confirmed_at_us=self.clock.wall_us(),
+        )
+        run_id = self.engine.admit_run_operator_cli(
+            self.operator_cli,
+            plan=self.plan,
+            skill_bytes=SKILL_BYTES,
+            run_parameters=inputs,
+            requested_ttl_us=7_200_000_000,
+            display_confirmation=conf,
+        )
+        step1 = self.engine.schedule_next_step(run_id=run_id)
+        self.assert_not_none(step1)
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=step1.step_id,
+            lease_epoch=step1.lease_epoch,
+            grant_generation=step1.grant_generation,
+            outcome_code="lane_completed",
+            output_digest="a" * 64,
+        )
+        step2 = self.engine.schedule_next_step(run_id=run_id)
+        self.assert_not_none(step2)
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=step2.step_id,
+            lease_epoch=step2.lease_epoch,
+            grant_generation=step2.grant_generation,
+            outcome_code="verify_passed",
+            output_digest="b" * 64,
+        )
+        with self.store.read_conn() as conn:
+            lane = conn.execute(
+                "SELECT active_step_id, lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        step_id = str(lane["active_step_id"])
+        lane_seq = int(lane["lane_seq"])
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_lane_state SET target_addr = ?, target_incarnation_id = ? "
+                "WHERE run_id = ? AND lane_key = 'main'",
+                (instance_name, "inc_01", run_id),
+            )
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(run_id, "main", step_id, lane_seq)
+        spool = publish_gate_spool(
+            state_root=self.state_root,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=repo_id,
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha=BASE_SHA,
+                commit_sha=COMMIT_SHA,
+                tree_oid=TREE_OID,
+                diff_bytes=diff_bytes,
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha=BASE_SHA,
+                candidate_commit_sha=COMMIT_SHA,
+                candidate_tree_oid=TREE_OID,
+                output_excerpt="10 passed",
+            ),
+        )
+        req = GatePostRequest(
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            expected_lane_seq=lane_seq,
+            item_id=item_id,
+            title="Review PR changes",
+            summary_md="All unit tests passed.",
+            evidence={"verify_passed": True},
+            actions=actions,
+            spool=spool,
+            gate_ttl_us=gate_ttl_us,
+            dedupe_key=dedupe_key,
+        )
+        posted = self.inbox.post_gate(req)
+        return run_id, step_id, spool, posted
+
+    def assert_not_none(self, value: object) -> None:
+        if value is None:
+            raise AssertionError("Expected non-None value")
+
+    def build_pins(self, run_id: str, item_id: str) -> CodeReviewPinAssertion:
+        item = self.inbox.get_item(
+            self.operator_dash, owner_scope=f"run:{run_id}", item_id=item_id
+        )
+        return CodeReviewPinAssertion(
+            displayed_item_revision=int(item["item_revision"]),
+            displayed_content_digest=str(item["content_digest"]),
+            expected_lane_seq=int(item["expected_lane_seq"]),
+            expected_repo_id=str(item["expected_repo_id"]),
+            expected_base_commit_sha=str(item["expected_base_commit_sha"]),
+            expected_commit_sha=str(item["expected_commit_sha"]),
+            expected_tree_oid=str(item["expected_tree_oid"]),
+            expected_artifact_digest=str(item["expected_artifact_digest"]),
+            review_pin_v2_sha256=str(item["review_pin_v2_sha256"]),
+        )
+
+
+class TestInboxCanonicalAndLedger(unittest.TestCase):
+    def test_review_pin_v2_includes_run_and_target_and_forbids_workflow_seq_alias(self) -> None:
+        base_payload = {
+            "run_id": "wfrun_01",
+            "lane_key": "main",
+            "step_id": "step_3",
+            "spec_digest": "e" * 64,
+            "workflow_plan_digest": "f" * 64,
+            "item_id": "gate_" + "a" * 24,
+            "item_revision": 1,
+            "content_digest": "b" * 64,
+            "expected_lane_seq": 3,
+            "expected_repo_id": _REPO_ID,
+            "expected_base_commit_sha": BASE_SHA,
+            "expected_commit_sha": COMMIT_SHA,
+            "expected_tree_oid": TREE_OID,
+            "diff_digest": "c" * 64,
+            "expected_artifact_digest": "d" * 64,
+            "total_pages": 2,
+            "target_addr": "crew-ship-01",
+            "target_incarnation_id": "inc_01",
+            "actions": ["approve", "request_changes", "reject"],
+        }
+        pin1 = compute_review_pin_v2_sha256(base_payload)
+        self.assertEqual(len(pin1), 64)
+        for field, mutated in (
+            ("target_addr", "crew-ship-02"),
+            ("target_incarnation_id", "inc_02"),
+            ("run_id", "wfrun_02"),
+            ("lane_key", "lane_b"),
+            ("step_id", "step_4"),
+            ("spec_digest", "1" * 64),
+            ("workflow_plan_digest", "2" * 64),
+        ):
+            self.assertNotEqual(pin1, compute_review_pin_v2_sha256({**base_payload, field: mutated}))
+
+        aliased = {**base_payload, "expected_workflow_seq": 3}
+        with self.assertRaises(WorkflowSchemaError) as ctx:
+            compute_review_pin_v2_sha256(aliased)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_PIN_ALIAS")
+
+    def test_status_mapping_bijection(self) -> None:
+        self.assertEqual(db_status_to_wire("open"), "pending")
+        self.assertEqual(db_status_to_wire("resolved"), "resolved")
+        self.assertEqual(db_status_to_wire("superseded"), "superseded")
+        self.assertEqual(db_status_to_wire("expired"), "expired")
+        self.assertEqual(db_status_to_wire("auto_resolved"), "resolved")
+        self.assertEqual(wire_status_to_db("pending"), "open")
+        self.assertEqual(wire_status_to_db("open"), "open")
+        with self.assertRaises(WorkflowSchemaError) as ctx_db:
+            db_status_to_wire("unknown")
+        self.assertEqual(ctx_db.exception.code, "INVALID_INBOX_STATUS")
+        with self.assertRaises(WorkflowSchemaError) as ctx_wire:
+            wire_status_to_db("unknown")
+        self.assertEqual(ctx_wire.exception.code, "INVALID_INBOX_STATUS")
+
+    def test_evidence_coverage_ledger_operations_and_evictions(self) -> None:
+        ledger = EvidenceCoverageLedger()
+        item_id = "gate_" + "1" * 24
+        digest = "f" * 64
+        ledger.record_page(
+            session_id="s1",
+            session_generation=1,
+            item_id=item_id,
+            item_revision=1,
+            artifact_digest=digest,
+            page_index=0,
+            total_pages=2,
+        )
+        self.assertFalse(
+            ledger.has_full_coverage(
+                session_id="s1",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+                total_pages=2,
+            )
+        )
+        self.assertEqual(
+            ledger.viewed_pages(
+                session_id="s1",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+            ),
+            frozenset({0}),
+        )
+        ledger.record_page(
+            session_id="s1",
+            session_generation=1,
+            item_id=item_id,
+            item_revision=1,
+            artifact_digest=digest,
+            page_index=1,
+            total_pages=2,
+        )
+        self.assertTrue(
+            ledger.has_full_coverage(
+                session_id="s1",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+                total_pages=2,
+            )
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx_tp:
+            ledger.record_page(
+                session_id="s1",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+                page_index=0,
+                total_pages=3,
+            )
+        self.assertEqual(ctx_tp.exception.code, "EVIDENCE_TOTAL_PAGES_MISMATCH")
+        ledger.evict_session("s1", session_generation=1)
+        self.assertFalse(
+            ledger.has_full_coverage(
+                session_id="s1",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+                total_pages=2,
+            )
+        )
+        ledger.record_page(
+            session_id="s2",
+            session_generation=1,
+            item_id=item_id,
+            item_revision=1,
+            artifact_digest=digest,
+            page_index=0,
+            total_pages=1,
+        )
+        ledger.evict_item(item_id)
+        self.assertEqual(
+            ledger.viewed_pages(
+                session_id="s2",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+            ),
+            frozenset(),
+        )
+        ledger.record_page(
+            session_id="s3",
+            session_generation=1,
+            item_id=item_id,
+            item_revision=1,
+            artifact_digest=digest,
+            page_index=0,
+            total_pages=1,
+        )
+        ledger.evict_all()
+        self.assertFalse(
+            ledger.has_full_coverage(
+                session_id="s3",
+                session_generation=1,
+                item_id=item_id,
+                item_revision=1,
+                artifact_digest=digest,
+                total_pages=1,
+            )
+        )
+
+
+class TestHumanInboxService(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.h = _InboxHarness(Path(self._tmpdir.name))
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self._tmpdir.cleanup()
+
+    def test_post_gate_replay_and_list_get_and_unauthorized_oracle(self) -> None:
+        run_id, step_id, spool, posted = self.h.start_run_at_human_gate()
+        self.assertFalse(posted.idempotent_replay)
+        self.assertEqual(posted.invalidated_item_ids, (posted.item_id,))
+        self.assertEqual(posted.actions, ("approve", "request_changes", "reject"))
+
+        with self.h.store.read_conn() as conn:
+            lane = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        dedupe_key, _ = compute_gate_dedupe_and_item_id(run_id, "main", step_id, int(lane["lane_seq"]))
+        replay_req = GatePostRequest(
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            expected_lane_seq=int(lane["lane_seq"]),
+            item_id=posted.item_id,
+            title="Review PR changes",
+            summary_md="All unit tests passed.",
+            evidence={"verify_passed": True},
+            actions=("approve", "request_changes", "reject"),
+            spool=spool,
+            gate_ttl_us=3_600_000_000,
+            dedupe_key=dedupe_key,
+        )
+        replay = self.h.inbox.post_gate(replay_req)
+        self.assertTrue(replay.idempotent_replay)
+        self.assertEqual(replay.invalidated_item_ids, ())
+
+        listed = self.h.inbox.list_items(
+            self.h.operator_dash, owner_scope=f"run:{run_id}", status_filter="pending"
+        )
+        self.assertEqual(len(listed.items), 1)
+        self.assertEqual(listed.items[0]["status"], "pending")
+        self.assertEqual(listed.items[0]["item_id"], posted.item_id)
+        self.assertTrue(listed.items[0]["pin_verified"])
+        self.assertGreaterEqual(listed.snapshot_seq, 1)
+
+        # Missing item, wrong owner_scope, and non-ASCII owner_scope all return UNAUTHORIZED
+        for bad_scope, bad_id in (
+            (f"run:{run_id}", "gate_" + "0" * 24),
+            ("run:other_run", posted.item_id),
+            ("run:café-non-ascii", posted.item_id),
+        ):
+            with self.assertRaises(InboxResolveError) as ctx:
+                self.h.inbox.get_item(self.h.operator_dash, owner_scope=bad_scope, item_id=bad_id)
+            self.assertEqual(ctx.exception.code, ERR_UNAUTHORIZED)
+
+        pins = self.h.build_pins(run_id, posted.item_id)
+        missing_cmd = InboxResolveCommand(
+            item_id="gate_" + "0" * 24,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_res:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, missing_cmd)
+        self.assertEqual(ctx_res.exception.code, ERR_UNAUTHORIZED)
+
+    def test_post_gate_validation_and_17_page_utf8_boundary(self) -> None:
+        run_id, step_id, spool, _ = self.h.start_run_at_human_gate()
+        # 1. Empty diff rejected before DB write
+        empty_spool = SpoolPinRecord(
+            spool_relpath=spool.spool_relpath,
+            repo_id=spool.repo_id,
+            base_commit_sha=spool.base_commit_sha,
+            commit_sha=spool.commit_sha,
+            tree_oid=spool.tree_oid,
+            diff_digest=spool.diff_digest,
+            diff_size_bytes=0,
+            total_pages=0,
+            artifact_digest=spool.artifact_digest,
+            verify_evidence_digest=spool.verify_evidence_digest,
+            diff_too_large_for_dashboard=False,
+        )
+        empty_req = GatePostRequest(
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            expected_lane_seq=3,
+            item_id="gate_" + "9" * 24,
+            title="Empty",
+            summary_md="Empty",
+            evidence={},
+            actions=("approve", "reject"),
+            spool=empty_spool,
+            gate_ttl_us=1000,
+        )
+        with self.assertRaises(GatePostError) as ctx_empty:
+            self.h.inbox.post_gate(empty_req)
+        self.assertEqual(ctx_empty.exception.code, ERR_EMPTY_DIFF_NO_CHANGES)
+
+        # 2. P2-5: pin_anomaly smuggling, duplicate actions, invalid item_id, mismatched flag, > 4 MiB
+        bad_cases: list[tuple[GatePostRequest, str]] = [
+            (
+                GatePostRequest(
+                    run_id=run_id,
+                    lane_key="main",
+                    step_id=step_id,
+                    expected_lane_seq=3,
+                    item_id="gate_" + "7" * 24,
+                    title="Smuggle",
+                    summary_md="Smuggle",
+                    evidence={"pin_anomaly": True},
+                    actions=("approve", "reject"),
+                    spool=spool,
+                    gate_ttl_us=1000,
+                ),
+                "INVALID_GATE_EVIDENCE",
+            ),
+            (
+                GatePostRequest(
+                    run_id=run_id,
+                    lane_key="main",
+                    step_id=step_id,
+                    expected_lane_seq=3,
+                    item_id="gate_" + "7" * 24,
+                    title="Dup",
+                    summary_md="Dup",
+                    evidence={},
+                    actions=("reject", "reject"),
+                    spool=spool,
+                    gate_ttl_us=1000,
+                ),
+                "INVALID_GATE_ACTIONS",
+            ),
+            (
+                GatePostRequest(
+                    run_id=run_id,
+                    lane_key="main",
+                    step_id=step_id,
+                    expected_lane_seq=3,
+                    item_id="not_a_gate_id",
+                    title="Bad id",
+                    summary_md="Bad id",
+                    evidence={},
+                    actions=("reject",),
+                    spool=spool,
+                    gate_ttl_us=1000,
+                ),
+                "INVALID_GATE_ITEM_ID",
+            ),
+            (
+                GatePostRequest(
+                    run_id=run_id,
+                    lane_key="main",
+                    step_id=step_id,
+                    expected_lane_seq=3,
+                    item_id="gate_" + "7" * 24,
+                    title="Bad flag",
+                    summary_md="Bad flag",
+                    evidence={},
+                    actions=("reject",),
+                    spool=SpoolPinRecord(
+                        spool_relpath=spool.spool_relpath,
+                        repo_id=spool.repo_id,
+                        base_commit_sha=spool.base_commit_sha,
+                        commit_sha=spool.commit_sha,
+                        tree_oid=spool.tree_oid,
+                        diff_digest=spool.diff_digest,
+                        diff_size_bytes=spool.diff_size_bytes,
+                        total_pages=spool.total_pages,
+                        artifact_digest=spool.artifact_digest,
+                        verify_evidence_digest=spool.verify_evidence_digest,
+                        diff_too_large_for_dashboard=True,
+                    ),
+                    gate_ttl_us=1000,
+                ),
+                "SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH",
+            ),
+            (
+                GatePostRequest(
+                    run_id=run_id,
+                    lane_key="main",
+                    step_id=step_id,
+                    expected_lane_seq=3,
+                    item_id="gate_" + "7" * 24,
+                    title="Too huge",
+                    summary_md="Too huge",
+                    evidence={},
+                    actions=("reject",),
+                    spool=SpoolPinRecord(
+                        spool_relpath=spool.spool_relpath,
+                        repo_id=spool.repo_id,
+                        base_commit_sha=spool.base_commit_sha,
+                        commit_sha=spool.commit_sha,
+                        tree_oid=spool.tree_oid,
+                        diff_digest=spool.diff_digest,
+                        diff_size_bytes=MAX_PROBE_DIFF_BYTES + 1,
+                        total_pages=300,
+                        artifact_digest=spool.artifact_digest,
+                        verify_evidence_digest=spool.verify_evidence_digest,
+                        diff_too_large_for_dashboard=True,
+                    ),
+                    gate_ttl_us=1000,
+                ),
+                "PROBE_DIFF_TOO_LARGE",
+            ),
+        ]
+        for bad_req, expected_code in bad_cases:
+            with self.assertRaises(GatePostError) as ctx_bad:
+                self.h.inbox.post_gate(bad_req)
+            self.assertEqual(ctx_bad.exception.code, expected_code)
+
+        # 3. Approve-only on oversized diff fails closed with CONTENT_TOO_LARGE_NO_ACTIONS
+        oversized_spool = SpoolPinRecord(
+            spool_relpath=spool.spool_relpath,
+            repo_id=spool.repo_id,
+            base_commit_sha=spool.base_commit_sha,
+            commit_sha=spool.commit_sha,
+            tree_oid=spool.tree_oid,
+            diff_digest=spool.diff_digest,
+            diff_size_bytes=MAX_DASHBOARD_ARTIFACT_BYTES + 1,
+            total_pages=17,
+            artifact_digest=spool.artifact_digest,
+            verify_evidence_digest=spool.verify_evidence_digest,
+            diff_too_large_for_dashboard=True,
+        )
+        no_act_req = GatePostRequest(
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            expected_lane_seq=3,
+            item_id="gate_" + "8" * 24,
+            title="Too large",
+            summary_md="Too large",
+            evidence={},
+            actions=("approve",),
+            spool=oversized_spool,
+            gate_ttl_us=1000,
+        )
+        with self.assertRaises(GatePostError) as ctx_no_act:
+            self.h.inbox.post_gate(no_act_req)
+        self.assertEqual(ctx_no_act.exception.code, ERR_CONTENT_TOO_LARGE_NO_ACTIONS)
+
+        # 4. 17-page 262,131-byte UTF-8 boundary diff (<= 256 KiB bytes, > 16 pages!)
+        diff_17 = _make_17_page_under_256k_diff()
+        self.assertEqual(len(diff_17), 262_131)
+        self.assertLessEqual(len(diff_17), MAX_DASHBOARD_ARTIFACT_BYTES)
+        self.assertEqual(len(partition_utf8_pages(diff_17, EVIDENCE_PAGE_BYTES)), 17)
+
+        run_id2, _, spool2, posted2 = self.h.start_run_at_human_gate(
+            instance_name="crew-ship-17p", diff_bytes=diff_17
+        )
+        self.assertTrue(posted2.content_too_large)
+        self.assertEqual(posted2.total_pages, 17)
+        self.assertEqual(posted2.actions, ("request_changes", "reject"))
+
+        with self.assertRaises(InboxResolveError) as ctx_art:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id2}",
+                item_id=posted2.item_id,
+                blob_sha256=spool2.diff_digest,
+                cursor=0,
+                item_revision=1,
+            )
+        self.assertEqual(ctx_art.exception.code, ERR_CONTENT_TOO_LARGE_NO_APPROVE)
+        self.assertEqual(
+            self.h.inbox.ledger.viewed_pages(
+                session_id=self.h.session.session_id,
+                session_generation=self.h.session.session_generation,
+                item_id=posted2.item_id,
+                item_revision=1,
+                artifact_digest=spool2.artifact_digest,
+            ),
+            frozenset(),
+        )
+
+        pins2 = self.h.build_pins(run_id2, posted2.item_id)
+        app_cmd = InboxResolveCommand(
+            item_id=posted2.item_id,
+            owner_scope=f"run:{run_id2}",
+            action_id="approve",
+            pins=pins2,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_app:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, app_cmd)
+        self.assertEqual(ctx_app.exception.code, ERR_CONTENT_TOO_LARGE_NO_APPROVE)
+
+        rej_cmd = InboxResolveCommand(
+            item_id=posted2.item_id,
+            owner_scope=f"run:{run_id2}",
+            action_id="reject",
+            pins=pins2,
+            note="Diff too large for dashboard review.",
+        )
+        res_rej = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(res_rej.action_id, "reject")
+        self.assertEqual(res_rej.transition.run_status, "cancelled")
+
+    def test_utf8_paging_item_revision_and_evidence_coverage_e2e_approve(self) -> None:
+        diff = b"x" * (EVIDENCE_PAGE_BYTES - 1) + "€".encode(_UTF8) + b"y" * 24_000
+        run_id, _, spool, posted = self.h.start_run_at_human_gate(diff_bytes=diff)
+        self.assertEqual(posted.total_pages, 3)
+
+        with self.assertRaises(InboxResolveError) as ctx_rev:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id}",
+                item_id=posted.item_id,
+                blob_sha256=spool.diff_digest,
+                cursor=0,
+                item_revision=99,
+            )
+        self.assertEqual(ctx_rev.exception.code, ERR_STALE_ITEM_REVISION)
+
+        p0 = self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=0,
+            item_revision=1,
+        )
+        p1 = self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=1,
+            item_revision=1,
+        )
+        pins = self.h.build_pins(run_id, posted.item_id)
+        approve_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="approve",
+            pins=pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_ev:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
+        self.assertEqual(ctx_ev.exception.code, ERR_EVIDENCE_NOT_VIEWED)
+
+        p2 = self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=2,
+            item_revision=1,
+        )
+        self.assertIsNone(p2.next_cursor)
+        self.assertFalse(p2.has_more)
+        self.assertEqual(p0.page_bytes + p1.page_bytes + p2.page_bytes, diff)
+        self.assertNotIn("\ufffd", p0.page_text)
+        self.assertNotIn("\ufffd", p1.page_text)
+
+        # Mutex-guarded retire_session evicts coverage -> mark_reviewed fails until re-fetched
+        self.h.inbox.retire_session(self.h.session.session_id, self.h.session.session_generation)
+        mr_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="mark_reviewed",
+            pins=pins,
+            note="Looks great!",
+        )
+        with self.assertRaises(InboxResolveError) as ctx_ev2:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, mr_cmd)
+        self.assertEqual(ctx_ev2.exception.code, ERR_EVIDENCE_NOT_VIEWED)
+
+        for idx in range(3):
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id}",
+                item_id=posted.item_id,
+                blob_sha256=spool.diff_digest,
+                cursor=idx,
+                item_revision=1,
+            )
+        res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, mr_cmd)
+        self.assertEqual(res.action_id, "approve")
+        self.assertEqual(res.new_item_revision, 2)
+        self.assertEqual(res.invalidated_item_ids, (posted.item_id,))
+        self.assertEqual(res.transition.run_status, "completed")
+        self.assertIsNotNone(res.snapshot_pin)
+        self.assertEqual(res.receipt.verified_review_pin_v2_sha256, pins.review_pin_v2_sha256)
+        self.assertEqual(
+            self.h.inbox.ledger.viewed_pages(
+                session_id=self.h.session.session_id,
+                session_generation=self.h.session.session_generation,
+                item_id=posted.item_id,
+                item_revision=1,
+                artifact_digest=spool.artifact_digest,
+            ),
+            frozenset(),
+        )
+        with self.assertRaises(InboxResolveError) as ctx_dup:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
+        self.assertEqual(ctx_dup.exception.code, ERR_STALE_ITEM_REVISION)
+        with self.h.store.read_conn() as conn:
+            verify_audit_chain(conn)
+            verify_workflow_event_chain(conn)
+
+    def test_v1_session_fenced_cross_session_and_rate_limited_audit(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        stale_session = InboxSession(
+            session_id=_SESS_DASH,
+            principal_id=_OPERATOR_ID,
+            daemon_incarnation=INCARNATION_B,
+            session_generation=1,
+            session_audit_id="audit-stale",
+        )
+        secret_note = "top-secret-operator-note-never-logged"
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+            note=secret_note,
+        )
+        for _ in range(12):
+            with self.assertRaises(InboxResolveError) as ctx:
+                self.h.inbox.resolve_item(self.h.operator_dash, stale_session, rej_cmd)
+            self.assertEqual(ctx.exception.code, ERR_SESSION_FENCED)
+
+        with self.h.store.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT detail_json FROM audit_log WHERE action = 'inbox_resolve_rejected'"
+            ).fetchall()
+        self.assertEqual(len(rows), 8)
+        for row in rows:
+            self.assertNotIn(secret_note, str(row["detail_json"]))
+            self.assertNotIn(INCARNATION_B, str(row["detail_json"]))
+
+        # P2-2: cross-session borrowing (actor.session_id != session.session_id) & bad fields -> SESSION_FENCED
+        for bad_sess in (
+            InboxSession(
+                session_id="sess-other",
+                principal_id=_OPERATOR_ID,
+                daemon_incarnation=INCARNATION_A,
+                session_generation=1,
+            ),
+            InboxSession(
+                session_id="",
+                principal_id=_OPERATOR_ID,
+                daemon_incarnation=INCARNATION_A,
+                session_generation=1,
+            ),
+            InboxSession(
+                session_id=_SESS_DASH,
+                principal_id=_OPERATOR_ID,
+                daemon_incarnation=INCARNATION_A,
+                session_generation=-1,
+            ),
+        ):
+            with self.assertRaises(InboxResolveError) as ctx_sess:
+                self.h.inbox.resolve_item(self.h.operator_dash, bad_sess, rej_cmd)
+            self.assertEqual(ctx_sess.exception.code, ERR_SESSION_FENCED)
+
+        def _boom(_actor: Principal, _sess: InboxSession) -> bool:
+            raise RuntimeError("validator_down")
+
+        self.h.session_validator_fn = _boom
+        with self.assertRaises(InboxResolveError) as ctx_boom:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_boom.exception.code, ERR_SESSION_FENCED)
+
+    def test_v2_v3_v4_v5_v6_rejections_and_expired_gate_status(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+
+        # V4: INVALID_ACTION_FOR_REVISION
+        ack_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="ack",
+            pins=pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_v4:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, ack_cmd)
+        self.assertEqual(ctx_v4.exception.code, ERR_INVALID_ACTION_FOR_REVISION)
+
+        # V2: RUN_PAUSED
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' "
+                "WHERE run_id = ?",
+                (run_id,),
+            )
+        with self.assertRaises(InboxResolveError) as ctx_v2:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_v2.exception.code, ERR_RUN_PAUSED)
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'running', pause_reasons_json = '[]' WHERE run_id = ?",
+                (run_id,),
+            )
+
+        # V3: SQL tamper of title without updating content_digest -> STALE_ITEM_REVISION
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET title = 'Tampered title' WHERE item_id = ?",
+                (posted.item_id,),
+            )
+        with self.assertRaises(InboxResolveError) as ctx_v3:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_v3.exception.code, ERR_STALE_ITEM_REVISION)
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET title = 'Review PR changes' WHERE item_id = ?",
+                (posted.item_id,),
+            )
+
+        # V6 / V16 & P3-1: post-lock expiry AND check_gate_timeouts() terminal run -> AWAKEABLE_EXPIRED
+        self.h.clock.advance_us(3_600_000_001)
+        with self.assertRaises(InboxResolveError) as ctx_v6:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_v6.exception.code, ERR_AWAKEABLE_EXPIRED)
+
+        expired_tokens = self.h.engine.check_gate_timeouts()
+        self.assertEqual(len(expired_tokens), 1)
+        with self.assertRaises(InboxResolveError) as ctx_exp_term:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_exp_term.exception.code, ERR_AWAKEABLE_EXPIRED)
+
+        # V5: supersede_gate -> STEP_SUPERSEDED + ledger eviction
+        run_id2, _, _, posted2 = self.h.start_run_at_human_gate(instance_name="crew-ship-sup")
+        pins2 = self.h.build_pins(run_id2, posted2.item_id)
+        self.h.inbox.ledger.record_page(
+            session_id=self.h.session.session_id,
+            session_generation=self.h.session.session_generation,
+            item_id=posted2.item_id,
+            item_revision=1,
+            artifact_digest=pins2.expected_artifact_digest,
+            page_index=0,
+            total_pages=1,
+        )
+        affected = self.h.inbox.supersede_gate(run_id=run_id2, reason="operator_cancel")
+        self.assertEqual(affected, (posted2.item_id,))
+        self.assertEqual(
+            self.h.inbox.ledger.viewed_pages(
+                session_id=self.h.session.session_id,
+                session_generation=self.h.session.session_generation,
+                item_id=posted2.item_id,
+                item_revision=1,
+                artifact_digest=pins2.expected_artifact_digest,
+            ),
+            frozenset(),
+        )
+        sup_cmd = InboxResolveCommand(
+            item_id=posted2.item_id,
+            owner_scope=f"run:{run_id2}",
+            action_id="reject",
+            pins=pins2,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_v5:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, sup_cmd)
+        self.assertEqual(ctx_v5.exception.code, ERR_STEP_SUPERSEDED)
+
+    def test_v7_spool_tamper_pin_mismatch_ctime_toctou_and_fd_leak(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+
+        # 1. Pin mismatch on expected_commit_sha
+        bad_pins = CodeReviewPinAssertion(
+            displayed_item_revision=pins.displayed_item_revision,
+            displayed_content_digest=pins.displayed_content_digest,
+            expected_lane_seq=pins.expected_lane_seq,
+            expected_repo_id=pins.expected_repo_id,
+            expected_base_commit_sha=pins.expected_base_commit_sha,
+            expected_commit_sha="f" * 40,
+            expected_tree_oid=pins.expected_tree_oid,
+            expected_artifact_digest=pins.expected_artifact_digest,
+            review_pin_v2_sha256=pins.review_pin_v2_sha256,
+        )
+        bad_pin_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=bad_pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_pin:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, bad_pin_cmd)
+        self.assertEqual(ctx_pin.exception.code, ERR_TARGET_CHANGED)
+
+        # 2. Extra file in gate spool -> TARGET_CHANGED
+        gate_dir = self.h.state_root / "inbox-spool" / run_id / "gates" / posted.item_id
+        os.chmod(gate_dir, 0o700)
+        extra_file = gate_dir / "smuggled.txt"
+        extra_file.write_bytes(b"evil")
+        os.chmod(gate_dir, 0o500)
+        with self.assertRaises(InboxResolveError) as ctx_extra:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_extra.exception.code, ERR_TARGET_CHANGED)
+
+        # 3. 1-byte mutation of base_diff.patch -> TARGET_CHANGED
+        os.chmod(gate_dir, 0o700)
+        extra_file.unlink()
+        diff_path = gate_dir / "base_diff.patch"
+        orig_diff = diff_path.read_bytes()
+        os.chmod(diff_path, 0o600)
+        diff_path.write_bytes(orig_diff[:-1] + b"Z")
+        os.chmod(diff_path, 0o400)
+        os.chmod(gate_dir, 0o500)
+        with self.assertRaises(InboxResolveError) as ctx_byte:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_byte.exception.code, ERR_TARGET_CHANGED)
+
+        # 4. Mode swap to 0o644 -> TARGET_CHANGED
+        os.chmod(gate_dir, 0o700)
+        os.chmod(diff_path, 0o600)
+        diff_path.write_bytes(orig_diff)
+        os.chmod(diff_path, 0o644)
+        os.chmod(gate_dir, 0o500)
+        with self.assertRaises(InboxResolveError) as ctx_mode:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_mode.exception.code, ERR_TARGET_CHANGED)
+
+        # 5. ctime TOCTOU between precheck and BEGIN IMMEDIATE -> TARGET_CHANGED
+        os.chmod(gate_dir, 0o700)
+        os.chmod(diff_path, 0o400)
+        os.chmod(gate_dir, 0o500)
+        orig_precheck = self.h.inbox._precheck_spool_outside_tx
+
+        def _toctou_precheck(cmd: InboxResolveCommand):
+            pre = orig_precheck(cmd)
+            os.chmod(gate_dir, 0o700)
+            os.chmod(diff_path, 0o600)
+            os.chmod(diff_path, 0o400)
+            os.chmod(gate_dir, 0o500)
+            return pre
+
+        self.h.inbox._precheck_spool_outside_tx = _toctou_precheck  # type: ignore[method-assign]
+        with self.assertRaises(InboxResolveError) as ctx_toctou:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_toctou.exception.code, ERR_TARGET_CHANGED)
+        self.h.inbox._precheck_spool_outside_tx = orig_precheck  # type: ignore[method-assign]
+
+        # 6. P1-2: FD-leak regression tests on open_gate_spool_fds & compute_spool_artifact_digest errors
+        fd_before = _open_fd_count()
+        with mock.patch(
+            "oc_workflow.inbox.compute_spool_artifact_digest",
+            side_effect=OSError("injected_stat_error"),
+        ):
+            with self.assertRaises(OSError):
+                self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+        self.assertEqual(_open_fd_count(), fd_before)
+
+        with mock.patch(
+            "oc_workflow.inbox.compute_spool_artifact_digest",
+            side_effect=WorkspaceProbeError("SPOOL_TAMPER", "injected"),
+        ):
+            pre = self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+        self.assertIsNotNone(pre)
+        self.assertEqual(pre.error_code, "SPOOL_TAMPER")
+        self.assertEqual(_open_fd_count(), fd_before)
+
+        with mock.patch(
+            "oc_workflow.inbox.open_gate_spool_fds",
+            side_effect=WorkspaceProbeError("SPOOL_OPEN_FAIL", "injected"),
+        ):
+            pre2 = self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+        self.assertIsNotNone(pre2)
+        self.assertEqual(pre2.error_code, "SPOOL_OPEN_FAIL")
+        self.assertEqual(_open_fd_count(), fd_before)
+
+    def test_pin_anomaly_non_approving_records_observed_pins_and_skips_spool(self) -> None:
+        run_id, _, spool, posted = self.h.start_run_at_human_gate()
+        corrupt_pin = "corrupt-non-hex-pin"
+        bad_hex = "not-hex"
+        # Corrupt review_pin_v2_sha256 to a non-64-hex string (P2-3) AND remove spool files!
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                (corrupt_pin, posted.item_id),
+            )
+        gate_dir = self.h.state_root / "inbox-spool" / run_id / "gates" / posted.item_id
+        os.chmod(gate_dir, 0o700)
+        for child in gate_dir.iterdir():
+            os.chmod(child, 0o600)
+            child.unlink()
+        gate_dir.rmdir()
+
+        item_view = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+        )
+        self.assertTrue(item_view["pin_anomaly"])
+        self.assertFalse(item_view["review_ready"])
+
+        approve_pins = CodeReviewPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(item_view["content_digest"]),
+            expected_lane_seq=int(item_view["expected_lane_seq"]),
+            expected_repo_id=str(item_view["expected_repo_id"]),
+            expected_base_commit_sha=str(item_view["expected_base_commit_sha"]),
+            expected_commit_sha=str(item_view["expected_commit_sha"]),
+            expected_tree_oid=str(item_view["expected_tree_oid"]),
+            expected_artifact_digest=str(item_view["expected_artifact_digest"]),
+            review_pin_v2_sha256=corrupt_pin,
+        )
+        approve_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="approve",
+            pins=approve_pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_app:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
+        self.assertEqual(ctx_app.exception.code, ERR_TARGET_CHANGED)
+
+        # Poisoned non-hex cmd.pins must NEVER be trusted; recovery succeeds & verified_review_pin_v2_sha256 is None!
+        poisoned_pins = CodeReviewPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(item_view["content_digest"]),
+            expected_lane_seq=999,
+            expected_repo_id="attacker-repo",
+            expected_base_commit_sha=bad_hex,
+            expected_commit_sha=bad_hex,
+            expected_tree_oid=bad_hex,
+            expected_artifact_digest=bad_hex,
+            review_pin_v2_sha256=bad_hex,
+        )
+        rec_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="request_changes",
+            pins=poisoned_pins,
+            note="Recovering pin_anomaly gate",
+        )
+        res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rec_cmd)
+        self.assertIsNone(res.snapshot_pin)
+        self.assertTrue(res.receipt.pin_anomaly_recovery)
+        self.assertIsNone(res.receipt.verified_review_pin_v2_sha256)
+        self.assertIsNone(res.receipt.verified_pins)
+        self.assertIsNotNone(res.receipt.observed_pins)
+        self.assertEqual(res.receipt.observed_pins["observed_repo_id"], _REPO_ID)
+        self.assertEqual(res.receipt.observed_pins["observed_commit_sha"], COMMIT_SHA)
+        self.assertEqual(res.receipt.observed_pins["observed_artifact_digest"], spool.artifact_digest)
+        self.assertEqual(
+            res.receipt.observed_pins["observed_review_pin_v2_sha256"], corrupt_pin
+        )
+        self.assertEqual(res.transition.next_state_name, "implement_and_review")
+
+    def test_v12_note_bounds_surrogate_bidi_nul_and_channel_role_denial(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+
+        # P1-1: host_internal, agent_bridge, orchestrator_mcp, and Role.JOB all denied with UNAUTHORIZED
+        denied_actors = (
+            Principal(role=Role.OPERATOR, identifier=_OPERATOR_ID, channel="host_internal"),
+            Principal(role=Role.OPERATOR, identifier=_OPERATOR_ID, channel="orchestrator_mcp"),
+            Principal(role=Role.OPERATOR, identifier=_OPERATOR_ID, channel="agent_bridge"),  # type: ignore[arg-type]
+            Principal(role=Role.ORCHESTRATOR, identifier="orch-1", channel="orchestrator_mcp"),
+            Principal(role=Role.JOB, identifier="job-1", channel="dashboard_http"),
+        )
+        for bad_actor in denied_actors:
+            with self.assertRaises(InboxResolveError) as ctx_auth:
+                self.h.inbox.resolve_item(bad_actor, self.h.session, rej_cmd)
+            self.assertEqual(ctx_auth.exception.code, ERR_UNAUTHORIZED)
+
+        # P2-4: 2049-byte note, BiDi, NUL, and lone surrogate all fail closed with ERR_INVALID_NOTE
+        for bad_note in (
+            "a" * (MAX_RESOLUTION_NOTE_BYTES + 1),
+            "hello\u202eworld",
+            "hello\x00world",
+            "lone\ud800surrogate",
+        ):
+            bad_note_cmd = InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=f"run:{run_id}",
+                action_id="request_changes",
+                pins=pins,
+                note=bad_note,
+            )
+            with self.assertRaises(InboxResolveError) as ctx_note:
+                self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, bad_note_cmd)
+            self.assertEqual(ctx_note.exception.code, ERR_INVALID_NOTE)
+
+        exact_note_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="request_changes",
+            pins=pins,
+            note="b" * MAX_RESOLUTION_NOTE_BYTES,
+        )
+        res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, exact_note_cmd)
+        self.assertEqual(res.action_id, "request_changes")
+        self.assertEqual(res.transition.next_state_name, "implement_and_review")
+
+    def test_v14_store_degraded_halt_blocks_all_writes_and_ledger(self) -> None:
+        run_id, _, spool, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+        with self.h.store.read_conn() as conn:
+            audit_before = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM audit_log").fetchone()["cnt"]
+            )
+
+        self.h.degraded_port.hub_is_degraded = True
+        with self.assertRaises(WorkflowDegradedError) as ctx_art:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id}",
+                item_id=posted.item_id,
+                blob_sha256=spool.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_art.exception.code, ERR_STORE_DEGRADED_HALT)
+
+        with self.assertRaises(WorkflowDegradedError) as ctx_res:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_res.exception.code, ERR_STORE_DEGRADED_HALT)
+
+        self.h.degraded_port.hub_is_degraded = False
+        orig_read_spool = self.h.inbox._read_verified_spool_for_artifact
+
+        def _degrade_after_spool(item, blob_sha256):
+            stamp = orig_read_spool(item, blob_sha256)
+            self.h.degraded_port.hub_is_degraded = True
+            return stamp
+
+        self.h.inbox._read_verified_spool_for_artifact = _degrade_after_spool  # type: ignore[method-assign]
+        with self.assertRaises(WorkflowDegradedError) as ctx_mid:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id}",
+                item_id=posted.item_id,
+                blob_sha256=spool.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_mid.exception.code, ERR_STORE_DEGRADED_HALT)
+        self.assertEqual(
+            self.h.inbox.ledger.viewed_pages(
+                session_id=self.h.session.session_id,
+                session_generation=self.h.session.session_generation,
+                item_id=posted.item_id,
+                item_revision=1,
+                artifact_digest=spool.artifact_digest,
+            ),
+            frozenset(),
+        )
+        with self.h.store.read_conn() as conn:
+            audit_after = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM audit_log").fetchone()["cnt"]
+            )
+        self.assertEqual(audit_before, audit_after)
+
+
+if __name__ == "__main__":
+    unittest.main()
