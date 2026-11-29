@@ -2010,6 +2010,33 @@ RUN curl -fsSL --proto =https --tlsv1.2 \
  && ln -s /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js /usr/local/bin/chrome-devtools-mcp \
  && /usr/local/bin/chrome-devtools-mcp --version
 COPY ${OHMYZSH_DIR} /opt/oh-my-zsh
+ARG OHMYZSH_FETCH_URL
+ARG OHMYZSH_FETCH_COMMIT
+ARG ZSH_VI_MODE_FETCH_URL
+ARG ZSH_VI_MODE_FETCH_COMMIT
+RUN set -eu; \
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0; \
+    pinned_git() { git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always "$@"; }; \
+    fetch_checkout() { \
+      url=$1; commit=$2; dest=$3; \
+      mkdir -p "${dest%/*}"; \
+      mkdir "$dest"; \
+      pinned_git init -q "$dest"; \
+      pinned_git -C "$dest" fetch -q --no-tags --depth 1 "$url" "$commit"; \
+      test "$(pinned_git -C "$dest" rev-parse --verify FETCH_HEAD)" = "$commit"; \
+      pinned_git -C "$dest" checkout -q --detach "$commit"; \
+      test "$(pinned_git -C "$dest" rev-parse --verify HEAD)" = "$commit"; \
+      rm -rf "$dest/.git"; \
+    }; \
+    if [ -n "${OHMYZSH_FETCH_COMMIT:-}" ]; then \
+      rmdir /opt/oh-my-zsh; \
+      fetch_checkout "$OHMYZSH_FETCH_URL" "$OHMYZSH_FETCH_COMMIT" /opt/oh-my-zsh; \
+    fi; \
+    if [ -n "${ZSH_VI_MODE_FETCH_COMMIT:-}" ]; then \
+      test ! -L /opt/oh-my-zsh/custom; \
+      test ! -L /opt/oh-my-zsh/custom/plugins; \
+      fetch_checkout "$ZSH_VI_MODE_FETCH_URL" "$ZSH_VI_MODE_FETCH_COMMIT" /opt/oh-my-zsh/custom/plugins/zsh-vi-mode; \
+    fi
 COPY zshrc /opt/zsh/.zshrc
 COPY gitconfig /etc/gitconfig
 COPY gitignore_global /etc/gitignore_global
@@ -2097,27 +2124,39 @@ host_git() {
 HOST_GITCONFIG=$(trusted_path "$HOME/.gitconfig") || die "refusing sandbox-controlled git config"
 HOST_GITIGNORE=$(trusted_path "$HOME/.gitignore_global") || die "refusing sandbox-controlled gitignore"
 HOST_OHMYZSH=$(trusted_path "$HOME/.oh-my-zsh") || die "refusing sandbox-controlled oh-my-zsh"
-# git identity/tools come from the host ~/.gitconfig; tools adapted for the bridge
+# Host identity is optional. Use Git's config parser and writer for the two
+# allowed values, and write the fixed sandbox defaults even without host Git.
+HAVE_HOST_GIT=0
+if (cd "$BUILD" && type -P git >/dev/null); then HAVE_HOST_GIT=1; fi
 gitconfig_tmp=$(mktemp "$BUILD/.gitconfig.XXXXXXXX")
-g=(host_git config --file "$gitconfig_tmp")
-if [[ -f $HOST_GITCONFIG ]]; then
+if (( HAVE_HOST_GIT )) && [[ -f $HOST_GITCONFIG ]]; then
   for k in user.name user.email; do
     v=$(host_git config --file "$HOST_GITCONFIG" --get "$k" || true)
-    [[ -n $v ]] && "${g[@]}" "$k" "$v"
+    [[ -n $v ]] && host_git config --file "$gitconfig_tmp" -- "$k" "$v"
   done
-else
-  : > "$gitconfig_tmp"
 fi
-"${g[@]}" core.autocrlf input
-"${g[@]}" core.editor vim                 # 'code --wait' cannot block through the bridge
-"${g[@]}" core.excludesfile /etc/gitignore_global
-"${g[@]}" init.defaultBranch main
-"${g[@]}" http.postBuffer 99999999
-"${g[@]}" diff.tool bc                    # difftool opens Beyond Compare on the host
-"${g[@]}" difftool.bc.path bcompare
-"${g[@]}" merge.tool vimdiff              # mergetool must block, so it stays in-container
-"${g[@]}" mergetool.keepBackup false
-"${g[@]}" worktree.useRelativePaths true  # worktree links work both as /sandbox/... and ~/opencode-sandbox/...
+# Editors and mergetools stay inside the container when Git needs to wait.
+# Relative worktree links work from both /sandbox and the host checkout.
+cat >> "$gitconfig_tmp" <<'EOF'
+[core]
+	autocrlf = input
+	editor = vim
+	excludesfile = /etc/gitignore_global
+[init]
+	defaultBranch = main
+[http]
+	postBuffer = 99999999
+[diff]
+	tool = bc
+[difftool "bc"]
+	path = bcompare
+[merge]
+	tool = vimdiff
+[mergetool]
+	keepBackup = false
+[worktree]
+	useRelativePaths = true
+EOF
 chmod 0644 "$gitconfig_tmp"
 mv -f -- "$gitconfig_tmp" "$BUILD/gitconfig"
 if [[ -f $HOST_GITIGNORE ]]; then atomic_host_file "$BUILD/gitignore_global" 0644 < "$HOST_GITIGNORE"
@@ -2193,7 +2232,23 @@ clone_pinned_repo() {  # url commit dest
   mv -f -- "$tmp" "$dest"
 }
 
-# oh-my-zsh: separate pinned upstream checkout vs legacy host copy (with distinct receipts)
+omz_cache_current() {
+  local require_plugin=$1 root="$BUILD/$OHMYZSH_BUILD_DIR" receipt="$BUILD/$OHMYZSH_RECEIPT" entries
+  [[ ! -L $receipt && -f $receipt && "$(<"$receipt")" == "$want_ohmyzsh_receipt" ]] || return 1
+  omz_stage_paths_safe "$root" "$require_plugin" 1 || return 1
+  if (( !require_plugin )); then
+    [[ ! -e $root/custom/plugins/zsh-vi-mode ]] || return 1
+    if [[ $OHMYZSH_BUILD_DIR == oh-my-zsh-pinned ]]; then
+      entries=$(find "$root" -mindepth 1 -maxdepth 1 -printf x -quit) || return 1
+      [[ -z $entries ]] || return 1
+    fi
+  fi
+}
+
+# A complete private cache works with or without host Git. For a cache miss
+# without Git, prepare only the local input and fetch the pinned tree at build time.
+agent_build_args=()
+stage_plugin=1
 if [[ -d $HOST_OHMYZSH ]]; then
   omz_stage_paths_safe "$HOST_OHMYZSH" 0 0 \
     || die "refusing linked or non-directory oh-my-zsh plugin path under $HOST_OHMYZSH"
@@ -2207,9 +2262,11 @@ if [[ -d $HOST_OHMYZSH ]]; then
   fi
   want_ohmyzsh_receipt=$(printf 'source=host-legacy\nlayout=physical-private-v2\nzsh_vi_mode_source=%s\nzsh_vi_mode_commit=%s\n' \
     "$host_zvm_source" "$host_zvm_commit")
-  if ! omz_stage_paths_safe "$BUILD/$OHMYZSH_BUILD_DIR" 1 1 \
-     || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
-     || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
+  if (( !HAVE_HOST_GIT )) && [[ $host_zvm_source == upstream-pinned ]] && ! omz_cache_current 1; then
+    stage_plugin=0
+    want_ohmyzsh_receipt+=$(printf '\nfetch=agent-image\nzsh_vi_mode_url=%s' "$ZSH_VI_MODE_URL")
+  fi
+  if ! omz_cache_current "$stage_plugin"; then
     log "Preparing legacy host oh-my-zsh copy"
     (
       stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
@@ -2226,7 +2283,7 @@ if [[ -d $HOST_OHMYZSH ]]; then
       if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
         die "refusing broadened permissions on oh-my-zsh private stage"
       fi
-      if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
+      if (( stage_plugin )) && [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
         mkdir -p "$stage_omz/custom/plugins"
         chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
         if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
@@ -2235,7 +2292,7 @@ if [[ -d $HOST_OHMYZSH ]]; then
         clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
       fi
       chmod 00700 "$stage_omz"
-      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" "$stage_plugin" 1; then
         die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
       fi
       find "$stage_omz" -name .git -prune -exec rm -rf {} +
@@ -2251,24 +2308,31 @@ else
   OHMYZSH_RECEIPT=oh-my-zsh-pinned.receipt
   want_ohmyzsh_receipt=$(printf 'source=upstream-pinned\nlayout=physical-private-v2\nohmyzsh_url=%s\nohmyzsh_commit=%s\nzsh_vi_mode_url=%s\nzsh_vi_mode_commit=%s\n' \
     "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT")
-  if ! omz_stage_paths_safe "$BUILD/$OHMYZSH_BUILD_DIR" 1 1 \
-     || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
-     || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
+  if (( !HAVE_HOST_GIT )) && ! omz_cache_current 1; then
+    stage_plugin=0
+    want_ohmyzsh_receipt+=$'\nfetch=agent-image'
+    agent_build_args+=(--build-arg "OHMYZSH_FETCH_URL=$OHMYZSH_URL" --build-arg "OHMYZSH_FETCH_COMMIT=$OHMYZSH_COMMIT")
+  fi
+  if ! omz_cache_current "$stage_plugin"; then
     log "Preparing pinned oh-my-zsh ($OHMYZSH_COMMIT)"
     (
       stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
       trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
       chmod 00700 "$stage_wrap"
       stage_omz="$stage_wrap/tree"
-      clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
-      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-        die "refusing linked or broadened oh-my-zsh path in pinned stage"
+      if (( stage_plugin )); then
+        clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
+        if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+          die "refusing linked or broadened oh-my-zsh path in pinned stage"
+        fi
+        mkdir -p "$stage_omz/custom/plugins"
+        chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+        clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+        chmod 00700 "$stage_omz"
+      else
+        mkdir -m 0700 "$stage_omz"
       fi
-      mkdir -p "$stage_omz/custom/plugins"
-      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
-      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
-      chmod 00700 "$stage_omz"
-      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" "$stage_plugin" 1; then
         die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
       fi
       rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
@@ -2278,6 +2342,9 @@ else
     )
     printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
   fi
+fi
+if (( !stage_plugin )); then
+  agent_build_args+=(--build-arg "ZSH_VI_MODE_FETCH_URL=$ZSH_VI_MODE_URL" --build-arg "ZSH_VI_MODE_FETCH_COMMIT=$ZSH_VI_MODE_COMMIT")
 fi
 
 # ---- images (rebuilt only when inputs change, or with -r) -------------------------
@@ -2334,7 +2401,7 @@ ensure_image() {  # name containerfile hash role(agent|chromium|relay) [extra bu
 agent_hash=$(cd "$BUILD" && cat Containerfile.agent "$OHMYZSH_RECEIPT" zshrc gitconfig gitignore_global bridge-open opencode-sandbox.json oc-opencode-update.py oc-opencode-run.py | sha256sum | cut -d' ' -f1)
 chrome_hash=$(cd "$BUILD" && sha256sum Containerfile.chromium | cut -d' ' -f1)
 PULL=(); (( REBUILD )) && PULL=(--pull=always)
-ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR"
+ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR" "${agent_build_args[@]}"
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
   atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'

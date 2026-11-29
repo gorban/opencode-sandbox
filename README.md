@@ -46,8 +46,8 @@ git clone https://github.com/gorban/opencode-sandbox.git "$HOME/code/opencode-sa
 
 For a ZIP installation, use GitHub's **Code → Download ZIP** on the
 [repository](https://github.com/gorban/opencode-sandbox). Extract the full archive and move the
-extracted directory to `~/code/opencode-sandbox` if that path is free. Git is optional for this
-installation. If the extraction dropped the executable bit, run
+extracted directory to `~/code/opencode-sandbox` if that path is free. Git in the launcher
+environment is optional for installation and launch. If the extraction dropped the executable bit, run
 `chmod +x "$HOME/code/opencode-sandbox/oc-sandbox"`. Keep the adjacent helper files with the launcher.
 
 Set up the command for either installation. The link command fails if the destination already exists.

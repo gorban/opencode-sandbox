@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import select
 import shutil
@@ -1154,7 +1155,12 @@ esac
 
     def test_bare_and_mini_with_toml_handoff_exact_fd3_and_reject_google_flag(self):
         script, stub_dir, capture_file, _podman_log = self._prepare_stub_checkout()
-        _home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
+        home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
+        (home / ".gitconfig").write_text(
+            '[user]\n name = " Example "\n email = git-fixture@example.invalid\n'
+            '[credential]\n helper = fixture-only\n',
+            encoding="utf-8",
+        )
 
         # 1. Bare `oc-sandbox` with trusted providers.toml -> MANAGED_MODE=1, provider_filter="", cli_ui_mode="default".
         res_bare = subprocess.run(
@@ -1162,6 +1168,10 @@ esac
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res_bare.returncode, 0, res_bare.stderr)
+        gitconfig = (home / ".local/share/oc-sandbox/build/gitconfig").read_text(encoding="utf-8")
+        self.assertIn('name = " Example "', gitconfig)
+        self.assertIn("email = git-fixture@example.invalid", gitconfig)
+        self.assertNotIn("fixture-only", gitconfig)
         captured_bare = json.loads(capture_file.read_text(encoding="utf-8"))
         self.assertEqual(captured_bare["spec"]["provider_filter"], "")
         self.assertEqual(captured_bare["spec"]["cli_ui_mode"], "default")
@@ -1189,6 +1199,71 @@ esac
             )
             self.assertEqual(res_g.returncode, 2, f"argv={argv} stderr={res_g.stderr}")
             self.assertIn("not yet qualified", res_g.stderr)
+
+    def test_zip_launch_without_git_uses_only_pinned_image_fetches_for_missing_shell_sources(self):
+        script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
+        # A ZIP checkout has adjacent helpers and no .git. Exclude host Git,
+        # network clients, Podman, systemd, and privilege escalation from PATH.
+        self.assertFalse((script.parent / ".git").exists())
+        utility_dir = self.root / "utilities"
+        utility_dir.mkdir()
+        for command in (
+            "awk", "basename", "bash", "cat", "chmod", "cp", "cut", "date", "dirname", "env",
+            "find", "flock", "grep", "id", "ln", "mkdir", "mktemp", "mv", "readlink", "realpath", "rm",
+            "rmdir", "sed", "seq", "sha256sum", "sleep", "sort", "stat", "timeout", "tr", "wc", "xargs",
+        ):
+            (utility_dir / command).symlink_to(Path("/usr/bin") / command)
+        source = script.read_text(encoding="utf-8")
+        pinned_source = {
+            key: re.search(rf"^{key}=(.+)$", source, re.MULTILINE)[1]
+            for key in ("OHMYZSH_URL", "OHMYZSH_COMMIT", "ZSH_VI_MODE_URL", "ZSH_VI_MODE_COMMIT")
+        }
+        for layout in ("fresh", "host-without-plugin", "host-with-plugin"):
+            with self.subTest(layout=layout):
+                home, env = self._prepare_home(layout, script, stub_dir, with_toml=True)
+                host_shell = home / ".oh-my-zsh"
+                if layout == "fresh":
+                    shutil.rmtree(host_shell)
+                elif layout == "host-without-plugin":
+                    (host_shell / "custom/plugins/zsh-vi-mode").rmdir()
+                env["PATH"] = f"{stub_dir}:{utility_dir}"
+                self.assertIsNone(shutil.which("git", path=env["PATH"]))
+                provider_config = home / ".config/oc-sandbox/providers.toml"
+                providers_before = provider_config.read_bytes()
+                podman_log.unlink(missing_ok=True)
+                capture_file.unlink(missing_ok=True)
+
+                result = subprocess.run(
+                    [str(script), "--mini"], env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(capture_file.read_text())["spec"]["cli_ui_mode"], "mini")
+                self.assertEqual(provider_config.read_bytes(), providers_before)
+                self.assertEqual(list(provider_config.parent.iterdir()), [provider_config])
+                self.assertFalse((home / ".local/share/oc-sandbox/openai").exists())
+
+                build = home / ".local/share/oc-sandbox/build"
+                cache = build / ("oh-my-zsh-pinned" if layout == "fresh" else "oh-my-zsh-host")
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+                config = (build / "gitconfig").read_text(encoding="utf-8")
+                self.assertIn("editor = vim", config)
+                self.assertIn("useRelativePaths = true", config)
+                self.assertNotIn("[user]", config)
+                agent_build, = [
+                    line for line in podman_log.read_text().splitlines()
+                    if line.startswith("podman build ") and " -t oc-agent " in line
+                ]
+                for key, value in pinned_source.items():
+                    component, field = key.rsplit("_", 1)
+                    needed = layout == "fresh" or (
+                        layout == "host-without-plugin" and component == "ZSH_VI_MODE"
+                    )
+                    self.assertEqual(f"--build-arg {component}_FETCH_{field}={value}" in agent_build, needed)
+                self.assertNotIn(" --secret ", agent_build)
+                self.assertNotIn(" --volume ", agent_build)
+                receipt = cache.with_suffix(".receipt").read_text(encoding="utf-8")
+                self.assertEqual("fetch=agent-image" in receipt, layout != "host-with-plugin")
 
 
 class MixedProviderContractAndLifecycleTests(unittest.TestCase):

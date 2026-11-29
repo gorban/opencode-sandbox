@@ -33,13 +33,17 @@ container, and the next run starts it again. Memory limits can be changed with `
 `OC_CHROMIUM_MEMORY` and `OC_DIND_MEMORY` (default `4g` each; Postgres has `2g`); they apply per
 instance.
 
-The agent image includes zsh, Git, Vim and the Docker CLI. The agent shell uses oh-my-zsh,
-vi mode and your Git identity. A red `[sandbox:NAME]` prompt, `OC_SANDBOX=1` and
+The agent image includes zsh, Git, Vim and the Docker CLI. The agent shell uses oh-my-zsh
+and vi mode. When Git is available to the launcher, it copies your Git name and email.
+A red `[sandbox:NAME]` prompt, `OC_SANDBOX=1` and
 `OC_INSTANCE=NAME` identify the session. The agent runs unprivileged with all capabilities
 dropped, `no-new-privileges`, and PID and memory limits.
 
 When `~/.oh-my-zsh` is absent on the host, setup uses the supported commit-pinned upstream
-`oh-my-zsh` and `zsh-vi-mode` checkouts stored in the owner-only `oh-my-zsh-pinned` build cache.
+`oh-my-zsh` and `zsh-vi-mode` sources. Setup reuses complete checkouts from the owner-only
+`oh-my-zsh-pinned` build cache. When the launcher has no Git, the agent image build
+fetches missing sources from GitHub over HTTPS and verifies their pinned commits with its own Git.
+A cold build needs access to its image registries and package sources as well.
 If a legacy host `~/.oh-my-zsh` directory is present, setup stages it inside an owner-only
 (`0700`) private build boundary and refuses setup if `custom`, `custom/plugins`, or
 `custom/plugins/zsh-vi-mode` is a symlink or non-directory (including when `zsh-vi-mode` already
