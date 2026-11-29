@@ -105,6 +105,10 @@ after the controller proves how the evidence was collected.
 
 ## Prompt barrier and shutdown scope
 
+Review the [offline phase-control walkthrough](SEALED_PHASE_CONTROL_WALKTHROUGH.md)
+before implementing its bounded codec. The live observer and terminal transport
+still need review before guest execution.
+
 The observer starts in startup phase. When the adapter requests submission,
 queue the fixed literal prompt and confirm it with Enter still held. The
 observer acknowledges a
