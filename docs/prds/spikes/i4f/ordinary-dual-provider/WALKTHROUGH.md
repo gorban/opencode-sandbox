@@ -100,7 +100,10 @@ policy revocation acts independently of picker and composer state.
 
 Define the composer as one line of well-formed UTF-8 with a 512-byte limit after decoding terminal
 framing. Retain accepted Unicode bytes exactly, including spaces, with no silent normalization,
-truncation or newline substitution. Reject control characters and malformed or incomplete UTF-8.
+truncation or newline substitution. Reject C0 and C1 controls (`U+0000`–`U+001F`, `U+007F`–`U+009F`),
+Unicode line and paragraph separators (`U+2028`, `U+2029`), bidi overrides (`U+202A`–`U+202E`)
+and isolates (`U+2066`–`U+2069`), and malformed or incomplete UTF-8. Validate before display
+and again before submission so rendered route and accepted bytes cannot diverge.
 Bracketed paste inserts one validated single-line value into the draft. Its delimiters and payload
 cannot trigger Enter, Esc or other owner actions. Reject multiline, malformed, oversized or
 incomplete paste as a unit. A separate operator Enter submits once. Require a clean ownership
@@ -174,7 +177,8 @@ failure, retire authority before taking the lifecycle locks for teardown. No pat
 lifecycle and dispatch locks. Release custody only after verified teardown and durable
 readback. Recovery proves prior host mutators and journal writers quiescent with pinned
 process identity, then retires only exact verified resources. Preserve ambiguous receipts
-and claims. Recovery never restores authority or replays text.
+and claims. Durable journals and receipts retain only SHA-256 bindings of submitted text and
+provider replies, never their raw bytes. Recovery never restores authority or replays text.
 
 ### Synthetic dispatch and production writer review
 
@@ -258,10 +262,12 @@ on authenticated original job descriptor:
     deny unknown fields, history, continuation, tools and automatic inference
     under authority recheck current observations and serialized canonical exposure
     reserve worst-case work, durably publish and read back possibly-sent and spent
+    persist only the request digest in journals and receipts, never raw text
     recheck stop and binding, perform first bounded physical write or native handoff
     gate every provider attempt and later bounded write under current authority
 on complete result:
     verify holder and peer disposition, exact route, bounded reply and authoritative usage
+    persist only the reply digest in journals and receipts, never raw text
     durably settle and read back before delivering bounded slices to original descriptor
     recheck owner, epoch, stop and settlement before each slice and final readback
 on exit, drift, revoke, death, timeout or ambiguous I/O:
@@ -293,7 +299,7 @@ An unproved path closes eligibility for the affected placement.
 | Stage | Evidence |
 |---|---|
 | Stock fake-pair feasibility | Run the separate two-row probe on exact Full and Mini builds. Start the guarded discovery-only frontend with an unavailable saved/default row. Verify no implicit selection or provider slot, grant, relay, listener or bearer, and zero startup/title/restore or fallback inference. Verify scoped duplicate labels, model-first display and exact row IDs. After a trusted submit verify discovery exit, release of custody and rejection of old proposals before the first executable generation. Capture exact stock submit and first-request envelopes for GPT and Gemini independently of #153. |
-| Foreground boundaries | Forge an eligible proposal and terminal output while an old stream is active. Assert zero retirement, grant creation or dispatch from that proposal. Race competing proposals with composer entry, pinned display and submit. Exercise queued Enter and paste across mode changes, terminal replies, control characters, a multibyte size boundary, malformed UTF-8, cancel/EOF and revoked or unavailable target. Verify valid paste plus separate Enter and same-target new conversation. Test two same-job streams with identical approved request and a changed-text competitor. Measure at most one approved upstream request, delivery only to the winning original descriptor, and honest-stock attribution separately. |
+| Foreground boundaries | Forge an eligible proposal and terminal output while an old stream is active. Assert zero retirement, grant creation or dispatch from that proposal. Race competing proposals with composer entry, pinned display and submit. Exercise queued Enter and paste across mode changes, terminal replies, C0/C1 controls, Unicode separators, bidi controls, a multibyte size boundary, malformed UTF-8, cancel/EOF and revoked or unavailable target. Verify valid paste plus separate Enter and same-target new conversation. Test two same-job streams with identical approved request and a changed-text competitor. Measure at most one approved upstream request, delivery only to the winning original descriptor, and honest-stock attribution separately. |
 | Dispatch and recovery | Reject cross-job or copied bindings, stale epoch, history, alternate model, modified first body, tool declarations and continuation. Independently inspect native hidden output with wrong text, context, replay, alternate endpoint, extra attempt and missing usage even with broad approval. Test revoked and stale observations in both orders against partial physical writes, would-block and native handoff and worker delivery. Count physical submissions independently, including prefixes and final slice. Inject interruptions before/during and after CREATED, withheld release, failed replacement, owner death, journal writer or PID uncertainty, and revocation during durable readback. Require zero grant while lifecycle is guarded, zero bytes after committed retirement, verified cleanup or recoverable holds, and no replay. Fixed proofs separately reject text substitution and a second send. |
 | Exact sealed guest | In a rootless Podman, SELinux-enforcing guest use one ordinary foreground command. Run GPT → Gemini → GPT and reverse with distinct input and empty conversations. Repeat same-target and cancel transitions. Run both Full and Mini on their qualified builds. Independent fake peers verify complete wire bodies, unique replies, terminal usage and zero sibling inference, fallback and native or worker tool calls. Compare with redacted broker receipts and honest stock session exports. Test the deployed topology and sentinels above, including Chromium and project settings. Leave a GPT worker, relay or delegated writer unverifiable after retirement and try a Gemini replacement. Require zero Gemini placement, activation or sends until custody recovery. As a positive control, verify retired GPT custody with a durable GPT-only exposure hold, then allow an independently verified disjoint Gemini target. Cover a shared or uncertain scope denial. Verify owner and resource cleanup. |
 | Separately authorized live | Require the separate production writer Gate 1 and qualify each fixed provider and placement under its existing opt-in proof procedure before ordinary runs. With current standing approval, use disposable workspaces and distinct non-sensitive short text. Record exact route, reply in stock UI, request and terminal attribution, authoritative usage, tool counts, zero sibling or fallback requests, topology and verified teardown. Never retain submitted text or credentials in review artifacts. |

@@ -84,6 +84,25 @@ The readiness-only check and production launch commands retain their existing sc
   (`codex/google-native-artifact-verifier`, `0122094`). Its native admission path refuses
   before inspecting a supplied artifact; pinned vendor execution remains open.
 
+## Earlier attended Gemini inference proof
+
+- [x] Select the named `gemini-4-hydrogen` row in stock OpenCode through the experimental
+  `oc-sandbox` launcher and receive exactly `ok` using the workstation's cached Antigravity
+  login. [PR #92](https://github.com/gorban/opencode-sandbox/pull/92) records the fixed-prompt,
+  tool-free trial and retirement of the owned containers and run directory at
+  [`694c207`](https://github.com/gorban/opencode-sandbox/commit/694c2071dccbccb929f931a16a584d73fdba0e3d).
+  The trial did not verify the Google account subject or qualify ordinary prompts, combined
+  provider admission, or tools.
+- [ ] Port the trial's public-launch assertion to the shared launcher once the guarded native
+  holder below is qualified. In an opt-in live test, select the configured Google profile and
+  require exact text, zero tool calls, and verified cleanup. In a separate synthetic test of that
+  same delivery path, return valid-looking text followed by a nonzero native exit, trailing
+  output, or unconfirmed retirement. Require zero worker response bytes and retention of
+  private evidence where retirement is unconfirmed. The existing
+  [offline ACP tests](../../tests/test_google_offline_acp.py) cover process refusal and the
+  [synthetic broker tests](../../tests/test_google_text_adapter.py) cover worker delivery.
+  Keep the live route and combined picker gates in [I4f](prd_i4f.md) open.
+
 ## First native holder with synthetic credentials
 
 The [Gate 1 native holder walkthrough](spikes/i4c/native-holder/WALKTHROUGH.md) extends the
