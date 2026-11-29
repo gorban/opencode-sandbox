@@ -4582,6 +4582,138 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 | **V15** | Host-side `EvidenceCoverageLedger` (`EVIDENCE_NOT_VIEWED`, eviction & non-approving bypass) | (a) Fetch `inbox.artifact` pages `0..N-2` (missing last page `N-1`) and submit approving `inbox_resolve` (`action_id="approve"` / `kind="mark_reviewed"`); (b) fetch all `N` pages, then retire session (logout / WebView reload / UDS disconnect) or bump `item_revision`, and submit approving resolve; (c) submit `request_changes` or `reject` with 0 pages fetched | (a) Rollback, `reason_code="EVIDENCE_NOT_VIEWED"`, 0 awakeable consumption, 0 `HumanDecisionReceipt`, 1 `inbox_resolve_rejected(EVIDENCE_NOT_VIEWED)`; (b) eviction clears coverage so stale/new session fails closed until all pages are re-fetched; (c) `request_changes` and `reject` succeed cleanly without full page coverage. |
 | **V16** | Post-lock `TrustedClock` deadline evaluation under spool-hash / lock stall | Submit valid `inbox_resolve` when `clock.wall_us() < expires_at_us`; inject stall during pre-txn `verify_gate_spool_before_txn` or SQLite `BEGIN IMMEDIATE` write-lock contention so `clock.wall_us() >= awakeable.expires_at_us` (or `>= run.lease_expires_at_us`) by the time the write lock is acquired | `decision_now_us = clock.wall_us()` sampled inside `BEGIN IMMEDIATE` catches expiry; fails closed with `AWAKEABLE_EXPIRED` (or `STEP_SUPERSEDED` for expired lease / `RUN_PAUSED` if paused during stall) with 0 awakeable consumption, 0 `HumanDecisionReceipt`, and 1 `inbox_resolve_rejected` audit row. |
 
+### 6. Maintainer Rulings (2026-11-29): Inbox Item Authority, Digests & Replacement Identity (Wave 1C)
+
+> **DECIDED (2026-11-29):** The maintainer approved the six rulings below so that the shared UI
+> contract (`oc.dashboard@1`, PR #163 and its successors) can cite PRD N's stored data model instead
+> of marking these points pending. Wave 1C implements them. Nothing below changes Wave 1B (PR #126,
+> merged at `0d968a9`) behaviour until Wave 1C lands.
+
+#### 6.1 Resolver-Role Mapping (Stored Uppercase to Contract Lowercase)
+
+PRD N stores who may resolve a gate on its awakeable, `workflow_awakeables.allowed_resolver_role`,
+as uppercase. The dashboard contract uses a lowercase enum. The mapping is fixed and one-to-one:
+
+| Stored (`allowed_resolver_role`) | Contract (`audience_role`) | Dashboard principal allowed |
+|---|---|---|
+| `OPERATOR_ONLY` | `operator_only` | `Role.OPERATOR` only |
+| `HOST_INTERNAL` | `host_internal` | none (no dashboard or UDS principal) |
+| (none in Wave 1) | `orchestrator_subtree` | Wave 2 only, with a stored audience principal |
+
+Any other stored value, a missing awakeable, or `NULL` is refused with `UNAUTHORIZED`. The mapping is
+one host function used by both the projector and `inbox_resolve`; neither may derive it separately.
+
+#### 6.2 Item-Local `gate_kind` and `audience_role` Columns
+
+`human_inbox_items` gains two columns:
+
+- `gate_kind TEXT CHECK (gate_kind IN ('code_review', 'decision'))`
+- `audience_role TEXT CHECK (audience_role IN ('operator_only', 'host_internal'))`
+
+`post_gate` stamps both in the same `BEGIN IMMEDIATE` that inserts the item and its awakeable.
+`audience_role` is the 6.1 mapping of the awakeable's `allowed_resolver_role`. Both columns are
+immutable: a change of audience supersedes the item and posts a replacement (6.5). They never come
+from `workflow_runs.owner_role` or `owner_scope`, which stay separate concerns.
+
+**Until Wave 1C lands (interim rule):** target authority is principal-level only. A non-operator
+principal is refused with `UNAUTHORIZED` before any `human_inbox_items` read. An operator passes.
+`inbox_resolve` never reads `workflow_runs` as a fallback for authority or `gate_kind`; a fallback of
+that kind is a test failure, not a skipped case.
+
+#### 6.3 Two Separate Digests
+
+- **Stored `content_digest`** proves the persisted source row is intact. It is computed over the full
+  row at write time, exactly as Wave 1B does today.
+- **Projected anomaly digest** covers only the anomaly view the operator saw (the leaf without pins
+  or pin inputs). On the anomaly path, the operator's click binds to the projected digest.
+
+The two digests are never compared with each other. The anomaly path compares the stored
+`content_digest` only for row integrity, without recomputing it over the action set.
+
+#### 6.4 Classifier Ordering Inside `inbox_resolve`
+
+One decision-mutex hold and one `BEGIN IMMEDIATE`, in this order:
+
+1. Per-item authority (6.1, 6.2). Zero `workflow_runs` reads before this step.
+2. Shape and tag match against the live row's `gate_kind`, then `pin_state`. Zero `workflow_runs`
+   reads on a `gate_kind` mismatch. After a matching `code_review` `gate_kind`, the shared
+   `pin_state` classifier may read the run's `spec_digest` and `workflow_plan_digest`, because the
+   Wave 1B anomaly detection needs them.
+3. Action-kind check (anomaly path: `reject` only).
+
+Anomaly reasons that depend on the stored action set are decided in the second section, after the
+`action_id` check, and are tested as their own cases. On an invalid action or a shape mismatch the
+host never reads pause or action state and never mutates a row.
+
+#### 6.5 Replacement Identity and Lookup Indexes
+
+`human_inbox_items` gains:
+
+- `replacement_seq INTEGER NOT NULL DEFAULT 0 CHECK (replacement_seq >= 0)`: 0 for the first item
+  posted at a step, then 1, 2, … for each replacement.
+- `supersedes_item_id TEXT REFERENCES human_inbox_items(item_id)`: the item this one replaced, or
+  `NULL` for the first. Unique, so each item is replaced at most once and replacements form a single
+  chain.
+
+`item_id` derives from `(workflow_run_id, lane_key, step_id, expected_lane_seq, replacement_seq)`, so
+a replacement never reuses an earlier ID. Old rows are never deleted, only marked superseded; nothing
+in Wave 1 removes them.
+
+```sql
+-- Full history at a step, oldest first; no two items share a sequence number.
+CREATE UNIQUE INDEX idx_human_inbox_step_history
+    ON human_inbox_items (workflow_run_id, lane_key, step_id, replacement_seq)
+    WHERE workflow_run_id IS NOT NULL;
+
+-- At most one current (open) item per step; a single-lookup "current item" query.
+CREATE UNIQUE INDEX idx_human_inbox_step_open
+    ON human_inbox_items (workflow_run_id, lane_key, step_id)
+    WHERE status = 'open' AND workflow_run_id IS NOT NULL;
+
+-- Each item is replaced at most once.
+CREATE UNIQUE INDEX idx_human_inbox_supersedes
+    ON human_inbox_items (supersedes_item_id)
+    WHERE supersedes_item_id IS NOT NULL;
+```
+
+**Lookup guarantees:**
+
+- **Past items:** always found. Every version stays in the table and the history index returns them in
+  order.
+- **Current item:** found whenever one exists. If a lane moves past a step without a replacement, the
+  step has no open item; the lookup returns none and the history shows the last item as superseded.
+- A back-edge (`verify_failed` or `gate_request_changes`) gives the next pass a new `step_id`
+  (`<lane>.s<n>`), so its items never mix with the earlier pass.
+
+**Existing stores:** the Wave 1C migration adds the columns (`replacement_seq = 0`,
+`supersedes_item_id = NULL` for existing rows), builds the indexes, and refuses to proceed if two
+existing items would collide. Wave 1B posts one item per gate step, so no collision is expected.
+
+#### 6.6 Every `code_review` Gate Must Offer `reject` (Option A)
+
+The compiler refuses any `human_gate_async` state that posts a `code_review` gate unless its
+`actions` include `reject` and the plan declares a `gate_reject` transition from that state to a
+terminal state whose effect is `terminal_reject`. Wave 1 compiles `builtin/*` only, and
+`builtin/prd-delivery-pipeline` already declares both, so no Wave 1 plan changes.
+
+Consequences:
+
+- The operator always has a safe exit on a review gate, including on a pin-anomaly item, where
+  `reject` is the only action offered. The existing `consume_gate` path settles it; no separate
+  anomaly-reject engine path exists (the contract's proposed `prdn-anomaly-terminal-reject` /
+  `consume_anomaly_reject` is not needed).
+- A `terminal_reject` settlement sets the run status to `'cancelled'` (Wave 1B
+  `oc_workflow/engine.py`).
+- Whether `reject` is available is read from the pinned plan snapshot (`workflow_spec_snapshots`),
+  never from the item's mutable `actions_json`. An `actions_json`-only tamper projects
+  `pin_state: "normal"` (6.4: the classifier reads no `actions_json`); section 2 then refuses
+  approving kinds and `request_changes` with `TARGET_CHANGED` after the `action_id` check, while
+  `reject` still succeeds.
+
+Alternative considered and not chosen: a dedicated anomaly-reject engine path that terminates the run
+even when the gate declares no `reject`. It would add a second termination path needing its own
+security review, and would show a button the workflow never declared.
+
 ---
 
 ## Section 4: Option A Restart Path, Batched Tier-A Resume Interface, Second-Restart Replay Test & `prd_k` Module Home Decision
