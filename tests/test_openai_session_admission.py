@@ -483,6 +483,7 @@ class AdmissionTests(unittest.TestCase):
                 send_frame(send, {**self.intent, "provider_filter": provider_filter})
                 terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
                 with (
+                    patch.object(provider_config, "default_config_dir", return_value=self.state),
                     patch.object(provider_config, "_read_trusted_toml_bytes", return_value=SELECTED_SET),
                     patch.object(broker, "_qualify_session", return_value=0),
                     patch.object(broker, "_resolve_adapters_and_lock_dir") as adapters,
@@ -529,6 +530,7 @@ class AdmissionTests(unittest.TestCase):
         with make_channel() as (channel, send, receive):
             send_frame(send, self.intent)
             with (
+                patch.object(provider_config, "default_config_dir", return_value=self.state),
                 patch.object(provider_config, "_read_trusted_toml_bytes", side_effect=(NAMED_SET, changed)),
                 patch.object(broker, "_qualify_session", return_value=0),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
