@@ -98,6 +98,7 @@ class ShellLiveResult:
     agent_rc: int
     evidence_path: str
     tui_reply_observed: bool = False
+    unexpected_refusals: int = 0
 
 
 @dataclass
@@ -1688,9 +1689,11 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
     cleanup_verified = bool(cleanup_result.get("cleanup_verified"))
     settled_on_disk = proof_gate.exact_ok_delivered and proof_gate.verify_settled_evidence()
     tui_reply_observed = bool(pty_outcome.get("reply_observed"))
+    unexpected_refusals = len(proof_gate.refusals)
     overall_ok = (
         agent_rc == 0
         and proof_gate.admitted_writes == 1
+        and unexpected_refusals == 0
         and settled_on_disk
         and tui_reply_observed
         and export_verified
@@ -1711,4 +1714,5 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
         agent_rc=agent_rc,
         evidence_path=str(proof_gate.evidence_path or evidence_dir),
         tui_reply_observed=tui_reply_observed,
+        unexpected_refusals=unexpected_refusals,
     )

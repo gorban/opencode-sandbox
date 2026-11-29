@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Private workstation supervisor bootstrap for managed multi-provider `oc-sandbox` sessions.
 
-Reads launch parameters from file descriptor 3 (never argv/cmdline) so stdin/stdout/stderr
-stay attached to the operator's controlling foreground terminal.
+Requires the `--admission` launcher protocol over private control pipes on file descriptors 3 and 4
+so stdin/stdout/stderr stay attached to the operator's controlling foreground terminal.
 """
 
 import importlib.util
+import fcntl
 import os
 from pathlib import Path
 import stat
 import sys
-
-MAX_SPEC_BYTES = 64 * 1024
 
 
 def _trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -51,28 +50,77 @@ def _load_package(name: str):
     return module
 
 
+def _verify_launcher_command(process: Path) -> None:
+    """Require the parent process to use the direct `#!/usr/bin/bash -p` launcher form.
+
+    Guards against accidental non-launcher invocations (not an adversarial same-user process).
+    """
+    source = Path(__file__).resolve().with_name("oc-sandbox")
+    _trusted_node(source)
+    if process.stat().st_uid != os.geteuid() or not os.path.samefile(process / "exe", "/usr/bin/bash"):
+        raise ValueError("invalid launcher parent")
+    with (process / "cmdline").open("rb") as command:
+        args = command.read(4096).split(b"\0")
+    # Accept only the direct shebang form: `/usr/bin/bash -p <oc-sandbox> ...`
+    if len(args) < 3 or args[1] != b"-p" or not args[2] or args[2].startswith(b"-"):
+        raise ValueError("invalid launcher command; invoke oc-sandbox directly")
+    try:
+        resolved = ((process / "cwd") / os.fsdecode(args[2])).resolve(strict=True)
+    except (OSError, ValueError):
+        raise ValueError("invalid launcher source") from None
+    if resolved != source:
+        raise ValueError("invalid launcher source")
+
+
+def _launcher_pipe_endpoints(process: Path):
+    for remote in (process / "fd").iterdir():
+        try:
+            info = remote.stat()
+            if not stat.S_ISFIFO(info.st_mode):
+                continue
+            with (process / "fdinfo" / remote.name).open(encoding="ascii") as metadata:
+                flags = next((line.split()[1] for line in metadata if line.startswith("flags:")), None)
+            if flags is not None:
+                yield info.st_dev, info.st_ino, int(flags, 8) & os.O_ACCMODE
+        except FileNotFoundError:
+            continue
+
+
+def _admission_parent() -> int:
+    parent = os.getppid()
+    process = Path(f"/proc/{parent}")
+    _verify_launcher_command(process)
+    in_pipe, out_pipe = os.fstat(3), os.fstat(4)
+    if (
+        any(not stat.S_ISFIFO(info.st_mode) for info in (in_pipe, out_pipe))
+        or os.path.samestat(in_pipe, out_pipe)
+        or fcntl.fcntl(3, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        or fcntl.fcntl(4, fcntl.F_GETFL) & os.O_ACCMODE != os.O_WRONLY
+    ):
+        raise ValueError("invalid managed launch channel")
+    required = {(in_pipe.st_dev, in_pipe.st_ino, os.O_WRONLY), (out_pipe.st_dev, out_pipe.st_ino, os.O_RDONLY)}
+    if required - set(_launcher_pipe_endpoints(process)) or os.getppid() != parent:
+        raise ValueError("managed launch channels are not owned by the launcher")
+    os.set_inheritable(3, False)
+    os.set_inheritable(4, False)
+    return parent
+
+
 def main() -> int:
-    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or len(sys.argv) != 1:
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
     try:
-        info = os.fstat(3)
-        if not (stat.S_ISREG(info.st_mode) or stat.S_ISFIFO(info.st_mode)):
-            raise ValueError("invalid launch specification descriptor")
-        with os.fdopen(3, "rb") as pipe:
-            raw = pipe.read(MAX_SPEC_BYTES + 1)
-        if not raw or len(raw) > MAX_SPEC_BYTES:
-            raise ValueError("invalid launch specification size")
+        parent = _admission_parent()
         _load_package("oc_providers")
         _load_package("oc_openai")
         from oc_openai.cli import StreamTerminal
-        from oc_openai.connection_state import decode_json
-        from oc_openai.session_broker import run_interactive_session
-        launch_spec = decode_json(raw)
+        from oc_openai.session_admission import AdmissionChannel, run_admission_session
+        terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
     except (ImportError, OSError, ValueError):
         print("oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
         return 1
-    return run_interactive_session(launch_spec, StreamTerminal(sys.stdin, sys.stdout, sys.stderr))
+    return run_admission_session(AdmissionChannel(3, 4, parent), terminal)
 
 
 if __name__ == "__main__":
