@@ -285,6 +285,10 @@ contract. Claude and Antigravity coordinate any edits to `oc-orchestrate.py`, sh
 configuration, or broker APIs before integration. Keep the picker probe and OpenAI-only
 acceptance independent. The combined live sandbox test follows individual qualifications.
 
+- [x] Build and test the [offline ordinary catalog](../../oc_providers/catalog.py) over synthetic
+  evidence. It checks whole-rule eligibility, exact Full or Mini placement, and declared
+  defaults before projecting redacted model rows (`codex/ordinary-discovery-offline`).
+  Stock wiring, provider custody, and live qualification remain open.
 - [ ] Reciprocal security and PR-style reviewers approve the common contract and each walkthrough.
 - [ ] Verify the common pytest opt-in and source pin using fake transport before subscription use.
 - [ ] Integrate reviewed lane outputs, rerun the affected checks, and obtain reciprocal reviews
