@@ -350,9 +350,16 @@ class _suppress_oserror:
 class ClosedProofSlotGate:
     """Permanently-closed deny-all proof gate for non-approved admitted slots or discovery."""
 
-    def __init__(self, scoped_provider_id: str, *, refusal_code: str = _ERR_SLOT):
+    def __init__(
+        self,
+        scoped_provider_id: str,
+        *,
+        refusal_code: str = _ERR_SLOT,
+        on_refusal: Callable[[str, str], None] | None = None,
+    ):
         self.scoped_provider_id = scoped_provider_id
         self._refusal_code = refusal_code
+        self._on_refusal = on_refusal
         self._lock = threading.Lock()
         self._refusal_count = 0
 
@@ -377,6 +384,8 @@ class ClosedProofSlotGate:
         del arrival, job_incarnation
         with self._lock:
             self._refusal_count += 1
+        if self._on_refusal is not None:
+            self._on_refusal(self.scoped_provider_id, self._refusal_code)
         raise RequestRefused(403, self._refusal_code, "Inference is closed on this slot.")
 
     def claim_for_write(
@@ -521,6 +530,14 @@ class ProofGate:
     def _record_refusal_locked(self, code: str, *, arrival_state: str) -> None:
         if len(self._refusals) < 256:
             self._refusals.append({"code": code, "arrival_state": arrival_state, "ts": int(time.time())})
+
+    def record_closed_slot_refusal(self, scoped_provider_id: str, refusal_code: str) -> None:
+        """Record a fail-closed refusal observed on a non-approved or discovery slot."""
+        with self._lock:
+            self._record_refusal_locked(
+                f"{refusal_code}:{scoped_provider_id}",
+                arrival_state="closed_slot",
+            )
 
     def _verify_owner_and_history(self) -> None:
         if self._check_owner_alive is not None:
