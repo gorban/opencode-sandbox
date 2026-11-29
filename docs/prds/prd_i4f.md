@@ -102,6 +102,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   [public text implementation walkthrough](spikes/i4f/public-text-admission/IMPLEMENTATION_GATE1.md)
   before coding. No real provider or subscription is part of this capture.
 
+- [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
+  The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
+  pidfd. The stock capture and public launcher integration remain open.
+
 ## Offline Google delivery core
 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
