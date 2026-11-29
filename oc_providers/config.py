@@ -37,6 +37,7 @@ _SECRET_PREFIXES = (
 _ERR_UNTRUSTED = "untrusted_provider_config"
 _ERR_INVALID = "invalid_provider_config"
 _ERR_UNKNOWN_SECTION = "unexpected top-level section in providers.toml"
+_ERR_NAMED_SET = "The selected provider profile set is not yet qualified for managed sandbox launches."
 
 
 class ProviderConfigError(ProviderIntegrityError):
@@ -463,9 +464,11 @@ def _parse_profile_set(
     return ProfileSet(name, default_provider, default_model, members)
 
 
-def _parse_profile_set_launch(raw_launch: object, known: set[tuple[str, str]]) -> str | None:
+def _parse_profile_set_launch(
+    raw_launch: object, known: set[tuple[str, str]]
+) -> tuple[LaunchDefaults, str | None]:
     if raw_launch is None:
-        return None
+        return LaunchDefaults(), None
     if type(raw_launch) is not dict:
         raise ProviderConfigError(_ERR_INVALID, "invalid fields in [launch]")
     launch = dict(raw_launch)
@@ -475,8 +478,7 @@ def _parse_profile_set_launch(raw_launch: object, known: set[tuple[str, str]]) -
             raise ProviderConfigError(_ERR_INVALID, "invalid [launch].profile_set")
         if "default_provider" in launch or "default_model" in launch:
             raise ProviderConfigError(_ERR_INVALID, "[launch].profile_set conflicts with launch defaults")
-    _parse_launch_defaults(launch, known)
-    return selector
+    return _parse_launch_defaults(launch, known), selector
 
 
 def parse_profile_set_config(
@@ -491,16 +493,17 @@ def parse_profile_set_config(
     parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
         raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
-    return _profile_sets_from_snapshot(parsed, raw, expected_instances)
+    _, sets = _provider_and_sets_from_snapshot(parsed, raw, expected_instances)
+    return sets
 
 
-def _profile_sets_from_snapshot(
+def _provider_and_sets_from_snapshot(
     parsed: dict, raw: bytes, expected_instances: tuple[ProviderInstanceSpec, ...]
-) -> ProfileSetConfig:
+) -> tuple[ProviderConfig, ProfileSetConfig]:
     instances = {(item.kind, item.label): item for item in expected_instances}
     known = set(instances)
-    _parse_provider_defaults(parsed.get("provider_defaults"), known)
-    selector = _parse_profile_set_launch(parsed.get("launch"), known)
+    defaults = _parse_provider_defaults(parsed.get("provider_defaults"), known)
+    launch, selector = _parse_profile_set_launch(parsed.get("launch"), known)
     raw_sets = parsed.get("profile_sets", {})
     if type(raw_sets) is not dict or len(raw_sets) > MAX_PROFILE_SETS:
         raise ProviderConfigError(_ERR_INVALID, f"[profile_sets] must be a table with at most {MAX_PROFILE_SETS} sets")
@@ -511,7 +514,9 @@ def _profile_sets_from_snapshot(
     selected = sets.get(selector) if selector is not None else None
     if selector is not None and selected is None:
         raise ProviderConfigError(_ERR_INVALID, "[launch].profile_set must reference a declared profile set")
-    return ProfileSetConfig(selected, tuple(sets.values()), hash_providers_config_bytes(raw))
+    return ProviderConfig(expected_instances, defaults, launch), ProfileSetConfig(
+        selected, tuple(sets.values()), hash_providers_config_bytes(raw)
+    )
 
 
 def _parse_standing_policy_config(
@@ -522,13 +527,26 @@ def _parse_standing_policy_config(
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
         raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
     instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
-    sets = _profile_sets_from_snapshot(parsed, raw, instances)
+    _, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
+    _require_enabled_set_default(sets)
+    return instances, sets
+
+
+def _require_enabled_set_default(sets: ProfileSetConfig) -> None:
     selected = sets.selected
     if selected is not None and not any(
         member.provider == selected.default_provider and member.enabled for member in selected.members
     ):
         raise ProviderConfigError(_ERR_INVALID, "selected profile set default is disabled")
-    return instances, sets
+
+
+def _read_provider_config_snapshot(
+    config_dir: Path | None, sandbox_dir: Path | None
+) -> tuple[bytes | None, Path]:
+    pw_home = _account_home()
+    target_dir = default_config_dir() if config_dir is None else Path(config_dir)
+    sandbox = (pw_home / "opencode-sandbox").resolve() if sandbox_dir is None else Path(sandbox_dir).resolve()
+    return _read_trusted_toml_bytes(target_dir, sandbox=sandbox), sandbox
 
 
 def load_provider_config_with_digest(
@@ -537,13 +555,31 @@ def load_provider_config_with_digest(
     sandbox_dir: Path | None = None,
 ) -> tuple[ProviderConfig | None, str | None]:
     """Atomically read, hash, and strictly validate providers.toml from one captured byte buffer."""
-    pw_home = _account_home()
-    target_dir = default_config_dir() if config_dir is None else Path(config_dir)
-    sandbox = (pw_home / "opencode-sandbox").resolve() if sandbox_dir is None else Path(sandbox_dir).resolve()
-    raw = _read_trusted_toml_bytes(target_dir, sandbox=sandbox)
+    raw, sandbox = _read_provider_config_snapshot(config_dir, sandbox_dir)
     if raw is None:
         return None, None
     return _parse_provider_config_bytes(raw, sandbox=sandbox), hash_providers_config_bytes(raw)
+
+
+def load_managed_provider_config_with_digest(
+    *,
+    config_dir: Path | None = None,
+    sandbox_dir: Path | None = None,
+) -> tuple[ProviderConfig | None, str | None]:
+    """Permit dormant declarations, but never project a selected set as an ordinary launch."""
+    raw, sandbox = _read_provider_config_snapshot(config_dir, sandbox_dir)
+    if raw is None:
+        return None, None
+    parsed = _decode_provider_config_bytes(raw)
+    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
+    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
+    config, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
+    _require_enabled_set_default(sets)
+    if sets.selected is not None:
+        raise ProviderConfigError("named_profile_set_unavailable", _ERR_NAMED_SET)
+
+    return config, sets.config_digest
 
 
 def load_provider_config(

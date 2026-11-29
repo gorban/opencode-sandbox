@@ -3697,8 +3697,8 @@ def _resolve_session_plan(
 
 def _load_session_config(config_dir: Path | None, proof_options: ProofSessionOptions | None):
     if proof_options is not None and proof_options.preconfirmed_plan is not None:
-        from oc_providers.config import load_provider_config_with_digest
-        return load_provider_config_with_digest(config_dir=config_dir)
+        from oc_providers.config import load_managed_provider_config_with_digest
+        return load_managed_provider_config_with_digest(config_dir=config_dir)
     return load_provider_config(config_dir=config_dir), None
 
 
