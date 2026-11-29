@@ -7,6 +7,11 @@ Parent [I4f offline stock tool proof](../../../prd_i4f.md#offline-stock-tool-pro
 Review base is main at `ddb54bde1fcb23ffb6bfbcaedbc57edf328edb12`. Security and
 general design re-review are pending.
 
+See the [current-main implementation supplement](IMPLEMENTATION_GATE1.md) for
+the #125/#133 reconciliation and review order, and the
+[split guest controller proposal](../stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
+for the prerequisite stock envelope measurement.
+
 Use bare `oc-sandbox`, the normal attended launch, and pinned stock OpenCode Full
 in a disposable job on a sealed rootless Podman guest with SELinux enforcing. A single
 trusted TOML declares a synthetic named OpenAI Responses subscription and a second
@@ -152,8 +157,10 @@ with the generation and role before each resource create, then record full IDs a
 provenance as resources appear. If creation may have run but its result is missing,
 recover only with equivalent verified ownership evidence or retain a hold. Transfer
 cleanup custody to the verified owner with a durable transition before `CREATED`.
-The shell releases its guard and acknowledges the release on the verified channel.
-The owner also exits its own lifecycle guard and verifies release on both sides.
+After the [sealed acknowledgment](IMPLEMENTATION_GATE1.md#bounded-post-create-release),
+the shell releases and waits for its worktree and lifecycle helpers in that
+order, then acknowledges release. The owner exits its lifecycle scope and
+verifies the shell helper exits before accepting the release.
 The live receipt prevents same-instance reuse throughout this gap and attached
 execution. Only then does the owner revalidate the receipt, configuration, foreground
 and pinned identities, construct and activate the grant, commit readiness under
@@ -204,9 +211,10 @@ identities. It cannot run stock OpenCode, consume a transfer, open a provider sl
 or publish a usable listener/bearer. Before `CREATED`, use only lifecycle-custody
 rollback on failure. There is no authority object to retire and a failed rollback
 keeps the receipt held. After `CREATED`, a missing release acknowledgment leaves
-readiness closed and the durable receipt recoverable through #125. With both guards
-released, revalidate the exact inert value and custody, then construct authority,
-open the one provider slot and publish readiness. Post-guard activation failure
+readiness closed and the durable receipt recoverable through #125. With all
+three lock scopes verified closed, revalidate the inert value and custody,
+then construct authority, open the one provider slot and publish readiness.
+Post-guard activation failure
 retires any constructed authority outside lifecycle, then requests custody teardown.
 No code path, including cancellation or guarded error/finally, acquires one lock
 under the other.
@@ -308,7 +316,7 @@ preflight and attach:
     verify the composition and trusted fixture authorization for the exact text scope
     under lifecycle, use inert placement to create verified isolated resources
     on pre-CREATED failure, roll back with custody and no authority object
-    retain custody across CREATED and verify both lifecycle guards are released
+    retain custody across CREATED and verify worktree and both lifecycle scopes are released
     revalidate identities, create and activate authority, publish readiness, then attach
 
 on one verified original descriptor:
@@ -361,7 +369,7 @@ authority.
 | Mandatory sealed entry | Independently remove, alter or partially supply the TOML and source composition, and substitute the ordinary source at the measured entry path. Include the case with both ordinary provider markers absent and the case with instrumented ordinary stores present. Run the bare command with the peer unreachable and outside the guest seal. Observe refusal and zero ordinary-mode entries, default/store resolution, setup/bridge effects, Podman creates and stock attaches. |
 | Verified peer and composition | An exact sealed candidate authenticates the independent fake TLS peer and sends synthetic credential bytes only from the authorized host writer. The same endpoint presenting a wrong peer identity gets zero credential-bearing bytes and no inference. Wrong relay control-peer credentials, dead pinned lifetime and stale or substituted descriptors are refused before claims. Run the exact in-job relay path as a positive control. |
 | Closed authority and exact content | Before approval, after decline, for a wrong model, job, route or incarnation and for a stale epoch, witness zero claims and upstream submissions. Use the actual canonical startup and turn envelopes. Keep the right user prompt and change the instructions, then separately vary a knob and add context. All are refused before claim and upstream send. The fake peer independently verifies the complete approved upstream body and absence of injected content. |
-| Placement and readiness ordering | Trace both lifecycle guards, the authority mutex, provider-slot opens and listener/bearer publication. Before release of both guards, require zero authority objects, acquisitions, grants, usable listeners and slots. Inject failure before and during `CREATED`, and withhold the release acknowledgment. Verify guarded rollback or a retained receipt and zero activation. After release, fail identity revalidation and fail activation after grant creation. Verify retirement before reacquiring lifecycle. |
+| Placement and readiness ordering | Trace the shell worktree and lifecycle helpers, owner lifecycle scope, authority mutex, provider-slot opens and listener/bearer publication. Until all three releases verify, require zero authority objects, acquisitions, grants, usable listeners and slots. Inject failure before and during `CREATED`, withhold the release acknowledgment, and independently hold the worktree helper alive. Verify guarded rollback or a retained receipt and zero activation. After release, fail identity revalidation and fail activation after grant creation. Verify retirement before reacquiring lifecycle. |
 | Workstation model discovery | Resolve both overlapping models on the trusted surface. Prove one static row reaches the pinned stock worker and trace zero worker model-list and discovery traffic in the positive case, before and after the turn. A model-list request receives no catalog and creates no claim, usage or upstream submission. |
 | Framing and one-use claim | Accept the exact permitted header/body size boundary and reject one byte over it, premature EOF and conflicting lengths. Queue two eligible requests before parsing and refuse before claim. Send a second request after the preclaim check and verify it never triggers parsing or submission. Race two eligible descriptors and observe at most one claim. |
 | Output, local writes and durable evidence | For malformed, incomplete or tool-bearing output, verify zero tools, zero success bytes and a held claim. Fail write, fsync, publish and exact readback at claim and settlement. Stall durable I/O beyond its deadline and release the helper late. Confirm zero new sends, bounded logical retirement and quarantined evidence. Fail final submission publication after full worker bytes and retain uncertainty without rearming. Demonstrate the title and fixed refusal are local-only and both are suppressed after a committed stop or settlement/readback failure. |
