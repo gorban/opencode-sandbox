@@ -73,24 +73,49 @@ behavior and independent attribution of the wire, input and report evidence.
    instruction bytes. Report both run digests,
    monitor/phase reconciliation, control results and teardown. Additional
    discovery, unexplained syntax, instructions or tool data requires review.
-   Capture and subsequent qualification must use matching measured inputs
-   or a documented equivalence approved by both reviewers.
+   Record which measured inputs match the runtime candidate and review any
+   proposed equivalence explicitly.
+
+### Date-bound runtime evidence
+
+The initial envelope review informs implementation. Once a runtime
+candidate is frozen, refresh two independent captures on its intended
+acceptance UTC day and review both results and their exact templates. Use a
+separate immutable acceptance manifest to bind the candidate source tree,
+stock binary, image, config and workspace to that day, the two capture
+receipts and the reviewed exact template digests. Verify the manifest and
+match the complete instruction bytes, including the literal date line.
+Require the same measured inputs or an explicitly reviewed equivalence.
+
+The sealed launcher refuses a stale or unreadable UTC day at preflight
+before setup. Recheck it before activation and under authority at the claim,
+each physical write and success publication. On observed rollover or clock
+failure, latch stop, refuse further writes and leave any committed claim or
+settlement as evidence for retirement. Verify a stale manifest gives no
+setup, and exercise rollover before claim and between bounded writes. A
+later matching sample cannot reopen the run. Refresh and review evidence for
+another UTC day or adopt a separately reviewed reusable rule, with
+independent same-build cross-day evidence including a single-digit date.
+The [#148 stock-tool date gate](../stock-tool-admission/DATE-NORMALIZATION.md#verification)
+is separate.
 
 ## Reconciliation with the merged launcher
 
 | Current main boundary | Sealed implementation proposal |
 | --- | --- |
 | Bash currently selects managed mode from normal inputs and enters shared setup. Its managed placement assumes Chromium and a provider home. | Measure a guest-only build-time entry and owner composition. The trusted guest supervisor provides one-launch foreground authorization over a private inherited channel. Reject missing, mismatched or late composition before ordinary mode detection, default/store lookup or setup. Branch on the verified topology before shared setup. Exclude sidecars, inherited runtime state, host bridge/dispatch, shared home and retained provider homes. The fresh pod has only infra, worker and relay on verified private loopback with `--network none`. |
-| After `CREATED`, the shell clears the fresh-pod receipt and releases the launch guards. The owner closes its response FD, and its watcher treats request FD readability as cancellation. | Extend #125 for the sealed generation. Retain the receipt across attach and teardown. Record generation and role before each create, then full IDs and provenance. Transfer custody durably before `CREATED`. Receive exactly one creation-bound `RELEASED` in the sealed post-create state below. No grant can open until both guards are released and custody is reverified. |
-| #133's factory, grant check, projection, slot opening and failure retirement can acquire authority under the creation context. | Leave the current callers intact. Sealed guarded creation consumes a distinct immutable placement containing only generation, topology, approved row and digests. Bootstrap processes stay quarantined until effective identities and mounts verify. There is no grant, slot or usable bearer under lifecycle. Once both guards are out, revalidate and activate the selected grant and executable row, then release stock attach. No failure or cancellation path nests lifecycle and authority. |
+| After `CREATED`, the shell clears the fresh-pod receipt and releases the launch guards. The owner closes its response FD, and its watcher treats request FD readability as cancellation. | Extend #125 for the sealed generation. Retain the receipt across attach and teardown. Record generation and role before each create, then full IDs and provenance. Transfer custody durably before `CREATED`. The sealed shell parses the receipt-bearing acknowledgment separately, then the owner verifies `RELEASED` and exit of all three lock scopes as specified below. |
+| #133's factory, grant check, projection, slot opening and failure retirement can acquire authority under the creation context. | Leave the current callers intact. Sealed guarded creation consumes a distinct immutable placement containing only generation, topology, approved row and digests. Bootstrap processes stay quarantined until effective identities and mounts verify. There is no grant, slot or usable bearer under lifecycle. After proving all lock scopes have exited, revalidate and activate the selected grant and executable row, then release stock attach. No failure or cancellation path nests lifecycle and authority. |
 | `receive_original_worker` checks peer credentials, challenge and exact socket shape. Its caller must supply current host evidence and ensure the relay relinquished the original descriptor. | Reuse the one-FD transfer with pinned live relay, control socket inode, namespace, job incarnation and verified listener identity. Check them before handoff and before physical sends. Require the relay's close receipt and keep the owner's nonblocking original TCP descriptor for the response. Treat the entire job as untrusted and require the separate worker bearer. |
 | `PreparedRouteGrant.dispatch_once` covers the durable claim and one nonblocking write. Its spent bit does not authorize subsequent slices or delivery. | Create a private same-claim attempt identity under the same authority mutex as the grant and stop state. The owner authenticates the fixed fake peer before preparing credential-bearing application bytes. Use host-owned TLS memory buffers and explicit nonblocking raw sends of prepared ciphertext. Stop and revalidate before each kernel submission on either socket. No polling, parsing, process wait or hidden transport write under the mutex. |
 
 ```text
 verify measured guest entry, foreground approval, TOML and fake peer
 under lifecycle create and verify quarantined resources with durable custody
-transfer custody, arm the bounded release receive state and acknowledge CREATED
-release both guards, verify exactly one RELEASED and resume lifecycle monitoring
+transfer custody, arm the bounded release receive state and send sealed CREATED
+shell verifies CREATED and EOF, then releases and waits for worktree and lifecycle helpers in order
+owner exits its lifecycle scope and verifies the helper exits and exact RELEASED
+resume ordinary lifecycle monitoring
 under authority open one grant, publish one executable row, allow stock attach
 
 receive the original descriptor and verify binding, bearer and exact stock framing
@@ -113,8 +138,8 @@ clear the receipt only after verified teardown and durable cleanup readback
 
 The sealed launcher gives the trusted owner a separate inherited release pipe
 at measured startup. Only the measured shell holds its write end. Neither
-bootstrap, worker nor helper inherits either end. The existing request and
-response FDs keep their ordinary framing. The sealed owner stops the
+bootstrap, worker nor helper inherits either end. The ordinary callers keep
+their existing request and response framing and parser. The sealed owner stops the
 creation-stage watcher before `CREATED`, arms `WAIT_RELEASED` with a
 five-second monotonic deadline, and sends
 `CREATED <generation> <creation-receipt-sha256>\n` on the response FD.
@@ -122,29 +147,50 @@ Closing the response FD here cannot close the release pipe. While in
 `WAIT_RELEASED`, monitor parent liveness and treat unexpected activity on
 the ordinary request FD as cancellation, without consuming release bytes.
 
-The shell verifies `CREATED`, releases its lifecycle guard, writes
-`RELEASED <generation> <creation-receipt-sha256>\n` in one bounded write
-on the dedicated pipe and closes its write end. Require fixed ASCII, a
-32-character lowercase hexadecimal generation and a 64-character lowercase
-hexadecimal digest of the exact transferred custody receipt. The owner
+Only the sealed shell uses a dedicated byte-exact `CREATED` parser. Read
+from the verified response pipe under one monotonic deadline. Require
+exactly one ASCII line with a 32-character
+lowercase hexadecimal generation and a 64-character lowercase hexadecimal
+digest, an LF terminator and immediate EOF within the deadline. Match both
+fields to the current generation and the readback of the exact transferred
+custody receipt. Bound the read to the fixed frame length plus one byte.
+Refuse short, overlong, mismatched or extra bytes, and
+a response pipe still open at the deadline, before releasing guards as a
+successful transition or sending `RELEASED`. The ordinary
+`expect_managed_phase` continues to parse its existing bare `CREATED\n`.
+
+While the guards are held, pin both shell helpers' pidfds, lock inodes and
+holding descriptors. Verify the shared lifecycle lock and the exclusive
+per-instance worktree lock against the same launcher and custody record,
+and establish neither holding FD was delegated. After valid `CREATED` and
+EOF, the shell closes its worktree helper pipe and waits for successful
+`WORKTREE_LOCK_PID` exit. Only then does it close the lifecycle helper pipe
+and wait for successful `LIFECYCLE_LOCK_PID` exit. After both waits it writes
+`RELEASED <generation> <creation-receipt-sha256>\n` in one bounded write on
+the dedicated pipe and closes its write end. The owner closes its separate
+lifecycle scope without any inherited copy before accepting release. It
+requires positive exit evidence on both pinned pidfds within the deadline
+and matches `RELEASED` to the same receipt and generation. It
 requires the single exact line followed by EOF within the deadline. This
 accepts a legitimate immediate buffered release and rejects concatenated
 or delayed second frames before completion. Timeout, bad frame, incomplete
 EOF, duplicate, late input or parent loss keeps authority closed and leaves
 recovery custody active. Close the receive FD on every disposition so late
-input cannot be interpreted in the next state. Pin the shell lock helper's
-pidfd, expected lock inode and holding descriptor while it owns the guard.
-Require positive exit evidence on that pidfd after the shell's release and
-verify the holding FD was never delegated. The owner closes its separately
-held guard and verifies that scope has exited without any inherited copy.
-A failed lookup or unreadable guard identity is uncertainty. Reopen and
-verify the same custody receipt, then re-arm ordinary lifecycle monitoring
-before activation. Check cancellation and parent liveness again under authority.
+input cannot be interpreted in the next state. A failed lookup, retained
+guard, unsuccessful helper wait or unreadable guard identity is uncertainty.
+Reopen and verify the same custody receipt, then re-arm ordinary lifecycle
+monitoring before activation. Check cancellation and parent liveness again
+under authority.
 
-Test valid-immediate, missing, malformed, duplicate and late releases in
-scratch with stubbed Podman, including an ordinary-channel cancellation
-during the transition. Only the valid-immediate case may activate, after
-both verified releases. Preserve the held receipt on refused cases.
+With scratch state and stubbed Podman, test exact immediate `CREATED` with
+EOF and refusal of malformed, truncated, duplicated and unclosed
+acknowledgments. Test valid-immediate, missing, malformed, duplicate and late
+releases and ordinary-channel cancellation. Hold the worktree helper alive
+independently of the lifecycle helper, including a premature exact
+`RELEASED`. Prove no grant, listener, bearer or attach appears. Trace the
+helper exits in order and check the ordinary bare acknowledgment separately.
+Only an exact transition and all
+three verified exits may activate. Preserve the held receipt on refused cases.
 
 Use the inherited 30-second turn deadline, 4 KiB slice and journal-record bounds,
 and one-second journal deadline. Isolate file-only helpers from writer descriptors
@@ -166,7 +212,8 @@ retain a hold, including across restart.
   controls before collecting two qualifying captures. Obtain security and
   general review of those raw observations, redacted canonical envelopes and
   this public-launch walkthrough before runtime coding. After implementation,
-  obtain both reviews on the exact runtime diff and acceptance evidence.
+  refresh the date-bound evidence and obtain both reviews on the exact
+  runtime diff and acceptance evidence.
 - The [#151 final-source gate](../../../prd_i4f.md#offline-stock-tool-proof)
   still requires repeating the sealed Full tool proof after this public text
   implementation lands and requalifying the #121 handoff on that exact source.

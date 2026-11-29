@@ -141,12 +141,21 @@ and verified generation teardown.
 OpenCode 2.3.0 includes the calendar date in its first-user instructions.
 Name one ISO UTC date in the reviewed split manifest before either canonical
 capture. Qualify two fresh captures on that same date using the real guest
-clock. Verify its UTC date at preflight, at the prompt barrier, and before
-publishing the report. A day change, time discontinuity, or unreadable
-clock invalidates the run. Keep the complete decoded instruction bytes and
-their digest for that named day, including the literal date line, line
-position and separators. Exact public text checks use that day-specific
-template. Other UTC dates require new evidence.
+clock. Verify the date at preflight, at the prompt barrier and before
+publishing the report. A day change, time discontinuity or unreadable clock
+invalidates the run. Keep the complete decoded instruction bytes and their
+digest for the named day, including the literal date line, line position and
+separators.
+
+For final public-launch acceptance, freeze the later runtime candidate and
+refresh both captures on the intended acceptance day. Review the refreshed
+templates and capture evidence, then freeze their digests and the day in
+the acceptance manifest bound to that runtime candidate. Run the candidate
+on that same UTC day. If capture, review and execution cannot finish within
+the date window, refresh on the later intended day with a new reviewed
+manifest. Earlier design captures and the #148 tool fixture do not qualify
+this runtime candidate. A separately reviewed reusable date rule is an
+alternative to this day-specific procedure.
 
 A reusable date slot would require a separate reviewed change and real
 same-build captures on different UTC dates including a single-digit day.
