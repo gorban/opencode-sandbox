@@ -57,8 +57,10 @@ target. Apply the same contract separately to Mini after its stock Commands atta
    [I4c native placement](../../../prd_i4c.md#native-cli-launch-placement)
 5. Qualify exact routes and placements first with fake peers, then through separately authorized
    orchestrator and public canaries in I4f order. Keep the fixed attended `ok` proof on a separate
-   one-use authorization. Ordinary admission requires current qualification and protected
-   standing approval. A canary grant cannot become standing approval.
+   one-use authorization. After cohort cutover, any fixed proof that is still needed must use
+   the [qualified one-use service operation](WRITER_GATE1.md#separate-principals-and-cohort-migration).
+   Ordinary admission requires current qualification and protected standing approval. A canary
+   grant cannot become standing approval.
 
 Estimates cover design and synthetic implementation after prerequisites. Live qualification and
 external review are additional.
@@ -203,7 +205,8 @@ native handoff or worker delivery bytes.
 
 Production writer composition is a separate Gate 1 prerequisite to any wiring or live
 activation. Synthetic feasibility proceeds with its isolated stores once this walkthrough
-clears review. A separate walkthrough must identify concrete participant paths for trusted
+clears review. Review the separate [production writer walkthrough](WRITER_GATE1.md), which
+maps concrete participant paths for trusted
 config publication, policy approval and revocation, account and credential observations,
 lease mutation, canonical shared exposure admission and recovery, and all dispatchers that
 can affect the same authority or scope. Include existing competitor writers, authenticated
@@ -303,7 +306,7 @@ An unproved path closes eligibility for the affected placement.
 | Foreground boundaries | Forge an eligible proposal and terminal output while an old stream is active. Assert zero retirement, grant creation or dispatch from that proposal. Race competing proposals with composer entry, pinned display and submit. Exercise queued Enter and paste across mode changes, terminal replies, C0/C1 controls, Unicode separators, every `Bidi_Control` code point including `U+061C` and `U+200E`–`U+200F`, a multibyte size boundary, malformed UTF-8, cancel/EOF and revoked or unavailable target. Verify valid paste plus separate Enter and same-target new conversation. Test two same-job streams with identical approved request and a changed-text competitor. Measure at most one approved upstream request, delivery only to the winning original descriptor, and honest-stock attribution separately. |
 | Dispatch and recovery | Reject cross-job or copied bindings, stale epoch, history, alternate model, modified first body, tool declarations and continuation. Independently inspect native hidden output with wrong text, context, replay, alternate endpoint, extra attempt and missing usage even with broad approval. Test revoked and stale observations in both orders against partial physical writes, would-block and native handoff and worker delivery. Count physical submissions independently, including prefixes and final slice. Inject interruptions before/during and after CREATED, withheld release, failed replacement, owner death, journal writer or PID uncertainty, and revocation during durable readback. Require zero grant while lifecycle is guarded, zero bytes after committed retirement, verified cleanup or recoverable holds, and no replay. Fixed proofs separately reject text substitution and a second send. |
 | Exact sealed guest | In a rootless Podman, SELinux-enforcing guest use one ordinary foreground command. Run GPT → Gemini → GPT and reverse with distinct input and empty conversations. Repeat same-target and cancel transitions. Run both Full and Mini on their qualified builds. Independent fake peers verify complete wire bodies, unique replies, terminal usage and zero sibling inference, fallback and native or worker tool calls. Compare with redacted broker receipts and honest stock session exports. Test the deployed topology and sentinels above, including Chromium and project settings. Leave a GPT worker, relay or delegated writer unverifiable after retirement and try a Gemini replacement. Require zero Gemini placement, activation or sends until custody recovery. As a positive control, verify retired GPT custody with a durable GPT-only exposure hold, then allow an independently verified disjoint Gemini target. Cover a shared or uncertain scope denial. Verify owner and resource cleanup. |
-| Separately authorized live | Require the separate production writer Gate 1 and qualify each fixed provider and placement under its existing opt-in proof procedure before ordinary runs. With current standing approval, use disposable workspaces and distinct non-sensitive short text. Record exact route, reply in stock UI, request and terminal attribution, authoritative usage, tool counts, zero sibling or fallback requests, topology and verified teardown. Never retain submitted text or credentials in review artifacts. |
+| Separately authorized live | Require the separate production writer Gate 1 and qualify each fixed provider and placement under the separately authorized opt-in proof for the deployed cohort before ordinary runs. With current standing approval, use disposable workspaces and distinct non-sensitive short text. Record exact route, reply in stock UI, request and terminal attribution, authoritative usage, tool counts, zero sibling or fallback requests, topology and verified teardown. Never retain submitted text or credentials in review artifacts. |
 
 Gate 2 records exact source, stock and native build identities, redacted guest evidence and both
 reviews. Run changed-script syntax and diff checks, real-Podman `tests/security.sh` and
