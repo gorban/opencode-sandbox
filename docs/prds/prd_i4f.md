@@ -231,6 +231,13 @@ routing, exposure or revocation goes through both reviews before use by another 
   live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
   record each placement, source revision, route attribution, isolation and verified cleanup.
 
+## Named Claude picker qualification
+
+- [ ] Review the [Full picker walkthrough for two named Claude instances](spikes/i4f/claude-picker/NAMED_GATE1.md)
+  before implementing its isolated fixture. Require exact scoped row counts, independent refusal
+  cases and preserved worker credential isolation. Keep named-set admission and live provider
+  qualification open.
+
 ## Same-worker provider switching
 
 - [ ] Review the [stock Full and Mini switching spike](spikes/i4f/stock-switch/README.md).

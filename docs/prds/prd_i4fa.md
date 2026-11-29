@@ -123,6 +123,9 @@ configuration and policy. One provider can reach this milestone while the others
   - [*] **Codex · fake-pair stock measurement** — review the
     [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
     before writing the probe. Keep public wiring, live provider qualification, and Human review open.
+  - [ ] Review the [ordinary named-profile discovery projection](spikes/i4f/ordinary-dual-provider/COMMON_DISCOVERY_GATE1.md)
+    before implementing the offline shared catalog seam. Stock measurement and public launch
+    custody remain separate prerequisites to wiring.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
