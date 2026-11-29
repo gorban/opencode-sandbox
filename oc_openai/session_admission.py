@@ -20,7 +20,7 @@ from oc_providers.catalog import (
     revalidate_interactive_launch,
     snapshot_launch_selections,
 )
-from oc_providers.config import load_provider_config_with_digest
+from oc_providers.config import load_managed_provider_config_with_digest
 from oc_providers.prepared_route import PreparedRouteGrant
 
 from .cli import StreamTerminal
@@ -412,7 +412,7 @@ def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal, *
 
 
 def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
-    config, digest = load_provider_config_with_digest()
+    config, digest = load_managed_provider_config_with_digest()
     adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
     selection = snapshot_launch_selections(intent["provider_filter"], adapters)
     workspace = (
@@ -431,7 +431,7 @@ def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
 
 
 def _verify_admission_snapshot(intent, config, digest, adapters, selection):
-    if load_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
+    if load_managed_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
         intent["provider_filter"], adapters
     ) != selection:
         raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")

@@ -9,8 +9,9 @@ This is the proposed production writer design for the ordinary launch in
 Gate 1 security and general review, operator decisions and production feasibility are open.
 The runtime source references are pinned to the
 [audited main revision](https://github.com/gorban/opencode-sandbox/tree/6bbb3110897d0fe11cc8e5fb83fef3347c27884c)
-with #152 merged. Integration starts from reviewed main after #158 lands. Refresh the
-participant audit against that base before implementation.
+with #152 merged. Integration starts from the reviewed main containing #158 and the
+subsequent named-set admission changes. Refresh the participant audit against that
+base before implementation.
 
 Qualify Full first, then qualify the exact Mini build separately. Start with one configured
 subscription instance and one eligible model per provider. Preserve the frontend contract,
@@ -568,6 +569,10 @@ are gone and reading back exact state. Unknown lock identity, lost response, mis
 rollback gap remains closed. An interrupted claim or partial write is never replayed. Never infer
 quiescence from a PID number or elapsed timeout. Recovery verifies only exact owned resources and
 may settle exposure only against independently attributable usage or exact evidence of no send.
+In Gate 2, stall the durability helper while the caller still owns its critical section, then
+trigger emergency sticky-stop and egress denial from an independent actor. Both fences must take
+effect within their bounded deadline without waiting for the stalled helper or acquiring its
+blocked lock; the abandoned writer must remain unable to resume a physical write.
 
 ## Test matrix
 
