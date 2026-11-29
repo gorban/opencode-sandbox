@@ -53,10 +53,19 @@ The readiness-only check and production launch commands retain their existing sc
   The peer counted one prompt, replay was refused, and cleanup was verified. Offline controls
   observed zero prompts when revocation won before admission and zero answer bytes when
   the peer emitted early text or a callback.
+- [x] Qualify the finite, private fake ACP subprocess and request client
+  (`codex/google-acp-offline`, reviewed tree `6a6e25f8`). Sixteen focused cases include a
+  challenge-bound prompt, strict frame and deadline checks, a failed setup that never starts
+  the child, and verified namespace retirement. Real Podman security passed 460 checks.
+  The [Gate 1 design](https://github.com/gorban/opencode-sandbox/pull/134) and this fixture
+  provide no live profile, public provider route, or subscription inference authority.
 - [ ] Qualify the pinned `agy` binary, rootless private provider home and keyring, bounded ACP
   channel, and separately scoped enrollment and execution egress. Verify the provider cannot
   access ordinary workstation credentials. Verify that the worker and relay get only the approved
   broker route and cannot read or invoke private provider resources.
+- [x] Record the [offline native CLI artifact verifier walkthrough](spikes/i4c/native-cli-pin/WALKTHROUGH.md)
+  and the measured public 1.5.20 release receipt. This is a plan for a synthetic verifier;
+  the native admission and live route remain unqualified (`codex/google-native-cli-pin`).
 - [ ] Before rootless enrollment, use the actual rootless launcher to reopen a synthetic keyring
   item after both bus and daemon restart, reach signed-out ACP with pinned `agy`, and check worker
   and relay denial with known-present workstation fixtures. Qualify same-UID devbox denial and
@@ -71,6 +80,29 @@ The readiness-only check and production launch commands retain their existing sc
   request authentication. Keep identity, plan tier and billing unknown where unsupported.
 - [ ] Record sign-in and reuse evidence. Review the exact route, host tool boundary, provider
   scope and first live prompt separately before enabling Antigravity in a managed worker.
+
+## First native holder with synthetic credentials
+
+The [Gate 1 native holder walkthrough](spikes/i4c/native-holder/WALKTHROUGH.md) extends the
+offline ACP child with one pinned `agy acp` process and isolated fake upstream. I4c owns this
+provider-local proof. I4f/I4fa retain real-account readiness and inference authorization,
+prepared public admission, and picker rollout.
+
+- [x] Clear general and security Gate 1 review of the private synthetic holder and its exact
+      qualification boundaries before implementation. The reviewed walkthrough is SHA-256
+      `2d37db8e5661c3bd843e7f716304400eccbc529a952cdd7355b9c98ecc453874`.
+- [x] Test the private offline owner, evidence, and result-slot reference without a native
+      provider process (candidate tree `fe1fd70514ac99d9ad2ce618edb00a589294eb9a`). The
+      one-use and stop regressions passed 26 focused tests, 67 existing I4c tests, and 460
+      real-Podman security checks. Native custody and text qualification remain open below.
+- [ ] Pin the real CLI, prove the private profile/keyring lineage and synthetic credential
+      presentation. Verify holder-generation isolation and worker/relay denial with readable
+      job-data controls under a continuously enforced guest attachment policy.
+- [ ] Show a causally bound native ACP turn through the bounded fake upstream. Require the
+      complete fresh response challenge in the first text event, loss-free terminal tool
+      accounting, one owner-written inference attempt, verified retirement and a one-use
+      host result slot that honors stop through final release. Record the negative controls,
+      exact candidate and evidence reviewed at Gate 2.
 
 [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp/#authentication)
 

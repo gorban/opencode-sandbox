@@ -471,6 +471,40 @@ def _report_excluded(excluded: Sequence[ExcludedInstance], terminal: LaunchTermi
         )
 
 
+def _require_compatible_route_authority(
+    admitted: Sequence[InstancePreflight], initial_item: InstancePreflight,
+    adapters: Mapping[str, ProviderSessionAdapter], *, single_turn: bool,
+) -> None:
+    routes = (initial_item,) if single_turn else admitted
+    if any(
+        (getattr(adapters[item.spec.kind], "requires_prepared_grant", False) is True) != single_turn
+        for item in routes
+    ):
+        raise LaunchRefusedError(
+            "prepared_slot_authority_mismatch",
+            "The selected provider is unavailable under the current launch authority.",
+        )
+
+
+def _report_admitted_models(
+    admitted: Sequence[InstancePreflight], initial_provider_id: str, initial_model: str,
+    terminal: LaunchTerminal, *, single_turn: bool,
+) -> None:
+    display_labels = compute_display_labels(admitted)
+    for item in admitted:
+        preview = _format_model_preview(item.models)
+        dlabel = display_labels[item.spec.scoped_id]
+        availability = ""
+        if single_turn:
+            availability = " | host-only discovery"
+            if item.spec.scoped_id == initial_provider_id:
+                availability = f" | only {initial_model} available in the worker"
+        terminal.write(
+            f"Provider {dlabel} [{item.spec.scoped_id}]: "
+            f"auth={item.spec.auth_mode}, policy={item.route_policy} (models: {preview}){availability}"
+        )
+
+
 def plan_interactive_launch(
     *,
     instance_name: str,
@@ -482,6 +516,7 @@ def plan_interactive_launch(
     terminal: LaunchTerminal,
     workspace_description: str | None = None,
     preflight=None,
+    single_turn: bool = False,
 ) -> ResolvedLaunchPlan:
     """Resolve candidates, disclose exclusions/holds/models, and confirm an interactive launch."""
     ui_mode, ui_source = resolve_ui_mode(cli_ui_mode, config)
@@ -508,15 +543,8 @@ def plan_interactive_launch(
     initial_item = _choose_initial_instance(admitted, config, adapters, terminal, narrowed=narrowed)
     initial_model = _select_model_for_instance(initial_item, config)
     initial_provider_id = initial_item.spec.scoped_id
-
-    display_labels = compute_display_labels(admitted)
-    for item in admitted:
-        preview = _format_model_preview(item.models)
-        dlabel = display_labels[item.spec.scoped_id]
-        terminal.write(
-            f"Provider {dlabel} [{item.spec.scoped_id}]: "
-            f"auth={item.spec.auth_mode}, policy={item.route_policy} (models: {preview})"
-        )
+    _require_compatible_route_authority(admitted, initial_item, adapters, single_turn=single_turn)
+    _report_admitted_models(admitted, initial_provider_id, initial_model, terminal, single_turn=single_turn)
     ui_label = "OpenCode Mini" if ui_mode == "mini" else "OpenCode"
     workspace = workspace_description if workspace_description is not None else f"/sandbox/{cwd}"
     terminal.write(
@@ -529,10 +557,14 @@ def plan_interactive_launch(
         if admitted_kinds == ["openai"]
         else "Disconnect the provider on the workstation or exit OpenCode."
     )
+    approval_scope = (
+        "Approval covers one text-only turn at the initial active model. "
+        "Exit OpenCode and start a fresh launch to choose another model."
+        if single_turn else "One approval covers multiple interactive turns and subagents in this session."
+    )
     terminal.write(
         "No API-key fallback will be forwarded. Provider tokens stay on the workstation behind "
-        "isolated per-instance relays. One approval covers multiple interactive turns and subagents "
-        f"in this session. {disconnect_hint}"
+        f"isolated per-instance relays. {approval_scope} {disconnect_hint}"
     )
     prompt = f"Start interactive {ui_label} session for instance '{instance_name}'?"
     if not terminal.confirm(prompt):

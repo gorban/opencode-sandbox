@@ -3,7 +3,7 @@
 
 Copies the complete reviewed first-party manifest (including conftest.py, test_openai_shell_e2e.py,
 openai_shell_driver.py, run_openai_shell_live.py, oc-sandbox, oc-openai-session.py, oc-setup-lock.py,
-oc_providers/**, and oc_openai/**) via O_NOFOLLOW into an owner-only staging directory, locks files
+oc-launch-recovery.py, oc_providers/**, and oc_openai/**) via O_NOFOLLOW into an owner-only staging directory, locks files
 to 0o400/0o500 (read-only snapshot), verifies the exact SHA-256 manifest digest and its own running
 bytes, runs pytest from inside that read-only snapshot forwarding SIGINT, and cleans up in finally.
 """
@@ -33,6 +33,7 @@ _ROOT_MANIFEST_FILES: tuple[str, ...] = (
     "oc-sandbox",
     "oc-openai-session.py",
     "oc-setup-lock.py",
+    "oc-launch-recovery.py",
     "tests/e2e/live/conftest.py",
     _SELF_RELPATH,
     "tests/e2e/live/openai_shell_driver.py",

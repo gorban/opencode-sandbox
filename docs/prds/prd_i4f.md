@@ -16,6 +16,8 @@ tools inside its sandbox.
 - [ ] **Codex** — [Antigravity](prd_i4c.md) rootless sign-in and first text. Qualify native
   Claude Code sign-in and pursue the exact [Claude subscription authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
   in parallel. A Claude API-key route has separate policy and billing.
+  See the [Claude live-route Gate 1 walkthrough](spikes/i4f/claude-live-route/GATE1_WALKTHROUGH.md)
+  for the proposed workstation holder, staged acceptance, and launch gates.
 - [ ] **Codex with AGY** — model discovery, selection and broker handoff on one shared integration
   branch when both lanes need the same change. Keep AGY's initial ChatGPT PR independent. Start
   follow-ups from the reviewed merged base or stack them explicitly on their prerequisites.
@@ -23,6 +25,8 @@ tools inside its sandbox.
 ## Common interface
 
 See the [parallel lane walkthrough](prd_i4fa.md) for the common interface and review gates.
+The [Google subscription text walkthrough](spikes/i4f/google-live-route/WALKTHROUGH.md)
+tracks Gate 1 for the native holder and first prepared text turn.
 
 Reuse I4d's provider instance and connection state across CLI, orchestrator and sandbox launch.
 Host-only discovery associates each model with the exact enabled instance, qualified placement,
@@ -60,6 +64,27 @@ routing, exposure or revocation goes through both reviews before use by another 
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
 
+## Offline Google delivery core
+
+- [x] Qualify a provider-private synthetic local text delivery path with the exact original
+  worker TCP socket, durable receipt readback, bounded physical writes, and sticky stop/revoke
+  checks (`codex/gemini-local-delivery`). The old broker-to-relay path could record delivery while
+  the worker received zero bytes. The strict path now tests a failed first physical worker write;
+  a separate legacy-frame check confirms the strict broker rejects that frame before inference. The
+  focused tests, real-Podman security suite, and isolated enforcing guest passed. This core is
+  not registered for production admission. The shared prepared route, live holder, account,
+  egress, and native tool gates above remain open.
+
+## Offline Claude holder boundary
+
+- [x] Qualify the synthetic native text holder without a provider login or public adapter
+  (`codex/claude-native-holder`, reviewed core tree `bbf01c30`). The
+  [implementation evidence](spikes/i4f/claude-native-text/IMPLEMENTATION.md) records one-use
+  dispatch, keyring and descendant denial, cancellation, nonzero-exit refusal, eight enforcing
+  guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
+  crash-collector containment, public routing, worker tool calls, and final human review remain
+  open.
+
 ## Offline stock tool proof
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
@@ -82,6 +107,50 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Repeat the sealed proof at the final source revision after the #99 prerequisites clear.
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
+
+## Offline Google picker acceptance
+
+- [x] Exercise bare `oc-sandbox` and `oc-sandbox --mini` with a sealed synthetic OpenAI and Google
+  catalog and `google/personal` preselected. Both isolated real-Podman runs verified six picker rows,
+  exact search and current-model attribution, one synthetic peer reply, and disposable-engine
+  cleanup. The runs used prerequisite #120 at `7fcf4f03d095dad939da418867c99c82777181d4`.
+  See the [guest evidence](spikes/i4f/google-picker/WALKTHROUGH.md#isolated-guest-results)
+  for the exact tested archives and receipts.
+- [x] Requalify the sealed Full and Mini `google/personal` cases and run the real Podman security
+  suite on `codex/gemini-picker-qualification-main`, starting from merged main at
+  `edc6be84390c475ee8ed5b40c80d494f4e153068`. Both guest cases passed and both disposable engines
+  were emptied after evidence capture. The security suite passed 460 checks with zero failures.
+  See the [merged-main archive and guest receipts](spikes/i4f/google-picker/WALKTHROUGH.md#merged-main-picker-qualification).
+- [x] Repeat the two sealed `google/personal` cases with the broker terminal-delivery receipt and
+  successful stock session export checks (`codex/gemini-picker-qualification-main`). Full and
+  Mini passed on fresh SELinux Enforcing, rootless Podman accounts. Both completed a single
+  synthetic text turn. The guest retained matching peer and broker receipts and verified empty
+  disposable stores. The unadapted source passed all 460 real security checks.
+  See the [terminal-delivery evidence](spikes/i4f/google-picker/WALKTHROUGH.md#sealed-terminal-delivery-qualification).
+- [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
+  preselected in each frontend. Picker-driven authorization, named subscription inference and
+  worker tools retain separate gates.
+- [ ] Resolve the stock Mini model menu shortcut before final human acceptance. The default
+  Ctrl-P, Ctrl-Q detach sequence on `podman start -ai` can hold Mini's Ctrl-P menu input.
+  Choose a deliberate attach-key change or document an alternative for ordinary users. The
+  synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
+
+## Same-launch provider switching
+
+- [ ] Review the [stock Full and Mini switching spike](spikes/i4f/stock-switch/README.md).
+  Both frontends refreshed an already-open picker after atomic replacement in a read-only
+  directory projection. The single-file control stayed on the old config. Stock restart
+  preserved the exact scratch conversation and workspace marker. Both paths forwarded earlier
+  synthetic text to the next provider.
+- [ ] Keep Phase 1 route changes on launch retirement and fresh workstation confirmation.
+  A later same-launch provider change requires a fresh conversation and the
+  [reviewed projection and first-send contract](spikes/i4f/stock-switch/WALKTHROUGH.md).
+  Require per-launch mount custody under the shared MCS level, durable prior-turn settlement,
+  independently authenticated worker and incarnation, workstation-owned empty history and a
+  canonical first wire payload bound to the target and epoch before upstream send. Qualify this
+  under the managed Full and Mini launch with zero-send controls on copied locators. Keep
+  same-conversation A → B → A closed until a separate target-specific history exposure
+  policy and broker enforcement clear review.
 
 ## Opt-in live e2e pytest milestones
 
@@ -119,6 +188,16 @@ calls, and verified container/scratch cleanup.
     fixture pins the workspace, passes one request to the inert child, verifies exact
     retirement, and protects uncertain workspace bindings for the controller lifetime.
     See `codex/claude-bounded-text-fixture`.
+  - [x] Exercise the provider-private Claude text adapter with the inert child on
+    `codex/claude-text-adapter`. Two fresh fixture turns verify one bounded input write,
+    same-claim settlement, and a one-use host delivery that can be cancelled. The named
+    reviewer cleared Gate 1 security and general review on the
+    [walkthrough](spikes/i4f/claude-text-adapter/WALKTHROUGH.md) at SHA-256
+    `3ec9eed64ab789f6cc97c41132d665d0f6b558f21b0ef3b90b3005218134d78a`.
+    Gate 2 findings added checks that a parsed request stays on its original grant,
+    the issuance-time deadline governs dispatch and delivery, issuer cancellation is
+    visible to the forked holder before it writes, and uncertain settlement stays spent.
+    Gate 2 re-review remains open.
   - [x] Record the [offline fake-upstream admission walkthrough](spikes/i4f/claude-live-route/OFFLINE_UPSTREAM_WALKTHROUGH.md)
     with one-use request, fenced peer acceptance and private settlement controls
     (`codex/claude-offline-route-fixture`). Implementation and live qualification remain open.

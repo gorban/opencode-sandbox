@@ -1,0 +1,739 @@
+"""Exercise the private Claude adapter with real pipes and the pinned #112 child."""
+
+import ast
+from dataclasses import replace
+from hashlib import sha256
+import json
+import mmap
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import tempfile
+from threading import Event, Thread
+import time
+import unittest
+from unittest.mock import patch
+
+from e2e import claude_named_text_launcher as launcher
+from e2e.claude_named_text_launcher import FixtureTurn
+from oc_claude import text_turn
+from oc_claude.session_adapter import ClaudeTextAdapter
+from oc_claude.text_protocol import NativeText, TextWireError
+from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused
+
+
+def checkpoint():
+    return None
+
+
+class PrivateClaudeTextTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory(prefix="oc-claude-turn-")
+        self.addCleanup(private.cleanup)
+        self.root = Path(private.name)
+        self.route = ClaudeTextAdapter("personal", "claude-fixture")
+
+    def issue(self, *, route=None, deadline=None):
+        route = self.route if route is None else route
+        return route.issue_grant(
+            self.root, credential_generation="generation-1", selection_epoch="epoch-1", exposure_digest="0" * 64,
+            deadline=time.monotonic() + 10 if deadline is None else deadline,
+            request_target=StockRequestTarget(
+                port=8401, token="fixture-only-token", instructions_digest=sha256(b"fixture instructions").hexdigest(),
+                output_limit=1024,
+            ),
+        )
+
+    def grant(self):
+        grant = self.issue()
+        self.addCleanup(grant.close)
+        return grant
+
+    def record(self, grant, name):
+        return self.root / grant.incarnation / name
+
+    def run_child(self, grant, prompt="Summarize this sentence", **kwargs):
+        request = self.route.lower_request(self.stock_request(prompt), grant=grant)
+        return FixtureTurn(grant.workspace, _grant=grant, **kwargs).run(request)
+
+    def open_stdin_child(self, workspace):
+        # The direct child gives the test a readable positive control and a real pinned stdin.
+        child = subprocess.Popen(
+            ["/usr/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, env={"PATH": "/usr/bin:/bin"}, cwd=workspace,
+        )
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.wait, 3)
+        self.addCleanup(child.terminate)
+        pidfd = os.pidfd_open(child.pid)
+        self.addCleanup(os.close, pidfd)
+        return child, pidfd
+
+    def pipe_send(self, grant, child, pidfd, packet=b"one physical prompt\n", *, binding=None,
+                  prepare=checkpoint):
+        return grant._write_claimed_packet(
+            binding=grant.binding if binding is None else binding, fd=child.stdin.fileno(), pid=child.pid,
+            pidfd=pidfd, packet=packet, verify=checkpoint, checkpoint=prepare,
+        )
+
+    def commit(self, grant, prepare=checkpoint):
+        grant.commit_delivery(prepare)
+
+    def test_exact_ordinary_replies_and_same_claim_settlement(self):
+        entry = self.route.provider_entry(port=8401, worker_token="fixture-only-token")
+        self.assertEqual(self.route.scoped_id, "claude--personal")
+        self.assertFalse(entry["models"]["claude-fixture"]["capabilities"]["tools"])
+        for message in ("Summarize this sentence", "Describe a notebook"):
+            with self.subTest(message=message), self.issue() as grant:
+                result = self.run_child(grant, message)
+                self.assertEqual(result.reply.text, f"fixture: {message}")
+                grant.settle(result.reply, result.retirement, checkpoint)
+                self.commit(grant, checkpoint)
+                answer = grant.receive()
+                self.assertIn(message.encode("ascii"), answer)
+                self.assertIsNone(grant.receive())
+                claim = self.record(grant, grant.claim_name).read_bytes()
+                receipt = json.loads(self.record(grant, grant.settlement_name).read_bytes())
+                self.assertEqual(receipt["claim_digest"], sha256(claim).hexdigest())
+                self.assertEqual(receipt["terminal_digest"], result.reply.terminal_digest)
+                self.assertEqual(receipt["reply_digest"], sha256(answer).hexdigest())
+                self.assertEqual(receipt["reply_bytes"], len(answer))
+                self.assertEqual(receipt["usage"]["source"], "synthetic")
+                self.assertEqual(receipt["retirement"]["pid"], result.retirement.write.child_pid)
+                with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+                    self.commit(grant, checkpoint)
+
+    @staticmethod
+    def stock_request(prompt, *, token="fixture-only-token", **extra):
+        body = {
+            "model": "claude-fixture",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+            "instructions": "fixture instructions", "max_output_tokens": 1024,
+            "include": ["reasoning.encrypted_content"], "prompt_cache_key": "ses_fixture",
+            "store": False, "stream": True, **extra,
+        }
+        payload = json.dumps(body).encode("utf-8")
+        return (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n\r\n"
+        ).encode("ascii") + payload
+
+    def test_invalid_route_and_tools_refused_before_holder(self):
+        grant = self.grant()
+        for raw in (
+            self.stock_request("hello", tools=[{}]),
+            self.stock_request("hello", model="different-model"),
+            self.stock_request("hello", token="sibling-token"),
+        ):
+            with self.subTest(raw=raw), self.assertRaises((TextWireError, ValueError)):
+                self.route.lower_request(raw, grant=grant)
+
+    def test_authenticated_request_stays_on_original_route_and_grant(self):
+        raw = self.stock_request("Describe a notebook")
+        original = self.grant()
+        request = self.route.lower_request(raw, grant=original)
+        with self.assertRaisesRegex(TurnRefused, "grant_request_already_bound"):
+            self.route.lower_request(raw, grant=original)
+        forged = replace(request, text="A different request")
+        original_turn = FixtureTurn(original.workspace, _grant=original)
+        with self.assertRaisesRegex(TurnRefused, "grant_request_mismatch"):
+            original_turn.run(forged)
+        self.assertFalse(self.record(original, original.claim_name).exists())
+        sibling = ClaudeTextAdapter("work", self.route.model)
+        for route in (sibling, self.route):
+            with self.subTest(route=route), self.issue(route=route) as other:
+                if route == sibling:
+                    with self.assertRaisesRegex(TurnRefused, "grant_binding_mismatch"):
+                        self.route.lower_request(raw, grant=other)
+                other_turn = FixtureTurn(other.workspace, _grant=other)
+                with self.assertRaisesRegex(TurnRefused, "grant_request_mismatch"):
+                    other_turn.run(request)
+                self.assertFalse(self.record(other, other.claim_name).exists())
+        result = FixtureTurn(original.workspace, _grant=original).run(request)
+        self.assertEqual(result.reply.text, "fixture: Describe a notebook")
+
+    def test_cancellation_after_retirement_closes_original_grant(self):
+        for settled in (False, True):
+            with self.subTest(settled=settled), self.issue() as grant:
+                result = self.run_child(grant)
+                if settled:
+                    grant.settle(result.reply, result.retirement, checkpoint)
+                grant.cancel_delivery()
+                self.assertTrue(grant.is_set())
+                with self.assertRaisesRegex(TurnRefused, "grant_issuer_retired"):
+                    grant.settle(result.reply, result.retirement, checkpoint)
+                with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+                    self.commit(grant)
+                self.assertIsNone(grant.receive())
+
+    def test_mismatched_authority_fails_before_claim(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        for field, wrong in (
+            ("route", "claude--other"), ("model", "wrong-model"), ("job", "wrong-job"), ("lease", "lease-2"),
+            ("credential_generation", "generation-2"), ("selection_epoch", "epoch-2"), ("exposure_digest", "a" * 64),
+        ):
+            with self.subTest(field=field):
+                bad = replace(grant.binding, **{field: wrong})
+                with self.assertRaisesRegex(TurnRefused, "grant_binding_mismatch"):
+                    self.pipe_send(grant, child, pidfd, binding=bad)
+        self.assertFalse(self.record(grant, grant.claim_name).exists())
+        self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"one physical prompt\n")
+
+    def test_same_grant_has_one_physical_write_across_processes(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        start_r, start_w = os.pipe()
+        actors = []
+        try:
+            for _ in range(2):
+                actor = os.fork()
+                if actor == 0:
+                    try:
+                        os.close(start_w)
+                        os.read(start_r, 1)
+                        self.pipe_send(grant, child, pidfd)
+                    except TurnRefused as error:
+                        os._exit(23 if str(error) in {"grant_busy", "grant_spent"} else 1)
+                    except BaseException:
+                        os._exit(2)
+                    os._exit(0)
+                actors.append(actor)
+            os.write(start_w, b"xx")
+        finally:
+            os.close(start_r)
+            os.close(start_w)
+            states = [os.waitstatus_to_exitcode(os.waitpid(actor, 0)[1]) for actor in actors]
+        self.assertEqual(sorted(states), [0, 23])
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"one physical prompt\n")
+        self.assertEqual(len(list(self.record(grant, "").glob("*.claim"))), 1)
+
+    def test_killed_writer_cannot_reopen_grant_with_no_claim_file(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        actor = os.fork()
+        if actor == 0:
+            try:
+                with patch.object(grant, "_publish", side_effect=lambda *_: os._exit(37)):
+                    self.pipe_send(grant, child, pidfd)
+            except BaseException:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(actor, 0)[1]), 37)
+        self.assertFalse(self.record(grant, grant.claim_name).exists())
+        with self.assertRaisesRegex(TurnRefused, "grant_spent"):
+            self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"")
+
+    def test_retired_owner_invalidates_old_fork_with_or_without_claim(self):
+        child, child_pidfd = self.open_stdin_child(self.root)
+        for mode in ("visible", "partial", "missing"):
+            with self.subTest(mode=mode):
+                status_r, status_w = os.pipe()
+                issuer = os.fork()
+                if issuer == 0:
+                    try:
+                        os.close(status_r)
+                        grant = self.issue()
+                        if mode == "visible":
+                            self.run_child(grant, "prior owner's fixture message")
+                        if mode == "partial":
+                            self.record(grant, grant.claim_name).write_bytes(b"{")
+                        if mode == "missing":
+                            self.record(grant, grant.lock_name).unlink()
+                            grant.workspace.rmdir()
+                            self.record(grant, "").rmdir()
+                        survivor = os.fork()
+                        if survivor != 0:
+                            os._exit(0)
+                        try:
+                            poll = select.poll()
+                            poll.register(grant.writer_descriptors()[2], select.POLLIN)
+                            if not poll.poll(3000):
+                                os._exit(2)
+                            self.pipe_send(grant, child, child_pidfd)
+                        except TurnRefused as error:
+                            os.write(status_w, str(error).encode("ascii"))
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(1)
+                os.close(status_w)
+                try:
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(issuer, 0)[1]), 0)
+                    self.assertTrue(select.select([status_r], [], [], 4)[0], "retirement audit timed out")
+                    self.assertEqual(os.read(status_r, 128), b"grant_issuer_retired")
+                finally:
+                    os.close(status_r)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"")
+
+    def test_fresh_grant_cannot_reissue_old_binding_or_use_its_child(self):
+        with self.issue() as old:
+            old_child, old_pidfd = self.open_stdin_child(old.workspace)
+            old_binding = old.binding
+            old_workspace = old.workspace
+            self.pipe_send(old, old_child, old_pidfd, b"previous owner's prompt\n")
+
+        with self.assertRaisesRegex(TypeError, "binding"):
+            self.route.issue_grant(self.root, binding=old_binding)
+
+        with self.issue() as fresh:
+            self.assertNotEqual(fresh.binding.job, old_binding.job)
+            self.assertNotEqual(fresh.binding.lease, old_binding.lease)
+            self.assertNotEqual(fresh.workspace, old_workspace)
+            with self.assertRaisesRegex(TurnRefused, "grant_binding_mismatch"):
+                self.pipe_send(fresh, old_child, old_pidfd, binding=old_binding)
+            with self.assertRaisesRegex(TurnRefused, "native_workspace_unverified"):
+                self.pipe_send(fresh, old_child, old_pidfd)
+            self.assertFalse(self.record(fresh, fresh.claim_name).exists())
+            child, pidfd = self.open_stdin_child(fresh.workspace)
+            self.pipe_send(fresh, child, pidfd, b"fresh job and child\n")
+            child.stdin.close()
+            self.assertEqual(child.stdout.read(), b"fresh job and child\n")
+        old_child.stdin.close()
+        self.assertEqual(old_child.stdout.read(), b"previous owner's prompt\n")
+
+    def test_cancellation_while_writer_paused_after_durable_claim(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        reached_r, reached_w = os.pipe()
+        resume_r, resume_w = os.pipe()
+        original = grant._publish
+        actor = os.fork()
+        if actor == 0:
+            def pause_after_publish(*args):
+                receipt = original(*args)
+                os.write(reached_w, b"x")
+                if not select.select([resume_r], [], [], 4)[0]:
+                    os._exit(2)
+                os.read(resume_r, 1)
+                return receipt
+            try:
+                with patch.object(grant, "_publish", side_effect=pause_after_publish):
+                    self.pipe_send(grant, child, pidfd)
+            except TurnRefused as error:
+                os._exit(0 if str(error) == "grant_issuer_retired" else 1)
+            except BaseException:
+                os._exit(2)
+            os._exit(3)
+        try:
+            self.assertTrue(select.select([reached_r], [], [], 4)[0], "claim checkpoint missing")
+            self.assertEqual(os.read(reached_r, 1), b"x")
+            grant.cancel_delivery()
+            os.write(resume_w, b"x")
+        finally:
+            for fd in (reached_r, reached_w, resume_r, resume_w):
+                os.close(fd)
+            result = os.waitstatus_to_exitcode(os.waitpid(actor, 0)[1])
+        self.assertEqual(result, 0)
+        self.assertTrue(self.record(grant, grant.claim_name).is_file())
+        with self.assertRaises(TurnRefused):
+            self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"")
+
+    def test_cancellation_on_final_claim_readback_refuses_physical_write(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        original = grant._read
+        claim_reads = 0
+
+        def read_and_cancel(name):
+            nonlocal claim_reads
+            record = original(name)
+            if name == grant.claim_name:
+                claim_reads += 1
+                if claim_reads == 2:
+                    grant.cancel_delivery()
+            return record
+
+        with patch.object(grant, "_read", side_effect=read_and_cancel):
+            with self.assertRaisesRegex(TurnRefused, "grant_issuer_retired"):
+                self.pipe_send(grant, child, pidfd)
+        self.assertEqual(claim_reads, 2)
+        self.assertTrue(self.record(grant, grant.claim_name).is_file())
+        with self.assertRaises(TurnRefused):
+            self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"")
+
+    def test_issuer_cancellation_reaches_holder_before_coordinator_polls(self):
+        for cancel in (False, True):
+            with (
+                self.subTest(cancel=cancel),
+                self.issue() as grant,
+                mmap.mmap(-1, 4, flags=mmap.MAP_SHARED) as state,
+            ):
+                claim_checked, resume_holder, dispatch_done, writes = range(len(state))
+                issuer_pid = os.getpid()
+                read_claim = grant._read
+                sample_authority = grant._sample_authority
+                read_owner = launcher._read_owner
+                emit = text_turn._WRITE
+                claim_reads = 0
+
+                def wait_for(index):
+                    deadline = time.monotonic() + 2
+                    while not state[index]:
+                        if time.monotonic() >= deadline:
+                            raise AssertionError(f"fixture checkpoint {index} timed out")
+                        time.sleep(0.001)
+
+                def pause_writer_after_readback(name):
+                    nonlocal claim_reads
+                    record = read_claim(name)
+                    if os.getpid() != issuer_pid and name == grant.claim_name:
+                        claim_reads += 1
+                        if claim_reads == 2:
+                            state[claim_checked] = 1
+                            wait_for(resume_holder)
+                    return record
+
+                def coordinate_without_polling(*args):
+                    wait_for(claim_checked)
+                    if cancel:
+                        grant.cancel_delivery()
+                    state[resume_holder] = 1
+                    # The holder must observe the grant directly before we can close the lifeline.
+                    wait_for(dispatch_done)
+                    return read_owner(*args)
+
+                def record_refusal(*args):
+                    try:
+                        return sample_authority(*args)
+                    except TurnRefused:
+                        if os.getpid() != issuer_pid and state[resume_holder]:
+                            state[dispatch_done] = 1
+                        raise
+
+                def record_write(fd, packet, size):
+                    count = emit(fd, packet, size)
+                    if os.getpid() != issuer_pid:
+                        state[writes] += int(count == size)
+                        state[dispatch_done] = 1
+                    return count
+
+                with (
+                    patch.object(grant, "_read", side_effect=pause_writer_after_readback),
+                    patch.object(grant, "_sample_authority", side_effect=record_refusal),
+                    patch.object(launcher, "_read_owner", side_effect=coordinate_without_polling),
+                    patch.object(text_turn, "_WRITE", side_effect=record_write),
+                ):
+                    if cancel:
+                        with self.assertRaises((TurnRefused, launcher.FixtureLaunchError)):
+                            self.run_child(grant)
+                    else:
+                        result = self.run_child(grant)
+                        self.assertEqual(result.reply.text, "fixture: Summarize this sentence")
+
+                self.assertEqual(state[:3], b"\x01\x01\x01")
+                self.assertEqual(state[writes], int(not cancel))
+                self.assertTrue(self.record(grant, grant.claim_name).is_file())
+                self.assertIsNone(grant.receive())
+
+    def test_authority_loss_during_final_endpoint_check_refuses_write(self):
+        for reason in ("expired", "cancelled"):
+            lost = Event()
+            deadline = time.monotonic() + 10
+            with self.subTest(reason=reason), self.issue(deadline=deadline) as grant:
+                child, pidfd = self.open_stdin_child(grant.workspace)
+                original = grant._pipe_identity
+                checks = 0
+
+                def clock():
+                    return deadline + 1 if reason == "expired" and lost.is_set() else deadline - 1
+
+                def final_endpoint(*args):
+                    nonlocal checks
+                    endpoint = original(*args)
+                    checks += 1
+                    if checks == 2:
+                        lost.set()
+                        if reason == "cancelled":
+                            grant.cancel_delivery()
+                    return endpoint
+
+                refusal = "grant_issuer_retired" if reason == "cancelled" else "grant_authority_expired"
+                with (
+                    patch.object(text_turn.time, "monotonic", side_effect=clock),
+                    patch.object(grant, "_pipe_identity", side_effect=final_endpoint),
+                    self.assertRaisesRegex(TurnRefused, refusal),
+                ):
+                    self.pipe_send(grant, child, pidfd)
+                self.assertEqual(checks, 2)
+                self.assertTrue(self.record(grant, grant.claim_name).exists())
+                with self.assertRaisesRegex(TurnRefused, "grant_spent|grant_issuer_retired"):
+                    self.pipe_send(grant, child, pidfd)
+                child.stdin.close()
+                self.assertEqual(child.stdout.read(), b"")
+
+    def test_claim_removed_by_last_preparatory_callback_refuses_write(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        claim = self.record(grant, grant.claim_name)
+        checks = 0
+
+        def prepare():
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                claim.unlink()
+
+        with self.assertRaisesRegex(TurnRefused, "grant_evidence_unverified"):
+            self.pipe_send(grant, child, pidfd, prepare=prepare)
+        self.assertEqual(checks, 2)
+        self.assertFalse(claim.exists())
+        with self.assertRaisesRegex(TurnRefused, "grant_spent"):
+            self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"")
+
+    def test_claim_sync_errors_and_readback_substitution_write_nothing(self):
+        original = os.fsync
+        for fault in ("file", "directory", "replaced"):
+            with self.subTest(fault=fault), self.issue() as grant:
+                child, pidfd = self.open_stdin_child(grant.workspace)
+                claim = self.record(grant, grant.claim_name)
+                def sync(fd):
+                    target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    if fault == "file" and target == claim or fault == "directory" and target == claim.parent:
+                        raise OSError("synthetic fsync fault")
+                    if fault == "replaced" and target == claim.parent:
+                        claim.rename(claim.with_suffix(".held"))
+                        claim.write_bytes(b"substituted")
+                        claim.chmod(0o600)
+                    original(fd)
+                with patch.object(text_turn.os, "fsync", side_effect=sync):
+                    with self.assertRaises(TurnRefused):
+                        self.pipe_send(grant, child, pidfd)
+                with self.assertRaisesRegex(TurnRefused, "grant_spent"):
+                    self.pipe_send(grant, child, pidfd)
+                child.stdin.close()
+                self.assertEqual(child.stdout.read(), b"")
+
+    def test_no_retry_after_failed_physical_write(self):
+        for status in (-1, 1):
+            with self.subTest(status=status), self.issue() as grant:
+                child, pidfd = self.open_stdin_child(grant.workspace)
+                with patch.object(text_turn, "_WRITE", return_value=status) as write:
+                    with self.assertRaisesRegex(TurnRefused, "native_write_uncertain"):
+                        self.pipe_send(grant, child, pidfd)
+                    with self.assertRaisesRegex(TurnRefused, "grant_spent"):
+                        self.pipe_send(grant, child, pidfd)
+                self.assertEqual(write.call_count, 1)
+
+    def test_live_child_is_not_retirement_evidence(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        written = self.pipe_send(grant, child, pidfd)
+        result = NativeText("fake", 1, 1, "b" * 64)
+        with self.assertRaisesRegex(TurnRefused, "native_retirement_unverified"):
+            grant.confirm_retirement(written, pidfd, result, check_reaped=lambda: True)
+        with self.assertRaisesRegex(TurnRefused, "native_retirement_unverified"):
+            grant.settle(result, RetirementWitness(written), checkpoint)
+        self.assertIsNone(grant.receive())
+
+    def test_retirement_cannot_replace_the_first_reply_commitment(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        written = self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.wait(3), 0)
+        first = NativeText("first verified reply", 1, 1, "c" * 64)
+        second = NativeText("different reply", 1, 1, "d" * 64)
+        retired = grant.confirm_retirement(written, pidfd, first, check_reaped=lambda: child.returncode == 0)
+        with self.assertRaisesRegex(TurnRefused, "native_retirement_unverified"):
+            grant.confirm_retirement(written, pidfd, second, check_reaped=lambda: child.returncode == 0)
+        grant.settle(first, retired, checkpoint)
+        self.commit(grant, checkpoint)
+        self.assertIn(b"first verified reply", grant.receive())
+
+    def test_wrong_reply_and_retirement_refuse_same_claim_settlement(self):
+        grant = self.grant()
+        result = self.run_child(grant)
+        with self.assertRaisesRegex(TurnRefused, "grant_reply_mismatch"):
+            grant.settle(replace(result.reply, terminal_digest="0" * 64), result.retirement, checkpoint)
+        bad = RetirementWitness(replace(result.retirement.write, child_pid=0))
+        with self.assertRaisesRegex(TurnRefused, "grant_claim_mismatch"):
+            grant.settle(result.reply, bad, checkpoint)
+        self.assertIsNone(grant.receive())
+
+    def test_settlement_sync_or_replacement_prevents_delivery(self):
+        original = os.fsync
+        for fault in ("file", "directory", "replaced", "missing"):
+            with self.subTest(fault=fault), self.issue() as grant:
+                result = self.run_child(grant)
+                settlement = self.record(grant, grant.settlement_name)
+                def sync(fd):
+                    target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    if fault == "file" and target == settlement or fault == "directory" and target == settlement.parent:
+                        raise OSError("synthetic fsync fault")
+                    if fault == "replaced" and target == settlement.parent:
+                        data = settlement.read_bytes()
+                        settlement.rename(settlement.with_suffix(".held"))
+                        settlement.write_bytes(data)
+                        settlement.chmod(0o600)
+                    if fault == "missing" and target == settlement.parent:
+                        settlement.unlink()
+                    original(fd)
+                with patch.object(text_turn.os, "fsync", side_effect=sync):
+                    with self.assertRaises(TurnRefused):
+                        grant.settle(result.reply, result.retirement, checkpoint)
+                with self.assertRaisesRegex(TurnRefused, "grant_settlement_spent"):
+                    grant.settle(result.reply, result.retirement, checkpoint)
+                with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+                    self.commit(grant, checkpoint)
+                self.assertIsNone(grant.receive())
+
+    def test_replaced_settled_record_prevents_handoff_even_with_identical_bytes(self):
+        grant = self.grant()
+        result = self.run_child(grant)
+        grant.settle(result.reply, result.retirement, checkpoint)
+        settlement = self.record(grant, grant.settlement_name)
+        former = settlement.with_suffix(".original")
+        settlement.rename(former)
+        settlement.write_bytes(former.read_bytes())
+        settlement.chmod(0o600)
+        with self.assertRaisesRegex(TurnRefused, "grant_record_unverified"):
+            self.commit(grant, checkpoint)
+        self.assertIsNone(grant.receive())
+
+    def test_replaced_settlement_after_final_checkpoint_refuses_handoff(self):
+        grant = self.grant()
+        result = self.run_child(grant)
+        grant.settle(result.reply, result.retirement, checkpoint)
+        settlement = self.record(grant, grant.settlement_name)
+
+        def replace_on_final_checkpoint():
+            former = settlement.with_suffix(".original")
+            settlement.rename(former)
+            settlement.write_bytes(former.read_bytes())
+            settlement.chmod(0o600)
+
+        with self.assertRaisesRegex(TurnRefused, "grant_record_unverified"):
+            self.commit(grant, replace_on_final_checkpoint)
+        self.assertIsNone(grant.receive())
+
+    def test_preparation_checkpoint_runs_outside_delivery_lock(self):
+        grant = self.grant()
+        result = self.run_child(grant)
+        grant.settle(result.reply, result.retirement, checkpoint)
+
+        def prepare():
+            # A preparation callback that waits for owner cancellation must not hold this lock.
+            acquired = grant._delivery_gate.acquire(blocking=False)
+            if acquired:
+                grant._delivery_gate.release()
+            self.assertTrue(acquired)
+
+        self.commit(grant, prepare)
+        self.assertIn(b"fixture: Summarize this sentence", grant.receive())
+
+    def test_expiry_during_final_settlement_check_prevents_handoff(self):
+        deadline = time.monotonic() + 10
+        grant = self.issue(deadline=deadline)
+        self.addCleanup(grant.close)
+        result = self.run_child(grant)
+        grant.settle(result.reply, result.retirement, checkpoint)
+        original = grant._verify_settlement
+        checks = 0
+
+        def clock():
+            return deadline + 1 if checks >= 2 else deadline - 1
+
+        def verify_and_expire(pending):
+            nonlocal checks
+            original(pending)
+            checks += 1
+
+        with (
+            patch.object(text_turn.time, "monotonic", side_effect=clock),
+            patch.object(grant, "_verify_settlement", side_effect=verify_and_expire),
+            self.assertRaisesRegex(TurnRefused, "grant_authority_expired"),
+        ):
+            self.commit(grant)
+        self.assertEqual(checks, 2)
+        self.assertIsNone(grant.receive())
+        with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+            self.commit(grant)
+
+    def test_private_components_have_no_test_imports_or_launcher_registration(self):
+        root = Path(__file__).resolve().parents[1]
+        for path in (root / "oc_claude").glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = (
+                    [value.name for value in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                )
+                self.assertTrue(all(name.split(".")[0] not in {"tests", "e2e"} for name in names))
+        for name in ("oc-sandbox", "oc-openai-session.py", "oc-orchestrate.py"):
+            self.assertNotIn("oc_claude", (root / name).read_text(encoding="utf-8"))
+
+    def test_interruption_at_delivery_commit_boundary(self):
+        for timing in ("before", "after"):
+            with self.subTest(timing=timing), self.issue() as grant:
+                result = self.run_child(grant)
+                grant.settle(result.reply, result.retirement, checkpoint)
+                self.assertIsNone(grant.receive())
+                grant_type = type(grant)
+                original = grant_type.__setattr__
+
+                def interrupt_commit(instance, name, value):
+                    state = value[0] if type(value) is tuple else value
+                    if instance is grant and name == "_delivery" and state == "committed":
+                        if timing == "after":
+                            original(instance, name, value)
+                        raise KeyboardInterrupt("synthetic interrupt at delivery commit")
+                    original(instance, name, value)
+
+                with patch.object(grant_type, "__setattr__", interrupt_commit):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "synthetic interrupt at delivery commit"):
+                        self.commit(grant, checkpoint)
+                grant.cancel_delivery()
+
+                received = grant.receive()
+                if timing == "before":
+                    self.assertIsNone(received)
+                else:
+                    self.assertIn(b"fixture: Summarize this sentence", received)
+                self.assertIsNone(grant.receive())
+                with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+                    self.commit(grant, checkpoint)
+
+    def test_cancellation_after_final_authority_check_prevents_handoff(self):
+        grant = self.grant()
+        result = self.run_child(grant)
+        grant.settle(result.reply, result.retirement, checkpoint)
+        paused = Event()
+        resume = Event()
+        outcomes = []
+        def final_check():
+            paused.set()
+            if not resume.wait(5):
+                raise RuntimeError("timed out waiting for cancellation")
+        def commit():
+            try:
+                self.commit(grant, final_check)
+            except BaseException as error:
+                outcomes.append(error)
+        thread = Thread(target=commit)
+        thread.start()
+        try:
+            self.assertTrue(paused.wait(5))
+            grant.cancel_delivery()
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([str(error) for error in outcomes], ["delivery_closed"])
+        self.assertIsNone(grant.receive())
+        with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
+            self.commit(grant, checkpoint)
