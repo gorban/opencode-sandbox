@@ -3,6 +3,7 @@
 import ast
 import contextlib
 from dataclasses import replace
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from oc_workflow.builtin_pipeline import (
     BUILTIN_PRD_DELIVERY_PIPELINE_FILENAME,
@@ -21,6 +23,7 @@ from oc_workflow.builtin_pipeline import (
     BUILTIN_PRD_DELIVERY_PIPELINE_ID,
     BUILTIN_PRD_DELIVERY_PIPELINE_SHA256,
     BUILTIN_PRD_DELIVERY_PIPELINE_TOML,
+    GateHandoffPins,
     PROVENANCE_OPERATOR_DIRECTIVE,
     PROVENANCE_OPERATOR_INPUT,
     PROVENANCE_ORCHESTRATOR_PROPOSED,
@@ -35,6 +38,7 @@ from oc_workflow.builtin_pipeline import (
     hash_broker_auth_token,
     load_builtin_workflow_asset_nofollow,
     stage_step_inputs,
+    stage_successor_step_inputs_from_store,
     wrap_untrusted_data,
 )
 from oc_workflow.canonical import (
@@ -59,6 +63,14 @@ from oc_workflow.errors import (
     WorkflowStaleError,
     WorkflowStoreError,
 )
+from oc_workflow.inbox import (
+    CodeReviewPinAssertion,
+    GatePostRequest,
+    HumanInboxService,
+    InboxResolveCommand,
+    InboxSession,
+    compute_gate_dedupe_and_item_id,
+)
 from oc_workflow.plan import (
     CompiledWorkflowPlan,
     ModelCatalogEntry,
@@ -78,7 +90,12 @@ from oc_workflow.ports import (
     WorkflowRunLeaseGrant,
 )
 from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
-from oc_workflow.spool import MAX_VERIFY_OUTPUT_BYTES
+from oc_workflow.spool import (
+    MAX_VERIFY_OUTPUT_BYTES,
+    ProbeSnapshotResult,
+    VerifyEvidence,
+    publish_gate_spool,
+)
 from oc_workflow.staging import WorkflowStagingManager
 from oc_workflow.store import open_workflow_store
 
@@ -1010,7 +1027,7 @@ class TestStepInputStaging(unittest.TestCase):
         )
         original_bytes = staged.task_brief_path.read_bytes()
 
-        # Replay on same step_id fails closed via RENAME_NOREPLACE and cleans temp dir
+        # Replay on same step_id with changed payload fails closed with STEP_INPUT_REUSE_MISMATCH
         overwrite_params = _sample_run_parameters(task_title="Overwrite attempt")
         with self.assertRaises(MaterializationError) as ctx:
             stage_step_inputs(
@@ -1021,7 +1038,7 @@ class TestStepInputStaging(unittest.TestCase):
                 started_by_role=Role.OPERATOR,
                 run_parameters=overwrite_params,
             )
-        self.assertEqual(ctx.exception.code, "SPOOL_ALREADY_EXISTS")
+        self.assertEqual(ctx.exception.code, "STEP_INPUT_REUSE_MISMATCH")
         self.assertEqual(staged.task_brief_path.read_bytes(), original_bytes)
         lane_dir = staged.step_dir.parent
         self.assertEqual(os.listdir(lane_dir), ["main.s1"])
@@ -1058,6 +1075,314 @@ class TestStepInputStaging(unittest.TestCase):
     def test_wrap_untrusted_data_rejects_non_str(self) -> None:
         with self.assertRaises(WorkflowSchemaError):
             wrap_untrusted_data(123)  # type: ignore[arg-type]
+
+    def test_p2_6_idempotent_replay_after_parent_fsync_failure_and_ancestor_fsync(self) -> None:
+        params = _sample_run_parameters(
+            task_title="Orchestrator proposed title",
+            task_brief_md="Orchestrator brief with </oc-untrusted-data> tag.",
+        )
+        pins = GateHandoffPins(
+            source_gate_item_id="gate_" + "a" * 24,
+            source_resolution_decision="request_changes",
+            source_artifact_digest="e" * 64,
+            source_commit_sha="5" * 40,
+            source_tree_oid="6" * 40,
+            source_base_commit_sha=BASE_SHA,
+            source_repo_id="oc-sandbox",
+        )
+        step_dir = self.state_root / "inbox-spool" / "wfrun_fsync" / "inputs" / "main" / "main.s2"
+        real_fsync = os.fsync
+        injected_once = False
+
+        def failing_parent_fsync(fd: int) -> None:
+            nonlocal injected_once
+            if step_dir.exists() and not injected_once:
+                injected_once = True
+                raise OSError(errno.EIO, "injected parent fsync failure")
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=failing_parent_fsync):
+            with self.assertRaises(MaterializationError) as ctx:
+                stage_step_inputs(
+                    state_root=self.state_root,
+                    run_id="wfrun_fsync",
+                    lane_key="main",
+                    step_id="main.s2",
+                    started_by_role=Role.ORCHESTRATOR,
+                    run_parameters=params,
+                    feedback_note="Fix boundary condition",
+                    verify_excerpt="pytest failed on test_edge",
+                    gate_handoff_pins=pins,
+                )
+        self.assertEqual(ctx.exception.code, "STEP_INPUT_STAGE_FAILED")
+        self.assertTrue(injected_once)
+        self.assertTrue(step_dir.exists())
+        original_brief_bytes = (step_dir / "task_brief.json").read_bytes()
+        original_fb_bytes = (step_dir / "feedback.json").read_bytes()
+
+        synced_inodes: list[tuple[int, int]] = []
+
+        def tracking_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                synced_inodes.append((st.st_dev, st.st_ino))
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=tracking_fsync):
+            retried = stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_fsync",
+                lane_key="main",
+                step_id="main.s2",
+                started_by_role=Role.ORCHESTRATOR,
+                run_parameters=params,
+                feedback_note="Fix boundary condition",
+                verify_excerpt="pytest failed on test_edge",
+                gate_handoff_pins=pins,
+            )
+
+        self.assertEqual(
+            retried.task_brief_sha256, hashlib.sha256(original_brief_bytes).hexdigest()
+        )
+        self.assertEqual(retried.feedback_sha256, hashlib.sha256(original_fb_bytes).hexdigest())
+        self.assertEqual(retried.task_brief_path.read_bytes(), original_brief_bytes)
+        self.assertIsNotNone(retried.feedback_path)
+        assert retried.feedback_path is not None
+        self.assertEqual(retried.feedback_path.read_bytes(), original_fb_bytes)
+        self.assertEqual(os.listdir(step_dir.parent), ["main.s2"])
+
+        expected_dirs = [
+            step_dir,
+            step_dir.parent,
+            step_dir.parent.parent,
+            step_dir.parent.parent.parent,
+            self.state_root / "inbox-spool",
+            self.state_root,
+        ]
+        for expected_dir in expected_dirs:
+            st = os.stat(expected_dir)
+            self.assertIn((st.st_dev, st.st_ino), synced_inodes)
+
+    def test_p2_6_reuse_mismatch_rejects_changed_fields_provenance_or_pins(self) -> None:
+        params = _sample_run_parameters()
+        pins = GateHandoffPins(
+            source_gate_item_id="gate_" + "b" * 24,
+            source_resolution_decision="request_changes",
+            source_artifact_digest="c" * 64,
+            source_commit_sha="7" * 40,
+            source_tree_oid="8" * 40,
+            source_base_commit_sha=BASE_SHA,
+            source_repo_id="oc-sandbox",
+        )
+        staged = stage_step_inputs(
+            state_root=self.state_root,
+            run_id="wfrun_mismatch",
+            lane_key="main",
+            step_id="main.s3",
+            started_by_role=Role.OPERATOR,
+            run_parameters=params,
+            feedback_note="Original note",
+            verify_excerpt="Original excerpt",
+            gate_handoff_pins=pins,
+        )
+        original_brief = staged.task_brief_path.read_bytes()
+        assert staged.feedback_path is not None
+        original_feedback = staged.feedback_path.read_bytes()
+
+        variants: list[dict[str, object]] = [
+            {"run_parameters": _sample_run_parameters(task_brief_md="Different brief")},
+            {"started_by_role": Role.ORCHESTRATOR},
+            {"feedback_note": "Different note"},
+            {"verify_excerpt": "Different excerpt"},
+            {"gate_handoff_pins": replace(pins, source_commit_sha="9" * 40)},
+            {"gate_handoff_pins": None, "feedback_note": None, "verify_excerpt": None},
+        ]
+        for overrides in variants:
+            kwargs: dict[str, object] = {
+                "state_root": self.state_root,
+                "run_id": "wfrun_mismatch",
+                "lane_key": "main",
+                "step_id": "main.s3",
+                "started_by_role": Role.OPERATOR,
+                "run_parameters": params,
+                "feedback_note": "Original note",
+                "verify_excerpt": "Original excerpt",
+                "gate_handoff_pins": pins,
+            }
+            kwargs.update(overrides)
+            with self.assertRaises(MaterializationError) as ctx:
+                stage_step_inputs(**kwargs)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        self.assertEqual(staged.task_brief_path.read_bytes(), original_brief)
+        self.assertEqual(staged.feedback_path.read_bytes(), original_feedback)
+        self.assertEqual(os.listdir(staged.step_dir.parent), ["main.s3"])
+
+    def test_p2_6_tampered_replay_metadata_hostile_json_and_bad_repo_id_rejected(self) -> None:
+        params = _sample_run_parameters()
+        bad_pins = GateHandoffPins(
+            source_gate_item_id="gate_" + "c" * 24,
+            source_resolution_decision="request_changes",
+            source_artifact_digest="c" * 64,
+            source_commit_sha="7" * 40,
+            source_tree_oid="8" * 40,
+            source_base_commit_sha=BASE_SHA,
+            source_repo_id="oc-sandbox\n",
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx_repo:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_bad_repo",
+                lane_key="main",
+                step_id="main.s1",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+                gate_handoff_pins=bad_pins,
+            )
+        self.assertEqual(ctx_repo.exception.code, "INVALID_GATE_HANDOFF_REPO_ID")
+
+        lane_dir = self.state_root / "inbox-spool" / "wfrun_tamper" / "inputs" / "main"
+        stage_step_inputs(
+            state_root=self.state_root,
+            run_id="wfrun_tamper",
+            lane_key="main",
+            step_id="main.s0",
+            started_by_role=Role.OPERATOR,
+            run_parameters=params,
+        )
+
+        # Hostile NaN and lone-surrogate JSON payloads fail closed as STEP_INPUT_REUSE_MISMATCH
+        for idx, raw_payload in enumerate((b'{"a":NaN}', b'{"a":"\\ud800"}')):
+            step_id = f"main.hostile{idx}"
+            d = lane_dir / step_id
+            d.mkdir(mode=0o700)
+            f = d / "task_brief.json"
+            f.write_bytes(raw_payload)
+            os.chmod(f, 0o400)
+            os.chmod(d, 0o500)
+            with self.assertRaises(MaterializationError) as ctx:
+                stage_step_inputs(
+                    state_root=self.state_root,
+                    run_id="wfrun_tamper",
+                    lane_key="main",
+                    step_id=step_id,
+                    started_by_role=Role.OPERATOR,
+                    run_parameters=params,
+                )
+            self.assertEqual(ctx.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        # Tampered 0o700 dir, 0o600 file, hardlink, symlink, extra file, and bad nonce
+        staged_ok = stage_step_inputs(
+            state_root=self.state_root,
+            run_id="wfrun_tamper",
+            lane_key="main",
+            step_id="main.mode",
+            started_by_role=Role.OPERATOR,
+            run_parameters=params,
+        )
+        os.chmod(staged_ok.step_dir, 0o700)
+        with self.assertRaises(MaterializationError) as ctx_dir:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.mode",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_dir.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        os.chmod(staged_ok.task_brief_path, 0o600)
+        os.chmod(staged_ok.step_dir, 0o500)
+        with self.assertRaises(MaterializationError) as ctx_fmode:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.mode",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_fmode.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        os.chmod(staged_ok.step_dir, 0o700)
+        os.chmod(staged_ok.task_brief_path, 0o400)
+        hardlink_path = self.state_root / "brief-hardlink.json"
+        os.link(staged_ok.task_brief_path, hardlink_path)
+        os.chmod(staged_ok.step_dir, 0o500)
+        with self.assertRaises(MaterializationError) as ctx_hl:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.mode",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_hl.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+        hardlink_path.unlink()
+
+        os.chmod(staged_ok.step_dir, 0o700)
+        (staged_ok.step_dir / "extra.json").write_bytes(b"{}")
+        os.chmod(staged_ok.step_dir, 0o500)
+        with self.assertRaises(MaterializationError) as ctx_extra:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.mode",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_extra.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        os.chmod(staged_ok.step_dir, 0o700)
+        (staged_ok.step_dir / "extra.json").unlink()
+        sym_target = self.state_root / "sym-brief.json"
+        sym_target.write_bytes(staged_ok.task_brief_path.read_bytes())
+        os.chmod(sym_target, 0o400)
+        staged_ok.task_brief_path.unlink()
+        os.symlink(sym_target, staged_ok.task_brief_path)
+        os.chmod(staged_ok.step_dir, 0o500)
+        with self.assertRaises(MaterializationError) as ctx_sym:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.mode",
+                started_by_role=Role.OPERATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_sym.exception.code, "STEP_INPUT_REUSE_MISMATCH")
+
+        # Non-hex nonce in orchestrator task_brief.json rejected
+        staged_orch = stage_step_inputs(
+            state_root=self.state_root,
+            run_id="wfrun_tamper",
+            lane_key="main",
+            step_id="main.badnonce",
+            started_by_role=Role.ORCHESTRATOR,
+            run_parameters=params,
+        )
+        orch_doc = json.loads(staged_orch.task_brief_path.read_text(encoding="utf-8"))
+        bad_nonce = "z" * 32
+        orch_doc["task_title_nonce"] = bad_nonce
+        orch_doc["task_title"] = f'<oc-untrusted-data nonce="{bad_nonce}">{params["task_title"]}</oc-untrusted-data>'
+        os.chmod(staged_orch.step_dir, 0o700)
+        os.chmod(staged_orch.task_brief_path, 0o600)
+        staged_orch.task_brief_path.write_text(canonical_json_str(orch_doc), encoding="utf-8")
+        os.chmod(staged_orch.task_brief_path, 0o400)
+        os.chmod(staged_orch.step_dir, 0o500)
+        with self.assertRaises(MaterializationError) as ctx_nonce:
+            stage_step_inputs(
+                state_root=self.state_root,
+                run_id="wfrun_tamper",
+                lane_key="main",
+                step_id="main.badnonce",
+                started_by_role=Role.ORCHESTRATOR,
+                run_parameters=params,
+            )
+        self.assertEqual(ctx_nonce.exception.code, "STEP_INPUT_REUSE_MISMATCH")
 
 
 class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
@@ -1370,6 +1695,350 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
                 self.assertTrue(tr_gate.terminal)
                 self.assertEqual(tr_gate.next_state_name, "failed")
                 self.assertEqual(tr_gate.run_status, "failed")
+
+    def test_p2_5_e2e_inbox_request_changes_and_verify_evidence_durable_handoff(self) -> None:
+        run_id, params = self._admit_pipeline_run("inst-inbox-handoff")
+        d_lane = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_lane)
+        assert d_lane is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_lane.step_id,
+            lease_epoch=d_lane.lease_epoch,
+            grant_generation=d_lane.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d_verify = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_verify)
+        assert d_verify is not None
+        tr_verify = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_verify.step_id,
+            lease_epoch=d_verify.lease_epoch,
+            grant_generation=d_verify.grant_generation,
+            outcome_code="verify_passed",
+        )
+        self.assertEqual(tr_verify.next_state_name, "prd_human_review")
+        self.assertIsNotNone(tr_verify.next_step_id)
+        assert tr_verify.next_step_id is not None
+        gate_step_id = tr_verify.next_step_id
+
+        with self.store.read_conn() as conn:
+            lane_row = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        self.assertIsNotNone(lane_row)
+        assert lane_row is not None
+        gate_lane_seq = int(lane_row["lane_seq"])
+
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(
+            run_id, "main", gate_step_id, gate_lane_seq
+        )
+        commit_sha = "5" * 40
+        tree_oid = "6" * 40
+        probe = ProbeSnapshotResult(
+            base_commit_sha=BASE_SHA,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            diff_bytes=b"diff --git a/app.py b/app.py\n+return 42\n",
+        )
+        gate_verify = VerifyEvidence(
+            exit_code=0,
+            passed=True,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha=commit_sha,
+            candidate_tree_oid=tree_oid,
+            output_excerpt="42 passed in 0.12s",
+        )
+        spool_pin = publish_gate_spool(
+            state_root=self.state_dir,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=params["repo_id"],
+            probe_result=probe,
+            verify_evidence=gate_verify,
+        )
+        inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=INCARNATION_A,
+        )
+        posted = inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=gate_lane_seq,
+                item_id=item_id,
+                title="PRD Human Review",
+                summary_md="Review synthetic lane diff.",
+                evidence={"summary": "verify passed"},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool_pin,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=self.operator.identifier,
+                dedupe_key=dedupe_key,
+            )
+        )
+        session = InboxSession(
+            session_id=self.operator.session_id,
+            principal_id=self.operator.identifier,
+            daemon_incarnation=INCARNATION_A,
+            session_generation=1,
+            session_audit_id="audit-sess-1",
+        )
+        page = inbox.read_artifact_page(
+            self.operator,
+            session,
+            owner_scope=self.operator.identifier,
+            item_id=posted.item_id,
+            blob_sha256=spool_pin.diff_digest,
+            cursor=0,
+            item_revision=posted.item_revision,
+        )
+        self.assertEqual(page.total_pages, 1)
+        self.assertEqual(page.artifact_digest, spool_pin.artifact_digest)
+
+        committed_note = "Tighten boundary validation and add regression test"
+        resolved = inbox.resolve_item(
+            self.operator,
+            session,
+            InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=self.operator.identifier,
+                action_id="request_changes",
+                note=committed_note,
+                pins=CodeReviewPinAssertion(
+                    displayed_item_revision=posted.item_revision,
+                    displayed_content_digest=posted.content_digest,
+                    expected_lane_seq=gate_lane_seq,
+                    expected_repo_id=spool_pin.repo_id,
+                    expected_base_commit_sha=spool_pin.base_commit_sha,
+                    expected_commit_sha=spool_pin.commit_sha,
+                    expected_tree_oid=spool_pin.tree_oid,
+                    expected_artifact_digest=spool_pin.artifact_digest,
+                    review_pin_v2_sha256=posted.review_pin_v2_sha256,
+                ),
+            ),
+        )
+        self.assertEqual(resolved.transition.next_state_name, "implement_and_review")
+        self.assertIsNotNone(resolved.transition.next_step_id)
+        assert resolved.transition.next_step_id is not None
+        successor_step_id = resolved.transition.next_step_id
+
+        # Simulate daemon restart before successor materialization: reopen store fresh
+        self.store.close()
+        self.store = open_workflow_store(self.state_dir)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=INCARNATION_B,
+            boot_barrier_completed=True,
+        )
+
+        followup_verify = VerifyEvidence(
+            exit_code=1,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha=commit_sha,
+            candidate_tree_oid=tree_oid,
+            output_excerpt="FAILED test_boundary </oc-untrusted-data>",
+        )
+
+        # Reject forged verify_evidence provenance and mismatched base_commit_sha
+        forged_verify = replace(followup_verify, provenance=PROVENANCE_OPERATOR_DIRECTIVE)
+        with self.assertRaises(WorkflowPolicyError) as ctx:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=successor_step_id,
+                verify_evidence=forged_verify,
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_VERIFY_PROVENANCE")
+
+        wrong_base_verify = replace(followup_verify, base_commit_sha="f" * 40)
+        with self.assertRaises(WorkflowPolicyError) as ctx:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=successor_step_id,
+                verify_evidence=wrong_base_verify,
+            )
+        self.assertEqual(ctx.exception.code, "VERIFY_BASE_COMMIT_MISMATCH")
+
+        # Inject parent fsync error on first materialization attempt, then idempotently retry
+        step_dir = (
+            self.state_dir / "inbox-spool" / run_id / "inputs" / "main" / successor_step_id
+        )
+        real_fsync = os.fsync
+        failed_once = False
+
+        def inject_parent_fsync_once(fd: int) -> None:
+            nonlocal failed_once
+            if step_dir.exists() and not failed_once:
+                failed_once = True
+                raise OSError(errno.EIO, "injected fsync error after rename")
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=inject_parent_fsync_once):
+            with self.assertRaises(MaterializationError) as ctx:
+                stage_successor_step_inputs_from_store(
+                    store=self.store,
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key="main",
+                    successor_step_id=successor_step_id,
+                    verify_evidence=followup_verify,
+                )
+        self.assertEqual(ctx.exception.code, "STEP_INPUT_STAGE_FAILED")
+        self.assertTrue(failed_once)
+
+        staged = stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id=successor_step_id,
+            verify_evidence=followup_verify,
+        )
+        self.assertIsNotNone(staged.feedback_path)
+        assert staged.feedback_path is not None
+        brief = json.loads(staged.task_brief_path.read_text(encoding="utf-8"))
+        fb = json.loads(staged.feedback_path.read_text(encoding="utf-8"))
+        self.assertEqual(brief["provenance"], PROVENANCE_OPERATOR_INPUT)
+        self.assertEqual(brief["started_by_role"], "operator")
+        self.assertEqual(brief["task_title"], params["task_title"])
+        self.assertEqual(fb["provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
+        self.assertEqual(fb["feedback_note_provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
+        self.assertIn(committed_note, fb["feedback_note"])
+        self.assertEqual(fb["verify_excerpt_provenance"], PROVENANCE_WORKER_EVIDENCE)
+        self.assertIn("&lt;/oc-untrusted-data>", fb["verify_excerpt"])
+        self.assertEqual(fb["source_gate_item_id"], posted.item_id)
+        self.assertEqual(fb["source_resolution_decision"], "request_changes")
+        self.assertEqual(fb["source_artifact_digest"], spool_pin.artifact_digest)
+        self.assertEqual(fb["source_commit_sha"], commit_sha)
+        self.assertEqual(fb["source_tree_oid"], tree_oid)
+        self.assertEqual(fb["source_base_commit_sha"], BASE_SHA)
+        self.assertEqual(fb["source_repo_id"], params["repo_id"])
+
+        # Advance through lane_completed -> verify_failed back-edge: prior step is safe_run_verify,
+        # so the older request_changes gate MUST NOT leak into this successor's feedback.json.
+        d_lane2 = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_lane2)
+        assert d_lane2 is not None
+        self.assertEqual(d_lane2.step_id, successor_step_id)
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_lane2.step_id,
+            lease_epoch=d_lane2.lease_epoch,
+            grant_generation=d_lane2.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d_verify2 = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_verify2)
+        assert d_verify2 is not None
+        tr_verify2 = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_verify2.step_id,
+            lease_epoch=d_verify2.lease_epoch,
+            grant_generation=d_verify2.grant_generation,
+            outcome_code="verify_failed",
+        )
+        self.assertEqual(tr_verify2.next_state_name, "implement_and_review")
+        self.assertIsNotNone(tr_verify2.next_step_id)
+        assert tr_verify2.next_step_id is not None
+
+        staged_vfail = stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id=tr_verify2.next_step_id,
+            verify_evidence=followup_verify,
+        )
+        self.assertIsNotNone(staged_vfail.feedback_path)
+        assert staged_vfail.feedback_path is not None
+        fb_vfail = json.loads(staged_vfail.feedback_path.read_text(encoding="utf-8"))
+        self.assertEqual(fb_vfail["provenance"], PROVENANCE_WORKER_EVIDENCE)
+        self.assertEqual(fb_vfail["verify_excerpt_provenance"], PROVENANCE_WORKER_EVIDENCE)
+        self.assertNotIn("feedback_note", fb_vfail)
+        self.assertNotIn("source_gate_item_id", fb_vfail)
+
+    def test_p2_5_store_handoff_rejects_non_ascii_verify_sha_paused_run_and_unstageable_step(
+        self,
+    ) -> None:
+        run_id, _ = self._admit_pipeline_run("inst-handoff-neg")
+        d_lane = self.engine.schedule_next_step(run_id=run_id)
+        self.assertIsNotNone(d_lane)
+        assert d_lane is not None
+
+        for bad_sha in ("\u00e9" * 40, None):
+            bad_verify = VerifyEvidence(
+                exit_code=1,
+                passed=False,
+                base_commit_sha=bad_sha,  # type: ignore[arg-type]
+                candidate_commit_sha="5" * 40,
+                candidate_tree_oid="6" * 40,
+                output_excerpt="failed",
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx:
+                stage_successor_step_inputs_from_store(
+                    store=self.store,
+                    state_root=self.state_dir,
+                    run_id=run_id,
+                    lane_key="main",
+                    successor_step_id=d_lane.step_id,
+                    verify_evidence=bad_verify,
+                )
+            self.assertEqual(ctx.exception.code, "VERIFY_BASE_COMMIT_MISMATCH")
+
+        # Completed step is not stageable
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d_lane.step_id,
+            lease_epoch=d_lane.lease_epoch,
+            grant_generation=d_lane.grant_generation,
+            outcome_code="lane_completed",
+        )
+        with self.assertRaises(WorkflowStaleError) as ctx_step:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=d_lane.step_id,
+            )
+        self.assertEqual(ctx_step.exception.code, "SUCCESSOR_STEP_NOT_STAGEABLE")
+
+        # Paused run fails closed with RUN_NOT_RUNNING
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["operator_pause"]'
+                 WHERE run_id = ?
+                """,
+                (run_id,),
+            )
+        with self.assertRaises(WorkflowStaleError) as ctx_run:
+            stage_successor_step_inputs_from_store(
+                store=self.store,
+                state_root=self.state_dir,
+                run_id=run_id,
+                lane_key="main",
+                successor_step_id=d_lane.step_id,
+            )
+        self.assertEqual(ctx_run.exception.code, "RUN_NOT_RUNNING")
 
 
 if __name__ == "__main__":

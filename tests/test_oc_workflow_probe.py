@@ -7,12 +7,14 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 from oc_workflow.canonical import compute_run_parameters_digest
+from oc_workflow.engine import WorkflowEngine
 from oc_workflow.errors import (
     ERR_EMPTY_DIFF_NO_CHANGES,
     ERR_LANE_CONTAINER_CGROUP_NOT_QUIESCED,
@@ -23,13 +25,16 @@ from oc_workflow.errors import (
     ERR_LANE_WORKTREE_BIND_MISMATCH,
     ERR_PROBE_DIFF_TOO_LARGE,
     ERR_PROBE_LIFECYCLE_FENCE_BROKEN,
+    ERR_STORE_DEGRADED_HALT,
     ERR_TARGET_CHANGED,
     ERR_WORKTREE_PROBE_IN_PROGRESS,
     ERR_WORKTREE_REPLACEMENT_WRITER_DETECTED,
+    WorkflowDegradedError,
     WorkspaceProbeError,
 )
 from oc_workflow.ports import (
     EffectiveTargetScope,
+    FakeClock,
     InMemoryWorkflowLeasePort,
     LaneCaps,
     ResumedGrantSpec,
@@ -48,7 +53,9 @@ from oc_workflow.probe import (
     VerifiedCgroupIdentity,
     VerifyEvidence,
     WorktreeProbeRequest,
+    _scrub_and_bound_output,
     acquire_worktree_probe_fence,
+    assert_exclusive_lane_lease_and_step,
     assert_lane_container_quiesced,
     assert_probe_fence_intact_post_capture,
     assert_tree_safe_and_bounded,
@@ -67,6 +74,7 @@ from oc_workflow.probe import (
     worktree_lifecycle_mutex,
 )
 from oc_workflow.spool import open_gate_spool_fds, verify_spool_unchanged_in_tx
+from oc_workflow.staging import WorkflowStagingManager
 from oc_workflow.store import WorkflowStore, open_workflow_store
 
 _CONTAINER_ID = "a" * 64
@@ -86,6 +94,8 @@ _FILE_APP = "app.py"
 _FILE_MYLIB = "mylib.py"
 _FILE_PKG_MOD = "pkg/mod.py"
 _GIT_REV_PARSE = "rev-parse"
+_HEAD_TREE_REF = "HEAD^{tree}"
+_ANSWER_42_SRC = "def answer():\n    return 42\n"
 _DEV_LANE = "dev-lane"
 _CGROUP_EVENTS = "cgroup.events"
 _PROBE_SCRIPT = "print('ok')"
@@ -93,6 +103,7 @@ _WORKER_PROVENANCE = "worker_influenced_evidence"
 _ERR_REPLACE_REF = "HOSTILE_GIT_REPLACE_REF"
 _DEFAULT_PATH = "/usr/bin:/bin"
 _PACK_PREFIX = "objects/pack/pack-"
+_INBOX_SPOOL_DIRNAME = "inbox-spool"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -117,9 +128,17 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _init_repo(repo: Path, files: dict[str, str | bytes]) -> str:
+def _init_repo(
+    repo: Path,
+    files: dict[str, str | bytes],
+    *,
+    object_format: str | None = None,
+) -> str:
     repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-b", "main")
+    init_args = ["init", "-b", "main"]
+    if object_format is not None:
+        init_args.append(f"--object-format={object_format}")
+    _git(repo, *init_args)
     for key, val in LANE_CLONE_HARDENED_GIT_CONFIG:
         _git(repo, "config", key, val)
     for rel, content in files.items():
@@ -249,6 +268,11 @@ def _seed_running_lane_db(
     return ownership, fence, lease_port
 
 
+class _FakeDegradedPort:
+    def __init__(self, degraded: bool = False) -> None:
+        self.hub_is_degraded = degraded
+
+
 class FakePodmanPort:
     """In-memory PodmanProbePort with mid-probe hook for TOCTOU testing."""
 
@@ -258,18 +282,23 @@ class FakePodmanPort:
         state: LaneContainerInspectState,
         containers: list[ObservedContainerMount] | None = None,
         on_run: Callable[[Sequence[str]], bytes] | None = None,
+        on_list_containers: Callable[[], None] | None = None,
     ) -> None:
         self.state = state
         self.containers = list(containers or [])
         self.on_run = on_run
+        self.on_list_containers = on_list_containers
         self.last_argv: list[str] = []
         self.inspect_calls = 0
+        self.run_calls = 0
 
     def inspect_lane_container(self, container_id: str) -> LaneContainerInspectState:
         self.inspect_calls += 1
         return self.state
 
     def list_all_containers(self) -> Sequence[ObservedContainerMount]:
+        if self.on_list_containers is not None:
+            self.on_list_containers()
         return tuple(self.containers)
 
     def run_bounded_probe(
@@ -279,6 +308,7 @@ class FakePodmanPort:
         max_stdout_bytes: int,
         max_stderr_bytes: int,
     ) -> bytes:
+        self.run_calls += 1
         self.last_argv = list(argv)
         if self.on_run is not None:
             return self.on_run(argv)
@@ -620,18 +650,84 @@ class TestCleanGitAndProbeSnapshot(unittest.TestCase):
             probe_snapshot_worktree(repo_nonutf8, base_u, scratch_root=self.root)
         self.assertEqual(ctx_u.exception.code, "HOSTILE_TREE_PATH")
 
-        # Corrupted loose object triggers fsck failure
-        obj_files = [
-            p
-            for p in (repo / ".git" / "objects").rglob("*")
-            if p.is_file() and p.parent.name not in ("info", "pack")
-        ]
-        corrupt = obj_files[0]
+        # Corrupted loose blob object deterministically triggers fsck failure (never ls-tree '-')
+        blob_oid = _git(repo, _GIT_REV_PARSE, "HEAD:a.txt")
+        corrupt = repo / ".git" / "objects" / blob_oid[:2] / blob_oid[2:]
         os.chmod(corrupt, 0o600)
         corrupt.write_bytes(b"corrupted-zlib-bytes")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             probe_snapshot_worktree(repo, base, scratch_root=self.root)
         self.assertEqual(ctx.exception.code, "PROBE_GIT_FAILED")
+
+        # Corrupted loose tree object deterministically fails fsck before tree inspection
+        repo_tree_corrupt = self.root / "repo-t27-tree-corrupt"
+        base_tc = _init_repo(repo_tree_corrupt, {_FILE_A: "1\n"})
+        _commit_files(repo_tree_corrupt, {_FILE_A: "2\n"})
+        tree_oid_tc = _git(repo_tree_corrupt, _GIT_REV_PARSE, _HEAD_TREE_REF)
+        corrupt_tree = repo_tree_corrupt / ".git" / "objects" / tree_oid_tc[:2] / tree_oid_tc[2:]
+        os.chmod(corrupt_tree, 0o600)
+        corrupt_tree.write_bytes(b"corrupted-tree-bytes")
+        with self.assertRaises(WorkspaceProbeError) as ctx_tc:
+            probe_snapshot_worktree(repo_tree_corrupt, base_tc, scratch_root=self.root)
+        self.assertEqual(ctx_tc.exception.code, "PROBE_GIT_FAILED")
+
+    def test_p3_sha256_git_repository_snapshot_and_format_mismatch(self) -> None:
+        repo256 = self.root / "repo-sha256"
+        base256 = _init_repo(repo256, {_FILE_A: "hello\n"}, object_format="sha256")
+        self.assertEqual(len(base256), 64)
+        cand256 = _commit_files(repo256, {_FILE_A: "hello sha256\n"})
+        self.assertEqual(len(cand256), 64)
+
+        # Inject hostile config in source .git/config — must still be ignored
+        with (repo256 / ".git" / "config").open("a", encoding=_UTF8) as cfg:
+            cfg.write("\n[diff]\n\texternal = /bin/false\n")
+
+        snap = probe_snapshot_worktree(repo256, base256, scratch_root=self.root)
+        self.assertEqual(snap.base_commit_sha, base256)
+        self.assertEqual(snap.commit_sha, cand256)
+        self.assertEqual(len(snap.tree_oid), 64)
+        self.assertIn(b"+hello sha256", snap.diff_bytes)
+
+        # Format mismatch: SHA-256 repo rejected when build_clean_git_dir expects sha1
+        wt256_fd = os.open(str(repo256), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with self.assertRaises(WorkspaceProbeError) as ctx_m1:
+                build_clean_git_dir(wt256_fd, self.root / "clean-mismatch-sha1", object_format="sha1")
+            self.assertTrue(ctx_m1.exception.code.startswith("HOSTILE_GIT_LOOSE_OBJ:"))
+        finally:
+            os.close(wt256_fd)
+
+        # Format mismatch: SHA-1 repo rejected when build_clean_git_dir expects sha256
+        repo1 = self.root / "repo-sha1-mismatch"
+        _init_repo(repo1, {_FILE_A: "sha1\n"})
+        wt1_fd = os.open(str(repo1), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with self.assertRaises(WorkspaceProbeError) as ctx_m2:
+                build_clean_git_dir(wt1_fd, self.root / "clean-mismatch-sha256", object_format="sha256")
+            self.assertTrue(ctx_m2.exception.code.startswith("HOSTILE_GIT_LOOSE_OBJ:"))
+        finally:
+            os.close(wt1_fd)
+
+        # Format mismatch on pack filenames (40-hex pack in sha256 mode, 64-hex pack in sha1 mode)
+        _git(repo1, "repack", "-a", "-d", "-n")
+        wt1_pack_fd = os.open(str(repo1), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with self.assertRaises(WorkspaceProbeError) as ctx_p1:
+                build_clean_git_dir(wt1_pack_fd, self.root / "clean-pack-mismatch-256", object_format="sha256")
+            self.assertTrue(ctx_p1.exception.code.startswith("HOSTILE_GIT_PACK_FILE:"))
+        finally:
+            os.close(wt1_pack_fd)
+
+        _git(repo256, "repack", "-a", "-d", "-n")
+        snap_packed = probe_snapshot_worktree(repo256, base256, scratch_root=self.root)
+        self.assertEqual(snap_packed.commit_sha, cand256)
+        wt256_pack_fd = os.open(str(repo256), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with self.assertRaises(WorkspaceProbeError) as ctx_p2:
+                build_clean_git_dir(wt256_pack_fd, self.root / "clean-pack-mismatch-1", object_format="sha1")
+            self.assertTrue(ctx_p2.exception.code.startswith("HOSTILE_GIT_PACK_FILE:"))
+        finally:
+            os.close(wt256_pack_fd)
 
     def test_t2_13_committed_gitattributes_export_ignore_and_subst_bypassed(self) -> None:
         repo = self.root / "repo-t213"
@@ -649,7 +745,7 @@ class TestCleanGitAndProbeSnapshot(unittest.TestCase):
             clean_git = build_clean_git_dir(wt_fd, self.root / "clean-t213")
         finally:
             os.close(wt_fd)
-        tree_oid = _git(repo, _GIT_REV_PARSE, "HEAD^{tree}")
+        tree_oid = _git(repo, _GIT_REV_PARSE, _HEAD_TREE_REF)
         out_dir = self.root / "extracted-t213"
         count = extract_tree_raw(clean_git, tree_oid, out_dir)
         self.assertEqual(count, 4)
@@ -661,7 +757,7 @@ class TestCleanGitAndProbeSnapshot(unittest.TestCase):
         base = _init_repo(repo, {_FILE_A: "1\n"})
         _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},submod")
         _git(repo, "commit", "-m", "add gitlink")
-        tree_oid = _git(repo, _GIT_REV_PARSE, "HEAD^{tree}")
+        tree_oid = _git(repo, _GIT_REV_PARSE, _HEAD_TREE_REF)
 
         wt_fd = os.open(str(repo), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -693,7 +789,7 @@ class TestBaseRefVerifyIsolation(unittest.TestCase):
         base = _init_repo(
             repo,
             {
-                _FILE_MYLIB: "def answer():\n    return 42\n",
+                _FILE_MYLIB: _ANSWER_42_SRC,
                 "tests/test_mylib.py": (
                     "import unittest\n"
                     "import mylib\n"
@@ -704,7 +800,7 @@ class TestBaseRefVerifyIsolation(unittest.TestCase):
             },
         )
         _commit_files(repo, {_FILE_MYLIB: "def answer():\n    return 999\n"})
-        (repo / _FILE_MYLIB).write_text("def answer():\n    return 42\n", encoding=_UTF8)
+        (repo / _FILE_MYLIB).write_text(_ANSWER_42_SRC, encoding=_UTF8)
 
         ev = run_base_ref_verify_worktree(
             repo,
@@ -825,6 +921,78 @@ class TestBaseRefVerifyIsolation(unittest.TestCase):
         self.assertTrue(ev.passed, ev.output_excerpt)
         self.assertEqual(ev.provenance, _WORKER_PROVENANCE)
 
+    def test_p2_1_stage1_output_scrubbing(self) -> None:
+        self.assertEqual(_scrub_and_bound_output(b"\x1b]0;spoof\x07ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b]0;spoof\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\xc2\x9b31mred\xc2\x9b0m", b""), "red")
+        self.assertEqual(_scrub_and_bound_output(b"\xc2\x9d0;spoof\xc2\x9cok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\xe2\x80\xaefake\xe2\x80\xac", b""), "fake")
+        self.assertEqual(_scrub_and_bound_output(b"\xe2\x80\x8bzw", b""), "zw")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b[31mhi\x1b[0m\x1b(B\t\n\x00\x7f\xc2\x85end", b""), "hi\t\nend")
+        # Cross-mode ST, unterminated OSC, DCS/SOS/PM/APC, and nested escapes
+        self.assertEqual(_scrub_and_bound_output(b"\x1b]0;spoof\xc2\x9cok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\xc2\x9d0;spoof\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b]0;spoof", b""), "")
+        self.assertEqual(_scrub_and_bound_output(b"\x1bPpayload\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\xc2\x90payload\xc2\x9cok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1bXpayload\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b^payload\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b_payload\x1b\\ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b\x1b[0m]0;spoof\x07ok", b""), "ok")
+        self.assertEqual(_scrub_and_bound_output(b"\x1b[\x1b[0m31mok", b""), "ok")
+        self.assertEqual(
+            _scrub_and_bound_output(
+                "a\u061c\u200e\u200f\u2066\u2069\u200c\u200d\u2060\ufeffb".encode(_UTF8),
+                b"",
+            ),
+            "ab",
+        )
+
+    def test_p3_sha256_base_ref_verify(self) -> None:
+        repo = self.root / "repo-verify-sha256"
+        base = _init_repo(
+            repo,
+            {
+                _FILE_MYLIB: "def answer():\n    return 1\n",
+                "tests/test_mylib.py": (
+                    "import unittest\n"
+                    "import mylib\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ans(self):\n"
+                    "        self.assertEqual(mylib.answer(), 42)\n"
+                ),
+            },
+            object_format="sha256",
+        )
+        self.assertEqual(len(base), 64)
+        cand = _commit_files(repo, {_FILE_MYLIB: _ANSWER_42_SRC})
+        self.assertEqual(len(cand), 64)
+
+        ev = run_base_ref_verify_worktree(
+            repo,
+            base,
+            scratch_root=self.root,
+            command_runner=_python_isolated_unittest_runner,
+        )
+        self.assertTrue(ev.passed, ev.output_excerpt)
+        self.assertEqual(ev.base_commit_sha, base)
+        self.assertEqual(ev.candidate_commit_sha, cand)
+        self.assertEqual(len(ev.candidate_tree_oid), 64)
+
+        # Corrupted loose blob in HEAD must fail fsck with PROBE_GIT_FAILED (never ls-tree -l)
+        blob_oid = _git(repo, _GIT_REV_PARSE, f"HEAD:{_FILE_MYLIB}")
+        corrupt = repo / ".git" / "objects" / blob_oid[:2] / blob_oid[2:]
+        os.chmod(corrupt, 0o600)
+        corrupt.write_bytes(b"corrupted-zlib-bytes")
+        with self.assertRaises(WorkspaceProbeError) as ctx_bad:
+            run_base_ref_verify_worktree(
+                repo,
+                base,
+                scratch_root=self.root,
+                command_runner=_python_isolated_unittest_runner,
+            )
+        self.assertEqual(ctx_bad.exception.code, "PROBE_GIT_FAILED")
+
 
 class TestSpoolPublishAndBoundaries(unittest.TestCase):
     """T2.8 and T2.18 (including 17-page 262,131-byte UTF-8 case and prepare_gate_spool mismatch)."""
@@ -904,7 +1072,7 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
         try:
             stamp = compute_spool_artifact_digest(item_fd, expected_uid=uid)
             verify_spool_unchanged_in_tx(gates_fd, _GATE_ITEM_ID, item_fd, stamp, expected_uid=uid)
-            spool_dir = self.state_root / "inbox-spool" / _RUN_ID / "gates" / _GATE_ITEM_ID
+            spool_dir = self.state_root / _INBOX_SPOOL_DIRNAME / _RUN_ID / "gates" / _GATE_ITEM_ID
             os.chmod(spool_dir, 0o700)
             (spool_dir / "extra.txt").write_bytes(b"tamper")
             os.chmod(spool_dir, 0o500)
@@ -1022,6 +1190,219 @@ class TestSpoolPublishAndBoundaries(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, ERR_EMPTY_DIFF_NO_CHANGES)
 
+    def test_p2_1_spool_st_nlink_one_and_zero_and_o1_fourth_file_check(self) -> None:
+        class _DirNlinkProxy:
+            def __init__(self, inner: os.stat_result, nlink: int) -> None:
+                self._inner = inner
+                self.st_nlink = nlink
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        snap = ProbeSnapshotResult(
+            base_commit_sha=self.base_sha,
+            commit_sha=self.commit_sha,
+            tree_oid=self.tree_oid,
+            diff_bytes=b"diff --git a/a.txt b/a.txt\n+btrfs\n",
+        )
+        ev = self._make_evidence(excerpt="btrfs-ok")
+        item_id = f"gate_{'f' * 24}"
+        uid = os.geteuid()
+        real_fstat = os.fstat
+        real_stat = os.stat
+
+        def dir_nlink_fstat(fd: int, *, forced_nlink: int) -> object:
+            st = real_fstat(fd)
+            return _DirNlinkProxy(st, forced_nlink) if stat.S_ISDIR(st.st_mode) else st
+
+        def dir_nlink_stat(path: object, *args: object, forced_nlink: int, **kwargs: object) -> object:
+            st = real_stat(path, *args, **kwargs)
+            return _DirNlinkProxy(st, forced_nlink) if stat.S_ISDIR(st.st_mode) else st
+
+        # 1. Directory st_nlink == 1 (Btrfs / overlayfs behavior) succeeds end-to-end
+        with (
+            mock.patch("oc_workflow.spool.os.fstat", side_effect=lambda fd: dir_nlink_fstat(fd, forced_nlink=1)),
+            mock.patch(
+                "oc_workflow.spool.os.stat",
+                side_effect=lambda path, *a, **kw: dir_nlink_stat(path, *a, forced_nlink=1, **kw),
+            ),
+        ):
+            pin = publish_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev,
+                expected_uid=uid,
+            )
+            reused = prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev,
+                expected_uid=uid,
+            )
+            self.assertEqual(reused.artifact_digest, pin.artifact_digest)
+
+            gates_fd, item_fd = open_gate_spool_fds(self.state_root, _RUN_ID, item_id, expected_uid=uid)
+            try:
+                stamp = compute_spool_artifact_digest(item_fd, expected_uid=uid)
+                # verify_spool_unchanged_in_tx must be O(1) and NEVER call os.listdir
+                with mock.patch("oc_workflow.spool.os.listdir", side_effect=AssertionError("os.listdir forbidden")):
+                    verify_spool_unchanged_in_tx(gates_fd, item_id, item_fd, stamp, expected_uid=uid)
+            finally:
+                os.close(item_fd)
+                os.close(gates_fd)
+
+        # 2. Unlinked directory (st_nlink == 0) is rejected by both digest and tx verification
+        gates_fd, item_fd = open_gate_spool_fds(self.state_root, _RUN_ID, item_id, expected_uid=uid)
+        try:
+            real_stamp = compute_spool_artifact_digest(item_fd, expected_uid=uid)
+            with (
+                mock.patch("oc_workflow.spool.os.fstat", side_effect=lambda fd: dir_nlink_fstat(fd, forced_nlink=0)),
+                mock.patch(
+                    "oc_workflow.spool.os.stat",
+                    side_effect=lambda path, *a, **kw: dir_nlink_stat(path, *a, forced_nlink=0, **kw),
+                ),
+            ):
+                with self.assertRaises(WorkspaceProbeError) as ctx_d:
+                    compute_spool_artifact_digest(item_fd, expected_uid=uid)
+                self.assertEqual(ctx_d.exception.code, "SPOOL_BAD_DIR_META")
+                with self.assertRaises(WorkspaceProbeError) as ctx_v:
+                    verify_spool_unchanged_in_tx(gates_fd, item_id, item_fd, real_stamp, expected_uid=uid)
+                self.assertEqual(ctx_v.exception.code, ERR_TARGET_CHANGED)
+
+            # 3. 4th-file insertion is caught O(1) via dir st_mtime_ns/st_ctime_ns without os.listdir
+            spool_dir = self.state_root / _INBOX_SPOOL_DIRNAME / _RUN_ID / "gates" / item_id
+            os.chmod(spool_dir, 0o700)
+            (spool_dir / "fourth.txt").write_bytes(b"rogue")
+            os.chmod(spool_dir, 0o500)
+            with mock.patch("oc_workflow.spool.os.listdir", side_effect=AssertionError("os.listdir forbidden")):
+                with self.assertRaises(WorkspaceProbeError) as ctx_4:
+                    verify_spool_unchanged_in_tx(gates_fd, item_id, item_fd, real_stamp, expected_uid=uid)
+            self.assertEqual(ctx_4.exception.code, ERR_TARGET_CHANGED)
+        finally:
+            os.close(item_fd)
+            os.close(gates_fd)
+
+    def test_p2_6_spool_parent_fsync_retry_mismatch_and_prior_incarnation(self) -> None:
+        snap = ProbeSnapshotResult(
+            base_commit_sha=self.base_sha,
+            commit_sha=self.commit_sha,
+            tree_oid=self.tree_oid,
+            diff_bytes=b"diff --git a/a.txt b/a.txt\n+retry\n",
+        )
+        ev1 = self._make_evidence(excerpt="retry-pass")
+        item_id = f"gate_{'9' * 24}"
+        seen: set[tuple[str, str, str]] = set()
+
+        from oc_workflow import spool as spool_mod
+
+        real_rename = spool_mod.rename_noreplace
+        real_fsync = os.fsync
+        renamed_flag = [False]
+
+        def tracking_rename(dir_fd: int, old_name: str, new_name: str) -> None:
+            real_rename(dir_fd, old_name, new_name)
+            renamed_flag[0] = True
+
+        def fail_parent_fsync_after_rename(fd: int) -> None:
+            if renamed_flag[0]:
+                raise OSError(errno.EIO, "injected parent fsync failure")
+            real_fsync(fd)
+
+        with (
+            mock.patch.object(spool_mod, "rename_noreplace", side_effect=tracking_rename),
+            mock.patch("oc_workflow.spool.os.fsync", side_effect=fail_parent_fsync_after_rename),
+        ):
+            with self.assertRaises(OSError):
+                prepare_gate_spool(
+                    state_root=self.state_root,
+                    run_id=_RUN_ID,
+                    item_id=item_id,
+                    repo_id=_REPO_ID,
+                    probe_result=snap,
+                    verify_evidence=ev1,
+                    same_incarnation_spools=seen,
+                    daemon_incarnation=_DAEMON_INCARNATION,
+                )
+        self.assertTrue(renamed_flag[0])
+        self.assertIn((_DAEMON_INCARNATION, _RUN_ID, item_id), seen)
+
+        # Matching same-incarnation retry restores item_fd + 4 ancestor directory fsyncs
+        fsynced_dev_inos: set[tuple[int, int]] = set()
+
+        def recording_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            fsynced_dev_inos.add((st.st_dev, st.st_ino))
+            real_fsync(fd)
+
+        with mock.patch("oc_workflow.spool.os.fsync", side_effect=recording_fsync):
+            reused = prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+                same_incarnation_spools=seen,
+                daemon_incarnation=_DAEMON_INCARNATION,
+            )
+        self.assertEqual(reused.spool_relpath, f"gates/{item_id}")
+        inbox_spool_dir = self.state_root / _INBOX_SPOOL_DIRNAME
+        run_dir = inbox_spool_dir / _RUN_ID
+        gates_dir = run_dir / "gates"
+        spool_dir = gates_dir / item_id
+        for expected_dir in (spool_dir, gates_dir, run_dir, inbox_spool_dir, self.state_root):
+            dir_st = os.stat(expected_dir)
+            self.assertIn((dir_st.st_dev, dir_st.st_ino), fsynced_dev_inos)
+
+        # Mismatched payload on retry is rejected with SPOOL_REUSE_MISMATCH
+        ev_mismatch = self._make_evidence(excerpt="different")
+        with self.assertRaises(WorkspaceProbeError) as ctx_mm:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev_mismatch,
+                same_incarnation_spools=seen,
+                daemon_incarnation=_DAEMON_INCARNATION,
+            )
+        self.assertEqual(ctx_mm.exception.code, "SPOOL_REUSE_MISMATCH")
+
+        # Prior-incarnation spool without same_incarnation_spools entry is rejected
+        empty_seen: set[tuple[str, str, str]] = set()
+        with self.assertRaises(WorkspaceProbeError) as ctx_stale:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+                same_incarnation_spools=empty_seen,
+                daemon_incarnation=_DAEMON_INCARNATION,
+            )
+        self.assertEqual(ctx_stale.exception.code, "STALE_PRIOR_INCARNATION_SPOOL")
+
+        with self.assertRaises(WorkspaceProbeError) as ctx_other_inc:
+            prepare_gate_spool(
+                state_root=self.state_root,
+                run_id=_RUN_ID,
+                item_id=item_id,
+                repo_id=_REPO_ID,
+                probe_result=snap,
+                verify_evidence=ev1,
+                same_incarnation_spools=seen,
+                daemon_incarnation="e" * 64,
+            )
+        self.assertEqual(ctx_other_inc.exception.code, "STALE_PRIOR_INCARNATION_SPOOL")
+
 
 class TestLifecycleFenceT217(unittest.TestCase):
     """T2.17(a)-(f): End-to-end LaneWorktreeProbeFence invariants & TOCTOU detection."""
@@ -1038,6 +1419,20 @@ class TestLifecycleFenceT217(unittest.TestCase):
         self.wt_st = os.stat(self.wt_dir)
         self.store = open_workflow_store(self.state_root)
         self.ownership, self.lane_fence, self.lease_port = _seed_running_lane_db(self.store)
+        self.staging = WorkflowStagingManager(self.state_root)
+        self.degraded_port = _FakeDegradedPort(False)
+        self.engine_clock = FakeClock(start_us=_NOW_US)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.engine_clock,
+            daemon_incarnation=_DAEMON_INCARNATION,
+            degraded_port=self.degraded_port,
+            boot_barrier_completed=True,
+            supervisor_epoch=1,
+        )
+        self.degraded_checker = self.engine.assert_store_not_degraded
         self.cg_dir, self.cgroup = _open_fake_cgroup(self.root, "populated 0\n")
         self.clock = lambda: _NOW_US + 1_000_000
 
@@ -1070,7 +1465,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_running = FakePodmanPort(state=replace(base_state, running=True, status="running", pid=1234))
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_running, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_running,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_CONTAINER_STILL_ALIVE)
 
@@ -1078,7 +1478,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_quiesced = FakePodmanPort(state=base_state)
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_quiesced, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_quiesced,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_CONTAINER_CGROUP_NOT_QUIESCED)
 
@@ -1097,6 +1502,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
             port=port,
             request=self._make_request(),
             lease_port=self.lease_port,
+            degraded_checker=self.degraded_checker,
             clock=self.clock,
         )
         self.assertEqual(out, b"probe-ok")
@@ -1123,7 +1529,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port = FakePodmanPort(state=state)
                 with self.assertRaises(WorkspaceProbeError) as ctx:
                     run_workspace_probe(
-                        db=self.store, port=port, request=req, lease_port=self.lease_port, clock=self.clock
+                        db=self.store,
+                        port=port,
+                        request=req,
+                        lease_port=self.lease_port,
+                        degraded_checker=self.degraded_checker,
+                        clock=self.clock,
                     )
                 self.assertEqual(ctx.exception.code, ERR_LANE_UNMANAGED_RESTART_POLICY)
 
@@ -1133,7 +1544,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_lbl = FakePodmanPort(state=replace(base_state, labels=bad_labels))
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_lbl, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_lbl,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_OWNERSHIP_MISMATCH)
 
@@ -1141,7 +1557,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_bind = FakePodmanPort(state=replace(base_state, workspace_mount_dev_ino=(0, 0)))
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_bind, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_bind,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_WORKTREE_BIND_MISMATCH)
 
@@ -1150,21 +1571,36 @@ class TestLifecycleFenceT217(unittest.TestCase):
         bad_img_req = replace(req, pinned_image_id="localhost/probe:latest")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_ok, request=bad_img_req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_ok,
+                request=bad_img_req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, "UNPINNED_PROBE_IMAGE_ID")
 
         bad_mcs_req = replace(req, mcs_level="disable")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_ok, request=bad_mcs_req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_ok,
+                request=bad_mcs_req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, "INVALID_PROBE_MCS_LEVEL")
 
         empty_script_req = replace(req, probe_script="   ")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_ok, request=empty_script_req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_ok,
+                request=empty_script_req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, "INVALID_PROBE_SCRIPT")
 
@@ -1186,7 +1622,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
 
         # P1-1 also enforced directly inside build_probe_podman_argv
         with acquire_worktree_probe_fence(
-            db=self.store, port=port_ok, request=req, lease_port=self.lease_port, clock=self.clock
+            db=self.store,
+            port=port_ok,
+            request=req,
+            lease_port=self.lease_port,
+            degraded_checker=self.degraded_checker,
+            clock=self.clock,
         ) as good_fence:
             injected_fence = replace(good_fence, verified_worktree_host_path=self.root / "x,readonly=false")
             with self.assertRaises(WorkspaceProbeError) as ctx:
@@ -1212,7 +1653,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
             with self.subTest(cross_case=idx):
                 with self.assertRaises(WorkspaceProbeError) as ctx:
                     run_workspace_probe(
-                        db=self.store, port=port_ok, request=bad_req, lease_port=self.lease_port, clock=self.clock
+                        db=self.store,
+                        port=port_ok,
+                        request=bad_req,
+                        lease_port=self.lease_port,
+                        degraded_checker=self.degraded_checker,
+                        clock=self.clock,
                     )
                 self.assertEqual(ctx.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
 
@@ -1235,6 +1681,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port=port_ok,
                 request=req,
                 lease_port=None,  # type: ignore[arg-type]
+                degraded_checker=self.degraded_checker,
                 clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
@@ -1249,7 +1696,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
             port_dup = FakePodmanPort(state=base_state)
             with self.assertRaises(WorkspaceProbeError) as ctx:
                 with acquire_worktree_probe_fence(
-                    db=self.store, port=port_dup, request=req, lease_port=self.lease_port, clock=self.clock
+                    db=self.store,
+                    port=port_dup,
+                    request=req,
+                    lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
+                    clock=self.clock,
                 ):
                     pass
             self.assertEqual(ctx.exception.code, ERR_WORKTREE_PROBE_IN_PROGRESS)
@@ -1265,7 +1717,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
 
         port = FakePodmanPort(state=base_state, on_run=try_concurrent_transition)
         out = run_workspace_probe(
-            db=self.store, port=port, request=req, lease_port=self.lease_port, clock=self.clock
+            db=self.store,
+            port=port,
+            request=req,
+            lease_port=self.lease_port,
+            degraded_checker=self.degraded_checker,
+            clock=self.clock,
         )
         self.assertEqual(out, b"probe-ok")
         # Permanent lockfile persists with identical inode after release (never unlinked!)
@@ -1298,7 +1755,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
             port_two_proc = FakePodmanPort(state=base_state)
             with self.assertRaises(WorkspaceProbeError) as ctx:
                 with acquire_worktree_probe_fence(
-                    db=self.store, port=port_two_proc, request=req, lease_port=self.lease_port, clock=self.clock
+                    db=self.store,
+                    port=port_two_proc,
+                    request=req,
+                    lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
+                    clock=self.clock,
                 ):
                     pass
             self.assertEqual(ctx.exception.code, ERR_WORKTREE_PROBE_IN_PROGRESS)
@@ -1328,7 +1790,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_close = FakePodmanPort(state=base_state)
         patcher = mock.patch("oc_workflow.probe.os.close", side_effect=flaky_close)
         ctx_mgr = acquire_worktree_probe_fence(
-            db=self.store, port=port_close, request=req, lease_port=self.lease_port, clock=self.clock
+            db=self.store,
+            port=port_close,
+            request=req,
+            lease_port=self.lease_port,
+            degraded_checker=self.degraded_checker,
+            clock=self.clock,
         )
         ctx_mgr.__enter__()
         patcher.start()
@@ -1350,7 +1817,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port1.on_run = lambda _argv: (setattr(port1, "state", replace(base_state, restart_count=1)) or b"ok")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port1, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port1,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, f"{ERR_PROBE_LIFECYCLE_FENCE_BROKEN}:CONTAINER_LIFECYCLE_CHANGED")
 
@@ -1364,7 +1836,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port2.on_run = lambda _argv: (port2.containers.append(rogue) or b"ok")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port2, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port2,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(
             ctx.exception.code,
@@ -1381,7 +1858,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port3.on_run = lambda _argv: (port3.containers.append(rogue_anc) or b"ok")
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port3, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port3,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(
             ctx.exception.code,
@@ -1401,7 +1883,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port_lock.on_run = swap_lockfile
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port_lock, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port_lock,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, f"{ERR_PROBE_LIFECYCLE_FENCE_BROKEN}:LOCK_INODE_CHANGED")
 
@@ -1416,7 +1903,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port4.on_run = mutate_db
         with self.assertRaises(WorkspaceProbeError) as ctx:
             run_workspace_probe(
-                db=self.store, port=port4, request=req, lease_port=self.lease_port, clock=self.clock
+                db=self.store,
+                port=port4,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
+                clock=self.clock,
             )
         self.assertEqual(
             ctx.exception.code,
@@ -1434,7 +1926,12 @@ class TestLifecycleFenceT217(unittest.TestCase):
         port5 = FakePodmanPort(state=base_state)
         broken_port = BrokenPort(state=base_state)
         with acquire_worktree_probe_fence(
-            db=self.store, port=port5, request=req, lease_port=self.lease_port, clock=self.clock
+            db=self.store,
+            port=port5,
+            request=req,
+            lease_port=self.lease_port,
+            degraded_checker=self.degraded_checker,
+            clock=self.clock,
         ) as fence:
             with self.assertRaises(WorkspaceProbeError) as ctx:
                 assert_probe_fence_intact_post_capture(
@@ -1442,6 +1939,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                     port=broken_port,
                     fence=fence,
                     lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
                     clock=self.clock,
                 )
             self.assertEqual(ctx.exception.code, f"{ERR_PROBE_LIFECYCLE_FENCE_BROKEN}:INNER")
@@ -1459,6 +1957,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port=port,
                 request=post_restart_req,
                 lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
                 clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
@@ -1471,6 +1970,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port=port,
                 request=lost_cg_req,
                 lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
                 clock=self.clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
@@ -1483,6 +1983,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port=port,
                 request=req,
                 lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
                 clock=expired_clock,
             )
         self.assertEqual(ctx.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
@@ -1510,6 +2011,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
                 port=port,
                 request=req,
                 lease_port=self.lease_port,
+                degraded_checker=self.degraded_checker,
                 clock=clock_observing_tx,
             )
         self.assertEqual(
@@ -1518,6 +2020,193 @@ class TestLifecycleFenceT217(unittest.TestCase):
         )
         # Both pre-launch and post-capture clock samples must run strictly inside BEGIN IMMEDIATE.
         self.assertEqual(in_tx_samples, [True, True])
+
+    def test_p1_1_cgroup_quiescence_rejects_live_dir_without_events_and_fifo(self) -> None:
+        # 1. Live empty directory (st_nlink >= 1) lacking cgroup.events -> False
+        live_empty = self.root / "live-empty-cg"
+        live_empty.mkdir(mode=0o700)
+        fd_live = os.open(str(live_empty), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st_live = os.fstat(fd_live)
+            self.assertGreaterEqual(st_live.st_nlink, 1)
+            cg_live = VerifiedCgroupIdentity(
+                dir_fd=fd_live,
+                st_dev=st_live.st_dev,
+                st_ino=st_live.st_ino,
+                container_id=_CONTAINER_ID,
+                incarnation_id=_INC_1,
+            )
+            self.assertFalse(verified_cgroup_retired_or_unpopulated(cg_live))
+        finally:
+            os.close(fd_live)
+
+        # 2. /sys/fs/cgroup (if present on host) has no cgroup.events and st_nlink >= 1 -> False
+        sys_cg = Path("/sys/fs/cgroup")
+        if sys_cg.is_dir():
+            fd_sys = os.open(str(sys_cg), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                st_sys = os.fstat(fd_sys)
+                cg_sys = VerifiedCgroupIdentity(
+                    dir_fd=fd_sys,
+                    st_dev=st_sys.st_dev,
+                    st_ino=st_sys.st_ino,
+                    container_id=_CONTAINER_ID,
+                    incarnation_id=_INC_1,
+                )
+                self.assertFalse(verified_cgroup_retired_or_unpopulated(cg_sys))
+            finally:
+                os.close(fd_sys)
+
+        # 3. Genuinely rmdir'd directory (st_nlink == 0) still returns True
+        retired_dir = self.root / "retired-cg"
+        retired_dir.mkdir(mode=0o700)
+        fd_ret = os.open(str(retired_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st_ret = os.fstat(fd_ret)
+            cg_ret = VerifiedCgroupIdentity(
+                dir_fd=fd_ret,
+                st_dev=st_ret.st_dev,
+                st_ino=st_ret.st_ino,
+                container_id=_CONTAINER_ID,
+                incarnation_id=_INC_1,
+            )
+            retired_dir.rmdir()
+            self.assertEqual(os.fstat(fd_ret).st_nlink, 0)
+            self.assertTrue(verified_cgroup_retired_or_unpopulated(cg_ret))
+        finally:
+            os.close(fd_ret)
+
+        # 4. FIFO named cgroup.events returns False immediately without hanging
+        fifo_dir = self.root / "fifo-cg"
+        fifo_dir.mkdir(mode=0o700)
+        os.mkfifo(str(fifo_dir / _CGROUP_EVENTS), 0o600)
+        fd_fifo = os.open(str(fifo_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st_fifo = os.fstat(fd_fifo)
+            cg_fifo = VerifiedCgroupIdentity(
+                dir_fd=fd_fifo,
+                st_dev=st_fifo.st_dev,
+                st_ino=st_fifo.st_ino,
+                container_id=_CONTAINER_ID,
+                incarnation_id=_INC_1,
+            )
+            self.assertFalse(verified_cgroup_retired_or_unpopulated(cg_fifo))
+        finally:
+            os.close(fd_fifo)
+
+    def test_p2_4_degraded_and_pre_boot_gates_probe_execution_and_capture(self) -> None:
+        base_state = _make_quiesced_state(self.ownership, (self.wt_st.st_dev, self.wt_st.st_ino))
+        req = self._make_request()
+
+        # 1. Missing degraded_checker (None) fails closed with STORE_DEGRADED_HALT
+        port_none = FakePodmanPort(state=base_state)
+        with self.assertRaises(WorkflowDegradedError) as ctx_none:
+            run_workspace_probe(
+                db=self.store,
+                port=port_none,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=None,  # type: ignore[arg-type]
+                clock=self.clock,
+            )
+        self.assertEqual(ctx_none.exception.code, ERR_STORE_DEGRADED_HALT)
+        self.assertEqual(port_none.run_calls, 0)
+
+        with self.assertRaises(WorkflowDegradedError) as ctx_step:
+            assert_exclusive_lane_lease_and_step(
+                self.store,
+                run_id=_RUN_ID,
+                lane_key=_LANE_KEY,
+                expected_fence=self.lane_fence,
+                current_daemon_incarnation=_DAEMON_INCARNATION,
+                lease_port=self.lease_port,
+                degraded_checker=None,  # type: ignore[arg-type]
+                clock=self.clock,
+            )
+        self.assertEqual(ctx_step.exception.code, ERR_STORE_DEGRADED_HALT)
+
+        # 2. Pre-boot WorkflowEngine (boot_barrier_completed=False) never invokes run_bounded_probe
+        pre_boot_engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.engine_clock,
+            daemon_incarnation=_DAEMON_INCARNATION,
+            degraded_port=_FakeDegradedPort(False),
+            boot_barrier_completed=False,
+            supervisor_epoch=1,
+        )
+        port_preboot = FakePodmanPort(state=base_state)
+        with self.assertRaises(WorkflowDegradedError) as ctx_pb:
+            run_workspace_probe(
+                db=self.store,
+                port=port_preboot,
+                request=req,
+                lease_port=self.lease_port,
+                degraded_checker=pre_boot_engine.assert_store_not_degraded,
+                clock=self.clock,
+            )
+        self.assertEqual(ctx_pb.exception.code, ERR_STORE_DEGRADED_HALT)
+        self.assertEqual(port_preboot.run_calls, 0)
+
+        # 3. Degraded WorkflowEngine (hub_is_degraded=True) never invokes run_bounded_probe
+        self.degraded_port.hub_is_degraded = True
+        port_deg = FakePodmanPort(state=base_state)
+        try:
+            with self.assertRaises(WorkflowDegradedError) as ctx_deg:
+                run_workspace_probe(
+                    db=self.store,
+                    port=port_deg,
+                    request=req,
+                    lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
+                    clock=self.clock,
+                )
+            self.assertEqual(ctx_deg.exception.code, ERR_STORE_DEGRADED_HALT)
+            self.assertEqual(port_deg.run_calls, 0)
+        finally:
+            self.degraded_port.hub_is_degraded = False
+
+        # 4. Degradation triggered after fence acquisition but before run_bounded_probe blocks probe launch
+        port_pre_launch = FakePodmanPort(
+            state=base_state,
+            on_list_containers=lambda: setattr(self.degraded_port, "hub_is_degraded", True),
+        )
+        try:
+            with self.assertRaises(WorkflowDegradedError) as ctx_pl:
+                run_workspace_probe(
+                    db=self.store,
+                    port=port_pre_launch,
+                    request=req,
+                    lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
+                    clock=self.clock,
+                )
+            self.assertEqual(ctx_pl.exception.code, ERR_STORE_DEGRADED_HALT)
+            self.assertEqual(port_pre_launch.run_calls, 0)
+        finally:
+            self.degraded_port.hub_is_degraded = False
+
+        # 5. Degradation triggered mid-capture prevents acceptance of probe output
+        def degrade_mid_capture(_argv: Sequence[str]) -> bytes:
+            self.degraded_port.hub_is_degraded = True
+            return b"untrusted-captured-output"
+
+        port_mid = FakePodmanPort(state=base_state, on_run=degrade_mid_capture)
+        try:
+            with self.assertRaises(WorkflowDegradedError) as ctx_mid:
+                run_workspace_probe(
+                    db=self.store,
+                    port=port_mid,
+                    request=req,
+                    lease_port=self.lease_port,
+                    degraded_checker=self.degraded_checker,
+                    clock=self.clock,
+                )
+            self.assertEqual(ctx_mid.exception.code, ERR_STORE_DEGRADED_HALT)
+            self.assertEqual(port_mid.run_calls, 1)
+        finally:
+            self.degraded_port.hub_is_degraded = False
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from oc_workflow.errors import (
 )
 from oc_workflow.inbox import (
     CodeReviewPinAssertion,
+    ERR_CURSOR_SNAPSHOT_CHANGED,
     ERR_INVALID_ACTION_FOR_REVISION,
     ERR_INVALID_NOTE,
     ERR_SESSION_FENCED,
@@ -38,6 +39,11 @@ from oc_workflow.inbox import (
     HumanInboxService,
     InboxResolveCommand,
     InboxSession,
+    REDACTED_MARKER,
+    _RejectedAuditLimiter,
+    _ResolveReject,
+    _resolve_target_lane_seq,
+    compute_content_digest,
     compute_gate_dedupe_and_item_id,
     compute_review_pin_v2_sha256,
     db_status_to_wire,
@@ -87,6 +93,7 @@ _OPERATOR_ID = "op-alice"
 _REPO_ID = "oc-sandbox"
 _WORKFLOW_ID = "builtin/prd-delivery-pipeline"
 _SESS_DASH = "sess-dash-1"
+_SQL_COUNT_RECEIPTS = "SELECT COUNT(*) AS cnt FROM audit_log WHERE action = 'HumanDecisionReceipt'"
 
 _PIPELINE_TOML = """
 schema_version = 1
@@ -1006,7 +1013,7 @@ class TestHumanInboxService(unittest.TestCase):
         self.assertNotIn("\ufffd", p0.page_text)
         self.assertNotIn("\ufffd", p1.page_text)
 
-        # Mutex-guarded retire_session evicts coverage -> mark_reviewed fails until re-fetched
+        # Mutex-guarded retire_session permanently fences retired generation & evicts coverage
         self.h.inbox.retire_session(self.h.session.session_id, self.h.session.session_generation)
         mr_cmd = InboxResolveCommand(
             item_id=posted.item_id,
@@ -1015,21 +1022,33 @@ class TestHumanInboxService(unittest.TestCase):
             pins=pins,
             note="Looks great!",
         )
-        with self.assertRaises(InboxResolveError) as ctx_ev2:
+        with self.assertRaises(InboxResolveError) as ctx_fenced:
             self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, mr_cmd)
+        self.assertEqual(ctx_fenced.exception.code, ERR_SESSION_FENCED)
+
+        # Newly issued live generation (session_generation + 1) requires fresh coverage then succeeds
+        next_session = InboxSession(
+            session_id=self.h.session.session_id,
+            principal_id=self.h.session.principal_id,
+            daemon_incarnation=self.h.session.daemon_incarnation,
+            session_generation=self.h.session.session_generation + 1,
+            session_audit_id="audit-sess-2",
+        )
+        with self.assertRaises(InboxResolveError) as ctx_ev2:
+            self.h.inbox.resolve_item(self.h.operator_dash, next_session, mr_cmd)
         self.assertEqual(ctx_ev2.exception.code, ERR_EVIDENCE_NOT_VIEWED)
 
         for idx in range(3):
             self.h.inbox.read_artifact_page(
                 self.h.operator_dash,
-                self.h.session,
+                next_session,
                 owner_scope=f"run:{run_id}",
                 item_id=posted.item_id,
                 blob_sha256=spool.diff_digest,
                 cursor=idx,
                 item_revision=1,
             )
-        res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, mr_cmd)
+        res = self.h.inbox.resolve_item(self.h.operator_dash, next_session, mr_cmd)
         self.assertEqual(res.action_id, "approve")
         self.assertEqual(res.new_item_revision, 2)
         self.assertEqual(res.invalidated_item_ids, (posted.item_id,))
@@ -1038,8 +1057,8 @@ class TestHumanInboxService(unittest.TestCase):
         self.assertEqual(res.receipt.verified_review_pin_v2_sha256, pins.review_pin_v2_sha256)
         self.assertEqual(
             self.h.inbox.ledger.viewed_pages(
-                session_id=self.h.session.session_id,
-                session_generation=self.h.session.session_generation,
+                session_id=next_session.session_id,
+                session_generation=next_session.session_generation,
                 item_id=posted.item_id,
                 item_revision=1,
                 artifact_digest=spool.artifact_digest,
@@ -1047,7 +1066,7 @@ class TestHumanInboxService(unittest.TestCase):
             frozenset(),
         )
         with self.assertRaises(InboxResolveError) as ctx_dup:
-            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
+            self.h.inbox.resolve_item(self.h.operator_dash, next_session, approve_cmd)
         self.assertEqual(ctx_dup.exception.code, ERR_STALE_ITEM_REVISION)
         with self.h.store.read_conn() as conn:
             verify_audit_chain(conn)
@@ -1522,6 +1541,493 @@ class TestHumanInboxService(unittest.TestCase):
                 conn.execute("SELECT COUNT(*) AS cnt FROM audit_log").fetchone()["cnt"]
             )
         self.assertEqual(audit_before, audit_after)
+
+    def test_stage1_stage2_redaction_evidence_keys_and_cross_page_boundary(self) -> None:
+        # Build a 2-page diff where a synthetic token straddles byte 16383..16384
+        boundary_secret = "ghp_0123456789abcdef0123456789abcdef"
+        pad_len = EVIDENCE_PAGE_BYTES - 10
+        diff = (
+            b"a" * pad_len
+            + boundary_secret.encode(_UTF8)
+            + "\n\x9b31mred\x1b]0;evil\x07\u202e\u200b".encode(_UTF8)
+            + b"https://alice:s3cr3tpass@example.test/repo\n"
+            + b"-----BEGIN RSA PRIVATE KEY-----\nMIIFAKEKEYDATA\n-----END RSA PRIVATE KEY-----\n"
+            + b"z" * 400
+        )
+        run_id, _, spool, posted = self.h.start_run_at_human_gate(diff_bytes=diff)
+        self.assertEqual(posted.total_pages, 2)
+
+        # Inject Stage-1 control/C1/BiDi/ZW + Stage-2 synthetic credentials into DB fields
+        # and recompute content_digest + review_pin_v2_sha256 so pin_verified stays True.
+        raw_title = "PR \x9b31m\u202e\u200bBearer tok_abcdef123456 sk-test1234567890"
+        raw_summary = (
+            "Check \x1b[32mgreen\x1b[0m \x1b]0;title\x07 "
+            "ghu_abcdef12345678 ghs_12345678abcdef "
+            "AKIA1234567890AB ASIA1234567890CD AIzaSyFakeKey12345678 "
+            "api_key=fixture_secret_999"
+        )
+        with self.h.store.write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT i.*, r.workflow_plan_digest, s.spec_digest
+                  FROM human_inbox_items i
+                  JOIN workflow_runs r ON r.run_id = i.workflow_run_id
+                  JOIN workflow_spec_snapshots s
+                    ON s.workflow_plan_digest = r.workflow_plan_digest
+                 WHERE i.item_id = ?
+                """,
+                (posted.item_id,),
+            ).fetchone()
+            ev = json.loads(str(row["evidence_json"]))
+            ev["authorization"] = "Basic dXNlcjpwYXNz"
+            ev["token_ghp_0123456789abcdef"] = "val1"
+            ev["authorization: Bearer key_secret_12345"] = "val2"
+            ev["secret=key_embedded_val"] = "val3"
+            ev["nested"] = {
+                "client_secret": "nested_super_secret",
+                "note": "ok \u202e token=inline_secret_value",
+                "safe_count": 3,
+            }
+            ev_json = json.dumps(ev, sort_keys=True, separators=(",", ":"))
+            new_content_digest = compute_content_digest(
+                raw_title, raw_summary, ev_json, str(row["actions_json"])
+            )
+            action_ids = [a["action_id"] for a in json.loads(str(row["actions_json"]))]
+            new_pin_v2 = compute_review_pin_v2_sha256(
+                {
+                    "actions": action_ids,
+                    "content_digest": new_content_digest,
+                    "diff_digest": row["diff_digest"],
+                    "expected_artifact_digest": row["expected_artifact_digest"],
+                    "expected_base_commit_sha": row["expected_base_commit_sha"],
+                    "expected_commit_sha": row["expected_commit_sha"],
+                    "expected_lane_seq": row["expected_lane_seq"],
+                    "expected_repo_id": row["expected_repo_id"],
+                    "expected_tree_oid": row["expected_tree_oid"],
+                    "item_id": row["item_id"],
+                    "item_revision": row["item_revision"],
+                    "lane_key": row["lane_key"],
+                    "run_id": row["workflow_run_id"],
+                    "spec_digest": row["spec_digest"],
+                    "step_id": row["step_id"],
+                    "target_addr": row["target_addr"],
+                    "target_incarnation_id": row["target_incarnation_id"],
+                    "total_pages": ev["total_pages"],
+                    "workflow_plan_digest": row["workflow_plan_digest"],
+                }
+            )
+            conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET title = ?, summary_md = ?, evidence_json = ?,
+                       content_digest = ?, review_pin_v2_sha256 = ?
+                 WHERE item_id = ?
+                """,
+                (raw_title, raw_summary, ev_json, new_content_digest, new_pin_v2, posted.item_id),
+            )
+
+        projected = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+        )
+        self.assertTrue(projected["pin_verified"])
+        self.assertEqual(projected["content_digest"], new_content_digest)
+        for forbidden in (
+            "\x9b",
+            "\x1b",
+            "\u202e",
+            "\u200b",
+            "tok_abcdef123456",
+            "sk-test1234567890",
+            "ghu_abcdef12345678",
+            "ghs_12345678abcdef",
+            "AKIA1234567890AB",
+            "ASIA1234567890CD",
+            "AIzaSyFakeKey12345678",
+            "fixture_secret_999",
+        ):
+            self.assertNotIn(forbidden, projected["title"])
+            self.assertNotIn(forbidden, projected["summary_md"])
+        self.assertIn(REDACTED_MARKER, projected["title"])
+        self.assertIn(REDACTED_MARKER, projected["summary_md"])
+        self.assertEqual(projected["evidence"]["authorization"], REDACTED_MARKER)
+        self.assertEqual(projected["evidence"]["nested"]["client_secret"], REDACTED_MARKER)
+        self.assertNotIn("inline_secret_value", projected["evidence"]["nested"]["note"])
+        self.assertNotIn("\u202e", projected["evidence"]["nested"]["note"])
+        self.assertEqual(projected["evidence"]["nested"]["safe_count"], 3)
+        ev_serialized = json.dumps(projected["evidence"])
+        for leaked_key_secret in (
+            "ghp_0123456789abcdef",
+            "key_secret_12345",
+            "key_embedded_val",
+            "val1",
+            "val2",
+            "val3",
+        ):
+            self.assertNotIn(leaked_key_secret, ev_serialized)
+
+        # Read both artifact pages: boundary-straddling secret must be redacted on BOTH pages
+        p0 = self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=0,
+            item_revision=1,
+        )
+        p1 = self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=1,
+            item_revision=1,
+        )
+        self.assertEqual(p0.page_bytes + p1.page_bytes, diff)
+        self.assertEqual(p0.artifact_digest, spool.artifact_digest)
+        self.assertEqual(p1.artifact_digest, spool.artifact_digest)
+        for leak in (
+            "ghp_012345",
+            "6789abcdef0123456789abcdef",
+            "s3cr3tpass",
+            "MIIFAKEKEYDATA",
+            "\x9b",
+            "\x1b",
+            "\u202e",
+            "\u200b",
+        ):
+            self.assertNotIn(leak, p0.page_text)
+            self.assertNotIn(leak, p1.page_text)
+        self.assertIn(REDACTED_MARKER, p0.page_text)
+        self.assertIn(REDACTED_MARKER, p1.page_text)
+
+        # Raw artifact_digest & EvidenceCoverageLedger binding still allow approve!
+        pins = self.h.build_pins(run_id, posted.item_id)
+        approve_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="approve",
+            pins=pins,
+        )
+        res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
+        self.assertEqual(res.action_id, "approve")
+
+    def test_live_lane_state_target_and_pin_drift_rejected(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+        with self.h.store.read_conn() as conn:
+            orig_lane = dict(
+                conn.execute(
+                    """
+                    SELECT target_addr, target_incarnation_id, pinned_commit_sha
+                      FROM workflow_lane_state
+                     WHERE run_id = ? AND lane_key = 'main'
+                    """,
+                    (run_id,),
+                ).fetchone()
+            )
+
+        mutations = (
+            ("target_addr", "sbx://drifted-target"),
+            ("target_incarnation_id", "f" * 64),
+            ("pinned_commit_sha", "9" * 40),
+        )
+        for col, mutated_val in mutations:
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    f"UPDATE workflow_lane_state SET {col} = ? WHERE run_id = ? AND lane_key = 'main'",
+                    (mutated_val, run_id),
+                )
+            with self.assertRaises(InboxResolveError) as ctx_drift:
+                self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+            self.assertEqual(ctx_drift.exception.code, ERR_TARGET_CHANGED)
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    f"UPDATE workflow_lane_state SET {col} = ? WHERE run_id = ? AND lane_key = 'main'",
+                    (orig_lane[col], run_id),
+                )
+
+        with self.h.store.read_conn() as conn:
+            receipts = conn.execute(_SQL_COUNT_RECEIPTS).fetchone()
+        self.assertEqual(int(receipts["cnt"]), 0)
+
+    def test_retired_and_superseded_session_generations_permanently_fenced(self) -> None:
+        run_id, _, spool, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+
+        # Retire generation 1 permanently
+        self.h.inbox.retire_session(self.h.session.session_id, 1)
+        with self.assertRaises(InboxResolveError) as ctx_art:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{run_id}",
+                item_id=posted.item_id,
+                blob_sha256=spool.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_art.exception.code, ERR_SESSION_FENCED)
+        with self.assertRaises(InboxResolveError) as ctx_res:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_res.exception.code, ERR_SESSION_FENCED)
+        self.assertEqual(
+            self.h.inbox.ledger.viewed_pages(
+                session_id=self.h.session.session_id,
+                session_generation=1,
+                item_id=posted.item_id,
+                item_revision=1,
+                artifact_digest=spool.artifact_digest,
+            ),
+            frozenset(),
+        )
+
+        # Generation 3 activates -> older generation 2 is superseded and fenced
+        gen3 = InboxSession(
+            session_id=self.h.session.session_id,
+            principal_id=_OPERATOR_ID,
+            daemon_incarnation=INCARNATION_A,
+            session_generation=3,
+            session_audit_id="audit-gen3",
+        )
+        gen2 = InboxSession(
+            session_id=self.h.session.session_id,
+            principal_id=_OPERATOR_ID,
+            daemon_incarnation=INCARNATION_A,
+            session_generation=2,
+            session_audit_id="audit-gen2",
+        )
+        self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            gen3,
+            owner_scope=f"run:{run_id}",
+            item_id=posted.item_id,
+            blob_sha256=spool.diff_digest,
+            cursor=0,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_sup:
+            self.h.inbox.resolve_item(self.h.operator_dash, gen2, rej_cmd)
+        self.assertEqual(ctx_sup.exception.code, ERR_SESSION_FENCED)
+
+        # Full session retirement (session_generation=None) fences even future generations
+        self.h.inbox.retire_session(self.h.session.session_id, None)
+        gen99 = InboxSession(
+            session_id=self.h.session.session_id,
+            principal_id=_OPERATOR_ID,
+            daemon_incarnation=INCARNATION_A,
+            session_generation=99,
+            session_audit_id="audit-gen99",
+        )
+        with self.assertRaises(InboxResolveError) as ctx_full:
+            self.h.inbox.resolve_item(self.h.operator_dash, gen99, rej_cmd)
+        self.assertEqual(ctx_full.exception.code, ERR_SESSION_FENCED)
+
+        with self.h.store.read_conn() as conn:
+            receipts = conn.execute(_SQL_COUNT_RECEIPTS).fetchone()
+            awk = conn.execute(
+                "SELECT consumed_at_us FROM workflow_awakeables WHERE token_hash = ?",
+                (posted.awakeable_ref,),
+            ).fetchone()
+        self.assertEqual(int(receipts["cnt"]), 0)
+        self.assertIsNone(awk["consumed_at_us"])
+
+    def test_canonical_spool_relpath_enforced_in_post_gate_and_resolve(self) -> None:
+        run_id, step_id, spool, posted = self.h.start_run_at_human_gate()
+        # 1. post_gate rejects non-canonical spool_relpath
+        bad_relpath_spool = SpoolPinRecord(
+            spool_relpath="gates/evil_other_item",
+            repo_id=spool.repo_id,
+            base_commit_sha=spool.base_commit_sha,
+            commit_sha=spool.commit_sha,
+            tree_oid=spool.tree_oid,
+            diff_digest=spool.diff_digest,
+            diff_size_bytes=spool.diff_size_bytes,
+            total_pages=spool.total_pages,
+            artifact_digest=spool.artifact_digest,
+            verify_evidence_digest=spool.verify_evidence_digest,
+            diff_too_large_for_dashboard=False,
+        )
+        bad_req = GatePostRequest(
+            run_id=run_id,
+            lane_key="main",
+            step_id=step_id,
+            expected_lane_seq=3,
+            item_id="gate_" + "c" * 24,
+            title="Bad relpath",
+            summary_md="Bad relpath",
+            evidence={},
+            actions=("reject",),
+            spool=bad_relpath_spool,
+            gate_ttl_us=1000,
+        )
+        with self.assertRaises(GatePostError) as ctx_post:
+            self.h.inbox.post_gate(bad_req)
+        self.assertEqual(ctx_post.exception.code, "SPOOL_RELPATH_MISMATCH")
+
+        # 2. resolve_item rejects tampered item/lane spool_relpath even when canonical spool verifies
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+        canonical_rel = f"gates/{posted.item_id}"
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET spool_relpath = ? WHERE item_id = ?",
+                ("gates/tampered", posted.item_id),
+            )
+            conn.execute(
+                "UPDATE workflow_lane_state SET spool_relpath = ? WHERE run_id = ? AND lane_key = 'main'",
+                ("gates/tampered", run_id),
+            )
+        with self.assertRaises(InboxResolveError) as ctx_rel:
+            self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
+        self.assertEqual(ctx_rel.exception.code, ERR_TARGET_CHANGED)
+
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET spool_relpath = ? WHERE item_id = ?",
+                (canonical_rel, posted.item_id),
+            )
+            conn.execute(
+                "UPDATE workflow_lane_state SET spool_relpath = ? WHERE run_id = ? AND lane_key = 'main'",
+                (canonical_rel, run_id),
+            )
+            receipts = conn.execute(_SQL_COUNT_RECEIPTS).fetchone()
+        self.assertEqual(int(receipts["cnt"]), 0)
+
+    def test_list_items_keyset_pagination_and_snapshot_seq_fence(self) -> None:
+        shared_scope = "team:ops"
+        run_ids: list[str] = []
+        for idx, prio in enumerate((90, 90, 70, 50, 50)):
+            run_id, _, _, posted = self.h.start_run_at_human_gate(
+                instance_name=f"crew-page-{idx}",
+            )
+            run_ids.append(run_id)
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET owner_scope = ?, priority_rank = ? "
+                    "WHERE item_id = ?",
+                    (shared_scope, prio, posted.item_id),
+                )
+
+        # Walk pages of size 2 using keyset cursor + expected_inbox_seq
+        p1 = self.h.inbox.list_items(self.h.operator_dash, owner_scope=shared_scope, limit=2)
+        self.assertTrue(p1.has_more)
+        self.assertIsNotNone(p1.next_cursor)
+        self.assertEqual(len(p1.items), 2)
+
+        p2 = self.h.inbox.list_items(
+            self.h.operator_dash,
+            owner_scope=shared_scope,
+            limit=2,
+            cursor=p1.next_cursor,
+            expected_inbox_seq=p1.snapshot_seq,
+        )
+        self.assertTrue(p2.has_more)
+        self.assertIsNotNone(p2.next_cursor)
+        self.assertEqual(len(p2.items), 2)
+
+        p3 = self.h.inbox.list_items(
+            self.h.operator_dash,
+            owner_scope=shared_scope,
+            limit=2,
+            cursor=p2.next_cursor,
+            expected_inbox_seq=p1.snapshot_seq,
+        )
+        self.assertFalse(p3.has_more)
+        self.assertIsNone(p3.next_cursor)
+        self.assertEqual(len(p3.items), 1)
+
+        all_ids = [item["item_id"] for page in (p1, p2, p3) for item in page.items]
+        self.assertEqual(len(all_ids), 5)
+        self.assertEqual(len(set(all_ids)), 5)
+        full = self.h.inbox.list_items(self.h.operator_dash, owner_scope=shared_scope, limit=50)
+        self.assertEqual(all_ids, [item["item_id"] for item in full.items])
+
+        # Mutating human_inbox_seq rejects continuation with CURSOR_SNAPSHOT_CHANGED
+        with self.h.store.write_tx() as conn:
+            conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
+        with self.assertRaises(InboxResolveError) as ctx_seq:
+            self.h.inbox.list_items(
+                self.h.operator_dash,
+                owner_scope=shared_scope,
+                limit=2,
+                cursor=p1.next_cursor,
+                expected_inbox_seq=p1.snapshot_seq,
+            )
+        self.assertEqual(ctx_seq.exception.code, ERR_CURSOR_SNAPSHOT_CHANGED)
+
+        with self.assertRaises(WorkflowSchemaError):
+            self.h.inbox.list_items(
+                self.h.operator_dash,
+                owner_scope=shared_scope,
+                limit=2,
+                cursor="bad_cursor",  # type: ignore[arg-type]
+            )
+
+    def test_rejected_audit_limiter_bounds_and_defensive_guards(self) -> None:
+        # 1. Per-session cap (64) and global key cap (1024)
+        limiter = _RejectedAuditLimiter()
+        allowed_for_sess = sum(
+            1 for i in range(80) if limiter.allow(("sess-cap", f"item_{i}", "ERR"), 1_000_000)
+        )
+        self.assertEqual(allowed_for_sess, 64)
+
+        limiter2 = _RejectedAuditLimiter()
+        allowed_global = sum(
+            1 for i in range(1100) if limiter2.allow((f"sess_{i}", f"item_{i}", "ERR"), 1_000_000)
+        )
+        self.assertEqual(allowed_global, 1024)
+
+        # 2. Non-InboxSession passed to resolve_item fails closed without AttributeError
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        rej_cmd = InboxResolveCommand(
+            item_id=posted.item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx_bad_sess:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                "not-a-session",  # type: ignore[arg-type]
+                rej_cmd,
+            )
+        self.assertEqual(ctx_bad_sess.exception.code, ERR_SESSION_FENCED)
+
+        # 3. pin_anomaly recovery rejects non-int / invalid expected_lane_seq cleanly
+        for bad_seq in (None, "corrupt", True, 0, -1):
+            with self.assertRaises(_ResolveReject) as ctx_bad_seq:
+                _resolve_target_lane_seq(
+                    {"expected_lane_seq": bad_seq},
+                    rej_cmd,
+                    anomaly_non_approving=True,
+                )
+            self.assertEqual(ctx_bad_seq.exception.reason_code, ERR_STEP_SUPERSEDED)
+        self.assertEqual(
+            _resolve_target_lane_seq(
+                {"expected_lane_seq": 3},
+                rej_cmd,
+                anomaly_non_approving=True,
+            ),
+            3,
+        )
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -124,7 +125,18 @@ _MSG_ITEM_UNAUTHORIZED = "Item not found or unauthorized"
 _EMPTY_JSON_ARRAY = "[]"
 _REJECT_AUDIT_WINDOW_US = 60 * 1_000_000
 _REJECT_AUDIT_MAX_PER_WINDOW = 8
-_REJECT_AUDIT_MAX_KEYS = 256
+_REJECT_AUDIT_MAX_PER_SESSION = 64
+_REJECT_AUDIT_MAX_KEYS = 1024
+_MAX_EVIDENCE_SANITIZE_DEPTH = 16
+REDACTED_MARKER = "[REDACTED]"
+ERR_CURSOR_SNAPSHOT_CHANGED = "CURSOR_SNAPSHOT_CHANGED"
+_ERR_SPOOL_RELPATH_MISMATCH = "SPOOL_RELPATH_MISMATCH"
+_INVALID_SESSION_AUDIT_ID = "<invalid_session>"
+_COL_SPOOL_RELPATH = "spool_relpath"
+_COL_EXPECTED_LANE_SEQ = "expected_lane_seq"
+_COL_ITEM_ID = "item_id"
+_COL_TARGET_ADDR = "target_addr"
+_COL_TARGET_INCARNATION_ID = "target_incarnation_id"
 
 _DB_TO_WIRE_STATUS: Mapping[str, str] = {
     "open": "pending",
@@ -165,14 +177,122 @@ REVIEW_PIN_V2_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# Stage-1 linear-time stack FSM states for ECMA-48 / VT100 escape stripping.
+_ST_ESC = 1
+_ST_ESC_INT = 2
+_ST_CSI = 3
+_ST_OSC = 4
+_ST_STR = 5
+_ST_OSC_ESC = 6
+_ST_STR_ESC = 7
+_C1_INTRODUCERS: Mapping[int, int] = {
+    0x1B: _ST_ESC,
+    0x9B: _ST_CSI,
+    0x9D: _ST_OSC,
+    0x90: _ST_STR,
+    0x98: _ST_STR,
+    0x9E: _ST_STR,
+    0x9F: _ST_STR,
+}
 _ZERO_WIDTH_CODEPOINTS = frozenset({0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF})
 _BIDI_RANGES = (
     (0x061C, 0x061C),
     (0x200E, 0x200F),
     (0x202A, 0x202E),
     (0x2066, 0x2069),
+)
+_BIDI_CODEPOINTS: frozenset[int] = frozenset(
+    code for lo, hi in _BIDI_RANGES for code in range(lo, hi + 1)
+)
+
+_KEY_NORM_RE = re.compile(r"[^a-z\d]+")
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "envvars",
+    "authheader",
+    "authorization",
+    "proxyauthorization",
+    "cookie",
+    "setcookie",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "privatekey",
+    "apikey",
+    "accesskey",
+    "clientsecret",
+    "bearer",
+    "credential",
+    "xapikey",
+    "xauthtoken",
+    "xgoogapikey",
+    "awakeabletokenhash",
+)
+
+# Stage-2 enumerated credential-pattern redactors (ordered, linear-time).
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z\d ]{0,32}PRIVATE KEY-----[\s\S]*?"
+    r"(?:-----END [A-Z\d ]{0,32}PRIVATE KEY-----|$)"
+)
+_URL_BASIC_AUTH_RE = re.compile(
+    r"(?i)((?:https?|postgres(?:ql)?|redis|ftp|sftp)://)[^\s/@:]+:[^\s/@]*(@|$)"
+)
+_HEADER_QUOTED_RE = re.compile(
+    r"(?i)(?<![a-z\d_.-])"
+    r"((?:proxy[_-]?)?authorization|set[_-]?cookie|cookie|auth[_-]?header|x[_-]?api[_-]?key)"
+    r"([\"']?\s*[:=]\s*)"
+    r"(?:\"(?:\\[\s\S]|[^\"\\])*(?:\"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$))"
+)
+_HEADER_LINE_RE = re.compile(
+    r"(?i)(?<![a-z\d_.-])"
+    r"((?:proxy[_-]?)?authorization|set[_-]?cookie|cookie|auth[_-]?header|x[_-]?api[_-]?key)"
+    r"([ \t]*[:=][ \t]*)[^\s][^\r\n]*"
+)
+_BEARER_BASIC_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[^\s\"',;}{]{4,}")
+_TOKEN_PREFIX_AND_JWT_RE = re.compile(
+    r"(?:"
+    r"sk-ant-[A-Za-z\d_-]{8,}"
+    r"|sk-[A-Za-z\d_-]{8,}"
+    r"|gh[pous]_[A-Za-z\d]{8,}"
+    r"|github_pat_[A-Za-z\d_]{8,}"
+    r"|(?:AKIA|ASIA)[\dA-Z]{12,}"
+    r"|AIza[\dA-Za-z_-]{12,}"
+    r"|xox[bpoas]-[\dA-Za-z-]{8,}"
+    r"|ocjob_[A-Za-z\d_-]{6,}"
+    r"|ocpeer_[A-Za-z\d_-]{6,}"
+    r"|eyJ[A-Za-z\d_-]{8,}\.eyJ[A-Za-z\d_-]{8,}"
+    r"(?:\.(?:[A-Za-z\d_-]{8,}|[A-Za-z\d_-]*$)|$)"
+    r")"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)"
+    r"(password|passwd|pwd|api[_-]?key|access[_-]?key|access[_-]?token"
+    r"|auth[_-]?token|auth[_-]?header|authorization|cookie|set[_-]?cookie"
+    r"|credential|awakeable[_-]?token[_-]?hash|private[_-]?key"
+    r"|client[_-]?secret|secret[_-]?key|secret|token)"
+    r"([\"']?\s*[:=]\s*)"
+    r"(?:\"(?:\\[\s\S]|[^\"\\])*(?:\"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|[^\s\"',;}{]+)"
+)
+
+
+def _replace_url_basic_auth(match: re.Match[str]) -> str:
+    suffix = "@" if match.group(2) == "@" else ""
+    return f"{match.group(1)}{REDACTED_MARKER}{suffix}"
+
+
+def _replace_prefix_groups(match: re.Match[str]) -> str:
+    return f"{match.group(1)}{match.group(2)}{REDACTED_MARKER}"
+
+
+_REDACT_RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
+    (_PEM_BLOCK_RE, lambda _m: REDACTED_MARKER),
+    (_URL_BASIC_AUTH_RE, _replace_url_basic_auth),
+    (_HEADER_QUOTED_RE, _replace_prefix_groups),
+    (_HEADER_LINE_RE, _replace_prefix_groups),
+    (_BEARER_BASIC_RE, lambda _m: REDACTED_MARKER),
+    (_TOKEN_PREFIX_AND_JWT_RE, lambda _m: REDACTED_MARKER),
+    (_KV_SECRET_RE, _replace_prefix_groups),
 )
 
 
@@ -328,7 +448,7 @@ class InboxListResult:
     snapshot_seq: int
     items: tuple[dict[str, Any], ...]
     has_more: bool
-    next_cursor: str | None
+    next_cursor: tuple[int, int, str] | None
 
 
 @dataclass(slots=True)
@@ -348,6 +468,7 @@ class _SpoolPrecheck:
 @dataclass(frozen=True, slots=True)
 class _PinVerifySpec:
     item: Mapping[str, Any]
+    lane: Mapping[str, Any]
     awk: Mapping[str, Any]
     session: InboxSession
     cmd: InboxResolveCommand
@@ -390,6 +511,16 @@ def _safe_str_equal(left: object, right: object) -> bool:
         left.encode(_UTF8, "surrogatepass"),
         right.encode(_UTF8, "surrogatepass"),
     )
+
+
+def _safe_nullable_str_equal(left: object, right: object) -> bool:
+    if left is None and right is None:
+        return True
+    return _safe_str_equal(left, right)
+
+
+def _canonical_spool_relpath(item_id: str) -> str:
+    return f"gates/{item_id}"
 
 
 def db_status_to_wire(db_status: str) -> str:
@@ -526,13 +657,282 @@ def validate_resolution_note(raw: object) -> str | None:
     return None if not normalized.strip() else normalized
 
 
-def _scrub_display_text(raw: str) -> str:
-    stripped = _ANSI_OSC_RE.sub("", _ANSI_CSI_RE.sub("", raw))
+def _is_ignored_escape_pad(code: int) -> bool:
+    return (code < 0x20 and code not in (0x18, 0x1A, 0x1B)) or code == 0x7F
+
+
+def _step_esc_dispatch(stack: list[int], code: int) -> bool:
+    if _is_ignored_escape_pad(code):
+        return True
+    if code in (0x18, 0x1A):
+        stack.pop()
+        return True
+    intro = _C1_INTRODUCERS.get(code)
+    if intro is not None:
+        stack.append(intro)
+        return True
+    if code == 0x5B:
+        stack[-1] = _ST_CSI
+        return True
+    if code == 0x5D:
+        stack[-1] = _ST_OSC
+        return True
+    if code in (0x50, 0x58, 0x5E, 0x5F):
+        stack[-1] = _ST_STR
+        return True
+    if 0x20 <= code <= 0x2F:
+        stack[-1] = _ST_ESC_INT
+        return True
+    stack.pop()
+    return 0x30 <= code <= 0x7E
+
+
+def _step_csi_or_interm(stack: list[int], state: int, code: int) -> bool:
+    if _is_ignored_escape_pad(code):
+        return True
+    if code in (0x18, 0x1A):
+        stack.pop()
+        return True
+    intro = _C1_INTRODUCERS.get(code)
+    if intro is not None:
+        stack.append(intro)
+        return True
+    cont_hi = 0x2F if state == _ST_ESC_INT else 0x3F
+    final_lo = 0x30 if state == _ST_ESC_INT else 0x40
+    if 0x20 <= code <= cont_hi:
+        return True
+    stack.pop()
+    return final_lo <= code <= 0x7E
+
+
+def _step_string_escape(stack: list[int], state: int, code: int) -> bool:
+    if state in (_ST_OSC_ESC, _ST_STR_ESC):
+        if _is_ignored_escape_pad(code) or code == 0x1B:
+            return True
+        if code in (0x5C, 0x18, 0x1A):
+            stack.pop()
+            return True
+        stack[-1] = _ST_ESC
+        return False
+    if code in (0x9C, 0x18, 0x1A) or (state == _ST_OSC and code == 0x07):
+        stack.pop()
+        return True
+    if code == 0x1B:
+        stack[-1] = _ST_OSC_ESC if state == _ST_OSC else _ST_STR_ESC
+    return True
+
+
+def _advance_escape_stack(stack: list[int], code: int) -> bool:
+    state = stack[-1]
+    if state == _ST_ESC:
+        return _step_esc_dispatch(stack, code)
+    if state in (_ST_ESC_INT, _ST_CSI):
+        return _step_csi_or_interm(stack, state, code)
+    return _step_string_escape(stack, state, code)
+
+
+def _is_forbidden_codepoint(code: int, *, allow_multiline: bool) -> bool:
+    if (
+        code in _BIDI_CODEPOINTS
+        or code in _ZERO_WIDTH_CODEPOINTS
+        or 0x7F <= code <= 0x9F
+        or 0xD800 <= code <= 0xDFFF
+    ):
+        return True
+    if code < 0x20:
+        return not (allow_multiline and code in (0x09, 0x0A))
+    return False
+
+
+def _strip_escape_sequences(text: str) -> str:
+    """Linear-time stack FSM stripping 7-bit/8-bit, nested, padded, and split escapes."""
     out: list[str] = []
-    for ch in stripped:
-        if not _is_forbidden_note_char(ch):
-            out.append(ch)
+    stack: list[int] = []
+    for ch in text:
+        code = ord(ch)
+        while stack:
+            if _advance_escape_stack(stack, code):
+                break
+        else:
+            intro = _C1_INTRODUCERS.get(code)
+            if intro is not None:
+                stack.append(intro)
+            else:
+                out.append(ch)
     return "".join(out)
+
+
+def _scrub_multiline_text(text: str) -> str:
+    """Stage-1 scrub preserving \\n and \\t while stripping escapes/control/C1/BiDi/ZW/surrogates."""
+    no_esc = _strip_escape_sequences(text).replace("\r\n", "\n")
+    return "".join(ch for ch in no_esc if not _is_forbidden_codepoint(ord(ch), allow_multiline=True))
+
+
+def _scrub_single_line_text(text: str) -> str:
+    """Stage-1 single-line scrub collapsing whitespace and stripping all control/C1/BiDi/ZW."""
+    no_esc = _strip_escape_sequences(text)
+    collapsed = (
+        no_esc.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+    )
+    return "".join(
+        ch for ch in collapsed if not _is_forbidden_codepoint(ord(ch), allow_multiline=False)
+    )
+
+
+def _redact_sensitive_text(text: str) -> str:
+    """Stage-2 linear-time credential pattern redaction."""
+    current = text
+    for pattern, repl_fn in _REDACT_RULES:
+        current = pattern.sub(repl_fn, current)
+    return current
+
+
+def _is_sensitive_evidence_key(key: str) -> bool:
+    norm = _KEY_NORM_RE.sub("", key.lower())
+    return any(tok in norm for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def _sanitize_evidence_value(value: Any, depth: int = 0) -> Any:
+    if depth >= _MAX_EVIDENCE_SANITIZE_DEPTH:
+        return REDACTED_MARKER
+    if value is None or isinstance(value, bool) or type(value) is int:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _redact_sensitive_text(_scrub_multiline_text(value))
+    if isinstance(value, Mapping):
+        return _sanitize_evidence_mapping(value, depth)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_evidence_value(elem, depth + 1) for elem in value]
+    return REDACTED_MARKER
+
+
+def _sanitize_evidence_mapping(mapping: Mapping[Any, Any], depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for raw_key, raw_val in mapping.items():
+        if not isinstance(raw_key, str):
+            continue
+        clean_key = _scrub_single_line_text(raw_key).strip()
+        if not clean_key:
+            continue
+        redacted_key = _redact_sensitive_text(clean_key)
+        if _is_sensitive_evidence_key(clean_key) or redacted_key != clean_key:
+            out[redacted_key] = REDACTED_MARKER
+            continue
+        out[clean_key] = _sanitize_evidence_value(raw_val, depth + 1)
+    return out
+
+
+def _step_scrub_char(stack: list[int], out: list[str], ch: str) -> None:
+    code = ord(ch)
+    while stack:
+        if _advance_escape_stack(stack, code):
+            return
+    intro = _C1_INTRODUCERS.get(code)
+    if intro is not None:
+        stack.append(intro)
+    elif not _is_forbidden_codepoint(code, allow_multiline=True):
+        out.append(ch)
+
+
+def _scrub_multiline_tracked(text: str, page_start: int, page_end: int) -> tuple[str, int, int]:
+    """Stage-1 scrub across full diff while tracking [page_start, page_end) slice bounds."""
+    out: list[str] = []
+    stack: list[int] = []
+    new_start: int | None = None
+    new_end: int | None = None
+    for idx, ch in enumerate(text):
+        if idx == page_start:
+            new_start = len(out)
+        if idx == page_end:
+            new_end = len(out)
+        _step_scrub_char(stack, out, ch)
+    final_len = len(out)
+    return (
+        "".join(out),
+        final_len if new_start is None else new_start,
+        final_len if new_end is None else new_end,
+    )
+
+
+def _track_verbatim_bound(
+    pos: int, current: int | None, seg_start: int, seg_end: int, out_len: int
+) -> int | None:
+    if current is None and seg_start <= pos <= seg_end:
+        return out_len + (pos - seg_start)
+    return current
+
+
+def _track_replaced_bound(
+    pos: int,
+    current: int | None,
+    seg_start: int,
+    seg_end: int,
+    rep_start: int,
+    rep_end: int,
+    *,
+    is_end: bool,
+) -> int | None:
+    if current is not None or not (seg_start <= pos <= seg_end):
+        return current
+    if is_end:
+        return rep_start if pos == seg_start else rep_end
+    return rep_start if pos < seg_end else rep_end
+
+
+def _apply_redact_rule_tracked(
+    text: str,
+    lo: int,
+    hi: int,
+    pattern: re.Pattern[str],
+    repl_fn: Callable[[re.Match[str]], str],
+) -> tuple[str, int, int]:
+    out: list[str] = []
+    out_len = 0
+    last = 0
+    new_lo: int | None = None
+    new_hi: int | None = None
+    for match in pattern.finditer(text):
+        m_start, m_end = match.span()
+        if m_start > last:
+            new_lo = _track_verbatim_bound(lo, new_lo, last, m_start, out_len)
+            new_hi = _track_verbatim_bound(hi, new_hi, last, m_start, out_len)
+            out.append(text[last:m_start])
+            out_len += m_start - last
+        rep = repl_fn(match)
+        rep_start = out_len
+        out.append(rep)
+        out_len += len(rep)
+        new_lo = _track_replaced_bound(lo, new_lo, m_start, m_end, rep_start, out_len, is_end=False)
+        new_hi = _track_replaced_bound(hi, new_hi, m_start, m_end, rep_start, out_len, is_end=True)
+        last = m_end
+    if last < len(text):
+        new_lo = _track_verbatim_bound(lo, new_lo, last, len(text), out_len)
+        new_hi = _track_verbatim_bound(hi, new_hi, last, len(text), out_len)
+        out.append(text[last:])
+        out_len += len(text) - last
+    resolved_lo = out_len if new_lo is None else new_lo
+    resolved_hi = out_len if new_hi is None else new_hi
+    return "".join(out), resolved_lo, max(resolved_lo, resolved_hi)
+
+
+def _sanitize_artifact_page_text(pages: Sequence[bytes], cursor: int) -> str:
+    """Apply Stage-1 + Stage-2 sanitization across page boundaries for pages[cursor]."""
+    prefix_text = b"".join(pages[:cursor]).decode(_UTF8, errors="replace")
+    current_text = pages[cursor].decode(_UTF8, errors="replace")
+    suffix_text = b"".join(pages[cursor + 1 :]).decode(_UTF8, errors="replace")
+    full_text = prefix_text + current_text + suffix_text
+    page_start = len(prefix_text)
+    page_end = page_start + len(current_text)
+    scrubbed, lo, hi = _scrub_multiline_tracked(full_text, page_start, page_end)
+    current = scrubbed
+    for pattern, repl_fn in _REDACT_RULES:
+        current, lo, hi = _apply_redact_rule_tracked(current, lo, hi, pattern, repl_fn)
+    return current[lo:hi]
 
 
 class EvidenceCoverageLedger:
@@ -637,26 +1037,44 @@ class EvidenceCoverageLedger:
 
 
 class _RejectedAuditLimiter:
-    """In-memory per-(session, item, reason) rate limiter for rejected resolve audits."""
+    """Bounded per-(session, item, reason) and per-session rate limiter for rejected audits."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hits: dict[tuple[str, str, str], list[int]] = {}
+        self._session_hits: dict[str, list[int]] = {}
+
+    def _prune_table(self, table: dict[Any, list[int]], cutoff: int) -> None:
+        if len(table) < _REJECT_AUDIT_MAX_KEYS:
+            return
+        expired = [k for k, vals in table.items() if not any(ts > cutoff for ts in vals)]
+        for k in expired:
+            del table[k]
 
     def allow(self, key: tuple[str, str, str], now_us: int) -> bool:
+        session_key = key[0]
         cutoff = now_us - _REJECT_AUDIT_WINDOW_US
         with self._lock:
-            if len(self._hits) > _REJECT_AUDIT_MAX_KEYS:
-                expired_keys = [
-                    k for k, vals in self._hits.items() if not any(ts > cutoff for ts in vals)
-                ]
-                for k in expired_keys:
-                    del self._hits[k]
+            self._prune_table(self._hits, cutoff)
+            self._prune_table(self._session_hits, cutoff)
+            if key not in self._hits and len(self._hits) >= _REJECT_AUDIT_MAX_KEYS:
+                return False
+            if (
+                session_key not in self._session_hits
+                and len(self._session_hits) >= _REJECT_AUDIT_MAX_KEYS
+            ):
+                return False
+            sess_timestamps = [ts for ts in self._session_hits.get(session_key, []) if ts > cutoff]
+            if len(sess_timestamps) >= _REJECT_AUDIT_MAX_PER_SESSION:
+                self._session_hits[session_key] = sess_timestamps
+                return False
             timestamps = [ts for ts in self._hits.get(key, []) if ts > cutoff]
             if len(timestamps) >= _REJECT_AUDIT_MAX_PER_WINDOW:
                 self._hits[key] = timestamps
                 return False
+            sess_timestamps.append(now_us)
             timestamps.append(now_us)
+            self._session_hits[session_key] = sess_timestamps
             self._hits[key] = timestamps
             return True
 
@@ -812,9 +1230,9 @@ def _project_inbox_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "step_id": row["step_id"],
         "target_addr": row["target_addr"],
         "target_incarnation_id": row["target_incarnation_id"],
-        "title": _scrub_display_text(str(row["title"])),
-        "summary_md": _scrub_display_text(str(row["summary_md"])),
-        "evidence": evidence_obj,
+        "title": _redact_sensitive_text(_scrub_single_line_text(str(row["title"]))),
+        "summary_md": _redact_sensitive_text(_scrub_multiline_text(str(row["summary_md"]))),
+        "evidence": _sanitize_evidence_value(evidence_obj),
         "actions": actions_list,
         "content_digest": str(row["content_digest"]),
         "review_pin_v2_sha256": str(row["review_pin_v2_sha256"]),
@@ -871,19 +1289,7 @@ def _validate_gate_post_spool(spool: SpoolPinRecord) -> bool:
     return expected_too_large
 
 
-def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool, tuple[str, ...], str]:
-    require_strict_int(now_us, label="now_us", min_value=0)
-    require_strict_int(req.expected_lane_seq, label="expected_lane_seq", min_value=1)
-    require_strict_int(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
-    require_strict_int(req.priority_rank, label="priority_rank", min_value=0, max_value=100)
-    try:
-        validate_gate_item_id(req.item_id)
-    except WorkspaceProbeError as exc:
-        raise GatePostError("INVALID_GATE_ITEM_ID", str(exc)) from exc
-    if req.on_timeout not in _VALID_ON_TIMEOUT:
-        raise GatePostError("INVALID_ON_TIMEOUT", f"Unsupported on_timeout: {req.on_timeout!r}")
-    if req.severity not in _VALID_SEVERITIES:
-        raise GatePostError("INVALID_SEVERITY", f"Unsupported severity: {req.severity!r}")
+def _validate_gate_post_text_and_actions(req: GatePostRequest) -> None:
     if (
         not req.actions
         or len(set(req.actions)) != len(req.actions)
@@ -901,6 +1307,22 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
         raise GatePostError("GATE_TEXT_EXCEEDS_BOUND", "Gate title or summary exceeds byte bound")
     if "pin_anomaly" in req.evidence:
         raise GatePostError("INVALID_GATE_EVIDENCE", "Caller evidence may not set pin_anomaly")
+
+
+def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool, tuple[str, ...], str]:
+    require_strict_int(now_us, label="now_us", min_value=0)
+    require_strict_int(req.expected_lane_seq, label="expected_lane_seq", min_value=1)
+    require_strict_int(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
+    require_strict_int(req.priority_rank, label="priority_rank", min_value=0, max_value=100)
+    try:
+        validate_gate_item_id(req.item_id)
+    except WorkspaceProbeError as exc:
+        raise GatePostError("INVALID_GATE_ITEM_ID", str(exc)) from exc
+    if req.on_timeout not in _VALID_ON_TIMEOUT:
+        raise GatePostError("INVALID_ON_TIMEOUT", f"Unsupported on_timeout: {req.on_timeout!r}")
+    if req.severity not in _VALID_SEVERITIES:
+        raise GatePostError("INVALID_SEVERITY", f"Unsupported severity: {req.severity!r}")
+    _validate_gate_post_text_and_actions(req)
     spool = req.spool
     content_too_large = _validate_gate_post_spool(spool)
     effective_actions = tuple(
@@ -912,6 +1334,12 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
         raise GatePostError(
             ERR_CONTENT_TOO_LARGE_NO_ACTIONS,
             "Oversized gate has zero non-approving actions remaining",
+        )
+    expected_relpath = _canonical_spool_relpath(req.item_id)
+    if not _safe_str_equal(spool.spool_relpath, expected_relpath):
+        raise GatePostError(
+            _ERR_SPOOL_RELPATH_MISMATCH,
+            "Spool spool_relpath does not match canonical gates/<item_id>",
         )
     evidence_with_spool = {
         **dict(req.evidence),
@@ -926,6 +1354,83 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
     if len(evidence_json.encode(_UTF8)) > MAX_EVIDENCE_BYTES:
         raise GatePostError("GATE_EVIDENCE_EXCEEDS_BOUND", "Gate evidence exceeds 32 KiB bound")
     return content_too_large, effective_actions, evidence_json
+
+
+def _validate_list_cursor(
+    cursor: tuple[int, int, str] | None,
+) -> tuple[int, int, str] | None:
+    if cursor is None:
+        return None
+    if not isinstance(cursor, tuple) or len(cursor) != 3:
+        raise WorkflowSchemaError(
+            "INVALID_LIST_CURSOR",
+            "cursor must be a 3-tuple (priority_rank, lane_seq, item_id)",
+        )
+    c_prio, c_seq, c_id = cursor
+    require_strict_int(c_prio, label="cursor.priority_rank", min_value=0, max_value=100)
+    require_strict_int(c_seq, label="cursor.lane_seq", min_value=0, max_value=MAX_SQLITE_INT64)
+    validate_opaque_id(c_id, label="cursor.item_id")
+    return (c_prio, c_seq, c_id)
+
+
+def _build_list_items_query(
+    owner_scope: str,
+    db_status: str | None,
+    parsed_cursor: tuple[int, int, str] | None,
+    limit: int,
+) -> tuple[str, tuple[Any, ...]]:
+    where_clauses = ["i.owner_scope = ?"]
+    params: list[Any] = [owner_scope]
+    if db_status is not None:
+        where_clauses.append("i.status = ?")
+        params.append(db_status)
+    if parsed_cursor is not None:
+        c_prio, c_seq, c_id = parsed_cursor
+        where_clauses.append(
+            """(
+                i.priority_rank < ?
+                OR (
+                    i.priority_rank = ?
+                    AND (
+                        COALESCE(i.expected_lane_seq, 9223372036854775807) > ?
+                        OR (
+                            COALESCE(i.expected_lane_seq, 9223372036854775807) = ?
+                            AND i.item_id > ?
+                        )
+                    )
+                )
+            )"""
+        )
+        params.extend((c_prio, c_prio, c_seq, c_seq, c_id))
+    params.append(limit + 1)
+    sql = (
+        "SELECT i.*, r.workflow_plan_digest AS run_workflow_plan_digest, "
+        "       s.spec_digest AS run_spec_digest "
+        "  FROM human_inbox_items i "
+        "  LEFT JOIN workflow_runs r ON r.run_id = i.workflow_run_id "
+        "  LEFT JOIN workflow_spec_snapshots s "
+        "    ON s.workflow_plan_digest = r.workflow_plan_digest "
+        f" WHERE {' AND '.join(where_clauses)} "
+        " ORDER BY i.priority_rank DESC, "
+        "          COALESCE(i.expected_lane_seq, 9223372036854775807) ASC, "
+        "          i.item_id ASC "
+        " LIMIT ?"
+    )
+    return sql, tuple(params)
+
+
+def _resolve_target_lane_seq(
+    item: Mapping[str, Any],
+    cmd: InboxResolveCommand,
+    *,
+    anomaly_non_approving: bool,
+) -> int:
+    if not anomaly_non_approving:
+        return cmd.pins.expected_lane_seq
+    raw_seq = item[_COL_EXPECTED_LANE_SEQ]
+    if type(raw_seq) is not int or raw_seq < 1:
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "malformed_expected_lane_seq")
+    return raw_seq
 
 
 def _validate_resolve_command(cmd: InboxResolveCommand) -> None:
@@ -1031,30 +1536,40 @@ def _check_item_status_and_content(
     return recomputed_content, evidence_obj, canonical_action
 
 
-def _check_lane_and_awakeable_in_tx(
+def _check_lane_pins_in_tx(
+    lane: Mapping[str, Any],
+    item: Mapping[str, Any],
+    *,
+    anomaly_non_approving: bool,
+) -> None:
+    if not (
+        _safe_nullable_str_equal(lane[_COL_TARGET_ADDR], item[_COL_TARGET_ADDR])
+        and _safe_nullable_str_equal(
+            lane[_COL_TARGET_INCARNATION_ID], item[_COL_TARGET_INCARNATION_ID]
+        )
+    ):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "lane_target_drifted")
+    if anomaly_non_approving:
+        return
+    pin_pairs = (
+        (lane["pinned_repo_id"], item["expected_repo_id"]),
+        (lane["pinned_base_commit_sha"], item["expected_base_commit_sha"]),
+        (lane["pinned_commit_sha"], item["expected_commit_sha"]),
+        (lane["pinned_tree_oid"], item["expected_tree_oid"]),
+        (lane["pinned_artifact_digest"], item["expected_artifact_digest"]),
+        (lane[_COL_SPOOL_RELPATH], item[_COL_SPOOL_RELPATH]),
+    )
+    if any(not _safe_str_equal(live_val, item_val) for live_val, item_val in pin_pairs):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "lane_pin_drifted")
+
+
+def _check_awakeable_in_tx(
     conn: sqlite3.Connection,
     item: Mapping[str, Any],
     *,
     expected_lane_seq: int,
     decision_now_us: int,
 ) -> dict[str, Any]:
-    lane = conn.execute(
-        """
-        SELECT active_step_id, lane_seq, status, awaiting_awakeable_ref
-          FROM workflow_lane_state
-         WHERE run_id = ? AND lane_key = ?
-        """,
-        (str(item["workflow_run_id"]), str(item["lane_key"])),
-    ).fetchone()
-    if (
-        lane is None
-        or str(lane["status"]) != "lane_paused"
-        or str(lane["active_step_id"]) != str(item["step_id"])
-        or int(lane["lane_seq"]) != expected_lane_seq
-        or lane["awaiting_awakeable_ref"] != item["awakeable_ref"]
-        or int(item["expected_lane_seq"]) != expected_lane_seq
-    ):
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "lane_position_mismatch")
     awk = conn.execute(
         "SELECT * FROM workflow_awakeables WHERE token_hash = ?",
         (str(item["awakeable_ref"]),),
@@ -1067,7 +1582,7 @@ def _check_lane_and_awakeable_in_tx(
         or str(awk["run_id"]) != str(item["workflow_run_id"])
         or str(awk["lane_key"]) != str(item["lane_key"])
         or str(awk["step_id"]) != str(item["step_id"])
-        or int(awk["expected_lane_seq"]) != expected_lane_seq
+        or int(awk[_COL_EXPECTED_LANE_SEQ]) != expected_lane_seq
     ):
         raise _ResolveReject(ERR_STEP_SUPERSEDED, "awakeable_inactive_or_invalidated")
     if decision_now_us >= int(awk["expires_at_us"]):
@@ -1075,9 +1590,84 @@ def _check_lane_and_awakeable_in_tx(
     return dict(awk)
 
 
+def _check_lane_and_awakeable_in_tx(
+    conn: sqlite3.Connection,
+    item: Mapping[str, Any],
+    *,
+    expected_lane_seq: int,
+    decision_now_us: int,
+    anomaly_non_approving: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    lane = conn.execute(
+        """
+        SELECT active_step_id, lane_seq, status, awaiting_awakeable_ref,
+               target_addr, target_incarnation_id,
+               pinned_repo_id, pinned_base_commit_sha, pinned_commit_sha,
+               pinned_tree_oid, pinned_artifact_digest, spool_relpath
+          FROM workflow_lane_state
+         WHERE run_id = ? AND lane_key = ?
+        """,
+        (str(item["workflow_run_id"]), str(item["lane_key"])),
+    ).fetchone()
+    if (
+        lane is None
+        or str(lane["status"]) != "lane_paused"
+        or str(lane["active_step_id"]) != str(item["step_id"])
+        or int(lane["lane_seq"]) != expected_lane_seq
+        or lane["awaiting_awakeable_ref"] != item["awakeable_ref"]
+        or int(item[_COL_EXPECTED_LANE_SEQ]) != expected_lane_seq
+    ):
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "lane_position_mismatch")
+    lane_dict = dict(lane)
+    _check_lane_pins_in_tx(lane_dict, item, anomaly_non_approving=anomaly_non_approving)
+    awk_dict = _check_awakeable_in_tx(
+        conn, item, expected_lane_seq=expected_lane_seq, decision_now_us=decision_now_us
+    )
+    return lane_dict, awk_dict
+
+
+def _verify_spool_relpath_in_tx(
+    item: Mapping[str, Any],
+    lane: Mapping[str, Any],
+    evidence_obj: Mapping[str, Any],
+) -> str:
+    expected_relpath = _canonical_spool_relpath(str(item[_COL_ITEM_ID]))
+    if not _safe_str_equal(item[_COL_SPOOL_RELPATH], expected_relpath):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "item_spool_relpath_mismatch")
+    if not _safe_str_equal(evidence_obj.get(_COL_SPOOL_RELPATH), expected_relpath):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "evidence_spool_relpath_mismatch")
+    if not _safe_str_equal(lane[_COL_SPOOL_RELPATH], expected_relpath):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "lane_spool_relpath_mismatch")
+    return expected_relpath
+
+
+def _verify_spool_manifest_in_tx(
+    item: Mapping[str, Any],
+    pins: CodeReviewPinAssertion,
+    evidence_obj: Mapping[str, Any],
+    stamp: SpoolVerificationStamp,
+) -> None:
+    manifest = stamp.manifest
+    recorded_pages = evidence_obj.get("total_pages")
+    checks = (
+        _safe_str_equal(manifest.get("run_id"), item["workflow_run_id"]),
+        _safe_str_equal(manifest.get(_COL_ITEM_ID), item[_COL_ITEM_ID]),
+        _safe_str_equal(manifest.get("repo_id"), pins.expected_repo_id),
+        _safe_str_equal(manifest.get("base_commit_sha"), pins.expected_base_commit_sha),
+        _safe_str_equal(manifest.get("commit_sha"), pins.expected_commit_sha),
+        _safe_str_equal(manifest.get("tree_oid"), pins.expected_tree_oid),
+        _safe_str_equal(manifest.get("diff_digest"), item["diff_digest"]),
+        _safe_str_equal(stamp.artifact_digest, pins.expected_artifact_digest),
+        type(recorded_pages) is int and recorded_pages == stamp.total_pages,
+    )
+    if not all(checks):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "spool_manifest_mismatch")
+
+
 def _verify_pins_and_spool_in_tx(
     *,
     item: Mapping[str, Any],
+    lane: Mapping[str, Any],
     awk: Mapping[str, Any],
     cmd: InboxResolveCommand,
     recomputed_pin_v2: str,
@@ -1095,6 +1685,7 @@ def _verify_pins_and_spool_in_tx(
         recomputed_pin_v2, pins.review_pin_v2_sha256
     ):
         raise _ResolveReject(ERR_TARGET_CHANGED, "review_pin_v2_mismatch")
+    expected_relpath = _verify_spool_relpath_in_tx(item, lane, evidence_obj)
     triples = (
         (pins.expected_repo_id, item["expected_repo_id"], awk["expected_repo_id"]),
         (
@@ -1113,31 +1704,14 @@ def _verify_pins_and_spool_in_tx(
     if any(not (_safe_str_equal(a, b) and _safe_str_equal(a, c)) for a, b, c in triples):
         raise _ResolveReject(ERR_TARGET_CHANGED, "pin_tuple_mismatch")
     if precheck is None or precheck.stamp is None or precheck.error_code is not None:
-        raise _ResolveReject(
-            ERR_TARGET_CHANGED,
-            precheck.error_code if precheck and precheck.error_code else "spool_missing",
-        )
+        err = precheck.error_code if precheck and precheck.error_code else "spool_missing"
+        raise _ResolveReject(ERR_TARGET_CHANGED, err)
     stamp = precheck.stamp
-    manifest = stamp.manifest
-    recorded_pages = evidence_obj.get("total_pages")
-    manifest_ok = (
-        _safe_str_equal(manifest.get("run_id"), item["workflow_run_id"])
-        and _safe_str_equal(manifest.get("item_id"), item["item_id"])
-        and _safe_str_equal(manifest.get("repo_id"), pins.expected_repo_id)
-        and _safe_str_equal(manifest.get("base_commit_sha"), pins.expected_base_commit_sha)
-        and _safe_str_equal(manifest.get("commit_sha"), pins.expected_commit_sha)
-        and _safe_str_equal(manifest.get("tree_oid"), pins.expected_tree_oid)
-        and _safe_str_equal(manifest.get("diff_digest"), item["diff_digest"])
-        and _safe_str_equal(stamp.artifact_digest, pins.expected_artifact_digest)
-        and type(recorded_pages) is int
-        and recorded_pages == stamp.total_pages
-    )
-    if not manifest_ok:
-        raise _ResolveReject(ERR_TARGET_CHANGED, "spool_manifest_mismatch")
+    _verify_spool_manifest_in_tx(item, pins, evidence_obj, stamp)
     try:
         verify_spool_unchanged_in_tx(
             precheck.gates_fd,
-            str(item["item_id"]),
+            str(item[_COL_ITEM_ID]),
             precheck.item_fd,
             stamp,
             expected_uid=expected_uid,
@@ -1151,7 +1725,7 @@ def _verify_pins_and_spool_in_tx(
         tree_oid=pins.expected_tree_oid,
         diff_digest=str(item["diff_digest"]),
         artifact_digest=pins.expected_artifact_digest,
-        spool_relpath=str(item["spool_relpath"]),
+        spool_relpath=expected_relpath,
     )
     return snapshot_pin, stamp
 
@@ -1181,6 +1755,9 @@ class HumanInboxService:
         self._session_validator = session_validator
         self._decision_mutex = threading.RLock()
         self._reject_limiter = _RejectedAuditLimiter()
+        self._retired_session_generations: dict[str, int] = {}
+        self._retired_session_ids: set[str] = set()
+        self._active_session_generations: dict[str, int] = {}
 
     @property
     def daemon_incarnation(self) -> str:
@@ -1190,16 +1767,37 @@ class HumanInboxService:
         validated = validate_daemon_incarnation(daemon_incarnation)
         with self._decision_mutex:
             self._daemon_incarnation = validated
+            self._retired_session_generations.clear()
+            self._retired_session_ids.clear()
+            self._active_session_generations.clear()
             self.ledger.evict_all()
 
     def retire_session(
         self, session_id: str, session_generation: int | None = None
     ) -> None:
-        """Mutex-guarded session retirement hook evicting EvidenceCoverageLedger."""
+        """Permanently fence a retired session/generation and evict its coverage."""
+        validate_opaque_id(session_id, label="session_id")
+        if session_generation is not None:
+            require_strict_int(session_generation, label="session_generation", min_value=0)
+        with self._decision_mutex:
+            if session_generation is None:
+                self._retired_session_ids.add(session_id)
+                self.ledger.evict_session(session_id, None)
+            else:
+                prev = self._retired_session_generations.get(session_id)
+                self._retired_session_generations[session_id] = (
+                    session_generation if prev is None else max(prev, session_generation)
+                )
+                self.ledger.evict_session(session_id, session_generation)
+
+    def evict_session_coverage(
+        self, session_id: str, session_generation: int | None = None
+    ) -> None:
+        """Mutex-guarded coverage-only eviction without retiring the session generation."""
         with self._decision_mutex:
             self.ledger.evict_session(session_id, session_generation)
 
-    def _check_session_active(self, actor: Principal, session: InboxSession) -> bool:
+    def _is_session_shape_valid(self, actor: Principal, session: InboxSession) -> bool:
         if not isinstance(session, InboxSession):
             return False
         if session.role != Role.OPERATOR or not session.active:
@@ -1214,16 +1812,32 @@ class HumanInboxService:
             return False
         if not _safe_str_equal(session.principal_id, actor.identifier):
             return False
-        if actor.session_id is not None and not _safe_str_equal(
-            actor.session_id, session.session_id
-        ):
-            return False
-        if self._session_validator is None:
+        return actor.session_id is None or _safe_str_equal(actor.session_id, session.session_id)
+
+    def _check_session_active(self, actor: Principal, session: InboxSession) -> bool:
+        with self._decision_mutex:
+            if not self._is_session_shape_valid(actor, session):
+                return False
+            if session.session_id in self._retired_session_ids:
+                return False
+            retired_gen = self._retired_session_generations.get(session.session_id)
+            if retired_gen is not None and session.session_generation <= retired_gen:
+                return False
+            active_gen = self._active_session_generations.get(session.session_id)
+            if active_gen is not None and session.session_generation < active_gen:
+                return False
+            if self._session_validator is not None:
+                try:
+                    if self._session_validator(actor, session) is not True:
+                        return False
+                except Exception:
+                    return False
+            self._active_session_generations[session.session_id] = (
+                session.session_generation
+                if active_gen is None
+                else max(active_gen, session.session_generation)
+            )
             return True
-        try:
-            return self._session_validator(actor, session) is True
-        except Exception:
-            return False
 
     def post_gate_in_tx(
         self,
@@ -1608,54 +2222,40 @@ class HumanInboxService:
         owner_scope: str,
         status_filter: str | None = None,
         limit: int = 50,
+        cursor: tuple[int, int, str] | None = None,
+        expected_inbox_seq: int | None = None,
     ) -> InboxListResult:
-        """Return deterministic priority/lane_seq/item_id ordered inbox items for owner_scope."""
+        """Return deterministic keyset-paginated inbox items anchored on human_inbox_seq."""
         _require_operator_actor(actor)
         if type(owner_scope) is not str or not owner_scope.strip():
             raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_OWNER_SCOPE_REQUIRED)
         require_strict_int(limit, label="limit", min_value=1, max_value=MAX_LIST_LIMIT)
+        if expected_inbox_seq is not None:
+            require_strict_int(expected_inbox_seq, label="expected_inbox_seq", min_value=0)
+        parsed_cursor = _validate_list_cursor(cursor)
         db_status = wire_status_to_db(status_filter) if status_filter is not None else None
+        sql, params = _build_list_items_query(owner_scope, db_status, parsed_cursor, limit)
         with self._store.read_conn() as conn:
             seq_row = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()
             snapshot_seq = int(seq_row["last_seq"]) if seq_row is not None else 0
-            if db_status is not None:
-                rows = conn.execute(
-                    """
-                    SELECT i.*, r.workflow_plan_digest AS run_workflow_plan_digest,
-                           s.spec_digest AS run_spec_digest
-                      FROM human_inbox_items i
-                      LEFT JOIN workflow_runs r ON r.run_id = i.workflow_run_id
-                      LEFT JOIN workflow_spec_snapshots s
-                        ON s.workflow_plan_digest = r.workflow_plan_digest
-                     WHERE i.owner_scope = ? AND i.status = ?
-                     ORDER BY i.priority_rank DESC,
-                              COALESCE(i.expected_lane_seq, 9223372036854775807) ASC,
-                              i.item_id ASC
-                     LIMIT ?
-                    """,
-                    (owner_scope, db_status, limit + 1),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT i.*, r.workflow_plan_digest AS run_workflow_plan_digest,
-                           s.spec_digest AS run_spec_digest
-                      FROM human_inbox_items i
-                      LEFT JOIN workflow_runs r ON r.run_id = i.workflow_run_id
-                      LEFT JOIN workflow_spec_snapshots s
-                        ON s.workflow_plan_digest = r.workflow_plan_digest
-                     WHERE i.owner_scope = ?
-                     ORDER BY i.priority_rank DESC,
-                              COALESCE(i.expected_lane_seq, 9223372036854775807) ASC,
-                              i.item_id ASC
-                     LIMIT ?
-                    """,
-                    (owner_scope, limit + 1),
-                ).fetchall()
+            if expected_inbox_seq is not None and snapshot_seq != expected_inbox_seq:
+                raise InboxResolveError(
+                    ERR_CURSOR_SNAPSHOT_CHANGED,
+                    "Inbox sequence changed since cursor snapshot",
+                )
+            rows = conn.execute(sql, params).fetchall()
         has_more = len(rows) > limit
         page_rows = rows[:limit]
         projected = tuple(_project_inbox_row(r) for r in page_rows)
-        next_cursor = projected[-1]["item_id"] if has_more and projected else None
+        next_cursor: tuple[int, int, str] | None = None
+        if has_more and page_rows:
+            last_row = page_rows[-1]
+            last_seq = (
+                MAX_SQLITE_INT64
+                if last_row[_COL_EXPECTED_LANE_SEQ] is None
+                else int(last_row[_COL_EXPECTED_LANE_SEQ])
+            )
+            next_cursor = (int(last_row["priority_rank"]), last_seq, str(last_row[_COL_ITEM_ID]))
         return InboxListResult(
             snapshot_seq=snapshot_seq,
             items=projected,
@@ -1732,7 +2332,7 @@ class HumanInboxService:
             raise WorkflowSchemaError("INVALID_PAGE_CURSOR", f"Page {cursor} >= {total_pages}")
 
         page_bytes = pages[cursor]
-        page_text = _scrub_display_text(page_bytes.decode(_UTF8, errors="replace"))
+        page_text = _sanitize_artifact_page_text(pages, cursor)
         self._record_artifact_page_under_mutex(
             actor=actor,
             session=session,
@@ -1891,7 +2491,11 @@ class HumanInboxService:
     ) -> None:
         if self._engine.is_store_degraded():
             return
-        audit_session_id = session.session_audit_id or session.session_id
+        audit_session_id = (
+            session.session_audit_id or session.session_id
+            if isinstance(session, InboxSession)
+            else _INVALID_SESSION_AUDIT_ID
+        )
         if not self._reject_limiter.allow((audit_session_id, cmd.item_id, reason_code), now_us):
             return
         with self._store.write_tx() as conn:
@@ -1948,6 +2552,8 @@ class HumanInboxService:
         try:
             with self._decision_mutex:
                 try:
+                    if not self._check_session_active(actor, session):
+                        raise _ResolveReject(ERR_SESSION_FENCED, "post_precheck_fence")
                     with self._store.write_tx() as conn:
                         decision_now_us = self._clock.wall_us()
                         result = self._resolve_item_in_tx(
@@ -2022,15 +2628,20 @@ class HumanInboxService:
             workflow_plan_digest=run["workflow_plan_digest"],
         )
         anomaly_non_approving = is_anomaly and canonical_action in NON_APPROVING_GATE_ACTIONS
-        target_lane_seq = (
-            int(item["expected_lane_seq"]) if anomaly_non_approving else cmd.pins.expected_lane_seq
+        target_lane_seq = _resolve_target_lane_seq(
+            item, cmd, anomaly_non_approving=anomaly_non_approving
         )
-        awk = _check_lane_and_awakeable_in_tx(
-            conn, item, expected_lane_seq=target_lane_seq, decision_now_us=decision_now_us
+        lane, awk = _check_lane_and_awakeable_in_tx(
+            conn,
+            item,
+            expected_lane_seq=target_lane_seq,
+            decision_now_us=decision_now_us,
+            anomaly_non_approving=anomaly_non_approving,
         )
         snapshot_pin, observed_pins = self._verify_resolve_pins_and_coverage(
             _PinVerifySpec(
                 item=item,
+                lane=lane,
                 awk=awk,
                 session=session,
                 cmd=cmd,
@@ -2071,6 +2682,7 @@ class HumanInboxService:
             raise _ResolveReject(ERR_TARGET_CHANGED, "pin_anomaly_blocks_action")
         snapshot_pin, stamp = _verify_pins_and_spool_in_tx(
             item=spec.item,
+            lane=spec.lane,
             awk=spec.awk,
             cmd=spec.cmd,
             recomputed_pin_v2=spec.recomputed_pin_v2,

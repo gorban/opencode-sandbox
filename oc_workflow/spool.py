@@ -97,7 +97,7 @@ _FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _CREATE_EXCL_FLAGS = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 FileStatTuple = tuple[int, int, int, int, int, int, int, int]
-DirStatTuple = tuple[int, int, int, int]
+DirStatTuple = tuple[int, int, int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,7 +444,7 @@ def _file_stat_tuple(st: os.stat_result) -> FileStatTuple:
 
 
 def _dir_stat_tuple(st: os.stat_result) -> DirStatTuple:
-    return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_nlink)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
 
 
 def _read_and_stat_spool_file(
@@ -554,16 +554,25 @@ def compute_spool_artifact_digest(
     expected_uid: int,
 ) -> SpoolVerificationStamp:
     """Verify exact 3-file set, 0o500 dir, metadata, 10-key manifest, and compute digest."""
+    fresh_fd = -1
     try:
         dir_st = os.fstat(dir_fd)
-        names = sorted(os.listdir(dir_fd))
+        # Re-open "." relative to dir_fd so filesystems like Btrfs (whose opendir snapshots
+        # dir last_index at open time) always enumerate entries created after dir_fd opened.
+        fresh_fd = os.open(".", _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        fresh_st = os.fstat(fresh_fd)
+        if (fresh_st.st_dev, fresh_st.st_ino) != (dir_st.st_dev, dir_st.st_ino):
+            raise WorkspaceProbeError(_SPOOL_DIR_ERR, "Spool directory identity changed")
+        names = sorted(os.listdir(fresh_fd))
     except OSError as exc:
         raise WorkspaceProbeError(_SPOOL_DIR_ERR, f"Spool directory read failed: {exc}") from exc
+    finally:
+        _close_fds(fresh_fd)
     if (
         not stat.S_ISDIR(dir_st.st_mode)
         or stat.S_IMODE(dir_st.st_mode) != 0o500
         or dir_st.st_uid != expected_uid
-        or dir_st.st_nlink < 2
+        or dir_st.st_nlink < 1
     ):
         raise WorkspaceProbeError(_SPOOL_DIR_ERR, "Invalid spool directory state")
     if set(names) != GATE_SPOOL_FILES:
@@ -637,23 +646,20 @@ def verify_spool_unchanged_in_tx(
         gates_st = os.fstat(gates_fd)
         cur_dir_st = os.fstat(item_dir_fd)
         linked_dir_st = os.stat(item_id, dir_fd=gates_fd, follow_symlinks=False)
-        entries = set(os.listdir(item_dir_fd))
     except OSError as exc:
         raise WorkspaceProbeError(ERR_TARGET_CHANGED, f"Gate spool stat failed: {exc}") from exc
     if (
         not stat.S_ISDIR(gates_st.st_mode)
         or gates_st.st_uid != expected_uid
-        or gates_st.st_nlink < 2
+        or gates_st.st_nlink < 1
         or not stat.S_ISDIR(cur_dir_st.st_mode)
         or stat.S_IMODE(cur_dir_st.st_mode) != 0o500
         or cur_dir_st.st_uid != expected_uid
-        or cur_dir_st.st_nlink < 2
+        or cur_dir_st.st_nlink < 1
         or _dir_stat_tuple(cur_dir_st) != stamp.dir_stat
         or _dir_stat_tuple(linked_dir_st) != stamp.dir_stat
     ):
         raise WorkspaceProbeError(ERR_TARGET_CHANGED, "Gate spool directory changed before commit")
-    if entries != GATE_SPOOL_FILES:
-        raise WorkspaceProbeError(ERR_TARGET_CHANGED, "Gate spool file set changed before commit")
     for name in sorted(GATE_SPOOL_FILES):
         try:
             cur_st = os.stat(name, dir_fd=item_dir_fd, follow_symlinks=False)
@@ -751,6 +757,36 @@ def _validate_publish_inputs(
     return diff_bytes, diff_size_bytes, total_pages, diff_too_large, verify_bytes, manifest_obj
 
 
+def _close_fds(*fds: int) -> None:
+    for fd in fds:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_valid_incarnation(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _fsync_spool_ancestors(state_root: Path, run_id: str, *, expected_uid: int) -> None:
+    """Fsync gates, run, inbox-spool, and state_root descriptors to restore durability on replay."""
+    validate_safe_slug(run_id, label=_KEY_RUN_ID)
+    root_fd = open_trusted_dir_nofollow(state_root, max_mode_mask=0o077)
+    spool_fd = run_fd = gates_fd = -1
+    try:
+        spool_fd = open_verified_dir_fd(root_fd, _INBOX_SPOOL_DIRNAME, expected_uid=expected_uid)
+        run_fd = open_verified_dir_fd(spool_fd, run_id, expected_uid=expected_uid)
+        gates_fd = open_verified_dir_fd(run_fd, _GATES_DIRNAME, expected_uid=expected_uid)
+        os.fsync(gates_fd)
+        os.fsync(run_fd)
+        os.fsync(spool_fd)
+        os.fsync(root_fd)
+    finally:
+        _close_fds(gates_fd, run_fd, spool_fd, root_fd)
+
+
 def publish_gate_spool(
     *,
     state_root: Path,
@@ -760,6 +796,8 @@ def publish_gate_spool(
     probe_result: ProbeSnapshotResult,
     verify_evidence: VerifyEvidence,
     expected_uid: int | None = None,
+    same_incarnation_spools: set[tuple[str, str, str]] | None = None,
+    daemon_incarnation: str | None = None,
 ) -> SpoolPinRecord:
     """Atomically publish an immutable 3-file gate spool via RENAME_NOREPLACE."""
     uid = os.geteuid() if expected_uid is None else expected_uid
@@ -795,12 +833,17 @@ def publish_gate_spool(
         os.fsync(stage_fd)
         stamp = compute_spool_artifact_digest(stage_fd, expected_uid=uid)
 
-        os.close(stage_fd)
+        _close_fds(stage_fd)
         stage_fd = -1
 
         rename_noreplace(gates_fd, stage_name, item_id)
         stage_created = False
+        if same_incarnation_spools is not None and _is_valid_incarnation(daemon_incarnation):
+            same_incarnation_spools.add((str(daemon_incarnation), run_id, item_id))
         os.fsync(gates_fd)
+        os.fsync(run_fd)
+        os.fsync(spool_fd)
+        os.fsync(root_fd)
         return SpoolPinRecord(
             spool_relpath=f"{_GATES_DIRNAME}/{item_id}",
             repo_id=repo_id,
@@ -816,15 +859,13 @@ def publish_gate_spool(
         )
     except Exception:
         if stage_fd >= 0:
-            os.close(stage_fd)
+            _close_fds(stage_fd)
             stage_fd = -1
         if stage_created:
             cleanup_stage_dir(gates_fd, stage_name)
         raise
     finally:
-        for fd in (stage_fd, gates_fd, run_fd, spool_fd, root_fd):
-            if fd >= 0:
-                os.close(fd)
+        _close_fds(stage_fd, gates_fd, run_fd, spool_fd, root_fd)
 
 
 def prepare_gate_spool(
@@ -836,8 +877,10 @@ def prepare_gate_spool(
     probe_result: ProbeSnapshotResult,
     verify_evidence: VerifyEvidence,
     expected_uid: int | None = None,
+    same_incarnation_spools: set[tuple[str, str, str]] | None = None,
+    daemon_incarnation: str | None = None,
 ) -> SpoolPinRecord:
-    """Publish gate spool or safely reuse an identical already-published spool on crash retry."""
+    """Publish gate spool or safely reuse an identical already-published spool on same-daemon retry."""
     uid = os.geteuid() if expected_uid is None else expected_uid
     try:
         return publish_gate_spool(
@@ -848,10 +891,23 @@ def prepare_gate_spool(
             probe_result=probe_result,
             verify_evidence=verify_evidence,
             expected_uid=uid,
+            same_incarnation_spools=same_incarnation_spools,
+            daemon_incarnation=daemon_incarnation,
         )
     except WorkspaceProbeError as exc:
         if exc.code != _SPOOL_EXISTS_ERR:
             raise
+    if (
+        same_incarnation_spools is not None
+        and (
+            not _is_valid_incarnation(daemon_incarnation)
+            or (str(daemon_incarnation), run_id, item_id) not in same_incarnation_spools
+        )
+    ):
+        raise WorkspaceProbeError(
+            "STALE_PRIOR_INCARNATION_SPOOL",
+            "Existing uncommitted spool lacks current-incarnation provenance",
+        )
     _, diff_size_bytes, total_pages, diff_too_large, _, expected_manifest = (
         _validate_publish_inputs(
             run_id=run_id,
@@ -865,9 +921,9 @@ def prepare_gate_spool(
     gates_fd, item_fd = open_gate_spool_fds(state_root, run_id, item_id, expected_uid=uid)
     try:
         stamp = compute_spool_artifact_digest(item_fd, expected_uid=uid)
+        os.fsync(item_fd)
     finally:
-        os.close(item_fd)
-        os.close(gates_fd)
+        _close_fds(item_fd, gates_fd)
     if (
         stamp.manifest != expected_manifest
         or stamp.total_pages != total_pages
@@ -883,6 +939,7 @@ def prepare_gate_spool(
             "SPOOL_REUSE_MISMATCH",
             "Existing published spool does not match caller snapshot and verify_evidence",
         )
+    _fsync_spool_ancestors(state_root, run_id, expected_uid=uid)
     return SpoolPinRecord(
         spool_relpath=f"{_GATES_DIRNAME}/{item_id}",
         repo_id=repo_id,

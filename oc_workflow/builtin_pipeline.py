@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import stat
 from typing import Any, final
 
 from oc_workflow.canonical import (
+    REPO_ID_RE,
     canonical_json_bytes,
     check_no_control_or_bidi,
     require_strict_int,
@@ -53,11 +55,14 @@ from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
 from oc_workflow.spool import (
     MAX_RESOLUTION_NOTE_BYTES,
     MAX_VERIFY_OUTPUT_BYTES,
+    VerifyEvidence,
     cleanup_stage_dir,
     ensure_subdir_fd_fsync,
     open_verified_dir_fd,
     read_exact_bounded,
     rename_noreplace,
+    validate_gate_item_id,
+    validate_git_oid,
     validate_safe_slug,
     write_exclusive_readonly,
 )
@@ -65,6 +70,7 @@ from oc_workflow.staging import (
     assert_not_in_sandbox,
     open_trusted_dir_nofollow,
 )
+from oc_workflow.store import WorkflowStore
 
 BUILTIN_PRD_DELIVERY_PIPELINE_ID = "builtin/prd-delivery-pipeline"
 BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_ID = "builtin/prd-delivery-pipeline-guide"
@@ -95,9 +101,28 @@ _GUIDE_SLUG = "prd-delivery-pipeline-guide"
 _UNTRUSTED_TAG_NAME = "oc-untrusted-data"
 _UNTRUSTED_TAG_RE = re.compile(r"<(\s*(?:/\s*)?oc-untrusted-data)", re.IGNORECASE)
 _SYNTHETIC_MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}\Z")
 _MAX_NONCE_ATTEMPTS = 8
+_MAX_STEP_INPUT_FILE_BYTES = 256 * 1024
 _ASSET_ERR_PREFIX = "Built-in asset"
 _UTF8_BYTES_UNIT = "UTF-8 bytes"
+_ERR_SPOOL_ALREADY_EXISTS = "SPOOL_ALREADY_EXISTS"
+_ERR_STEP_INPUT_REUSE_MISMATCH = "STEP_INPUT_REUSE_MISMATCH"
+_DECISION_REQUEST_CHANGES = "request_changes"
+_KEY_BASE_COMMIT_SHA = "base_commit_sha"
+_KEY_TASK_TITLE = "task_title"
+_KEY_TASK_BRIEF_MD = "task_brief_md"
+_KEY_FEEDBACK_NOTE = "feedback_note"
+_KEY_VERIFY_EXCERPT = "verify_excerpt"
+_KEY_STATUS = "status"
+_BRIEF_NONCE_PAIRS: tuple[tuple[str, str], ...] = (
+    (_KEY_TASK_TITLE, "task_title_nonce"),
+    (_KEY_TASK_BRIEF_MD, "task_brief_nonce"),
+)
+_FEEDBACK_NONCE_PAIRS: tuple[tuple[str, str], ...] = (
+    (_KEY_FEEDBACK_NOTE, "nonce"),
+    (_KEY_VERIFY_EXCERPT, "verify_excerpt_nonce"),
+)
 _ROLE_TO_CAPABILITY: Mapping[str, str] = {
     "implementor": "ship_lane_implementor",
     "reviewer": "ship_lane_reviewer",
@@ -927,7 +952,7 @@ def _build_task_brief_payload(
     params: Mapping[str, str],
 ) -> bytes:
     payload: dict[str, Any] = {
-        "base_commit_sha": params["base_commit_sha"],
+        _KEY_BASE_COMMIT_SHA: params[_KEY_BASE_COMMIT_SHA],
         "instance_name": params["instance_name"],
         "lane_key": lane_key,
         "provenance": provenance,
@@ -937,16 +962,95 @@ def _build_task_brief_payload(
         "step_id": step_id,
     }
     if started_by_role == Role.OPERATOR:
-        payload["task_title"] = params["task_title"]
-        payload["task_brief_md"] = params["task_brief_md"]
+        payload[_KEY_TASK_TITLE] = params[_KEY_TASK_TITLE]
+        payload[_KEY_TASK_BRIEF_MD] = params[_KEY_TASK_BRIEF_MD]
     else:
-        wrapped_title, title_nonce = wrap_untrusted_data(params["task_title"])
-        wrapped_brief, brief_nonce = wrap_untrusted_data(params["task_brief_md"])
-        payload["task_title"] = wrapped_title
+        wrapped_title, title_nonce = wrap_untrusted_data(params[_KEY_TASK_TITLE])
+        wrapped_brief, brief_nonce = wrap_untrusted_data(params[_KEY_TASK_BRIEF_MD])
+        payload[_KEY_TASK_TITLE] = wrapped_title
         payload["task_title_nonce"] = title_nonce
-        payload["task_brief_md"] = wrapped_brief
+        payload[_KEY_TASK_BRIEF_MD] = wrapped_brief
         payload["task_brief_nonce"] = brief_nonce
     return canonical_json_bytes(payload)
+
+
+@dataclass(frozen=True, slots=True)
+class GateHandoffPins:
+    """Authenticated gate snapshot pins carried from a committed request_changes decision."""
+
+    source_gate_item_id: str
+    source_resolution_decision: str
+    source_artifact_digest: str
+    source_commit_sha: str
+    source_tree_oid: str
+    source_base_commit_sha: str
+    source_repo_id: str
+
+
+def _validate_gate_handoff_pins(pins: GateHandoffPins) -> None:
+    if not isinstance(pins, GateHandoffPins):
+        raise WorkflowSchemaError(
+            "INVALID_GATE_HANDOFF_PINS", "gate_handoff_pins must be GateHandoffPins"
+        )
+    if pins.source_resolution_decision != _DECISION_REQUEST_CHANGES:
+        raise WorkflowSchemaError(
+            "INVALID_GATE_HANDOFF_DECISION",
+            f"Unsupported gate handoff decision: {pins.source_resolution_decision!r}",
+        )
+    try:
+        validate_gate_item_id(pins.source_gate_item_id)
+        validate_hex_sha256(pins.source_artifact_digest, label="source_artifact_digest")
+        validate_git_oid(pins.source_commit_sha, label="source_commit_sha")
+        validate_git_oid(pins.source_tree_oid, label="source_tree_oid")
+        validate_git_oid(pins.source_base_commit_sha, label="source_base_commit_sha")
+    except WorkspaceProbeError as exc:
+        raise WorkflowSchemaError(exc.code, exc.detail) from exc
+    if type(pins.source_repo_id) is not str or not REPO_ID_RE.fullmatch(pins.source_repo_id):
+        raise WorkflowSchemaError(
+            "INVALID_GATE_HANDOFF_REPO_ID",
+            f"Invalid source_repo_id: {pins.source_repo_id!r}",
+        )
+
+
+def _attach_feedback_note(payload: dict[str, Any], feedback_note: str) -> None:
+    clean_note = check_no_control_or_bidi(
+        feedback_note, label=_KEY_FEEDBACK_NOTE, allow_newlines=True
+    )
+    if len(clean_note.encode(_UTF8)) > MAX_RESOLUTION_NOTE_BYTES:
+        raise WorkflowSchemaError(
+            "FEEDBACK_NOTE_TOO_LARGE",
+            f"feedback_note exceeds {MAX_RESOLUTION_NOTE_BYTES} {_UTF8_BYTES_UNIT}",
+        )
+    wrapped_note, note_nonce = wrap_untrusted_data(clean_note)
+    payload[_KEY_FEEDBACK_NOTE] = wrapped_note
+    payload["feedback_note_provenance"] = PROVENANCE_OPERATOR_DIRECTIVE
+    payload["nonce"] = note_nonce
+
+
+def _attach_verify_excerpt(payload: dict[str, Any], verify_excerpt: str) -> None:
+    clean_excerpt = check_no_control_or_bidi(
+        verify_excerpt, label=_KEY_VERIFY_EXCERPT, allow_newlines=True
+    )
+    if len(clean_excerpt.encode(_UTF8)) > MAX_VERIFY_OUTPUT_BYTES:
+        raise WorkflowSchemaError(
+            "VERIFY_EXCERPT_TOO_LARGE",
+            f"verify_excerpt exceeds {MAX_VERIFY_OUTPUT_BYTES} {_UTF8_BYTES_UNIT}",
+        )
+    wrapped_excerpt, excerpt_nonce = wrap_untrusted_data(clean_excerpt)
+    payload[_KEY_VERIFY_EXCERPT] = wrapped_excerpt
+    payload["verify_excerpt_nonce"] = excerpt_nonce
+    payload["verify_excerpt_provenance"] = PROVENANCE_WORKER_EVIDENCE
+
+
+def _attach_gate_handoff_pins(payload: dict[str, Any], pins: GateHandoffPins) -> None:
+    _validate_gate_handoff_pins(pins)
+    payload["source_artifact_digest"] = pins.source_artifact_digest
+    payload["source_base_commit_sha"] = pins.source_base_commit_sha
+    payload["source_commit_sha"] = pins.source_commit_sha
+    payload["source_gate_item_id"] = pins.source_gate_item_id
+    payload["source_repo_id"] = pins.source_repo_id
+    payload["source_resolution_decision"] = pins.source_resolution_decision
+    payload["source_tree_oid"] = pins.source_tree_oid
 
 
 def _build_feedback_payload(
@@ -956,11 +1060,14 @@ def _build_feedback_payload(
     step_id: str,
     feedback_note: str | None,
     verify_excerpt: str | None,
+    gate_handoff_pins: GateHandoffPins | None = None,
 ) -> bytes | None:
-    if feedback_note is None and verify_excerpt is None:
+    if feedback_note is None and verify_excerpt is None and gate_handoff_pins is None:
         return None
     top_provenance = (
-        PROVENANCE_OPERATOR_DIRECTIVE if feedback_note is not None else PROVENANCE_WORKER_EVIDENCE
+        PROVENANCE_OPERATOR_DIRECTIVE
+        if (feedback_note is not None or gate_handoff_pins is not None)
+        else PROVENANCE_WORKER_EVIDENCE
     )
     payload: dict[str, Any] = {
         "lane_key": lane_key,
@@ -969,31 +1076,11 @@ def _build_feedback_payload(
         "step_id": step_id,
     }
     if feedback_note is not None:
-        clean_note = check_no_control_or_bidi(
-            feedback_note, label="feedback_note", allow_newlines=True
-        )
-        if len(clean_note.encode(_UTF8)) > MAX_RESOLUTION_NOTE_BYTES:
-            raise WorkflowSchemaError(
-                "FEEDBACK_NOTE_TOO_LARGE",
-                f"feedback_note exceeds {MAX_RESOLUTION_NOTE_BYTES} {_UTF8_BYTES_UNIT}",
-            )
-        wrapped_note, note_nonce = wrap_untrusted_data(clean_note)
-        payload["feedback_note"] = wrapped_note
-        payload["feedback_note_provenance"] = PROVENANCE_OPERATOR_DIRECTIVE
-        payload["nonce"] = note_nonce
+        _attach_feedback_note(payload, feedback_note)
     if verify_excerpt is not None:
-        clean_excerpt = check_no_control_or_bidi(
-            verify_excerpt, label="verify_excerpt", allow_newlines=True
-        )
-        if len(clean_excerpt.encode(_UTF8)) > MAX_VERIFY_OUTPUT_BYTES:
-            raise WorkflowSchemaError(
-                "VERIFY_EXCERPT_TOO_LARGE",
-                f"verify_excerpt exceeds {MAX_VERIFY_OUTPUT_BYTES} {_UTF8_BYTES_UNIT}",
-            )
-        wrapped_excerpt, excerpt_nonce = wrap_untrusted_data(clean_excerpt)
-        payload["verify_excerpt"] = wrapped_excerpt
-        payload["verify_excerpt_nonce"] = excerpt_nonce
-        payload["verify_excerpt_provenance"] = PROVENANCE_WORKER_EVIDENCE
+        _attach_verify_excerpt(payload, verify_excerpt)
+    if gate_handoff_pins is not None:
+        _attach_gate_handoff_pins(payload, gate_handoff_pins)
     return canonical_json_bytes(payload)
 
 
@@ -1023,6 +1110,179 @@ def _validate_stage_step_slugs(run_id: str, lane_key: str, step_id: str) -> None
         )
 
 
+def _read_verified_step_input_file(dir_fd: int, filename: str, *, uid: int) -> bytes:
+    fd = -1
+    try:
+        fd = os.open(filename, _ASSET_OPEN_FLAGS, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != uid or mode != 0o400:
+            raise MaterializationError(
+                _ERR_STEP_INPUT_REUSE_MISMATCH,
+                f"Existing {filename} has invalid type, nlink, owner, or mode {oct(mode)}",
+            )
+        return read_exact_bounded(fd, _MAX_STEP_INPUT_FILE_BYTES)
+    except MaterializationError:
+        raise
+    except (OSError, WorkspaceProbeError) as exc:
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH,
+            f"Cannot read existing {filename}: {exc}",
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _normalize_nonce_fields(
+    doc: Mapping[str, Any],
+    nonce_pairs: tuple[tuple[str, str], ...],
+    *,
+    label: str,
+) -> dict[str, Any]:
+    normalized = dict(doc)
+    suffix = f"</{_UNTRUSTED_TAG_NAME}>"
+    for field_key, nonce_key in nonce_pairs:
+        if nonce_key not in normalized:
+            continue
+        nonce = normalized.pop(nonce_key)
+        wrapped = normalized.get(field_key)
+        if type(nonce) is not str or not _HEX32_RE.match(nonce) or type(wrapped) is not str:
+            raise MaterializationError(
+                _ERR_STEP_INPUT_REUSE_MISMATCH,
+                f"Existing {label} has malformed nonce envelope for {field_key}",
+            )
+        prefix = f'<{_UNTRUSTED_TAG_NAME} nonce="{nonce}">'
+        if not wrapped.startswith(prefix) or not wrapped.endswith(suffix):
+            raise MaterializationError(
+                _ERR_STEP_INPUT_REUSE_MISMATCH,
+                f"Existing {label} has invalid untrusted wrapper for {field_key}",
+            )
+        inner = wrapped[len(prefix) : len(wrapped) - len(suffix)]
+        if nonce in inner.lower():
+            raise MaterializationError(
+                _ERR_STEP_INPUT_REUSE_MISMATCH,
+                f"Existing {label} has colliding nonce for {field_key}",
+            )
+        normalized[field_key] = inner
+    return normalized
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {token}")
+
+
+def _parse_json_object_bytes(raw: bytes, *, label: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode(_UTF8), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} is not valid UTF-8 JSON"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} must be a JSON object"
+        )
+    return parsed
+
+
+def _canonical_bytes_for_reuse(doc: Mapping[str, Any], *, label: str) -> bytes:
+    try:
+        return canonical_json_bytes(doc)
+    except (ValueError, TypeError, UnicodeEncodeError) as exc:
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} cannot be canonicalized"
+        ) from exc
+
+
+def _assert_logical_payload_match(
+    existing_bytes: bytes,
+    expected_bytes: bytes,
+    *,
+    nonce_pairs: tuple[tuple[str, str], ...],
+    label: str,
+) -> None:
+    existing_doc = _parse_json_object_bytes(existing_bytes, label=label)
+    expected_doc = _parse_json_object_bytes(expected_bytes, label=label)
+    if existing_bytes != _canonical_bytes_for_reuse(existing_doc, label=label):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} is not canonical JSON"
+        )
+    if existing_doc.keys() != expected_doc.keys():
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} key set does not match"
+        )
+    norm_existing = _normalize_nonce_fields(existing_doc, nonce_pairs, label=label)
+    norm_expected = _normalize_nonce_fields(expected_doc, nonce_pairs, label=label)
+    if _canonical_bytes_for_reuse(norm_existing, label=label) != canonical_json_bytes(
+        norm_expected
+    ):
+        raise MaterializationError(
+            _ERR_STEP_INPUT_REUSE_MISMATCH, f"Existing {label} logical payload mismatch"
+        )
+
+
+def _reuse_verified_step_input_dir(
+    *,
+    lane_fd: int,
+    step_id: str,
+    uid: int,
+    expected_brief_bytes: bytes,
+    expected_feedback_bytes: bytes | None,
+) -> tuple[bytes, bytes | None]:
+    try:
+        existing_fd = open_verified_dir_fd(lane_fd, step_id, expected_uid=uid, required_mode=0o500)
+    except WorkspaceProbeError as exc:
+        raise MaterializationError(_ERR_STEP_INPUT_REUSE_MISMATCH, exc.detail) from exc
+    try:
+        entries = frozenset(os.listdir(existing_fd))
+        expected_entries = (
+            frozenset({_TASK_BRIEF_FILENAME, _FEEDBACK_FILENAME})
+            if expected_feedback_bytes is not None
+            else frozenset({_TASK_BRIEF_FILENAME})
+        )
+        if entries != expected_entries:
+            raise MaterializationError(
+                _ERR_STEP_INPUT_REUSE_MISMATCH,
+                f"Existing step input dir {step_id!r} file set mismatch",
+            )
+        existing_brief_bytes = _read_verified_step_input_file(
+            existing_fd, _TASK_BRIEF_FILENAME, uid=uid
+        )
+        _assert_logical_payload_match(
+            existing_brief_bytes,
+            expected_brief_bytes,
+            nonce_pairs=_BRIEF_NONCE_PAIRS,
+            label=_TASK_BRIEF_FILENAME,
+        )
+        existing_feedback_bytes: bytes | None = None
+        if expected_feedback_bytes is not None:
+            existing_feedback_bytes = _read_verified_step_input_file(
+                existing_fd, _FEEDBACK_FILENAME, uid=uid
+            )
+            _assert_logical_payload_match(
+                existing_feedback_bytes,
+                expected_feedback_bytes,
+                nonce_pairs=_FEEDBACK_NONCE_PAIRS,
+                label=_FEEDBACK_FILENAME,
+            )
+        os.fsync(existing_fd)
+        return existing_brief_bytes, existing_feedback_bytes
+    finally:
+        os.close(existing_fd)
+
+
+def _fsync_dir_fds(fds: tuple[int, ...]) -> None:
+    for fd in fds:
+        os.fsync(fd)
+
+
+def _close_fds(fds: tuple[int, ...]) -> None:
+    for fd in fds:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _publish_step_input_dir(
     *,
     state_root: Path,
@@ -1032,7 +1292,7 @@ def _publish_step_input_dir(
     brief_bytes: bytes,
     feedback_bytes: bytes | None,
     uid: int,
-) -> None:
+) -> tuple[bytes, bytes | None]:
     root_fd = spool_fd = run_fd = inputs_fd = lane_fd = stage_fd = -1
     stage_name = f".tmp-{step_id}-{secrets.token_hex(16)}"
     stage_created = False
@@ -1060,9 +1320,22 @@ def _publish_step_input_dir(
         os.close(stage_fd)
         stage_fd = -1
 
-        rename_noreplace(lane_fd, stage_name, step_id)
-        published = True
-        os.fsync(lane_fd)
+        try:
+            rename_noreplace(lane_fd, stage_name, step_id)
+            published = True
+            final_brief, final_feedback = brief_bytes, feedback_bytes
+        except WorkspaceProbeError as exc:
+            if exc.code != _ERR_SPOOL_ALREADY_EXISTS:
+                raise
+            final_brief, final_feedback = _reuse_verified_step_input_dir(
+                lane_fd=lane_fd,
+                step_id=step_id,
+                uid=uid,
+                expected_brief_bytes=brief_bytes,
+                expected_feedback_bytes=feedback_bytes,
+            )
+        _fsync_dir_fds((lane_fd, inputs_fd, run_fd, spool_fd, root_fd))
+        return final_brief, final_feedback
     except MaterializationError:
         raise
     except (WorkspaceProbeError, WorkflowStoreError) as exc:
@@ -1070,13 +1343,10 @@ def _publish_step_input_dir(
     except OSError as exc:
         raise MaterializationError("STEP_INPUT_STAGE_FAILED", f"Staging failed: {exc}") from exc
     finally:
-        if stage_fd >= 0:
-            os.close(stage_fd)
+        _close_fds((stage_fd,))
         if stage_created and not published and lane_fd >= 0:
             cleanup_stage_dir(lane_fd, stage_name)
-        for fd in (lane_fd, inputs_fd, run_fd, spool_fd, root_fd):
-            if fd >= 0:
-                os.close(fd)
+        _close_fds((lane_fd, inputs_fd, run_fd, spool_fd, root_fd))
 
 
 def stage_step_inputs(
@@ -1089,6 +1359,7 @@ def stage_step_inputs(
     run_parameters: Mapping[str, Any],
     feedback_note: str | None = None,
     verify_excerpt: str | None = None,
+    gate_handoff_pins: GateHandoffPins | None = None,
     expected_uid: int | None = None,
 ) -> StagedStepInputs:
     """Stage immutable 0o500 $STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/."""
@@ -1114,8 +1385,9 @@ def stage_step_inputs(
         step_id=step_id,
         feedback_note=feedback_note,
         verify_excerpt=verify_excerpt,
+        gate_handoff_pins=gate_handoff_pins,
     )
-    _publish_step_input_dir(
+    final_brief, final_feedback = _publish_step_input_dir(
         state_root=Path(state_root),
         run_id=run_id,
         lane_key=lane_key,
@@ -1129,10 +1401,245 @@ def stage_step_inputs(
         step_dir=step_dir,
         spool_relpath=f"{_INPUTS_DIRNAME}/{lane_key}/{step_id}",
         task_brief_path=step_dir / _TASK_BRIEF_FILENAME,
-        task_brief_sha256=hashlib.sha256(brief_bytes).hexdigest(),
+        task_brief_sha256=hashlib.sha256(final_brief).hexdigest(),
         provenance=provenance,
-        feedback_path=step_dir / _FEEDBACK_FILENAME if feedback_bytes is not None else None,
+        feedback_path=step_dir / _FEEDBACK_FILENAME if final_feedback is not None else None,
         feedback_sha256=(
-            hashlib.sha256(feedback_bytes).hexdigest() if feedback_bytes is not None else None
+            hashlib.sha256(final_feedback).hexdigest() if final_feedback is not None else None
         ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SuccessorHandoffSnapshot:
+    started_by_role: Role
+    run_parameters: dict[str, str]
+    feedback_note: str | None
+    gate_handoff_pins: GateHandoffPins | None
+
+
+def _parse_store_started_by_role(raw_role: object) -> Role:
+    if raw_role == Role.OPERATOR.value:
+        return Role.OPERATOR
+    if raw_role == Role.ORCHESTRATOR.value:
+        return Role.ORCHESTRATOR
+    raise WorkflowAuthError(
+        ERR_UNSUPPORTED_ROLE,
+        f"Unsupported started_by_role in workflow_runs: {raw_role!r}",
+    )
+
+
+def _extract_gate_handoff_from_row(gate_row: Any) -> tuple[str | None, GateHandoffPins]:
+    required_cols = (
+        "item_id",
+        "resolution_decision",
+        "expected_artifact_digest",
+        "expected_commit_sha",
+        "expected_tree_oid",
+        "expected_base_commit_sha",
+        "expected_repo_id",
+    )
+    values: dict[str, str] = {}
+    for col in required_cols:
+        val = gate_row[col]
+        if type(val) is not str or not val:
+            raise WorkflowStoreError(
+                "GATE_HANDOFF_PINS_INCOMPLETE",
+                f"Committed gate row missing required pin column {col!r}",
+            )
+        values[col] = val
+    pins = GateHandoffPins(
+        source_gate_item_id=values["item_id"],
+        source_resolution_decision=values["resolution_decision"],
+        source_artifact_digest=values["expected_artifact_digest"],
+        source_commit_sha=values["expected_commit_sha"],
+        source_tree_oid=values["expected_tree_oid"],
+        source_base_commit_sha=values["expected_base_commit_sha"],
+        source_repo_id=values["expected_repo_id"],
+    )
+    _validate_gate_handoff_pins(pins)
+    raw_note = gate_row["resolution_note"]
+    if raw_note is not None and type(raw_note) is not str:
+        raise WorkflowStoreError(
+            "GATE_HANDOFF_NOTE_INVALID", "Committed resolution_note must be str or NULL"
+        )
+    feedback_note = raw_note if raw_note else None
+    return feedback_note, pins
+
+
+def _load_successor_handoff_from_store(
+    store: WorkflowStore,
+    *,
+    run_id: str,
+    lane_key: str,
+    successor_step_id: str,
+) -> _SuccessorHandoffSnapshot:
+    with store.read_conn() as conn:
+        run_row = conn.execute(
+            """
+            SELECT run_parameters_json, started_by_role, status
+              FROM workflow_runs
+             WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            raise WorkflowStoreError("RUN_NOT_FOUND", f"Workflow run not found: {run_id!r}")
+        if str(run_row[_KEY_STATUS]) != "running":
+            raise WorkflowStaleError(
+                "RUN_NOT_RUNNING",
+                f"Workflow run {run_id!r} status is {run_row[_KEY_STATUS]!r}, expected 'running'",
+            )
+        step_row = conn.execute(
+            """
+            SELECT step_order, step_kind, status
+              FROM workflow_steps
+             WHERE run_id = ? AND lane_key = ? AND step_id = ?
+            """,
+            (run_id, lane_key, successor_step_id),
+        ).fetchone()
+        if step_row is None:
+            raise WorkflowStoreError(
+                "STEP_NOT_FOUND", f"Successor step not found: {successor_step_id!r}"
+            )
+        if str(step_row["step_kind"]) != "execute" or str(step_row[_KEY_STATUS]) not in (
+            "pending",
+            "leased",
+        ):
+            raise WorkflowStaleError(
+                "SUCCESSOR_STEP_NOT_STAGEABLE",
+                f"Step {successor_step_id!r} ({step_row['step_kind']}/{step_row[_KEY_STATUS]}) is not stageable",
+            )
+        step_order = int(step_row["step_order"])
+        gate_row = None
+        if step_order > 1:
+            gate_row = conn.execute(
+                """
+                SELECT i.item_id,
+                       i.resolution_decision,
+                       i.resolution_note,
+                       i.expected_artifact_digest,
+                       i.expected_commit_sha,
+                       i.expected_tree_oid,
+                       i.expected_base_commit_sha,
+                       i.expected_repo_id
+                  FROM human_inbox_items i
+                  JOIN workflow_steps gs
+                    ON gs.run_id = i.workflow_run_id
+                   AND gs.lane_key = i.lane_key
+                   AND gs.step_id = i.step_id
+                 WHERE i.workflow_run_id = ?
+                   AND i.lane_key = ?
+                   AND i.source_kind = 'host_workflow_engine'
+                   AND i.kind = 'human_gate_async'
+                   AND i.lane_paused = 1
+                   AND i.awakeable_ref IS NOT NULL
+                   AND i.status = 'resolved'
+                   AND i.resolution_decision = ?
+                   AND gs.step_kind = 'await_human_gate'
+                   AND gs.status = 'completed'
+                   AND gs.outcome_code = 'gate_request_changes'
+                   AND gs.step_order = ?
+                 ORDER BY i.updated_at_us DESC, i.item_revision DESC, i.item_id DESC
+                 LIMIT 1
+                """,
+                (run_id, lane_key, _DECISION_REQUEST_CHANGES, step_order - 1),
+            ).fetchone()
+
+    started_by_role = _parse_store_started_by_role(run_row["started_by_role"])
+    try:
+        parsed_params = json.loads(str(run_row["run_parameters_json"]))
+    except json.JSONDecodeError as exc:
+        raise WorkflowStoreError(
+            "RUN_PARAMETERS_JSON_INVALID", f"Invalid run_parameters_json for {run_id!r}"
+        ) from exc
+    if not isinstance(parsed_params, dict):
+        raise WorkflowStoreError(
+            "RUN_PARAMETERS_JSON_INVALID", f"run_parameters_json for {run_id!r} must be an object"
+        )
+    params = validate_run_parameters_wave1(parsed_params)
+    feedback_note: str | None = None
+    gate_handoff_pins: GateHandoffPins | None = None
+    if gate_row is not None:
+        feedback_note, gate_handoff_pins = _extract_gate_handoff_from_row(gate_row)
+        if not _safe_str_equal(
+            gate_handoff_pins.source_repo_id, params["repo_id"]
+        ) or not _safe_str_equal(
+            gate_handoff_pins.source_base_commit_sha, params[_KEY_BASE_COMMIT_SHA]
+        ):
+            raise WorkflowStoreError(
+                "GATE_HANDOFF_RUN_PIN_MISMATCH",
+                "Committed gate handoff repo_id/base_commit_sha does not match workflow run",
+            )
+    return _SuccessorHandoffSnapshot(
+        started_by_role=started_by_role,
+        run_parameters=params,
+        feedback_note=feedback_note,
+        gate_handoff_pins=gate_handoff_pins,
+    )
+
+
+def _extract_verified_excerpt(
+    verify_evidence: VerifyEvidence | None,
+    *,
+    expected_base_commit_sha: str,
+) -> str | None:
+    if verify_evidence is None:
+        return None
+    if not isinstance(verify_evidence, VerifyEvidence):
+        raise WorkflowSchemaError(
+            "INVALID_VERIFY_EVIDENCE", "verify_evidence must be VerifyEvidence"
+        )
+    if verify_evidence.provenance != PROVENANCE_WORKER_EVIDENCE:
+        raise WorkflowPolicyError(
+            "INVALID_VERIFY_PROVENANCE",
+            "verify_evidence.provenance must be worker_influenced_evidence",
+        )
+    if not _safe_str_equal(verify_evidence.base_commit_sha, expected_base_commit_sha):
+        raise WorkflowPolicyError(
+            "VERIFY_BASE_COMMIT_MISMATCH",
+            "verify_evidence.base_commit_sha does not match run base_commit_sha",
+        )
+    if type(verify_evidence.output_excerpt) is not str:
+        raise WorkflowSchemaError(
+            "INVALID_VERIFY_EVIDENCE", "verify_evidence.output_excerpt must be str"
+        )
+    return verify_evidence.output_excerpt
+
+
+def stage_successor_step_inputs_from_store(
+    *,
+    store: WorkflowStore,
+    state_root: Path,
+    run_id: str,
+    lane_key: str,
+    successor_step_id: str,
+    verify_evidence: VerifyEvidence | None = None,
+    expected_uid: int | None = None,
+) -> StagedStepInputs:
+    """Stage immutable successor step inputs from committed SQLite rows outside any write tx."""
+    if not isinstance(store, WorkflowStore):
+        raise WorkflowSchemaError("INVALID_STORE", "store must be WorkflowStore")
+    _validate_stage_step_slugs(run_id, lane_key, successor_step_id)
+    snapshot = _load_successor_handoff_from_store(
+        store,
+        run_id=run_id,
+        lane_key=lane_key,
+        successor_step_id=successor_step_id,
+    )
+    verify_excerpt = _extract_verified_excerpt(
+        verify_evidence,
+        expected_base_commit_sha=snapshot.run_parameters[_KEY_BASE_COMMIT_SHA],
+    )
+    return stage_step_inputs(
+        state_root=state_root,
+        run_id=run_id,
+        lane_key=lane_key,
+        step_id=successor_step_id,
+        started_by_role=snapshot.started_by_role,
+        run_parameters=snapshot.run_parameters,
+        feedback_note=snapshot.feedback_note,
+        verify_excerpt=verify_excerpt,
+        gate_handoff_pins=snapshot.gate_handoff_pins,
+        expected_uid=expected_uid,
     )

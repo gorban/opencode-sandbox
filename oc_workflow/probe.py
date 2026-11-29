@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import IO, Protocol
+from typing import IO, Literal, Protocol
 
 from oc_workflow.canonical import require_strict_int
 from oc_workflow.errors import (
@@ -30,8 +30,10 @@ from oc_workflow.errors import (
     ERR_LANE_WORKTREE_BIND_MISMATCH,
     ERR_PROBE_DIFF_TOO_LARGE,
     ERR_PROBE_LIFECYCLE_FENCE_BROKEN,
+    ERR_STORE_DEGRADED_HALT,
     ERR_WORKTREE_PROBE_IN_PROGRESS,
     ERR_WORKTREE_REPLACEMENT_WRITER_DETECTED,
+    WorkflowDegradedError,
     WorkflowLeaseError,
     WorkflowStoreError,
     WorkspaceProbeError,
@@ -238,6 +240,33 @@ WORKTREE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FANOUT_DIR_RE = re.compile(r"^[0-9a-f]{2}\Z")
 LOOSE_OBJ_RE = re.compile(r"^[0-9a-f]{38}(?:[0-9a-f]{24})?\Z")
 PACK_FILE_RE = re.compile(r"^pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(pack|idx)\Z")
+_LOOSE_OBJ_SHA1_RE = re.compile(r"^[0-9a-f]{38}\Z")
+_LOOSE_OBJ_SHA256_RE = re.compile(r"^[0-9a-f]{62}\Z")
+_PACK_FILE_SHA1_RE = re.compile(r"^pack-[0-9a-f]{40}\.(pack|idx)\Z")
+_PACK_FILE_SHA256_RE = re.compile(r"^pack-[0-9a-f]{64}\.(pack|idx)\Z")
+_ST_ESC = 1
+_ST_ESC_INT = 2
+_ST_CSI = 3
+_ST_OSC = 4
+_ST_STR = 5
+_ST_OSC_ESC = 6
+_ST_STR_ESC = 7
+_C1_INTRODUCERS: Mapping[int, int] = {
+    0x1B: _ST_ESC,
+    0x9B: _ST_CSI,
+    0x9D: _ST_OSC,
+    0x90: _ST_STR,
+    0x98: _ST_STR,
+    0x9E: _ST_STR,
+    0x9F: _ST_STR,
+}
+_ZERO_WIDTH_CODEPOINTS = frozenset({0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF})
+_BIDI_RANGES: tuple[tuple[int, int], ...] = (
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+)
 _MCS_LEVEL_RE = re.compile(r"^s\d+(?::c\d+(?:[.,]c\d+)*)?\Z", re.ASCII)
 
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -247,10 +276,19 @@ _LOCK_OPEN_FLAGS = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
 
 _UTF8 = "utf-8"
 _ASCII = "ascii"
+_OBJECT_FORMAT_SHA1: Literal["sha1"] = "sha1"
+_OBJECT_FORMAT_SHA256: Literal["sha256"] = "sha256"
+GitObjectFormat = Literal["sha1", "sha256"]
 _LABEL_WORKTREE_ID = "oc.workflow.worktree_id"
 _REPLACE_REFS_PREFIX = "refs/replace/"
 _PACKED_REFS_NAME = "packed-refs"
-_CLEAN_GIT_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+_CLEAN_GIT_CONFIG_SHA1 = (
+    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+)
+_CLEAN_GIT_CONFIG_SHA256 = (
+    "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n"
+    "[extensions]\n\tobjectformat = sha256\n"
+)
 _WORKER_INFLUENCED_PROVENANCE = "worker_influenced_evidence"
 _ERR_HOSTILE_GIT_SYMLINK = "HOSTILE_GIT_SYMLINK"
 _ERR_HOSTILE_GIT_REPLACE_REF = "HOSTILE_GIT_REPLACE_REF"
@@ -408,12 +446,12 @@ def _matches_recorded_cgroup_dir(
     )
 
 
-def _cgroup_dir_still_matches(recorded_cgroup: VerifiedCgroupIdentity) -> bool:
+def _cgroup_dir_retired(recorded_cgroup: VerifiedCgroupIdentity) -> bool:
     try:
         st_after = os.fstat(recorded_cgroup.dir_fd)
     except OSError:
         return False
-    return _matches_recorded_cgroup_dir(st_after, recorded_cgroup)
+    return _matches_recorded_cgroup_dir(st_after, recorded_cgroup) and st_after.st_nlink == 0
 
 
 def _read_cgroup_events_or_retired(recorded_cgroup: VerifiedCgroupIdentity) -> bool:
@@ -421,13 +459,16 @@ def _read_cgroup_events_or_retired(recorded_cgroup: VerifiedCgroupIdentity) -> b
     try:
         ev_fd = os.open(
             "cgroup.events",
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            _FILE_OPEN_FLAGS,
             dir_fd=recorded_cgroup.dir_fd,
         )
+        ev_st = os.fstat(ev_fd)
+        if not stat.S_ISREG(ev_st.st_mode):
+            return False
         raw = os.read(ev_fd, 4096).decode(_ASCII, errors="strict")
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ENODEV):
-            return _cgroup_dir_still_matches(recorded_cgroup)
+            return _cgroup_dir_retired(recorded_cgroup)
         return False
     except UnicodeDecodeError:
         return False
@@ -768,6 +809,15 @@ def _verify_run_lease_port_authority(
         )
 
 
+def _assert_not_degraded(degraded_checker: Callable[[], None] | None) -> None:
+    if degraded_checker is None or not callable(degraded_checker):
+        raise WorkflowDegradedError(
+            ERR_STORE_DEGRADED_HALT,
+            "degraded_checker callback is required for probe execution authority",
+        )
+    degraded_checker()
+
+
 def assert_exclusive_lane_lease_and_step(
     db: WorkflowStore,
     *,
@@ -776,12 +826,15 @@ def assert_exclusive_lane_lease_and_step(
     expected_fence: LaneLeaseFence,
     current_daemon_incarnation: str,
     lease_port: WorkflowLeasePort,
+    degraded_checker: Callable[[], None],
     clock: Callable[[], int] | None = None,
 ) -> None:
     """Verify durable exclusive lane lease, active run/state_version, lease TTL, and lease_port."""
+    _assert_not_degraded(degraded_checker)
     if lease_port is None:
         raise WorkspaceProbeError(ERR_LANE_PROBE_FENCE_UNPROVABLE, "WorkflowLeasePort is required")
     with db.write_tx() as conn:
+        _assert_not_degraded(degraded_checker)
         now_us = time.time_ns() // 1_000 if clock is None else clock()
         run_row = conn.execute(
             """
@@ -909,16 +962,19 @@ def acquire_worktree_probe_fence(
     port: PodmanProbePort,
     request: WorktreeProbeRequest,
     lease_port: WorkflowLeasePort,
+    degraded_checker: Callable[[], None],
     clock: Callable[[], int] | None = None,
 ) -> Iterator[LaneWorktreeProbeFence]:
     """Acquire the cooperative host-managed lifecycle fence around a WorkspaceProbe capture.
 
     Permanent per-worktree lockfiles (`$STATE/locks/worktree-<worktree_id>.lock`) are never
     unlinked at runtime; `(st_dev, st_ino)` and `st_nlink >= 1` are verified on acquisition and
-    re-verified post-capture. Fails closed with `LANE_PROBE_FENCE_UNPROVABLE` if launch
-    provenance does not match `current_daemon_incarnation`, `recorded_cgroup` is absent/unbound,
+    re-verified post-capture. Fails closed with `STORE_DEGRADED_HALT` if degraded or missing
+    `degraded_checker`, and with `LANE_PROBE_FENCE_UNPROVABLE` if launch provenance does not match
+    `current_daemon_incarnation`, `recorded_cgroup` is absent/unbound,
     `ownership.incarnation_id != expected_lane_fence.incarnation_id`, or `lease_port` is missing.
     """
+    _assert_not_degraded(degraded_checker)
     _validate_probe_request_pre_lock(request, lease_port)
     ownership = request.ownership
     recorded_cgroup = request.recorded_cgroup
@@ -959,6 +1015,7 @@ def acquire_worktree_probe_fence(
             expected_fence=request.expected_lane_fence,
             current_daemon_incarnation=request.current_daemon_incarnation,
             lease_port=lease_port,
+            degraded_checker=degraded_checker,
             clock=clock,
         )
         wt_pre_st = verify_worktree_mountpoint_identity(
@@ -1019,16 +1076,18 @@ def assert_probe_fence_intact_post_capture(
     port: PodmanProbePort,
     fence: LaneWorktreeProbeFence,
     lease_port: WorkflowLeasePort,
+    degraded_checker: Callable[[], None],
     expected_uid: int | None = None,
     forbidden_sandbox_roots: tuple[Path, ...] = (),
     clock: Callable[[], int] | None = None,
 ) -> None:
     """Defense-in-depth post-capture re-check over observable host state alongside the cooperative lock.
 
-    Re-verifies permanent lockfile inode identity (`LOCK_INODE_CHANGED`), container quiescence and
-    unchanged lifecycle timestamps, zero overlapping containers, unchanged worktree root identity,
-    and unchanged SQLite/lease execution authority before accepting probe output.
+    Re-verifies non-degraded store state, permanent lockfile inode identity (`LOCK_INODE_CHANGED`),
+    container quiescence and unchanged lifecycle timestamps, zero overlapping containers, unchanged
+    worktree root identity, and unchanged SQLite/lease execution authority before accepting probe output.
     """
+    _assert_not_degraded(degraded_checker)
     uid = os.geteuid() if expected_uid is None else expected_uid
     try:
         if fence.ownership.incarnation_id != fence.expected_lane_fence.incarnation_id:
@@ -1075,8 +1134,11 @@ def assert_probe_fence_intact_post_capture(
             expected_fence=fence.expected_lane_fence,
             current_daemon_incarnation=fence.current_daemon_incarnation,
             lease_port=lease_port,
+            degraded_checker=degraded_checker,
             clock=clock,
         )
+    except WorkflowDegradedError:
+        raise
     except WorkspaceProbeError as exc:
         if exc.code.startswith(ERR_PROBE_LIFECYCLE_FENCE_BROKEN):
             raise
@@ -1148,14 +1210,17 @@ def run_workspace_probe(
     port: PodmanProbePort,
     request: WorktreeProbeRequest,
     lease_port: WorkflowLeasePort,
+    degraded_checker: Callable[[], None],
     clock: Callable[[], int] | None = None,
 ) -> bytes:
     """Execute a read-only probe strictly inside a continuously held LaneWorktreeProbeFence."""
+    _assert_not_degraded(degraded_checker)
     with acquire_worktree_probe_fence(
         db=db,
         port=port,
         request=request,
         lease_port=lease_port,
+        degraded_checker=degraded_checker,
         clock=clock,
     ) as fence:
         argv = build_probe_podman_argv(
@@ -1168,6 +1233,7 @@ def run_workspace_probe(
             probe_script=request.probe_script,
             probe_args=request.probe_args,
         )
+        _assert_not_degraded(degraded_checker)
         raw_stdout = port.run_bounded_probe(
             argv,
             max_stdout_bytes=MAX_PROBE_DIFF_BYTES + 8192,
@@ -1178,6 +1244,7 @@ def run_workspace_probe(
             port=port,
             fence=fence,
             lease_port=lease_port,
+            degraded_checker=degraded_checker,
             expected_uid=request.expected_uid,
             forbidden_sandbox_roots=request.forbidden_sandbox_roots,
             clock=clock,
@@ -1258,6 +1325,22 @@ def _read_regular_file_at_bounded(
         os.close(fd)
 
 
+def _validate_object_format(object_format: str) -> GitObjectFormat:
+    if object_format == _OBJECT_FORMAT_SHA1:
+        return _OBJECT_FORMAT_SHA1
+    if object_format == _OBJECT_FORMAT_SHA256:
+        return _OBJECT_FORMAT_SHA256
+    raise WorkspaceProbeError(
+        "INVALID_GIT_OBJECT_FORMAT",
+        f"Unsupported git object_format: {object_format!r}",
+    )
+
+
+def _git_object_format_from_oid(oid: str) -> GitObjectFormat:
+    validate_git_oid(oid, label="expected_base_commit_sha")
+    return _OBJECT_FORMAT_SHA256 if len(oid) == 64 else _OBJECT_FORMAT_SHA1
+
+
 def _copy_object_subdir(
     sub_src_fd: int,
     sub_dst_fd: int,
@@ -1267,12 +1350,15 @@ def _copy_object_subdir(
     total_bytes: int,
     max_files: int,
     max_bytes: int,
+    object_format: GitObjectFormat = _OBJECT_FORMAT_SHA1,
 ) -> tuple[int, int]:
+    pack_re = _PACK_FILE_SHA256_RE if object_format == _OBJECT_FORMAT_SHA256 else _PACK_FILE_SHA1_RE
+    loose_re = _LOOSE_OBJ_SHA256_RE if object_format == _OBJECT_FORMAT_SHA256 else _LOOSE_OBJ_SHA1_RE
     for fname in sorted(os.listdir(sub_src_fd)):
         if entry == "pack":
-            if not PACK_FILE_RE.match(fname):
+            if not pack_re.match(fname):
                 raise WorkspaceProbeError(f"HOSTILE_GIT_PACK_FILE:{fname}")
-        elif not LOOSE_OBJ_RE.match(fname):
+        elif not loose_re.match(fname):
             raise WorkspaceProbeError(f"HOSTILE_GIT_LOOSE_OBJ:{entry}/{fname}")
         file_count += 1
         if file_count > max_files:
@@ -1298,8 +1384,10 @@ def copy_verified_git_objects(
     *,
     max_files: int = MAX_GIT_OBJECT_FILES,
     max_bytes: int = MAX_GIT_OBJECT_BYTES,
+    object_format: GitObjectFormat = _OBJECT_FORMAT_SHA1,
 ) -> tuple[int, int]:
     """Copy verified regular files from .git/objects into clean-git/objects under strict caps."""
+    fmt = _validate_object_format(object_format)
     src_obj_fd = _open_dir_at_nofollow(git_fd, "objects", err_code="HOSTILE_GIT_OBJECTS_DIR")
     dst_obj_fd = -1
     file_count = 0
@@ -1328,6 +1416,7 @@ def copy_verified_git_objects(
                         total_bytes=total_bytes,
                         max_files=max_files,
                         max_bytes=max_bytes,
+                        object_format=fmt,
                     )
                 finally:
                     os.close(sub_dst_fd)
@@ -1533,8 +1622,11 @@ def build_clean_git_dir(
     *,
     max_object_files: int = MAX_GIT_OBJECT_FILES,
     max_object_bytes: int = MAX_GIT_OBJECT_BYTES,
+    object_format: GitObjectFormat = _OBJECT_FORMAT_SHA1,
 ) -> Path:
     """Build a self-contained bare clean-git directory from wt_fd/.git without trusting .git/config."""
+    fmt = _validate_object_format(object_format)
+    clean_config = _CLEAN_GIT_CONFIG_SHA256 if fmt == _OBJECT_FORMAT_SHA256 else _CLEAN_GIT_CONFIG_SHA1
     git_fd = _open_dir_at_nofollow(wt_fd, ".git", err_code="HOSTILE_GIT_DIR")
     dst_path = Path(clean_git_dir)
     try:
@@ -1554,7 +1646,7 @@ def build_clean_git_dir(
         os.mkdir(dst_path, 0o700)
         dst_git_fd = _open_dir_nofollow(dst_path, err_code="CLEAN_GIT_DIR")
         try:
-            _write_exclusive_at(dst_git_fd, "config", _CLEAN_GIT_CONFIG.encode(_UTF8), mode=0o400)
+            _write_exclusive_at(dst_git_fd, "config", clean_config.encode(_UTF8), mode=0o400)
             _copy_verified_head_and_refs(git_fd, dst_git_fd, packed_refs)
         finally:
             os.close(dst_git_fd)
@@ -1563,6 +1655,7 @@ def build_clean_git_dir(
             dst_path / "objects",
             max_files=max_object_files,
             max_bytes=max_object_bytes,
+            object_format=fmt,
         )
     finally:
         os.close(git_fd)
@@ -2075,7 +2168,7 @@ def probe_snapshot_worktree(
     max_diff_bytes: int = MAX_PROBE_DIFF_BYTES,
 ) -> ProbeSnapshotResult:
     """Copy clean-git, run fsck and bounds checks, and capture canonical base-relative diff."""
-    validate_git_oid(expected_base_commit_sha, label="expected_base_commit_sha")
+    object_format = _git_object_format_from_oid(expected_base_commit_sha)
     wt_fd = _open_dir_nofollow(worktree_path, err_code=ERR_LANE_PROBE_FENCE_UNPROVABLE)
     try:
         with tempfile.TemporaryDirectory(prefix="oc-probe-", dir=scratch_root) as tmp_dir:
@@ -2084,6 +2177,7 @@ def probe_snapshot_worktree(
                 Path(tmp_dir) / "clean-git",
                 max_object_files=max_object_files,
                 max_object_bytes=max_object_bytes,
+                object_format=object_format,
             )
             commit_sha = _git_rev_parse_oid(clean_git, "HEAD^{commit}", label="commit_sha")
             tree_oid = _git_rev_parse_oid(clean_git, "HEAD^{tree}", label="tree_oid")
@@ -2106,13 +2200,13 @@ def probe_snapshot_worktree(
                     "PROBE_COMMIT_COUNT_EXCEEDED",
                     f"Commit count {commit_count} outside 1..{max_commits}",
                 )
+            _run_git_text(clean_git, "fsck", "--strict", "--no-dangling")
             assert_tree_safe_and_bounded(
                 clean_git,
                 tree_oid,
                 max_files=max_tree_files,
                 max_bytes=max_tree_bytes,
             )
-            _run_git_text(clean_git, "fsck", "--strict", "--no-dangling")
             diff_bytes = _run_git_bytes(
                 clean_git,
                 "diff",
@@ -2137,12 +2231,114 @@ def probe_snapshot_worktree(
         os.close(wt_fd)
 
 
+def _is_ignored_escape_pad(code: int) -> bool:
+    return (code < 0x20 and code not in (0x18, 0x1A, 0x1B)) or code == 0x7F
+
+
+def _step_esc_dispatch(stack: list[int], code: int) -> bool:
+    if _is_ignored_escape_pad(code):
+        return True
+    if code in (0x18, 0x1A):
+        stack.pop()
+        return True
+    intro = _C1_INTRODUCERS.get(code)
+    if intro is not None:
+        stack.append(intro)
+        return True
+    if code == 0x5B:
+        stack[-1] = _ST_CSI
+        return True
+    if code == 0x5D:
+        stack[-1] = _ST_OSC
+        return True
+    if code in (0x50, 0x58, 0x5E, 0x5F):
+        stack[-1] = _ST_STR
+        return True
+    if 0x20 <= code <= 0x2F:
+        stack[-1] = _ST_ESC_INT
+        return True
+    stack.pop()
+    return 0x30 <= code <= 0x7E
+
+
+def _step_csi_or_interm(stack: list[int], state: int, code: int) -> bool:
+    if _is_ignored_escape_pad(code):
+        return True
+    if code in (0x18, 0x1A):
+        stack.pop()
+        return True
+    intro = _C1_INTRODUCERS.get(code)
+    if intro is not None:
+        stack.append(intro)
+        return True
+    cont_hi = 0x2F if state == _ST_ESC_INT else 0x3F
+    final_lo = 0x30 if state == _ST_ESC_INT else 0x40
+    if 0x20 <= code <= cont_hi:
+        return True
+    stack.pop()
+    return final_lo <= code <= 0x7E
+
+
+def _step_string_escape(stack: list[int], state: int, code: int) -> bool:
+    if state in (_ST_OSC_ESC, _ST_STR_ESC):
+        if _is_ignored_escape_pad(code) or code == 0x1B:
+            return True
+        if code in (0x5C, 0x18, 0x1A):
+            stack.pop()
+            return True
+        stack[-1] = _ST_ESC
+        return False
+    if code in (0x9C, 0x18, 0x1A) or (state == _ST_OSC and code == 0x07):
+        stack.pop()
+        return True
+    if code == 0x1B:
+        stack[-1] = _ST_OSC_ESC if state == _ST_OSC else _ST_STR_ESC
+    return True
+
+
+def _advance_escape_stack(stack: list[int], code: int) -> bool:
+    state = stack[-1]
+    if state == _ST_ESC:
+        return _step_esc_dispatch(stack, code)
+    if state in (_ST_ESC_INT, _ST_CSI):
+        return _step_csi_or_interm(stack, state, code)
+    return _step_string_escape(stack, state, code)
+
+
+def _strip_escape_sequences(text: str) -> str:
+    """Linear-time stack FSM stripping 7-bit/8-bit, nested, padded, and split escapes."""
+    out: list[str] = []
+    stack: list[int] = []
+    for ch in text:
+        code = ord(ch)
+        while stack:
+            if _advance_escape_stack(stack, code):
+                break
+        else:
+            intro = _C1_INTRODUCERS.get(code)
+            if intro is not None:
+                stack.append(intro)
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def _is_forbidden_output_char(ch: str) -> bool:
+    code = ord(ch)
+    if code == 0x7F or 0x80 <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
+        return True
+    if code < 0x20 and ch not in ("\n", "\t"):
+        return True
+    if code in _ZERO_WIDTH_CODEPOINTS:
+        return True
+    return any(lo <= code <= hi for lo, hi in _BIDI_RANGES)
+
+
 def _scrub_and_bound_output(stdout_b: bytes, stderr_b: bytes) -> str:
     combined = stdout_b + (b"\n" + stderr_b if stdout_b and stderr_b else stderr_b)
     text = combined.decode(_UTF8, errors="replace")
-    cleaned = "".join(
-        ch for ch in text if ch in ("\n", "\t") or (0x20 <= ord(ch) != 0x7F)
-    )
+    stripped = _strip_escape_sequences(text)
+    cleaned = "".join(ch for ch in stripped if not _is_forbidden_output_char(ch))
     encoded = cleaned.encode(_UTF8)
     if len(encoded) <= MAX_VERIFY_OUTPUT_BYTES:
         return cleaned
@@ -2193,14 +2389,18 @@ def run_base_ref_verify_worktree(
     command_runner: VerifyCommandRunner | None = None,
 ) -> VerifyEvidence:
     """Raw-extract HEAD^{tree} + base tests/, strip candidate configs, and run isolated verify."""
-    validate_git_oid(expected_base_commit_sha, label="expected_base_commit_sha")
+    object_format = _git_object_format_from_oid(expected_base_commit_sha)
     if profile not in VERIFY_PROFILE_ALLOWLIST:
         raise WorkspaceProbeError("UNSUPPORTED_VERIFY_PROFILE", f"Unknown verify profile: {profile!r}")
     wt_fd = _open_dir_nofollow(worktree_path, err_code=ERR_LANE_PROBE_FENCE_UNPROVABLE)
     try:
         with tempfile.TemporaryDirectory(prefix="oc-verify-", dir=scratch_root) as tmp_dir:
             tmp_path = Path(tmp_dir)
-            clean_git = build_clean_git_dir(wt_fd, tmp_path / "clean-git")
+            clean_git = build_clean_git_dir(
+                wt_fd,
+                tmp_path / "clean-git",
+                object_format=object_format,
+            )
             commit_sha = _git_rev_parse_oid(clean_git, "HEAD^{commit}", label="commit_sha")
             tree_oid = _git_rev_parse_oid(clean_git, "HEAD^{tree}", label="tree_oid")
             base_sha = _git_rev_parse_oid(
@@ -2214,8 +2414,8 @@ def run_base_ref_verify_worktree(
                 clean_git, f"{expected_base_commit_sha}^{{tree}}", label="base_tree_oid"
             )
             _run_git_text(clean_git, "merge-base", "--is-ancestor", base_sha, commit_sha)
-            assert_tree_safe_and_bounded(clean_git, tree_oid)
             _run_git_text(clean_git, "fsck", "--strict", "--no-dangling")
+            assert_tree_safe_and_bounded(clean_git, tree_oid)
 
             verify_root = tmp_path / "verify"
             src_dir = verify_root / "src"

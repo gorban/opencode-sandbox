@@ -12,6 +12,7 @@ from oc_workflow.builtin_pipeline import (
     PROVENANCE_ORCHESTRATOR_PROPOSED,
     PROVENANCE_WORKER_EVIDENCE,
     WAVE1_SYNTHETIC_ROUTE_ID,
+    GateHandoffPins,
     StagedStepInputs,
     SyntheticBrokerEndpoint,
     Wave1SyntheticRouteDispatcher,
@@ -20,6 +21,7 @@ from oc_workflow.builtin_pipeline import (
     hash_broker_auth_token,
     load_builtin_workflow_asset_nofollow,
     stage_step_inputs,
+    stage_successor_step_inputs_from_store,
     wrap_untrusted_data,
 )
 from oc_workflow.canonical import (
@@ -241,6 +243,7 @@ __all__ = [
     "FakeClock",
     "GATE_SPOOL_FILES",
     "GATE_SPOOL_FILE_CAPS",
+    "GateHandoffPins",
     "GatePostError",
     "GatePostRequest",
     "GateSnapshotPin",
@@ -392,6 +395,7 @@ __all__ = [
     "run_base_ref_verify_worktree",
     "run_workspace_probe",
     "stage_step_inputs",
+    "stage_successor_step_inputs_from_store",
     "strip_forbidden_candidate_configs",
     "supersede_gate_in_tx",
     "unlink_nofollow",
