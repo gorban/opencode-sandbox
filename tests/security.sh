@@ -1524,11 +1524,25 @@ check "state dir outside the sandbox: accepted"       ! grep -qE 'refusing to us
   <<<"$(pathrun XDG_DATA_HOME="$T/dhome/.local/share" -- -l)"
 
 echo "delete scope (stubbed)"
-out=$(del -i default -d -a -y)
+inst_default_secret=1111111111111111111111111
+inst_other_secret=2222222222222222222222222
+inst_vol_rows=$'oc-pg 1 "default"\noc-dind 1 "default"\noc-dind-run 1 "default"\noc-other-pg 1 "other"\n'
+inst_sec_rows="$inst_default_secret \"oc-pg-password\" 1 \"default\"
+$inst_other_secret \"oc-other-pg-password\" 1 \"other\"
+"
+out=$(STUB_VOLUME_ROWS="$inst_vol_rows" STUB_SECRET_ROWS="$inst_sec_rows" del -i default -d -a -y)
 check "-i default -d -a removes pod oc"                 grep -qx 'podman pod rm --ignore -f -- oc' <<<"$out"
 check "-i default -d -a leaves other instances"         ! grep -q 'oc-other' <<<"$out"
 check "-i default -d -a leaves bridge, images, login"   ! grep -qE '^systemctl|rmi|oc-home|semodule' <<<"$out"
-check "-i default -d -a removes only default volumes"   grep -qx 'podman volume rm -f oc-pg' <<<"$out"
+check "-i default -d -a removes owned default volume without -f" grep -qx 'podman volume rm -- oc-pg' <<<"$out"
+check "-i default -d -a never force-removes volumes"    ! grep -q '^podman volume rm -f ' <<<"$out"
+check "-i default -d -a removes oc-dind-run before oc-dind" awk '
+  /^podman volume rm -- oc-dind-run$/ {run = NR}
+  /^podman volume rm -- oc-dind$/ {dind = NR}
+  END {exit !(run && dind && run < dind)}
+' <<<"$out"
+check "-i default -d -a removes owned default secret by ID" grep -qx "podman secret rm -- $inst_default_secret" <<<"$out"
+check "-i default -d -a leaves other instance secret"   ! grep -q "$inst_other_secret" <<<"$out"
 out=$(STUB_BRIDGE_LOADED=oc-bridge.service del -d)
 check "bare -d still removes every instance pod"        grep -qx 'podman pod rm --ignore -f -- oc-other' <<<"$out"
 check 'bare -d stops the active bridge service' grep -qx 'systemctl --user stop oc-bridge.service' <<<"$out"
@@ -1654,12 +1668,43 @@ for fault in STUB_LIST_PODS_FAIL STUB_POD_REMOVE_FAIL STUB_POD_REMAINS STUB_BRID
 done
 mkdir -m 700 -p "$DSTATE/worktrees"
 (umask 077; printf 'wt/repo/other\nrepo\nother\n' > "$DSTATE/worktrees/other")
-for fault in STUB_VOLUME_REMOVE_FAIL=oc-other-pg STUB_SECRET_REMOVE_FAIL=oc-other-pg-password; do
-  out=$(pathrun "$fault" -- -i other -d -a -y)
+other_vol_rows=$'oc-other-pg 1 "other"\noc-other-dind 1 "other"\noc-other-dind-run 1 "other"\n'
+other_sec_id=3333333333333333333333333
+other_sec_rows="$other_sec_id \"oc-other-pg-password\" 1 \"other\""$'\n'
+for fault in STUB_VOLUME_REMOVE_FAIL=oc-other-pg STUB_VOLUME_IN_USE=oc-other-pg \
+             STUB_SECRET_REMOVE_FAIL="$other_sec_id"; do
+  out=$(pathrun STUB_VOLUME_ROWS="$other_vol_rows" STUB_SECRET_ROWS="$other_sec_rows" \
+    "$fault" -- -i other -d -a -y)
   check "partial instance purge ($fault) reports failure" grep -q 'instance storage cleanup incomplete' <<<"$out"
   check "partial instance purge ($fault) retains selection" test -f "$DSTATE/worktrees/other"
 done
-out=$(pathrun -- -i other -d -a -y)
+for bad_owner in '0 ""' '1 "default"'; do
+  out=$(pathrun STUB_VOLUME_ROWS=$'oc-other-pg '"$bad_owner"$'\n' -- -i other -d -a -y)
+  check "instance -d -a refuses volume with ownership ($bad_owner)" \
+    grep -q 'instance storage cleanup incomplete' <<<"$out"
+  check "instance -d -a leaves unverified volume ($bad_owner) untouched" \
+    ! grep -q '^podman volume rm ' "$T/stub.log"
+  check "instance -d -a retains selection on unverified volume ($bad_owner)" \
+    test -f "$DSTATE/worktrees/other"
+  out=$(pathrun STUB_SECRET_ROWS="$other_sec_id \"oc-other-pg-password\" $bad_owner"$'\n' \
+    -- -i other -d -a -y)
+  check "instance -d -a refuses secret with ownership ($bad_owner)" \
+    grep -q 'instance storage cleanup incomplete' <<<"$out"
+  check "instance -d -a leaves unverified secret ($bad_owner) untouched" \
+    ! grep -q '^podman secret rm ' "$T/stub.log"
+  check "instance -d -a retains selection on unverified secret ($bad_owner)" \
+    test -f "$DSTATE/worktrees/other"
+done
+out=$(pathrun STUB_VOLUME_ROWS=$'oc-other-dind 1 "other"\noc-other-dind-run 0 ""\n' \
+  -- -i other -d -a -y)
+check 'instance -d -a refuses prefix-colliding oc-other-dind when oc-other-dind-run stays' \
+  grep -q 'instance storage cleanup incomplete' <<<"$out"
+check 'instance -d -a never removes oc-other-dind when oc-other-dind-run is unverified' \
+  ! grep -q '^podman volume rm ' "$T/stub.log"
+out=$(pathrun STUB_VOLUME_ROWS="$other_vol_rows" STUB_SECRET_ROWS="$other_sec_rows" -- -i other -d -a -y)
+check 'instance -d -a removes owned other volumes and secrets before clearing selection' \
+  bash -c 'grep -qx "podman volume rm -- oc-other-dind-run" "$1" && grep -qx "podman volume rm -- oc-other-dind" "$1" && grep -qx "podman secret rm -- $2" "$1"' \
+  _ "$T/stub.log" "$other_sec_id"
 check 'instance -d -a clears only the stale selection record' test ! -e "$DSTATE/worktrees/other"
 check 'clearing the selection record succeeds' grep -qx 'rc=0' <<<"$out"
 out=$(pathrun STUB_POD_EXISTS_FAIL=1 -- -l)

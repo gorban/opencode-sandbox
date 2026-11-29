@@ -202,9 +202,16 @@ class OpenAISessionAdapter:
         if self._proof_gate is None:
             return None
         if scoped_id != self._proof_gate.approval.scoped_provider_id:
-            return ClosedProofSlotGate(scoped_id)
+            return ClosedProofSlotGate(
+                scoped_id,
+                on_refusal=self._proof_gate.record_closed_slot_refusal,
+            )
         if discovery_only:
-            return ClosedProofSlotGate(scoped_id, refusal_code="proof_gate_not_armed")
+            return ClosedProofSlotGate(
+                scoped_id,
+                refusal_code="proof_gate_not_armed",
+                on_refusal=self._proof_gate.record_closed_slot_refusal,
+            )
         self._proof_gate.bind_incarnation(job.incarnation, job.generation)
         return self._proof_gate
 

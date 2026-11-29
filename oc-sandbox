@@ -1219,20 +1219,6 @@ remove_pod() {
   pm pod exists "$1" || rc=$?
   (( rc == 1 ))
 }
-remove_instance_storage() {
-  local kind=$1 name=$2 rc=0
-  shift 2
-  pm "$kind" exists "$name" || rc=$?
-  case $rc in
-    1) return 0 ;;
-    0) ;;
-    *) return 1 ;;
-  esac
-  pm "$kind" rm "$@" "$name" >/dev/null || return 1
-  rc=0
-  pm "$kind" exists "$name" || rc=$?
-  (( rc == 1 ))
-}
 
 storage_instance() {  # expected oc.instance for a name the launcher creates
   local instance suffix
@@ -1305,6 +1291,20 @@ remove_global_volume() {
   metadata=$(inspect_volume_metadata -- "$target") || return 1
   [[ $metadata == "$target 1 \"$expected\"" ]] || return 1
   pm volume rm -- "$target" >/dev/null
+}
+
+remove_instance_volume() {
+  local target=$1 expected=$2 names name found=0
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    if [[ $name == "$target" ]]; then found=1; break; fi
+  done <<<"$names"
+  (( found )) || return 0
+  remove_global_volume "$target" "$expected" || return 1
+  names=$(volume_name_inventory) || return 1
+  while IFS= read -r name; do
+    [[ $name != "$target" ]] || return 1
+  done <<<"$names"
 }
 
 purge_global_volumes() {
@@ -1395,6 +1395,23 @@ remove_global_secret() {
   ownership=$(secret_ownership "$id" "$name") || return 1
   [[ $ownership == "1 \"$expected\"" ]] || return 1
   pm secret rm -- "$id" >/dev/null
+}
+
+remove_instance_secret() {
+  local target=$1 expected=$2 rows id name found_id="" found_name=""
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    if [[ $name == \""$target"\" ]]; then
+      found_id=$id found_name=$name
+      break
+    fi
+  done <<<"$rows"
+  [[ -n $found_id ]] || return 0
+  remove_global_secret "$found_id" "$found_name" "$expected" || return 1
+  rows=$(secret_name_inventory) || return 1
+  while IFS=' ' read -r id name; do
+    [[ $id != "$found_id" && $name != "$found_name" ]] || return 1
+  done <<<"$rows"
 }
 
 purge_global_secrets() {
@@ -1521,13 +1538,14 @@ if (( DELETE )); then
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
     if (( ALL )); then
-      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDVOL $DINDRUN $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
+      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
         purge_failed=0
-        for v in "$CHROMEVOL" "$PGVOL" "$DINDVOL" "$DINDRUN" "$OPENAI_HOMEVOL"; do
-          remove_instance_storage volume "$v" -f || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
+        # Remove longer owned names first, so oc-dind-run is removed before oc-dind.
+        for v in "$CHROMEVOL" "$PGVOL" "$DINDRUN" "$DINDVOL" "$OPENAI_HOMEVOL"; do
+          remove_instance_volume "$v" "$ILABEL" || { echo "could not verify removal of volume '$v'" >&2; purge_failed=1; }
         done
         for s in "$PGSECRET" "$PGPASSSECRET" "$PGHBASECRET"; do
-          remove_instance_storage secret "$s" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
+          remove_instance_secret "$s" "$ILABEL" || { echo "could not verify removal of secret '$s'" >&2; purge_failed=1; }
         done
         (( purge_failed == 0 )) || die "instance storage cleanup incomplete; worktree selection retained"
         worktree_state drop "$ILABEL" || die "could not clear the worktree selection for '$ILABEL'"
@@ -1951,39 +1969,39 @@ if [[ -d $HOST_OHMYZSH ]]; then
      || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
      || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
     log "Preparing legacy host oh-my-zsh copy"
-    stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
-    chmod 00700 "$stage_wrap"
-    stage_omz="$stage_wrap/tree"
-    mkdir -m 0700 "$stage_omz"
-    cp -a "$HOST_OHMYZSH/." "$stage_omz/"
-    if ! omz_stage_paths_safe "$stage_omz" 0 0; then
-      rm -rf -- "$stage_wrap"
-      die "refusing linked or non-directory oh-my-zsh path in private stage"
-    fi
-    chmod 00700 "$stage_omz"
-    chmod -R go-w,a-s "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing broadened permissions on oh-my-zsh private stage"
-    fi
-    if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
-      mkdir -p "$stage_omz/custom/plugins"
-      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
-      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-        rm -rf -- "$stage_wrap"
-        die "refusing linked or broadened oh-my-zsh plugin path in private stage"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-host-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      mkdir -m 0700 "$stage_omz"
+      cp -a "$HOST_OHMYZSH/." "$stage_omz/"
+      if ! omz_stage_paths_safe "$stage_omz" 0 0; then
+        die "refusing linked or non-directory oh-my-zsh path in private stage"
       fi
-      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
-    fi
-    chmod 00700 "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
-    fi
-    find "$stage_omz" -name .git -prune -exec rm -rf {} +
-    rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
-    mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
-    rmdir -- "$stage_wrap"
+      chmod 00700 "$stage_omz"
+      chmod -R go-w,a-s "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing broadened permissions on oh-my-zsh private stage"
+      fi
+      if [[ ! -d $stage_omz/custom/plugins/zsh-vi-mode ]]; then
+        mkdir -p "$stage_omz/custom/plugins"
+        chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+        if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+          die "refusing linked or broadened oh-my-zsh plugin path in private stage"
+        fi
+        clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      fi
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh stage layout"
+      fi
+      find "$stage_omz" -name .git -prune -exec rm -rf {} +
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
     printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
   fi
 else
@@ -1995,25 +2013,27 @@ else
      || [[ -L $BUILD/$OHMYZSH_RECEIPT || ! -f $BUILD/$OHMYZSH_RECEIPT ]] \
      || [[ "$(<"$BUILD/$OHMYZSH_RECEIPT")" != "$want_ohmyzsh_receipt" ]]; then
     log "Preparing pinned oh-my-zsh ($OHMYZSH_COMMIT)"
-    stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
-    chmod 00700 "$stage_wrap"
-    stage_omz="$stage_wrap/tree"
-    clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing linked or broadened oh-my-zsh path in pinned stage"
-    fi
-    mkdir -p "$stage_omz/custom/plugins"
-    chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
-    clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
-    chmod 00700 "$stage_omz"
-    if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
-      rm -rf -- "$stage_wrap"
-      die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
-    fi
-    rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
-    mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
-    rmdir -- "$stage_wrap"
+    (
+      stage_wrap=$(mktemp -d "$BUILD/.omz-pinned-stage.XXXXXXXX")
+      trap '[[ -z ${stage_wrap:-} ]] || rm -rf -- "$stage_wrap"' EXIT
+      chmod 00700 "$stage_wrap"
+      stage_omz="$stage_wrap/tree"
+      clone_pinned_repo "$OHMYZSH_URL" "$OHMYZSH_COMMIT" "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 0 1; then
+        die "refusing linked or broadened oh-my-zsh path in pinned stage"
+      fi
+      mkdir -p "$stage_omz/custom/plugins"
+      chmod go-w,a-s "$stage_omz/custom" "$stage_omz/custom/plugins"
+      clone_pinned_repo "$ZSH_VI_MODE_URL" "$ZSH_VI_MODE_COMMIT" "$stage_omz/custom/plugins/zsh-vi-mode"
+      chmod 00700 "$stage_omz"
+      if ! omz_dir_private "$stage_wrap" 7077 || ! omz_stage_paths_safe "$stage_omz" 1 1; then
+        die "refusing incomplete, linked, or broadened oh-my-zsh pinned layout"
+      fi
+      rm -rf -- "$BUILD/$OHMYZSH_BUILD_DIR"
+      mv -f -- "$stage_omz" "$BUILD/$OHMYZSH_BUILD_DIR"
+      rmdir -- "$stage_wrap"
+      stage_wrap=""
+    )
     printf '%s\n' "$want_ohmyzsh_receipt" | atomic_host_file "$BUILD/$OHMYZSH_RECEIPT" 0644
   fi
 fi

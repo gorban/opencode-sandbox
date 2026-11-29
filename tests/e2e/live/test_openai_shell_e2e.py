@@ -148,6 +148,7 @@ def test_openai_interactive_shell_live_ok(request) -> None:
 
     result = run_openai_shell_live(config)
     assert result.admitted_writes == 1
+    assert result.unexpected_refusals == 0
     assert result.exact_ok_delivered is True
     assert result.export_verified is True
     assert result.cleanup_verified is True

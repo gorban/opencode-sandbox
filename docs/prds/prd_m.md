@@ -25,7 +25,8 @@ a cohesive, zero-trust multi-model control plane covering three tightly linked a
    parallel Codex implementors each paired with an adversarial Claude reviewer), and host-enrolled
    external top-level peer streams, all addressed unambiguously as `"NAME"` (local),
    `"REMOTE / NAME"` (remote), or `"@PEER"` (external harness).
-3. **Shared SvelteKit control plane (hardened loopback web first, then Tauri v2)**
+3. **Shared SvelteKit control plane (Tauri v2 or hardened loopback web, in the order the
+   [control-plane decision](#control-plane-decision) sets)**
    ([prd_m3](prd_m3.md)) replacing per-sandbox Chrome windows and terminals with a single
    `Project -> Sandbox -> Thread` workspace where both the human operator and the root orchestrator
    message the same targets, alongside confined embedded terminal emulation (`opencode-tui` and
@@ -147,7 +148,8 @@ walkthrough and final diff under the [implementation review gates](README.md#imp
 
 The next local proofs are the [compiled profile](prd_l.md#local-compiled-profile-proof) and the
 read-only M3.1 thread projection. They can run in parallel using synthetic fixtures and the
-merged M command/event contract. M3a frontend implementation follows the projection.
+merged M command/event contract. When the frontend is built, and in which shell, is set by the
+[delivery order](#delivery-order) and the [control-plane decision](#control-plane-decision).
 
 ## Scope and phased milestones
 
@@ -170,10 +172,10 @@ merged M command/event contract. M3a frontend implementation follows the project
 - [ ] **M3 — Unified Tauri v2 + hardened web control plane, confined PTY, and opt-in embedded
       browser views** ([prd_m3](prd_m3.md)): build `oc_daemon.py` (`$STATE/registry.sqlite`
       Command/Event/Projection + Outbox, auto-importing host-trusted `$STATE/worktrees/<NAME>` via
-      `O_NOFOLLOW`), a SvelteKit static SPA served first through hardened
-      [loopback web mode](prd_m3a.md) (bootstrap-code exchange + `HttpOnly` cookie + CSRF +
-      single-use WS tickets), followed by [Tauri v2](prd_m3b.md) with a minimal Rust UDS
-      bridge, full-key write-ahead provenance receipts, Trusted Chrome Approval Inbox + 5h/7d
+      `O_NOFOLLOW`), a SvelteKit static SPA in the shell the
+      [control-plane decision](#control-plane-decision) selects: [Tauri v2](prd_m3b.md) with a
+      minimal Rust UDS bridge, or hardened [loopback web mode](prd_m3a.md) (bootstrap-code
+      exchange + `HttpOnly` cookie + CSRF + single-use WS tickets) first, full-key write-ahead provenance receipts, Trusted Chrome Approval Inbox + 5h/7d
       quota bar, zero-network null-origin `xterm.js` iframe behind an allowlist host VT/UTF-8
       scrubber + non-blocking PTY relay, opt-in per-sandbox `Browser` view + fleet PiP Browser Wall
       (backed by `builtin/chromium-managed`, [prd_d](prd_d.md)/[prd_e](prd_e.md) internal HTTPS,
@@ -181,11 +183,269 @@ merged M command/event contract. M3a frontend implementation follows the project
       and Pattern 4 in `orchestrator_skills/oc-sandbox-authoring/SKILL.md`.
       *(Estimated: 10–15 days including M3 browser views & arbiter.)*
 
+## Delivery order
+
+Operator direction from the 2026-11-28 planning session. This section orders the control-plane
+side. The workflow side is ordered in [prd_n](prd_n.md#delivery-order). The two lists share wave
+numbers and the same [shared blockers and decisions](#shared-blockers-and-decisions). Change both
+in one PR when a wave moves.
+
+A `[ ]` below tracks delivery in this plan. It does not open or release a
+[reservation](README.md#workstream-reservations). An item inside a reserved scope keeps its
+owner, named in brackets where the index reserves it.
+
+Direction recorded:
+
+- Prove the tech stack on a thin live slice before rebuilding the whole
+  [locked design](spikes/m/dashboard-design/DESIGN.md). That design is a UX mockup: the target
+  for look and feel, not an implementation guide ([prd_m3a3](prd_m3a3.md#direction-recorded)).
+- Lock the frontend's conventions before any UI stream starts: the stock skeleton, the style
+  guide and the test pyramid ([prd_m3a3](prd_m3a3.md)).
+- Tauri becomes the only shipping shell if Tauri qualification passes, once the shared frontend
+  qualification has passed. See the [control-plane decision](#control-plane-decision).
+- The first end-to-end example is a minimal crew pipeline ([prd_n](prd_n.md#delivery-order)).
+- The slice uses a synthetic model route first, as the [local proof](spikes/m/local/README.md)
+  does, so it does not wait on live providers. The operator confirmed this on 2026-11-28 and
+  added one live run of the same pipeline in Wave 2, as soon as a live route is accepted.
+
+### Wave 0: prove and decide
+
+These unblock every later stream. The frontend steps run in order, because each needs the one
+before it. The other items run in parallel with them.
+
+In order:
+
+- [ ] **Step 1: production code home and toolchain pins.** Decided by the operator on
+      2026-11-28: the frontend lives in `apps/dashboard/`, which holds the generated project as
+      it comes, with the Tauri shell in `src-tauri/` inside it
+      ([prd_m3a3](prd_m3a3.md#code-home)). Still to do in this step: pin Node and Rust
+      ([prd_f](prd_f.md)). Where the daemon modules live is not decided here. It stays with
+      [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
+      before steps 2 to 5.
+- [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
+      `sv create` project in that home with the settled add-ons only, without installing, and
+      with async Svelte on. Record the pinned command sequence and the generator manifest.
+      Resolve the base into a candidate lockfile, review that exact graph under
+      [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
+      not in the base. Nothing is built on it yet.
+- [ ] **Step 3: tech-stack spike** ([prd_m3b](prd_m3b.md#tech-stack-spike)). Under
+      `docs/prds/spikes/`, it reruns the generation and checks it against the manifest. It then
+      builds scratch variants on a copy of the base, each with its own frozen lockfile: one for
+      each Storybook framework and one with `devtools`. It runs two sets of checks: the
+      [shared frontend qualification](prd_m3a3.md#shared-frontend-qualification), then the
+      [Tauri qualification](prd_m3b.md#tauri-qualification). It feeds the
+      [shell order](#control-plane-decision) and the
+      [UI SDK decision](prd_m3a2.md#open-decision).
+- [ ] **Step 4: finish the frontend foundation** ([prd_m3a3](prd_m3a3.md#order-of-work)).
+      Promote the winning Storybook framework and each add-on that qualified into the code
+      home. Resolve the promoted set into a candidate lockfile, review that exact graph, and
+      commit it as the production lockfile. Rerun the shared checks on the promoted project,
+      and the full `devtools` isolation checks too if `devtools` was promoted. Add the test
+      harness in two browser engines and the style guide with rule IDs.
+- [ ] **Step 5: join the client to the contract** ([prd_m3a3](prd_m3a3.md#order-of-work)). Build
+      the typed client and the session-generation fence on the merged contract and fixtures.
+      It needs step 4 and the Gap M3.6 merge below, whichever comes later.
+
+Who starts when:
+
+- Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
+- The conversion lane starts after step 4. It builds presentational components, which read no
+  data.
+- Every other UI stream starts after step 5.
+- Contract, fixture, design and host work does not wait for a spike result.
+
+In parallel with those steps:
+
+- [ ] **Shared UI contract and one fixture set**
+      ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
+      fixtures and every host stream against the contract. The lane drafts in its own branch
+      from the start. It merges into the code home only after step 2, so the generator runs in
+      an empty directory. It owns the contract and the fixtures. The typed client is step 5.
+- [ ] **Design supplement** ([prd_m3a1](prd_m3a1.md#design-supplement)) for the screens the
+      locked design lacks. [Reserved: Dashboard design.]
+- The workflow-side Wave 0 items in [prd_n](prd_n.md#wave-0-prove-and-decide).
+
+### Wave 1: thin live slice
+
+Workflow-side items for this wave are in [prd_n](prd_n.md#wave-1-thin-live-slice). The streams
+do not all start together.
+
+- **Host and backend streams** start when their own prerequisites pass. They do not wait for
+  the frontend. The prerequisites are each stream's Gate 1 review, the reviewed contract
+  ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) for anything that serves the dashboard,
+  and for the daemon port the module home ([prd_k](prd_k.md#later-runtime-layout)).
+- **UI and shell streams** wait for the frontend foundation: the
+  [shared frontend qualification](prd_m3a3.md#shared-frontend-qualification), then step 4 of
+  Wave 0 for presentational work and step 5 for anything that reads data.
+- Both meet at the finish line below, which needs all of them.
+
+Host and backend:
+
+- [ ] Port the daemon core: registry, hub and the read projection, served over the host-only
+      socket ([Gap M3.1](prd_m3.md#concrete-gaps-and-checkboxes),
+      [M2](prd_m2.md#concrete-gaps-and-checkboxes)). [Reserved: PRD M coordination.]
+- [ ] Port the local worker transport: one OpenCode job with the synthetic broker
+      ([first PoC split](#first-poc-split)). [Reserved: PRD M coordination.]
+- [ ] The host side of the Tier A Approval Inbox in `oc_controller`, at least for the run lease
+      the pipeline needs.
+
+UI and shell:
+
+- [ ] Rebuild the design system and shell to match the mockup: tokens, trust primitives, header
+      and footer bands, stage, sidebar and drawer ([prd_m3a1](prd_m3a1.md)). The
+      [conversion lane](prd_m3a3.md#conversion-lane) can start on the presentational pieces
+      after step 4 of Wave 0, ahead of the rest.
+- [ ] Fleet overview and sidebar tree.
+- [ ] Read-only thread view with provenance badges.
+- [ ] The Tier A Approval Inbox view, wired to the host side above.
+- [ ] The shell. The [Tauri qualification](prd_m3b.md#tauri-qualification) chooses it:
+  - **If Tauri qualification passes:** the Tauri bridge, packaging and the session-generation
+    fence ([prd_m3b](prd_m3b.md)).
+  - **If Tauri qualification fails:** the loopback dashboard, subject to its web sign-in
+    qualification, including the cookie port-sharing item ([prd_m3a](prd_m3a.md)). Tauri then
+    follows loopback, as in the earlier order. If that sign-in qualification also fails,
+    return to the operator.
+
+Finish line, shared with prd_n. The steps are the same for either shell: on a synthetic model,
+the operator starts a crew pipeline run, approves its lease, watches the ship lane work, sees the
+verification pass, resolves the human gate and sees the run complete.
+
+- **If Tauri qualification passes,** the operator does this in the packaged Tauri app.
+- **If Tauri qualification fails,** the operator does this in the authenticated loopback
+  dashboard.
+- **If the shared frontend qualification fails,** there is no finish line yet. Work stops for
+  the operator's decision, as the [control-plane decision](#control-plane-decision) says.
+
+Either way the slice is local and synthetic. It needs no live provider route and no SSH worker.
+One live run of the same pipeline follows in Wave 2. Full live and remote qualification stays in
+Wave 3.
+
+### Wave 2: widen
+
+- [ ] One live run of the crew pipeline, as soon as a live route is accepted
+      ([prd_i4](prd_i4.md)). It does not hold up the other items in this wave. The route itself
+      is reserved to Outside-in integrations. The run has its own security conditions: a
+      freshly compiled live plan, a fresh Tier A lease with limits, a scratch workspace, and a
+      job-scoped broker route for the worker in place of any credential. They are listed in
+      [prd_n](prd_n.md#wave-2-widen).
+- [ ] Composer, target picker and message sending
+      ([M3 §2](prd_m3.md#2-symmetric-human--root-orchestrator-messaging--full-key-write-ahead-provenance)).
+- [ ] Diff drawer and checkpoints.
+- [ ] Health Ribbon and account usage strip ([prd_m1](prd_m1.md)).
+- [ ] Settings view and review of orchestrator-proposed changes
+      ([Gap M3.7](prd_m3.md#concrete-gaps-and-checkboxes)).
+- [ ] Observe-only browser view over the Chromium each pod already runs, with headless as the
+      default mode. This removes the separate desktop Chromium window. It is a subset of
+      [Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes) and takes no input. Taking no input
+      does not make it safe to show, so it is gated on all of these before it starts:
+  - the display confinement in
+    [M3 §5](prd_m3.md#5-unified-embedded-sandbox-browser-views-opt-in-zero-separate-chrome-windows):
+    a null-origin confined frame that paints validated images on a canvas, and sanitised
+    addresses with an honest connection badge while [prd_d](prd_d.md) and [prd_e](prd_e.md)
+    are not in place;
+  - a hardened client for a hostile browser debugging endpoint, with that endpoint never
+    published on the host;
+  - its own Gate 1 review, because it reads from the pod's existing Chromium before the
+    isolated sidecars exist;
+  - a design for the browser view in the
+    [design supplement](prd_m3a1.md#design-supplement).
+
+### Wave 3: later
+
+- [ ] Operator-only secret entry and the form editor
+      ([Gap M3.7](prd_m3.md#concrete-gaps-and-checkboxes)). The form editor is built only if
+      the [configuration editing decision](prd_j.md#later-configuration-and-editor) chooses it.
+- [ ] Confined terminals ([Gap M3.3](prd_m3.md#concrete-gaps-and-checkboxes)).
+- [ ] Interactive browser view ([Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes)): input
+      leases, the debugging-endpoint arbiter on isolated sidecars, and internal HTTPS, which
+      needs [prd_d](prd_d.md) and [prd_e](prd_e.md). The hardening for display is already a
+      Wave 2 gate.
+- [ ] Agent bridge runtime ([Gap M3.5](prd_m3.md#concrete-gaps-and-checkboxes),
+      [prd_m3a2](prd_m3a2.md)).
+- [ ] Live providers and remote workers ([prd_i4](prd_i4.md), [prd_i2](prd_i2.md)).
+      [Reserved: Outside-in integrations.]
+
+### Shared blockers and decisions
+
+[prd_n](prd_n.md#shared-blockers-and-decisions) carries the same list. Keep the two in step.
+
+Decisions:
+
+- Shell order: [control-plane decision](#control-plane-decision), settled by the
+  [tech-stack spike](prd_m3b.md#tech-stack-spike).
+- How much of the UI is built on UI SDK primitives: [prd_m3a2](prd_m3a2.md#open-decision).
+- Process for the design supplement, decided: a council round for the three workflow screens
+  and one design for the rest ([prd_m3a1](prd_m3a1.md#design-supplement)).
+- Frontend code home and development add-ons, decided:
+  [prd_m3a3](prd_m3a3.md#code-home) and [prd_m3a3](prd_m3a3.md#open-decisions).
+- How OpenCode agents get the Svelte tooling: an opt-in example the operator enables, never a
+  product default. Open until the owners of [prd_b](prd_b.md) and [prd_l](prd_l.md) have
+  reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
+- Whether the managed-tier workspace lockout should cover only the product floor: open, for
+  the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
+- Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
+- Engine under the first slice, decided: `workflow@1` from the start, pipeline first
+  ([prd_n](prd_n.md#open-top-level-decisions)).
+- Restart behaviour for active runs, decided for Wave 1: pause and resume with one approval.
+  Opt-in unattended resume is a Wave 3 decision
+  ([prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions)).
+- Workflow authoring surface and authored deterministic steps:
+  [prd_n1](prd_n1.md#authoring-surface-and-authored-deterministic-steps).
+- Configuration editing interface: [prd_j](prd_j.md#later-configuration-and-editor).
+- Secret storage and broker integration: [prd_i3](prd_i3.md#open-choices).
+- Loopback cookie port-sharing ([prd_m3a](prd_m3a.md)) matters only if loopback ever carries real
+  authority again.
+
+Dependencies owned elsewhere:
+
+- Credential brokering for sandboxes: [prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md),
+  [prd_i4](prd_i4.md) and [prd_l1](prd_l1.md). The dashboard's part is the Approval Inbox and
+  grant revocation.
+- Sandbox profiles and the config tools the orchestrator uses: the
+  [prd_l](prd_l.md) production port.
+- Named workstream [reservations](README.md#workstream-reservations). Take an epic by reserving it
+  there.
+
 ## Control-plane decision
 
 - [x] Use SvelteKit with the static adapter and a client-rendered SPA. Qualify the
       [loopback dashboard](prd_m3a.md) before packaging the shared frontend for
       [Tauri v2](prd_m3b.md). Reuse the documented T3Code architectural patterns.
+- [ ] **Shell order.** The operator chose Tauri only on 2026-11-28, and approved changing the
+      order across these PRDs to match. This item is the one place the order is set, and the
+      table below is the authority. Every other mention of shell order in the PRDs defers to
+      it. That includes the checked item above: its loopback-first order applies only in the
+      row that names it. While the [tech-stack spike](prd_m3b.md#tech-stack-spike) has not
+      reported, no shell is selected. The spike runs two sets of checks, and they lead to
+      different results:
+
+      | [Shared frontend qualification](prd_m3a3.md#shared-frontend-qualification) | [Tauri qualification](prd_m3b.md#tauri-qualification) | Result |
+      |---|---|---|
+      | Pending | Pending | Contract, fixture, design and host work continues. No UI stream starts. |
+      | Fails | Not run | Stop UI work and return to the operator. A failure here affects loopback as much as Tauri, so loopback-first is not a remedy. Contract and fixture work stays valid. |
+      | Passes | Passes | Tauri only. The choice takes effect. |
+      | Passes | Fails | Loopback first, subject to its web sign-in qualification ([prd_m3a](prd_m3a.md)), then Tauri, as in the earlier order. If that sign-in qualification also fails, return to the operator. |
+
+      "Passes" means every must-pass check in that set. For Tauri that includes the
+      release-build check that no remote-control endpoint is reachable, so Tauri only is never
+      chosen before that is shown. What the spike merely records, such as cold start time, does
+      not decide the shell.
+
+      Time estimates below are rough.
+  - **Tauri only; loopback serves fixtures for tests (chosen).** The dashboard has no TCP
+    listener. The web sign-in work and the cookie port-sharing problem in
+    [prd_m3a](prd_m3a.md) are not needed. Each stream surface is qualified once. No access from a
+    browser or another device. WebKitGTK becomes the only production engine on Linux, and Rust
+    and desktop packaging become foundations. Saves roughly 4–6 days of loopback sign-in work and
+    adds roughly 3–5 days of packaging and bridge work up front.
+  - **Both shells, Tauri first.** Browser access stays possible. Two sign-in surfaces to review
+    and keep in step, and cookie port-sharing still has to be solved before loopback ships. The
+    full cost of both.
+  - **Loopback first, then Tauri (the earlier order).** Mature Chromium test tooling and direct
+    reuse of the web-host and web-ui spikes. Consolidating the sandbox browser waits, and cookie
+    port-sharing blocks the first shippable build.
+  - Under every option the typed client stays transport-neutral, so a second shell can be added
+    later without reworking views.
 
 ## Open decisions
 

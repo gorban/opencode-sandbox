@@ -712,6 +712,31 @@ may be owned by a mapped UID, run tests and CLI examples with a user-owned `TMPD
       production `oc-sandbox`, qualify live OpenCode v2 `managed`-tier workspace lockout flags,
       wire real Podman / SSH-macOS / Render runtime engines, and integrate Tier-1 registry mirror +
       [prd_i5](prd_i5.md) warm seeding.
+- [ ] (decision needed) **Should the managed-tier workspace lockout cover only the product
+      floor?** Raised by the operator on 2026-11-28 while deciding how agents get
+      repository-specific tooling ([prd_m3a3](prd_m3a3.md#open-decisions)). The operator's
+      principle is that anyone controls what their own sandboxes have loaded, and that the
+      product fixes only the minimum the orchestrator and the host need. This is for this PRD's
+      owners to decide. Nothing changes until they do, and the lockout above stands as written.
+      Time estimates are rough.
+  - Background. The lockout ignores all workspace OpenCode configuration and plugins. An
+    agent with a shell and `builtin/dind` can already run anything inside its pod, so the
+    lockout is not what contains a sandbox. What it protects is the floor: broker routing, MCP
+    permissions and persona rules.
+  - Whatever is chosen, the floor has to be enforced on the host side, by the broker, the
+    network and approvals. Configuration inside the pod is not a boundary when the agent has a
+    shell.
+  - **Keep the full lockout (current).** Simple to reason about and to qualify. A repository
+    can never steer a managed agent. An operator who wants repository-specific tooling adds it
+    as their own bundle under `~/.config/oc-sandbox/`. ~0 days.
+  - **Lock the floor, and let the operator allow a repository's tooling.** The floor stays
+    non-overridable. Per repository, the operator may let a sandbox load the tooling that
+    repository declares, off by default. Closest to the operator's principle. It needs a
+    precise list of what counts as floor, a qualified way to load the rest without the floor,
+    and its own Gate 1 review. ~3–5 days.
+  - **Lock the floor only, with repository tooling on by default.** The least friction. A
+    repository the operator does not trust could then steer the agent and spend quota without
+    being asked, even though it cannot reach the host. Not recommended.
 
 ## Review record
 
