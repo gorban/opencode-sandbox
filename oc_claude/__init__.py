@@ -1,1 +1,1 @@
-"""Private components for a synthetic Claude text route."""
+"""Private Claude text-route and offline native-holder components."""

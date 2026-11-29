@@ -73,6 +73,16 @@ routing, exposure or revocation goes through both reviews before use by another 
   not registered for production admission. The shared prepared route, live holder, account,
   egress, and native tool gates above remain open.
 
+## Offline Claude holder boundary
+
+- [x] Qualify the synthetic native text holder without a provider login or public adapter
+  (`codex/claude-native-holder`, reviewed core tree `bbf01c30`). The
+  [implementation evidence](spikes/i4f/claude-native-text/IMPLEMENTATION.md) records one-use
+  dispatch, keyring and descendant denial, cancellation, nonzero-exit refusal, eight enforcing
+  guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
+  crash-collector containment, public routing, worker tool calls, and final human review remain
+  open.
+
 ## Offline stock tool proof
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
