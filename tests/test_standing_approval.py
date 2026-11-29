@@ -353,16 +353,72 @@ class StandingApprovalTests(unittest.TestCase):
 
     def test_interrupted_file_sync_survives_failed_staging_cleanup(self):
         current = self.commit(self.store.observe())
+        for exc_type, error in (
+            (KeyboardInterrupt, KeyboardInterrupt()),
+            (SystemExit, SystemExit(2)),
+        ):
+            with self.subTest(interruption=exc_type.__name__):
+                with (
+                    patch.object(approval.os, "fsync", side_effect=error),
+                    patch.object(approval.os, "unlink", side_effect=OSError("injected unlink failure")),
+                    self.assertRaises(exc_type) as raised,
+                ):
+                    self.commit(current, CHANGED_DELEGATION)
+
+                if exc_type is SystemExit:
+                    self.assertEqual(raised.exception.code, 2)
+                self.assertIn("Standing approval staging cleanup failed.", raised.exception.__notes__)
+                self.assertEqual(self.store.observe(), current)
+                staged = list(self.state_dir.glob(".standing-*.tmp"))
+                self.assertEqual(len(staged), 1)
+                staged[0].unlink()
+
+    def test_interrupted_write_survives_failed_close_and_cleanup(self):
+        current = self.commit(self.store.observe())
+        real_open = os.open
+        real_close = os.close
+        staged_fds: set[int] = set()
+
+        def track_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if isinstance(path, str) and path.startswith(".standing-") and path.endswith(".tmp"):
+                staged_fds.add(fd)
+            return fd
+
+        def fail_staged_close(fd):
+            real_close(fd)
+            if fd in staged_fds:
+                staged_fds.remove(fd)
+                raise OSError("injected close failure")
+
         with (
-            patch.object(approval.os, "fsync", side_effect=KeyboardInterrupt),
+            patch.object(approval.os, "open", side_effect=track_open),
+            patch.object(approval.os, "write", side_effect=KeyboardInterrupt),
+            patch.object(approval.os, "close", side_effect=fail_staged_close),
             patch.object(approval.os, "unlink", side_effect=OSError("injected unlink failure")),
             self.assertRaises(KeyboardInterrupt) as raised,
         ):
             self.commit(current, CHANGED_DELEGATION)
 
+        self.assertIn("Standing approval staging close failed.", raised.exception.__notes__)
         self.assertIn("Standing approval staging cleanup failed.", raised.exception.__notes__)
         self.assertEqual(self.store.observe(), current)
-        self.assertEqual(len(list(self.state_dir.glob(".standing-*.tmp"))), 1)
+        staged = list(self.state_dir.glob(".standing-*.tmp"))
+        self.assertEqual(len(staged), 1)
+        staged[0].unlink()
+
+    def test_ordinary_staging_cleanup_failure_still_surfaces(self):
+        current = self.commit(self.store.observe())
+        with patch.object(approval.os, "unlink", side_effect=OSError("injected unlink failure")):
+            self.assert_refusal(
+                lambda: self.commit(current, CHANGED_DELEGATION, checkpoint=lambda: Foreground.CANCELLED),
+                "approval_storage_unavailable",
+                Publication.UNCHANGED,
+            )
+        self.assertEqual(self.store.observe(), current)
+        staged = list(self.state_dir.glob(".standing-*.tmp"))
+        self.assertEqual(len(staged), 1)
+        staged[0].unlink()
 
     def test_directory_sync_uncertainty_requires_fresh_durable_verification(self):
         current = self.store.observe()
