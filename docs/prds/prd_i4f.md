@@ -119,6 +119,16 @@ calls, and verified container/scratch cleanup.
     fixture pins the workspace, passes one request to the inert child, verifies exact
     retirement, and protects uncertain workspace bindings for the controller lifetime.
     See `codex/claude-bounded-text-fixture`.
+  - [x] Exercise the provider-private Claude text adapter with the inert child on
+    `codex/claude-text-adapter`. Two fresh fixture turns verify one bounded input write,
+    same-claim settlement, and a one-use host delivery that can be cancelled. The named
+    reviewer cleared Gate 1 security and general review on the
+    [walkthrough](spikes/i4f/claude-text-adapter/WALKTHROUGH.md) at SHA-256
+    `3ec9eed64ab789f6cc97c41132d665d0f6b558f21b0ef3b90b3005218134d78a`.
+    Gate 2 findings added checks that a parsed request stays on its original grant,
+    the issuance-time deadline governs dispatch and delivery, issuer cancellation is
+    visible to the forked holder before it writes, and uncertain settlement stays spent.
+    Gate 2 re-review remains open.
   - [ ] Verify credential and process custody through the stock public launcher, then
     qualify the real subscription route and its usage evidence.
 - [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
