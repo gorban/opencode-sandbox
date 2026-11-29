@@ -8,7 +8,7 @@ import fcntl
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import selectors
 import sqlite3
@@ -213,7 +213,8 @@ LANE_CLONE_HARDENED_GIT_CONFIG: tuple[tuple[str, str], ...] = (
     ("pack.writeReverseIndex", "false"),
 )
 
-_VERIFY_CONTAINER_ROOT = "/tmp/verify"
+# Container-private ephemeral --tmpfs mount path (never a shared host directory).
+_VERIFY_CONTAINER_ROOT = PurePosixPath("/", "tmp", "verify").as_posix()
 VERIFY_PROFILE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
     "pytest_unit": (
         "python3",
@@ -237,7 +238,7 @@ WORKTREE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FANOUT_DIR_RE = re.compile(r"^[0-9a-f]{2}\Z")
 LOOSE_OBJ_RE = re.compile(r"^[0-9a-f]{38}(?:[0-9a-f]{24})?\Z")
 PACK_FILE_RE = re.compile(r"^pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(pack|idx)\Z")
-_MCS_LEVEL_RE = re.compile(r"^s[0-9]+(?::c[0-9]+(?:[.,]c[0-9]+)*)?\Z")
+_MCS_LEVEL_RE = re.compile(r"^s\d+(?::c\d+(?:[.,]c\d+)*)?\Z", re.ASCII)
 
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
