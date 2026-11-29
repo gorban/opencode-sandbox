@@ -1,6 +1,7 @@
 # PRD N Wave 1 Gate 1 Walkthrough: Minimal Crew Pipeline Kernel, Human Inbox Resolve & Option A Restart
 
 **Base:** `origin/main` at `bdaa26e020` + N0 reciprocal review commit `7b2ea66` (`agy/prd-n-wave0-gate1`, PR #116).
+**UI contract dependency:** The DP references below follow PR #115 at `c4b6c5df6704310ce144d0874819244fee7d29fe`. Recheck the referenced decisions against its final reviewed revision before closing Gate 1.
 **PRD Anchors:** [prd_n.md](../../prd_n.md), [prd_n1.md](../../prd_n1.md), [prd_n2.md](../../prd_n2.md), [prd_n3.md](../../prd_n3.md), [prd_k.md](../../prd_k.md#later-runtime-layout), [prd_m.md](../../prd_m.md#delivery-order), [prd_m3.md](../../prd_m3.md#concrete-gaps-and-checkboxes).
 **Gate 1 Review Scope:** Pre-implementation pseudocode walkthrough and explicit Wave 1 schema-delta review covering the four Wave 1 backend deliverables:
 1. [Section 1: Minimal Statechart Kernel, Closed Wave 1 Schema Delta, Run Lease Interface & Event-Sourced Engine with Awakeables](#section-1-minimal-statechart-kernel-closed-wave-1-schema-delta-run-lease-interface--event-sourced-engine-with-awakeables)
@@ -1968,20 +1969,12 @@ class SyntheticModelCatalog:
 
 ### 4. Hardened `WorkspaceProbe` Host Primitive
 
-#### 4.1 Why Production `oc-sandbox`'s `safe_run` Is Unsafe for Daemon Probes
+#### 4.1 Requirements for daemon probes
 
-In `oc-sandbox:569-570`:
-```bash
-safe_run() { pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-  --security-opt=label=disable -v "$SB":/sandbox "$@"; }
-```
-Using `safe_run` from `oc_daemon` is unsafe for six reasons:
-1. **`--security-opt=label=disable`** disables SELinux confinement.
-2. **Read-write `-v "$SB":/sandbox`** mounts the entire sandbox home writable (and `-v` parses `:`/`,` as mount-option separators).
-3. **No resource bounds:** omits `--pids-limit`, `--memory`, `--cpus`, `--timeout`, and outer host `timeout -k`.
-4. **Interactive stdin (`-i`)** and no `--http-proxy=false` / `--read-only` rootfs.
-5. **No git hardening** against hostile `.git/config`, `.git/info/attributes`, `.git/commondir`, `refs/replace/*`, `objects/info/alternates`, `info/grafts`, or `shallow` clones.
-6. **No descriptor-anchored symlink/TOCTOU checks** (which `oc-sandbox:571-680` `tree_run` + `SANDBOX_TREE_PY` already proved necessary).
+`WorkspaceProbe` needs a read-only mount of the selected worktree, SELinux confinement,
+bounded resources and runtime, a noninteractive environment without inherited proxy settings,
+and hardened Git with descriptor-anchored reads. Use a dedicated probe wrapper for those
+requirements. The launcher's general-purpose helper serves a different workflow.
 
 #### 4.2 Hardened `tree_run`-Like `WorkspaceProbe` Pseudocode
 
@@ -2043,31 +2036,23 @@ VERIFY_PROFILE_ALLOWLIST: Mapping[str, tuple[str, ...]] = {
 def assert_lane_container_quiesced(
     *,
     lane_container_id: str,
-    recorded_pid: int | None,
-    recorded_cgroup_path: Path | None,
+    recorded_cgroup: VerifiedCgroupIdentity,
 ) -> None:
     """Host precondition BEFORE launching WorkspaceProbe: verify ship_lane container is dead.
     Closes live-writer TOCTOU on /workspace/.git/objects/ while the probe copies objects."""
     info = podman_inspect_state(lane_container_id)  # fails closed on inspect error
     if info.running or info.status not in ("exited", "stopped") or info.pid != 0:
         raise WorkspaceProbeError("LANE_CONTAINER_STILL_ALIVE")
-    if recorded_pid is not None and recorded_pid > 0:
-        try:
-            os.kill(recorded_pid, 0)
-        except ProcessLookupError:
-            pass  # ESRCH: confirmed dead
-        else:
-            raise WorkspaceProbeError("LANE_CONTAINER_PID_STILL_ALIVE")
-    if recorded_cgroup_path is not None:
-        procs_file = recorded_cgroup_path / "cgroup.procs"
-        if procs_file.exists() and procs_file.read_text(encoding="utf-8").strip():
-            raise WorkspaceProbeError("LANE_CONTAINER_CGROUP_NONEMPTY")
+    # Identity and descriptor are recorded at container start. Check the original
+    # cgroup, including descendants. Refuse missing, replaced or unreadable evidence.
+    if not verified_cgroup_retired_or_unpopulated(recorded_cgroup):
+        raise WorkspaceProbeError("LANE_CONTAINER_CGROUP_NOT_QUIESCED")
+
 
 def _build_probe_podman_argv(
     *,
     lane_container_id: str,
-    recorded_pid: int | None,
-    recorded_cgroup_path: Path | None,
+    recorded_cgroup: VerifiedCgroupIdentity,
     verified_worktree_host_path: Path,  # parent dir is host-owned, non-agent-replaceable, O_NOFOLLOW-checked
     mcs_level: str,
     pinned_image_id: str,               # MUST match sha256:[0-9a-f]{64} (never mutable tag)
@@ -2079,8 +2064,7 @@ def _build_probe_podman_argv(
 ) -> list[str]:
     assert_lane_container_quiesced(
         lane_container_id=lane_container_id,
-        recorded_pid=recorded_pid,
-        recorded_cgroup_path=recorded_cgroup_path,
+        recorded_cgroup=recorded_cgroup,
     )
     if not IMAGE_ID_RE.match(pinned_image_id):
         raise WorkspaceProbeError("UNPINNED_PROBE_IMAGE_ID")
@@ -2589,6 +2573,10 @@ def publish_gate_spool(
 
 #### 5.3 Failure / Recovery Paths & Verification Test Matrix
 
+Use a synthetic verifier result that reports successful exit before any tests ran. The
+result remains `worker_influenced_evidence`, the gate displays that label, and a human
+decision remains required.
+
 | # | Test Case | Setup / Attack Vector | Expected Result |
 |---|---|---|---|
 | **T2.1** | **Hostile `refs/replace/*` (loose & packed)** | Plant `refs/replace/<oid>` as loose file and in `packed-refs` | `WorkspaceProbe` rejects (`HOSTILE_GIT_REPLACE_REF`), zero gate posted, transitions via `verify_probe_error` -> `failed`. |
@@ -2607,7 +2595,7 @@ def publish_gate_spool(
 | **T2.14** | **Committed `160000` gitlink / submodule smuggling** | Commit a mode `160000` gitlink/submodule entry in `HEAD^{tree}` | Rejected fail-closed by `ALLOWED_TREE_MODES = frozenset({"100644", "100755"})` (`HOSTILE_TREE_MODE:160000:commit`) in both `assert_tree_safe_and_bounded()` and `extract_tree_raw()`; zero gate posted. |
 | **T2.15** | **Nested `subdir/conftest.py` (and nested config) hijack** | Candidate commit plants `pkg/sub/conftest.py`, `pkg/pyproject.toml`, and `pkg/sitecustomize.py` under `/tmp/verify/src` | Recursive `O_NOFOLLOW` walk deletes every file in `FORBIDDEN_CANDIDATE_CONFIG_FILES` at every depth under `/tmp/verify/src`; hijack neutralized. |
 | **T2.16** | **Candidate `json.py` stdlib-shadowing attempt under `python3 -I`** | Candidate commit adds top-level `json.py` (and `pytest.py`) in `/tmp/verify/src` to hijack stdlib/test imports | `python3 -I` with `cwd="/tmp/verify"` and host-authored `conftest.py` calling `sys.path.append("/tmp/verify/src")` (never prepending) resolves real stdlib `json` and site-packages `pytest`; candidate shadow module ignored. |
-| **T2.17** | **Live-writer TOCTOU: `WorkspaceProbe` while `ship_lane` container is alive** | Invoke `WorkspaceProbe` while the `ship_lane` container is still running (or its PID/cgroup is non-empty) | `assert_lane_container_quiesced()` refuses fail-closed (`LANE_CONTAINER_STILL_ALIVE` / `LANE_CONTAINER_PID_STILL_ALIVE` / `LANE_CONTAINER_CGROUP_NONEMPTY`) before launching the probe container; zero TOCTOU window on `/workspace/.git/objects/`. |
+| **T2.17** | **Live-writer TOCTOU: `WorkspaceProbe` while `ship_lane` container is alive** | Invoke `WorkspaceProbe` while the original container or its cgroup remains populated, or if the recorded cgroup identity becomes ambiguous | The probe refuses before reading any worktree objects. Include a reused PID with an independently verified retired original cgroup, and verify the reused PID is never consulted or signalled. |
 | **T2.18** | **Empty diff (`--allow-empty`), dashboard `256 KiB` `content_too_large` vs `4 MiB` `PROBE_DIFF_TOO_LARGE` & `2 KiB` `resolution_note` boundaries (PR #115 DP-04/DP-44)** | (a) `base_diff.patch == 256 KiB` (`MAX_DASHBOARD_ARTIFACT_BYTES`); (b) `256 KiB < len(base_diff.patch) <= 4 MiB` (`256 KiB + 1` and `4 MiB`); (c) `len(base_diff.patch) == 4 MiB + 1` (`> MAX_PROBE_DIFF_BYTES`); (d) tamper `manifest.json`: flip `diff_too_large_for_dashboard` to `False`, mutate `diff_size_bytes`, inject an extra key, or corrupt JSON; (e) `resolution_note` at `2048` vs `2049` UTF-8 bytes; (f) `--allow-empty` commit (`base_sha != commit_sha`, `len(diff_bytes) == 0`) or crafted `0`-byte `base_diff.patch` spool | (a) `diff_too_large_for_dashboard = False` and `diff_size_bytes == 262144`, fully reviewable via `inbox.artifact` (`16` × `16 KiB` pages) with host-enforced full-page coverage; (b) `publish_gate_spool()` seals immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` and exact `diff_size_bytes`, Section 3 marks gate `content_too_large` (`review_ready = False`) with `approve`/`mark_reviewed` omitted from `actions_json` and refused host-side (`CONTENT_TOO_LARGE_NO_APPROVE`), leaving only `request_changes`/`reject`; (c) `WorkspaceProbe` fails closed (`PROBE_DIFF_TOO_LARGE`), zero spool written; (d) `compute_spool_artifact_digest()` rejects fail-closed (`SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH`, `SPOOL_DIFF_SIZE_MISMATCH`, `SPOOL_MANIFEST_INVALID`); (e) `2048`-byte note stages into `/run/oc-inbox/feedback.json`, `2049`-byte note fails closed; (f) `probe_snapshot_inside_container()`, `publish_gate_spool()`, and `compute_spool_artifact_digest()` all fail closed (`EMPTY_DIFF_NO_CHANGES`), zero spool written. |
 
 ---

@@ -535,6 +535,10 @@ for the crew pipeline.
       long-running LLM calls incurring cost after a restart. Every non-`observe_only` run pauses
       under Option A, including non-spend statechart runs such as the Wave 1 synthetic crew
       pipeline.
+    - [ ] Wave 2 acceptance: before enabling metered auto-resume, show that an eligible
+      run can resume paid calls after restart. Test that the approval view displays this
+      warning before activation and that a resume remains within the remaining spend
+      caps and lease expiry.
     - **`survives_restart = false` revokes cleanly at boot.** Runs with `survives_restart = false`
       are not placed on the resume card: boot recovery transitions them to `revoked`, releases
       their lane leases / observer subscriptions, and cancels their pending outbox rows and
