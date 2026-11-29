@@ -91,11 +91,9 @@ class CodecTests(unittest.TestCase):
         for field, bad in (("generation", UUID(int=0)), ("boot_id", UUID(int=0)),
                            ("terminal", UUID(int=0)), ("namespace_inode", 0),
                            ("namespace_device", False), ("namespace_inode", 1 << 64)):
-            with self.subTest(field=field):
-                with self.assertRaises(ProtocolError):
-                    replace(CTX, **{field: bad})
-        with self.assertRaisesRegex(ProtocolError, "operation"):
-            decode(CTX, 1, ARM_VECTOR)
+            with self.subTest(field=field), self.assertRaises(ProtocolError):
+                replace(CTX, **{field: bad})
+        self.assertRaisesRegex(ProtocolError, "operation", decode, CTX, 1, ARM_VECTOR)
         mutable_frame = bytearray(ARM_VECTOR)
         with self.assertRaisesRegex(ProtocolError, "frame length"):
             decode(CTX, Operation.ARM, mutable_frame)

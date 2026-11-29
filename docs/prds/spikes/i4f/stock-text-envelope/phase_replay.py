@@ -117,7 +117,7 @@ class Replay:
     def tick(self, now: int) -> None:
         """Test a deadline without pretending the memory pipe delivered data."""
         with self._event(now):
-            pass
+            return
 
     def abort(self, now: int) -> None:
         """Record failed trusted input or loss of either fixture endpoint."""
