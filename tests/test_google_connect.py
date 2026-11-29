@@ -1049,10 +1049,14 @@ class RuntimeCustodyTest(unittest.TestCase):
 
     def test_runtime_cleanup_exit_is_not_hidden_by_an_active_error(self):
         exit_request = SystemExit(17)
+
+        def fail_during_private_runtime():
+            with connect._private_runtime(self.parent, "fixture", False, self.owner):
+                raise ValueError("fixture primary failure")
+
         with patch.object(connect._RuntimeCustody, "cleanup", side_effect=exit_request):
             with self.assertRaises(SystemExit) as caught:
-                with connect._private_runtime(self.parent, "fixture", False, self.owner):
-                    raise ValueError("fixture primary failure")
+                fail_during_private_runtime()
         self.assertIs(caught.exception, exit_request)
 
     def test_interrupted_runtime_cleanup_reports_private_custody_for_inspection(self):

@@ -37,6 +37,8 @@ _libc_write = ctypes.CDLL(None, use_errno=True).write
 _libc_write.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
 _libc_write.restype = ctypes.c_ssize_t
 
+_CUSTODY_CLEANUP_INSPECTION = "Google enrollment cleanup requires inspection."
+
 _TIOCGDEV = 0x80045432
 _TIOCGPTN = 0x80045430
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGCONT,
@@ -444,7 +446,7 @@ class _RuntimeCustody:
 
     def cleanup(self):
         if not self.cleanable:
-            raise CustodyUnconfirmed("Google enrollment cleanup requires inspection.")
+            raise CustodyUnconfirmed(_CUSTODY_CLEANUP_INSPECTION)
         self._verify_parent()
         if not _absent(self.quarantine, directory=self.parent_fd):
             raise CustodyUnconfirmed("Google enrollment cleanup quarantine requires inspection.")
@@ -499,11 +501,11 @@ def _private_runtime(parent, label, cold, owner):
             try:
                 custody.cleanup()
             except (KeyboardInterrupt, SystemExit) as cleanup:
-                uncertainty = CustodyUnconfirmed("Google enrollment cleanup requires inspection.")
+                uncertainty = CustodyUnconfirmed(_CUSTODY_CLEANUP_INSPECTION)
                 retain_cleanup_failure(cleanup, uncertainty, cleanup)
                 raise
             except Exception as cleanup:
-                uncertainty = CustodyUnconfirmed("Google enrollment cleanup requires inspection.")
+                uncertainty = CustodyUnconfirmed(_CUSTODY_CLEANUP_INSPECTION)
                 retain_cleanup_failure(failure, uncertainty, cleanup)
 
 

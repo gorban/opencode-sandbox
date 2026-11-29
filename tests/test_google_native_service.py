@@ -184,10 +184,15 @@ class NativeServiceTest(unittest.TestCase):
         process = Mock()
         process.poll.return_value = None
         pin_error = SystemExit(23)
+
+        def launch_without_attestation():
+            with _run_service(namespace):
+                self.fail("an unattested launcher escaped")
+
         with patch("oc_google.native_service._spawn", return_value=process), \
                 patch("oc_google.native_service._pin", side_effect=pin_error):
-            with self.assertRaises(NativeRetirementUnconfirmed) as caught, _run_service(namespace):
-                self.fail("an unattested launcher escaped")
+            with self.assertRaises(NativeRetirementUnconfirmed) as caught:
+                launch_without_attestation()
         self.assertIs(caught.exception.__cause__, pin_error)
         process.kill.assert_called_once_with()
         process.wait.assert_called_once_with(timeout=3)
