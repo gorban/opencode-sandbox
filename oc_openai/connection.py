@@ -20,7 +20,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .connection_job import LeaseHostProof, LeaseSetHostProof, PhysicalHost, WorkerLease
-from .connection_state import ConnectionError, HOLD_FENCE, LeaseHoldToken, MAX_WORKER_LEASES, Store
+from .connection_state import (
+    ConnectionError,
+    LeaseHoldToken,
+    MAX_WORKER_LEASES,
+    Store,
+    _STATE_VERSION,
+    _STATE_VERSION_OWNED,
+)
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
@@ -373,7 +380,7 @@ class Connection:
     def _check_holds_and_refresh(self, directory, record, *, require_existing: bool = False):
         if self._store.has_lease_holds(directory, self._active_lease_roots(record)):
             return True, record
-        if record.get("worker_lease") == HOLD_FENCE:
+        if record.get("version") == _STATE_VERSION_OWNED:
             record = self._store.read(directory, require_existing=require_existing)
         return False, record
 
@@ -525,7 +532,7 @@ class Connection:
         if release_gate is not None and not release_gate():
             return "retained_gate_closed", None
         lease.confirm_terminal()
-        # Persist a durable v1 hold fence (worker_lease) and hold marker BEFORE any os.replace() removes worker_leases.
+        # Persist a durable v2 ownership fence and hold marker BEFORE any os.replace() removes worker_leases.
         hold_token = self._store.write_lease_hold(lease.root, lease.incarnation, directory=directory)
         remaining = dict(leases)
         remaining.pop(lease.root, None)
@@ -621,11 +628,15 @@ class Connection:
             record = self._store.read(directory)
             has_holds, record = self._check_holds_and_refresh(directory, record)
             leases = dict(record.get("worker_leases") or {})
+            # Per-registration exclusive rollout boundary: refuse starting a v2 ownership period
+            # while an archived v1 launcher holds any active lease on this registration.
+            v1_lease_active = record.get("version") == _STATE_VERSION and bool(leases)
             if (has_holds or not _active(record, binding) or "worker_lease" in record
-                    or lease.root in leases or len(leases) >= MAX_WORKER_LEASES):
+                    or v1_lease_active or lease.root in leases or len(leases) >= MAX_WORKER_LEASES):
                 raise ConnectionError("managed_retirement_incomplete")
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
+            record["version"] = _STATE_VERSION_OWNED
             self._store.write(directory, record)
         hold_box: list[LeaseHoldToken | None] = [None]
         bind_settler = getattr(release_gate, "bind_hold_settler", None)

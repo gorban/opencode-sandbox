@@ -116,11 +116,12 @@ def _valid_leases_and_tokens(value):
 
 
 _STATE_VERSION = 1
-HOLD_FENCE: dict[str, bool] = {"hold_fence": True}
+_STATE_VERSION_OWNED = 2
 
 
 def _valid_record(value):
-    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != _STATE_VERSION:
+    if (not isinstance(value, dict) or type(value.get("version")) is not int
+            or value["version"] not in (_STATE_VERSION, _STATE_VERSION_OWNED)):
         return False
     return _valid_scalar_fields(value) and _valid_transactions(value) and _valid_leases_and_tokens(value)
 
@@ -448,38 +449,49 @@ class Store:
                 if len(data) > MAX_STATE:
                     raise ValueError
                 record = decode_json(data)
-                if not _valid_record(record):
+                if not _valid_record(record) or (
+                    not self._allow_lease_holds and record.get("version") != _STATE_VERSION
+                ):
                     raise ValueError
                 return record
             except (ValueError, RecursionError):
                 raise ConnectionError("invalid_connection_state") from None
 
     @staticmethod
-    def _with_hold_fence(record: dict) -> dict:
-        existing = record.get("worker_lease")
-        if existing is not None and existing != HOLD_FENCE:
-            raise ConnectionError("managed_retirement_incomplete")
-        return {**record, "worker_lease": dict(HOLD_FENCE)}
+    def _has_any_leases(record: dict) -> bool:
+        return bool(record.get("worker_lease") is not None or record.get("worker_leases"))
 
-    def _sync_hold_fence(self, directory: int) -> None:
+    def _state_version_for_record(self, directory, record: dict) -> int:
+        if not self._allow_lease_holds:
+            return _STATE_VERSION
+        holds = self.lease_hold_names(directory)
+        if holds is None:
+            raise ConnectionError("connection_storage_unavailable")
+        if holds:
+            return _STATE_VERSION_OWNED
+        if record.get("version") == _STATE_VERSION_OWNED and self._has_any_leases(record):
+            return _STATE_VERSION_OWNED
+        return _STATE_VERSION
+
+    def _sync_owned_state_version(self, directory: int) -> None:
         record = self.read(directory)
         if not record:
             return
-        if record.get("worker_lease") != HOLD_FENCE:
-            self._write_record(directory, self._with_hold_fence(record))
+        if "worker_lease" in record:
+            raise ConnectionError("managed_retirement_incomplete")
+        if record.get("version") != _STATE_VERSION_OWNED:
+            self._write_record(directory, record, version=_STATE_VERSION_OWNED)
 
-    def _restore_unheld_fence(self, directory: int) -> None:
+    def _restore_idle_v1_state(self, directory: int) -> None:
         if self.lease_hold_names(directory) != frozenset():
             return
         with contextlib.suppress(OSError):
             record = self.read(directory)
-            if record and record.get("worker_lease") == HOLD_FENCE:
-                updated = dict(record)
-                updated.pop("worker_lease", None)
-                self._write_record(directory, updated)
+            if record and record.get("version") == _STATE_VERSION_OWNED and not self._has_any_leases(record):
+                self._write_record(directory, record, version=_STATE_VERSION)
 
-    def _write_record(self, directory, record, *, before_commit=None):
-        data = json.dumps({**record, "version": _STATE_VERSION}, allow_nan=False).encode("utf-8")
+    def _write_record(self, directory, record, *, version: int, before_commit=None):
+        data = json.dumps({**record, "version": version}, allow_nan=False).encode("utf-8")
         if len(data) > MAX_STATE:
             raise ConnectionError("invalid_connection_state")
         temporary = ".state-" + secrets.token_hex(16)
@@ -504,23 +516,16 @@ class Store:
                 os.unlink(temporary, dir_fd=directory)
 
     def write(self, directory, record, *, before_commit=None):
-        payload = record
-        if self._allow_lease_holds:
-            holds = self.lease_hold_names(directory)
-            if holds is None:
-                raise ConnectionError("connection_storage_unavailable")
-            if holds:
-                payload = self._with_hold_fence(record)
-        return self._write_record(directory, payload, before_commit=before_commit)
+        version = self._state_version_for_record(directory, record)
+        return self._write_record(directory, record, version=version, before_commit=before_commit)
 
     def _publish_hold_in_dir(self, directory: int, token: LeaseHoldToken, data: bytes) -> None:
         if not self._allow_lease_holds:
             raise ConnectionError("invalid_connection_state")
         _assert_marker_absent(directory, f"{_SETTLED_PREFIX}{token.hold_id}")
-        # Enforce the durable v1-compatible worker_lease hold fence BEFORE creating .lease-hold-*
-        # so archived v1 readers refuse new admissions/switches/disconnect while active v1 sessions
-        # can still complete normal worker_leases shutdown cleanly.
-        self._sync_hold_fence(directory)
+        # Enforce the durable v2 ownership period BEFORE creating .lease-hold-* so archived v1
+        # readers (including named/bare disconnect) refuse before mutating state.json.
+        self._sync_owned_state_version(directory)
         _write_hold_in_dir(directory, token, data)
 
     def write_lease_hold(
@@ -586,7 +591,7 @@ class Store:
         if not _publish_settled_temp(directory, settled_name, data, before_publish):
             return False
         _gc_settled_pair(directory, token.hold_id)
-        self._restore_unheld_fence(directory)
+        self._restore_idle_v1_state(directory)
         return True
 
     def lease_hold_names(self, directory) -> frozenset[str] | None:
@@ -633,12 +638,12 @@ class Store:
             return True
         if not holds:
             if directory is not None and self._allow_lease_holds:
-                self._restore_unheld_fence(directory)
+                self._restore_idle_v1_state(directory)
             return False
         active = frozenset(active_roots)
         for name in sorted(holds):
             if not self._reconcile_hold_entry(directory, name, active):
                 return True
         if directory is not None and self._allow_lease_holds:
-            self._restore_unheld_fence(directory)
+            self._restore_idle_v1_state(directory)
         return False
