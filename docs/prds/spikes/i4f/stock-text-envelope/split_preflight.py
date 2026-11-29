@@ -12,9 +12,10 @@ import stat
 
 _MANIFEST = "split-manifest.json"
 _MAX_MANIFEST = 4096
+_MAX_STAGE_FD = (1 << 31) - 1
 _CHUNK = 128 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _ARTIFACTS = (
     "source.tar",
     "fixture/WALKTHROUGH.md",
@@ -81,9 +82,11 @@ def _opened(path, flags, *, dir_fd=None):
 def _at(directory, path):
     parent, sep, name = path.partition("/")
     if sep:
-        with _opened(parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory) as child:
-            with _at(child, name) as fd:
-                yield fd
+        with (
+            _opened(parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory) as child,
+            _at(child, name) as fd,
+        ):
+            yield fd
     else:
         with _opened(parent, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory) as fd:
             yield fd
@@ -182,6 +185,8 @@ def verify(stage_fd: int, reviewed_manifest_sha256: str) -> Verification:
     reopen paths, mount files, start a guest or execute any staged artifact.
     """
     _require(_is_digest(reviewed_manifest_sha256), "invalid reviewed manifest digest")
+    _require(type(stage_fd) is int and 0 <= stage_fd <= _MAX_STAGE_FD,
+             "expected an open stage directory")
     try:
         stage = _identity(stage_fd)
         _require(stat.S_ISDIR(stage.mode), "expected an open stage directory")

@@ -1,4 +1,8 @@
-"""Fixture-only tests for the offline verifier."""
+"""Fixture-only tests for the offline verifier.
+
+From the repository root, run
+`python3 docs/prds/spikes/i4f/stock-text-envelope/check_split_preflight.py`.
+"""
 
 from dataclasses import FrozenInstanceError
 from datetime import date, datetime, timezone
@@ -14,12 +18,14 @@ import split_preflight as preflight
 
 
 UTC_DAY = date(2040, 2, 9)
+STOCK_BINARY = "stock/opencode"
+REGULAR_FILE_REQUIRED = "expected a regular staged file"
 FIXTURE_PATHS = (
     "source.tar",
     "fixture/WALKTHROUGH.md",
     "fixture/capture.py",
     "fixture/check_capture.py",
-    "stock/opencode",
+    STOCK_BINARY,
     "stock/lib/ld-musl-x86_64.so.1",
     "stock/lib/libstdc++.so.6",
     "stock/lib/libgcc_s.so.1",
@@ -80,19 +86,24 @@ class PreflightTests(unittest.TestCase):
     def test_reviewed_pin_precedes_manifest_parsing_and_artifact_reads(self):
         pin = self.pin()
         self.manifest.write_bytes(self.manifest.read_bytes() + b" ")
-        with patch.object(preflight, "_parse_manifest") as parse:
-            with self.assertRaisesRegex(preflight.PreflightError, "manifest digest differs"):
-                preflight.verify(self.directory, pin)
+        with (
+            patch.object(preflight, "_parse_manifest") as parse,
+            self.assertRaisesRegex(preflight.PreflightError, "manifest digest differs"),
+        ):
+            preflight.verify(self.directory, pin)
         parse.assert_not_called()
-        with patch.object(preflight, "_readable") as read:
-            with self.assertRaisesRegex(preflight.PreflightError, "invalid reviewed manifest digest"):
-                preflight.verify(self.directory, "f" * 63)
+        with (
+            patch.object(preflight, "_readable") as read,
+            self.assertRaisesRegex(preflight.PreflightError, "invalid reviewed manifest digest"),
+        ):
+            preflight.verify(self.directory, "f" * 63)
         read.assert_not_called()
 
     def test_bad_encoding_or_manifest_shape_precedes_artifact_reads(self):
         raw = json.dumps(self.fields).encode()
         source_size = self.files["source.tar"]["size"]
         size = f'"size": {source_size}'.encode()
+        day = json.dumps(self.fields["utc_day"]).encode()
         for bad in (
             b"\xff",
             b"\xef\xbb\xbf" + raw,
@@ -109,35 +120,47 @@ class PreflightTests(unittest.TestCase):
             raw.replace(b'"source.tar"', b'"../source.tar"'),
             raw.replace(b'"source.tar"', b'"/source.tar"'),
             raw.replace(b'"stock/opencode"', b'"stock/plugin.py"'),
-            raw.replace(b'"2040-02-09"', b'"2040-02-30"'),
-            raw.replace(b'"2040-02-09"', b'"20400209"'),
-            raw.replace(b'"2040-02-09"', b'"2040-02-09T00:00:00Z"'),
-            raw.replace(b'"2040-02-09"', b'"2040-2-9"'),
+            raw.replace(day, b'"2040-02-30"'),
+            raw.replace(day, b'"20400209"'),
+            raw.replace(day, b'"2040-02-09T00:00:00Z"'),
+            raw.replace(day, b'"2040-2-9"'),
         ):
-            with self.subTest(raw=bad), patch.object(preflight, "_verify_file") as artifact:
-                with self.assertRaises(preflight.PreflightError):
-                    preflight.verify(self.directory, self.pin(bad))
+            with self.subTest(raw=bad):
+                pin = self.pin(bad)
+                with (
+                    patch.object(preflight, "_verify_file") as artifact,
+                    self.assertRaises(preflight.PreflightError),
+                ):
+                    preflight.verify(self.directory, pin)
                 artifact.assert_not_called()
 
     def test_oversize_manifest_is_refused_before_read(self):
         pin = self.pin(b" " * 4097)
-        with patch.object(preflight, "_read_chunks") as read:
-            with self.assertRaisesRegex(preflight.PreflightError, "manifest size outside bound"):
-                preflight.verify(self.directory, pin)
+        with (
+            patch.object(preflight, "_read_chunks") as read,
+            self.assertRaisesRegex(preflight.PreflightError, "manifest size outside bound"),
+        ):
+            preflight.verify(self.directory, pin)
         read.assert_not_called()
 
     def test_wrong_day_precedes_artifact_reads(self):
         self.fields["utc_day"] = "2040-02-08"
-        with patch.object(preflight, "_verify_file") as artifact:
-            with self.assertRaisesRegex(preflight.PreflightError, "current UTC day differs"):
-                preflight.verify(self.directory, self.pin())
+        pin = self.pin()
+        with (
+            patch.object(preflight, "_verify_file") as artifact,
+            self.assertRaisesRegex(preflight.PreflightError, "current UTC day differs"),
+        ):
+            preflight.verify(self.directory, pin)
         artifact.assert_not_called()
 
     def test_unreadable_clock_refuses_evidence(self):
         self.clock.now.side_effect = OSError
-        with patch.object(preflight, "_verify_file") as artifact:
-            with self.assertRaisesRegex(preflight.PreflightError, "UTC clock unavailable"):
-                preflight.verify(self.directory, self.pin())
+        pin = self.pin()
+        with (
+            patch.object(preflight, "_verify_file") as artifact,
+            self.assertRaisesRegex(preflight.PreflightError, "UTC clock unavailable"),
+        ):
+            preflight.verify(self.directory, pin)
         artifact.assert_not_called()
 
     def test_day_rollover_refuses_evidence(self):
@@ -145,12 +168,13 @@ class PreflightTests(unittest.TestCase):
             datetime(2040, 2, 9, 23, 59, tzinfo=timezone.utc),
             datetime(2040, 2, 10, 0, 0, tzinfo=timezone.utc),
         )
+        pin = self.pin()
         with self.assertRaisesRegex(preflight.PreflightError, "current UTC day differs"):
-            preflight.verify(self.directory, self.pin())
+            preflight.verify(self.directory, pin)
 
     def test_missing_size_and_same_size_digest_changes(self):
         pin = self.pin()
-        stock = self.stage / "stock/opencode"
+        stock = self.stage / STOCK_BINARY
         original = stock.read_bytes()
         stock.write_bytes(original[::-1])
         with self.assertRaisesRegex(preflight.PreflightError, "staged digest differs at stock/opencode"):
@@ -164,15 +188,15 @@ class PreflightTests(unittest.TestCase):
 
     def test_symlink_and_fifo_artifacts_are_refused(self):
         pin = self.pin()
-        stock = self.stage / "stock/opencode"
+        stock = self.stage / STOCK_BINARY
         target = self.stage / "same-bytes"
         stock.rename(target)
         stock.symlink_to(target)
-        with self.assertRaisesRegex(preflight.PreflightError, "expected a regular staged file"):
+        with self.assertRaisesRegex(preflight.PreflightError, REGULAR_FILE_REQUIRED):
             preflight.verify(self.directory, pin)
         stock.unlink()
         os.mkfifo(stock)
-        with self.assertRaisesRegex(preflight.PreflightError, "expected a regular staged file"):
+        with self.assertRaisesRegex(preflight.PreflightError, REGULAR_FILE_REQUIRED):
             preflight.verify(self.directory, pin)
 
     def test_manifest_symlink_and_symlinked_ancestor_are_refused(self):
@@ -180,7 +204,7 @@ class PreflightTests(unittest.TestCase):
         target = self.stage / "manifest-copy"
         self.manifest.rename(target)
         self.manifest.symlink_to(target)
-        with self.assertRaisesRegex(preflight.PreflightError, "expected a regular staged file"):
+        with self.assertRaisesRegex(preflight.PreflightError, REGULAR_FILE_REQUIRED):
             preflight.verify(self.directory, pin)
         self.manifest.unlink()
         target.rename(self.manifest)
@@ -193,7 +217,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_file_changes_during_hash_are_refused(self):
         pin = self.pin()
-        stock = self.stage / "stock/opencode"
+        stock = self.stage / STOCK_BINARY
         source_read = preflight._read_chunks
 
         def reading(fd, size):
@@ -201,33 +225,47 @@ class PreflightTests(unittest.TestCase):
             if os.fstat(fd).st_ino == stock.stat().st_ino:
                 stock.chmod(0o400)
 
-        with patch.object(preflight, "_read_chunks", side_effect=reading):
-            with self.assertRaisesRegex(preflight.PreflightError, "staged file changed at stock/opencode"):
-                preflight.verify(self.directory, pin)
+        with (
+            patch.object(preflight, "_read_chunks", side_effect=reading),
+            self.assertRaisesRegex(preflight.PreflightError, "staged file changed at stock/opencode"),
+        ):
+            preflight.verify(self.directory, pin)
 
     def test_same_bytes_at_replaced_manifest_or_artifact_path_are_refused(self):
         pin = self.pin()
+        verify_file = preflight._verify_file
         for target in (self.manifest, self.stage / "fixture/capture.py"):
-            with self.subTest(target=target):
-                verify_file = preflight._verify_file
+            def verifying(*args, target=target):
+                result = verify_file(*args)
+                if result.path == FIXTURE_PATHS[-1]:
+                    replacement = self.stage / "same-bytes"
+                    replacement.write_bytes(target.read_bytes())
+                    replacement.replace(target)
+                return result
 
-                def verifying(*args):
-                    result = verify_file(*args)
-                    if result.path == FIXTURE_PATHS[-1]:
-                        replacement = self.stage / "same-bytes"
-                        replacement.write_bytes(target.read_bytes())
-                        replacement.replace(target)
-                    return result
-
-                with patch.object(preflight, "_verify_file", side_effect=verifying):
-                    with self.assertRaisesRegex(preflight.PreflightError, "staged path changed at"):
-                        preflight.verify(self.directory, pin)
+            with (
+                self.subTest(target=target),
+                patch.object(preflight, "_verify_file", side_effect=verifying),
+                self.assertRaisesRegex(preflight.PreflightError, "staged path changed at"),
+            ):
+                preflight.verify(self.directory, pin)
 
     def test_manifest_directory_fd_required(self):
         pin = self.pin()
         with self.manifest.open("rb") as file:
+            fd = file.fileno()
             with self.assertRaisesRegex(preflight.PreflightError, "expected an open stage directory"):
-                preflight.verify(file.fileno(), pin)
+                preflight.verify(fd, pin)
+
+    def test_invalid_stage_descriptor_is_refused_before_stat(self):
+        pin = self.pin()
+        with patch.object(preflight, "_identity", side_effect=AssertionError("unexpected descriptor stat")):
+            for fd in (False, True, -1, 1 << 31, "0", self.stage, None):
+                with (
+                    self.subTest(fd=fd),
+                    self.assertRaisesRegex(preflight.PreflightError, "expected an open stage directory"),
+                ):
+                    preflight.verify(fd, pin)
 
 
 if __name__ == "__main__":
