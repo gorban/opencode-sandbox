@@ -74,21 +74,29 @@ The readiness-only check and production launch commands retain their existing sc
 
 [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp/#authentication)
 
-## Sealed offline cold-catalog fixture
+## Offline cold-catalog guest fixture
 
 The fixture exercises metadata enrollment and cold reopen with synthetic identities and the
-exact standalone editor ACP 1.5.2 pair. The ordinary launcher remains unchanged.
+exact standalone editor ACP 1.5.2 pair. The ordinary launcher remains unchanged. The recorded
+runs establish guest-side behavior; they do not establish that the host passed no additional
+devices, backing stores, filesystems, or service channels into the guest.
 
-- [x] Run the sealed offline catalog fixture from source tree
+- [x] Record the guest-side catalog fixture from source tree
   `b29cb18440b3481338262133ebaaabde18d23968`. Verify three named catalogs, two Flash candidates,
   zero prompts, six native retirements, and an empty scoped native inventory. A separate root
   observer verified that all 65,966 ordinary-home metadata entries matched. The paired result
   SHA-256 is `e3e6b463d2d5877b05536e7b91a9ca601bceed324e227aa5173a75a9ef72c6e2`.
-- [x] Repeat the sealed catalog fixture at `4a4c4b8ee54c89a7eeaf303ff914a57c14f477c8`
+- [x] Repeat the guest-side catalog fixture at `4a4c4b8ee54c89a7eeaf303ff914a57c14f477c8`
   with the protected allocator handoff and bounded PTY retirement. The controller verified all
   three catalogs, two Flash candidates, zero inference prompts, six retired native runtimes,
   and an unchanged dedicated home across 66,264 metadata entries. The synthetic result SHA-256
   is `c1a828a2b19b198d179745e696b994067bf59e258fab2359578176625bb9220b`.
+- [ ] Qualify the host-to-guest boundary before calling the fixture sealed. Record and enforce a
+  host-owned allowlist of the QEMU launch, devices, disk backing, filesystem shares, and service
+  channels throughout the run. Bind that inventory and its no-drift result to the guest boot ID,
+  exact reviewed source tree, and native fixture receipt. Then rerun the native fixture at that
+  source and verify both host and guest evidence together. The two completed runs above remain
+  guest-side evidence until this gate passes.
 
 Prepare a disposable QEMU/KVM Fedora guest with SELinux enforcing, a dedicated
 `oc-gemini-proof` account with no provider state, its working user systemd manager,

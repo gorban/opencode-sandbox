@@ -199,10 +199,11 @@ class NativeServiceTest(unittest.TestCase):
 
     def test_no_spawn_cleanup_exit_is_not_hidden_by_launch_failure(self):
         exit_request = SystemExit(17)
+        launch_failure = ValueError("fixture launch failure")
         custody = Mock()
         custody.no_spawn.side_effect = exit_request
         with self.assertRaises(SystemExit) as caught:
-            _confirm_no_spawn(custody, None, ValueError("fixture launch failure"))
+            _confirm_no_spawn(custody, None, launch_failure)
         self.assertIs(caught.exception, exit_request)
         uncertainty, = exit_request.cleanup_uncertainties
         self.assertIsInstance(uncertainty, NativeRetirementUnconfirmed)

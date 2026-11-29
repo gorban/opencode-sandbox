@@ -1,7 +1,7 @@
 """Durable local Google enrollment observations and launch records."""
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 import errno
 from enum import StrEnum
@@ -39,18 +39,35 @@ _RUNTIME_PARENT = Path("/run/user")
 
 
 _STORAGE_UNAVAILABLE = "Google registration storage is unavailable"
+_TEMP_CLEANUP_INSPECTION = "Google registration temporary cleanup requires inspection"
+_COLD_STAGE_CLEANUP_INSPECTION = "Google cold replica staging cleanup requires inspection"
 
 
 class RegistrationUnavailable(RuntimeError):
     """The local enrollment authority cannot advance or be verified."""
 
 
+def _retain_cleanup_uncertainty(primary, cleanup, message):
+    uncertainty = RegistrationUnavailable(message)
+    uncertainty.__cause__ = cleanup
+    primary.cleanup_uncertainties = getattr(primary, "cleanup_uncertainties", ()) + (uncertainty,)
+    primary.add_note(message)
+
+
+def _storage_refusal(error, message):
+    refusal = RegistrationUnavailable(message)
+    uncertainties = getattr(error, "cleanup_uncertainties", ())
+    if uncertainties:
+        refusal.cleanup_uncertainties = uncertainties
+    return refusal
+
+
 @contextmanager
 def _metadata_storage_errors():
     try:
         yield
-    except (OSError, ProviderConfigError):
-        raise RegistrationUnavailable("Google metadata settlement storage is unavailable") from None
+    except (OSError, ProviderConfigError) as error:
+        raise _storage_refusal(error, "Google metadata settlement storage is unavailable") from None
 
 
 class Phase(StrEnum):
@@ -440,23 +457,37 @@ class _Slot:
             raise RegistrationUnavailable("Google registration writes are unavailable")
         os.fsync(self.lock)
 
+    def _park_lock(self, primary):
+        try:
+            # The expected name must stay closed if restoring the latch failed.
+            self.verify()
+            parked = ".registration-held-" + secrets.token_hex(16)
+            os.rename(_LOCK, parked, src_dir_fd=self.directory.fd, dst_dir_fd=self.directory.fd)
+            os.fsync(self.directory.fd)
+        except (KeyboardInterrupt, SystemExit) as park:
+            _retain_cleanup_uncertainty(park, park, "Google registration lock parking requires inspection")
+            raise
+        except Exception as park:
+            _retain_cleanup_uncertainty(primary, park, "Google registration lock parking requires inspection")
+
     def clear_latch(self, recheck):
         try:
             os.ftruncate(self.lock, 0)
             os.fsync(self.lock)
             if recheck is not None:
                 recheck()
-        except (OSError, ProviderConfigError, RegistrationUnavailable):
+        except BaseException as primary:
             # Closing the acquisition lock must not expose a failed transition.
             try:
                 self.latch()
-            except (OSError, RegistrationUnavailable):
-                # Park the exact lock inode so the expected name remains closed
-                # independently of a failed attempt to restore its contents.
-                self.verify()
-                parked = ".registration-held-" + secrets.token_hex(16)
-                os.rename(_LOCK, parked, src_dir_fd=self.directory.fd, dst_dir_fd=self.directory.fd)
-                os.fsync(self.directory.fd)
+            except (KeyboardInterrupt, SystemExit) as cleanup:
+                self._park_lock(cleanup)
+                _retain_cleanup_uncertainty(cleanup, cleanup, "Google registration lock relatch requires inspection")
+                raise
+            except Exception as cleanup:
+                self._park_lock(primary)
+                _retain_cleanup_uncertainty(
+                    primary, cleanup, "Google registration lock relatch requires inspection")
             raise
 
     def store(self, value, *, recheck=None):
@@ -468,6 +499,7 @@ class _Slot:
         self.latch()
         temporary = ".registration-" + secrets.token_hex(16)
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE, 0o600, dir_fd=self.directory.fd)
+        primary = None
         try:
             with os.fdopen(fd, "w", encoding="ascii") as out:
                 os.fchmod(fd, 0o600)
@@ -484,9 +516,23 @@ class _Slot:
             if recheck is not None:
                 recheck()
             self.clear_latch(recheck)
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            with suppress(FileNotFoundError):
+            try:
                 os.unlink(temporary, dir_fd=self.directory.fd)
+            except FileNotFoundError:
+                pass
+            except (KeyboardInterrupt, SystemExit) as cleanup:
+                _retain_cleanup_uncertainty(
+                    cleanup, cleanup, _TEMP_CLEANUP_INSPECTION)
+                raise
+            except Exception as cleanup:
+                if primary is None:
+                    raise
+                _retain_cleanup_uncertainty(
+                    primary, cleanup, _TEMP_CLEANUP_INSPECTION)
 
 
 def _acquire(fd, *, authorized=None):
@@ -642,8 +688,8 @@ class _HeldProfile:
                 raise RegistrationUnavailable("the exact Google cold credential is unavailable")
             try:
                 self._check_current()
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable("Google cold credential verification is unavailable") from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, "Google cold credential verification is unavailable") from None
 
     def stage_cold_source(self, root: Path, unit: str, *, authorized):
         """Journal a disposable profile before writing bytes into its private root."""
@@ -693,12 +739,20 @@ class _HeldProfile:
                     self.verify_cold_source()
                     self._check_authority(authorized)
                     self._replica.mount_path()
-                except BaseException:
-                    self._replica.abandon_unlaunched()
+                except BaseException as primary:
+                    try:
+                        self._replica.abandon_unlaunched()
+                    except (KeyboardInterrupt, SystemExit) as cleanup:
+                        _retain_cleanup_uncertainty(
+                            cleanup, cleanup, _COLD_STAGE_CLEANUP_INSPECTION)
+                        raise
+                    except Exception as cleanup:
+                        _retain_cleanup_uncertainty(
+                            primary, cleanup, _COLD_STAGE_CLEANUP_INSPECTION)
                     raise
                 return self._replica
-            except OSError:
-                raise RegistrationUnavailable("Google cold replica could not be staged") from None
+            except OSError as error:
+                raise _storage_refusal(error, "Google cold replica could not be staged") from None
 
     def _reserve_spawn(self, phase, authorized):
         self._check_authority(authorized)
@@ -868,8 +922,8 @@ class _HeldProfile:
                     updated = replace(self._record, cold_subject_observed=True)
                 self._save(updated, authorized=authorized)
                 return proof
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable("Google subject binding storage is unavailable") from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, "Google subject binding storage is unavailable") from None
 
     def _check_authority(self, authorized):
         try:
@@ -893,8 +947,8 @@ class _HeldProfile:
                 self._check_current()
                 self._native_current()
                 return result
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable("Google cold refresh credential is unavailable") from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, "Google cold refresh credential is unavailable") from None
 
     def spend(self, route: MetadataRoute, send: Callable[[], None], *, authorized: Callable[[], bool]) -> None:
         """Persist an ordered spend for the controller's write, with no reply settlement."""
@@ -928,8 +982,8 @@ class _HeldProfile:
                     raise RegistrationUnavailable("Google metadata write is unsettled")
                 self._check_current(pending=True)
                 self._save(replace(self._record, metadata_pending=False), authorized=authorized)
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable("Google metadata enrollment storage is unavailable") from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, "Google metadata enrollment storage is unavailable") from None
             finally:
                 self._spending = False
 
@@ -1054,8 +1108,8 @@ class RegistrationJournal:
                     raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
                 yield None
                 return
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, _STORAGE_UNAVAILABLE) from None
 
             try:
                 flags = os.O_RDWR | _FILE | (os.O_CREAT | os.O_EXCL if new else 0)
@@ -1072,8 +1126,8 @@ class RegistrationJournal:
                 if os.pread(fd, 1, 0):
                     raise RegistrationUnavailable("Google registration requires inspection after an interrupted write")
                 yield slot
-            except (OSError, ProviderConfigError):
-                raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+            except (OSError, ProviderConfigError) as error:
+                raise _storage_refusal(error, _STORAGE_UNAVAILABLE) from None
 
     def status(self):
         """Return redacted enrollment metadata, or None when the registration is absent."""

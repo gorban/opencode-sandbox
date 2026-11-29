@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from oc_google import account_binding, registration
+from oc_google import account_binding, connect, registration
 from oc_google.oauth_exchange import OAuthExchangeError
 from google_registration_fixture import record_cold_observation, record_enrollment_retired
 from test_google_oauth_exchange import cold_credential, refresh_form
@@ -60,6 +60,127 @@ class RegistrationTests(unittest.TestCase):
             credential = self.fake_credential(profile.path)
         record_enrollment_retired(self.journal, enrollment)
         return enrollment, credential
+
+    def test_failed_temporary_unlink_preserves_interrupted_journal_sync(self):
+        interruption = KeyboardInterrupt("fixture journal sync interruption")
+        cleanup = OSError(errno.EIO, "fixture temporary unlink failed")
+        real_sync = os.fsync
+        real_unlink = os.unlink
+
+        def interrupt_temporary_sync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".registration-"):
+                raise interruption
+            return real_sync(fd)
+
+        def fail_temporary_unlink(path, *args, **kwargs):
+            if str(path).startswith(".registration-"):
+                raise cleanup
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(registration.os, "fsync", side_effect=interrupt_temporary_sync), \
+                patch.object(registration.os, "unlink", side_effect=fail_temporary_unlink):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.journal.begin(BUILD)
+        self.assertIs(caught.exception, interruption)
+        uncertainty, = interruption.cleanup_uncertainties
+        self.assertIsInstance(uncertainty, registration.RegistrationUnavailable)
+        self.assertIs(uncertainty.__cause__, cleanup)
+        self.assertEqual(self.lock.read_bytes(), b"!")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
+            self.journal.status()
+
+    def test_successful_write_does_not_inherit_a_caller_exception(self):
+        cleanup = OSError(errno.EIO, "fixture temporary unlink failed")
+        real_unlink = os.unlink
+        nested = registration.RegistrationJournal("nested")
+
+        def fail_temporary_unlink(path, *args, **kwargs):
+            if str(path).startswith(".registration-"):
+                raise cleanup
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            raise ValueError("fixture caller error")
+        except ValueError:
+            with patch.object(registration.os, "unlink", side_effect=fail_temporary_unlink):
+                with self.assertRaises(registration.RegistrationUnavailable):
+                    nested.begin(BUILD)
+
+    def test_interrupted_latch_clear_keeps_the_slot_closed(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        lock_identity = self.lock.stat()
+        interruption = KeyboardInterrupt("fixture latch-clear interruption")
+        real_sync = os.fsync
+
+        def interrupt_cleared_lock(fd):
+            if os.path.samestat(lock_identity, os.fstat(fd)) and os.fstat(fd).st_size == 0:
+                raise interruption
+            return real_sync(fd)
+
+        with patch.object(registration.os, "fsync", side_effect=interrupt_cleared_lock):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                record_cold_observation(self.journal, check, observation)
+        self.assertIs(caught.exception, interruption)
+        self.assertEqual(self.lock.read_bytes(), b"!")
+        fresh = registration.RegistrationJournal(LABEL)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "interrupted write"):
+            fresh.status()
+
+    def test_interrupted_relatch_parks_the_unlatched_lock(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        lock_identity = self.lock.stat()
+        clear_interruption = KeyboardInterrupt("fixture latch clear interruption")
+        relatch_interruption = KeyboardInterrupt("fixture relatch interruption")
+        real_sync = os.fsync
+        real_write = os.pwrite
+        clearing_failed = False
+
+        def interrupt_clear(fd):
+            nonlocal clearing_failed
+            if os.path.samestat(lock_identity, os.fstat(fd)) and os.fstat(fd).st_size == 0:
+                clearing_failed = True
+                raise clear_interruption
+            return real_sync(fd)
+
+        def interrupt_relatch(fd, data, offset):
+            if clearing_failed and os.path.samestat(lock_identity, os.fstat(fd)):
+                raise relatch_interruption
+            return real_write(fd, data, offset)
+
+        with patch.object(registration.os, "fsync", side_effect=interrupt_clear), \
+                patch.object(registration.os, "pwrite", side_effect=interrupt_relatch):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                record_cold_observation(self.journal, check, observation)
+        self.assertIs(caught.exception, relatch_interruption)
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(len(list(self.slot.glob(".registration-held-*"))), 1)
+        fresh = registration.RegistrationJournal(LABEL)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            fresh.status()
+
+    def test_storage_refusal_keeps_temporary_cleanup_uncertainty_visible(self):
+        real_sync = os.fsync
+        real_unlink = os.unlink
+
+        def fail_temporary_sync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".registration-"):
+                raise OSError(errno.EIO, "fixture temporary sync failed")
+            return real_sync(fd)
+
+        def fail_temporary_unlink(path, *args, **kwargs):
+            if str(path).startswith(".registration-"):
+                raise OSError(errno.EIO, "fixture temporary unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(registration.os, "fsync", side_effect=fail_temporary_sync), \
+                patch.object(registration.os, "unlink", side_effect=fail_temporary_unlink):
+            with self.assertRaises(registration.RegistrationUnavailable) as caught:
+                self.journal.begin(BUILD)
+        self.assertTrue(connect.needs_custody_inspection(caught.exception))
+        self.assertEqual(len(caught.exception.cleanup_uncertainties), 1)
+        self.assertEqual(self.lock.read_bytes(), b"!")
 
     def checked(self):
         enrollment, credential = self.enroll()

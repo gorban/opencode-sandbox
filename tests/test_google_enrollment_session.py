@@ -935,6 +935,33 @@ class ColdMetadataSessionTest(unittest.TestCase):
             self.profile.stage_cold_source(root, unit, authorized=authorization)
         self.assertFalse(root.exists())
 
+    def test_failed_replica_cleanup_preserves_staging_interruption(self):
+        root, unit = self.make_replica_root()
+        held = self.profile.stage_cold_source.__self__
+        interruption = KeyboardInterrupt("fixture staging interruption")
+        cleanup = OSError("fixture replica cleanup failed")
+        write_private = registration._write_private
+
+        def interrupt_staging(directory, name, payload):
+            if name == "settings.json":
+                raise interruption
+            return write_private(directory, name, payload)
+
+        try:
+            with patch.object(registration, "_write_private", side_effect=interrupt_staging), \
+                    patch.object(registration.ColdReplica, "abandon_unlaunched", side_effect=cleanup):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+            self.assertIs(caught.exception, interruption)
+            uncertainty, = interruption.cleanup_uncertainties
+            self.assertIsInstance(uncertainty, registration.RegistrationUnavailable)
+            self.assertIs(uncertainty.__cause__, cleanup)
+            self.assertTrue(root.exists())
+        finally:
+            if held._replica is not None and not held._replica.removed():
+                held._replica.abandon_unlaunched()
+        self.assertFalse(root.exists())
+
     def test_profile_cleans_unlaunched_copy_if_staging_descriptor_release_is_interrupted(self):
         root, unit = self.make_replica_root()
         native = root / "profile" / "antigravity-acp"
