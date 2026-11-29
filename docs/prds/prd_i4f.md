@@ -22,7 +22,9 @@ tools inside its sandbox.
 
 ## Common interface
 
-See the [parallel lane walkthrough](prd_i4fa.md) for the common interface and review gates.
+See the [parallel lane walkthrough](prd_i4fa.md) for the full multi-provider interface and
+review gates. The [bounded standing-approval milestone](prd_i4fb.md) defines one active
+route and one text request through the ordinary launch before that full session qualifies.
 
 Reuse I4d's provider instance and connection state across CLI, orchestrator and sandbox launch.
 Host-only discovery associates each model with the exact enabled instance, qualified placement,

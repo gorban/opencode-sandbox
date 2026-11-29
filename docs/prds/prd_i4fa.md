@@ -7,6 +7,12 @@ The first reviewable outcome is one real, exact `ok` through each qualified prov
 OpenCode launch, with zero tool calls. The full and Mini sandbox checks use the same
 configuration and policy. One provider can reach this milestone while the others qualify.
 
+The [I4fb bounded standing-approval milestone](prd_i4fb.md) precedes the full session below.
+It permits one verified active route and one text request without a routine confirmation when
+the protected approval still matches. Other rows have no dispatch authority. The trusted
+confirmation and same-session selection rules below remain gates for the later general
+multi-provider session; they do not override I4fb's narrower one-request contract.
+
 ## Shared launch and test contract
 
 1. The trusted launcher loads the operator's configuration and preflights enabled instances

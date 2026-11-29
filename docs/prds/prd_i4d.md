@@ -195,6 +195,12 @@ qualifies.
 
 ### Model-first picker
 
+The [I4fb bounded milestone](prd_i4fb.md) may show verified alternate models only as
+metadata, with no endpoint or grant. If the measured stock picker cannot safely show such
+a row, the trusted host lists it outside OpenCode. Only one exact approved route may send
+one bounded text request in that milestone. The full interactive picker and per-instance
+grants below remain later acceptance work.
+
 Show the model name first, with the configured provider instance label after a hyphen. For
 example, if `claude-personal`, `agy-personal`, and `claude-work` each offer the same model, the
 picker shows these entries together:
