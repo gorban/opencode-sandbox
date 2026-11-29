@@ -19,20 +19,23 @@ configuration and policy. One provider can reach this milestone while the others
    report each excluded disabled, unqualified, cleanly disconnected, unapproved or held
    instance. Start no relay for excluded instances. Abort on uncertain publication or revocation
    that affects this launch.
-   Refuse explicit selection of an excluded instance without fallback. In a default launch, offer
-   the remaining allowlisted instances through the stock picker. Abort if the admitted
-   catalog is empty.
-2. Project a picker row for each admitted `(scoped_provider_id, upstream_model_id)` pair.
+   Refuse explicit selection of an excluded instance without fallback. In a default launch, show
+   eligible discovery rows in the stock picker. An ordinary launch aborts if the discovery
+   catalog is empty. Discovery carries no dispatch authority.
+2. Project a discovery row for each eligible `(scoped_provider_id, upstream_model_id)` pair.
    Present the model name first, then the configured instance label. Show version distinctions,
    use `kind/label` when labels collide, and retain the instance's billing disclosure. Take
    labels, collision disambiguation, and billing disclosures from trusted host configuration
    and policy. Bound and sanitize display names obtained from providers. Display data carries
    no routing authority. If a saved model is unavailable, report the reason and wait for a
    new eligible selection before inference.
-3. Launch admission authorizes discovery. Follow the first-write rules below to authorize the
-   selected route. Before provider dispatch and continuation, the broker rechecks the exact
-   instance, upstream model, placement and job incarnation, selection epoch, credential
-   generation, lease, auth mode, billing policy, and applicable exposure authority. Hold native
+3. Launch admission authorizes a guarded discovery-only stock frontend with a fresh proposal
+   epoch and no provider grants, bearers or listeners. Retire it under custody after trusted
+   submission and before the first executable generation. Each executable generation in the
+   ordinary text slice has one executable row and one single-use prepared grant. Follow the first-write rules
+   below to authorize that route. Before provider dispatch and continuation, the broker
+   rechecks the exact instance, upstream model, placement and job incarnation, selection epoch,
+   credential generation, lease, auth mode, billing policy, and applicable exposure authority. Hold native
    provider state, keyring, provider executable, and provider protocol on the trusted host.
    Pass only the admitted model reference and scoped broker route to OpenCode. Deny unknown,
    stale, or revoked bindings. Retire owned processes and relays and verify cleanup on cancel,
@@ -65,12 +68,16 @@ configuration and policy. One provider can reach this milestone while the others
 - [x] Validate named subscription sets in the offline [config parser](../../oc_providers/config.py).
   The parser checks model membership against the exact chosen provider instance and produces
   distinct canonical declaration and exact config-byte digests. See `codex/named-provider-set-schema`.
-- [ ] Wire the tested schema into the trusted production config reader and pre-admission checks
-  together. Until then, the production reader refuses named-set settings. At wiring, derive the
-  provider instances and set declaration from one trusted file read. Reject a selected set with
-  a disabled default before provider discovery or resource creation. Bind standing approval
-  to the exact config digest and selected set name as well as the declaration digest, which
-  describes the delegation independent of the set name and member enabled state.
+- [x] Validate named-set declarations during managed pre-admission and prepared broker reads
+  using one trusted config snapshot and its exact byte digest. Dormant declarations leave
+  ordinary launch defaults intact. A selected named set, including one with a disabled default,
+  is refused before provider discovery or setup, even with an explicit provider filter.
+  This carries forward the pre-admission scope of
+  [PR #109](https://github.com/gorban/opencode-sandbox/pull/109)
+  (`codex/named-set-admission-handoff`).
+- [ ] Qualify named-set dispatch before admitting any selected set. Bind standing approval
+  to the exact config digest, selected set name, and declaration digest. The declaration
+  digest describes the delegation independently of the set name and member enabled state.
 
 ### First inference and model switches
 
@@ -82,34 +89,41 @@ configuration and policy. One provider can reach this milestone while the others
   on uncertain delivery. Refuse title, restore, summary, compaction, retry and other automatic
   requests before and after the approved turn.
 - For ordinary launches, the [protected standing approval](#standing-approval-for-named-subscription-profiles)
-  authorizes the exact qualified subscription scope at workstation setup. Initial selection,
-  later launches, turns and stock picker choices need no CLI confirmation. The trusted owner
-  treats a worker picker event as an untrusted request, resolves an eligible route under the
-  current policy and binds exact instance, model, launch and a strictly monotonic selection
-  epoch. The broker checks this binding, route eligibility and reservation before each upstream
-  submission. A picker event cannot grant credentials, release holds or authorize paid fallback.
-- In Phase 1 a valid route change retires the old selection under the dispatch fence, stops
-  in-flight writes and continuations, and starts a new launch with a strictly newer epoch
-  under the current standing approval. Preserve the original operator-selected placement and
-  provider narrowing even when a broader config or approval is available. Verify the previous
-  turn's disposition and retain any unsettled exposure hold. The trusted owner attests an empty
-  conversation before readiness, with no restored OpenCode session, history, reasoning vault
-  or continuation state. Validate the first candidate request at the broker against the fresh
-  binding and independently authorized new user input before reserving or sending. Inspect the
-  exact projected first body and allow only fresh user text and the reviewed clean request shape.
-  Reject prior messages, summaries, session or response references, continuation markers and
-  reasoning material, with zero provider bytes. A frontend restart or a picker event alone
-  cannot attest freshness. [The #131 stock switch probe](https://github.com/gorban/opencode-sandbox/pull/131)
+  authorizes the qualified subscription scope at workstation setup. A stock picker event can
+  propose an eligible scoped row. It cannot authorize text, retire a generation or alter
+  exposure. The workstation owner independently displays the exact route and attests the
+  actual operator submission in a clean foreground input boundary. No per-launch CLI
+  confirmation is required. Follow the
+  [ordinary GPT and Gemini walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md)
+  for PTY isolation, input transitions, same-target new conversations and the job-level
+  socket guarantee.
+- In Phase 1 only a valid independently attested new-conversation submission can trigger
+  replacement. Retire the old selection under the dispatch fence and stop writes and
+  continuations. Require exact teardown, quiescence and durable custody release across providers
+  before replacement. A durable exposure hold can remain after verified retirement. Require
+  independent evidence that the new target is outside the held scope before dispatch. Start a
+  fresh launch with newer epoch under the original placement and narrowing. Require durable custody,
+  release of lifecycle locks before prepared authority and verified empty frontend state.
+  Inspect the exact first body before reserving or sending. Reject prior messages, summaries,
+  session or response references, continuation markers, reasoning, tools and altered text
+  with zero provider bytes. For native lowering, independently verify the final wire envelope
+  and route for every attempt. A frontend restart or picker event alone cannot attest
+  freshness. [The #131 stock switch probe](https://github.com/gorban/opencode-sandbox/pull/131)
   observed earlier transcript material reaching another route even after a controlled restart.
-  If the owner cannot verify freshness or preserve the original narrowing, keep the
-  replacement closed. Same-session switching needs separate review of the control path,
-  proposal channel and state isolation, and the same first-body and epoch checks.
+  Keep a failed replacement closed after retirement. Same-worker changes require separate
+  review and equivalent context and epoch isolation.
 - [ ] Obtain security and general design review before implementing configured first inference
-  and Phase 1 replacement. Pin the stock proposal and user-turn signal, prove the broker
-  rejects stale or wrong bindings, and show that selection, model discovery, startup, title,
-  restore and other automatic activity send zero inference requests. An eligible saved
-  row may preselect the ordinary model without authorizing a send. Then prove successive
-  authorized text turns with exact attribution and independently checked request bodies.
+  and Phase 1 replacement. Independently measure the fake-pair stock picker, submission and
+  first request on pinned Full and Mini. Test separate discovery and prepared authority,
+  forged and queued proposals, exact short text, cancellation and competing job streams.
+  Require zero inference from selection, model discovery, startup, title, restore or other
+  automatic activity. An eligible saved row may preselect a proposal. Then prove successive
+  authorized fresh conversations under one foreground command, with exact route attribution
+  and independently checked emitted bodies.
+- [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
+  at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
+  canonical exposure participants, permit and lock order, bounded claim and readback, and
+  serialization at each physical write. Keep synthetic feasibility on isolated fixture stores.
 - [ ] Keep the saved-row and second-send denials specific to fixed proofs. Test an attempt to
   select a saved row in place of the authorized fixed tuple and test a second send after the
   one-use latch. Both submit zero bytes. In either mode, require zero bytes for a different
@@ -181,6 +195,10 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   approval explicitly accepts the relevant unknown credit or overage risk. A cached observation
   of no extra charges cannot establish that state. Retire the old approval when a billing
   change is known, even if the config revision, account and credential lineage are unchanged.
+  Route-specific gates may impose narrower eligibility. The [Google live gate](spikes/i4f/google-live-route/WALKTHROUGH.md#live-gates)
+  requires independent subscription billing and usage evidence, enforceable bounds, no overage
+  and no paid fallback. For Google, even explicit unknown-risk consent cannot authorize an
+  unverified handoff or replace authoritative terminal usage. Preserve a hold on ambiguity.
 - [ ] Before first write or native handoff, atomically recheck policy and exposure and reserve
   the worst-case amount in each enforced unit in protected durable state. Count attempted
   upstream handoffs against applicable limits and persist the may-have-sent transition before
@@ -200,8 +218,8 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   credentials, test stale or missing billing evidence and out-of-band enablement of credits or
   overage. The prior no-credit approval permits zero handoffs in each case. Verify that an
   observed change retires the old approval and that unresolved billing proceeds only under
-  matching explicit unknown-risk consent. Exercise ordinary M1 dispatch without a
-  `PaidFallbackGrant`, quota refresh and the first reset-elapsed canary. Require zero
+  matching explicit unknown-risk consent where the route-specific gate permits it. Exercise ordinary
+  M1 dispatch without a `PaidFallbackGrant`, quota refresh and the first reset-elapsed canary. Require zero
   submissions under stale no-credit approval or unaccepted unknown charging and verify
   each eligible path with exact current consent and a durable reservation within bounds.
   Test missing or exhausted local limits, concurrent reservation contention,

@@ -226,6 +226,9 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_staging.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_engine.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_restart.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_builtin_pipeline.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_probe.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_inbox.py'),
         ]
         seen = []
         roots = set()
@@ -484,6 +487,29 @@ class RenovateConfigTests(unittest.TestCase):
         for unpinned in ('FROM registry.example.org/base:latest', f'FROM docker.io/library/python@{digest}',
                          'IMAGE=${OC_IMAGE:-quay.io/example/stable:latest}'):
             self.assertIsNone(pattern.search(unpinned), unpinned)
+
+
+class PrdStatusTests(unittest.TestCase):
+    """Keep reviewed frontend boundaries visible until their acceptance is measured."""
+
+    def test_mini_proof_keeps_remaining_attended_cases_open(self):
+        text = (ci.ROOT / 'docs/prds/prd_i4f.md').read_text(encoding='utf-8')
+        section = text.split('### Stock Mini model palette', 1)[1].split('## Offline Google delivery core', 1)[0]
+        self.assertIn('- [ ] Complete the remaining attended cases', section)
+        for case in ('trusted Mini', 'stock Full parity', 'separately cancelled Mini', 'previous-source'):
+            self.assertIn(case, section)
+        self.assertIn('- [x] Implement supervised Mini attach', section)
+        self.assertIn('- [x] In a disposable SELinux-enforcing guest', section)
+        self.assertIn('- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch.', text)
+        self.assertNotIn('- [ ] Resolve the stock Mini model menu shortcut', text)
+
+    def test_ordinary_composer_rejects_complete_bidi_control_set(self):
+        text = (ci.ROOT / 'docs/prds/spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md').read_text(
+            encoding='utf-8')
+        self.assertIn('full Unicode `Bidi_Control`', text)
+        for value in ('U+061C', 'U+200E', 'U+200F', 'U+202A', 'U+202E', 'U+2066', 'U+2069'):
+            self.assertIn(value, text)
+        self.assertIn('every `Bidi_Control` code point', text)
 
 
 if __name__ == '__main__':

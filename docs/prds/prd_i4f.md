@@ -69,8 +69,31 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Complete security and general review of the
   [Mini Ctrl-P Gate 1 design](spikes/i4f/mini-model-palette/WALKTHROUGH.md) at
   `82c3add87c75400499ab02a3ea6622e81bb3d938`.
-- [ ] Implement managed Mini Ctrl-P palette access and complete the attended Podman proof.
-  Verify Full parity, normal exit, cancellation, and owned-resource cleanup.
+- [ ] Complete the remaining attended cases from the
+  [Mini Gate 1 walkthrough](spikes/i4f/mini-model-palette/WALKTHROUGH.md): a trusted Mini
+  config default, stock Full parity, a separately cancelled Mini, and the previous-source
+  PTY control. The verified explicit Mini case below does not close those cases.
+  - [x] Implement supervised Mini attach with Podman's detach sequence disabled.
+    Verify offline both Mini entry points, exact Full argv, and cleanup without retry after
+    rejection or cancellation. See `codex/mini-model-palette-attach`.
+  - [x] In a disposable SELinux-enforcing guest, the public `--mini` launcher reached stock
+    OpenCode v2.3.0; lone Ctrl-P opened Commands, and Switch model showed the scoped synthetic
+    Google row. The attach used empty `--detach-keys` and exited 0. All three synthetic provider
+    peers recorded zero writes. The worker, relays, attach and supervisor retired; only the
+    verified disposable pod infra and three managed volumes remained. The guest stopped with its
+    egress filter active. Evidence SHA-256 `f04fe7105b46107b0d0fb7e0cf6ced19d637dc377f60d2c2ee0b0a0240c1cc8d`
+    (`codex/mini-model-palette-attach`). This proves the explicit Mini picker and observed normal exit, not the remaining attended cases or inference.
+
+## Synthetic stock text envelope measurement
+
+- [x] Prepare the zero-tool stock Full first-turn capture design and offline harness in
+  [the synthetic envelope spike](spikes/i4f/stock-text-envelope/WALKTHROUGH.md)
+  (`codex/stock-text-envelope-capture`). Nineteen synthetic checks passed, including regressions
+  that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
+  in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [ ] Measure the pinned stock binary in a sealed guest with independently reconciled TCP bytes,
+  process attribution and phase timestamps; review the exact observed envelope before using it
+  to implement public text admission. No real provider or subscription is part of this capture.
 
 ## Offline Google delivery core
 
@@ -162,20 +185,44 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
   preselected in each frontend. Picker-driven authorization, named subscription inference and
   worker tools retain separate gates.
-- [ ] Resolve the stock Mini model menu shortcut before final human acceptance. The default
-  Ctrl-P, Ctrl-Q detach sequence on `podman start -ai` can hold Mini's Ctrl-P menu input.
-  Choose a deliberate attach-key change or document an alternative for ordinary users. The
-  synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
+- [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch. The attended
+  proof above observed the Commands palette on lone Ctrl-P with the empty Podman detach sequence.
+  The remaining Gate 1 frontend and lifecycle cases stay open above.
 
-## Same-launch provider switching
+## Ordinary GPT and Gemini launch
+
+- [ ] Obtain Gate 1 security and general review of the
+  [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
+  One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
+  The workstation composer accepts arbitrary short text and authorizes one fresh conversation
+  on the displayed route. Each reply appears in stock OpenCode without a trial prompt or
+  recurring confirmation. Keep the workstation owner and workspace across generation replacement,
+  including a new conversation on the same route. A picker proposal has zero lifecycle effects.
+- [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
+  and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
+  default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
+  no grant, bearer or listener. Verify its retirement before the first executable generation.
+- [ ] Obtain separate Gate 1 security and general review of the
+  [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md) and resolve
+  its [deployment and feasibility gates](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+  before wiring live config, policy, lease, credential and shared exposure paths. Require the
+  deployed credential and egress audit and independent Google wire and usage evidence before
+  live admission.
+- [ ] Qualify the exact synthetic Full path in an enforcing Podman guest, then separately authorized
+  live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
+  record each placement, source revision, route attribution, isolation and verified cleanup.
+
+## Same-worker provider switching
 
 - [ ] Review the [stock Full and Mini switching spike](spikes/i4f/stock-switch/README.md).
   Both frontends refreshed an already-open picker after atomic replacement in a read-only
   directory projection. The single-file control stayed on the old config. Stock restart
   preserved the exact scratch conversation and workspace marker. Both paths forwarded earlier
   synthetic text to the next provider.
-- [ ] Keep Phase 1 route changes on launch retirement and fresh workstation confirmation.
-  A later same-launch provider change requires a fresh conversation and the
+- [ ] Keep Phase 1 route changes on trusted text submission, generation retirement and a fresh
+  generation under current standing approval. A stock picker proposal alone leaves the current
+  generation running. Fixed live proofs retain separate attended authorization.
+  A later same-worker provider change requires a fresh conversation and the
   [reviewed projection and first-send contract](spikes/i4f/stock-switch/WALKTHROUGH.md).
   Require per-launch mount custody under the shared MCS level, durable prior-turn settlement,
   independently authenticated worker and incarnation, workstation-owned empty history and a
@@ -244,8 +291,8 @@ calls, and verified container/scratch cleanup.
   model through the stock picker, and send
   `Reply with exactly: ok` in a fresh conversation. Require exact `ok`, zero tool calls,
   zero upstream requests through the other instances, zero cross-instance credential, token or
-  vault visibility, and verified teardown. Start a new launch for each route until trusted
-  same-launch switching qualifies. Add Antigravity to the same matrix as its sandbox route
+  vault visibility, and verified teardown. Start a new launch for each fixed proof route. Ordinary multi-route
+  launches use independently authorized fresh generations once the applicable route gate qualifies. Add Antigravity to the same matrix as its sandbox route
   qualifies. Exercise overlap in an inference-free fixture with the same model across provider
   kinds and across two instances of one kind. Include live overlap cases when the connected
   subscriptions actually offer a common model.
