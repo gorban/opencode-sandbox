@@ -26,13 +26,16 @@ from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_providers.catalog import LaunchRefusedError, ResolvedLaunchPlan, revalidate_interactive_launch
 from oc_providers.contracts import (
+    ActiveBinding,
     ExposureHoldSummary,
     InstancePreflight,
+    ProviderIntegrityError,
     ProviderInstanceSpec,
     ReadinessState,
     RelayMountPaths,
     SlotHandle,
 )
+from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
 
 
 def _test_slot_handle(
@@ -422,6 +425,130 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(observed.wait(3))
             self.assertEqual(replies, [b"ADMITTED\n", b"CREATED\n", b""])
             self.assertEqual(stages, ["guard held", "created", "guard released", "attached"])
+
+    def test_prepared_owner_opens_only_the_approved_named_text_route(self):
+        self._assert_prepared_route_config_binding("8" * 64)
+
+    def test_prepared_digest_mismatch_stops_before_broker_effects(self):
+        self._assert_prepared_route_config_binding("a" * 64, expect_refused=True)
+
+    def _assert_prepared_route_config_binding(self, grant_digest, *, expect_refused=False):
+        active = ProviderInstanceSpec("google", "personal", True, "subscription")
+        sibling = ProviderInstanceSpec("google", "work", True, "subscription")
+        plan = ResolvedLaunchPlan(
+            tuple(InstancePreflight(row, ReadinessState.READY, ("shared", "other"), route_policy="synthetic")
+                  for row in (active, sibling)),
+            (), {}, active.scoped_id, "shared", "mini", "cli",
+        )
+        grants = []
+        opened = []
+        replies = []
+        adapter = Mock(requires_prepared_grant=True)
+
+        def prepare_route(_plan, _digest, _spec, cancelled):
+            binding = PreparedRouteBinding(
+                ActiveBinding("google", "lineage", "generation", "personal", "epoch"),
+                "subscription", "shared", "synthetic", "worker", "turn", grant_digest, "9" * 64, None,
+            )
+            grant = PreparedRouteGrant(
+                binding, fence=threading.Lock(), pending_stop=cancelled,
+                current_binding=lambda: binding, deadline=time.monotonic() + 10,
+            )
+            grants.append((grant, binding))
+            return grant
+
+        def provider_config_entry(item, *, port, worker_token, display_label):
+            return {
+                "name": f"Google Subscription ({display_label})",
+                "package": "@opencode/ai/providers/openai-compatible/chat",
+                "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token},
+                "models": {
+                    slug: {"name": slug, "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                           "limit": {"context": 32, "output": 12}}
+                    for slug in item.models
+                },
+            }
+
+        @contextmanager
+        def open_slot(item, *, slot_index, slot_root, port, worker_token, prepared_grant, **_kwargs):
+            grant, binding = grants[0]
+            grant.require_prepared(prepared_grant, binding)
+            opened.append((item.spec, item.models, worker_token))
+            for subdir in ("provider", "proof"):
+                (slot_root / subdir).mkdir()
+            handle = _test_slot_handle(
+                slot_root, slot_index=slot_index, scoped_id=item.spec.scoped_id,
+                provider_label=item.spec.qualified_name, port=port,
+            )
+            yield handle
+
+        def start_worker(_spec, worker_plan, cfg, _coordinator, proof_options):
+            self.assertIsNone(proof_options)
+            self.assertEqual(tuple(item.spec for item in worker_plan.admitted), (active,))
+            self.assertEqual(worker_plan.ui_mode, "mini")
+            config = json.loads(cfg.read_bytes())
+            self.assertEqual(tuple(config["providers"]), (active.scoped_id,))
+            route = config["providers"][active.scoped_id]
+            self.assertEqual(route["settings"]["apiKey"], opened[0][2])
+            self.assertEqual(tuple(route["models"]), ("shared",))
+            self.assertFalse(route["models"]["shared"]["capabilities"]["tools"])
+            self.assertNotIn("mcp", config)
+            self.assertNotIn(grants[0][0].reference.value, cfg.read_text())
+            return "e" * 64
+
+        def attach(_agent, coordinator, stopped, _root, cleanup, cutover):
+            self.assertIsNone(cutover)
+            broker._release_session_creation_guard(coordinator, stopped, cleanup)
+            return 0
+
+        adapter.provider_config_entry = provider_config_entry
+        adapter.open_slot = open_slot
+        placement = {
+            "spec": {**valid_spec(self.sandbox), "provider_filter": ""},
+            "pod_id": POD_ID, "lifecycle_pid": 1234,
+        }
+        with make_channel() as (channel, send, receive):
+            def owner():
+                if select.select([receive], [], [], 2)[0]:
+                    replies.append(os.read(receive, 64))
+                    send_frame(send, placement)
+                if select.select([receive], [], [], 2)[0]:
+                    replies.append(os.read(receive, 64))
+
+            send_frame(send, {**self.intent, "provider_filter": ""})
+            owner_thread = threading.Thread(target=owner, daemon=True)
+            owner_thread.start()
+            with (
+                patch.object(broker, "_qualify_session", return_value=0),
+                patch.object(admission, "load_provider_config_with_digest", return_value=(None, "8" * 64)),
+                patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({"google": adapter}, self.state)),
+                patch.object(admission, "plan_interactive_launch", return_value=plan),
+                patch.object(admission, "revalidate_interactive_launch"),
+                patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
+                patch.object(admission, "_report_prepared_workspace"),
+                patch.object(broker, "SHARED_TMP", self.state),
+                patch.object(broker, "_verify_pod_with_containers", return_value=(POD_ID, [])) as verify_pod,
+                patch.object(broker, "_ensure_containers_idle"),
+                patch.object(broker, "_start_and_verify_slot_relay", return_value="d" * 64) as relay,
+                patch.object(broker, "_start_session_agent", side_effect=start_worker) as worker,
+                patch.object(broker, "_attach_session_worker", side_effect=attach),
+                patch.object(broker._SessionSlotCoordinator, "remove_created_container"),
+            ):
+                result = admission.run_admission_session(channel, self.terminal, prepare_route=prepare_route)
+            owner_thread.join(timeout=3)
+        if expect_refused:
+            self.assertEqual((result, replies, opened), (1, [b"ADMITTED\n"], []))
+            verify_pod.assert_not_called()
+            relay.assert_not_called()
+            worker.assert_not_called()
+        else:
+            self.assertEqual((result, replies), (0, [b"ADMITTED\n", b"CREATED\n"]))
+            self.assertEqual([(item, models) for item, models, _ in opened], [(active, ("shared",))])
+            relay.assert_called_once()
+        grant, binding = grants[0]
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            grant.require_prepared(grant.reference, binding)
+        self.assertEqual(list(self.state.glob("oc-chat-*")), [])
 
     def test_hold_drift_closes_guarded_launch_at_each_lease_and_before_ack(self):
         providers = [ProviderInstanceSpec("openai", label, True, "subscription") for label in ("personal", "work")]
