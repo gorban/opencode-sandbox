@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST_PODMAN = "/usr/bin/podman"
+PODMAN_RESOLVER = "_trusted_podman"
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('oc_update', ROOT/'oc-opencode-update.py')
 update = importlib.util.module_from_spec(spec); spec.loader.exec_module(update)
@@ -253,7 +254,7 @@ class LaunchRecoveryTests(unittest.TestCase):
         self.run_recovery("bind", self.pod_id)
         with (
             patch.dict(os.environ, {"PATH": "/sandbox"}),
-            patch.object(self.recovery, "_trusted_podman", return_value=HOST_PODMAN, create=True),
+            patch.object(self.recovery, PODMAN_RESOLVER, return_value=HOST_PODMAN, create=True),
             patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
             patch("sys.stdout", new_callable=io.StringIO),
         ):
@@ -261,6 +262,25 @@ class LaunchRecoveryTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][3:5], [HOST_PODMAN, "--remote=false"])
         self.assertEqual(run.call_args.kwargs["env"]["PATH"], "/usr/bin:/bin")
         self.assertTrue(self.receipt.exists())
+
+    def test_cleanup_probe_rejects_additional_arguments(self):
+        with (
+            patch.object(self.recovery, PODMAN_RESOLVER, return_value=HOST_PODMAN),
+            patch.object(self.recovery.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(ValueError, "invalid cleanup probe"):
+                self.recovery.main(["probe", "pod", "inspect", "--latest"])
+            run.assert_not_called()
+
+    def test_cleanup_probe_builds_the_exact_full_id_selector(self):
+        with (
+            patch.object(self.recovery, PODMAN_RESOLVER, return_value=HOST_PODMAN),
+            patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+        ):
+            self.assertEqual(self.recovery.main(["probe", "sidecar-list", self.pod_id]), 0)
+        self.assertEqual(run.call_args.args[0][4:], [
+            "--remote=false", "ps", "-a", "--no-trunc", "--format", "json", "--filter", f"id=^{self.pod_id}$",
+        ])
 
     def test_untrusted_podman_metadata_blocks_cleanup(self):
         self.run_recovery("intent")
@@ -304,7 +324,7 @@ class LaunchRecoveryTests(unittest.TestCase):
             run.assert_not_called()
         self.run_recovery("bind", self.pod_id)
         with (
-            patch.object(self.recovery, "_trusted_podman", return_value=HOST_PODMAN),
+            patch.object(self.recovery, PODMAN_RESOLVER, return_value=HOST_PODMAN),
             patch.object(self.recovery.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run,
         ):
             with patch("sys.stdout", new_callable=io.StringIO) as output:

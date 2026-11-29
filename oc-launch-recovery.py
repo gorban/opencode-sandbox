@@ -16,7 +16,17 @@ FULL_ID = re.compile(r"[0-9a-f]{64}", re.ASCII)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 RECEIPT_SUFFIX = ".launch-rollback"
 PODMAN = "/usr/bin/podman"
-READ_OPERATIONS = {("pod", "inspect"), ("container", "inspect"), ("ps", "-a")}
+FORMAT = "--format"
+SIDECAR_IDENTITY = (
+    '{{.Id}} {{.Pod}} {{.Name}} {{index .Config.Labels "oc.sandbox"}} '
+    '{{index .Config.Labels "oc.instance"}} {{index .Config.Labels "oc.launch"}} '
+    '{{index .Config.Labels "oc.role"}}'
+)
+READ_OPERATIONS = {
+    "pod": ("pod", "inspect", FORMAT, "{{json .}}", "--"),
+    "sidecar": ("container", "inspect", FORMAT, SIDECAR_IDENTITY, "--"),
+    "sidecar-list": ("ps", "-a", "--no-trunc", FORMAT, "json", "--filter"),
+}
 
 
 def _directory_identity(fd, parent, component):
@@ -142,6 +152,17 @@ def _host_podman(args, stdout):
     )
 
 
+def _read_probe(operation, value):
+    selector = READ_OPERATIONS.get(operation)
+    identity = FULL_ID.fullmatch(value)
+    if selector is None or identity is None:
+        raise ValueError("invalid cleanup probe")
+    target = identity.group()
+    if operation == "sidecar-list":
+        target = f"id=^{target}$"
+    return _host_podman([*selector, target], None).returncode
+
+
 def _podman_result(command, target, token):
     if not FULL_ID.fullmatch(target):
         raise ValueError("invalid cleanup identity")
@@ -183,10 +204,9 @@ def _apply_bound_action(directory, name, intent, token, mode, args):
 
 def main(args):
     if args[:1] == ["probe"]:
-        probe = args[1:]
-        if tuple(probe[:2]) not in READ_OPERATIONS:
+        if len(args) != 3:
             raise ValueError("invalid cleanup probe")
-        return _host_podman(probe, None).returncode
+        return _read_probe(args[1], args[2])
     mode, directory_path, instance, *values = args
     if mode == "check" and not values and (instance == "*" or INSTANCE.fullmatch(instance)):
         with receipt_directory(directory_path) as directory:

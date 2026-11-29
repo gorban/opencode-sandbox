@@ -1311,14 +1311,14 @@ cleanup_host_command() {
   fi
 }
 
-cleanup_pm() { cleanup_host_command probe "$@"; }
+cleanup_probe() { cleanup_host_command probe "$@"; }
 cleanup_host_result() {
   cleanup_host_command run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@"
 }
 
 fresh_pod_sidecars() {
   local row
-  row=$(cleanup_pm pod inspect --format '{{json .}}' -- "$prepared_pod_id") || return 1
+  row=$(cleanup_probe pod "$prepared_pod_id") || return 1
   /usr/bin/python3 -I -c '
 import json, re, sys
 
@@ -1360,16 +1360,14 @@ rollback_fresh_managed_pod() {
   members=$(fresh_pod_sidecars) || return 1
   while read -r cid name role; do
     [[ -n $cid ]] || continue
-    metadata=$(cleanup_pm container inspect --format \
-      '{{.Id}} {{.Pod}} {{.Name}} {{index .Config.Labels "oc.sandbox"}} {{index .Config.Labels "oc.instance"}} {{index .Config.Labels "oc.launch"}} {{index .Config.Labels "oc.role"}}' \
-      -- "$cid") || return 1
+    metadata=$(cleanup_probe sidecar "$cid") || return 1
     [[ $metadata == "$cid $prepared_pod_id $name 1 $ILABEL $LAUNCH_TOKEN $role" ]] || return 1
   done <<<"$members"
   while read -r cid name role; do
     [[ -n $cid ]] || continue
     verify_launch_guards || return 1
     result=$(cleanup_host_result sidecar "$cid") && [[ $result == 'COMPLETE 0' ]] || return 1
-    remaining=$(cleanup_pm ps -a --no-trunc --filter "id=^${cid}$" --format json) || return 1
+    remaining=$(cleanup_probe sidecar-list "$cid") || return 1
     [[ $remaining == '[]' ]] || return 1
   done <<<"$members"
   members=$(fresh_pod_sidecars) && [[ -z $members ]] || return 1
