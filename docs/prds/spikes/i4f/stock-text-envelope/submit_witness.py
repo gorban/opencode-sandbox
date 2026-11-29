@@ -5,6 +5,8 @@ domain independently of the write event. It also supplies conservative realtime
 bounds and clock continuity proofs for the bound clock domain. The shapes
 here are in-memory test inputs. A reviewed controller must establish their
 provenance and the export marker's shutdown proof before any live use.
+The independent reconciler binds each connect and SYN to the same socket
+and checks their causal order; this witness checks their prompt phase.
 """
 
 from dataclasses import dataclass
@@ -144,17 +146,7 @@ class SubmitBarrier:
         self._flows[flow.token] = flow
         return () if self._submit is None else (flow,)
 
-    def commit(self, event: SubmitWrite, receipt: ClockSample, *, clock_continuous: bool) -> tuple[FlowObservation, ...]:
-        """Check held flows and return those with complete evidence before receipt.
-
-        Receipt is the observer's clock sample on delivery of the write event.
-        Pending connect and first SYN intervals must both end before its earliest
-        possible time. The clock proof covers the entire window from the arm
-        sample's earliest bound through the receipt sample's latest bound.
-        """
-        self._check_open()
-        if self._armed is None or self._submit is not None:
-            self._refuse("unexpected submit write event")
+    def _check_submit_write(self, event: SubmitWrite) -> None:
         if type(event) is not SubmitWrite:
             self._refuse("missing or malformed submit write event")
         if (type(event.scope) is not ClockScope or event.scope != self._scope
@@ -166,6 +158,19 @@ class SubmitBarrier:
             self._refuse("submit write did not return one byte")
         if type(event.before) is not ClockSample or type(event.after) is not ClockSample:
             self._refuse("missing or malformed write clock sample")
+
+    def commit(self, event: SubmitWrite, receipt: ClockSample, *, clock_continuous: bool) -> tuple[FlowObservation, ...]:
+        """Check held flows and return those with complete evidence before receipt.
+
+        Receipt is the observer's clock sample on delivery of the write event.
+        Pending connect and first SYN intervals must both end before its earliest
+        possible time. The clock proof covers the entire window from the arm
+        sample's earliest bound through the receipt sample's latest bound.
+        """
+        self._check_open()
+        if self._armed is None or self._submit is not None:
+            self._refuse("unexpected submit write event")
+        self._check_submit_write(event)
         if type(receipt) is not ClockSample:
             self._refuse("missing or malformed receipt clock sample")
         if (clock_continuous is not True or not self._armed.precedes(event.before)

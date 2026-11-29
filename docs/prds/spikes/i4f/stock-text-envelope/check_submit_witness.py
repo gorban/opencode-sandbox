@@ -1,6 +1,7 @@
 """Exercise the submit barrier with fixed clock samples and flow tokens."""
 
 from dataclasses import replace
+from functools import partial
 import unittest
 from uuid import UUID
 
@@ -21,6 +22,7 @@ SCOPE = ClockScope(UUID(int=1), UUID(int=2), "fixture-clock")
 TERMINAL = "fixture-terminal"
 SUBMIT_BYTE = b"s"
 REALTIME_ORIGIN = 1_800_000_000_000_000_000
+STARTUP_TRAFFIC = "startup traffic"
 
 
 def sample(offset):
@@ -59,7 +61,7 @@ class SubmitWitnessTests(unittest.TestCase):
             valid_retry()
 
     def test_startup_flow_is_refused_before_arm(self):
-        with self.assertRaisesRegex(WitnessError, "startup traffic"):
+        with self.assertRaisesRegex(WitnessError, STARTUP_TRAFFIC):
             self.barrier.observe(FIRST)
 
     def test_delayed_write_keeps_earlier_pending_syn_in_startup(self):
@@ -69,7 +71,7 @@ class SubmitWitnessTests(unittest.TestCase):
         self.assertEqual(self.barrier.observe(early), ())
         with self.assertRaisesRegex(WitnessError, "startup traffic before the submit write"):
             self.commit()
-        with self.assertRaisesRegex(WitnessError, "startup traffic"):
+        with self.assertRaisesRegex(WitnessError, STARTUP_TRAFFIC):
             self.finish()
 
     def test_delayed_delivery_retains_fast_flow_until_write_is_committed(self):
@@ -109,8 +111,9 @@ class SubmitWitnessTests(unittest.TestCase):
     def test_delayed_observation_does_not_rescue_early_first_syn(self):
         self.arm()
         self.assertEqual(self.commit(), ())
-        with self.assertRaisesRegex(WitnessError, "startup traffic"):
-            self.barrier.observe(replace(FIRST, first_syn=interval(180, 182)))
+        early = replace(FIRST, first_syn=interval(180, 182))
+        with self.assertRaisesRegex(WitnessError, STARTUP_TRAFFIC):
+            self.barrier.observe(early)
 
     def test_overflow_is_sticky_even_if_later_write_is_valid(self):
         self.arm()
@@ -133,8 +136,9 @@ class SubmitWitnessTests(unittest.TestCase):
             self.assertEqual(self.barrier.observe(flow), ())
         with self.assertRaisesRegex(WitnessError, "missing submit write event"):
             self.finish()
+        later_receipt = sample(950)
         with self.assertRaisesRegex(WitnessError, "missing submit write event"):
-            self.commit(receipt=sample(950))
+            self.commit(receipt=later_receipt)
 
     def test_missing_flow_cannot_qualify(self):
         self.arm()
@@ -150,11 +154,11 @@ class SubmitWitnessTests(unittest.TestCase):
                                    lambda: self.barrier.observe(FIRST))
 
     def test_malformed_arm_sample_invalidates_replay(self):
-        for sample in (None, {}):
-            with self.subTest(sample=sample):
+        for invalid_sample in (None, {}):
+            with self.subTest(sample=invalid_sample):
                 self.setUp()
                 self.assert_sticky_refusal("missing or malformed arm clock sample",
-                                           lambda: self.barrier.arm(sample), self.arm)
+                                           partial(self.barrier.arm, invalid_sample), self.arm)
 
     def test_malformed_flow_observation_invalidates_replay(self):
         for flow in (None, {}):
@@ -162,7 +166,7 @@ class SubmitWitnessTests(unittest.TestCase):
                 self.setUp()
                 self.arm()
                 self.assert_sticky_refusal("missing or malformed flow observation",
-                                           lambda: self.barrier.observe(flow), lambda: self.barrier.observe(FIRST))
+                                           partial(self.barrier.observe, flow), lambda: self.barrier.observe(FIRST))
 
     def test_malformed_write_event_or_clock_samples_invalidate_replay(self):
         cases = (
@@ -177,7 +181,7 @@ class SubmitWitnessTests(unittest.TestCase):
             with self.subTest(event=event, receipt=receipt):
                 self.setUp()
                 self.arm()
-                self.assert_sticky_refusal(reason, lambda: self.commit(event, receipt), self.commit)
+                self.assert_sticky_refusal(reason, partial(self.commit, event, receipt), self.commit)
 
     def test_malformed_export_sample_invalidates_replay(self):
         for export in (None, {}):
@@ -188,7 +192,7 @@ class SubmitWitnessTests(unittest.TestCase):
                 self.barrier.observe(FIRST)
                 self.barrier.observe(SECOND)
                 self.assert_sticky_refusal("missing or malformed export clock sample",
-                                           lambda: self.finish(export), self.finish)
+                                           partial(self.finish, export), self.finish)
 
     def test_wrong_generation_terminal_and_clock_bindings(self):
         scopes = (replace(SCOPE, generation=UUID(int=3)), replace(SCOPE, boot_id=UUID(int=3)),
@@ -231,8 +235,9 @@ class SubmitWitnessTests(unittest.TestCase):
         self.assertEqual(self.commit(receipt=sample(limit)), ())
         self.setUp()
         self.arm()
+        late = sample(limit + 1)
         with self.assertRaisesRegex(WitnessError, "missed its delivery deadline"):
-            self.commit(receipt=sample(limit + 1))
+            self.commit(receipt=late)
 
     def test_write_cannot_precede_arm_overlap_a_clock_bracket_or_follow_receipt(self):
         bad_events = (replace(WRITE, before=sample(99)), replace(WRITE, before=sample(449)),
