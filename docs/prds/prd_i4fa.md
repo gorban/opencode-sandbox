@@ -120,6 +120,9 @@ configuration and policy. One provider can reach this milestone while the others
   automatic activity. An eligible saved row may preselect a proposal. Then prove successive
   authorized fresh conversations under one foreground command, with exact route attribution
   and independently checked emitted bodies.
+  - [*] **Codex · fake-pair stock measurement** — review the
+    [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
+    before writing the probe. Keep public wiring, live provider qualification, and Human review open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
