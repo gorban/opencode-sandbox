@@ -1219,6 +1219,7 @@ def _ordinary_discovery_rows(
 ) -> tuple[tuple[DiscoveryRow, ...], tuple[DiscoveryExclusion, ...]]:
     eligible = {}
     exclusions = []
+    label_counts: Counter[str] = Counter()
     for key, spec in sorted(instances.items()):
         observed, rule = observations[key], rules.get(key)
         reason = _discovery_exclusion(spec, observed, rule)
@@ -1233,12 +1234,19 @@ def _ordinary_discovery_rows(
                 models = tuple(model for model in rule.models if model in observed.inventory)
                 if models:
                     eligible[key] = (observed.billing, models)
+                    label_counts[spec.label] += 1
                 else:
                     reason = DiscoveryExclusionReason.INVENTORY_EMPTY
         if reason is not None:
             exclusions.append(DiscoveryExclusion(*key, reason))
 
-    label_counts = Counter(label for _, label in eligible)
+    return _render_discovery_rows(eligible, label_counts), tuple(exclusions)
+
+
+def _render_discovery_rows(
+    eligible: dict[tuple[ProviderId, str], tuple[Billing, tuple[str, ...]]],
+    label_counts: Counter[str],
+) -> tuple[DiscoveryRow, ...]:
     rows = []
     for (kind, label), (billing, models) in eligible.items():
         instance_label = f"{kind}/{label}" if label_counts[label] > 1 else label
@@ -1248,7 +1256,7 @@ def _ordinary_discovery_rows(
                 f"{model} - {instance_label}", _billing_display(billing.credit), _billing_display(billing.overage),
             ))
     rows.sort(key=lambda row: (row.target.model.casefold(), row.target.model, row.display_label, row.scoped_provider_id))
-    return tuple(rows), tuple(exclusions)
+    return tuple(rows)
 
 
 def _discovery_suggestion(
