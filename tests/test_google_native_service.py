@@ -55,17 +55,22 @@ class NativeServiceTest(unittest.TestCase):
         service = NativeService(self.unit, Mock(), self.description)
         exit_request = SystemExit(23)
         receipt = Mock(returncode=0, stdout=b"ActiveState=inactive\nControlGroup=\n")
+        after_stop = Mock(side_effect=exit_request)
         frames = []
-        with patch("oc_google.native_service.signal.pidfd_send_signal"), \
-                patch("oc_google.native_service.host", return_value=receipt), \
-                self.assertRaises(SystemExit) as caught:
+
+        def stop_and_record_traceback():
             try:
-                _stop(service, self.identity, 9, after_stop=Mock(side_effect=exit_request))
+                _stop(service, self.identity, 9, after_stop=after_stop)
             finally:
                 # assertRaises clears the traceback when the exception leaves its scope.
                 error = sys.exception()
                 if error is not None:
-                    frames = traceback.extract_tb(error.__traceback__)
+                    frames.extend(traceback.extract_tb(error.__traceback__))
+
+        with patch("oc_google.native_service.signal.pidfd_send_signal"), \
+                patch("oc_google.native_service.host", return_value=receipt):
+            with self.assertRaises(SystemExit) as caught:
+                stop_and_record_traceback()
         self.assertIs(caught.exception, exit_request)
         self.assertEqual(caught.exception.code, 23)
         self.assertEqual(sum(frame.name == "_stop" for frame in frames), 1)
