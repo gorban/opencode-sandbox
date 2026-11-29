@@ -121,6 +121,23 @@ routing, exposure or revocation goes through both reviews before use by another 
   Choose a deliberate attach-key change or document an alternative for ordinary users. The
   synthetic fixture follows Ctrl-P with Ctrl-A to verify the picker. [Podman start](https://docs.podman.io/en/stable/markdown/podman-start.1.html).
 
+## Same-launch provider switching
+
+- [ ] Review the [stock Full and Mini switching spike](spikes/i4f/stock-switch/README.md).
+  Both frontends refreshed an already-open picker after atomic replacement in a read-only
+  directory projection. The single-file control stayed on the old config. Stock restart
+  preserved the exact scratch conversation and workspace marker. Both paths forwarded earlier
+  synthetic text to the next provider.
+- [ ] Keep Phase 1 route changes on launch retirement and fresh workstation confirmation.
+  A later same-launch provider change requires a fresh conversation and the
+  [reviewed projection and first-send contract](spikes/i4f/stock-switch/WALKTHROUGH.md).
+  Require per-launch mount custody under the shared MCS level, durable prior-turn settlement,
+  independently authenticated worker and incarnation, workstation-owned empty history and a
+  canonical first wire payload bound to the target and epoch before upstream send. Qualify this
+  under the managed Full and Mini launch with zero-send controls on copied locators. Keep
+  same-conversation A → B → A closed until a separate target-specific history exposure
+  policy and broker enforcement clear review.
+
 ## Opt-in live e2e pytest milestones
 
 Keep temporary canary and smoke harnesses out of the public `oc-sandbox` CLI. Automate each
