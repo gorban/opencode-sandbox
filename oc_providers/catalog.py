@@ -31,7 +31,10 @@ from .contracts import (
 
 _CANCELLED = "Cancelled."
 _ERR_INVALID_ENTRY = "invalid_provider_entry"
+_KEY_SCHEMA = "$schema"
 _OPENCODE_SCHEMA = "https://opencode.ai/config.json"
+_PKG_OPENAI_RESPONSES = "@opencode/ai/providers/openai-compatible/responses"
+_PKG_OPENAI_CHAT = "@opencode/ai/providers/openai-compatible/chat"
 _INCLUDE_SLUG_RE = re.compile(r"[a-z0-9._-]{1,64}\Z", re.ASCII)
 _MODALITIES = frozenset({"text", "image"})
 _SETTINGS_ALLOWED_KEYS = frozenset({"baseURL", "apiKey", "store", "include"})
@@ -39,23 +42,17 @@ _ENTRY_KEYS = frozenset({"name", "package", "settings", "models"})
 _MODEL_DEF_KEYS = frozenset({"name", "capabilities", "limit"})
 _CAPABILITY_KEYS = frozenset({"tools", "input", "output"})
 _LIMIT_KEYS = frozenset({"context", "output"})
-_NORMAL_TOP_KEYS = frozenset({"$schema", "model", "update", "mcp", "providers", "policies"})
+_NORMAL_TOP_KEYS = frozenset({_KEY_SCHEMA, "model", "update", "mcp", "providers", "policies"})
 _HARDENED_TOP_KEYS = frozenset(
-    {"$schema", "model", "update", "providers", "policies", "snapshots", "permissions", "plugins"}
+    {_KEY_SCHEMA, "model", "update", "providers", "policies", "snapshots", "permissions", "plugins"}
 )
 _HARDENED_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "deny"}]
 _HARDENED_PLUGINS = ["-opencode.tool.*"]
 
 APPROVED_OPENCODE_PACKAGES_BY_KIND: dict[str, frozenset[str]] = {
-    "openai": frozenset({"@opencode/ai/providers/openai-compatible/responses"}),
-    "google": frozenset({
-        "@opencode/ai/providers/openai-compatible/responses",
-        "@opencode/ai/providers/openai-compatible/chat",
-    }),
-    "claude": frozenset({
-        "@opencode/ai/providers/openai-compatible/responses",
-        "@opencode/ai/providers/openai-compatible/chat",
-    }),
+    "openai": frozenset({_PKG_OPENAI_RESPONSES}),
+    "google": frozenset({_PKG_OPENAI_RESPONSES, _PKG_OPENAI_CHAT}),
+    "claude": frozenset({_PKG_OPENAI_RESPONSES, _PKG_OPENAI_CHAT}),
 }
 
 PROVIDER_DISPLAY_PREFIX: dict[tuple[str, str], str] = {
@@ -238,7 +235,8 @@ def _resolve_narrowed_spec(
 
 def _valid_models_tuple(models: object) -> bool:
     return (
-        type(models) is tuple
+        isinstance(models, tuple)
+        and type(models) is tuple
         and bool(models)
         and all(is_valid_model_slug(slug) for slug in models)
         and len(set(models)) == len(models)
@@ -553,7 +551,8 @@ def plan_interactive_launch(
 
 def _validate_modalities(values: object) -> None:
     if (
-        type(values) is not list
+        not isinstance(values, list)
+        or type(values) is not list
         or not values
         or len(values) > len(_MODALITIES)
         or any(type(v) is not str or v not in _MODALITIES for v in values)
@@ -620,7 +619,7 @@ def _validate_provider_entry(
     assigned_token: str,
     proof_hardened: bool,
 ) -> None:
-    if type(entry) is not dict or set(entry) != _ENTRY_KEYS:
+    if not isinstance(entry, dict) or type(entry) is not dict or set(entry) != _ENTRY_KEYS:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected provider entry schema for '{item.spec.scoped_id}'.")
     expected_name = expected_provider_display_name(item, display_label)
     if type(entry["name"]) is not str or entry["name"] != expected_name:
@@ -630,7 +629,7 @@ def _validate_provider_entry(
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unapproved provider package for '{item.spec.scoped_id}'.")
     _validate_provider_settings(entry["settings"], assigned_port=assigned_port, assigned_token=assigned_token)
     models = entry["models"]
-    if type(models) is not dict or set(models) != set(item.models):
+    if not isinstance(models, dict) or type(models) is not dict or set(models) != set(item.models):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Provider model map mismatch for '{item.spec.scoped_id}'.")
     for slug, defn in models.items():
         _validate_model_definition(slug, defn, proof_hardened=proof_hardened)
@@ -656,28 +655,27 @@ def validate_opencode_config(
     expected_model: str | None = None,
 ) -> None:
     """Validate the full worker opencode.json payload before and after proof hardening."""
-    if type(config_payload) is not dict:
+    if not isinstance(config_payload, dict) or type(config_payload) is not dict:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config payload must be a dict.")
     expected_keys = _HARDENED_TOP_KEYS if proof_hardened else _NORMAL_TOP_KEYS
     if set(config_payload) != expected_keys:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config top-level keys do not match contract.")
-    if config_payload["$schema"] != _OPENCODE_SCHEMA or config_payload["update"] != "disable":
+    if config_payload[_KEY_SCHEMA] != _OPENCODE_SCHEMA or config_payload["update"] != "disable":
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config schema or update policy mismatch.")
     target_model = expected_model or f"{plan.initial_provider_id}/{plan.initial_model}"
     if config_payload["model"] != target_model:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config initial model mismatch.")
     if config_payload["policies"] != _expected_policies(plan):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config policy list mismatch.")
-    if proof_hardened:
-        if (
-            config_payload["snapshots"] is not False
-            or config_payload["permissions"] != _HARDENED_PERMISSIONS
-            or config_payload["plugins"] != _HARDENED_PLUGINS
-        ):
-            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Hardened OpenCode proof config failed invariants.")
+    if proof_hardened and (
+        config_payload["snapshots"] is not False
+        or config_payload["permissions"] != _HARDENED_PERMISSIONS
+        or config_payload["plugins"] != _HARDENED_PLUGINS
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Hardened OpenCode proof config failed invariants.")
     providers = config_payload["providers"]
     expected_ids = {item.spec.scoped_id for item in plan.admitted}
-    if type(providers) is not dict or set(providers) != expected_ids:
+    if not isinstance(providers, dict) or type(providers) is not dict or set(providers) != expected_ids:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config provider keys do not match admitted plan.")
     display_labels = compute_display_labels(plan.admitted)
     for item in plan.admitted:
@@ -739,7 +737,7 @@ def revalidate_interactive_launch(
             if compare_handles is not None else approved.handle == current.handle
         )
         if (
-            not adapter.is_qualified(spec.auth_mode, "sandbox")
+            adapter.is_qualified(spec.auth_mode, "sandbox") is not True
             or current.spec != spec
             or current.readiness is not ReadinessState.READY
             or current.models != approved.models
@@ -791,7 +789,7 @@ def build_multi_provider_opencode_config(
         providers_block[scoped_id] = entry
 
     payload = {
-        "$schema": _OPENCODE_SCHEMA,
+        _KEY_SCHEMA: _OPENCODE_SCHEMA,
         "model": f"{plan.initial_provider_id}/{plan.initial_model}",
         "update": "disable",
         "mcp": {

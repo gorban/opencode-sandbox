@@ -1320,22 +1320,18 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         )
         gate = type("_G", (), {"approval": approval})()
 
+        unqual_adapters = {"google": UnqualifiedProviderAdapter("google")}
         with self.assertRaises(LaunchRefusedError) as ctx_unqual:
-            _validate_preconfirmed_plan(
-                plan, gate, cfg, "d" * 64,
-                active_adapters={"google": UnqualifiedProviderAdapter("google")},
-            )
+            _validate_preconfirmed_plan(plan, gate, cfg, "d" * 64, active_adapters=unqual_adapters)
         self.assertEqual(ctx_unqual.exception.code, "provider_unqualified")
 
         class _TruthyNonBool:
             def is_qualified(self, _mode: str, _place: str):
                 return 1
 
+        int_adapters = {"google": _TruthyNonBool()}
         with self.assertRaises(LaunchRefusedError) as ctx_int:
-            _validate_preconfirmed_plan(
-                plan, gate, cfg, "d" * 64,
-                active_adapters={"google": _TruthyNonBool()},
-            )
+            _validate_preconfirmed_plan(plan, gate, cfg, "d" * 64, active_adapters=int_adapters)
         self.assertEqual(ctx_int.exception.code, "provider_unqualified")
 
     def test_opaque_slot_handle_requires_all_10_hooks_and_exact_types(self):
@@ -1841,8 +1837,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         h0_dup, st0_dup, root0_dup = self._make_opaque_slot(slot_index=0)
         coord = _SessionSlotCoordinator(threading.Event())
         coord.register_slot(self._make_cm(st0), h0, root0)
+        dup_cm = self._make_cm(st0_dup)
         with self.assertRaises(ProviderIntegrityError) as dup_ctx:
-            coord.register_slot(self._make_cm(st0_dup), h0_dup, root0_dup)
+            coord.register_slot(dup_cm, h0_dup, root0_dup)
         self.assertEqual(dup_ctx.exception.code, "duplicate_slot_registration")
         self.assertIs(coord._slots[0].handle, h0)
         self.assertIsNone(coord.teardown_all(None))
@@ -2135,8 +2132,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         self.assertEqual(ctx_rel.exception.code, "incomplete_slot_handle")
 
         coord = _SessionSlotCoordinator(threading.Event())
+        reg_cm = self._make_cm({"cm_exits": 0})
         with self.assertRaises(ProviderIntegrityError) as ctx_reg:
-            coord.register_slot(self._make_cm({"cm_exits": 0}), spoof_handle, slot_root, allow_legacy=False)
+            coord.register_slot(reg_cm, spoof_handle, slot_root, allow_legacy=False)
         self.assertEqual(ctx_reg.exception.code, "incomplete_slot_handle")
 
     def test_receipt_requires_broker_observation_rejects_function_call_and_splits_claim_accept_revoke(self):
@@ -3446,9 +3444,11 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 patch.object(cs_mod.os, "link", side_effect=sa_track_link),
                 patch.object(cs_mod.os, "fsync", side_effect=sa_fail_fsync),
             ):
+                sa_cm = conn.session_lease(pref.handle.binding, sa_job)
+                sa_cm.__enter__()
+                sa_job.revoke()
                 with self.assertRaises(ConnError):
-                    with conn.session_lease(pref.handle.binding, sa_job):
-                        sa_job.revoke()
+                    sa_cm.__exit__(None, None, None)
                 self.assertTrue(sa_linked[0])
                 fresh_sa = Connection(personal_dir, host_probe=lambda: host)
                 self.assertTrue(fresh_sa.has_active_leases())
@@ -3581,7 +3581,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
 
                     def contender():
                         try:
-                            self.assertTrue(entered_before_pub.wait(timeout=3.0))
+                            if not entered_before_pub.wait(timeout=3.0):
+                                contender_err.append(RuntimeError("timed out waiting for before_publish"))
+                                return
                             # Acquires coordinator._lock -> release_gate._lock while main thread holds state.lock
                             # and is about to acquire coordinator._lock -> release_gate._lock (zero deadlock!).
                             coord.record_container("b" * 64, slot_index=0)
@@ -3871,9 +3873,11 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 os.close(fd)
 
             with patch.object(cs_mod.secrets, "token_hex", return_value=forced_nonce):
+                coll_cm = conn.session_lease(pref.handle.binding, job)
+                coll_cm.__enter__()
+                job.revoke()
                 with self.assertRaises(ConnError) as coll_err:
-                    with conn.session_lease(pref.handle.binding, job):
-                        job.revoke()
+                    coll_cm.__exit__(None, None, None)
             self.assertEqual(coll_err.exception.code, "managed_retirement_incomplete")
             self.assertFalse((personal_dir / f".lease-hold-{expected_hold_id}").exists())
             state_data = json.loads((personal_dir / "state.json").read_text(encoding="utf-8"))
@@ -4020,9 +4024,11 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                             conn = Connection(personal_dir, host_probe=lambda: host)
                             assert sa_job is not None
                             sa_job.activate()
+                            sa_cm = conn.session_lease(pref.handle.binding, sa_job)
+                            sa_cm.__enter__()
+                            sa_job.revoke()
                             with self.assertRaises(ConnError):
-                                with conn.session_lease(pref.handle.binding, sa_job):
-                                    sa_job.revoke()
+                                sa_cm.__exit__(None, None, None)
                         else:
                             assert slot_root is not None
                             coord = _SessionSlotCoordinator(threading.Event())
@@ -4200,8 +4206,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             # Missing state.lock while .lease-hold-* exists (even without state.json) MUST fail closed.
             fd = os.open(empty_dir / (".lease-hold-" + "0" * 32), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
+            empty_conn = Connection(empty_dir)
             with self.assertRaises(ConnError) as lockless_err:
-                Connection(empty_dir).has_active_leases()
+                empty_conn.has_active_leases()
             self.assertEqual(lockless_err.exception.code, "untrusted_connection_file")
 
             # Unavailable private directory / os.listdir error fails closed.
@@ -4888,7 +4895,8 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         self.assertEqual(err_ctx.exception.errno, errno.EADDRINUSE)
         self.assertTrue(incumbent_path.exists(), "EADDRINUSE must never unlink an incumbent socket!")
         after_stat = incumbent_path.lstat()
-        self.assertEqual((after_stat.st_dev, after_stat.st_ino), incumbent_id)
+        after_id = (after_stat.st_dev, after_stat.st_ino)
+        self.assertEqual(after_id, incumbent_id)
 
         # Same check on _SyntheticSlotBroker.
         synth_root = self.root / "eaddrinuse_synth"
@@ -4917,7 +4925,9 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 sbroker._rotate_listener_locked()
         self.assertEqual(serr_ctx.exception.errno, errno.EADDRINUSE)
         self.assertTrue(s_inc_path.exists())
-        self.assertEqual((s_inc_path.lstat().st_dev, s_inc_path.lstat().st_ino), s_inc_id)
+        s_after_stat = s_inc_path.lstat()
+        s_after_id = (s_after_stat.st_dev, s_after_stat.st_ino)
+        self.assertEqual(s_after_id, s_inc_id)
 
     def test_broker_poll_handles_listener_fd_above_1023_and_revokes_on_fatal_accept(self):
         # Regression (R3 FD > 1023 + fatal accept error): select.poll() handles listener FD >= 1050
@@ -5041,10 +5051,13 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             patch.object(session_broker, "_verify_pod_with_containers", return_value=("1" * 64, [])),
             patch.object(session_broker, "podman", side_effect=lambda *a, **_kw: podman_calls.append(a)),
         ):
+            launch_spec = _make_launch_spec()
+            good_adapters = {"google": _GoodAdapter()}
+            stop_ev = threading.Event()
             with self.assertRaises(ProviderIntegrityError):
                 session_broker._run_multi_slot_session(
-                    _make_launch_spec(), plan, {"google": _GoodAdapter()}, sess_root,
-                    threading.Event(), term, cleanup_state,
+                    launch_spec, plan, good_adapters, sess_root,
+                    stop_ev, term, cleanup_state,
                 )
         self.assertEqual(podman_calls, [], "Tampered hardened config must abort before any Podman call")
 
@@ -5065,6 +5078,99 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             "no-new-privileges",
         ):
             self.assertFalse(session_broker._valid_relay_security_opt(bad_opt, lvl), f"accepted {bad_opt!r}")
+
+    def test_prepared_timed_out_fallback_relay_uses_verified_receipt_and_fails_closed(self):
+        # Gate 4 regression (M1): under prepared_scope=True, timed-out fallback relay cleanup must
+        # go through remove_created_container (identity check + filtered selector), never unfiltered rm -f.
+        rid_ok = "a" * 64
+        rid_unverified = "b" * 64
+        pod_id = "c" * 64
+        receipt = session_broker._PreparedCreateReceipt(
+            rid_ok, "default", pod_id, "oc-relay-0", "provider-relay", "d" * 64, "m" * 32,
+        )
+
+        # (a) Valid receipt: uses prepared identity check + filtered rm, never bare _remove_container_verified.
+        coord_ok = _SessionSlotCoordinator(threading.Event())
+        coord_ok.prepared_scope = True
+        h_ok, st_ok, root_ok = self._make_opaque_slot(slot_index=0)
+        state_ok = coord_ok.register_slot(self._make_cm(st_ok), h_ok, root_ok)
+        state_ok.relay_id = rid_ok
+        state_ok.retire_timed_out = True
+        coord_ok._verified_creates[rid_ok] = receipt
+
+        inspected_receipts: list[object] = []
+        filtered_removes: list[tuple] = []
+        unfiltered_removes: list[str] = []
+        with (
+            patch.object(session_broker, "_filtered_container_exists", return_value=True),
+            patch.object(session_broker, "_inspect_prepared_identity", side_effect=inspected_receipts.append),
+            patch.object(
+                session_broker,
+                "_remove_filtered_container",
+                side_effect=lambda cid, sel, force=False: filtered_removes.append((cid, sel, force)),
+            ),
+            patch.object(session_broker, "_remove_container_verified", side_effect=unfiltered_removes.append),
+        ):
+            coord_ok._try_release_slot_lease(state_ok, remove_relay_if_timed_out=True)
+        self.assertEqual(unfiltered_removes, [])
+        self.assertEqual(inspected_receipts, [receipt])
+        self.assertEqual(filtered_removes, [(rid_ok, receipt.selector, True)])
+        self.assertIn(rid_ok, coord_ok._removed_containers)
+        coord_ok.release_slot_root_pins()
+
+        # (b) Missing receipt: fails closed with zero unfiltered or filtered rm and keeps container unremoved.
+        coord_fail = _SessionSlotCoordinator(threading.Event())
+        coord_fail.prepared_scope = True
+        h_fail, st_fail, root_fail = self._make_opaque_slot(slot_index=0)
+        state_fail = coord_fail.register_slot(self._make_cm(st_fail), h_fail, root_fail)
+        state_fail.relay_id = rid_unverified
+        state_fail.retire_timed_out = True
+
+        filtered_removes.clear()
+        unfiltered_removes.clear()
+        with (
+            patch.object(session_broker, "_filtered_container_exists", return_value=True),
+            patch.object(
+                session_broker,
+                "_remove_filtered_container",
+                side_effect=lambda cid, sel, force=False: filtered_removes.append((cid, sel, force)),
+            ),
+            patch.object(session_broker, "_remove_container_verified", side_effect=unfiltered_removes.append),
+        ):
+            coord_fail._try_release_slot_lease(state_fail, remove_relay_if_timed_out=True)
+        self.assertEqual(unfiltered_removes, [])
+        self.assertEqual(filtered_removes, [])
+        self.assertNotIn(rid_unverified, coord_fail._removed_containers)
+        self.assertIsNotNone(coord_fail._cleanup_error)
+        coord_fail.release_slot_root_pins()
+
+    def test_prepared_worker_create_keyboard_interrupt_latches_cleanup_error(self):
+        # Gate 4 regression (M3): KeyboardInterrupt during prepared worker podman create must latch cleanup error.
+        coord = _SessionSlotCoordinator(threading.Event())
+        coord.prepared_scope = True
+        spec = {**_make_launch_spec(), "_prepared_pod": "c" * 64}
+        plan = ResolvedLaunchPlan(
+            admitted=(
+                InstancePreflight(
+                    ProviderInstanceSpec("openai", "personal", True, "subscription"),
+                    ReadinessState.READY,
+                    ("gpt-6.2-sol",),
+                ),
+            ),
+            excluded=(),
+            acknowledged_digests={},
+            initial_provider_id="openai--personal",
+            initial_model="gpt-6.2-sol",
+            ui_mode="mini",
+            ui_source="test",
+        )
+        cfg_path = self.root / "opencode.json"
+        cfg_path.write_text("{}\n", encoding="utf-8")
+        with patch.object(session_broker, "podman", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                session_broker._start_session_agent(spec, plan, cfg_path, coord, None)
+        self.assertIsNotNone(coord._cleanup_error)
+        self.assertIn("unverified", str(coord._cleanup_error))
 
 
 def _synthetic_mini_prereqs_ready() -> tuple[bool, str]:
@@ -5439,7 +5545,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         cwd_rel: str,
         suffix: str,
         sentinel_path: Path,
-        sentinel_secret: str,
+        sentinel_marker: str,
         openai_rec: list[dict],
         google_rec: list[dict],
     ) -> tuple[int, str, dict]:
@@ -5463,7 +5569,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         self.assertEqual(cfg_obj["providers"]["openai--personal"]["name"], "ChatGPT Subscription (openai/personal)")
         self.assertEqual(cfg_obj["providers"]["openai--work"]["name"], "ChatGPT Subscription (work)")
         self.assertEqual(cfg_obj["providers"]["google--personal"]["name"], "Google Subscription (google/personal)")
-        self.assertNotIn(sentinel_secret, cfg_raw)
+        self.assertNotIn(sentinel_marker, cfg_raw)
 
         # 3. Positive worker-readable marker + negative host-private sentinel contrast in agent AND relay.
         marker_read = _exec_in_container(agent_id, f"print(open('/sandbox/{cwd_rel}/worker-readable-marker.txt').read().strip())")
@@ -5471,7 +5577,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         agent_sentinel = _exec_in_container(agent_id, f"import os; print(os.path.exists({str(sentinel_path)!r}))")
         self.assertEqual(agent_sentinel.stdout.decode().strip(), "False")
         agent_env_raw = _exec_in_container(agent_id, "print(open('/proc/1/environ', 'rb').read().decode('latin-1'))").stdout.decode("latin-1")
-        self.assertNotIn(sentinel_secret, agent_env_raw)
+        self.assertNotIn(sentinel_marker, agent_env_raw)
         relay_sentinel = _exec_in_container(disc_relay_id, f"import os; print(os.path.exists({str(sentinel_path)!r}))")
         self.assertEqual(relay_sentinel.stdout.decode().strip(), "False")
 
@@ -5605,8 +5711,8 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         sentinel_dir = Path(tempfile.mkdtemp(prefix=f"oc-mproof-sec-{suffix}-", dir=SHARED_TMP))
         sentinel_dir.chmod(0o700)
         sentinel_path = sentinel_dir / "host-private-sentinel.txt"
-        sentinel_secret = f"HOST_PRIVATE_SENTINEL_{secrets.token_hex(12)}"
-        sentinel_path.write_text(sentinel_secret + "\n", encoding="ascii")
+        sentinel_marker = f"HOST_PRIVATE_SENTINEL_{suffix}"
+        sentinel_path.write_text(sentinel_marker + "\n", encoding="ascii")
         sentinel_path.chmod(0o600)
         cfg_dir = Path(tempfile.mkdtemp(prefix=f"oc-mproof-cfg-{suffix}-", dir=SHARED_TMP))
         cfg_dir.chmod(0o700)
@@ -5636,7 +5742,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         return {
             "sandbox_root": sandbox_root, "cwd_rel": cwd_rel, "canary_file": canary_file,
             "canary_content": canary_content, "sentinel_dir": sentinel_dir,
-            "sentinel_path": sentinel_path, "sentinel_secret": sentinel_secret,
+            "sentinel_path": sentinel_path, "sentinel_marker": sentinel_marker,
             "cfg_dir": cfg_dir, "lock_dir": lock_dir, "cfg_digest": cfg_digest,
         }
 
@@ -5707,7 +5813,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
                     gg_port, gg_tok, turn_body = self._verify_agent_isolation_and_discovery_probes(
                         agent_id=agent_id, disc_relay_id=disc_relay_id, plan=plan,
                         oa_adapter=oa_adapter, gg_adapter=gg_adapter, cwd_rel=str(ws["cwd_rel"]),
-                        suffix=suffix, sentinel_path=ws["sentinel_path"], sentinel_secret=str(ws["sentinel_secret"]),
+                        suffix=suffix, sentinel_path=ws["sentinel_path"], sentinel_marker=str(ws["sentinel_marker"]),
                         openai_rec=openai_rec, google_rec=google_rec,
                     )
                     raw_log = bytearray()

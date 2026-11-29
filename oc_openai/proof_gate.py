@@ -607,7 +607,7 @@ class ProofGate:
             return peer, self.snapshot_arrival()
 
     def _rotate_accepts_locked(self, pre_snapshot: ArrivalSnapshot) -> None:
-        for rotate_or_drain in list(self._accept_drains):
+        for rotate_or_drain in tuple(self._accept_drains):
             rotate_or_drain(pre_snapshot)
 
     def _fail_closed_publication_locked(self, reason: str) -> None:
@@ -620,7 +620,7 @@ class ProofGate:
             self._relay_verified = False
             self._verified_relay_id = None
             self._outcome = reason
-        for revoke_fn in list(self._accept_revokers.values()):
+        for revoke_fn in tuple(self._accept_revokers.values()):
             with suppress(Exception):
                 revoke_fn()
 

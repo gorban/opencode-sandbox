@@ -108,6 +108,9 @@ _IMAGE_DIGEST_PREFIX = "sha256:"
 _SANDBOX_LABEL = "oc.sandbox"
 _INSTANCE_LABEL = "oc.instance"
 _ROLE_LABEL = "oc.role"
+_ERR_UNTRUSTED_LOCK = "Untrusted session lock directory"
+_ERR_LOCK_CHANGED = "Session lock directory changed during acquisition"
+_ERR_CLEANUP_DEADLINE = "Provider session cleanup deadline expired"
 _RESERVED_INSTANCES = frozenset({
     "agent", "chromium", "chrome", "postgres", "pg", "dind", "home",
     "openai-relay", "openai-home", "relay",
@@ -1064,7 +1067,7 @@ def _is_openai_slot_identity(handle: SlotHandle) -> bool:
         type(handle.scoped_id) is str
         and handle.scoped_id.startswith("openai--")
         and type(handle.provider_label) is str
-        and (handle.provider_label.startswith("openai/") or handle.provider_label.startswith("openai--"))
+        and handle.provider_label.startswith(("openai/", "openai--"))
     )
 
 
@@ -1388,7 +1391,7 @@ def _verify_sibling_mcs(other_containers: list[str], relay_mcs: set[int]) -> Non
 
 
 def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
-    if type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
+    if not isinstance(sec_opt, list) or type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
         return False
     if sec_opt == ["no-new-privileges"]:
         return True
@@ -1398,11 +1401,12 @@ def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
 def _random_relay_mcs_level(forbidden_level: str) -> str:
     forbidden_match = _LEVEL_RE.fullmatch(forbidden_level or "")
     forbidden_pair = set(map(int, forbidden_match.groups())) if forbidden_match else set()
-    rng = secrets.SystemRandom()
     while True:
-        first, second = sorted(rng.sample(range(1024), 2))
-        if {first, second} != forbidden_pair:
-            return f"s0:c{first},c{second}"
+        first = secrets.randbelow(1024)
+        second = secrets.randbelow(1024)
+        if first != second and {first, second} != forbidden_pair:
+            low, high = (first, second) if first < second else (second, first)
+            return f"s0:c{low},c{high}"
 
 
 def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool) -> bool:
@@ -1481,6 +1485,7 @@ def _verify_relay_isolation(
     other_containers: list[str],
     *,
     prepared: bool = False,
+    ready_path: Path | None = None,
 ) -> bytes:
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
@@ -1488,10 +1493,10 @@ def _verify_relay_isolation(
         require_effective_caps=True, expected_id=relay_id if prepared else None,
     )
     if prepared:
-        ready_path = getattr(job, "ready_path", None)
-        if ready_path is None:
+        resolved_ready = ready_path if ready_path is not None else getattr(job, "ready_path", None)
+        if resolved_ready is None:
             raise RuntimeError("Missing prepared provider relay readiness path")
-        _verify_prepared_relay_log(details, ready_path)
+        _verify_prepared_relay_log(details, resolved_ready)
     _verify_relay_mounts(details, job)
     _verify_relay_labels(relay_id, details, job, prepared=prepared)
     _verify_sibling_mcs(other_containers, relay_mcs)
@@ -1522,7 +1527,7 @@ def _normalize_lock_root(state_dir: Path) -> Path:
                 if stat.S_ISDIR(vh_stat.st_mode) and vh_stat.st_uid == 0:
                     return var_home.joinpath(*parts[1:])
         except OSError:
-            raise RuntimeError("Untrusted session lock directory") from None
+            raise RuntimeError(_ERR_UNTRUSTED_LOCK) from None
     return Path("/", *parts)
 
 
@@ -1550,7 +1555,7 @@ def _open_lock_parent_fd(state_dir: Path) -> int:
             try:
                 _check_dir_stat(os.fstat(dir_fd), current=current, is_target=is_last, uid=uid)
             except ProviderConfigError:
-                raise RuntimeError("Untrusted session lock directory") from None
+                raise RuntimeError(_ERR_UNTRUSTED_LOCK) from None
         return dir_fd
     except BaseException:
         os.close(dir_fd)
@@ -1564,11 +1569,11 @@ def _verify_locked_path_identity(
     live_parent_fd = _open_lock_parent_fd(state_dir)
     try:
         if not os.path.samestat(os.fstat(parent_fd), os.fstat(live_parent_fd)):
-            raise RuntimeError("Session lock directory changed during acquisition")
+            raise RuntimeError(_ERR_LOCK_CHANGED)
         try:
             live_sess = os.stat("sessions", dir_fd=live_parent_fd, follow_symlinks=False)
         except OSError:
-            raise RuntimeError("Session lock directory changed during acquisition") from None
+            raise RuntimeError(_ERR_LOCK_CHANGED) from None
         pinned_sess = os.fstat(sess_fd)
         if (
             not stat.S_ISDIR(live_sess.st_mode)
@@ -1576,7 +1581,7 @@ def _verify_locked_path_identity(
             or live_sess.st_mode & 0o077
             or not os.path.samestat(pinned_sess, live_sess)
         ):
-            raise RuntimeError("Session lock directory changed during acquisition")
+            raise RuntimeError(_ERR_LOCK_CHANGED)
         post_fd = os.fstat(lock_fd)
         try:
             post_path = os.stat(lock_name, dir_fd=sess_fd, follow_symlinks=False)
@@ -1643,7 +1648,7 @@ def _open_instance_lock(state_dir: Path, instance: str):
         try:
             sinfo = os.fstat(sess_fd)
             if sinfo.st_uid != uid or sinfo.st_mode & 0o077:
-                raise RuntimeError("Untrusted session lock directory")
+                raise RuntimeError(_ERR_UNTRUSTED_LOCK)
             lock_name = f"{instance}.lock"
             lock_fd = os.open(
                 lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sess_fd
@@ -2603,7 +2608,7 @@ class _SessionSlotCoordinator:
         if not remove_relay_if_timed_out or fallback_rid is None:
             return
         try:
-            _remove_container_verified(fallback_rid)
+            self.remove_created_container(fallback_rid)
             with self._lock:
                 self._removed_containers.add(fallback_rid)
         except Exception as exc:
@@ -2778,7 +2783,7 @@ class _SessionSlotCoordinator:
             ]
         for slot in pending:
             if not limited_operation_wait(1):
-                self._record_error(RuntimeError("Provider session cleanup deadline expired"))
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
             self._try_release_slot_lease(slot, remove_relay_if_timed_out=True)
         with self._lock:
@@ -2839,7 +2844,7 @@ class _SessionSlotCoordinator:
 
         for state in remaining_slots:
             if not limited_operation_wait(1):
-                self._record_error(RuntimeError("Provider session cleanup deadline expired"))
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
             self._finish_slot_retirement(state)
 
@@ -2848,7 +2853,7 @@ class _SessionSlotCoordinator:
             slots_by_relay = {state.relay_id: state for state in self._slots.values() if state.relay_id is not None}
         for cid in reversed(leftover):
             if not limited_operation_wait(1):
-                self._record_error(RuntimeError("Provider session cleanup deadline expired"))
+                self._record_error(RuntimeError(_ERR_CLEANUP_DEADLINE))
                 break
             self._remove_leftover_container(cid, slots_by_relay.get(cid))
 
@@ -2866,6 +2871,15 @@ def _write_session_opencode_config(root: Path, config_payload: dict) -> Path:
     atomic_write(cfg_path, cfg_bytes)
     cfg_path.chmod(0o444)
     return cfg_path
+
+
+def _relay_create_name(args: Sequence[str], default: str) -> str:
+    for idx, arg in enumerate(args):
+        if arg == "--name" and idx + 1 < len(args):
+            return args[idx + 1]
+        if arg.startswith("--name="):
+            return arg.removeprefix("--name=")
+    return default
 
 
 def _start_slot_relay_deferred(
@@ -2892,8 +2906,9 @@ def _start_slot_relay_deferred(
         if not IMAGE_ID.fullmatch(relay_id):
             raise RuntimeError("Podman did not return a complete relay container ID")
         if marker is not None:
+            relay_name = _relay_create_name(args, f"{spec['pod']}-relay-{handle.slot_index}")
             receipt = _PreparedCreateReceipt(
-                relay_id, spec["instance"], spec["_prepared_pod"], f"{spec['pod']}-relay-{handle.slot_index}",
+                relay_id, spec["instance"], spec["_prepared_pod"], relay_name,
                 "provider-relay", spec["relay_image"], marker,
             )
             coordinator.verify_create_receipt(receipt, slot_index=handle.slot_index)
@@ -2922,9 +2937,10 @@ def _start_slot_relay_deferred(
         spec["relay_image"],
         pod_id,
         spec["level"],
-        handle.job if receipt is not None else relay_paths,
+        relay_paths,
         other_containers,
         prepared=receipt is not None,
+        ready_path=handle.job.ready_path if receipt is not None else None,
     )
     if receipt is not None:
         _wait_prepared_relay_bound(handle.job, process_label, handle.port, stop_event)
@@ -3262,7 +3278,7 @@ def _start_session_agent(
                 agent_id, spec["instance"], spec["_prepared_pod"], spec["agent"], None, spec["agent_image"], marker,
             )
             coordinator.verify_create_receipt(receipt)
-    except Exception:
+    except BaseException:
         if "_prepared_pod" in spec and receipt is None:
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise

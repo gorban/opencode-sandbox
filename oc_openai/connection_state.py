@@ -222,7 +222,7 @@ def _parse_marker_payload(data: bytes, expected_state: str, expected_suffix: str
         return None
     try:
         obj = decode_json(data)
-    except (UnicodeDecodeError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return None
     if type(obj) is not dict or set(obj) != _HOLD_JSON_KEYS:
         return None

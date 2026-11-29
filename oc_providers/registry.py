@@ -5,7 +5,7 @@ excluded until their respective enrollment, transport, and live gates clear sepa
 """
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from .contracts import (
@@ -21,6 +21,23 @@ from .contracts import (
 )
 
 _ERR_UNQUALIFIED = "route_unqualified"
+
+
+class _RefusedSlotContext(AbstractContextManager[SlotHandle]):
+    """Context manager that fails closed on entry for unqualified providers."""
+
+    def __init__(self, kind: ProviderId):
+        self._kind = kind
+
+    def __enter__(self) -> SlotHandle:
+        raise ProviderIntegrityError(
+            _ERR_UNQUALIFIED,
+            f"Provider '{self._kind}' is not qualified for sandbox launch.",
+        )
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        del exc_type, exc_val, exc_tb
+        return False
 
 
 class UnqualifiedProviderAdapter:
@@ -59,7 +76,6 @@ class UnqualifiedProviderAdapter:
             f"Provider '{self.kind}' is not qualified for sandbox launch.",
         )
 
-    @contextmanager
     def open_slot(
         self,
         preflight: InstancePreflight,
@@ -70,15 +86,10 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
-    ):
+    ) -> AbstractContextManager[SlotHandle]:
         del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke
-        raise ProviderIntegrityError(
-            _ERR_UNQUALIFIED,
-            f"Provider '{self.kind}' is not qualified for sandbox launch.",
-        )
-        yield SlotHandle(0, "", "", 0, None, None, None, lambda _s: [])  # pragma: no cover
+        return _RefusedSlotContext(self.kind)
 
-    @contextmanager
     def open_discovery_slot(
         self,
         preflight: InstancePreflight,
@@ -89,13 +100,16 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
-    ):
-        del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke
-        raise ProviderIntegrityError(
-            _ERR_UNQUALIFIED,
-            f"Provider '{self.kind}' is not qualified for sandbox launch.",
+    ) -> AbstractContextManager[SlotHandle]:
+        return self.open_slot(
+            preflight,
+            slot_index=slot_index,
+            slot_root=slot_root,
+            port=port,
+            worker_token=worker_token,
+            acknowledged_exposure_digest=acknowledged_exposure_digest,
+            on_revoke=on_revoke,
         )
-        yield SlotHandle(0, "", "", 0, None, None, None, lambda _s: [])  # pragma: no cover
 
 
 def default_session_adapters(
