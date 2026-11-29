@@ -76,6 +76,18 @@ def transfer_worker(control, worker, *, owner_peer, proof, lease, port):
         control.close()
 
 
+def _collect_rights(ancillary, descriptors):
+    malformed = False
+    for level, kind, payload in ancillary:
+        size = len(payload) - len(payload) % descriptors.itemsize
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            descriptors.frombytes(payload[:size])
+            malformed |= size != len(payload) or len(payload) != descriptors.itemsize
+        else:
+            malformed = True
+    return malformed
+
+
 def _receive_frame(control, deadline, checkpoint):
     frame = bytearray()
     descriptors = array("i")
@@ -90,13 +102,7 @@ def _receive_frame(control, deadline, checkpoint):
             except BlockingIOError:
                 continue
             malformed = bool(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
-            for level, kind, payload in ancillary:
-                size = len(payload) - len(payload) % descriptors.itemsize
-                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-                    descriptors.frombytes(payload[:size])
-                    malformed |= size != len(payload) or len(payload) != descriptors.itemsize
-                else:
-                    malformed = True
+            malformed |= _collect_rights(ancillary, descriptors)
             _require(not malformed and len(descriptors) <= 1 and (not ancillary or not frame),
                      "google_worker_rights")
             if not data:
