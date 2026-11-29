@@ -51,10 +51,14 @@ class OfflineUpstreamTests(unittest.TestCase):
     def names(self, run):
         return {item.name for item in run.journal.iterdir()}
 
+    def assert_private_bytes(self, observed, expected, message):
+        # Unittest can show the comparison values on failure. Keep raw bytes out of that output.
+        self.assertEqual(hashlib.sha256(observed).hexdigest(), hashlib.sha256(expected).hexdigest(), message)
+
     def fail_without_replay(self, run, sink, **options):
         self.assertFalse(run.activate(self.operation, **options))
         self.assertEqual(sink, [])
-        self.assertTrue({"binding", "reservation", "possibly-sent"} <= self.names(run))
+        self.assertLessEqual({"binding", "reservation", "possibly-sent"}, self.names(run))
         self.assertNotIn("settled", self.names(run))
         evidence = {item.name: item.read_bytes() for item in run.journal.iterdir()}
         self.assertFalse(run.activate(self.operation))
@@ -221,23 +225,21 @@ class OfflineUpstreamTests(unittest.TestCase):
                 run, sink = self.launch()
                 self.fail_without_replay(run, sink, **options)
                 self.assertEqual(run.status, status)
-                self.assertTrue(run.private_diagnostic == DIAGNOSTIC_MARKER, "holder diagnostic absent")
+                self.assert_private_bytes(run.private_diagnostic, DIAGNOSTIC_MARKER, "holder diagnostic absent")
 
     def test_unverified_wait_redacts_the_child_invocation(self):
         holder = _Holder("hold")
         holder.start()
         actual_wait = holder.child.wait
-        timeout = subprocess.TimeoutExpired(holder.child.args, 1)
+        timeout = subprocess.TimeoutExpired("fixture child command", 1)
         try:
-            with patch.object(holder.child, "wait", side_effect=timeout):
-                try:
-                    holder.retire()
-                except subprocess.TimeoutExpired:
-                    raise AssertionError("unredacted subprocess timeout escaped") from None
-                except RuntimeError as error:
-                    self.assertEqual(str(error), "Offline fixture holder retirement could not be verified")
-                else:
-                    self.fail("a missing retirement verdict did not fail the fixture")
+            with (patch.object(holder.child, "wait", side_effect=timeout),
+                  self.assertRaisesRegex(
+                      RuntimeError, r"\AOffline fixture holder retirement could not be verified\Z"
+                  ) as failed):
+                holder.retire()
+            self.assertTrue(failed.exception.__suppress_context__)
+            self.assertIsNone(failed.exception.__cause__)
         finally:
             try:
                 actual_wait(timeout=2)
@@ -356,13 +358,14 @@ class OfflineUpstreamTests(unittest.TestCase):
                     accepted = run.activate(self.operation, **options)
                 self.assertEqual(accepted, outcome == "success")
                 self.assertEqual(job.read_bytes(), JOB_DATA)
-                self.assertTrue(run.accepted.private_marker == RESULT_MARKER, "peer result marker absent")
-                self.assertTrue(run.private_diagnostic == DIAGNOSTIC_MARKER, "holder diagnostic absent")
+                self.assert_private_bytes(run.accepted.private_marker, RESULT_MARKER, "peer result marker absent")
+                self.assert_private_bytes(run.private_diagnostic, DIAGNOSTIC_MARKER, "holder diagnostic absent")
                 if outcome == "bad response":
-                    self.assertTrue(run.accepted.output == SENSITIVE[-1], "bad raw result absent")
+                    self.assert_private_bytes(run.accepted.output, SENSITIVE[-1], "bad raw result absent")
                 expected_events = ["complete"] if accepted else ["refused"]
-                self.assertTrue(run.events == expected_events, "unexpected controller event content")
-                visible = [proposed, rejected, *sink, output.getvalue().encode(), repr(run.events).encode()]
+                event_bytes = repr(run.events).encode()
+                self.assert_private_bytes(event_bytes, repr(expected_events).encode(), "unexpected event content")
+                visible = [proposed, rejected, *sink, output.getvalue().encode(), event_bytes]
                 self.assertTrue(all(self.route.account.encode() not in record for record in visible),
                                 "private receipt attribution reached an outward surface")
                 visible.extend(item.read_bytes() for item in run.journal.iterdir())
