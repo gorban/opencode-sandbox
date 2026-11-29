@@ -6053,5 +6053,232 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
                 shutil.rmtree(ws[key], ignore_errors=True)
 
 
+class MixedVersionCompatibilityTests(unittest.TestCase):
+    """Gate 4 regressions for mixed-version upgrade/rollback lock and hold exclusion."""
+
+    def test_mixed_version_legacy_lock_blocks_candidate_default_admission(self):
+        import fcntl
+        import pwd
+        from types import SimpleNamespace
+        from oc_openai import session_broker
+        from oc_providers import config as cfg_mod
+
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        with tempfile.TemporaryDirectory(prefix="oc-mv-home-", dir=real_home) as tmp_root:
+            os.chmod(tmp_root, 0o700)
+            home_dir = Path(tmp_root) / "home"
+            home_dir.mkdir(mode=0o700)
+            legacy_dir = home_dir / ".config" / "oc-sandbox" / "openai"
+            legacy_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(home_dir / ".config", 0o700)
+            os.chmod(home_dir / ".config" / "oc-sandbox", 0o700)
+            os.chmod(legacy_dir, 0o700)
+
+            fake_pw = SimpleNamespace(pw_dir=str(home_dir))
+            dispatched: list[str] = []
+
+            def fake_multi_slot(spec, _plan, _adapters, root, _stop, _term, _cleanup):
+                dispatched.append(spec["instance"])
+                # While inside _run_multi_slot_session, both new and legacy locks must be held.
+                legacy_lock = legacy_dir / "sessions" / f"{spec['instance']}.lock"
+                probe_fd = os.open(legacy_lock, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe_fd)
+                return 0
+
+            with (
+                patch.dict(os.environ, {"HOME": str(home_dir)}),
+                patch.object(cfg_mod.pwd, "getpwuid", return_value=fake_pw),
+                patch.object(session_broker, "_run_multi_slot_session", side_effect=fake_multi_slot),
+            ):
+                # Hold the exact legacy lock inode for "default" as current main would.
+                legacy_fd = session_broker._open_instance_lock(legacy_dir, "default")
+                try:
+                    resolved_lock = session_broker._default_session_lock_dir()
+                    self.assertEqual(resolved_lock, home_dir / ".config" / "oc-sandbox" / "session-locks")
+                    err_buf = io.StringIO()
+                    term = StreamTerminal(io.StringIO(), io.StringIO(), err_buf)
+                    rc_blocked = session_broker._run_admitted_session(
+                        {"instance": "default"}, None, {}, resolved_lock, term, None,
+                        stop_event=threading.Event(),
+                    )
+                    self.assertEqual(rc_blocked, 1)
+                    self.assertEqual(dispatched, [])
+                    self.assertIn("already has an active provider session launch", err_buf.getvalue())
+
+                    # Another instance must still succeed while "default" is held.
+                    rc_other = session_broker._run_admitted_session(
+                        {"instance": "other"}, None, {}, resolved_lock,
+                        StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO()), None,
+                        stop_event=threading.Event(),
+                    )
+                    self.assertEqual(rc_other, 0)
+                    self.assertEqual(dispatched, ["other"])
+                finally:
+                    os.close(legacy_fd)
+
+                # Once the legacy lock is released, "default" succeeds and holds both locks.
+                rc_ok = session_broker._run_admitted_session(
+                    {"instance": "default"}, None, {}, session_broker._default_session_lock_dir(),
+                    StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO()), None,
+                    stop_event=threading.Event(),
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(dispatched, ["other", "default"])
+
+                # Untrusted symlink at legacy openai/ must fail closed rather than silently skip.
+                shutil.rmtree(legacy_dir)
+                decoy = Path(tmp_root) / "decoy"
+                decoy.mkdir(mode=0o700)
+                os.symlink(decoy, legacy_dir)
+                dispatched.clear()
+                rc_symlink = session_broker._run_admitted_session(
+                    {"instance": "default"}, None, {}, session_broker._default_session_lock_dir(),
+                    StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO()), None,
+                    stop_event=threading.Event(),
+                )
+                self.assertEqual(rc_symlink, 1)
+                self.assertEqual(dispatched, [])
+
+        # Fresh provider-neutral home (no openai/ dir): succeeds and never creates openai/.
+        with tempfile.TemporaryDirectory(prefix="oc-mv-fresh-", dir=real_home) as tmp_root:
+            os.chmod(tmp_root, 0o700)
+            fresh_home = Path(tmp_root) / "home"
+            fresh_home.mkdir(mode=0o700)
+            fresh_pw = SimpleNamespace(pw_dir=str(fresh_home))
+            fresh_calls: list[str] = []
+            with (
+                patch.dict(os.environ, {"HOME": str(fresh_home)}),
+                patch.object(cfg_mod.pwd, "getpwuid", return_value=fresh_pw),
+                patch.object(
+                    session_broker,
+                    "_run_multi_slot_session",
+                    side_effect=lambda spec, *_a, **_k: (fresh_calls.append(spec["instance"]) or 0),
+                ),
+            ):
+                rc_fresh = session_broker._run_admitted_session(
+                    {"instance": "default"}, None, {}, session_broker._default_session_lock_dir(),
+                    StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO()), None,
+                    stop_event=threading.Event(),
+                )
+            self.assertEqual(rc_fresh, 0)
+            self.assertEqual(fresh_calls, ["default"])
+            self.assertFalse((fresh_home / ".config" / "oc-sandbox" / "openai").exists())
+
+    def test_mixed_version_unsettled_hold_blocks_v1_readers_until_settled(self):
+        import pwd
+        from oc_openai import connection_state as cs_mod
+        from oc_openai.connection import Binding, Connection
+        from oc_openai.connection_job import PhysicalHost
+        from oc_openai.connection_state import ConnectionError as ConnError, Store
+
+        def read_as_v1_only(store_dir: Path) -> dict:
+            data = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
+            if data.get("version") != 1:
+                raise ConnError("invalid_connection_state")
+            return data
+
+        host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        with tempfile.TemporaryDirectory(prefix="oc-mv-hold-", dir=home) as tmp_root:
+            os.chmod(tmp_root, 0o700)
+            store_dir = Path(tmp_root) / "personal"
+            store_dir.mkdir(mode=0o700)
+            store = Store(store_dir)
+            base_record = {
+                "generation": "gen-mv-1",
+                "profile": "personal",
+                "client": "client-mv-1",
+                "tokens": {"access": "tok-a", "refresh": "tok-r", "expiry": time.time() + 3600},
+            }
+            with store.locked(create=True) as directory:
+                store.write(directory, base_record)
+            self.assertEqual(read_as_v1_only(store_dir)["version"], 1)
+
+            # Part A: Coordinated lease release interrupted before settlement.
+            conn = Connection(store_dir, host_probe=lambda: host)
+            binding = Binding("gen-mv-1", "personal", client="client-mv-1")
+            job_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
+            self.addCleanup(lambda: shutil.rmtree(job_root, ignore_errors=True))
+            job = _SessionJob(job_root, "inc_" + secrets.token_hex(16))
+            job.prepare(config_payload=None)
+            self.addCleanup(job.revoke)
+            job.activate()
+
+            class _CoordinatedDenySettleGate:
+                def __call__(self) -> bool:
+                    return True
+
+                def is_coordinated(self) -> bool:
+                    return True
+
+                def claim_settlement_publish(self, *, require_outcome: bool = True, allow_absent: bool = False) -> bool:
+                    return False
+
+            gate = _CoordinatedDenySettleGate()
+            outcomes: list[str] = []
+            cm = conn.session_lease(binding, job, release_gate=gate, on_release_result=outcomes.append)
+            cm.__enter__()
+            job.revoke()
+            cm.__exit__(None, None, None)
+            self.assertEqual(outcomes, ["removed"])
+
+            # Lease is removed from state.json, hold is on disk, and version MUST be 2 so v1 readers fail closed.
+            raw_after_release = json.loads((store_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw_after_release["version"], 2)
+            self.assertNotIn("worker_leases", raw_after_release)
+            holds_before = sorted(p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-"))
+            self.assertEqual(len(holds_before), 1)
+            with self.assertRaises(ConnError) as v1_err:
+                read_as_v1_only(store_dir)
+            self.assertEqual(v1_err.exception.code, "invalid_connection_state")
+
+            # Candidate admission & switchability also refuse while hold is unsettled.
+            new_job_root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir="/tmp"))
+            self.addCleanup(lambda: shutil.rmtree(new_job_root, ignore_errors=True))
+            new_job = _SessionJob(new_job_root, "inc_" + secrets.token_hex(16))
+            new_job.prepare(config_payload=None)
+            self.addCleanup(new_job.revoke)
+            fresh_conn = Connection(store_dir, host_probe=lambda: host)
+            self.assertTrue(fresh_conn.has_active_leases())
+            with self.assertRaises(ConnError) as sw_err:
+                fresh_conn.require_switchable()
+            self.assertEqual(sw_err.exception.code, "managed_retirement_incomplete")
+            blocked_cm = fresh_conn.session_lease(binding, new_job)
+            with self.assertRaises(ConnError) as adm_err:
+                blocked_cm.__enter__()
+            self.assertEqual(adm_err.exception.code, "managed_retirement_incomplete")
+
+            # Settle the hold -> hold is removed and state.json cleanly returns to version 1.
+            hold_id = holds_before[0].removeprefix(".lease-hold-")
+            hold_payload = json.loads((store_dir / holds_before[0]).read_text(encoding="utf-8"))
+            token = cs_mod.LeaseHoldToken(
+                hold_id=hold_id, root=hold_payload["root"], incarnation=hold_payload["incarnation"],
+            )
+            with store.locked(require_existing=True) as directory:
+                self.assertTrue(store.settle_lease_hold(token, directory=directory))
+            self.assertEqual(read_as_v1_only(store_dir)["version"], 1)
+            self.assertEqual([p.name for p in store_dir.iterdir() if p.name.startswith(".lease-hold-")], [])
+            self.assertFalse(fresh_conn.has_active_leases())
+            fresh_conn.require_switchable()
+
+            # Part B: Direct Store.write_lease_hold on an existing v1 store also bumps state.json to version 2,
+            # and repeated lease_hold_names() calls on the same open dir_fd stay non-empty (dir_fd rewound).
+            direct_token = store.write_lease_hold("oc-chat-direct", "inc-direct-1")
+            with self.assertRaises(ConnError) as direct_v1_err:
+                read_as_v1_only(store_dir)
+            self.assertEqual(direct_v1_err.exception.code, "invalid_connection_state")
+            self.assertTrue((store_dir / f".lease-hold-{direct_token.hold_id}").exists())
+            with store.locked(require_existing=True) as directory:
+                first_scan = store.lease_hold_names(directory)
+                second_scan = store.lease_hold_names(directory)
+                self.assertEqual(first_scan, frozenset({f".lease-hold-{direct_token.hold_id}"}))
+                self.assertEqual(second_scan, first_scan)
+            self.assertTrue(fresh_conn.has_active_leases())
+
+
 if __name__ == "__main__":
     unittest.main()

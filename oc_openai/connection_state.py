@@ -115,8 +115,13 @@ def _valid_leases_and_tokens(value):
     )
 
 
+_STATE_VERSION = 1
+_STATE_VERSION_HELD = 2
+
+
 def _valid_record(value):
-    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+    if (not isinstance(value, dict) or type(value.get("version")) is not int
+            or value["version"] not in (_STATE_VERSION, _STATE_VERSION_HELD)):
         return False
     return _valid_scalar_fields(value) and _valid_transactions(value) and _valid_leases_and_tokens(value)
 
@@ -449,8 +454,26 @@ class Store:
             except (ValueError, RecursionError):
                 raise ConnectionError("invalid_connection_state") from None
 
+    def _state_version_for_dir(self, directory) -> int:
+        holds = self.lease_hold_names(directory)
+        return _STATE_VERSION_HELD if (holds is None or bool(holds)) else _STATE_VERSION
+
+    def _sync_held_state_version(self, directory: int) -> None:
+        record = self.read(directory)
+        if record and record.get("version") != _STATE_VERSION_HELD:
+            self.write(directory, record)
+
+    def _restore_unheld_state_version(self, directory: int) -> None:
+        if self.lease_hold_names(directory) != frozenset():
+            return
+        with contextlib.suppress(OSError):
+            record = self.read(directory)
+            if record and record.get("version") == _STATE_VERSION_HELD:
+                self.write(directory, record)
+
     def write(self, directory, record, *, before_commit=None):
-        data = json.dumps({**record, "version": 1}, allow_nan=False).encode("utf-8")
+        version = self._state_version_for_dir(directory)
+        data = json.dumps({**record, "version": version}, allow_nan=False).encode("utf-8")
         if len(data) > MAX_STATE:
             raise ConnectionError("invalid_connection_state")
         temporary = ".state-" + secrets.token_hex(16)
@@ -475,7 +498,12 @@ class Store:
                 os.unlink(temporary, dir_fd=directory)
 
     def write_lease_hold(
-        self, root_name: str, incarnation: str, *, directory: int | None = None,
+        self,
+        root_name: str,
+        incarnation: str,
+        *,
+        directory: int | None = None,
+        sync_state_version: bool = True,
     ) -> LeaseHoldToken:
         """Persist a unique durable hold marker before any irreversible lease release."""
         if (
@@ -493,13 +521,16 @@ class Store:
             raise ConnectionError("managed_retirement_incomplete")
         if directory is not None:
             _write_hold_in_dir(directory, token, data)
+            if sync_state_version:
+                self._sync_held_state_version(directory)
             return token
-        opened = _directory(self.path, create=False)
-        try:
+        with self.locked(require_existing=True) as opened:
+            if opened is None:
+                raise ConnectionError("connection_storage_unavailable")
             _write_hold_in_dir(opened, token, data)
+            if sync_state_version:
+                self._sync_held_state_version(opened)
             return token
-        finally:
-            os.close(opened)
 
     def settle_lease_hold(
         self,
@@ -534,12 +565,14 @@ class Store:
         if not _publish_settled_temp(directory, settled_name, data, before_publish):
             return False
         _gc_settled_pair(directory, token.hold_id)
+        self._restore_unheld_state_version(directory)
         return True
 
     def lease_hold_names(self, directory) -> frozenset[str] | None:
         if directory is None:
             return frozenset()
         try:
+            os.lseek(directory, 0, os.SEEK_SET)
             entries = os.listdir(directory)
         except OSError:
             return None
@@ -583,4 +616,5 @@ class Store:
         for name in sorted(holds):
             if not self._reconcile_hold_entry(directory, name, active):
                 return True
+        self._restore_unheld_state_version(directory)
         return False

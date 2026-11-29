@@ -1533,6 +1533,7 @@ def _normalize_lock_root(state_dir: Path) -> Path:
 
 
 _SESSION_LOCK_DIRNAME = "session-locks"
+_LEGACY_SESSION_LOCK_DIRNAME = "openai"
 
 
 def _default_session_lock_dir() -> Path:
@@ -1542,6 +1543,19 @@ def _default_session_lock_dir() -> Path:
     except ProviderConfigError as exc:
         raise RouteUnavailable(Reason.PROOF_FAILED) from exc
     return cfg_dir / _SESSION_LOCK_DIRNAME
+
+
+def _legacy_companion_lock_dir(state_dir: Path) -> Path | None:
+    """Return the legacy ~/.config/oc-sandbox/openai lock root when locking the default root."""
+    try:
+        home = _normalize_lock_root(_account_home())
+    except ProviderConfigError:
+        return None
+    target = _normalize_lock_root(state_dir)
+    default_root = _normalize_lock_root(home / ".config" / "oc-sandbox" / _SESSION_LOCK_DIRNAME)
+    if target != default_root:
+        return None
+    return default_root.parent / _LEGACY_SESSION_LOCK_DIRNAME
 
 
 def _creatable_lock_ancestors(target: Path, home: Path) -> frozenset[Path]:
@@ -1670,6 +1684,39 @@ def _remove_filtered_container(container_id: str, selector: tuple[str, ...], *, 
         raise RuntimeError("Could not confirm removal by the exact container selector")
 
 
+def _open_instance_lock_at_parent(state_dir: Path, parent_fd: int, instance: str, uid: int) -> int:
+    try:
+        os.mkdir("sessions", 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    sess_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        sinfo = os.fstat(sess_fd)
+        if sinfo.st_uid != uid or sinfo.st_mode & 0o077:
+            raise RuntimeError(_ERR_UNTRUSTED_LOCK)
+        lock_name = f"{instance}.lock"
+        lock_fd = os.open(
+            lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sess_fd
+        )
+        try:
+            linfo = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(linfo.st_mode)
+                or linfo.st_uid != uid
+                or linfo.st_mode & 0o077
+                or linfo.st_nlink != 1
+            ):
+                raise RuntimeError("Untrusted session lock file")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _verify_locked_path_identity(state_dir, parent_fd, sess_fd, lock_fd, lock_name, uid)
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        return lock_fd
+    finally:
+        os.close(sess_fd)
+
+
 def _open_instance_lock(state_dir: Path, instance: str):
     """Acquire an exclusive per-instance launch lock under a host-private lock root."""
     if type(instance) is not str or not _INSTANCE_NAME.fullmatch(instance):
@@ -1677,38 +1724,38 @@ def _open_instance_lock(state_dir: Path, instance: str):
     uid = os.geteuid()
     parent_fd = _open_lock_parent_fd(state_dir, create_default=True)
     try:
-        try:
-            os.mkdir("sessions", 0o700, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-        sess_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
-        try:
-            sinfo = os.fstat(sess_fd)
-            if sinfo.st_uid != uid or sinfo.st_mode & 0o077:
-                raise RuntimeError(_ERR_UNTRUSTED_LOCK)
-            lock_name = f"{instance}.lock"
-            lock_fd = os.open(
-                lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sess_fd
-            )
-            try:
-                linfo = os.fstat(lock_fd)
-                if (
-                    not stat.S_ISREG(linfo.st_mode)
-                    or linfo.st_uid != uid
-                    or linfo.st_mode & 0o077
-                    or linfo.st_nlink != 1
-                ):
-                    raise RuntimeError("Untrusted session lock file")
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _verify_locked_path_identity(state_dir, parent_fd, sess_fd, lock_fd, lock_name, uid)
-            except BaseException:
-                os.close(lock_fd)
-                raise
-            return lock_fd
-        finally:
-            os.close(sess_fd)
+        return _open_instance_lock_at_parent(state_dir, parent_fd, instance, uid)
     finally:
         os.close(parent_fd)
+
+
+def _open_optional_legacy_lock(legacy_dir: Path, instance: str) -> int | None:
+    """Acquire the legacy openai/sessions/<instance>.lock when legacy_dir exists; skip only if absent."""
+    uid = os.geteuid()
+    try:
+        parent_fd = _open_lock_parent_fd(legacy_dir, create_default=False)
+    except FileNotFoundError:
+        return None
+    try:
+        return _open_instance_lock_at_parent(legacy_dir, parent_fd, instance, uid)
+    finally:
+        os.close(parent_fd)
+
+
+def _open_instance_locks(state_dir: Path, instance: str) -> list[int]:
+    """Acquire the primary lock and, for the default root, coordinate with any existing legacy lock."""
+    primary_fd = _open_instance_lock(state_dir, instance)
+    legacy_dir = _legacy_companion_lock_dir(state_dir)
+    if legacy_dir is None:
+        return [primary_fd]
+    try:
+        legacy_fd = _open_optional_legacy_lock(legacy_dir, instance)
+    except BaseException:
+        os.close(primary_fd)
+        raise
+    if legacy_fd is None:
+        return [primary_fd]
+    return [primary_fd, legacy_fd]
 
 
 def _wait_relay_bound(relay_id: str, port: int = RELAY_PORT_MIN) -> None:
@@ -3700,7 +3747,7 @@ def _run_admitted_session(
     try:
         if checkpoint is not None:
             checkpoint()
-        instance_lock_fd = _open_instance_lock(lock_dir, spec["instance"])
+        instance_lock_fds = _open_instance_locks(lock_dir, spec["instance"])
     except BlockingIOError:
         terminal.error(f"Instance '{spec['instance']}' already has an active provider session launch.")
         return 1
@@ -3728,8 +3775,9 @@ def _run_admitted_session(
     except Exception as error:
         return _report_session_error(terminal, error)
     finally:
-        with suppress(OSError):
-            os.close(instance_lock_fd)
+        for lock_fd in reversed(instance_lock_fds):
+            with suppress(OSError):
+                os.close(lock_fd)
         if root is not None and cleanup_state["clean"] and not owner_removes_session_root:
             with suppress(OSError):
                 shutil.rmtree(root)
