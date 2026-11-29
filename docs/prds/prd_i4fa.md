@@ -58,6 +58,18 @@ configuration and policy. One provider can reach this milestone while the others
    fixed `Reply with exactly: ok` prompt. Verify exact `ok`, route attribution, zero tool calls,
    and zero requests through other admitted instances. Document which frontends actually passed.
 
+### Named provider sets
+
+- [x] Validate named subscription sets in the offline [config parser](../../oc_providers/config.py).
+  The parser checks model membership against the exact chosen provider instance and produces
+  distinct canonical declaration and exact config-byte digests. See `codex/named-provider-set-schema`.
+- [ ] Wire the tested schema into the trusted production config reader and pre-admission checks
+  together. Until then, the production reader refuses named-set settings. At wiring, derive the
+  provider instances and set declaration from one trusted file read. Reject a selected set with
+  a disabled default before provider discovery or resource creation. Bind standing approval
+  to the exact config digest and selected set name as well as the declaration digest, which
+  describes the delegation independent of the set name and member enabled state.
+
 ### First inference and model switches
 
 - For a fixed live proof, the operator approves one exact instance, upstream model ID, placement
