@@ -29,7 +29,11 @@ SYSTEM = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 _LEADER_EXITED = b"fixture-native-leader-exited\n"
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 FILE = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+# Linux UAPI (include/uapi/linux/fcntl.h and include/uapi/asm-generic/fcntl.h).
+# Some Python builds omit these names even though the kernel supports sealing.
+_F_ADD_SEALS = 1024 + 9
+_F_GET_SEALS = 1024 + 10
+_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 _PROFILE_FILES = ("registration.json", "credential")
 _MKDIR_REFUSED = {errno.EACCES, errno.EPERM, errno.EROFS}
 _WRITE = ctypes.CDLL(None, use_errno=True).write
@@ -144,7 +148,7 @@ def _seal_image(name, data):
     fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         require(os.write(fd, data) == len(data))
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _SEALS)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
         identity = _identity(os.fstat(fd))
         _verify_image(fd, data, identity)
         return fd, identity
@@ -156,7 +160,7 @@ def _seal_image(name, data):
 def _verify_image(fd, data, identity):
     info = os.fstat(fd)
     require(_identity(info) == identity and info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode))
-    require(info.st_size == len(data) and fcntl.fcntl(fd, fcntl.F_GET_SEALS) & _SEALS == _SEALS)
+    require(info.st_size == len(data) and fcntl.fcntl(fd, _F_GET_SEALS) & _SEALS == _SEALS)
     require(os.pread(fd, len(data) + 1, 0) == data)
 
 
