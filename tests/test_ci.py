@@ -206,6 +206,11 @@ class PortableTests(unittest.TestCase):
             ('python3', '-IB', 'tests/e2e/test_stock_worker_tools_guards.py'),
             ('python3', '-IB', 'tests/e2e/test_stock_worker_tools_turns.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_staging.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_engine.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_restart.py'),
         ]
         seen = []
         roots = set()
@@ -364,7 +369,7 @@ class QualityTests(unittest.TestCase):
             archive.mkdir(parents=True)
             (archive / 'probe.py').touch()
             ci.validate_scope()
-            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/ci/new.py', 'oc_openai/new.py'):
+            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_workflow/new.py'):
                 with self.subTest(name=name):
                     path = ci.ROOT / name
                     path.parent.mkdir(parents=True, exist_ok=True)
