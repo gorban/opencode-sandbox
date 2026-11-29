@@ -1,16 +1,19 @@
 """One-use Claude fake-upstream acceptance with a real local holder journal."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import hashlib
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import select
 import signal
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -18,7 +21,9 @@ from claude_offline_upstream import (
     DIAGNOSTIC_MARKER, MAX_INPUT, MAX_OUTPUT, OfflineUpstream, Operation, PENDING, REFUSED, RESULT_MARKER, Route,
     _Holder,
 )
+from oc_claude.native_dispatch import OfflineAuthorization
 from oc_claude.native_text import HolderRefused
+from oc_providers.worker_handoff import WorkerHandoffBinding, receive_original_worker, send_original_worker
 
 
 REQUEST = "0123456789abcdef0123456789abcdef"
@@ -337,6 +342,161 @@ class OfflineUpstreamTests(unittest.TestCase):
         self.expect(run, attempts=1, accepted=1, settlements=1, successes=1)
         self.assertEqual(sink, [b"ok"])
         self.assertIn("settled", self.names(run))
+
+    def transferred_socket(self, sockets):
+        listener = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        listener.settimeout(2)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        address = listener.getsockname()
+        worker = sockets.enter_context(socket.create_connection(address, timeout=2))
+        accepted, _ = listener.accept()
+        sockets.enter_context(accepted)
+        sibling = sockets.enter_context(socket.create_connection(address, timeout=2))
+        sibling_accepted, _ = listener.accept()
+        sockets.enter_context(sibling_accepted)
+        self.assertEqual(accepted.getpeername(), worker.getsockname())
+        self.assertEqual(sibling_accepted.getpeername(), sibling.getsockname())
+        worker.sendall(b"A")
+        sibling.sendall(b"B")
+
+        receiver, relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with receiver, relay, ThreadPoolExecutor(max_workers=1) as pool:
+            binding = WorkerHandoffBinding("claude--test", "worker-a", "relay-a", address[1])
+            key = b"f" * 32
+            deadline = time.monotonic() + 3
+            transfer = pool.submit(send_original_worker, relay, accepted, binding, key, deadline=deadline)
+            original = sockets.enter_context(receive_original_worker(
+                receiver, binding, key, relay_credentials=(os.getpid(), os.getuid(), os.getgid()), deadline=deadline,
+            ))
+            transfer.result(timeout=3)
+        self.assertEqual(accepted.fileno(), -1)
+        self.assertEqual(original.getpeername(), worker.getsockname())
+        self.assertFalse(original.getblocking())
+        for connection, marker in ((original, b"A"), (sibling_accepted, b"B")):
+            self.assertEqual(select.select([connection], [], [], 2)[0], [connection])
+            self.assertEqual(connection.recv(1), marker)
+        return original, worker, sibling_accepted, sibling
+
+    def check_socket_delivery(self, *, event=None, fault=None, settlement_fault=None, expected):
+        with ExitStack() as sockets:
+            original, worker, sibling_accepted, sibling = self.transferred_socket(sockets)
+            sibling_accepted.setblocking(False)
+            attempts = []
+            sibling_attempts = []
+            settlement_failures = []
+
+            def deliver(payload):
+                self.assertIs(run._publication, False)
+                attempts.append(payload)
+                if fault == "error":
+                    raise OSError("injected worker send error")
+                if fault == "would-block":
+                    raise BlockingIOError("injected worker backpressure")
+                submitted = original.send(payload[:1] if fault == "short" else payload)
+                if submitted != len(payload):
+                    raise HolderRefused()
+
+            def deliver_sibling(payload):
+                sibling_attempts.append(payload)
+                if sibling_accepted.send(payload) != len(payload):
+                    raise HolderRefused()
+
+            root = Path(sockets.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
+            run = OfflineUpstream(root, REQUEST, deliver)
+            other = replace(self.route, instance="claude/other")
+
+            def check_proposals():
+                self.assertEqual(run.worker.propose(GRANT, self.route.proposal(), b"same body"), PENDING)
+                self.assertEqual(run.worker.propose(GRANT, self.route.proposal(), b"same body"), PENDING)
+                self.assertEqual(run.worker.propose(OTHER_GRANT, self.route.proposal(), b"same body"), REFUSED)
+                self.assertEqual(run.worker.propose(GRANT, other.proposal(), b"same body"), REFUSED)
+
+            def expected_settlement():
+                claim = (run.journal / "possibly-sent").read_bytes()
+                record = {
+                    "source": "synthetic",
+                    "claim_sha256": hashlib.sha256(claim).hexdigest(),
+                    "reply_sha256": hashlib.sha256(b"ok").hexdigest(),
+                    "usage": {"input": 7, "output": 2, "paid": 0},
+                }
+                return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+            def barrier(stage):
+                check_proposals()
+                self.assertIs(run._publication, True)
+                self.assertEqual(attempts, [])
+                self.assertEqual(select.select([worker, sibling], [], [], 0)[0], [])
+                if stage == "after_settlement":
+                    settled = run.journal / "settled"
+                    self.assertEqual(settled.read_bytes(), expected_settlement())
+                    if event == "readback":
+                        settled.write_bytes(b"{}")
+                    elif event is not None:
+                        self.transition(run, "after_settlement", event)(stage)
+
+            def fail_settlement(authorization, name, *args):
+                if name == "settled":
+                    settlement_failures.append(name)
+                    raise OSError("injected initial settlement failure")
+                return settlement_step(authorization, name, *args)
+
+            success = expected == b"ok"
+            attempted = event is None and settlement_fault is None
+            check_proposals()
+            with ExitStack() as faults:
+                if settlement_fault is not None:
+                    settlement_step = getattr(OfflineAuthorization, settlement_fault)
+                    faults.enter_context(patch.object(OfflineAuthorization, settlement_fault, fail_settlement))
+                self.assertIs(run.activate(self.operation, barrier=barrier), success)
+            check_proposals()
+            self.assertIs(run._publication, not attempted)
+            self.assertEqual(settlement_failures, ["settled"] if settlement_fault else [])
+            evidence = {item.name: item.read_bytes() for item in run.journal.iterdir()}
+            self.assertLessEqual({"binding", "reservation", "possibly-sent"}, evidence.keys())
+            if settlement_fault == "_publish":
+                self.assertNotIn("settled", evidence)
+            elif event == "readback":
+                self.assertEqual(evidence["settled"], b"{}")
+            else:
+                self.assertEqual(evidence["settled"], expected_settlement())
+            self.assertFalse(run.activate(self.operation))
+            restarted = OfflineUpstream(root, REQUEST, deliver_sibling, grant=OTHER_GRANT)
+            self.assertEqual(restarted.worker.propose(OTHER_GRANT, self.route.proposal(), b"same body"), PENDING)
+            self.assertFalse(restarted.activate(self.operation))
+            run.stop()
+            self.assertFalse(run.activate(self.operation))
+            self.expect(run, attempts=1, accepted=1, settlements=int(settlement_fault is None), successes=int(success))
+            self.expect(restarted)
+            self.assertEqual(run.status, 0)
+            self.assertEqual(attempts, [b"ok"] if attempted else [])
+            self.assertEqual(sibling_attempts, [])
+            self.assertIs(run._publication, not attempted)
+            self.assertIs(restarted._publication, True)
+            self.assertEqual(evidence, {item.name: item.read_bytes() for item in run.journal.iterdir()})
+            original.close()
+            sibling_accepted.close()
+            with worker.makefile("rb") as worker_output, sibling.makefile("rb") as sibling_output:
+                self.assertEqual(worker_output.read(3), expected)
+                self.assertEqual(sibling_output.read(1), b"")
+
+    def test_settled_result_reaches_only_the_original_worker_socket(self):
+        self.check_socket_delivery(expected=b"ok")
+
+    def test_short_or_failed_socket_publication_stays_spent(self):
+        for fault, expected in (("short", b"o"), ("error", b""), ("would-block", b"")):
+            with self.subTest(fault=fault):
+                self.check_socket_delivery(fault=fault, expected=expected)
+
+    def test_post_settlement_refusal_writes_nothing_to_either_socket(self):
+        for event in ("stop", "owner", "expiry", "route", "readback"):
+            with self.subTest(event=event):
+                self.check_socket_delivery(event=event, expected=b"")
+
+    def test_initial_settlement_failure_retains_claim_without_socket_delivery(self):
+        for step in ("_publish", "_readback"):
+            with self.subTest(step=step):
+                self.check_socket_delivery(settlement_fault=step, expected=b"")
 
     def test_private_markers_remain_private_and_job_bytes_remain_readable(self):
         job = self.root / "worker-file"
