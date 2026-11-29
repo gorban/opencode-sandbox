@@ -251,8 +251,9 @@ class StandingApprovalStore:
 
     Paths come from the trusted host caller. The owner-only state directory must
     already exist, and the lock is never rotated or removed by managed writers.
-    Call outside any registry, connection, lease, or exposure fence. Keep prompts
-    and provider discovery outside this store.
+    Take the store lock first. When needed, `authority_fence` takes registry fences
+    inside it. Call outside any registry, connection, lease, or exposure fence.
+    Keep prompts and provider discovery outside this store.
     """
 
     def __init__(self, *, config_dir: Path, state_dir: Path, sandbox_dir: Path):
@@ -344,7 +345,7 @@ class StandingApprovalStore:
                                 held.identity, receipt)
 
     def observe(self) -> ApprovalSnapshot:
-        """Capture the trusted files for proposal preparation outside the lock."""
+        """Take one snapshot under the exclusive lock for later proposal preparation."""
         try:
             with self._locked() as held:
                 return self._snapshot(held)
@@ -357,7 +358,12 @@ class StandingApprovalStore:
         self, expected: ApprovalSnapshot, approved: ApprovalAuthority,
         *, authority_fence: AuthorityFence, checkpoint: Checkpoint,
     ) -> ApprovalSnapshot:
-        """Publish a new attended decision and recheck it before launch admission."""
+        """Publish a new attended decision and recheck it before launch admission.
+
+        An error with `Publication.PUBLISHED` may leave the receipt in force.
+        Do not attach or retry blindly. The caller must reconcile the published
+        decision and have a revocation path before using the store at launch.
+        """
         publication = Publication.UNCHANGED
         try:
             with self._locked() as held:
@@ -427,6 +433,8 @@ class StandingApprovalStore:
 
         The receipt left by this operation still covers only its original bytes.
         Any new standing decision uses commit() with a fresh observation.
+        The caller must validate the bytes before calling. The installed file is
+        mode 0600.
         """
         if type(data) is not bytes or len(data) > MAX_CONFIG_BYTES:
             raise StandingApprovalError("approval_invalid_config")
