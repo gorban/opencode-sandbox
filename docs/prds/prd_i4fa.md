@@ -116,6 +116,25 @@ configuration and policy. One provider can reach this milestone while the others
   credentials to isolated `agy`, and known-present private home, keyring and socket
   denial to worker and relay. Verify that non-subscription fallback is unavailable.
 
+### Shared-scope exposure foundation
+
+The offline `oc_openai/scoped_exposure.py` helper serializes compatible OpenAI profiles on the
+canonical exposure lock. Its private anchor binds the exact journal bytes, and claim admission
+reserves space for maximum supported terminal usage, including overage. Scratch tests cover
+contention, interruption, stale and partial publications, and exact settlement.
+
+- [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
+  rollback or loss of both files before wiring any public dispatch path. Require separate review
+  of shared enforcement across existing and named sends.
+- [ ] Before wiring, define attended recovery under the canonical lock and writer fence for a
+  proven unsent claim, a settled overage, an interrupted journal and anchor publication, and a
+  full journal. Require independent evidence before releasing an unresolved claim. Keep ambiguous
+  writes held, preserve the old anchor and evidence when reconciling or rotating, and verify that
+  prior operations cannot replay after recovery.
+- [ ] Set and enforce a deadline for the first write while the canonical lock is held. Test that
+  a stalled writer cannot hold other scopes past that bound. Review the ledger interface used
+  by the scoped journal before enabling both writers on the same scope.
+
 ## Parallel lanes
 
 | Owner | First slice | Boundaries |
