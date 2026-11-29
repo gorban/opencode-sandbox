@@ -42,6 +42,11 @@ class LocalGoogleTextBroker(SessionBroker):
                 release.deny_release()
             elif allowed:
                 release.record_outcome("removed")
+                # A signal can latch without acquiring the fence while the
+                # release gate records its outcome. Never expose that outcome
+                # as confirmed when the owner stopped before publication.
+                if not self._attended.checkpoint():
+                    release.deny_release()
 
     def _trigger_revocation(self, *, exposure=False, exclude_peer=None):
         with self._attended.fence():

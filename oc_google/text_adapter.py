@@ -227,12 +227,18 @@ def _slot_handle(preflight, index, port, job, broker, release):
             raise ProviderIntegrityError("google_attended_relay_unwired", "The strict Google relay is fixture-only.")
         return _build_relay_args(spec, job, slot_index=index, port=port, provider_label=route)
 
+    def release_confirmed():
+        if isinstance(broker, LocalGoogleTextBroker) and not broker._attended.checkpoint():
+            release.deny_release()
+            return False
+        return release.is_release_confirmed()
+
     return SlotHandle(
         slot_index=index, scoped_id=preflight.spec.scoped_id, provider_label=route, port=port,
         job=job, broker=broker, lease=job.lease, build_relay_args=relay_args,
         mark_relay_created=release.mark_relay_created, confirm_relay_removed=release.confirm_relay_removed,
         authorize_lease_release=release.authorize_release, deny_lease_release=release.deny_release,
-        bind_release_authority=release.bind_authority, lease_release_confirmed=release.is_release_confirmed,
+        bind_release_authority=release.bind_authority, lease_release_confirmed=release_confirmed,
         relay_paths=RelayMountPaths(job.source_dir, job.provider_socket, job.grant, job.proof_file),
         revoke_grant=job.revoke, close_broker=broker.close, activate_route=job.activate,
         route_state=lambda: OpenAISessionAdapter._job_route_state(job),

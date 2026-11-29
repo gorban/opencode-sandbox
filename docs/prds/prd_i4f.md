@@ -65,7 +65,8 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Qualify a provider-private synthetic local text delivery path with the exact original
   worker TCP socket, durable receipt readback, bounded physical writes, and sticky stop/revoke
   checks (`codex/gemini-local-delivery`). The old broker-to-relay path could record delivery while
-  the worker received zero bytes; the regression is red there and green on this branch. The
+  the worker received zero bytes. The strict path now tests a failed first physical worker write;
+  a separate legacy-frame check confirms the strict broker rejects that frame before inference. The
   focused tests, real-Podman security suite, and isolated enforcing guest passed. This core is
   not registered for production admission. The shared prepared route, live holder, account,
   egress, and native tool gates above remain open.

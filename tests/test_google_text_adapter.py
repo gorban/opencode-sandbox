@@ -264,7 +264,7 @@ class GoogleTextAdapterTests(unittest.TestCase):
         self.assertEqual(self._broker_request(selected, TOKEN, _stock_body())[0], 403)
         self.assertEqual(len(self.prompts), 1)
 
-    def test_legacy_queue_cannot_publish_delivery_before_worker_write(self):
+    def test_legacy_queue_is_rejected_before_strict_owner_inference(self):
         slot = self._open()
         receipt = self.root / "google-acp-handoff.json"
 
@@ -280,14 +280,25 @@ class GoogleTextAdapterTests(unittest.TestCase):
             broker.connect(str(slot.relay_paths.provider_socket))
             client.settimeout(5)
             client.sendall(_http_request(slot, TOKEN, _stock_body()))
-            with patch.object(session_relay.relay, "deliver", side_effect=drop_before_first_worker_write):
+            with patch.object(session_relay.relay, "deliver", side_effect=drop_before_first_worker_write) as deliver:
                 try:
                     session_relay.forward_stream(relay, broker, slot.lease, slot.job.relay_proof, time.monotonic() + 5)
                 except OSError:
                     pass
             relay.close()
             self.assertEqual(_read_closed(client), b"")
+        self.assertEqual(deliver.call_count, 0)
+        self.assertEqual(self.prompts, [])
         self.assertFalse(receipt.exists(), "queued UDS bytes were recorded as submitted to the worker")
+
+    def test_strict_first_physical_worker_write_failure_keeps_claim_unsettled(self):
+        from oc_google.text_delivery import OriginalWorker
+
+        slot = self._open()
+        with patch.object(OriginalWorker, "_send", autospec=True, side_effect=OSError("first write failed")) as send:
+            self.assertEqual(self._strict_wire(slot, TOKEN, _stock_body()), b"")
+        self.assertEqual(send.call_count, 1)
+        self._assert_spent_and_held(slot)
 
     def test_handoff_counts_exact_worker_wire_with_normal_half_close(self):
         slot = self._open()
@@ -630,6 +641,37 @@ class GoogleTextAdapterTests(unittest.TestCase):
 
     def test_pending_stop_from_bound_authority_denies_release(self):
         self._assert_bound_release(pending_stop=True)
+
+    def test_pending_stop_at_release_outcome_keeps_hold(self):
+        from oc_openai.session_adapter import _SlotReleaseGate
+
+        slot = self._open()
+        self.assertTrue(self._strict_wire(slot, TOKEN, _stock_body()).endswith(b"0\r\n\r\n"))
+        record = _SlotReleaseGate.record_outcome
+
+        def latch_before_record(gate, outcome):
+            slot.broker._attended.latch_pending_stop()
+            return record(gate, outcome)
+
+        with patch.object(_SlotReleaseGate, "record_outcome", autospec=True, side_effect=latch_before_record):
+            self.stack.close()
+        self.assertFalse(slot.lease_release_confirmed())
+        self.assertTrue((self.root / "google-acp-handoff.json").exists())
+
+    def test_pending_stop_just_after_release_outcome_keeps_hold(self):
+        from oc_openai.session_adapter import _SlotReleaseGate
+
+        slot = self._open()
+        self.assertTrue(self._strict_wire(slot, TOKEN, _stock_body()).endswith(b"0\r\n\r\n"))
+        record = _SlotReleaseGate.record_outcome
+
+        def latch_after_record(gate, outcome):
+            record(gate, outcome)
+            slot.broker._attended.latch_pending_stop()
+
+        with patch.object(_SlotReleaseGate, "record_outcome", autospec=True, side_effect=latch_after_record):
+            self.stack.close()
+        self.assertFalse(slot.lease_release_confirmed())
 
     def test_current_bound_authority_confirms_release(self):
         self._assert_bound_release(pending_stop=False)
