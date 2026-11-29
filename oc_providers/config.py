@@ -490,6 +490,12 @@ def parse_profile_set_config(
     parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
         raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+    return _profile_sets_from_snapshot(parsed, raw, expected_instances)
+
+
+def _profile_sets_from_snapshot(
+    parsed: dict, raw: bytes, expected_instances: tuple[ProviderInstanceSpec, ...]
+) -> ProfileSetConfig:
     instances = {(item.kind, item.label): item for item in expected_instances}
     known = set(instances)
     _parse_provider_defaults(parsed.get("provider_defaults"), known)
@@ -505,6 +511,23 @@ def parse_profile_set_config(
     if selector is not None and selected is None:
         raise ProviderConfigError(_ERR_INVALID, "[launch].profile_set must reference a declared profile set")
     return ProfileSetConfig(selected, tuple(sets.values()), hash_providers_config_bytes(raw))
+
+
+def _parse_standing_policy_config(
+    raw: bytes, *, sandbox: Path
+) -> tuple[tuple[ProviderInstanceSpec, ...], ProfileSetConfig]:
+    """Validate instances and selected set from a single protected snapshot."""
+    parsed = _decode_provider_config_bytes(raw)
+    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
+        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
+    sets = _profile_sets_from_snapshot(parsed, raw, instances)
+    selected = sets.selected
+    if selected is not None and not any(
+        member.provider == selected.default_provider and member.enabled for member in selected.members
+    ):
+        raise ProviderConfigError(_ERR_INVALID, "selected profile set default is disabled")
+    return instances, sets
 
 
 def load_provider_config_with_digest(
