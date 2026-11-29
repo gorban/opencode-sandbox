@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from oc_workflow.builtin_pipeline import stage_successor_step_inputs_from_store
 from oc_workflow.canonical import (
     canonical_json_str,
     compute_run_parameters_digest,
@@ -33,6 +34,7 @@ from oc_workflow.errors import (
     ERR_STORE_DEGRADED_HALT,
     ERR_UNSUPPORTED_ROLE,
     LeaseCheckUnavailableError,
+    MaterializationError,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
@@ -59,6 +61,7 @@ from oc_workflow.ports import (
     Role,
 )
 from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
+from oc_workflow.spool import VerifyEvidence
 from oc_workflow.staging import WorkflowStagingManager
 from oc_workflow.store import (
     open_workflow_store,
@@ -897,12 +900,30 @@ class TestFlowBAndFlowC(_EngineTestBase):
         self.assertIsNotNone(d2)
         assert d2 is not None
         self.assertEqual(d2.step_id, "main.s2")
+        with self.assertRaises(WorkflowSchemaError) as ctx_req:
+            self.engine.apply_step_or_tool_result(
+                run_id=run_id,
+                step_id=d2.step_id,
+                lease_epoch=d2.lease_epoch,
+                grant_generation=d2.grant_generation,
+                outcome_code="verify_failed",
+            )
+        self.assertEqual(ctx_req.exception.code, "VERIFY_EVIDENCE_REQUIRED")
+        ev1 = VerifyEvidence(
+            exit_code=1,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="b" * 40,
+            candidate_tree_oid="c" * 40,
+            output_excerpt="round-1 pytest failure",
+        )
         tr2 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d2.step_id,
             lease_epoch=d2.lease_epoch,
             grant_generation=d2.grant_generation,
             outcome_code="verify_failed",
+            verify_evidence=ev1,
         )
         self.assertFalse(tr2.terminal)
         self.assertEqual(tr2.next_state_name, "implement_and_review")
@@ -917,11 +938,28 @@ class TestFlowBAndFlowC(_EngineTestBase):
         self.assertEqual(counts["safe_run_verify->verify_failed->implement_and_review"], 1)
         self.assertEqual(lane["spawns_used"], 1)
 
-        # Round 2: implement_and_review (main.s3) -> safe_run_verify (main.s4) -> verify_failed (exhausted -> failed!)
+        # Round 2: normal dispatch MUST refuse to lease main.s3 until committed verify feedback is staged
+        with self.assertRaises(MaterializationError) as ctx_unmat:
+            self.engine.schedule_next_step(run_id=run_id)
+        self.assertEqual(ctx_unmat.exception.code, "STEP_INPUTS_NOT_MATERIALIZED")
+        self.assertIsNone(self.engine.schedule_next_step())
+
+        staged_s3 = stage_successor_step_inputs_from_store(
+            store=self.store,
+            state_root=self.state_dir,
+            run_id=run_id,
+            lane_key="main",
+            successor_step_id="main.s3",
+        )
+        self.assertIsNotNone(staged_s3.feedback_sha256)
+
         d3 = self.engine.schedule_next_step(run_id=run_id)
         self.assertIsNotNone(d3)
         assert d3 is not None
         self.assertEqual(d3.step_id, "main.s3")
+        self.assertEqual(d3.input_spool_relpath, "inputs/main/main.s3")
+        self.assertEqual(d3.task_brief_sha256, staged_s3.task_brief_sha256)
+        self.assertEqual(d3.feedback_sha256, staged_s3.feedback_sha256)
         self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d3.step_id,
@@ -933,12 +971,21 @@ class TestFlowBAndFlowC(_EngineTestBase):
         self.assertIsNotNone(d4)
         assert d4 is not None
         self.assertEqual(d4.step_id, "main.s4")
+        ev2 = VerifyEvidence(
+            exit_code=2,
+            passed=False,
+            base_commit_sha=BASE_SHA,
+            candidate_commit_sha="d" * 40,
+            candidate_tree_oid="e" * 40,
+            output_excerpt="round-2 pytest failure",
+        )
         tr4 = self.engine.apply_step_or_tool_result(
             run_id=run_id,
             step_id=d4.step_id,
             lease_epoch=d4.lease_epoch,
             grant_generation=d4.grant_generation,
             outcome_code="verify_failed",
+            verify_evidence=ev2,
         )
         self.assertTrue(tr4.terminal)
         self.assertEqual(tr4.next_state_name, "failed")

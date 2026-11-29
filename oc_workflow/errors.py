@@ -43,6 +43,26 @@ class LeaseCheckUnavailableError(WorkflowLeaseError):
     """Raised fail-closed when local human InputLease state cannot be read."""
 
 
+class WorkspaceProbeError(WorkflowError):
+    """Raised when WorkspaceProbe fencing, clean-git verification, or spool publish fails closed."""
+
+
+class MaterializationError(WorkflowStoreError):
+    """Raised when built-in workflow/skill asset loading or step input staging fails closed."""
+
+
+class InboxError(WorkflowError):
+    """Base error for Tier-B Human Inbox posting, paging, and display-bound resolution."""
+
+
+class GatePostError(InboxError):
+    """Raised when post_gate refuses a gate posting fail-closed before mutating SQLite."""
+
+
+class InboxResolveError(InboxError):
+    """Raised when inbox_resolve rejects a resolution attempt with a closed reason code."""
+
+
 # Wave 1 closed compile-time / admission error codes
 ERR_WAVE1_USER_WORKFLOW_UNSUPPORTED = "WAVE1_USER_WORKFLOW_UNSUPPORTED"
 ERR_WAVE1_MODE_UNSUPPORTED = "WAVE1_MODE_UNSUPPORTED"
@@ -80,3 +100,24 @@ ERR_AWAKEABLE_EXPIRED = "AWAKEABLE_EXPIRED"
 ERR_MAX_BATCH_CARD_RUNS_EXCEEDED = "MAX_BATCH_CARD_RUNS_EXCEEDED"
 ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN = "OBSERVE_ONLY_EFFECT_FORBIDDEN"
 ERR_HUMAN_INPUT_LEASE_ACTIVE = "HUMAN_INPUT_LEASE_ACTIVE"
+
+# Wave 1B pipeline, WorkspaceProbe, and Human Inbox closed error codes
+ERR_SYNTHETIC_TO_LIVE_SUBSTITUTION_DENIED = "SYNTHETIC_TO_LIVE_SUBSTITUTION_DENIED"
+ERR_EMPTY_DIFF_NO_CHANGES = "EMPTY_DIFF_NO_CHANGES"
+ERR_PROBE_DIFF_TOO_LARGE = "PROBE_DIFF_TOO_LARGE"
+ERR_LANE_PROBE_FENCE_UNPROVABLE = "LANE_PROBE_FENCE_UNPROVABLE"
+ERR_LANE_UNMANAGED_RESTART_POLICY = "LANE_UNMANAGED_RESTART_POLICY"
+ERR_LANE_OWNERSHIP_MISMATCH = "LANE_OWNERSHIP_MISMATCH"
+ERR_LANE_WORKTREE_BIND_MISMATCH = "LANE_WORKTREE_BIND_MISMATCH"
+ERR_LANE_CONTAINER_STILL_ALIVE = "LANE_CONTAINER_STILL_ALIVE"
+ERR_LANE_CONTAINER_CGROUP_NOT_QUIESCED = "LANE_CONTAINER_CGROUP_NOT_QUIESCED"
+ERR_WORKTREE_PROBE_IN_PROGRESS = "WORKTREE_PROBE_IN_PROGRESS"
+ERR_WORKTREE_REPLACEMENT_WRITER_DETECTED = "WORKTREE_REPLACEMENT_WRITER_DETECTED"
+ERR_PROBE_LIFECYCLE_FENCE_BROKEN = "PROBE_LIFECYCLE_FENCE_BROKEN"
+ERR_CONTENT_TOO_LARGE_NO_APPROVE = "CONTENT_TOO_LARGE_NO_APPROVE"
+ERR_CONTENT_TOO_LARGE_NO_ACTIONS = "CONTENT_TOO_LARGE_NO_ACTIONS"
+ERR_EVIDENCE_NOT_VIEWED = "EVIDENCE_NOT_VIEWED"
+ERR_TARGET_CHANGED = "TARGET_CHANGED"
+ERR_STALE_ITEM_REVISION = "STALE_ITEM_REVISION"
+ERR_STEP_SUPERSEDED = "STEP_SUPERSEDED"
+ERR_UNAUTHORIZED = "UNAUTHORIZED"

@@ -6,7 +6,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from oc_providers import config as provider_config
 from oc_providers.config import (
     CONFIG_FILENAME,
     MAX_CONFIG_BYTES,
@@ -280,6 +282,44 @@ class ProviderProfileSetTests(unittest.TestCase):
                 config_path.write_text(_DECLARATIONS + addition, encoding="utf-8")
                 with self.assertRaisesRegex(ProviderConfigError, "invalid fields in .*launch|unexpected top-level"):
                     load_provider_config(config_dir=directory, sandbox_dir=directory.parent / "unused-sandbox")
+
+    def test_managed_snapshot_keeps_legacy_selection_and_digests_dormant_declarations(self):
+        legacy = _DECLARATIONS + '[launch]\nmini = true\ndefault_provider = "openai/meridian"\n'
+        with tempfile.TemporaryDirectory(prefix="oc-profile-set-test-") as tmp:
+            directory = Path(tmp)
+            options = {"config_dir": directory, "sandbox_dir": directory.parent / "unused-sandbox"}
+            load = provider_config.load_managed_provider_config_with_digest
+            self.assertEqual(load(**options), (None, None))
+            path = directory / CONFIG_FILENAME
+            path.write_text(legacy, encoding="utf-8")
+            path.chmod(0o600)
+            baseline = provider_config.load_provider_config_with_digest(**options)
+            self.assertEqual(load(**options), baseline)
+
+            dormant = (legacy + _SET).encode("utf-8")
+            path.write_bytes(dormant)
+            reader = provider_config._read_trusted_toml_bytes
+            with patch.object(provider_config, "_read_trusted_toml_bytes", wraps=reader) as read:
+                snapshot, digest = load(**options)
+            read.assert_called_once()
+            self.assertEqual(snapshot, baseline[0])
+            self.assertEqual(digest, hash_providers_config_bytes(dormant))
+            self.assertNotEqual(digest, baseline[1])
+
+    def test_managed_snapshot_rejects_malformed_sets_and_disabled_selected_defaults(self):
+        disabled = _DECLARATIONS.replace("[providers.openai.harbor]\nenabled = true",
+                                         "[providers.openai.harbor]\nenabled = false")
+        malformed = _SET.replace('"gpt-extra"', 'false')
+        for raw, reason in (
+            (_DECLARATIONS + malformed, "invalid profile set member model ID"),
+            (disabled + _SAMPLE, "selected profile set default is disabled"),
+        ):
+            with (self.subTest(reason=reason),
+                  patch.object(provider_config, "_read_trusted_toml_bytes", return_value=raw.encode("utf-8")),
+                  self.assertRaisesRegex(ProviderConfigError, reason)):
+                provider_config.load_managed_provider_config_with_digest(
+                    config_dir=Path("/fixture-config"), sandbox_dir=Path("/fixture-sandbox")
+                )
 
 
 if __name__ == "__main__":
