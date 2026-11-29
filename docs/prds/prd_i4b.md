@@ -38,6 +38,9 @@ open.
   child was active retired both placements and their private scratch with no reply.
 - [ ] Qualify the project's exact live topology and registration placement before
   enabling subscription inference through that launcher.
+- [ ] Qualify the offline native text holder with a fake child before wiring the
+      ordinary Full and Mini managed launch. See the
+      [native text walkthrough](spikes/i4f/claude-native-text/WALKTHROUGH.md).
 
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) ·
 [Claude Code authentication and compliance](https://code.claude.com/docs/en/legal-and-compliance)
