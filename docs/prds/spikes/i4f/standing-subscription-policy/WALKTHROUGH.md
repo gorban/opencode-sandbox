@@ -166,13 +166,44 @@ A missing, renamed, recreated or replaced root or lock denies use. An
 original holder detecting identity loss stops new effects and treats any
 in-progress mutation as uncertain. A fresh caller holding a replacement
 inode cannot perform policy effects while the original holder can still act.
-No ordinary read or recovery can rebind the authority. A separate attended
-authority reset first proves quiescence of every holder and writer from the
-old incarnation. It durably retires that incarnation and starts with no
-grants under a newer independent store incarnation. It never carries over
-old receipts or clears exposure holds. Qualification of non-reusable identity
-and exclusion of incompatible writers is required before deployment. The
-scratch tests model the independent identity evidence.
+No ordinary read or recovery can rebind the authority. Qualification of
+non-reusable identity and exclusion of incompatible writers is required before
+deployment. The scratch tests model the independent identity evidence.
+
+### Attended reset and drain
+
+The independent continuity authority serializes entry and reset for the exact
+store incarnation. After acquiring and validating the permanent lock, every
+effect-capable caller enters that independent scope. Entry atomically checks
+that the incarnation is open and registers a permit for that operation.
+The caller retains the permit through its last effect and terminal verification.
+A lock descriptor, a cached continuity check and a lease timeout confer no
+permit. An interrupted holder remains accounted for until its release or
+independently verified loss of its ability to act.
+
+For an exact attended reset, atomically publish and verify a durable
+reset-pending state in that same independent scope. This closes entry for the
+old incarnation and freezes the cohort of prior permits before checking
+quiescence. Any caller paused before acquiring the original lock or before
+entering continuity must still obtain a permit after it resumes. It refuses
+while reset is pending and after retirement, even if the original lock name
+and inode have been restored. If entry won before closure, reset waits for that
+permit to drain or proves its holder can no longer act. A process count or an
+empty enumeration taken before closure cannot establish quiescence.
+
+Only after independent proof of quiescence may reset durably retire the old
+incarnation and provision a newer one with no grants. The reset orchestration
+uses the independent entry state without relying on the possibly lost local
+lock. It releases the continuity operation lock before waiting for holders,
+so an old holder can complete and release its permit. The durable entry
+barrier remains in force through the wait, verified retirement and any
+crash or restart. A restart with interrupted or ambiguous reset evidence
+refuses entry and resumes protected reconciliation. If begin is independently
+proven to have left no pending state, the reset ends before any enumeration
+or retirement. If a prior permit cannot be accounted for, retain the hold.
+Verify the old incarnation is permanently retired and the new one has its
+own bound root, lock and empty policy before admitting any new grant. Reset
+never carries over old receipts or clears exposure holds.
 
 Call only bounded local operations within the writer, continuity and
 observation fences.
@@ -291,7 +322,8 @@ Never remove or roll back monotonic revision evidence to revoke.
 | Owner subtraction | Break the config, registry, billing, and exposure observations individually and confirm exact authorized removal still commits. Restore previous evidence and require zero use of the removed rule while unrelated unchanged rules remain eligible. |
 | Exposure | Absent enforceability, exhausted limits, a same-scope hold through a different rule, and a wrong-scope observation deny. An unrelated hold allows an eligible rule. Replacement and restart preserve the scope's hold and budget. |
 | Races and cancellation | Race publication, revocation and fenced use in both orders. Exercise cancel or owner loss just before acceptance and after acceptance but before local intent removal. In both orders lose responses and restart. Before acceptance there is no grant. After acceptance verify pending denial and an exact terminal result or independent reconciliation. Confirm no fenced effect after committed revocation. |
-| Permanent writer identity | Hold the initialized lock in one caller, then replace its name with a new inode before another caller opens it for the first time. Existing control and payload still match. The fresh caller must refuse admission, publication, revocation and recovery without effects. Resume the original holder after replacement and verify its next check denies. Repeat with the protected root replaced and with reused numeric inode identity but a different incarnation. With the original lock intact, race admission against revocation in both orders and require zero use after committed revocation. Refuse reset while an original holder can act, and verify an authorized reset carries no old grants. |
+| Permanent writer identity | Hold the initialized lock in one caller, then replace its name with a new inode before another caller opens it for the first time. Existing control and payload still match. The fresh caller must refuse admission, publication, revocation and recovery without effects. Resume the original holder after replacement and verify its next check denies. Repeat with the protected root replaced and with reused numeric inode identity but a different incarnation. With the original lock intact, race admission against revocation in both orders and require zero use after committed revocation. |
+| Reset entry and drain | Pause a caller before acquiring the original lock, then close old-incarnation entry and begin the quiescence check. Resume it against the intact lock and against a reattached original lock. Both paths must deny before any effect. Repeat with the caller paused after flock and before entry. Reverse the order by granting a permit just before closure, then verify reset cannot retire until that effect and its terminal verification finish or loss of authority is proved. Interrupt and restart before and after closure, drain, and durable retirement. A verified pending or ambiguous reset must stay closed, including when an original holder is unaccounted for. Verify the new incarnation has no old grants. |
 | Replay and interruption | Restore old payload or config against the current control. Interrupt before and after continuity begin, bootstrap creation, file/dir fsync, replacement, readback, local intent removal and continuity finish. Assert held restart, exact verified recovery, and fresh approval. Exercise missing, conflicting, unrelated and stale prepared files and prove recovery removes only those with matching ownership. |
 | Boundaries | Observe all effects in scratch directories with fake sources and a local fenced counter. No provider call, upstream credential, reservation, system resource or worker-controlled authority is used. |
 
