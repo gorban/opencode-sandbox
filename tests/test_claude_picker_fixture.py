@@ -68,21 +68,26 @@ class SourceProjectionTests(unittest.TestCase):
                          (ROOT / guest.BROKER).read_text())
 
     def test_rejects_unpinned_bytes_unsafe_member_and_missing_or_duplicate_seams(self):
+        data = self.archive()
+        wrong_digest = "0" * 64
         with self.assertRaisesRegex(ValueError, "SHA-256"):
-            guest.project(self.archive(), "0" * 64)
+            guest.project(data, wrong_digest)
         unsafe = tarfile.TarInfo("../outside")
         data = self.archive(extra=unsafe)
+        digest = sha256(data).hexdigest()
         with self.assertRaisesRegex(ValueError, "unsafe source archive path"):
-            guest.project(data, sha256(data).hexdigest())
+            guest.project(data, digest)
         duplicate = tarfile.TarInfo(guest.SUPPORT)
         data = self.archive(extra=duplicate)
+        digest = sha256(data).hexdigest()
         with self.assertRaisesRegex(ValueError, "unexpected source archive member"):
-            guest.project(data, sha256(data).hexdigest())
+            guest.project(data, digest)
         for text in ("# seam absent\n", guest.PLAN_SEAM * 2):
             with self.subTest(text=text):
                 data = self.archive(admission=text.encode())
+                digest = sha256(data).hexdigest()
                 with self.assertRaisesRegex(ValueError, "launcher seam changed"):
-                    guest.project(data, sha256(data).hexdigest())
+                    guest.project(data, digest)
 
     def test_guest_engine_allows_only_the_explicit_full_id_of_its_running_devbox(self):
         devbox = "d" * 64
