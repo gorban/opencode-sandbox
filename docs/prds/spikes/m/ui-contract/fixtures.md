@@ -25,7 +25,7 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 | `pl-gate-too-large` (W1) | 15:58:00 | as `pl-gate-open`, `evidence_artifact` `size_bytes` 300000, `page_bytes` 16384, `total_pages` 19, `content_too_large: true`; actions `request_changes` and `reject` only | no pager, no approving control |
 | `pl-gate-too-large-17` (W1) | 15:58:00 | as `pl-gate-open`, `size_bytes` 262131 (87377 characters of 3 bytes), `total_pages` 17, `content_too_large: true`; actions as above | a size under 256 KiB that is still too large |
 | `pl-gate-run-paused` (W1) | 15:58:00 | as `pl-gate-open`; the daemon restarted 15:57:00 (epoch `E2`); `run-pl-01` `paused` (generation 1); `apr-pl-06`, a `workflow_resume_batch` bound to `E2`, is pending and reserves generation 2 for `run-pl-01` | `RUN_PAUSED` |
-| `pl-gate-pin-anomaly` (W1) | 15:58:00 | as `pl-gate-open` but `pin_state: "anomaly"` (the pins and pin inputs absent), `pin_verified: false`, `pin_anomaly: true`, `anomaly_reason: review_pin_mismatch`, `review_ready: false`. Variant `pl-gate-pin-anomaly-badid` (the same scenario with other stored data, not a new one): the stored `repo_id` is `Repo\u202eA`, so `anomaly_reason: malformed_pin_input`; variant `pl-gate-pin-anomaly-norun`: no `workflow_runs` row, so `anomaly_reason: workflow_run_missing`; the other seven reasons are data variants in the V7 corpus | no approving action; `reject` and `request_changes` enabled, binding the revision, digest and tag |
+| `pl-gate-pin-anomaly` (W1) | 15:58:00 | as `pl-gate-open` but `pin_state: "anomaly"` (the pins and pin inputs absent), `pin_verified: false`, `pin_anomaly: true`, `anomaly_reason: review_pin_mismatch`, `review_ready: false`. Variant `pl-gate-pin-anomaly-badid` (the same scenario with other stored data, not a new one): the stored `repo_id` is `Repo\u202eA`, so `anomaly_reason: malformed_pin_input`; variant `pl-gate-pin-anomaly-norun`: no `workflow_runs` row, so `anomaly_reason: workflow_run_missing`; the other seven reasons are data variants in the V7 corpus | no approving action; `reject` is the only action, binding the revision, digest and tag |
 | `pl-gate-revised` (W1) | 16:01:00 | host appended a note at 16:00:10: `hi-pl-01` rev 2, new `content_digest` | stale tab |
 | `pl-gate-target-changed` (W1) | 16:06:00 | agent pushed `C2` at 16:02:00; item unchanged (rev 1, pins `C1`) | `TARGET_CHANGED` |
 | `pl-gate-superseded` (W1) | 16:06:00 | lease revoked 16:04:20; run `revoked`; `hi-pl-01` status `superseded` | states sheet "Revoked" |
@@ -53,12 +53,14 @@ Wave 1 rows (W1) are the first slice, Wave 2 rows (W2) widen it.
 | `reject.ok` | `pl-gate-open`, rev 1, `reject`, no page fetched | ok, receipt |
 | `reject.too-large.ok` | `pl-gate-too-large`, `reject` | ok, receipt |
 | `reject.pin-anomaly.ok` | `pl-gate-pin-anomaly`, `reject`, the revision, digest and `pin_state: "anomaly"` | ok, receipt carrying the live row's pin values as `observed_*` and `pin_anomaly: true` |
-| `request_changes.pin-anomaly.ok` | `pl-gate-pin-anomaly`, `request_changes`, the same binding | ok, receipt as above; the lane binding holds no pin values |
+| `.pin-anomaly.approve` | `pl-gate-pin-anomaly`, `approve` (the stored `mark_reviewed` id) with the matching tag; and `choose_option` | `INVALID_ACTION_FOR_REVISION`, zero receipt, nothing consumed |
+| `.pin-anomaly.request-changes` | `pl-gate-pin-anomaly` and `pl-gate-pin-anomaly-norun`, `request_changes` with the matching tag | `INVALID_ACTION_FOR_REVISION`, zero receipt, nothing consumed |
+| `.pin-anomaly.lane-moved` | `pl-gate-pin-anomaly`, the item left pending and its awakeable invalidated (a tamper; a second row with it consumed, a third expired), `reject` | `STEP_SUPERSEDED` (`AWAKEABLE_EXPIRED` for the expired one), nothing consumed |
 | `reject.pin-anomaly-norun.ok` | `pl-gate-pin-anomaly-norun`, `reject`, the same binding | ok, receipt as above; no run, lane or lease value was read |
 | `reject.pin-anomaly-badid.ok` | `pl-gate-pin-anomaly-badid`, `reject`, the same binding | ok, receipt as above; the bad `repo_id` is only the `observed_*` row value, in no frame |
 | `.pin-anomaly.nine-pin-frame` | `pl-gate-pin-anomaly`, `reject` with the six pins in the frame, tagged `anomaly` | `FRAME_INVALID`, zero receipt |
 | `.pin-anomaly.tag-mismatch` | `pl-gate-pin-anomaly`, a frame tagged `normal` with the six pins | `TARGET_CHANGED`, nothing consumed |
-| `.pin-anomaly.tag-forged` | `pl-gate-open` (a normal row), `reject` and then `mark_reviewed`, each with the revision, digest and `pin_state: "anomaly"` | `TARGET_CHANGED`, nothing consumed; no spool hashed for `reject` |
+| `.pin-anomaly.tag-forged` | `pl-gate-open` (a normal row), `reject` and then `mark_reviewed`, each with the revision, digest and `pin_state: "anomaly"` | `reject`: `TARGET_CHANGED`, nothing consumed, no spool hashed; `mark_reviewed`: `INVALID_ACTION_FOR_REVISION` at the kind check |
 | `decision.ok` | `pl-decision-open`, `choose_option` ordinal 2, no pins | ok, receipt |
 | `decision.STALE_ITEM_REVISION` | rev 1 displayed against a revised `hi-pl-03` | error |
 
