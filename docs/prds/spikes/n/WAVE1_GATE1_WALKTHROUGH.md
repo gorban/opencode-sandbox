@@ -29,7 +29,7 @@ All four sections bind to one unified storage, authority, wire, and spool contra
 | **Dashboard Wire Contract (`oc.dashboard@1`), UTF-8 Paging & Evidence Coverage** | Canonical dashboard wire contract is **`oc.dashboard@1`** ([UI contract](../m/ui-contract/WALKTHROUGH.md) / Gap M3.6: `inbox.list`, `inbox.get`, `inbox.artifact(item_id, blob_sha256, cursor?)` via `partition_utf8_pages(raw_bytes, 16384)` stepping back `<= 3` bytes to preserve UTF-8 codepoints up to `MAX_APPROVABLE_PAGES = 16` / `256 KiB` cap, `workspace.header`, `command.inbox.resolve`, `command.workflow.start`, `command.approval.decide` incl. `workflow_resume_batch` capped at 16 active runs, `open <-> pending` status bijection, `2 KiB` `note` cap, zero optional `code_review` pins; native UDS transport authenticates via bidirectional `bridge.hello_begin`/`bridge.hello` proofs keyed by derived `K = HKDF-SHA-256(...)`, [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)). `total_pages` is pinned in `evidence_with_spool` (`content_digest` + `review_pin_v2_sha256`) and cross-checked across `list`/`get`/`artifact`/`resolve`. Session retirement distinguishes `retired` (immediately rejects new commands and evicts `EvidenceCoverageLedger`) from `quiesced` (all in-flight Tier-A `dashboard_ops` rows settled via controller-locked `receipt_for` + tombstones, [§1.3](../m/ui-contract/WALKTHROUGH.md#13-commands-writes), [§1.8](../m/ui-contract/WALKTHROUGH.md#18-sessions-and-transports)). Host enforces in-memory **`EvidenceCoverageLedger`** (`(session_id, session_generation, item_id, item_revision, artifact_digest) -> fetched_pages`, cleared on session retirement or revision change/supersession) inside `inbox_resolve`'s `BEGIN IMMEDIATE` for approving actions (`mark_reviewed` / `approve`), failing closed with `EVIDENCE_NOT_VIEWED` if any page is unfetched. Diffs `> 256 KiB` or `> 16` pages (`<= 4 MiB`) mark `content_too_large` with zero approving actions (`CONTENT_TOO_LARGE_NO_APPROVE`); `human_gate_async` with `require_commit_pin = true` requires `>= 1` non-approving action at compile time (`GATE_MISSING_NON_APPROVING_ACTION`), and `post_gate` fails closed with `CONTENT_TOO_LARGE_NO_ACTIONS` before any DB write if stripping approving actions yields empty actions. Empty `0`-byte diffs (`--allow-empty`) fail closed (`EMPTY_DIFF_NO_CHANGES`) in both Section 2 (`probe_snapshot_inside_container`, `compute_spool_artifact_digest`, `publish_gate_spool`) and Section 3 (`post_gate`, `partition_utf8_pages`). |
 | **Step & Loop Identity** | `step_id = f"{lane_key}.s{lane_seq}"` (`<= 64` bytes), strictly decoupled from run-cumulative back-edge `edge_counts` (`max_iterations` + explicit `on_exhausted_dst`), bounded by `MAX_STEPS_PER_RUN = 64` and `max_spawns >= 1 + sum(back_edge max_iterations)`. |
 | **Awakeable Single Ownership & Timeouts** | `post_gate(txn, *, ..., spool, gate_ttl_us, ...)` (Section 3) is the sole inserter of `workflow_awakeables` + `human_inbox_items`; `inbox_resolve(...)` (Section 3) is the sole consumer (`consumed_at_us IS NULL AND invalidated_at_us IS NULL AND expires_at_us > decision_now_us`, `rowcount == 1`) before calling `consume_gate(txn, ...)` (Section 1); `supersede_gate(txn, *, run_id=..., ...)` sets `invalidated_at_us = now_us`, marks items `superseded`/`expired`, and returns affected `item_id`s for `EvidenceCoverageLedger` eviction. Wave 1 `prd_human_review` uses `on_timeout = "fail"` + `gate_timeout_fail -> failed` (`supersede_gate(..., new_status="expired")`). Non-terminal `on_timeout = "escalate"` stays in-place (`dst == src`), sets `escalated_at_us = now_us`, extends `expires_at_us` once by `ttl_us`, and hard-expires via `gate_timeout_fail` on second expiry. `inbox_resolution` forwarding via `oc_hub` is explicitly absent in Wave 1. |
-| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs strictly inside a held host-owned `LaneWorktreeProbeFence` (exclusive `workflow_lane_leases` ownership + in-process `worktree_lifecycle_mutex[worktree_id]` + `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)` held continuously across managed `--restart=no` / `AutoRemove=false` / ownership-label quiescence verification, container capture, `fsck --strict --no-dangling`, and post-capture fence re-verification, refusing unproven launch paths with `LANE_PROBE_FENCE_UNPROVABLE`), copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`1 <= len(base_diff.patch) <= 4 MiB` probe ceiling / `<= 256 KiB` & `<= 16` UTF-8 pages dashboard-approvable, `verify_evidence.json <= 64 KiB`, closed 10-key `manifest.json <= 64 KiB` incl. `diff_size_bytes` and `diff_too_large_for_dashboard`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and 8-tuple `st_ctime_ns`/`st_mode`/`st_nlink` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
+| **WorkspaceProbe & Spool Separation** | `WorkspaceProbe` runs strictly inside a held host-owned `LaneWorktreeProbeFence` (exclusive `workflow_lane_leases` ownership + in-process `worktree_lifecycle_mutex[worktree_id]` + permanent `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)` held continuously across managed `--restart=no` / `AutoRemove=false` / ownership-label quiescence verification, container capture, `fsck --strict --no-dangling`, and post-capture defense-in-depth fence re-verification, refusing unproven or post-restart dirfd-less pre-gate probes with `LANE_PROBE_FENCE_UNPROVABLE`), copies verified bounded objects into self-contained `/tmp/clean-git/objects` (rejecting all `objects/info/*`, allowlisting `pack-*.{pack,idx}` and loose hex OIDs, disabling `commitGraph`/`multiPackIndex`/`useReplaceRefs`), extracts trees via raw `git ls-tree -r -z` + `git cat-file --batch` (strict mode allowlist `{100644, 100755}`, bypassing `.gitattributes` and rejecting symlinks + `160000` gitlinks), strips candidate pytest/config files recursively, and appends `/tmp/verify/src` after stdlib under `python3 -I`. Gate evidence spool (`0o500` dir, `0o400` files, `rename_noreplace`, never mounted in agent containers): `$STATE/inbox-spool/<run_id>/gates/<item_id>/` containing 3 files (`1 <= len(base_diff.patch) <= 4 MiB` probe ceiling / `<= 256 KiB` & `<= 16` UTF-8 pages dashboard-approvable, `verify_evidence.json <= 64 KiB`, closed 10-key `manifest.json <= 64 KiB` incl. `diff_size_bytes` and `diff_too_large_for_dashboard`) with `artifact_digest = domain_sha256("oc-inbox-artifact-v1:", canonical_manifest)` and 8-tuple `st_ctime_ns`/`st_mode`/`st_nlink` `fstatat` re-verification. Step input spool (`:ro` `/run/oc-inbox/`, never `:Z` on `$STATE`): `$STATE/inbox-spool/<run_id>/inputs/<lane_key>/<step_id>/`. |
 | **Wave 1 Closed Enums & Routes** | Effects: `run_safe_verify`, `spawn_lane`, `acquire_lane_lease`, `post_human_gate`, `terminal_complete`, `terminal_reject`, `terminal_fail`, `terminal_cancel`. `verify_profile`: `pytest_unit`. Outcomes: `lane_completed`, `lane_turn_limit`, `lane_spawn_limit`, `lane_error`, `verify_passed`, `verify_failed`, `verify_probe_error`, `gate_approve`, `gate_request_changes`, `gate_reject`, `gate_timeout_escalate`, `gate_timeout_fail`, `gate_timeout_cancel`. `resolved_routes`: `dict[str, PinnedLaneRouteBinding]` keyed by `route_id`. |
 | **Code Boundaries** | Zero edits to `oc-sandbox` or `oc-bridge.py`; zero edits to `oc_controller.py` in the `oc_workflow/` PRs (under the maintainer's 2026-11-28 exception, PRD N implements the `WorkflowRunLease` / batched-resume adapter in `oc_controller.py` as a separate follow-up PR). All Wave 2 features (`fleet_supervisor`, `[supervision.*]`, `route_kind = "live"`, `config_propose_revision`, live migration, `-o` MCP tools, `inbox_resolution` forwarding) fail closed in Wave 1. |
 
@@ -1392,8 +1392,8 @@ def settle_step_result(token: StepLeaseToken, result: StepResult):
   4. For every lingering `workflow_runs` row with `status = 'admitted_staging'`: deterministically transition `status` from `'admitted_staging'` to `'failed'` (`STAGING_INCOMPLETE_ON_CRASH`), call `lease_port.release_run_lease_in_tx(txn, run_id=..., grant_generation=..., reason='STAGING_INCOMPLETE_ON_CRASH', now_us=boot_now_us)`, append `workflow_event_log` (`event_type="run_staging_failed"`) + `append_audit_log_in_tx(..., action="workflow.staging_failed", ...)`, and (still under the single-threaded boot barrier before any concurrent admission/ticks start) clean up any partial staged files under `staging_root = state_dir / "staging"` (`$STATE/staging/skills/wf-...` and `$STATE/staging/plans/...`, `O_NOFOLLOW`, unlinking digest-addressed files only if unreferenced by any other active run).
   5. For every `workflow_steps` row with `status = 'leased'` from `lease_epoch < current_epoch`:
      - If `side_effecting == 1`: mark `uncertain_needs_reconcile` and atomically set `status = 'paused'` + add `"needs_reconcile"` to `workflow_runs.pause_reasons_json` in the **same `UPDATE`** (preserving the `workflow_runs` `CHECK` constraint).
-     - If `side_effecting == 0` and `attempt_no < max_attempts`: requeue to `'pending'`; else `'failed_terminal'`.
-  6. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`).
+     - If `side_effecting == 0` and `attempt_no < max_attempts`: requeue to `'pending'`; else `'failed_terminal'`. (For Wave 1 pre-gate probe steps — `safe_run_verify` or pre-publish `prd_human_review` snapshot — once the run resumes under Option A, the lost launch-time `cgroup2fs` `dir_fd` causes `run_workspace_probe(...)` to fail closed deterministically with `LANE_PROBE_FENCE_UNPROVABLE`: `safe_run_verify` transitions via `verify_probe_error -> failed`, and pre-publish `prd_human_review` calls `fail_gate_probe_atomically(...)` -> `failed_terminal` + run `failed` + release `workflow_lane_leases`, never reading an unfenced live worktree; see Section 2 §4.2.)
+  6. For every `workflow_steps` row with `status = 'awaiting_gate'`: **never** mark uncertain. Preserve its open `workflow_awakeables` row, store `paused_remaining_ttl_us = max(0, expires_at_us - paused_at_us)` while paused, and extend `expires_at_us = now_us + paused_remaining_ttl_us` on Option A resume (which also updates `workflow_lane_leases.grant_generation` to the new `grant_generation`). Because the immutable `$STATE/inbox-spool/<run_id>/gates/<item_id>/` was already sealed before `post_gate` committed, post-resume `inbox.artifact` and `inbox_resolve` succeed cleanly without invoking `WorkspaceProbe` or needing the launch-time cgroup `dir_fd`.
   7. Apply Option A boot pause rules (Section 4): revoke `survives_restart = 0` runs; auto-resume strictly Tier-2 `$0`-spend `observe_only` runs; pause all other runs (`lease_reconfirm_required`) while retaining their `workflow_lane_leases`. Only after Boot Steps 1–7 commit cleanly does the engine set `engine.boot_barrier_completed = True`.
 - **Wave 1 Fail-Closed Stubs:**
   - `config_propose_revision(kind="workflow", ...)` -> `Wave1UnsupportedError("CONFIG_MUTATION_DEFERRED_TO_WAVE2")`.
@@ -2102,20 +2102,29 @@ def assert_lane_container_quiesced(
     *,
     lane_container_id: str,
     recorded_cgroup: VerifiedCgroupIdentity,
-    expected_ownership: ManagedLaneOwnership,
+    expected_ownership: ManagedLaneOwnership,  # immutable launch provenance (spawn_step_id, launch_daemon_incarnation, ...)
+    current_daemon_incarnation: str,           # live in-memory oc_daemon.daemon_incarnation (execution authority)
     expected_worktree_dev_ino: tuple[int, int],
 ) -> LaneContainerInspectState:
-    """Host-managed quiescence & ownership check (called ONLY while LaneWorktreeProbeFence is held,
-    both before launching WorkspaceProbe and again after capture before accepting evidence).
-    Requires full 64-hex container ID (never a mutable container name), daemon-managed
-    non-restarting container policy (--restart=no, AutoRemove=false, no PODMAN_SYSTEMD_UNIT /
-    .service restart parent), immutable host ownership labels (bound to spawn_step_id), a matching
-    /workspace bind-mount source inode, and verified original cgroup quiescence."""
+    """Host-managed quiescence & launch-provenance check (called ONLY while LaneWorktreeProbeFence
+    is held, both before launching WorkspaceProbe and again after capture as defense in depth).
+    Separates immutable launch provenance (`expected_ownership.launch_daemon_incarnation`,
+    `spawn_step_id`, `incarnation_id`, `lane_container_id`, pinned `recorded_cgroup` dir_fd) from
+    current execution authority (`current_daemon_incarnation` + SQLite `workflow_runs` /
+    `workflow_lane_leases`). Because a daemon restart loses the in-memory launch-time cgroup
+    `dir_fd`, Wave 1 fails closed (`LANE_PROBE_FENCE_UNPROVABLE`) whenever launch provenance cannot
+    be verified under the current daemon incarnation."""
     if (
         expected_ownership is None
         or recorded_cgroup is None
         or recorded_cgroup.dir_fd < 0
         or not CONTAINER_ID_RE.match(lane_container_id)
+        or expected_ownership.lane_container_id != lane_container_id
+        or recorded_cgroup.container_id != lane_container_id
+        or recorded_cgroup.incarnation_id != expected_ownership.incarnation_id
+        or not hmac.compare_digest(
+            expected_ownership.launch_daemon_incarnation, current_daemon_incarnation
+        )
     ):
         raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
     info = podman_inspect_state(lane_container_id)  # fails closed on inspect error
@@ -2139,7 +2148,7 @@ def assert_lane_container_quiesced(
         "oc.workflow.lane_key": expected_ownership.lane_key,
         "oc.workflow.step_id": expected_ownership.spawn_step_id,  # immutable spawn step (e.g. main.s1)
         "oc.workflow.incarnation_id": expected_ownership.incarnation_id,
-        "oc.workflow.daemon_incarnation": expected_ownership.daemon_incarnation,
+        "oc.workflow.launch_daemon_incarnation": expected_ownership.launch_daemon_incarnation,
         "oc.workflow.worktree_id": expected_ownership.worktree_id,
     }
     if any(info.labels.get(k) != v for k, v in expected_labels.items()):
@@ -2161,36 +2170,51 @@ def acquire_worktree_probe_fence(
     *,
     state_root: Path,
     db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
+    current_daemon_incarnation: str,          # live in-memory oc_daemon.daemon_incarnation
     expected_uid: int,
     forbidden_sandbox_roots: tuple[Path, ...],
-    ownership: ManagedLaneOwnership,          # immutable container provenance incl. spawn_step_id & canonical worktree_id
+    ownership: ManagedLaneOwnership,          # immutable launch provenance bound to lane_container_id & incarnation_id
     expected_lane_fence: LaneLeaseFence,      # (active_step_id, sandbox_addr, incarnation_id, grant_generation, state_version, lane_seq)
     lane_container_id: str,
-    recorded_cgroup: VerifiedCgroupIdentity,
+    recorded_cgroup: VerifiedCgroupIdentity | None,
     verified_worktree_host_path: Path,        # canonical 1:1 host path resolved for ownership.worktree_id
 ) -> Iterator[LaneWorktreeProbeFence]:
-    """Hold the no-writer guarantee continuously from BEFORE quiescence inspection until AFTER
-    probe container exit, clean-git fsck/diff verification, and post-capture fence re-verification.
+    """Hold the cooperative host-managed no-writer guarantee continuously from BEFORE quiescence
+    inspection until AFTER probe container exit, clean-git fsck/diff verification, and post-capture
+    defense-in-depth re-verification.
 
     Strict global lock order (never reversed):
       per_lane_probe_lock -> worktree_lifecycle_mutex[worktree_id] -> flock(worktree-<worktree_id>.lock) -> db.begin_immediate()
 
-    Every host operation that can start/restart a lane container, remove/replace it (`podman rm`),
-    spawn a replacement writer on worktree_id, or delete/reassign verified_worktree_host_path
-    (spawn_lane, retry/back-edge relaunch, stop_paused_run, workflow_resume, worktree GC/reassignment,
-    shutdown cleanup) MUST acquire the same in-process worktree_lifecycle_mutex[worktree_id] and
-    exclusive flock on $STATE/locks/worktree-<worktree_id>.lock (0o600, O_NOFOLLOW, host UID).
-    Lockfiles are never unlinked on release (avoiding two-inode flock splits; stale lockfiles are
-    pruned only under a dedicated $STATE/locks/.gc.lock), and after flock acquisition the host
-    re-stats lock_fd against the directory entry to prove identical (st_dev, st_ino) and st_nlink >= 1.
-    Any launch path that cannot prove this fence is refused fail-closed (LANE_PROBE_FENCE_UNPROVABLE);
-    Wave 1 never falls back to reading an unfenced live worktree."""
+    Lock inode stability (Wave 1): `$STATE/locks/worktree-<worktree_id>.lock` files (`0o600`,
+    `O_NOFOLLOW`, host UID, 0 bytes) are **kept permanently for the lifetime of the daemon state
+    directory** and NEVER unlinked at runtime (removed only during offline global teardown when no
+    daemon or probe is running). Every host-managed operation that can start/restart a lane
+    container, remove/replace it (`podman rm`), spawn a replacement writer on `worktree_id`, or
+    delete/reassign `verified_worktree_host_path` (`spawn_lane`, retry/back-edge relaunch,
+    `stop_paused_run`, `workflow_resume`, worktree GC/reassignment, shutdown cleanup) MUST acquire
+    the same in-process `worktree_lifecycle_mutex[worktree_id]` and exclusive `flock` on that
+    stable lockfile inode, and validates `fstat(lock_fd)` against the directory entry both on
+    acquisition and post-capture.
+
+    Any launch path that cannot prove this fence — including a pre-gate probe resumed under Option
+    A after a daemon restart that lost its launch-time `recorded_cgroup` `dir_fd` — is refused
+    fail-closed (`LANE_PROBE_FENCE_UNPROVABLE`); Wave 1 never reads an unfenced live worktree."""
     if (
         ownership is None
         or recorded_cgroup is None
         or recorded_cgroup.dir_fd < 0
         or not WORKTREE_ID_RE.match(ownership.worktree_id)
         or not CONTAINER_ID_RE.match(lane_container_id)
+        or ownership.lane_container_id != lane_container_id
+        or ownership.incarnation_id != expected_lane_fence.incarnation_id
+        or recorded_cgroup.container_id != lane_container_id
+        or recorded_cgroup.incarnation_id != ownership.incarnation_id
+        or not hmac.compare_digest(
+            ownership.launch_daemon_incarnation, current_daemon_incarnation
+        )
     ):
         raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
     mutex = worktree_lifecycle_mutex(ownership.worktree_id)
@@ -2203,34 +2227,40 @@ def acquire_worktree_probe_fence(
             ownership.worktree_id,
             expected_uid=expected_uid,
             forbidden_sandbox_roots=forbidden_sandbox_roots,
-        )  # $STATE/locks/worktree-<worktree_id>.lock: O_NOFOLLOW, S_ISREG, 0o600, host UID
+        )  # $STATE/locks/worktree-<worktree_id>.lock: O_NOFOLLOW, S_ISREG, 0o600, host UID, never unlinked at runtime
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise WorkspaceProbeError("WORKTREE_PROBE_IN_PROGRESS") from exc
-        # Prove the locked inode is still the live directory entry (blocks two-inode flock split).
-        fd_st = os.fstat(lock_fd)
-        path_st = os.stat(lock_name, dir_fd=locks_dir_fd, follow_symlinks=False)
+        # Prove the locked inode is still the live directory entry (and retain for post-capture check).
+        try:
+            fd_st = os.fstat(lock_fd)
+            path_st = os.stat(lock_name, dir_fd=locks_dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE") from exc
         if (
             not stat.S_ISREG(fd_st.st_mode)
             or fd_st.st_nlink < 1
             or (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino)
         ):
             raise WorkspaceProbeError("LANE_PROBE_FENCE_UNPROVABLE")
+        lock_inode = (fd_st.st_dev, fd_st.st_ino)
 
-        # 1. Verify durable exclusive lane ownership & active probe step position in SQLite.
-        #    Note: expected_lane_fence.active_step_id is the current probe step (e.g. main.s2
-        #    safe_run_verify or main.s3 prd_human_review), distinct from ownership.spawn_step_id
-        #    (e.g. main.s1 stamped on the container at ship_lane launch).
+        # 1. Verify current execution authority in SQLite + active WorkflowLeasePort.
+        #    Note: `workflow_runs` does NOT store `daemon_incarnation` (held strictly in memory as
+        #    `current_daemon_incarnation`); SQLite enforces durable run/lease/step authority while
+        #    `ownership.launch_daemon_incarnation` is verified separately as launch provenance.
         db.assert_exclusive_lane_lease_and_step(
             run_id=ownership.run_id,
             lane_key=ownership.lane_key,
-            daemon_incarnation=ownership.daemon_incarnation,
             expected_fence=expected_lane_fence,
-        )  # verifies workflow_runs(status=='running', state_version), workflow_lane_state(
-           # status=='active', active_step_id, lane_seq, target_addr==sandbox_addr,
-           # target_incarnation_id==incarnation_id), and workflow_lane_leases(sandbox_addr,
-           # incarnation_id, owner_workflow_run_id==run_id, is_exclusive=1, grant_generation)
+            lease_port=lease_port,
+            now_us=clock.wall_us(),
+        )  # verifies workflow_runs(status=='running', grant_generation, lease_expires_at_us>now_us,
+           # state_version), active WorkflowLeasePort grant, workflow_lane_state(status=='active',
+           # active_step_id, lane_seq, target_addr==sandbox_addr, target_incarnation_id==incarnation_id),
+           # and workflow_lane_leases(sandbox_addr, incarnation_id, owner_workflow_run_id==run_id,
+           # is_exclusive=1, grant_generation)
 
         # 2. Verify canonical 1:1 worktree_id -> verified_worktree_host_path mapping and
         #    host-owned mountpoint ancestor chain (O_NOFOLLOW), stamping worktree root identity.
@@ -2241,60 +2271,87 @@ def acquire_worktree_probe_fence(
             forbidden_sandbox_roots=forbidden_sandbox_roots,
         )
 
-        # 3. Verify managed --restart=no / AutoRemove=false / ownership labels + /workspace bind
-        #    inode + quiesced cgroup, and verify across ALL containers (`podman ps -a`, excluding
-        #    only lane_container_id) that zero other containers reference worktree_id or overlap
-        #    verified_worktree_host_path (equal, ancestor, or descendant bind source).
+        # 3. Verify managed --restart=no / AutoRemove=false / launch provenance labels + /workspace
+        #    bind inode + quiesced cgroup, and verify in the daemon's user Podman inventory
+        #    (`podman ps -a`, excluding only lane_container_id) that zero other containers
+        #    reference worktree_id or overlap verified_worktree_host_path (equal/ancestor/descendant).
         pre_info = assert_lane_container_quiesced(
             lane_container_id=lane_container_id,
             recorded_cgroup=recorded_cgroup,
             expected_ownership=ownership,
+            current_daemon_incarnation=current_daemon_incarnation,
             expected_worktree_dev_ino=(wt_pre_st.st_dev, wt_pre_st.st_ino),
         )
         assert_no_other_containers_on_worktree(
             worktree_id=ownership.worktree_id,
             verified_worktree_host_path=verified_worktree_host_path,
             allowed_quiesced_container_id=lane_container_id,
-        )  # inspects `podman ps -a`; fails closed with WORKTREE_REPLACEMENT_WRITER_DETECTED
+        )  # inspects user Podman inventory (`podman ps -a`); fails closed with WORKTREE_REPLACEMENT_WRITER_DETECTED
 
         yield LaneWorktreeProbeFence(
             ownership=ownership,
+            current_daemon_incarnation=current_daemon_incarnation,
             expected_lane_fence=expected_lane_fence,
             lane_container_id=lane_container_id,
             recorded_cgroup=recorded_cgroup,
             verified_worktree_host_path=verified_worktree_host_path,
+            locks_dir_fd=locks_dir_fd,
+            lock_name=lock_name,
+            lock_fd=lock_fd,
+            lock_inode=lock_inode,
             pre_restart_count=pre_info.restart_count,
             pre_started_at=pre_info.started_at,
             pre_finished_at=pre_info.finished_at,
             wt_pre_identity=(wt_pre_st.st_dev, wt_pre_st.st_ino, wt_pre_st.st_ctime_ns),
         )
     finally:
-        if lock_fd >= 0:
+        try:
+            if lock_fd >= 0:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+        finally:
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                if locks_dir_fd >= 0:
+                    os.close(locks_dir_fd)
             finally:
-                os.close(lock_fd)
-        if locks_dir_fd >= 0:
-            os.close(locks_dir_fd)
-        mutex.release()
+                mutex.release()
 
 
 def assert_probe_fence_intact_post_capture(
     *,
     db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
     expected_uid: int,
     forbidden_sandbox_roots: tuple[Path, ...],
     fence: LaneWorktreeProbeFence,
 ) -> None:
-    """Re-verify the entire lifecycle fence AFTER probe exit and BEFORE accepting ProbeSnapshotResult
-    or VerifyEvidence (still holding LaneWorktreeProbeFence). Catches any out-of-band restart,
-    container removal/replacement (`podman ps -a`), worktree root swap/reassignment, or SQLite
-    run/lease/step mutation mid-probe."""
+    """Defense-in-depth post-capture re-verification over observable host state AFTER probe exit
+    and BEFORE accepting ProbeSnapshotResult or VerifyEvidence (still holding LaneWorktreeProbeFence).
+    Detects observable changes in the held lockfile entry, original container state/timestamps,
+    user Podman inventory (`podman ps -a`), worktree root `(st_dev, st_ino, st_ctime_ns)`, or
+    SQLite run/lease/step authority."""
     try:
+        # 1. Confirm the held lockfile inode is still the live directory entry (never unlinked/swapped).
+        try:
+            lock_fd_st = os.fstat(fence.lock_fd)
+            lock_path_st = os.stat(fence.lock_name, dir_fd=fence.locks_dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceProbeError("LOCK_INODE_CHANGED") from exc
+        if (
+            lock_fd_st.st_nlink < 1
+            or (lock_fd_st.st_dev, lock_fd_st.st_ino) != fence.lock_inode
+            or (lock_path_st.st_dev, lock_path_st.st_ino) != fence.lock_inode
+        ):
+            raise WorkspaceProbeError("LOCK_INODE_CHANGED")
+        # 2. Re-verify original container quiescence and unchanged lifecycle timestamps/restart count.
         post_info = assert_lane_container_quiesced(
             lane_container_id=fence.lane_container_id,
             recorded_cgroup=fence.recorded_cgroup,
             expected_ownership=fence.ownership,
+            current_daemon_incarnation=fence.current_daemon_incarnation,
             expected_worktree_dev_ino=fence.wt_pre_identity[:2],
         )
         if (
@@ -2303,6 +2360,7 @@ def assert_probe_fence_intact_post_capture(
             or post_info.finished_at != fence.pre_finished_at
         ):
             raise WorkspaceProbeError("CONTAINER_LIFECYCLE_CHANGED")
+        # 3. Re-check user Podman inventory, worktree root identity, and SQLite/lease authority.
         assert_no_other_containers_on_worktree(
             worktree_id=fence.ownership.worktree_id,
             verified_worktree_host_path=fence.verified_worktree_host_path,
@@ -2319,10 +2377,11 @@ def assert_probe_fence_intact_post_capture(
         db.assert_exclusive_lane_lease_and_step(
             run_id=fence.ownership.run_id,
             lane_key=fence.ownership.lane_key,
-            daemon_incarnation=fence.ownership.daemon_incarnation,
             expected_fence=fence.expected_lane_fence,
+            lease_port=lease_port,
+            now_us=clock.wall_us(),
         )
-    except (WorkspaceProbeError, WorkflowStoreError) as exc:
+    except (WorkspaceProbeError, WorkflowStoreError, LeaseError) as exc:
         raise WorkspaceProbeError(f"PROBE_LIFECYCLE_FENCE_BROKEN:{exc}") from exc
 
 
@@ -2368,12 +2427,15 @@ def run_workspace_probe(
     *,
     state_root: Path,
     db: WorkflowStore,
+    lease_port: WorkflowLeasePort,
+    clock: ClockPort,
+    current_daemon_incarnation: str,
     expected_uid: int,
     forbidden_sandbox_roots: tuple[Path, ...],
     ownership: ManagedLaneOwnership,
     expected_lane_fence: LaneLeaseFence,
     lane_container_id: str,
-    recorded_cgroup: VerifiedCgroupIdentity,
+    recorded_cgroup: VerifiedCgroupIdentity | None,
     verified_worktree_host_path: Path,
     mcs_level: str,
     pinned_image_id: str,
@@ -2386,10 +2448,13 @@ def run_workspace_probe(
     """Execute a read-only probe strictly inside a continuously held LaneWorktreeProbeFence.
     Probe stdout is accepted and returned ONLY after the container exits cleanly (having completed
     clean-git object copy, fsck --strict --no-dangling, and diff/verify inside the container) AND
-    assert_probe_fence_intact_post_capture confirms zero lifecycle transition occurred mid-probe."""
+    assert_probe_fence_intact_post_capture confirms zero observable fence violation occurred."""
     with acquire_worktree_probe_fence(
         state_root=state_root,
         db=db,
+        lease_port=lease_port,
+        clock=clock,
+        current_daemon_incarnation=current_daemon_incarnation,
         expected_uid=expected_uid,
         forbidden_sandbox_roots=forbidden_sandbox_roots,
         ownership=ownership,
@@ -2413,9 +2478,11 @@ def run_workspace_probe(
             max_stdout_bytes=MAX_PROBE_DIFF_BYTES + 8192,
             max_stderr_bytes=MAX_STDERR_BYTES,
         )  # stdin=DEVNULL; kills container and raises on non-zero exit or stream overflow
-        # Re-verify the entire fence BEFORE accepting any probe output (still holding lock_fd + mutex).
+        # Defense-in-depth re-check over observable host state BEFORE accepting probe output.
         assert_probe_fence_intact_post_capture(
             db=db,
+            lease_port=lease_port,
+            clock=clock,
             expected_uid=expected_uid,
             forbidden_sandbox_roots=forbidden_sandbox_roots,
             fence=fence,
@@ -2424,11 +2491,13 @@ def run_workspace_probe(
 ```
 
 **Host bind-mount & end-to-end live-writer TOCTOU defense:**
-1. **End-to-end host lifecycle fence (`LaneWorktreeProbeFence`) & managed container policy:** A point-in-time quiescence check before `_build_probe_podman_argv` returns is **not** sufficient on its own, and mounting `/workspace` `readonly=true` constrains only the probe container's own writes (not a restarted lane container or a replacement writer mounted on the same worktree). `run_workspace_probe(...)` therefore holds an end-to-end host lifecycle fence continuously from **before** `assert_lane_container_quiesced(...)` until **after** the probe container finishes object copy, `fsck --strict --no-dangling`, and diff/verify output AND passes `assert_probe_fence_intact_post_capture(...)`:
-   - **Managed container ownership & restart policy (enforced at lane launch and re-verified at probe start):** Every workflow-managed `ship_lane` container is launched exclusively by the host daemon with `--restart=no` (`HostConfig.RestartPolicy.Name in ("", "no")`, `MaximumRetryCount == 0`), `AutoRemove=false` (no `--rm`), no `PODMAN_SYSTEMD_UNIT` / `.service` restart parent, and immutable host ownership labels (`oc.workflow.run_id`, `oc.workflow.lane_key`, `oc.workflow.step_id == spawn_step_id`, `oc.workflow.incarnation_id`, `oc.workflow.daemon_incarnation`, `oc.workflow.worktree_id`) pinned to a full 64-hex `lane_container_id` whose `/workspace` bind-mount source resolves to the canonical worktree `(st_dev, st_ino)`. The stopped container record is retained across sequential probes for that incarnation (`safe_run_verify` then `prd_human_review`); explicit `podman rm` runs under `worktree_lifecycle_mutex` + `flock` only after gate publish, immediately before spawning a back-edge successor container, or on terminal/revoked cleanup. Unmanaged restart policies (`LANE_UNMANAGED_RESTART_POLICY`), mismatched labels (`LANE_OWNERSHIP_MISMATCH`), or mismatched bind mounts (`LANE_WORKTREE_BIND_MISMATCH`) fail closed.
-   - **Host-owned exclusive worktree & lane lifecycle lock:** `acquire_worktree_probe_fence(...)` enforces the strict global lock order `per_lane_probe_lock -> worktree_lifecycle_mutex[worktree_id] -> flock(worktree-<worktree_id>.lock) -> db.begin_immediate()`, acquiring both the in-process `worktree_lifecycle_mutex[worktree_id]` (keyed by canonical 1:1 `worktree_id -> verified_worktree_host_path`) and a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on host-owned `$STATE/locks/worktree-<worktree_id>.lock` (`0o600`, `O_NOFOLLOW`, host UID, outside the sandbox), re-verifying `fstat(lock_fd)` against the directory entry (`st_nlink >= 1`, matching `(st_dev, st_ino)` — lockfiles are never unlinked on release and pruned only under `$STATE/locks/.gc.lock`), and verifying durable exclusive ownership in SQLite (`workflow_runs.status == 'running'`, matching `daemon_incarnation`, `state_version`, `workflow_lane_state.status == 'active'`, `active_step_id` of the current probe step, `lane_seq`, `(target_addr, target_incarnation_id)`, and `workflow_lane_leases` `is_exclusive = 1` with matching `grant_generation`). Every host operation that can start/restart a container, remove/replace it, spawn a replacement writer on `worktree_id`, or delete/reassign `verified_worktree_host_path` (`spawn_lane`, retry/back-edge relaunch, `stop_paused_run`, `workflow_resume`, worktree GC/reassignment, shutdown cleanup) MUST acquire the same mutex and lockfile, blocking or rejecting concurrent transitions (`WORKTREE_PROBE_IN_PROGRESS`) for the entire capture window.
-   - **Original cgroup quiescence + replacement-writer check + post-capture fence re-verification:** While holding the fence, `assert_lane_container_quiesced(...)` verifies the container is `exited`/`stopped` (`pid == 0`) and `verified_cgroup_retired_or_unpopulated(recorded_cgroup)` reads `cgroup.events` strictly through the `cgroup2fs` `dir_fd` held open since container start (verified `CGROUP2_SUPER_MAGIC` + readable `cgroup.events`; never re-opened by path), accepting `populated 0` or removal (`st_nlink == 0`, or `ENOENT`/`ENODEV` on `openat`/`read`) only when `fstat(dir_fd)` still proves `S_ISDIR` and original `(st_dev, st_ino)`; `assert_no_other_containers_on_worktree(...)` inspects **all** containers (`podman ps -a`, excluding only `lane_container_id`) and rejects any container with matching `oc.workflow.worktree_id` or canonical bind-mount overlap (equal, ancestor, or descendant path such as `<worktree>/.git`). After probe exit and **before** returning `ProbeSnapshotResult` / `VerifyEvidence`, `assert_probe_fence_intact_post_capture(...)` re-verifies container quiescence, unchanged `(restart_count, started_at, finished_at)`, zero other containers in `podman ps -a`, unchanged worktree root `(st_dev, st_ino, st_ctime_ns)` (guarding worktree root swap/reassignment), and unchanged SQLite `(status, state_version, active_step_id, lane_seq, workflow_lane_leases)`; any violation discards the probe output and fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN:<reason>`) with zero spool written.
-   - **Refusal rule for unproven launch paths:** If any launch path cannot prove managed `--restart=no` / `AutoRemove=false` / host ownership labels, a valid pinned cgroup `dir_fd`, and the exclusive worktree lifecycle lock, `WorkspaceProbe` refuses the snapshot fail-closed (`LANE_PROBE_FENCE_UNPROVABLE`). Wave 1 never falls back to reading an unfenced live worktree (any future Wave 2 support for unmanaged worktrees must capture strictly from an independently immutable host-verified snapshot source, such as a read-only reflink/btrfs snapshot or isolated bare mirror, never the live mutable worktree).
+1. **Cooperative host-managed no-writer guarantee (`LaneWorktreeProbeFence`) & explicit scope:** A point-in-time quiescence check before `_build_probe_podman_argv` returns is **not** sufficient on its own, and mounting `/workspace` `readonly=true` constrains only the probe container's own writes. Within the daemon's rootless user Podman scope, write authority over each probe worktree is made exclusive to **cooperative host-managed writers** by four interlocking controls — and environments where uncooperative host writers can bypass the lock require capturing from an independently immutable snapshot source (never a live mutable worktree):
+   - **Host-exclusive worktree write authority & managed container policy:** Each lane worktree lives under a host-owned, non-agent-replaceable parent directory (`0o700`, host UID, outside `~/opencode-sandbox`), and host-managed code denies any other writable bind mount onto that worktree while a lane holds it. Every workflow-managed `ship_lane` container is launched exclusively by the host daemon within the user Podman scope with `--restart=no` (`HostConfig.RestartPolicy.Name in ("", "no")`, `MaximumRetryCount == 0`), `AutoRemove=false` (no `--rm`), no `PODMAN_SYSTEMD_UNIT` / `.service` restart parent, and immutable launch provenance labels (`oc.workflow.run_id`, `oc.workflow.lane_key`, `oc.workflow.step_id == spawn_step_id`, `oc.workflow.incarnation_id`, `oc.workflow.launch_daemon_incarnation`, `oc.workflow.worktree_id`) pinned to a full 64-hex `lane_container_id` whose `/workspace` bind-mount source resolves to the canonical worktree `(st_dev, st_ino)`. The stopped container record is retained across sequential probes for that incarnation (`safe_run_verify` then `prd_human_review`); explicit `podman rm` runs under `worktree_lifecycle_mutex` + `flock` only after gate publish, immediately before spawning a back-edge successor container, or on terminal/revoked cleanup. Unmanaged restart policies (`LANE_UNMANAGED_RESTART_POLICY`), mismatched labels (`LANE_OWNERSHIP_MISMATCH`), or mismatched bind mounts (`LANE_WORKTREE_BIND_MISMATCH`) fail closed.
+   - **Stable host-owned exclusive worktree lock & separation of launch provenance vs current execution authority:** `acquire_worktree_probe_fence(...)` enforces the strict global lock order `per_lane_probe_lock -> worktree_lifecycle_mutex[worktree_id] -> flock(worktree-<worktree_id>.lock) -> db.begin_immediate()`. Per-worktree lockfiles `$STATE/locks/worktree-<worktree_id>.lock` (`0o600`, `O_NOFOLLOW`, host UID, 0 bytes) are **kept permanently for the lifetime of the daemon state directory** in Wave 1 and **never unlinked at runtime** (removed only during offline global teardown when no daemon or probe is running), eliminating lock-inode splits; `acquire_worktree_probe_fence` still verifies `fstat(lock_fd)` against the directory entry (`S_ISREG`, `st_nlink >= 1`, matching `(st_dev, st_ino)`) at acquisition and again post-capture. Every host-managed operation that can start/restart a container, remove/replace it, spawn a replacement writer on `worktree_id`, or delete/reassign `verified_worktree_host_path` (`spawn_lane`, retry/back-edge relaunch, `stop_paused_run`, `workflow_resume`, worktree GC/reassignment, shutdown cleanup) MUST acquire the same mutex and lockfile, blocking or rejecting concurrent transitions (`WORKTREE_PROBE_IN_PROGRESS`) for the entire capture window. **Launch provenance** (`ManagedLaneOwnership.launch_daemon_incarnation`, `spawn_step_id`, `incarnation_id`, `lane_container_id`, and the launch-time pinned `cgroup2fs` `dir_fd`) is strictly separated from **current execution authority**, which is verified against the live in-memory `current_daemon_incarnation`, active `WorkflowLeasePort`, and durable SQLite rows (`workflow_runs.(status='running', grant_generation, lease_expires_at_us > now_us, state_version)`, `workflow_lane_state.(status='active', active_step_id, lane_seq, target_addr, target_incarnation_id)`, and `workflow_lane_leases.(sandbox_addr, incarnation_id, owner_workflow_run_id, is_exclusive = 1, grant_generation)` — `workflow_runs` stores no `daemon_incarnation` column).
+   - **Original cgroup quiescence + defense-in-depth post-capture checks over observable state:** While holding the fence, `assert_lane_container_quiesced(...)` verifies the container is `exited`/`stopped` (`pid == 0`) and `verified_cgroup_retired_or_unpopulated(recorded_cgroup)` reads `cgroup.events` strictly through the `cgroup2fs` `dir_fd` held open since container start (verified `CGROUP2_SUPER_MAGIC` + readable `cgroup.events`; never re-opened by path), accepting `populated 0` or removal (`st_nlink == 0`, or `ENOENT`/`ENODEV` on `openat`/`read`) only when `fstat(dir_fd)` still proves `S_ISDIR` and original `(st_dev, st_ino)`; `assert_no_other_containers_on_worktree(...)` inspects the user Podman inventory (`podman ps -a`, excluding only `lane_container_id`) and rejects any container with matching `oc.workflow.worktree_id` or canonical bind-mount overlap (equal, ancestor, or descendant path such as `<worktree>/.git`). After probe exit and **before** returning `ProbeSnapshotResult` / `VerifyEvidence`, `assert_probe_fence_intact_post_capture(...)` runs as **defense in depth over observable state**, re-verifying the held lockfile inode, container quiescence, unchanged `(restart_count, started_at, finished_at)`, zero other containers in the user Podman inventory, unchanged worktree root `(st_dev, st_ino, st_ctime_ns)`, and unchanged SQLite/lease authority; any observable violation discards the probe output and fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN:<reason>`) with zero spool written. (These post-capture checks detect mutations visible in those observations — they are defense in depth alongside the cooperative lock, not a host-wide kernel writer census against short-lived uncooperative `--rm` containers or direct nested writes outside the lock.)
+   - **Option A restart recovery & refusal rule for unproven launch paths:**
+     - **Unproven launch paths & post-restart pre-gate probes (`safe_run_verify` or pre-publish `prd_human_review` snapshot):** If any launch path cannot prove managed `--restart=no` / `AutoRemove=false` / launch provenance labels, exact `(lane_container_id, incarnation_id)` binding on both `ManagedLaneOwnership` and `recorded_cgroup`, a valid pinned cgroup `dir_fd`, and the exclusive worktree lock — including an Option A resume after a daemon restart that lost its in-memory launch-time cgroup `dir_fd` (`launch_daemon_incarnation != current_daemon_incarnation` or `recorded_cgroup is None`) — `run_workspace_probe(...)` **refuses fail-closed** with `LANE_PROBE_FENCE_UNPROVABLE`: `safe_run_verify` transitions deterministically via `verify_probe_error -> failed` (releasing `workflow_lane_leases`), and pre-publish `prd_human_review` invokes `fail_gate_probe_atomically(...)` (Section 1 Flow B Step 2A: `failed_terminal` + run `failed` + release `workflow_lane_leases`, zero orphan awakeable, zero spool written, never trusting a recycled cgroup path or reading an unfenced live worktree). Any future Wave 2 path for unmanaged worktrees or post-restart pre-gate probes must capture strictly from an independently immutable host-verified snapshot source sealed prior to crash (e.g., a read-only reflink/btrfs snapshot or verified bare mirror).
+     - **Previously sealed gates across Option A restart (`prd_human_review` after `$STATE/inbox-spool/<run_id>/gates/<item_id>/` published and `post_gate` committed):** Do **not** invoke `WorkspaceProbe` or require the launch-time cgroup `dir_fd`. After approved `workflow_resume_batch` restores `expires_at_us` and updates `grant_generation`, `inbox.artifact` and `inbox_resolve` verify strictly the already-sealed immutable spool (`0o500` dir, `0o400` files, pre-txn digest + in-txn `fstat`/`fstatat`, zero container exec) and succeed cleanly under the new `current_daemon_incarnation` and `grant_generation`.
 2. **Host-owned mountpoint parent:** Each lane's worktree mountpoint lives directly under a **host-owned, non-agent-replaceable parent directory** (`0o700`, owned by host UID, outside agent-writable `~/opencode-sandbox` or mounted so the sandbox container can write only *inside* its worktree, never rename or symlink the mountpoint itself). Before `podman run` and again before accepting capture output, the host verifies the entire ancestor chain with `O_NOFOLLOW` (`_open_trusted_root_fd`).
 
 ##### Inside-Container Clean-Git Copy & Raw Tree Extraction (`PROBE_SNAPSHOT_PY`)
@@ -2893,7 +2962,7 @@ def publish_gate_spool(
 | **Skill Staging** | Orchestrator container (`/run/oc-config/skills/...`) | Host `cfg/builtin/skills/` + `$STATE/staging/` | `O_NOFOLLOW`, `0o600` source, `st_nlink == 1`, SHA-256 pinned in `workflow_plan_digest`, `:ro` `0o400` bind mount |
 | **Synthetic Route** | `ship_lane` sandbox | Host `SyntheticModelCatalog` + `SyntheticBrokerEndpoint` | Structural type isolation (zero `HostVaultMemory`/live adapters); `prd_i4f` pre-send rechecks; `SO_PEERCRED` + 256-bit token; Wave-2 snapshot fence |
 | **Step Input Staging** | Worktree & `-o`-proposed `run_parameters` | Host `started_by_role` + `HumanDecisionReceipt` | Separate `inputs/<lane_key>/<step_id>/` `0o500` dir mounted `:ro` at `/run/oc-inbox/`; role-stamped provenance; 128-bit nonce `<oc-untrusted-data>` |
-| **Workspace Probe** | Hostile worktree / `.git` | Host `oc_daemon` + `$STATE/inbox-spool/` | End-to-end `LaneWorktreeProbeFence` (managed `--restart=no` / `AutoRemove=false` / ownership labels, exclusive `workflow_lane_leases`, `worktree_lifecycle_mutex` + `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)`, pre/post quiescence & replacement-writer verification, `LANE_PROBE_FENCE_UNPROVABLE` refusal on unproven launch paths); host-owned non-replaceable mountpoint parent; `--mount=type=bind,...,readonly=true`; pinned `sha256:` image ID; self-contained `/tmp/clean-git` copy (`O_NOFOLLOW`/`S_ISREG`/`st_nlink==1`/caps); raw `ls-tree` + `cat-file --batch` extraction (`{"100644", "100755"}`); recursive config strip & `sys.path.append` |
+| **Workspace Probe** | Hostile worktree / `.git` | Host `oc_daemon` + `$STATE/inbox-spool/` | Cooperative host-managed `LaneWorktreeProbeFence` (managed `--restart=no` / `AutoRemove=false` / launch provenance labels separated from live `current_daemon_incarnation` + SQLite `workflow_lane_leases`, `worktree_lifecycle_mutex` + permanent `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)` never unlinked at runtime, pre/post observable-state defense-in-depth checks, `LANE_PROBE_FENCE_UNPROVABLE` refusal on unproven or post-restart dirfd-less pre-gate probes); host-owned non-replaceable mountpoint parent; `--mount=type=bind,...,readonly=true`; pinned `sha256:` image ID; self-contained `/tmp/clean-git` copy (`O_NOFOLLOW`/`S_ISREG`/`st_nlink==1`/caps); raw `ls-tree` + `cat-file --batch` extraction (`{"100644", "100755"}`); recursive config strip & `sys.path.append` |
 | **Gate Display & Click** | Live worktree `HEAD` | Immutable `gates/<item_id>/` (`0o500` dir, `0o400` files) | Atomic `RENAME_NOREPLACE` publish; pre-txn digest + in-txn fd re-stat; zero container exec at click time |
 
 #### 5.2 Open Implementation Choices Resolved for Gate 1 Review
@@ -2929,7 +2998,7 @@ decision remains required.
 | **T2.14** | **Committed `160000` gitlink / submodule smuggling** | Commit a mode `160000` gitlink/submodule entry in `HEAD^{tree}` | Rejected fail-closed by `ALLOWED_TREE_MODES = frozenset({"100644", "100755"})` (`HOSTILE_TREE_MODE:160000:commit`) in both `assert_tree_safe_and_bounded()` and `extract_tree_raw()`; zero gate posted. |
 | **T2.15** | **Nested `subdir/conftest.py` (and nested config) hijack** | Candidate commit plants `pkg/sub/conftest.py`, `pkg/pyproject.toml`, and `pkg/sitecustomize.py` under `/tmp/verify/src` | Recursive `O_NOFOLLOW` walk deletes every file in `FORBIDDEN_CANDIDATE_CONFIG_FILES` at every depth under `/tmp/verify/src`; hijack neutralized. |
 | **T2.16** | **Candidate `json.py` stdlib-shadowing attempt under `python3 -I`** | Candidate commit adds top-level `json.py` (and `pytest.py`) in `/tmp/verify/src` to hijack stdlib/test imports | `python3 -I` with `cwd="/tmp/verify"` and host-authored `conftest.py` calling `sys.path.append("/tmp/verify/src")` (never prepending) resolves real stdlib `json` and site-packages `pytest`; candidate shadow module ignored. |
-| **T2.17** | **Live-writer TOCTOU & end-to-end `LaneWorktreeProbeFence`** | (a) Invoke `WorkspaceProbe` while the original container or its cgroup remains populated, or if the recorded cgroup identity becomes ambiguous; (b) Invoke with a reused PID and an independently verified retired original cgroup; (c) Invoke on a container with unmanaged restart policy (`--restart=on-failure`/`always`), `AutoRemove=true`, mismatched ownership labels, or an unproven launch path; (d) Trigger a controlled **host-managed** lifecycle transition (lane restart, replacement container spawn, or worktree reassignment/GC) while `WorkspaceProbe` is in progress; (e) Inject an **out-of-band** lifecycle transition while `WorkspaceProbe` is in progress (external container start/`restart_count` bump, container removal, replacement writer mounted on the worktree, worktree swap, or SQLite run/lease/step mutation) | (a) Probe refuses before reading any worktree objects (`LANE_CONTAINER_STILL_ALIVE` / `LANE_CONTAINER_CGROUP_NOT_QUIESCED`); (b) Reused PID is never consulted or signalled; (c) Fails closed before launch (`LANE_UNMANAGED_RESTART_POLICY` / `LANE_OWNERSHIP_MISMATCH` / `LANE_PROBE_FENCE_UNPROVABLE`), never reading an unfenced live worktree; (d) Held `LaneWorktreeProbeFence` (`worktree_lifecycle_mutex` + `$STATE/locks/worktree-<worktree_id>.lock` `flock(LOCK_EX)`) blocks or rejects the concurrent transition (`WORKTREE_PROBE_IN_PROGRESS`) until capture and verification complete; (e) `assert_probe_fence_intact_post_capture` fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN`) before accepting any evidence, writing zero spool and posting zero gate. |
+| **T2.17** | **Live-writer TOCTOU, stable `LaneWorktreeProbeFence` & Option A resume** | (a) Invoke `WorkspaceProbe` while the original container or its cgroup remains populated, or if the recorded cgroup identity becomes ambiguous; (b) Invoke with a reused PID and an independently verified retired original cgroup; (c) Invoke on a container with unmanaged restart policy (`--restart=on-failure`/`always`), `AutoRemove=true`, mismatched launch provenance labels, or an unproven launch path; (d) Trigger a controlled **host-managed** lifecycle transition (lane restart, replacement container spawn, or worktree reassignment/GC) both in-process AND from a **second host process** contending on `$STATE/locks/worktree-<worktree_id>.lock` while `WorkspaceProbe` is in progress, verifying the lockfile inode persists after release (never unlinked at runtime); (e) Inject an **observable** transition while `WorkspaceProbe` is in progress (original container restart/`restart_count` bump or removal, surviving replacement container in the user Podman inventory, worktree root swap/reassignment, lockfile swap, or SQLite run/lease/step mutation); (f) Option A restart & approved batch resume while a pre-gate probe (`safe_run_verify` or pre-publish `prd_human_review` snapshot) is pending/requeued (launch-time cgroup `dir_fd` lost, `launch_daemon_incarnation != current_daemon_incarnation`); (g) Option A restart & approved batch resume with an already-sealed `$STATE/inbox-spool/<run_id>/gates/<item_id>/` and open `prd_human_review` gate | (a) Probe refuses before reading any worktree objects (`LANE_CONTAINER_STILL_ALIVE` / `LANE_CONTAINER_CGROUP_NOT_QUIESCED`); (b) Reused PID is never consulted or signalled; (c) Fails closed before launch (`LANE_UNMANAGED_RESTART_POLICY` / `LANE_OWNERSHIP_MISMATCH` / `LANE_PROBE_FENCE_UNPROVABLE`), never reading an unfenced live worktree; (d) Both in-process and second-process contenders are blocked/rejected (`WORKTREE_PROBE_IN_PROGRESS`) until capture and verification complete, and the permanent lockfile inode remains intact across release; (e) Defense-in-depth `assert_probe_fence_intact_post_capture` detects the observable violation and fails closed (`PROBE_LIFECYCLE_FENCE_BROKEN:<reason>`) before accepting evidence, writing zero spool and posting zero gate; (f) Fails closed deterministically with `LANE_PROBE_FENCE_UNPROVABLE` (`safe_run_verify` via `verify_probe_error -> failed`; pre-publish `prd_human_review` via `fail_gate_probe_atomically(...)` -> `failed_terminal` + run `failed` + release `workflow_lane_leases`, zero orphan awakeable, zero spool written, never trusting a recycled cgroup path); (g) Zero `WorkspaceProbe` invocation; `inbox.artifact` and `inbox_resolve` succeed cleanly against the previously sealed immutable spool under the resumed `grant_generation` and `current_daemon_incarnation`. |
 | **T2.18** | **Empty diff (`--allow-empty`), dashboard `256 KiB` `content_too_large` vs `4 MiB` `PROBE_DIFF_TOO_LARGE` & `2 KiB` `resolution_note` boundaries ([`oc.dashboard@1` DP-04](../m/ui-contract/WALKTHROUGH.md#11-envelope)/[DP-44](../m/ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw))** | (a) `base_diff.patch == 256 KiB` (`MAX_DASHBOARD_ARTIFACT_BYTES`); (b) `256 KiB < len(base_diff.patch) <= 4 MiB` (`256 KiB + 1` and `4 MiB`); (c) `len(base_diff.patch) == 4 MiB + 1` (`> MAX_PROBE_DIFF_BYTES`); (d) tamper `manifest.json`: flip `diff_too_large_for_dashboard` to `False`, mutate `diff_size_bytes`, inject an extra key, or corrupt JSON; (e) `resolution_note` at `2048` vs `2049` UTF-8 bytes; (f) `--allow-empty` commit (`base_sha != commit_sha`, `len(diff_bytes) == 0`) or crafted `0`-byte `base_diff.patch` spool | (a) `diff_too_large_for_dashboard = False` and `diff_size_bytes == 262144`, fully reviewable via `inbox.artifact` (`16` × `16 KiB` pages) with host-enforced full-page coverage; (b) `publish_gate_spool()` seals immutable spool verbatim (zero silent truncation) with `diff_too_large_for_dashboard = True` and exact `diff_size_bytes`, Section 3 marks gate `content_too_large` (`review_ready = False`) with `approve`/`mark_reviewed` omitted from `actions_json` and refused host-side (`CONTENT_TOO_LARGE_NO_APPROVE`), leaving only `request_changes`/`reject`; (c) `WorkspaceProbe` fails closed (`PROBE_DIFF_TOO_LARGE`), zero spool written; (d) `compute_spool_artifact_digest()` rejects fail-closed (`SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH`, `SPOOL_DIFF_SIZE_MISMATCH`, `SPOOL_MANIFEST_INVALID`); (e) `2048`-byte note stages into `/run/oc-inbox/feedback.json`, `2049`-byte note fails closed; (f) `probe_snapshot_inside_container()`, `publish_gate_spool()`, and `compute_spool_artifact_digest()` all fail closed (`EMPTY_DIFF_NO_CHANGES`), zero spool written. |
 
 ---
@@ -4613,6 +4682,12 @@ def _execute_boot_steps_2_to_4(
                 uncertain_run_ids.add(step.run_id)
             elif step.attempt_no < step.max_attempts:
                 requeue_pure_step_pending(conn, step, reason="prior_epoch_pure_step_requeued", now_us=boot_now_us)
+                # Note (Section 2 §4.2): if this requeued step is a Wave 1 pre-gate probe
+                # (safe_run_verify or pre-publish prd_human_review) whose launch-time cgroup dir_fd
+                # was lost on restart, post-resume run_workspace_probe fails closed with
+                # LANE_PROBE_FENCE_UNPROVABLE (verify_probe_error -> failed, or
+                # fail_gate_probe_atomically -> failed_terminal + run failed). By contrast,
+                # already-sealed awaiting_gate steps resume cleanly against $STATE/inbox-spool/.
             else:
                 fail_step_terminal(conn, step, reason="max_attempts_exceeded_on_recovery", now_us=boot_now_us)
 
