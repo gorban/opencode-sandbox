@@ -20,7 +20,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .connection_job import LeaseHostProof, LeaseSetHostProof, PhysicalHost, WorkerLease
-from .connection_state import ConnectionError, MAX_WORKER_LEASES, Store
+from .connection_state import (
+    ConnectionError,
+    LeaseHoldToken,
+    MAX_WORKER_LEASES,
+    Store,
+    _STATE_VERSION,
+    _STATE_VERSION_OWNED,
+)
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
@@ -331,13 +338,14 @@ def _parse_tokens(value, now):
 
 class Connection:
     def __init__(self, state_dir: Path, *, transport=None, verifier=None, browser=None, clock=None,
-                 host_probe=None):
+                 host_probe=None, expected_client: str | None = None):
         self._store = Store(Path(state_dir))
         self._transport = transport if transport is not None else OpenAITransport()
         self._verifier = verifier if verifier is not None else IDTokenVerifier()
         self._browser = browser if browser is not None else _open_host_browser
         self._clock = clock if clock is not None else time.time
         self._host_probe = host_probe if host_probe is not None else PhysicalHost.observe
+        self._expected_client = expected_client
         self._running = {}
         self._running_lock = threading.Lock()
 
@@ -369,16 +377,29 @@ class Connection:
         with self._store.locked() as directory:
             return self._uncertain(self._store.read(directory))
 
+    def _check_holds_and_refresh(self, directory, record, *, require_existing: bool = False):
+        if self._store.has_lease_holds(directory, self._active_lease_roots(record)):
+            return True, record
+        if record.get("version") == _STATE_VERSION_OWNED:
+            record = self._store.read(directory, require_existing=require_existing)
+        return False, record
+
     def reclaimable_registration(self, *, abandoned_attempt=False):
         """Check label eligibility. Abandonment requires the exclusive Connect lifetime lock."""
         with self._store.locked() as directory:
             record = self._store.read(directory)
             if "pending" in record and abandoned_attempt is not True:
                 return False
-            return not self._uncertain(record) and not {
-                "client", "pending_client", "tokens", "refresh_pending",
-                "worker_lease", "worker_leases", "worker_retiring", "retiring",
-            }.intersection(record) and record.get("registration_observed") is not True
+            has_holds, record = self._check_holds_and_refresh(directory, record)
+            return (
+                not has_holds
+                and not self._uncertain(record)
+                and not {
+                    "client", "pending_client", "tokens", "refresh_pending",
+                    "worker_lease", "worker_leases", "worker_retiring", "retiring",
+                }.intersection(record)
+                and record.get("registration_observed") is not True
+            )
 
     def binding(self, *, expected_client: str | None = None):
         with self._store.locked() as directory:
@@ -410,17 +431,39 @@ class Connection:
         if tokens["expiry"] <= self._clock() or tokens["access"] != access:
             raise ConnectionError("openai_access_token_changed")
 
-    def has_active_leases(self):
-        with self._store.locked() as directory:
-            record = self._store.read(directory)
-            return bool(
-                record.get("worker_lease") is not None
-                or record.get("worker_leases")
-                or record.get("worker_retiring") is True
-            )
+    @staticmethod
+    def _active_lease_roots(record) -> frozenset[str]:
+        roots = set()
+        single = record.get("worker_lease")
+        if isinstance(single, dict) and type(single.get("root")) is str:
+            roots.add(single["root"])
+        leases = record.get("worker_leases")
+        if isinstance(leases, dict):
+            roots.update(k for k in leases if type(k) is str)
+        return frozenset(roots)
 
-    def require_switchable(self):
-        if self.has_active_leases():
+    def has_active_leases(self, *, expected_client: str | None = None, require_existing: bool = False):
+        effective_client = self._expected_client if expected_client is None else expected_client
+        bound = require_existing or effective_client is not None
+        try:
+            with self._store.locked(require_existing=bound) as directory:
+                record = self._store.read(directory, require_existing=bound)
+                if effective_client is not None and record.get("client") != effective_client:
+                    return True
+                has_holds, record = self._check_holds_and_refresh(directory, record, require_existing=bound)
+                return bool(
+                    has_holds
+                    or record.get("worker_lease") is not None
+                    or record.get("worker_leases")
+                    or record.get("worker_retiring") is True
+                )
+        except ConnectionError as error:
+            if bound and error.code == "managed_retirement_incomplete":
+                return True
+            raise
+
+    def require_switchable(self, *, expected_client: str | None = None, require_existing: bool = False):
+        if self.has_active_leases(expected_client=expected_client, require_existing=require_existing):
             raise ConnectionError("managed_retirement_incomplete")
 
     @contextlib.contextmanager
@@ -428,7 +471,13 @@ class Connection:
         lease = WorkerLease.capture(job, self._host_probe())
         with self._store.locked() as directory:
             record = self._store.read(directory)
-            if not _active(record, binding) or "worker_lease" in record or record.get("worker_leases"):
+            has_holds, record = self._check_holds_and_refresh(directory, record)
+            if (
+                has_holds
+                or not _active(record, binding)
+                or "worker_lease" in record
+                or record.get("worker_leases")
+            ):
                 raise ConnectionError("managed_retirement_incomplete")
             record["worker_lease"] = lease.record()
             self._store.write(directory, record)
@@ -445,7 +494,7 @@ class Connection:
     @staticmethod
     def _registration_matches_or_empty(record, binding) -> bool:
         if not record:
-            return True
+            return binding.client is None
         same_identity = (
             record.get("profile") == binding.profile
             and (binding.client is None or record.get("client") == binding.client)
@@ -454,28 +503,121 @@ class Connection:
             return False
         return record.get("generation") == binding.generation or "tokens" not in record
 
-    def _release_session_lease_locked(self, directory, binding, lease, lease_record) -> str:
+    @staticmethod
+    def _release_commit_fence(release_gate):
+        if release_gate is None:
+            return None
+        custom = getattr(release_gate, "commit_fence", None)
+        if callable(custom):
+            return custom
+
+        @contextlib.contextmanager
+        def _fallback_fence():
+            yield bool(release_gate())
+
+        return _fallback_fence
+
+    @staticmethod
+    def _standalone_settlement_authorizer(release_gate):
+        if release_gate is None:
+            return None
+        claim = getattr(release_gate, "claim_settlement_publish", None)
+        if callable(claim):
+            return lambda: claim(require_outcome=False) is True
+        return lambda: bool(release_gate())
+
+    def _commit_session_lease_removal(
+        self, directory, record, leases, lease, *, release_gate=None,
+    ) -> tuple[str, LeaseHoldToken | None]:
+        if release_gate is not None and not release_gate():
+            return "retained_gate_closed", None
+        lease.confirm_terminal()
+        # Persist a durable v2 ownership fence and hold marker BEFORE any os.replace() removes worker_leases.
+        hold_token = self._store.write_lease_hold(lease.root, lease.incarnation, directory=directory)
+        remaining = dict(leases)
+        remaining.pop(lease.root, None)
+        if remaining:
+            record["worker_leases"] = remaining
+        else:
+            record.pop("worker_leases", None)
+        commit_fence = self._release_commit_fence(release_gate)
+        committed = self._store.write(directory, record, before_commit=commit_fence)
+        if committed is False:
+            return "retained_gate_closed", None
+        return "removed", hold_token
+
+    def _release_session_lease_locked(
+        self, directory, binding, lease, lease_record, *, release_gate=None,
+    ) -> tuple[str, LeaseHoldToken | None]:
         if directory is None:
-            return "retained_store_unavailable"
+            return "retained_store_unavailable", None
         record = self._store.read(directory)
         single = record.get("worker_lease")
         if isinstance(single, dict) and single.get("root") == lease.root:
-            return "retained_conflict"
+            return "retained_conflict", None
         leases = record.get("worker_leases")
         if isinstance(leases, dict) and leases.get(lease.root) == lease_record:
-            lease.confirm_terminal()
-            leases = dict(leases)
-            leases.pop(lease.root, None)
-            if leases:
-                record["worker_leases"] = leases
-            else:
-                record.pop("worker_leases", None)
-            self._store.write(directory, record)
-            return "removed"
+            return self._commit_session_lease_removal(
+                directory, record, leases, lease, release_gate=release_gate,
+            )
         root_absent = leases is None or (isinstance(leases, dict) and lease.root not in leases)
         if root_absent and self._registration_matches_or_empty(record, binding):
-            return "absent"
-        return "retained_conflict"
+            if self._store.has_lease_holds(directory, self._active_lease_roots(record)):
+                return "retained_unsettled_hold", None
+            return "absent", None
+        return "retained_conflict", None
+
+    def _settle_session_hold(
+        self, token: LeaseHoldToken, *, before_publish: Callable[[], bool] | None = None,
+    ) -> bool:
+        with self._store.locked(require_existing=True) as directory:
+            return self._store.settle_lease_hold(token, directory=directory, before_publish=before_publish)
+
+    def _verify_absent_session_release(
+        self, binding, root_name: str, *, before_publish: Callable[[], bool] | None = None,
+    ) -> bool:
+        bound = binding.client is not None
+        with self._store.locked(require_existing=bound) as directory:
+            if directory is None:
+                return False
+            record = self._store.read(directory, require_existing=bound)
+            single = record.get("worker_lease")
+            leases = record.get("worker_leases")
+            if (
+                (isinstance(single, dict) and single.get("root") == root_name)
+                or (isinstance(leases, dict) and root_name in leases)
+                or not self._registration_matches_or_empty(record, binding)
+                or self._store.has_lease_holds(directory, self._active_lease_roots(record))
+            ):
+                return False
+            if before_publish is not None and before_publish() is not True:
+                return False
+            return True
+
+    def _finalize_standalone_hold(self, directory, hold_token: LeaseHoldToken, release_gate) -> bool:
+        before_pub = self._standalone_settlement_authorizer(release_gate)
+        settled = self._store.settle_lease_hold(hold_token, directory=directory, before_publish=before_pub)
+        if settled:
+            mark_settled = getattr(release_gate, "mark_hold_settled", None)
+            if callable(mark_settled):
+                mark_settled()
+        return settled
+
+    def _release_session_lease_on_exit(
+        self, binding, lease, lease_record, hold_box: list[LeaseHoldToken | None], *, release_gate=None,
+    ) -> str:
+        if release_gate is not None and not release_gate():
+            return "retained_gate_closed"
+        with self._store.locked() as directory:
+            outcome, hold_token = self._release_session_lease_locked(
+                directory, binding, lease, lease_record, release_gate=release_gate,
+            )
+            hold_box[0] = hold_token
+            coordinated = bool(getattr(release_gate, "is_coordinated", lambda: False)())
+            if not coordinated and outcome == "removed" and hold_token is not None:
+                if not self._finalize_standalone_hold(directory, hold_token, release_gate):
+                    return "retained_gate_closed"
+            return outcome
 
     @contextlib.contextmanager
     def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
@@ -484,20 +626,39 @@ class Connection:
         lease_record = lease.record()
         with self._store.locked() as directory:
             record = self._store.read(directory)
+            has_holds, record = self._check_holds_and_refresh(directory, record)
             leases = dict(record.get("worker_leases") or {})
-            if (not _active(record, binding) or "worker_lease" in record
-                    or lease.root in leases or len(leases) >= MAX_WORKER_LEASES):
+            # Per-registration exclusive rollout boundary: refuse starting a v2 ownership period
+            # while an archived v1 launcher holds any active lease on this registration.
+            v1_lease_active = record.get("version") == _STATE_VERSION and bool(leases)
+            if (has_holds or not _active(record, binding) or "worker_lease" in record
+                    or v1_lease_active or lease.root in leases or len(leases) >= MAX_WORKER_LEASES):
                 raise ConnectionError("managed_retirement_incomplete")
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
+            record["version"] = _STATE_VERSION_OWNED
             self._store.write(directory, record)
+        hold_box: list[LeaseHoldToken | None] = [None]
+        bind_settler = getattr(release_gate, "bind_hold_settler", None)
+        if callable(bind_settler):
+            bind_settler(
+                lambda before_publish=None: (
+                    self._settle_session_hold(hold_box[0], before_publish=before_publish)
+                    if hold_box[0] is not None
+                    else self._verify_absent_session_release(binding, lease.root, before_publish=before_publish)
+                )
+            )
         try:
             yield lease
         finally:
-            outcome = "retained_gate_closed"
-            if release_gate is None or release_gate():
-                with self._store.locked() as directory:
-                    outcome = self._release_session_lease_locked(directory, binding, lease, lease_record)
+            try:
+                outcome = self._release_session_lease_on_exit(
+                    binding, lease, lease_record, hold_box, release_gate=release_gate,
+                )
+            except BaseException:
+                if on_release_result is not None:
+                    on_release_result("uncertain_commit_error")
+                raise
             if on_release_result is not None:
                 on_release_result(outcome)
 
@@ -933,9 +1094,11 @@ class Connection:
             self._current(binding)(self._store.read(directory))
             yield
 
-    def models(self, binding):
-        access = self._refresh(binding)
-        with self._operation(binding.generation, self._current(binding)) as cancellation:
+    def models(self, binding, *, deadline=None, cancelled=None):
+        access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
+        with self._operation(
+            binding.generation, self._current(binding), deadline=deadline, cancelled=cancelled
+        ) as cancellation:
             return self._models(binding, access, cancellation)
 
     @contextlib.contextmanager
@@ -1089,6 +1252,9 @@ class Connection:
         """Collect host evidence for active leases without holding the store lock."""
         with self._store.locked() as directory:
             record = self._store.read(directory)
+            has_holds, record = self._check_holds_and_refresh(directory, record)
+            if has_holds:
+                raise ConnectionError("managed_retirement_incomplete")
             single = WorkerLease.parse(record["worker_lease"]) if "worker_lease" in record else None
             multi = tuple(
                 WorkerLease.parse(item)
@@ -1136,15 +1302,24 @@ class Connection:
                     record.pop("worker_leases", None)
                 self._store.write(directory, record)
 
-    def begin_disconnect(self, *, physical_host=None):
+    def begin_disconnect(
+        self, *, physical_host=None, expected_client: str | None = None, require_existing: bool = False,
+    ):
         """Order local token and worker retirement before any provider I/O."""
+        effective_client = self._expected_client if expected_client is None else expected_client
+        bound = require_existing or effective_client is not None
         generation = _random()
-        with self._store.locked() as directory:
-            record = self._store.read(directory)
+        with self._store.locked(require_existing=bound) as directory:
+            record = self._store.read(directory, require_existing=bound)
+            if effective_client is not None and record.get("client") != effective_client:
+                raise ConnectionError("managed_retirement_incomplete")
             if not record:
                 return None
             if record.get("retiring", 0) > self._clock():
                 raise ConnectionError("openai_disconnect_in_progress")
+            has_holds, record = self._check_holds_and_refresh(directory, record, require_existing=bound)
+            if has_holds:
+                raise ConnectionError("managed_retirement_incomplete")
             self._retire_leases(directory, record, physical_host)
             record.pop("worker_retiring", None)
             previous = record.get("generation")

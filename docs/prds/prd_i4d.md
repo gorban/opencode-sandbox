@@ -41,10 +41,12 @@ TOML, trusted operator environment, then operator CLI. Workstation policy still 
 source may set each field and which routes and placements are allowed. Only trusted operator
 TOML can create an instance or change `enabled`, `auth_mode`, `credential_ref`, its billing
 policy or `provider_defaults.<kind>`. A dedicated operator setup action can persist those
-changes after approval.
+configuration changes. Effective inputs from TOML, environment and CLI can only narrow the
+set granted by a current protected workstation approval. Configuration edits and overrides
+cannot publish or widen that approval.
 CLI or environment settings may override `cli_path` for an existing instance. The normal
-`oc-sandbox` and `oc-sandbox orchestrate` launch flows catalog all enabled, qualified provider
-instances for their placement. Choose a model in OpenCode after launch. An optional `--provider`
+`oc-sandbox` and `oc-sandbox orchestrate` launch flows catalog enabled, qualified provider
+instances covered by current approval for their placement. Choose a model in OpenCode after launch. An optional `--provider`
 restricts one launch to a single already enabled instance. `--mini` selects the OpenCode UI
 through trusted operator CLI or configuration. Full OpenCode is the default. Provider
 declarations, instance profiles and agent requests cannot use precedence to elevate authority.
@@ -130,24 +132,40 @@ configuration, never from a client request.
 
 ## Default multi-provider launch and `--mini` UI mode
 
-A normal `oc-sandbox` launch (without `--provider`) loads **all enabled, qualified provider
-instances** declared in trusted operator TOML for the selected placement, projecting each admitted
+A normal `oc-sandbox` launch (without `--provider`) loads the **enabled, qualified provider
+instances covered by standing approval** for the selected placement. It projects each admitted
 instance under its stable provider label into OpenCode's read-only configuration behind isolated
 host brokers and relays. The operator can select and switch between models from multiple configured
 providers (for example, both OpenAI and Claude once each adapter and placement is qualified) without
 passing `--provider`. Same-session switching is the target after the trusted switch surface
 qualifies.
 
-- **Attended multi-instance disclosure and paid-route protection:** Before starting any relay on a
-  default launch, the attended foreground confirmation must enumerate every admitted instance (its
-  label, kind, authentication mode, billing policy, and any active exposure hold). For the first
-  rollout phase, confirm the exact model and route on the workstation before attaching OpenCode.
-  An explicit saved model or operator default may preselect an eligible row for confirmation. If it
-  becomes unavailable, prompt for a new selection. The
-  [trusted first-write boundary](prd_i4fa.md#first-inference-and-model-switches) defines how picker
-  selection and later switches become authorized.
-  Catalog order carries no billing or routing authority. Paid `api_key` routes
-  require visible billing disclosure and opt-in per [I4](prd_i4.md).
+- **Standing subscription policy:** At workstation setup the operator connects and explicitly
+  publishes approval through a protected foreground action. The
+  [publication and revocation contract](prd_i4fa.md#standing-approval-for-named-subscription-profiles)
+  applies to every ordinary route in both placements, including bare, default, named and
+  replacement launches. A current approval binds the effective trusted config revision, stable
+  instance, account and credential lineage, exact models and placements, billing terms and
+  exposure scope. A TOML declaration, environment or CLI override, saved default and picker event
+  can select or narrow only within that authority. Ordinary configured launch, selection and
+  turns use the approval without a recurring prompt. If a default becomes unavailable, show a
+  typed reason and let the operator select another eligible row without automatically changing
+  the provider, account or billing.
+- **Subscription credit and overage disclosure:** At policy enablement, show the instance,
+  auth mode, models, placement, exposure, and the actual known quota, credit and overage
+  behavior for this account and route. A subscription route can consume purchased or
+  auto-replenished credits or incur overage without an API key. Require explicit acceptance of
+  the disclosed state, or explicit opt-in to the stated unknown credit or overage risk.
+  Explain the broker-enforced request and usage limits, and disclose when there is no verified
+  provider-side monetary hard cap or when the native holder may retry and multiply upstream
+  spend. Bind the accepted risk and enforceable limits to the approval. Before each provider
+  handoff, verify that the actual billing state is covered. Treat stale, missing or unenforceable
+  evidence of no extra charges as unknown and require matching explicit standing acceptance
+  of the unresolved risk. An observed billing change retires the old approval even when
+  the config, account and credential are unchanged. Keep the route inactive until it is
+  qualified, the approval is current and the local limits can be enforced. Paid
+  `api_key` routes and fixed live proofs require separate explicit authorization per
+  [I4](prd_i4.md) and the [first-write contract](prd_i4fa.md#first-inference-and-model-switches).
 - **Concrete per-instance isolation boundary:** Cataloging multiple enabled instances never pools
   accounts, merges quotas, shares tokens across relays, or enables automatic fallback between
   providers or paid API keys. Each admitted instance receives its own collision-free scoped
@@ -159,14 +177,16 @@ qualifies.
   auth mode, credential generation, billing policy, selection epoch, and exposure checks.
 - **Fail-closed partial preflight, exposure holds, empty catalogs, and mid-session revocation:**
   - *Benign exclusion vs. integrity failure:* Benign states (disabled by policy, unqualified for the
-    selected placement, or cleanly disconnected) may be excluded from a default launch with a
-    visible typed operator summary and zero relay started. Trust or integrity failures (corrupt or
+    selected placement, cleanly disconnected, or clearly lacking a current approval) may be
+    excluded from a default launch with a visible typed operator summary and zero relay started.
+    Trust or integrity failures (corrupt or
     untrusted credential store, corrupt or tampered exposure receipt, invalid TOML, or tampered
     executable override) **must fail closed** and abort launch — never silently drop the affected
     instance.
   - *Active exposure hold:* A valid active exposure hold on an enabled instance requires explicit
-    per-instance foreground acknowledgment (leaving historical receipt bytes untouched) or excludes
-    that instance with zero relay started — never silently bypassed.
+    per-instance foreground handling under its exposure policy. Exclude the instance with zero
+    relay started while the hold remains unresolved. Preserve its historical receipt and
+    require independent evidence to resolve an uncertain dispatch or usage hold.
   - *Zero admitted ready instances:* Fail closed with typed readiness guidance (or offer attended
     interactive sign-in) — never launch OpenCode with an empty or ambiguous provider catalog and
     never fall back to ambient API-key environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
@@ -181,7 +201,7 @@ qualifies.
   restricts one launch to a single already enabled instance, takes precedence over the default
   multi-provider catalog for that launch, and leaves persisted configuration and selections
   unchanged. Qualify normal human review through configuration and the in-session picker.
-  Passing `--provider` for a disabled, unqualified, disconnected, or unacknowledged-held
+  Passing `--provider` for a disabled, unqualified, disconnected, unapproved or held
   instance **fails closed** with a typed reason (zero launch, zero fallback to other enabled
   instances). A bare `--provider KIND` (without `/INSTANCE`) resolves only via persisted selection
   or explicit default — never falling through from a disconnected selection to the TOML default.
@@ -241,19 +261,22 @@ routing for the selected instance first and preserves unrelated native sessions.
 adapter qualifies. Claude can guide the operator through native sign-in and verification while
 its separate worker subscription route remains unqualified.
 
-On a default launch, the trusted launcher preflights every enabled, qualified provider instance for
-the selected placement without an LLM: benign unavailable states (disabled, unqualified, cleanly
-disconnected, or an unacknowledged valid exposure hold when the operator declines that instance)
-are excluded with a typed summary and zero relay started, whereas any trust/integrity failure or
-zero admitted ready instances aborts launch fail-closed with zero ambient or paid fallback. When
-`--provider KIND[/INSTANCE]` is passed explicitly, any disabled, unqualified, disconnected,
-unacknowledged-held, or incompatible model/placement fails closed with a typed reason and zero
-fallback. Use one typed workstation operation for CLI and orchestrator connection. In an interactive
-session it can show the reason, offer the attended action and repeat preflight after sign-in.
+The trusted launcher preflights configured instances for the selected placement without
+inference. On a default launch, exclude instances that are disabled, unqualified, cleanly
+disconnected, clearly without current approval, or subject to an unresolved exposure hold.
+Give a typed reason and start no relay for each excluded instance. A held instance stays
+excluded until protected recovery resolves the hold on independent, verified evidence.
+Trust or integrity failures, including uncertain approval publication or revocation affecting
+the launch, block admission until reconciled. Abort when no instance is eligible. With explicit
+`--provider KIND[/INSTANCE]`, refuse an excluded instance or an incompatible model or placement
+with a typed reason. Neither launch mode falls back to ambient credentials or paid routes.
+Use one typed workstation operation for CLI and orchestrator connection. An interactive
+session can show the reason, offer the applicable attended action and repeat preflight.
 For a running orchestrator selecting a worker model, the restricted interface returns a typed
 readiness result and may request that the workstation offer the connection action. It carries
 provider and local label, without native commands, executable paths or credentials. The
-workstation UI owns approval, sign-in and selection.
+workstation UI owns policy approval and sign-in. For connected subscriptions, the trusted
+broker resolves stock picker requests against the persisted eligibility policy.
 
 | State on model selection | Workstation guidance |
 | --- | --- |
@@ -269,10 +292,13 @@ native login or open a qualified operator-only terminal action. Keep links, code
 output in the trusted workstation UI. Headless startup exits with a typed reason and fixed operator
 hint when setup is needed. A worker has no authority to initiate enrollment. Sign-in or verification
 establishes readiness only. Job creation and inference still need the applicable execution authority
-and exposure checks. At dispatch, recheck provider instance, model, placement, credential or
-registration generation and selection epoch. Switching away and back invalidates stale approval. An abandoned or failed
-connection leaves the model launch pending or exits with a reason. Never switch provider, account
-or billing automatically.
+and exposure checks. At dispatch, recheck the provider instance, model, placement, credential
+or registration generation, current standing approval and selection epoch. Returning to an
+earlier route requires a fresh binding at a strictly newer epoch under current protected
+standing approval and the [switch checks](prd_i4fa.md#first-inference-and-model-switches).
+An earlier epoch cannot be reused even when that approval still covers the route.
+An abandoned or failed connection leaves the model launch pending or exits with a reason.
+Never switch provider, account or billing automatically.
 
 AGY can deliver the private ChatGPT route through its existing review gates before shared TOML,
 command migration or code extraction. Later integration preserves its browser options,
@@ -305,13 +331,20 @@ the managed launch and live provider acceptance checks below open.
   epoch must cause refusal and zero inference.
 - [ ] Reuse the CLI workstation action in the orchestrator. Keep browser/terminal interaction and
   provider state out of model transcripts, worker config and the orchestrator's generic tools.
-- [ ] Verify default multi-provider launch catalogs all enabled, qualified provider instances for
-  the selected placement (with no `--provider` flag), enumerates every admitted instance and
-  billing/hold state in foreground confirmation, enforces distinct per-instance provider IDs,
+- [ ] Verify default multi-provider launch catalogs all enabled, qualified, currently approved
+  provider instances for the selected placement (with no `--provider` flag), enumerates every
+  admitted instance and its billing/hold state on the trusted setup surface, enforces distinct
+  per-instance provider IDs,
   worker tokens, grants, MCS compartments, reasoning vaults, and leases with zero cross-provider or
   ambient fallback, excludes benign unavailable instances while failing closed on integrity
   failures or zero admitted instances, isolates mid-session single-instance revocation, and honors
   fail-closed `--provider KIND[/INSTANCE]` narrowing for a single launch.
+- [ ] Obtain security and general design review before implementing ordinary no-prompt launch
+  and stock picker use under the trusted subscription policy. Verify initial and subsequent
+  bare, default and replacement launches, model selection and successive authorized text turns
+  without CLI confirmation. Exercise absent, revoked and uncertain approvals, recreated
+  instances, stale configuration and paid or held exceptions with zero unauthorized dispatch.
+  Verify credit and overage disclosure and the [broker and recovery cases](prd_i4fa.md#subscription-request-and-usage-bounds).
 - [ ] Confirm OpenCode Mini packaging and pinned provenance mechanism (**Option A approved**: built-in
   `opencode mini` subcommand on the same pinned OpenCode v2.3.0 artifact in `oc-agent`, selected via
   `--mini` with `--no-mini` override), and verify `--mini` launches OpenCode Mini while default (no
