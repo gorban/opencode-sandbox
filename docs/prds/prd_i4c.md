@@ -57,6 +57,9 @@ The readiness-only check and production launch commands retain their existing sc
   channel, and separately scoped enrollment and execution egress. Verify the provider cannot
   access ordinary workstation credentials. Verify that the worker and relay get only the approved
   broker route and cannot read or invoke private provider resources.
+- [x] Record the [offline native CLI artifact verifier walkthrough](spikes/i4c/native-cli-pin/WALKTHROUGH.md)
+  and the measured public 1.5.20 release receipt. This is a plan for a synthetic verifier;
+  the native admission and live route remain unqualified (`codex/google-native-cli-pin`).
 - [ ] Before rootless enrollment, use the actual rootless launcher to reopen a synthetic keyring
   item after both bus and daemon restart, reach signed-out ACP with pinned `agy`, and check worker
   and relay denial with known-present workstation fixtures. Qualify same-UID devbox denial and
