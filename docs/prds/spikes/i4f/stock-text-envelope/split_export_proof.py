@@ -177,9 +177,9 @@ def verify_list(scope: Scope, expected: ExpectedRole, evidence: RoleEvidence) ->
     """Return the private ID for this generation's completed singleton LIST."""
     sessions = _json(_completed_stdout(scope, "list", expected, evidence))
     shape_error = "stock LIST did not return exactly one session"
-    if type(sessions) is not list:
+    if not isinstance(sessions, list):
         raise ExportProofError(shape_error)
-    _require(len(sessions) == 1, shape_error)
+    _require(type(sessions) is list and len(sessions) == 1, shape_error)
     (session,) = sessions
     if type(session) is not dict:
         raise ExportProofError(shape_error)
