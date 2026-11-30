@@ -111,11 +111,15 @@ when inspected. This establishes the check identity and a scope gap. PR qualific
 - [ ] Plan routine coverage import in [prd_k1](prd_k1.md). It covers how reports reach Sonar
   without exposing a token to PR code, which code they measure, and whether GitHub's own coverage
   and code quality rules add anything. Its decisions:
-  - [ ] `(decision needed)` Choose the import path: a trusted `workflow_run` consumer with an
-        Environment-scoped token (recommended), the maintainer publisher alone, or coverage
-        floors in Actions only ([section 1](prd_k1.md#1--getting-coverage-into-sonar)). K1-A
-        also needs a merge-time gate on a current base before cutover: "Require branches to be
-        up to date" (recommended) or a reviewed merge-time verifier.
+  - [x] Choose the import path: **K1-A**, a trusted `workflow_run` consumer with an
+        Environment-scoped token. The owner chose it on 2026-11-30 (`docs/sonar-k1a-gate1`;
+        [section 1](prd_k1.md#1--getting-coverage-into-sonar)).
+  - [ ] `(decision needed)` Confirm the proposals in the
+        [K1-A Gate 1 walkthrough](prd_k1.md#6--k1-a-gate-1-walkthrough), including the
+        merge-time gate on a current base ("Require branches to be up to date" is proposed)
+        and the Actions policy for the consumer. The walkthrough then gets both reviews. The
+        repository restrictions found are in
+        [section 5](prd_k1.md#5--restrictions-on-new-workflows).
   - [ ] `(decision needed)` Choose the measured scope, how unmeasured files count, and the
         coverage condition ([section 2](prd_k1.md#2--what-the-report-measures)).
   - [ ] `(decision needed)` Turn on GitHub's "Restrict code coverage" or "Require code quality
