@@ -165,7 +165,12 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the consistency of pretrusted synthetic two-hop tool receipts
   (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
   joins the observed prefix, call, durable handoff, continuation, and request counts.
-  Independent workspace effects and role-matched credential visibility remain open.
+- [x] Check pretrusted synthetic workspace and visibility receipts for one in-process Add File call
+  with the [workspace receipt checker](spikes/i4f/stock-tool-coverage/check_workspace_receipts.py).
+  The 58 focused tests cover both transfer windows, exact workspace readback, and matched role and
+  owner controls.
+- [ ] Qualify independent filesystem and shell effects and role-matched credential visibility on
+  the measured stock path. Human review remains open.
 - [x] Record the cumulative synthetic sealed run on #107 at
   `1a7e42955204181a2b630d1ba44effec55f484be` (tree `e993cf51`). The
   sealed public launcher completed patch, read, and shell with three continuations using
