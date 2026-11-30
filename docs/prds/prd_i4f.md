@@ -297,7 +297,8 @@ routing, exposure or revocation goes through both reviews before use by another 
   original socket evidence, and phase timing without forwarding. Stock execution, independent
   measurement, and same-launch rediscovery remain open.
 - [x] Sequence the [inert Full fake-pair controller](spikes/i4f/ordinary-dual-provider/fake_pair_controller.py)
-  (`codex/full-fake-pair-inert-controller-integrated`, Gate 1 R3 `d9558ad2`). Synthetic GPT and Gemini
+  ([PR #204](https://github.com/gorban/opencode-sandbox/pull/204), main `3d20a58`, Gate 1 R3
+  `d9558ad2`). Synthetic GPT and Gemini
   cases verify the picker proposal, consume one owner submission and require joined no-forward
   and retirement evidence before emitting a receipt. Refused input and ambiguous evidence
   quarantine the case. The physical adapter, independent monitor and stock execution remain open.
