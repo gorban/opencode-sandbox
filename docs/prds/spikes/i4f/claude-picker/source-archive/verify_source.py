@@ -231,7 +231,7 @@ def tar_header(raw):
     return name, path, kind, mode, size
 
 
-def verify_archive(stream, expected, binding):
+def verify_archive(stream, expected, binding, *, write_member=None):
     require(TRAILER_SIZE <= binding.size <= SOURCE_CAP, "invalid archive length pin")
     count = 0
     seen_names, found = set(), set()
@@ -270,6 +270,8 @@ def verify_archive(stream, expected, binding):
             },
             SOURCE_INVENTORY_MISMATCH,
         )
+        if write_member is not None:
+            write_member(path, payload, expected_entry)
     else:
         raise Rejected("missing tar ending")
     require(found == expected.keys(), SOURCE_INVENTORY_MISMATCH)
@@ -294,11 +296,16 @@ def directory_path(parts):
         yield directory
 
 
-@contextmanager
-def private_stage(path, names=(ARCHIVE, MANIFEST)):
+def stage_parts(path):
     require(type(path) is str and path.startswith("/") and len(path) <= PATH_CAP, "unsafe stage path")
     parts = path[1:].split("/")
     require(all(part not in ("", ".", "..") for part in parts), "unsafe stage path")
+    return parts
+
+
+@contextmanager
+def private_stage(path, names=(ARCHIVE, MANIFEST)):
+    parts = stage_parts(path)
     with directory_path(parts) as directory:
         info = os.fstat(directory)
         require(
@@ -337,7 +344,7 @@ def is_procfs(fd):
 
 
 @contextmanager
-def proc_descriptor_directory():
+def proc_descriptor_directory(name="fd"):
     require(sys.platform == "linux" and O_PATH, "Linux descriptor pinning is required")
     with ExitStack() as resources:
         root = os.open("/proc", DIR_FLAGS)
@@ -348,7 +355,7 @@ def proc_descriptor_directory():
         require(os.readlink("self", dir_fd=root) == pid, "unexpected procfs PID namespace")
         process = os.open(pid, DIR_FLAGS, dir_fd=root)
         resources.callback(os.close, process)
-        fd_dir = os.open("fd", DIR_FLAGS, dir_fd=process)
+        fd_dir = os.open(name, DIR_FLAGS, dir_fd=process)
         resources.callback(os.close, fd_dir)
         require(
             os.fstat(fd_dir).st_dev == root_info.st_dev and is_procfs(fd_dir),

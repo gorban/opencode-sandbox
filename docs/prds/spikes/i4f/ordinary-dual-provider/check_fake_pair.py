@@ -1,9 +1,11 @@
 """Evidence parser checks. Modeled frames are separate from retained stock panes."""
 
+from collections import deque
 from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import socket
 import sys
 import unittest
 from uuid import UUID
@@ -14,6 +16,7 @@ _HERE = Path(__file__).resolve()
 sys.path[:0] = [str(_HERE.parents[5]), str(_HERE.parents[5] / "tests"),
               str(_HERE.parents[1] / "stock-text-envelope")]
 
+from capture import CaptureError
 from oc_providers.catalog import DiscoveryBilling, DiscoveryCatalog, DiscoveryRow, DiscoverySuggestionStatus
 from oc_providers.catalog import DiscoveryTarget, project_ordinary_discovery
 from oc_providers.worker_handoff import WorkerHandoffBinding
@@ -29,6 +32,247 @@ from fake_pair_probe import (
     discovery_config,
     open_scripted_owner, parse_viewport, picker_proposal,
 )
+from fake_pair_wire import WireRefused, capture_frame
+
+
+class _WireEndpoint:
+    def __init__(self, chunks=(), *, peek=(), timeout=0):
+        self.chunks = deque(chunks)
+        self.peek = deque(peek)
+        self.timeout = timeout
+        self.close_count = 0
+        self.read_limits = []
+        self.peek_count = 0
+        self.writes = 0
+
+    def recv(self, limit, flags=0):
+        if flags == socket.MSG_PEEK:
+            self.peek_count += 1
+            chunk = self.peek.popleft() if self.peek else BlockingIOError()
+        else:
+            self.read_limits.append(limit)
+            chunk = self.chunks.popleft()
+        if callable(chunk):
+            chunk = chunk()
+        if isinstance(chunk, OSError):
+            raise chunk
+        if len(chunk) > limit:
+            self.chunks.appendleft(chunk[limit:])
+        return chunk[:limit]
+
+    def gettimeout(self):
+        return self.timeout
+
+    def close(self):
+        self.close_count += 1
+
+    def send(self, _data):
+        self.writes += 1
+        raise AssertionError("capture wrote to the worker endpoint")
+
+
+class _WireClock:
+    def __init__(self):
+        self.now = 0.0
+        self.cancelled = False
+
+    def __call__(self):
+        return self.now
+
+
+class CaptureWireTests(unittest.TestCase):
+    _deadline_exceeded = "capture deadline exceeded"
+    _head = b"POST /v1/chat/completions HTTP/1.1\r\n"
+    _request = _head + b"Content-Length: 3\r\n\r\n"
+
+    def run_capture(self, endpoint, *, clock=None, wait=None):
+        clock = clock if clock is not None else _WireClock()
+        try:
+            return capture_frame(endpoint, cancelled=lambda: clock.cancelled,
+                                 clock=clock, wait_readable=wait or self.ready)
+        finally:
+            self.assertEqual(endpoint.close_count, 1)
+            self.assertEqual(endpoint.writes, 0)
+
+    @staticmethod
+    def ready(_endpoint, timeout):
+        if not 0 < timeout <= 4:
+            raise AssertionError("invalid bounded wait")
+        return True
+
+    def test_fragmented_exact_cap_keepalive(self):
+        body = b"a" * (64 * 1024)
+        prefix = self._head + b"Content-Length: 65536\r\nX-Padding: "
+        head = prefix + b"b" * (16 * 1024 - len(prefix) - 4) + b"\r\n\r\n"
+        endpoint = _WireEndpoint([head[:17], head[17:-1], head[-1:], body[:13], body[13:]])
+        frame = self.run_capture(endpoint)
+        self.assertEqual(frame.head, head)
+        self.assertEqual(frame.body, body)
+        self.assertEqual(frame.body_range, (len(head), len(head + body)))
+        self.assertEqual(hashlib.sha256(frame.head + frame.body).digest(),
+                         hashlib.sha256(head + body).digest())
+        self.assertLessEqual(max(endpoint.read_limits), 4096)
+        self.assertEqual(endpoint.peek_count, 1)
+        self.assertEqual(repr(frame), "CapturedFrame()")
+
+    def test_transient_wait_receive_and_peek_recover(self):
+        clock = _WireClock()
+        waits = deque([InterruptedError(), False])
+
+        def wait(_endpoint, timeout):
+            clock.now += timeout
+            result = waits.popleft() if waits else True
+            if isinstance(result, OSError):
+                raise result
+            return result
+
+        endpoint = _WireEndpoint(
+            [InterruptedError(), BlockingIOError(), self._request, b"abc"],
+            peek=[InterruptedError(), BlockingIOError()],
+        )
+        self.assertEqual(self.run_capture(endpoint, clock=clock, wait=wait).body, b"abc")
+        self.assertEqual(endpoint.peek_count, 2)
+
+    def test_cancelled_read_refuses_ready_bytes(self):
+        clock = _WireClock()
+
+        def wait(_endpoint, _timeout):
+            clock.cancelled = True
+            return True
+
+        endpoint = _WireEndpoint([self._request + b"abc"])
+        with self.assertRaisesRegex(WireRefused, "capture cancelled"):
+            self.run_capture(endpoint, clock=clock, wait=wait)
+        self.assertFalse(endpoint.read_limits)
+
+    def test_read_deadline_refuses_ready_bytes(self):
+        clock = _WireClock()
+
+        def wait(_endpoint, _timeout):
+            clock.now = 4.0
+            return True
+
+        endpoint = _WireEndpoint([self._request + b"abc"])
+        with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
+            self.run_capture(endpoint, clock=clock, wait=wait)
+        self.assertFalse(endpoint.read_limits)
+
+    def test_cancel_while_waiting_without_ready_bytes(self):
+        clock = _WireClock()
+        waited = []
+
+        def wait(_endpoint, timeout):
+            waited.append(timeout)
+            clock.cancelled = True
+            return False
+
+        endpoint = _WireEndpoint()
+        with self.assertRaisesRegex(WireRefused, "capture cancelled"):
+            self.run_capture(endpoint, clock=clock, wait=wait)
+        self.assertEqual(len(waited), 1)
+        self.assertLessEqual(waited[0], 0.05)
+        self.assertFalse(endpoint.read_limits)
+
+    def test_post_receive_and_close_recheck_deadline(self):
+        for stage in ("receive", "close"):
+            with self.subTest(stage=stage):
+                clock = _WireClock()
+
+                def late_receive(clock=clock):
+                    clock.now = 4.0
+                    return self._request + b"abc"
+
+                endpoint = _WireEndpoint([late_receive if stage == "receive" else self._request + b"abc"])
+                close_once = endpoint.close
+
+                def late_close(close_once=close_once, clock=clock):
+                    close_once()
+                    clock.now = 4.0
+
+                if stage == "close":
+                    endpoint.close = late_close
+                with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
+                    self.run_capture(endpoint, clock=clock)
+
+    def test_wait_budget_never_resets_after_fragments(self):
+        clock = _WireClock()
+
+        def wait(_endpoint, _timeout):
+            clock.now += 1.5
+            return True
+
+        endpoint = _WireEndpoint([self._request[:20], self._request[20:], b"abc"])
+        with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
+            self.run_capture(endpoint, clock=clock, wait=wait)
+        self.assertEqual(len(endpoint.read_limits), 2)
+        self.assertFalse(endpoint.peek_count)
+
+    def test_peek_expiry_and_cancellation_are_refusals(self):
+        for state in ("cancelled", "deadline exceeded"):
+            for event in (InterruptedError, BlockingIOError):
+                with self.subTest(state=state, event=event):
+                    clock = _WireClock()
+
+                    def interrupted_peek(state=state, clock=clock, event=event):
+                        if state == "cancelled":
+                            clock.cancelled = True
+                        else:
+                            clock.now = 4.0
+                        raise event()
+
+                    endpoint = _WireEndpoint([self._request + b"abc"], peek=[interrupted_peek])
+                    with self.assertRaisesRegex(WireRefused, f"capture {state}"):
+                        self.run_capture(endpoint, clock=clock)
+                    self.assertEqual(endpoint.peek_count, 1)
+
+    def test_short_eof_unexpected_protocol_and_surplus_refuse(self):
+        cases = (
+            ([self._request, b"ab", b""], ()),
+            ([self._request + b"abcd"], ()),
+            ([self._request + b"abc"], (b"x",)),
+            ([self._head + b"Content-Length: 3\r\ncontent-length: 3\r\n\r\nabc"], ()),
+            ([self._head + b"Transfer-Encoding: chunked\r\n\r\n"], ()),
+            ([self._head + b"Content-Length: 65537\r\n\r\n"], ()),
+            ([self._head + b"X-Long: " + b"x" * 16384 + b"\r\n\r\n"], ()),
+        )
+        for chunks, peek in cases:
+            endpoint = _WireEndpoint(chunks, peek=peek)
+            with self.subTest(chunks=len(chunks), peek=bool(peek)), self.assertRaises(CaptureError):
+                self.run_capture(endpoint)
+
+    def test_missing_and_zero_content_lengths_refuse(self):
+        for header in (b"", b"Content-Length: 0\r\n"):
+            with self.subTest(header=header):
+                endpoint = _WireEndpoint([self._head + header + b"\r\n"])
+                with self.assertRaisesRegex(WireRefused, "positive content length"):
+                    self.run_capture(endpoint)
+
+    def test_oserror_in_read_wait_peek_or_close_does_not_reflect_detail(self):
+        def fail(*_args):
+            raise OSError("private-data")
+
+        read = _WireEndpoint([fail])
+        peek = _WireEndpoint([self._request + b"abc"], peek=[fail])
+        close = _WireEndpoint([self._request + b"abc"])
+        close_once = close.close
+
+        def failed_close():
+            close_once()
+            fail()
+
+        close.close = failed_close
+        for endpoint, wait in ((read, None), (peek, None), (_WireEndpoint(), fail), (close, None)):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaisesRegex(WireRefused, "^capture endpoint I/O refused$") as caught:
+                    self.run_capture(endpoint, wait=wait)
+                self.assertIsNone(caught.exception.__context__)
+
+    def test_blocking_endpoint_refuses_without_io(self):
+        endpoint = _WireEndpoint(timeout=None)
+        with self.assertRaisesRegex(WireRefused, "endpoint must be nonblocking"):
+            self.run_capture(endpoint)
+        self.assertFalse(endpoint.read_limits)
+        self.assertFalse(endpoint.peek_count)
 
 
 OPENAI, GOOGLE, GOOGLE_WORK = CATALOG
