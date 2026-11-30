@@ -409,6 +409,11 @@ Revision 2, for the security review and the general PR-style review required by 
 implemented. Section 6.5 lists the proposed resolution of every open K1-A choice. The owner
 confirms or changes each one.
 
+- [x] Gate 1 security and general reviews of this walkthrough: both **CLEAR**, with no P1 to P3
+  findings, at revision 2 (`2f4c63d`, `docs/sonar-k1a-gate1`). This clears the design for the
+  owner's decisions in 6.5. It does not qualify workflow code, the token, a scanner run, a ruleset
+  change or the analysis-mode switch. The implementation gets its own exact-head reviews.
+
 Revision 2 answers the first round of both reviews:
 
 - Validation moves to a job with no token, and the token job never parses the producer's bytes.

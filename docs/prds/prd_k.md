@@ -117,8 +117,8 @@ when inspected. This establishes the check identity and a scope gap. PR qualific
   - [ ] `(decision needed)` Confirm the proposals in the
         [K1-A Gate 1 walkthrough](prd_k1.md#6--k1-a-gate-1-walkthrough), including the
         merge-time gate on a current base ("Require branches to be up to date" is proposed)
-        and the Actions policy for the consumer. The walkthrough then gets both reviews. The
-        repository restrictions found are in
+        and the Actions policy for the consumer. Both Gate 1 reviews of the walkthrough
+        cleared at `2f4c63d`. The repository restrictions found are in
         [section 5](prd_k1.md#5--restrictions-on-new-workflows).
   - [ ] `(decision needed)` Choose the measured scope, how unmeasured files count, and the
         coverage condition ([section 2](prd_k1.md#2--what-the-report-measures)).
