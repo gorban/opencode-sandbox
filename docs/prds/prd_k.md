@@ -1,6 +1,7 @@
 # prd_k · Contributor checks and repository layout
 
-[Index](README.md) · [Development](../development.md) · [Repository layout](../architecture.md)
+[Index](README.md) · [Development](../development.md) · [Repository layout](../architecture.md) ·
+children: [prd_k1](prd_k1.md) (coverage in SonarQube Cloud)
 
 ## Initial proofs of concept
 
@@ -101,7 +102,27 @@ when inspected. This establishes the check identity and a scope gap. PR qualific
 - [ ] Qualify the [maintainer-run coverage publisher](../sonar-publisher.md) on current
   `main` and a real PR to `main` during the attended analysis-mode switch. Record
   the exact analysis, App 12526 check and imported counters. Include a fork PR.
-  Keep Automatic Analysis enabled until the publisher passes external and human review.
+  Whichever import path is chosen in [prd_k1](prd_k1.md), external and human review come before
+  the switch. Sonar rejects scanner runs while Automatic Analysis is on, so qualification happens
+  during a bounded, attended switch that turns it off. If qualification fails, Automatic Analysis
+  is turned back on in the same window. Until the choice is made, the path is this publisher. If
+  the K1-A consumer is chosen, its own review and switch replace this item, and the publisher
+  stays unused until it qualifies on its own.
+- [ ] Plan routine coverage import in [prd_k1](prd_k1.md). It covers how reports reach Sonar
+  without exposing a token to PR code, which code they measure, and whether GitHub's own coverage
+  and code quality rules add anything. Its decisions:
+  - [ ] `(decision needed)` Choose the import path: a trusted `workflow_run` consumer with an
+        Environment-scoped token (recommended), the maintainer publisher alone, or coverage
+        floors in Actions only ([section 1](prd_k1.md#1--getting-coverage-into-sonar)). K1-A
+        also needs a merge-time gate on a current base before cutover: "Require branches to be
+        up to date" (recommended) or a reviewed merge-time verifier.
+  - [ ] `(decision needed)` Choose the measured scope, how unmeasured files count, and the
+        coverage condition ([section 2](prd_k1.md#2--what-the-report-measures)).
+  - [ ] `(decision needed)` Turn on GitHub's "Restrict code coverage" or "Require code quality
+        results" rules. Recommended: leave both off
+        ([section 3](prd_k1.md#3--githubs-own-coverage-and-code-quality-rules)).
+  - [ ] Ordering: implementation starts only after the `dashboard-gates` PR has merged
+        ([section 4](prd_k1.md#4--ordering)). Change this item and that list together.
 
 [Sonar GitHub analysis](https://docs.sonarsource.com/sonarqube-cloud/getting-started/github) ·
 [Sonar coverage import](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/test-coverage/overview) ·

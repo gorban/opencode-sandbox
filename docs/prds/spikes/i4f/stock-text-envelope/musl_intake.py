@@ -404,17 +404,21 @@ def runtime_provenance(base):
             "capture_sha256": CAPTURE_SHA, "containerfile_agent_sha256": digest(containerfile(launcher))}
 
 
-def budget(layers, package_bytes, evidence_bytes, free_bytes, quota_bytes):
+def budget(layers, package_bytes, evidence_bytes, free_bytes, quota_bytes, *,
+           image_bytes=IMAGE_SIZE, source_bytes=SOURCE_SIZE):
     _require(type(package_bytes) is int and 0 < package_bytes <= 128 * MIB,
              "package budget outside bound")
     _require(type(evidence_bytes) is int and 0 < evidence_bytes <= 512 * MIB,
              "evidence budget outside bound")
+    _require(type(image_bytes) is int and 0 < image_bytes <= IMAGE_SIZE
+             and type(source_bytes) is int and 0 < source_bytes <= SOURCE_SIZE,
+             "archive sizes outside budget bounds")
     expansion = sum(layer["expanded_bytes"] for layer in layers)
-    staged = IMAGE_SIZE + SOURCE_SIZE + package_bytes
+    staged = image_bytes + source_bytes + package_bytes
     costs = {
         "staged_inputs_bytes": staged,
         "expanded_layers_bytes": expansion,
-        "temporary_import_bytes": IMAGE_SIZE + expansion,
+        "temporary_import_bytes": image_bytes + expansion,
         "storage_metadata_allowance_bytes": 128 * MIB,
         "bounded_evidence_bytes": evidence_bytes,
         "cleanup_headroom_bytes": 256 * MIB,
@@ -427,6 +431,30 @@ def budget(layers, package_bytes, evidence_bytes, free_bytes, quota_bytes):
             "declared_free_bytes": free_bytes, "declared_quota_remaining_bytes": quota_bytes}
 
 
+def measure_archives(image_fd, source_fd):
+    """Measure frozen archives on caller-held readable, identity-checked descriptors."""
+    os.lseek(image_fd, 0, os.SEEK_SET)
+    os.lseek(source_fd, 0, os.SEEK_SET)
+    image_size = os.fstat(image_fd).st_size
+    source_size = os.fstat(source_fd).st_size
+    archive_digest(image_fd, image_size, IMAGE_SIZE, IMAGE_SHA)
+    archive_digest(source_fd, source_size, SOURCE_SIZE, SOURCE_SHA)
+    with os.fdopen(os.dup(image_fd), "rb") as image, os.fdopen(os.dup(source_fd), "rb") as source:
+        old_containerfile = build_provenance(source)
+        with tarfile.open(fileobj=image, mode="r:", tarinfo=OCIEntry) as archive:
+            outer = index_members(archive)
+            records, entries, diff_ids, config_runtime = image_graph(archive, outer)
+            layers, files, aliases = verify_layers(archive, records, entries, diff_ids)
+    return {
+        "file": IMAGE, "bytes": IMAGE_SIZE, "sha256": IMAGE_SHA, "manifest": MANIFEST,
+        "source_local_manifest_pin": LOCAL_MANIFEST, "config_id": CONFIG, "config_runtime": config_runtime,
+        "referenced_blob_count": len(layers) + 2, "layers": layers, "elf": files, "aliases": aliases,
+    }, {
+        "file": SOURCE, "bytes": SOURCE_SIZE, "sha256": SOURCE_SHA, "commit": SOURCE_HEAD,
+        "tree": SOURCE_TREE, "containerfile_agent_sha256": old_containerfile,
+    }
+
+
 def inspect_archives(stage, runtime, package_bytes, evidence_bytes, free_bytes, quota_bytes):
     with (
         _readable(stage, IMAGE) as (image_fd, image_stat),
@@ -437,32 +465,18 @@ def inspect_archives(stage, runtime, package_bytes, evidence_bytes, free_bytes, 
         _require(all(os.fstat(fd).st_uid == os.geteuid() and stat.S_IMODE(item.mode) in (0o400, 0o600)
                      for fd, item in ((image_fd, image_stat), (source_fd, source_stat))),
                  "unsafe archive permissions")
-        archive_digest(image_fd, image_stat.size, IMAGE_SIZE, IMAGE_SHA)
-        archive_digest(source_fd, source_stat.size, SOURCE_SIZE, SOURCE_SHA)
-        with os.fdopen(os.dup(image_fd), "rb") as image, os.fdopen(os.dup(source_fd), "rb") as source:
-            old_containerfile = build_provenance(source)
-            with tarfile.open(fileobj=image, mode="r:", tarinfo=OCIEntry) as archive:
-                outer = index_members(archive)
-                records, entries, diff_ids, config_runtime = image_graph(archive, outer)
-                layers, files, aliases = verify_layers(archive, records, entries, diff_ids)
+        image, source = measure_archives(image_fd, source_fd)
         for name, identity in ((IMAGE, image_stat), (SOURCE, source_stat)):
             with _at(stage, name) as current:
                 _require(_identity(current) == identity, "archive path changed during verification")
     return {
         "schema": "oc-musl-intake-v1",
         "scope": "read-only-archive-intake",
-        "image_build_source": {
-            "file": SOURCE, "bytes": SOURCE_SIZE, "sha256": SOURCE_SHA, "commit": SOURCE_HEAD,
-            "tree": SOURCE_TREE, "containerfile_agent_sha256": old_containerfile,
-        },
+        "image_build_source": source,
         "current_runtime_baseline": runtime,
-        "containerfile_agent_changed": old_containerfile != runtime["containerfile_agent_sha256"],
-        "image": {
-            "file": IMAGE, "bytes": IMAGE_SIZE, "sha256": IMAGE_SHA, "manifest": MANIFEST,
-            "source_local_manifest_pin": LOCAL_MANIFEST, "config_id": CONFIG, "config_runtime": config_runtime,
-            "referenced_blob_count": len(layers) + 2, "layers": layers, "elf": files, "aliases": aliases,
-        },
-        "capacity_assessment": budget(layers, package_bytes, evidence_bytes, free_bytes, quota_bytes),
+        "containerfile_agent_changed": source["containerfile_agent_sha256"] != runtime["containerfile_agent_sha256"],
+        "image": image,
+        "capacity_assessment": budget(image["layers"], package_bytes, evidence_bytes, free_bytes, quota_bytes),
     }
 
 

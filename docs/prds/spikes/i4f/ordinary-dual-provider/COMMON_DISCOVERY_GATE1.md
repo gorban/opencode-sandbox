@@ -2,13 +2,14 @@
 
 Parent [I4fa](../../../prd_i4fa.md#first-inference-and-model-switches) ·
 [ordinary launch](WALKTHROUGH.md) · [writer gates](WRITER_GATE1.md).
-Base `3d3530eb51cb54c7b93cd585ce514a8d4f0bdb28`, tree
-`ecc61d8982350a04201f9aa50a794d767af8d42d`. Revised for security and general review.
+Original design base `3d3530eb51cb54c7b93cd585ce514a8d4f0bdb28`, tree
+`ecc61d8982350a04201f9aa50a794d767af8d42d`.
 
 ## First implementation increment
 
-Add and test a pure ordinary discovery projector in `oc_providers/catalog.py` with trusted
-in-process synthetic evidence and no launcher caller. A named profile is a configured
+The pure ordinary discovery projector landed in `oc_providers/catalog.py` in
+[PR #176](https://github.com/gorban/opencode-sandbox/pull/176), with trusted in-process
+synthetic evidence and no launcher caller. A named profile is a configured
 instance such as `google/work`. Selected `profile_sets` still refuse before catalog
 work under the [named-set admission gate](../../../prd_i4fa.md#named-provider-sets).
 Reuse canonical IDs, validators, model-first sorting and label collision rules.
@@ -23,8 +24,13 @@ and one current observation identity. Each entry matches exactly one configured 
 `(kind, label)`. Its typed inputs are the config-derived enabled flag and auth mode, exact
 placement readiness, terminal rule selection, independent registration evidence, billing and
 canonical exposure observations, and current inventory model IDs. Bind them to the same
-evaluation identities. The evaluator returns either the complete validated catalog or a closed
-refusal. CLI, environment, saved state and stock events can only select within the bound scope.
+evaluation identities. The evaluator returns either the complete validated catalog for the
+resolved scope or a closed refusal. A narrowed scope contains exactly the resolved selected
+instance's observation. Validate the entire config and terminal policy bundle before
+narrowing. The trusted caller must obtain billing and exposure from one canonical protected
+ledger per scope, including shared and unresolved holds from sibling instances; an
+instance-local cache cannot establish eligibility. CLI, environment, saved state and stock
+events can only select within the bound scope.
 
 Represent protected policy state as verified terminal, pending, or uncertain. A terminal
 entry selects exactly one ordinary rule or independently verified terminal absence.
@@ -84,7 +90,13 @@ With `--provider KIND/LABEL` evaluate only the declared instance. With `--provid
 a verified persisted `SELECTED` resolves its single label. Only verified `UNSET` uses
 the kind's `provider_defaults` label. A disconnected or unverified selection, unknown label,
 missing default or excluded narrowed target refuses. Preserve the resolved kind and label
-across generations. Missing config grants no legacy registration discovery.
+across generations. Missing config grants no legacy registration discovery. Before public
+wiring, use one shared target resolver in `oc_providers/catalog.py` so the trusted caller
+observes the same exact `(kind, label)` that the projector will evaluate; do not duplicate
+the narrowing logic in the launcher. A disconnected sibling outside a narrowed observation
+cannot leave an active rule behind: the protected policy store must enforce blocking
+revocation before reporting a terminal head. Preserve full config and terminal-policy
+validation before selecting the narrowed observation.
 
 The offline batch allows at most 64 configured entries including exclusions, 16 enabled
 entries and 16 rules, and 64 models per rule, inventory or qualification list per instance.
@@ -143,7 +155,9 @@ zero adapter calls, prompts, resource operations, policy mutations and network u
 
 ## Later public composition
 
-The [fake-pair measurement](FAKE_PAIR_MEASUREMENT_GATE1.md) and
+This document records the existing offline projector contract. Its public caller, stock
+measurement and physical send gates remain open. The
+[fake-pair measurement](FAKE_PAIR_MEASUREMENT_GATE1.md) and
 [fixture walkthrough](FAKE_PAIR_FIXTURE_PRECODE.md) own the no-forward stock driver.
 #168 supplies the keyless fixture config and pane checker. It leaves observation of both actual
 stock frontends and their ingress open. A measured stock pane can suggest an exact tuple.

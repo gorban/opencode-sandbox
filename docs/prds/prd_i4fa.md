@@ -123,9 +123,11 @@ configuration and policy. One provider can reach this milestone while the others
   - [*] **Codex · fake-pair stock measurement** — review the
     [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
     before writing the probe. Keep public wiring, live provider qualification, and Human review open.
-  - [ ] Review the [ordinary named-profile discovery projection](spikes/i4f/ordinary-dual-provider/COMMON_DISCOVERY_GATE1.md)
-    before implementing the offline shared catalog seam. Stock measurement and public launch
-    custody remain separate prerequisites to wiring.
+  - [x] Review the [ordinary named-profile discovery projection](spikes/i4f/ordinary-dual-provider/COMMON_DISCOVERY_GATE1.md)
+    against the offline shared catalog seam from [PR #176](https://github.com/gorban/opencode-sandbox/pull/176).
+    Security and general review of the existing-code gap found no blocking projector change.
+    Stock measurement, canonical protected evidence, and public launch custody remain
+    separate prerequisites to wiring.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
@@ -159,6 +161,8 @@ configuration and policy. One provider can reach this milestone while the others
 - [ ] Before exposing configuration writes, validate config bytes before publication and
   test refusal of invalid TOML. Reconcile stale preparation files under the writer lock.
   Remove only files with verified ownership and identity, and retain ambiguous files for inspection.
+  The inactive standing approval writer now validates the exact proposed bytes before
+  taking the writer lock or staging a file. Stale-file reconciliation remains open.
 - [ ] After G1 and placement qualification, wire the transaction into trusted configuration and
   the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
   policy under the existing fences, then test admission and cancellation through the public launcher.

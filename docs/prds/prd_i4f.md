@@ -109,9 +109,39 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
   The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
   pidfd. The stock capture and public launcher integration remain open.
+- [x] Exercise [receipt-bound release](spikes/i4f/public-text-admission/release_custody.py) with two
+  pinned Linux helpers, three real scratch lock holders and [offline controls](spikes/i4f/public-text-admission/test_release_custody.py).
+  An exact premature frame passes the framing-only control. The release fixture requires
+  ordered helper exit, free scratch locks and unchanged, synced synthetic custody before fake
+  activation. Scratch can be tmpfs. Stock envelope measurement, public launcher linkage and
+  Human review remain open.
 - [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
   against synthetic evidence using the offline packet codec and replay suite
   (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
+- [x] Bind normalized phase and socket observations to the completed replay's own
+  [accept and pending-flow record](spikes/i4f/stock-text-envelope/reconcile_phase.py)
+  (`codex/stock-phase-replay-binding`). The offline tests reject substituted accept
+  times and cover proof observed before submit receipt. Independent post-bind and wire
+  attribution, visible stock reply ordering, and sealed stock capture remain open.
+- [x] Reconcile the [offline first-reply evidence](spikes/i4f/stock-text-envelope/FIRST_REPLY_REVIEW.md)
+  (`codex/stock-first-reply-evidence`). Synthetic tests bind the original request and reply
+  bytes, connection identity, and close order to the completed phase replay. Physical record
+  custody, provisional framing and bounds, and sealed stock capture remain open.
+- [x] Check the [offline split stock inputs and receipts](spikes/i4f/stock-text-envelope/OFFLINE_SPLIT_PROOFS.md)
+  (`codex/stock-split-offline-proofs`). Synthetic tests cover exact role frames and launch inputs,
+  observer finalization, and session list and export evidence. Physical role custody and sealed
+  stock capture remain open.
+- [x] Verify [offline musl package closure](spikes/i4f/stock-text-envelope/split_package.py)
+  (`codex/stock-musl-package-closure`). The builder binds exact Git blobs and roles to a fixed
+  archive inventory. The reader verifies independently supplied pins, measures the data archives
+  through held descriptors, and checks the declared disk budget. Synthetic round trips verify
+  the package controls. Review of the executable package, guest readback, physical monitor
+  qualification, and sealed stock capture remain open.
+- [x] Validate [held musl control records](spikes/i4f/stock-text-envelope/held_musl_records.py)
+  against independent synthetic pins (`codex/held-musl-record-validation`). The checks cover the
+  role and mount census, complete supplied observation accounting, per-probe timing, and a
+  separate otherwise-valid loss case. Physical collector coverage, exact package approval,
+  guest readback, independently verified guest stop, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 
@@ -279,10 +309,20 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
   original socket evidence, and phase timing without forwarding. Stock execution, independent
   measurement, and same-launch rediscovery remain open.
+- [x] Sequence the [inert Full fake-pair controller](spikes/i4f/ordinary-dual-provider/fake_pair_controller.py)
+  ([PR #204](https://github.com/gorban/opencode-sandbox/pull/204), main `3d20a58`, Gate 1 R3
+  `d9558ad2`). Synthetic GPT and Gemini
+  cases verify the picker proposal, consume one owner submission and require joined no-forward
+  and retirement evidence before emitting a receipt. Refused input and ambiguous evidence
+  quarantine the case. The physical adapter, independent monitor and stock execution remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
   Guest admission and independent physical monitor evidence remain open.
+- [x] Validate [two-turn lifecycle receipts](spikes/i4f/ordinary-dual-provider/two_turn_lifecycle.py)
+  for one foreground launch (`codex/ordinary-two-turn-evidence`). Synthetic cases cover GPT to
+  Gemini and a fresh GPT conversation, with independent discovery, cancellation, retirement
+  and visible reply records. Producer authenticity, stock execution and live routes remain open.
 - [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
