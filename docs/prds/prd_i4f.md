@@ -142,6 +142,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   role and mount census, complete supplied observation accounting, per-probe timing, and a
   separate otherwise-valid loss case. Physical collector coverage, exact package approval,
   guest readback, independently verified guest stop, and sealed stock capture remain open.
+- [x] Exercise the [offline held-child `/proc` evidence parser](spikes/i4f/stock-text-envelope/PROC_EVIDENCE.md)
+  (`codex/held-proc-evidence`). Strict literal C tests parse independently supplied pidfd-info,
+  stat, status and label byte spans into bounded identity and stopped-child snapshots without
+  performing file, process, socket or guest operations. Physical guest acquisition, procfs and
+  pidfd provenance, exact-kernel formatting, SELinux enforcement evidence, and sealed stock
+  qualification remain open.
 
 ## Offline Google delivery core
 
