@@ -1,9 +1,16 @@
 """Offline config and picker observations for the synthetic fake pair."""
 
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
 import re
+from typing import TYPE_CHECKING
 import unicodedata
+
+if TYPE_CHECKING:
+    from oc_providers.catalog import DiscoveryBilling
+    from oc_providers.worker_handoff import WorkerHandoffBinding
+    from submit_witness import ClockSample, ClockScope, FlowObservation, RealtimeInterval, SubmitWrite
 
 
 COLUMNS, LINES = 155, 46
@@ -326,3 +333,521 @@ def picker_proposal(mode, routes, baseline, search_before, search_after, browse_
         if before_selection and view.current is not None:
             raise PickerRefused("Proposed row was marked current before selection")
     return current
+
+
+# The following composition consumes scripted, independently attributed records.
+# Its caller supplies the pinned sibling submit_witness on the import path.
+_OWNER_WINDOW_NS = 30_000_000_000
+_MAX_OWNER_FRAME = 1024
+_MAX_LITERAL = 512
+_MAX_SCRIPTED_HEAD = 16 * 1024
+_MAX_SCRIPTED_BODY = 64 * 1024
+_FULL_ID = re.compile(r"[0-9a-f]{64}")
+_OWNER_SEQUENCE = (b"DISPLAY_ACK", b"INPUT", b"ENTER")
+_UNSAFE_LITERAL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+class CaptureInconclusive(PickerRefused):
+    """The scripted records cannot support a capture result."""
+
+
+@dataclass(frozen=True)
+class OwnerDisplay:
+    route: Route
+    epoch: bytes
+    credit: "DiscoveryBilling"
+    overage: "DiscoveryBilling"
+
+
+@dataclass(frozen=True)
+class OwnerSubmission:
+    route: Route
+    discovery_pid: int
+    discovery_epoch: int
+    discovery_scope: "ClockScope"
+    display_epoch: bytes
+    literal: bytes
+    submitted_ns: int
+    displayed_ns: int
+
+
+def _require_capture(condition, reason):
+    if not condition:
+        raise PickerRefused(reason)
+
+
+class ScriptedOwnerInput:
+    """One displayed route, scoped to an independently selected input endpoint."""
+
+    def __init__(self, display, discovery_pid, discovery_epoch, scope, endpoint, displayed_ns):
+        _require_capture(type(display.epoch) is bytes and re.fullmatch(rb"[0-9a-f]{32}", display.epoch)
+                         and endpoint is not None and type(displayed_ns) is int and displayed_ns >= 0,
+                         "Invalid owner display identity")
+        self._display = display
+        self._discovery_pid = discovery_pid
+        self._discovery_epoch = discovery_epoch
+        self._scope = scope
+        self._endpoint = endpoint
+        self._displayed = displayed_ns
+        self._last = displayed_ns
+        self._step = 0
+        self._closed = False
+        self._literal = b""
+        self._submission = None
+
+    @property
+    def display(self):
+        return self._display
+
+    def cancel(self):
+        self._closed = True
+        self._literal = b""
+        self._submission = None
+
+    def frame(self, endpoint, received_ns, frame):
+        try:
+            self._consume(endpoint, received_ns, frame)
+        except PickerRefused:
+            self.cancel()
+            raise
+        return self._submission
+
+    def _consume(self, endpoint, received_ns, frame):
+        _require_capture(not self._closed and endpoint is self._endpoint
+                         and type(received_ns) is int and self._last < received_ns
+                         < self._displayed + _OWNER_WINDOW_NS,
+                         "Owner input is closed, stale or on the wrong endpoint")
+        _require_capture(type(frame) is bytes and 0 < len(frame) <= _MAX_OWNER_FRAME,
+                         "Owner frame exceeds its bound")
+        command, delimiter, literal = frame.partition(b"\n")
+        expected = _OWNER_SEQUENCE[self._step] + b" " + self._display.epoch
+        _require_capture(delimiter == b"\n" and command == expected, "Unexpected owner frame")
+        if self._step == 1:
+            self._literal = _literal_bytes(literal)
+        else:
+            _require_capture(not literal, "Control frame contains text")
+        self._last = received_ns
+        self._step += 1
+        if self._step == len(_OWNER_SEQUENCE):
+            self._submission = OwnerSubmission(
+                self._display.route, self._discovery_pid, self._discovery_epoch, self._scope,
+                self._display.epoch, self._literal, received_ns, self._displayed,
+            )
+            self._closed = True
+
+    def take_submission(self, submission):
+        _require_capture(submission is not None and submission is self._submission, "Missing current owner submit")
+        self._submission = None
+
+
+def _literal_bytes(literal):
+    _require_capture(0 < len(literal) <= _MAX_LITERAL, "Owner literal exceeds its bound")
+    try:
+        decoded = literal.decode("utf-8")
+    except UnicodeError:
+        raise PickerRefused("Owner literal is not complete UTF-8") from None
+    _require_capture(_UNSAFE_LITERAL.search(decoded) is None, "Owner literal contains forbidden controls")
+    return literal
+
+
+def open_scripted_owner(catalog, frames, *, pid, epoch, scope, display_epoch, endpoint, displayed_ns):
+    """Project a proposal only; frames and catalog are supplied out of band."""
+    from oc_providers.catalog import DiscoveryBilling, DiscoveryCatalog, DiscoveryRow, DiscoveryTarget
+    from submit_witness import ClockScope
+
+    _require_capture(type(pid) is int and type(epoch) is int and type(scope) is ClockScope,
+                     "Missing independently pinned discovery identity")
+    _require_capture(type(catalog) is DiscoveryCatalog and len(catalog.rows) == len(CATALOG)
+                     and all(type(row) is DiscoveryRow and type(row.target) is DiscoveryTarget
+                             for row in catalog.rows),
+                     "Unexpected synthetic discovery catalog")
+    expected = {(route.provider_name, route.model_id, route.provider_id) for route in CATALOG}
+    actual = {(f"{row.target.kind}/{row.target.label}", row.target.model, row.scoped_provider_id)
+              for row in catalog.rows}
+    _require_capture(actual == expected, "Synthetic discovery catalog differs from the fixed picker")
+    route = picker_proposal("full", CATALOG, *frames)
+    baseline = frames[0][0]
+    _require_capture(route is not None and (baseline.pid, baseline.epoch) == (pid, epoch),
+                     "Picker proposal is outside the pinned discovery process")
+    row = next(row for row in catalog.rows if row.scoped_provider_id == route.provider_id)
+    _require_capture(type(row.credit) is DiscoveryBilling and type(row.overage) is DiscoveryBilling,
+                     "Unverified billing display")
+    display = OwnerDisplay(route, display_epoch, row.credit, row.overage)
+    return ScriptedOwnerInput(display, pid, epoch, scope, endpoint, displayed_ns)
+
+
+@dataclass(frozen=True)
+class TransportIdentity:
+    namespace: str
+    local: tuple[str, int]
+    remote: tuple[str, int]
+
+
+@dataclass(frozen=True)
+class StockIdentity:
+    pid: int
+    start: int
+    epoch: int
+    scope: "ClockScope"
+    terminal: str
+    namespace: str
+
+
+@dataclass(frozen=True)
+class GuardPin:
+    role: str
+    inode: str
+    holder: str
+
+
+@dataclass(frozen=True)
+class GenerationPins:
+    stock: StockIdentity
+    resource_ids: tuple[str, ...]
+    custody_sha256: str
+    guards: tuple[GuardPin, GuardPin]
+    observer: str
+    worker_incarnation: str
+    relay_incarnation: str | None
+
+
+@dataclass(frozen=True)
+class RunPins:
+    discovery: GenerationPins
+    prepared: GenerationPins
+
+
+@dataclass(frozen=True)
+class GuardReadback:
+    identity: GuardPin
+    released_ns: int
+
+
+@dataclass(frozen=True)
+class DestinationAttempt:
+    stock: StockIdentity
+    transport: TransportIdentity
+    connect: "RealtimeInterval"
+    first_syn: "RealtimeInterval | None"
+    flow_token: str | None
+
+
+@dataclass(frozen=True)
+class CustodyReadback:
+    pins: GenerationPins
+    acquired_ns: int
+    custody_read_ns: int
+    guard_releases: tuple[GuardReadback, GuardReadback]
+    stock_started_ns: int
+    stock_closed_ns: int
+    observer_closed_ns: int
+    retirement_read_ns: int
+    remaining_resource_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PreparedCapture:
+    stock: StockIdentity
+    worker_incarnation: str
+    relay_incarnation: str
+    config_sha256: str
+    current_frame: Frame
+    discovery_retired: tuple[int, int, "ClockScope"]
+    discovery_custody_released: bool
+    both_guards_released: bool
+    empty_stock_state: bool
+
+
+@dataclass(frozen=True)
+class UserStream:
+    body_start: int
+    body_end: int
+    body_sha256: str
+    stream_sha256: str
+
+
+@dataclass(frozen=True)
+class StockFlow:
+    timing: "FlowObservation"
+    stock: StockIdentity
+    transport: TransportIdentity
+    last_stock_event: "RealtimeInterval"
+    first_user: UserStream | None
+
+
+@dataclass(frozen=True)
+class StockExit:
+    stock: StockIdentity
+    clock: "ClockSample"
+
+
+@dataclass(frozen=True)
+class SubmitEvidence:
+    observer: str
+    arm: "ClockSample"
+    write: "SubmitWrite"
+    receipt: "ClockSample"
+    exit: StockExit
+    export: "ClockSample"
+    continuous: bool
+    pending: tuple[StockFlow, ...]
+    later: tuple[StockFlow, ...]
+
+
+@dataclass(frozen=True)
+class ScriptedIngress:
+    pins: GenerationPins
+    binding: "WorkerHandoffBinding"
+    transport: TransportIdentity
+    flow_token: str
+    authenticated: bool
+    relay_closed: bool
+    head: bytes
+    body: bytes
+
+
+@dataclass(frozen=True)
+class ScopedLedger:
+    pins: GenerationPins
+    attempts: tuple[DestinationAttempt, ...]
+    peer_attempts: int
+    peer_bytes: int
+    other_destinations: int
+    no_forward_inventory: bool
+
+
+@dataclass(frozen=True)
+class NoForwardEvidence:
+    discovery: CustodyReadback
+    prepared: CustodyReadback
+    discovery_ledger: ScopedLedger
+    prepared_ledger: ScopedLedger
+
+
+@dataclass(frozen=True)
+class CaptureReceipt:
+    """Redacted result of offline composition, never authorization to forward."""
+
+    route: Route
+    prepared_epoch: int
+    clock_scope: "ClockScope"
+    config_sha256: str
+    flow_token: str
+    body_sha256: str
+    custody_digests: tuple[str, str]
+
+
+def _full_id(value):
+    return type(value) is str and _FULL_ID.fullmatch(value) is not None
+
+
+def _strictly_ascending(*samples):
+    return (all(type(value) is int and value >= 0 for value in samples)
+            and all(before < after for before, after in zip(samples, samples[1:])))
+
+
+def _verify_custody(pins, evidence, *, resources):
+    _require_capture(type(pins) is GenerationPins and type(evidence) is CustodyReadback
+                     and type(evidence.pins) is GenerationPins and evidence.pins == pins,
+                     "Custody or observer scope differs from the independently pinned generation")
+    _require_capture(type(pins.resource_ids) is tuple and len(pins.resource_ids) == resources
+                     and all(_full_id(item) for item in pins.resource_ids)
+                     and len(set(pins.resource_ids)) == resources and _full_id(pins.custody_sha256)
+                     and bool(pins.observer), "Incomplete independently pinned custody")
+    guards = pins.guards
+    _require_capture(type(guards) is tuple and len(guards) == 2 and all(type(item) is GuardPin for item in guards)
+                     and {guard.role for guard in guards} == {"lifecycle", "worktree"}
+                     and len({guard.inode for guard in guards}) == 2
+                     and all(guard.inode and guard.holder for guard in guards), "Incomplete pinned guards")
+    releases = evidence.guard_releases
+    _require_capture(type(releases) is tuple and len(releases) == len(guards)
+                     and all(type(item) is GuardReadback for item in releases)
+                     and tuple(item.identity for item in releases) == guards, "Guard readback differs from the pins")
+    _require_capture(_strictly_ascending(evidence.acquired_ns, evidence.custody_read_ns,
+                                        *(item.released_ns for item in releases), evidence.stock_started_ns,
+                                        evidence.stock_closed_ns, evidence.observer_closed_ns,
+                                        evidence.retirement_read_ns),
+                     "Custody acquisition, guard, close and retirement readbacks are out of order")
+    _require_capture(evidence.remaining_resource_ids == (), "Retirement readback still lists owned resources")
+
+
+def _verify_ledger(pins, ledger):
+    _require_capture(type(ledger) is ScopedLedger and type(ledger.pins) is GenerationPins and ledger.pins == pins,
+                     "No-forward ledger differs from the independently pinned generation")
+    _require_capture(all(type(count) is int and count == 0 for count in
+                         (ledger.peer_attempts, ledger.peer_bytes, ledger.other_destinations)),
+                     "Nonzero peer activity or other destination")
+    _require_capture(ledger.no_forward_inventory is True, "No-forward role inventory is unverified")
+
+
+def _verify_case(pins, observed, submission, prepared, timing):
+    _require_capture(type(pins) is RunPins, "Missing independently expected generation pins")
+    discovery, capture = observed.discovery, observed.prepared
+    _verify_custody(pins.discovery, discovery, resources=2)
+    _verify_custody(pins.prepared, capture, resources=3)
+    _verify_ledger(pins.discovery, observed.discovery_ledger)
+    _verify_ledger(pins.prepared, observed.prepared_ledger)
+    _require_capture(timing.observer == pins.prepared.observer,
+                     "Timing and body observer differs from the pinned observer")
+    stock = pins.discovery.stock
+    _require_capture((stock.pid, stock.epoch, stock.scope)
+                     == (submission.discovery_pid, submission.discovery_epoch, submission.discovery_scope)
+                     and pins.prepared.stock == prepared.stock
+                     and pins.discovery.custody_sha256 != pins.prepared.custody_sha256
+                     and not set(pins.discovery.resource_ids).intersection(pins.prepared.resource_ids),
+                     "Retired discovery or fresh capture differs from the expected generation")
+    _require_capture(_strictly_ascending(discovery.stock_started_ns, submission.displayed_ns,
+                                        submission.submitted_ns, discovery.stock_closed_ns,
+                                        discovery.retirement_read_ns, capture.acquired_ns)
+                     and _strictly_ascending(capture.stock_started_ns, timing.arm.monotonic_ns,
+                                            capture.stock_closed_ns, timing.export.monotonic_ns,
+                                            capture.observer_closed_ns),
+                     "Discovery retirement, capture start, stock exit or observer close is out of order")
+    _require_capture(observed.discovery_ledger.attempts == (), "Discovery attempted a destination")
+
+
+def _verify_prepared(submission, prepared, pins):
+    from oc_providers.worker_handoff import WorkerHandoffBinding
+    from submit_witness import ClockScope
+
+    stock = prepared.stock
+    old_scope = submission.discovery_scope
+    old = (submission.discovery_pid, submission.discovery_epoch, old_scope)
+    _require_capture(prepared.discovery_retired == old
+                     and prepared.discovery_custody_released is True
+                     and prepared.both_guards_released is True and prepared.empty_stock_state is True
+                     and type(stock.epoch) is int and stock.epoch > submission.discovery_epoch
+                     and type(stock.pid) is int and stock.pid > 0 and stock.pid != submission.discovery_pid
+                     and type(stock.start) is int and stock.start > 0, "Fresh guarded placement is unverified")
+    _require_capture(type(stock.scope) is ClockScope and stock.scope.generation != old_scope.generation
+                     and (stock.scope.boot_id, stock.scope.time_namespace)
+                     == (old_scope.boot_id, old_scope.time_namespace),
+                     "Prepared generation or owner clock continuity is unverified")
+    route = submission.route
+    expected_digest = sha256(capture_config(route)).hexdigest()
+    _require_capture(prepared.config_sha256 == expected_digest, "Mounted singleton does not match the chosen scope")
+    frame = prepared.current_frame
+    _require_capture((frame.pid, frame.epoch) == (stock.pid, stock.epoch),
+                     "Singleton observation is outside the pinned stock process")
+    observed = parse_viewport("full", (route,), frame)
+    _require_capture(observed == Viewport("", (route,), route), "Wrong prepared current stock label")
+    expected = pins.prepared
+    _require_capture(_full_id(expected.worker_incarnation) and _full_id(expected.relay_incarnation)
+                     and expected.worker_incarnation != expected.relay_incarnation
+                     and _full_id(pins.discovery.worker_incarnation)
+                     and expected.worker_incarnation != pins.discovery.worker_incarnation
+                     and pins.discovery.relay_incarnation is None and bool(stock.namespace)
+                     and (prepared.worker_incarnation, prepared.relay_incarnation)
+                     == (expected.worker_incarnation, expected.relay_incarnation),
+                     "Capture incarnations differ from independently pinned custody")
+    return WorkerHandoffBinding(route.provider_id, expected.worker_incarnation,
+                                expected.relay_incarnation, CAPTURE_PORT)
+
+
+def _check_timing(submission, stock, evidence):
+    from submit_witness import EXPECTED_FLOWS, SubmitBarrier, WitnessError
+
+    if len(evidence.pending) + len(evidence.later) != EXPECTED_FLOWS:
+        raise CaptureInconclusive("Independent stock flow count differs from the pinned witness")
+    _require_capture(submission.submitted_ns < evidence.arm.monotonic_ns,
+                     "Stock arm preceded the verified owner submission")
+    flows = (*evidence.pending, *evidence.later)
+    _require_capture(all(flow.stock == stock and flow.transport.namespace == stock.namespace
+                         and flow.transport.local == ("127.0.0.1", CAPTURE_PORT) for flow in flows),
+                     "Independent flow is outside the pinned stock process or listener")
+    _require_capture(len({flow.transport for flow in flows}) == EXPECTED_FLOWS,
+                     "Stock flows reuse a transport identity")
+    _require_capture(all(flow.timing.connect.latest_ns < flow.timing.first_syn.earliest_ns for flow in flows),
+                     "Independent connect does not precede the first SYN")
+    barrier = SubmitBarrier(stock.scope, stock.terminal, b"\r")
+    try:
+        barrier.arm(evidence.arm)
+        for flow in evidence.pending:
+            barrier.observe(flow.timing)
+        barrier.commit(evidence.write, evidence.receipt, clock_continuous=evidence.continuous)
+        for flow in evidence.later:
+            barrier.observe(flow.timing)
+        barrier.finish(evidence.export, clock_continuous=evidence.continuous)
+    except WitnessError as error:
+        raise CaptureInconclusive(str(error)) from None
+    return flows
+
+
+def _verify_stock_exit(stock, timing, flows, closed_ns):
+    from submit_witness import ClockSample, RealtimeInterval
+
+    exit_proof = timing.exit
+    _require_capture(type(exit_proof) is StockExit and exit_proof.stock == stock
+                     and type(exit_proof.clock) is ClockSample and exit_proof.clock.monotonic_ns == closed_ns,
+                     "Stock exit proof differs from the pinned custody close")
+    closed = exit_proof.clock
+    _require_capture(timing.write.after.precedes(closed) and closed.precedes(timing.export),
+                     "Stock exit must follow witnessed Enter and precede export")
+    _require_capture(all(type(flow.last_stock_event) is RealtimeInterval
+                         and flow.timing.first_syn.latest_ns < flow.last_stock_event.earliest_ns
+                         and flow.last_stock_event.latest_ns < closed.realtime_before_ns for flow in flows),
+                     "Stock exit must follow the last attributed stock event")
+
+
+def _verify_attempts(flows, attempts):
+    expected = tuple(DestinationAttempt(flow.stock, flow.transport, flow.timing.connect,
+                                        flow.timing.first_syn, flow.timing.token) for flow in flows)
+    _require_capture(attempts == expected, "Unmatched independent destination attempt, including attempts without SYN")
+
+
+def _verify_stream(flows, ingress):
+    attributed = tuple(flow for flow in flows if flow.first_user is not None)
+    _require_capture(len(attributed) == 1, "Missing unique independently observed first-user body")
+    flow = attributed[0]
+    _require_capture(flow.timing.token == ingress.flow_token and flow.transport == ingress.transport,
+                     "Original descriptor differs from the independently observed flow")
+    head, body = ingress.head, ingress.body
+    _require_capture(type(head) is bytes and 0 < len(head) <= _MAX_SCRIPTED_HEAD and head.endswith(b"\r\n\r\n"),
+                     "Scripted stream header is missing or exceeds its bound")
+    _require_capture(type(body) is bytes and 0 < len(body) <= _MAX_SCRIPTED_BODY, "Scripted body exceeds its bound")
+    body_digest = sha256(body).hexdigest()
+    measured = UserStream(len(head), len(head) + len(body), body_digest, sha256(head + body).hexdigest())
+    _require_capture(type(flow.first_user) is UserStream and flow.first_user == measured,
+                     "Observed body range or digest differs from the original stream")
+    return body_digest
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    _require_capture(len(obj) == len(pairs), "Duplicate scripted body field")
+    return obj
+
+
+def _verify_scripted_body(raw, submission):
+    # Fixture-only body shape. An actual stock envelope needs independent measurement.
+    _require_capture(type(raw) is bytes and 0 < len(raw) <= _MAX_SCRIPTED_BODY, "Scripted body exceeds its bound")
+    try:
+        decoded = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise PickerRefused("Malformed scripted first-user body") from None
+    expected = {"model": submission.route.model_id,
+                "messages": [{"role": "user", "content": submission.literal.decode("utf-8")}]}
+    _require_capture(decoded == expected, "Scripted body differs from the one fresh user turn")
+
+
+def complete_scripted_capture(owner, submission, prepared, timing, ingress, observed, *, pins):
+    """Compose no-forward evidence from the direct fixture's scripted roles."""
+    owner.take_submission(submission)
+    _require_capture(type(prepared) is PreparedCapture and type(timing) is SubmitEvidence
+                     and type(ingress) is ScriptedIngress and type(observed) is NoForwardEvidence,
+                     "Missing independently supplied capture records")
+    _verify_case(pins, observed, submission, prepared, timing)
+    expected = _verify_prepared(submission, prepared, pins)
+    _require_capture(type(ingress.pins) is GenerationPins and ingress.pins == pins.prepared,
+                     "Original ingress differs from the freshly pinned custody generation")
+    _require_capture(type(ingress.binding) is type(expected) and ingress.binding == expected
+                     and ingress.authenticated is True and ingress.relay_closed is True,
+                     "Original descriptor handoff does not match the chosen scope")
+    flows = _check_timing(submission, prepared.stock, timing)
+    _verify_stock_exit(prepared.stock, timing, flows, observed.prepared.stock_closed_ns)
+    _verify_attempts(flows, observed.prepared_ledger.attempts)
+    body_digest = _verify_stream(flows, ingress)
+    _verify_scripted_body(ingress.body, submission)
+    return CaptureReceipt(submission.route, prepared.stock.epoch, prepared.stock.scope,
+                          prepared.config_sha256, ingress.flow_token, body_digest,
+                          (pins.discovery.custody_sha256, pins.prepared.custody_sha256))
