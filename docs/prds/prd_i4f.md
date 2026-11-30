@@ -308,6 +308,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   cases verify the picker proposal, consume one owner submission and require joined no-forward
   and retirement evidence before emitting a receipt. Refused input and ambiguous evidence
   quarantine the case. The physical adapter, independent monitor and stock execution remain open.
+- [x] Check [offline Full fake-pair attempt and write closure](spikes/i4f/ordinary-dual-provider/attempt_closure.py)
+  (`codex/full-fake-pair-attempt-closure`, Gate 1 R7 `9f724c74`). The synthetic ledger
+  joins independently pinned attempt, clock, socket inventory, socket-write, packet and peer
+  evidence. It binds the ordered stock TCP request bytes and the three local control records on a
+  preconnected owner/relay pair to the same transferred descriptor. Physical producer qualification,
+  relay accepted-FD census or reap, stock execution, and Human review remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
