@@ -4658,7 +4658,8 @@ host computes a second digest under its own domain, `oc-n3-inbox-anomaly-leaf-v1
 the fields the anomaly leaf displays, as the UI contract defines them. Its preimage excludes
 `actions_json`, every pin and every pin input. On the anomaly path the operator's click binds
 `displayed_item_revision`, this projected digest and the `pin_state` tag; the host recomputes the
-projected digest from the live row in section 1 and compares.
+projected digest from the live row in section 2, after the stateless action-kind check (6.4 step 4),
+and compares.
 
 The two digests are never compared with each other, and neither substitutes for the other:
 
@@ -4700,8 +4701,9 @@ One decision-mutex hold and one `BEGIN IMMEDIATE`, in this order:
 3. Stateless action-kind check: the host maps `action_id` to its kind with the fixed host table,
    reading no state. The anomaly path accepts `reject` only. `actions_json` is never consulted.
 4. Section 2: compare the click's bound values with the live, already-verified values (revision,
-   digests, pins and lane position on the normal path; the projected anomaly digest on the anomaly
-   path), then, in `consume_gate_in_tx`, the ordered 6.7 checks. The last of those confirms that
+   digests, pins and lane position on the normal path; `displayed_item_revision` and the projected
+   anomaly digest on the anomaly path), then, in `consume_gate_in_tx`, the ordered 6.7 checks. The
+   last of those confirms that
    the pinned plan snapshot's gate state declares the action, so a missing awakeable or run is
    reported before any snapshot is loaded.
 
@@ -4782,7 +4784,8 @@ Consequences:
 
 - On a review gate, including a pin-anomaly item where `reject` is the only action offered, the
   operator can reject whenever the 6.7 checks pass. When they cannot pass, the dashboard offers no
-  action and the recovery is an attended CLI revoke or the gate's timeout (6.7). The existing
+  action; recovery is an attended CLI revoke, or the gate's timeout while the run is running with a
+  loadable plan (6.7). The existing
   `consume_gate` path settles a reject; no separate anomaly-reject engine path exists (the
   contract's proposed `prdn-anomaly-terminal-reject` / `consume_anomaly_reject` is not needed).
 - A `terminal_reject` settlement sets the run status to `'cancelled'` (Wave 1B
@@ -4819,7 +4822,7 @@ changes:
 | 5 | Run is not `paused` | `RUN_PAUSED` |
 | 6 | Run is `running` (already terminal and `admitted_staging` runs are left untouched) | `STEP_SUPERSEDED` |
 | 7 | Run lease: `lease_expires_at_us > decision_now_us`, and `WorkflowLeasePort.verify_active_lease` confirms the grant is active for the run's `grant_generation`, `workflow_plan_digest`, `spec_digest`, `route_kind`, `semantics_version`, `instance_name` and `run_parameters_digest` (Wave 1B `_verify_run_lease_in_tx`) | `STEP_SUPERSEDED` |
-| 8 | Lane `(aw.run_id, aw.lane_key)` and step `(aw.run_id, aw.step_id)` exist and satisfy the full Wave 1B predicate `_awakeable_lane_step_matches`: lane `status = 'lane_paused'`, `active_step_id = aw.step_id`, `lane_seq = aw.expected_lane_seq`, `awaiting_awakeable_ref` equals the token, step `step_kind = 'await_human_gate'` and `status = 'awaiting_gate'` | `STEP_SUPERSEDED` |
+| 8 | Lane `(aw.run_id, aw.lane_key)` and step `(aw.run_id, aw.step_id)` exist and satisfy Wave 1B `_awakeable_lane_step_matches` (lane `status = 'lane_paused'`, `active_step_id = aw.step_id`, `lane_seq = aw.expected_lane_seq`, `awaiting_awakeable_ref` equals the token, step `status = 'awaiting_gate'`), plus, new in Wave 1C, step `step_kind = 'await_human_gate'` | `STEP_SUPERSEDED` |
 | 9 | Plan snapshot for the run's `workflow_plan_digest` loads and passes `require_snapshot_integrity` | `SNAPSHOT_INTEGRITY_FAILED` (wire: `INTERNAL`) |
 | 10 | The step's gate state declares `reject` and a `gate_reject` transition to a `terminal_reject` state | `INVALID_ACTION_FOR_REVISION` |
 
@@ -4830,31 +4833,80 @@ the refusal keeps one owner of that transition.
 
 **Origin binding (row 1).** A foreign key and a unique `awakeable_ref` prove only that the item
 points at some live awakeable, not at the one created for it: a rewritten `awakeable_ref` could
-point at another run's live awakeable. Wave 1C therefore adds
-`workflow_awakeables.item_id TEXT UNIQUE REFERENCES human_inbox_items(item_id)`, stamped by
-`post_gate` in the same transaction that creates both rows and never updated afterwards. Row 1
-requires `aw.item_id = item.item_id`; a mismatch is refused exactly like a missing awakeable, so the
-response does not reveal that the other awakeable exists. The migration backfills `item_id` from
-the one item whose `awakeable_ref` names each awakeable, and refuses to proceed if any awakeable is
-named by no item or by more than one.
+point at another run's live awakeable. Wave 1C therefore adds an immutable origin column to
+`workflow_awakeables`:
+
+```sql
+item_id TEXT REFERENCES human_inbox_items(item_id) DEFERRABLE INITIALLY DEFERRED,
+CHECK (item_id IS NOT NULL OR consumed_at_us IS NOT NULL OR invalidated_at_us IS NOT NULL)
+
+CREATE UNIQUE INDEX idx_workflow_awakeables_item
+    ON workflow_awakeables (item_id) WHERE item_id IS NOT NULL;
+```
+
+`human_inbox_items.awakeable_ref` already references `workflow_awakeables` immediately
+(`oc_workflow/store.py`), so the new reference must be deferred or neither row could be inserted
+first. `post_gate` keeps its Wave 1B order: it inserts the awakeable with `item_id` set, then the
+item, and SQLite checks both references at `COMMIT`. No `UPDATE` ever writes `item_id`; a host
+`BEFORE UPDATE OF item_id` trigger raises to keep it immutable. Row 1 requires
+`aw.item_id = item.item_id`; a mismatch is refused exactly like a missing awakeable, so the response
+does not reveal that the other awakeable exists.
+
+**Migration and legacy origin.** SQLite cannot add a table check or a deferred reference to an
+existing table with `ALTER TABLE`, so the Wave 1C migration rebuilds `workflow_awakeables` in one
+transaction: create the new table, copy every row with its existing `token_hash` unchanged, swap the
+names, recreate the indexes and trigger, then run `PRAGMA foreign_key_check` and abort on any row.
+The backfilled `item_id` comes only from verified origin evidence, never from the mutable
+`awakeable_ref` alone:
+
+1. `verify_workflow_event_chain` must pass, so the `gate_posted` events are the ones `post_gate`
+   wrote.
+2. For each awakeable, exactly one `gate_posted` event must name its `token_hash` as `awakeable_ref`,
+   with the event's `run_id`, `lane_key` and `step_id` equal to the awakeable's, and the item that
+   event names must still have that `awakeable_ref`.
+3. An awakeable that passes gets that `item_id`.
+4. An awakeable that fails, and is already consumed or invalidated, keeps `item_id = NULL`; row 2
+   would refuse any reject on it anyway.
+5. If any open awakeable (unconsumed and not invalidated) fails, the migration refuses and names
+   those runs. The operator revokes them through the attended CLI and re-runs the migration.
+
+`post_gate` is the only code that inserts awakeables, so every Wave 1B awakeable has a
+`gate_posted` event.
 
 The only write a refusal makes is the bounded `inbox_resolve_rejected` audit row, written in its own
 transaction after the rollback, exactly as Wave 1B does today.
 
 **Recovery** when `reject` cannot be applied: revoke the run through the attended CLI
 (`local_cli_attended`; `stop_paused_run` for a paused run). `revoke_run_in_tx` supersedes the run's
-open gates in the same transaction. The gate's `on_timeout` path also ends the wait. A snapshot that
-predates the 6.6 compiler rule and lacks the edge is refused as above. Wave 1 compiles only the
-built-in pipeline, which declares the edge, so no existing Wave 1 snapshot is affected.
+open gates in the same transaction, and needs neither a usable plan nor a valid awakeable. The
+gate's `on_timeout` path ends the wait only while the run is `running` and its plan snapshot loads;
+when the run, plan or awakeable evidence is absent or damaged, the attended revoke is the only
+recovery. A snapshot that predates the 6.6 compiler rule and lacks the edge is refused as above.
+Wave 1 compiles only the built-in pipeline, which declares the edge, so no existing Wave 1 snapshot
+is affected.
 
 **Tests:** for each of the ten rows, a fixture that breaks only that condition (and, for rows 1
 and 4, also breaks the snapshot, to prove the earlier refusal wins), then a `reject`. Each asserts
 the refusal code, and asserts that the run, lane, step, item, awakeable and event-log rows and the
 `audit_log` receipt chain are byte-identical before and after, apart from the one
-`inbox_resolve_rejected` row. Row 7 has one case per bound lease field. Row 1 also has an
-origin-binding case: the item's `awakeable_ref` rewritten to another run's live, unconsumed,
-unexpired awakeable, refused with `UNAUTHORIZED` and leaving both awakeables and both runs
-unchanged.
+`inbox_resolve_rejected` row. Row 7 has one case per bound lease field. Further cases, all with
+`PRAGMA foreign_keys = ON`:
+
+- **Origin mismatch reaches the guard.** Two open items A and B, in different runs, with awakeables
+  a and b. In one fixture transaction, one `UPDATE` per step so the unique `awakeable_ref` index,
+  both foreign keys and the item checks hold throughout: set A to `lane_paused = 0` with no
+  `awakeable_ref`, point B at a, then point A at b with `lane_paused = 1` again. A `reject` on A
+  reaches row 1 with a live, unconsumed, unexpired b whose `item_id` is B, is refused
+  `UNAUTHORIZED`, and leaves both items, both awakeables and both runs unchanged. (Checked in an
+  in-memory SQLite control with `PRAGMA foreign_keys = ON`: the swap commits and
+  `foreign_key_check` is empty.)
+- **Fresh post.** `post_gate` inserts the awakeable, then the item, and commits with no `UPDATE` to
+  `item_id`; an `UPDATE` of `item_id` afterwards is refused by the trigger.
+- **Migration.** A Wave 1B store migrates with `PRAGMA foreign_key_check` empty and every existing
+  `item_id` and `token_hash` unchanged. Before migration, a store where an open item's
+  `awakeable_ref` has been rewritten to another run's live awakeable (same swap as above) makes the
+  migration refuse and name both runs; the same swap on consumed awakeables migrates with
+  `item_id = NULL` for them.
 
 ---
 
