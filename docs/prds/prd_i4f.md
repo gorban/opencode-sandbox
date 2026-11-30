@@ -134,6 +134,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
   matched all 722 members against the independently pinned Git manifest. Image and outer
   receipt checks and the three sealed picker runs remain open.
+- [x] Implement and test the [offline archive byte checker](spikes/i4f/claude-picker/source-archive/README.md)
+  (`codex/claude-picker-artifact-bytes`). Synthetic fixtures check independent pins for sizes
+  and digests, with declared image IDs reported separately. Checking the real archives,
+  archive format, image import, and sealed execution remains open.
 
 ## Offline stock tool proof
 

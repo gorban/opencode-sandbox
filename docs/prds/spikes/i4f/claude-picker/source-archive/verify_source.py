@@ -1,4 +1,4 @@
-"""Verify the frozen #175 source archive as data, without extracting members.
+"""Verify the frozen #175 source and optionally measure opaque artifact bytes.
 
 Run in a trusted Linux mount namespace whose procfs configuration is outside
 the intake producer's control.
@@ -17,6 +17,17 @@ from dataclasses import dataclass
 
 ARCHIVE = "candidate-source.tar"
 MANIFEST = "source-manifest.json"
+PIN_FILE = "expected-artifacts.json"
+CACHE_FILE = "pinned-build-cache.tar"
+PIN_CAP = 65_536
+CHUNK_CAP = 1024 * 1024
+CACHE_CAP = 134_217_728
+CACHE_PROFILE_CAP = 16 * 1024 * 1024
+ARTIFACT_TOTAL_CAP = 9_261_023_232
+CACHE_TREE = "06feaf556d0821cc59cea53842e663687ad8d30fd51182feec2d88db093d74d6"
+CACHE_RECEIPT_SIZE = 271
+CACHE_RECEIPT_DIGEST = "07ee50987a5b45cb4e703010b5947ddc0a6a5936d9e66d2818e48135a3198eec"
+ARTIFACT_OPTION = "--artifact-bytes"
 SOURCE_CAP = 15_441_920
 MANIFEST_CAP = 512 * 1024
 MEMBER_CAP = 1024
@@ -43,6 +54,33 @@ class SourceBinding:
     digest: str
     driver: str
     launcher: str
+
+
+@dataclass(frozen=True)
+class ImagePolicy:
+    filename: str
+    owner: str
+    oc_hash: str
+    cap: int
+
+    @property
+    def alias(self):
+        return f"localhost/{self.filename.removesuffix('.tar')}:latest"
+
+
+IMAGES = (
+    ImagePolicy("oc-agent.tar", "agent", "422b089348ad5418192860a89014b5051a324313f0e0801f5dc218e67bfaa380",
+                4_294_967_296),
+    ImagePolicy("oc-chromium.tar", "chromium", "8c5acfce1e347bde18895ef41c48c9a8b39a178474065e33113e7c346713e5af",
+                4_294_967_296),
+    ImagePolicy("oc-openai-relay.tar", "relay", "85def4f5ca1d3da51f45d699aa5b94c301be8de3baa8a1a8015b7367be31cc9e",
+                536_870_912),
+)
+IMAGE_FIELDS = {"filename", "alias", "owner", "oc_hash", "size", "sha256", "config_id"}
+CACHE_FIELDS = {
+    "filename", "size", "sha256", "tree_sha256", "uid", "gid",
+    "zero_tail_size", "receipt_size", "receipt_sha256",
+}
 
 
 FROZEN = SourceBinding(
@@ -93,11 +131,20 @@ def unique_fields(pairs):
     return fields
 
 
-def manifest_entries(raw, expected_digest, binding):
+def reject_json_number(_):
+    raise Rejected("non-integer JSON number")
+
+
+def strict_json_options():
+    return {"parse_float": reject_json_number, "parse_constant": reject_json_number}
+
+
+def manifest_entries(raw, expected_digest, binding, *, strict=False):
     require(is_digest(expected_digest), "invalid independent manifest pin")
     require(hashlib.sha256(raw).hexdigest() == expected_digest, "manifest digest mismatch")
     try:
-        document = json.loads(raw.decode("ascii"), object_pairs_hook=unique_fields)
+        options = strict_json_options() if strict else {}
+        document = json.loads(raw.decode("ascii"), object_pairs_hook=unique_fields, **options)
     except Rejected:
         raise
     except (ValueError, RecursionError):
@@ -248,7 +295,7 @@ def directory_path(parts):
 
 
 @contextmanager
-def private_stage(path):
+def private_stage(path, names=(ARCHIVE, MANIFEST)):
     require(type(path) is str and path.startswith("/") and len(path) <= PATH_CAP, "unsafe stage path")
     parts = path[1:].split("/")
     require(all(part not in ("", ".", "..") for part in parts), "unsafe stage path")
@@ -259,11 +306,11 @@ def private_stage(path):
             "unsafe stage ownership or mode",
         )
         with os.scandir(directory) as rows:
-            names = set()
+            observed = set()
             for row in rows:
-                require(row.name in (ARCHIVE, MANIFEST), "unexpected stage entry")
-                names.add(row.name)
-            require(names == {ARCHIVE, MANIFEST}, "missing stage entry")
+                require(row.name in names, "unexpected stage entry")
+                observed.add(row.name)
+            require(observed == set(names), "missing stage entry")
         yield directory
         require(identity(os.fstat(directory)) == identity(info), "stage changed during verification")
         with directory_path(parts) as resumed:
@@ -333,6 +380,12 @@ def open_input(directory, proc_directory, name, cap, size=None):
         os.close(pinned)
 
 
+def read_document(stream, size):
+    raw = exact(stream, size)
+    require(stream.read(1) == b"", "document length changed")
+    return raw
+
+
 def verify_source(stage, manifest_pin, *, binding=FROZEN):
     require(is_digest(manifest_pin), "invalid independent manifest pin")
     with (
@@ -351,8 +404,146 @@ def verify_source(stage, manifest_pin, *, binding=FROZEN):
     }
 
 
+def source_pins(binding, manifest_pin):
+    return {
+        "head": binding.head, "tree": binding.tree,
+        "archive_sha256": binding.digest, "manifest_sha256": manifest_pin,
+    }
+
+
+def check_artifact_record(record, fields, filename, cap):
+    require(type(record) is dict and record.keys() == fields, "invalid artifact fields")
+    require(record["filename"] == filename and is_digest(record["sha256"]), "invalid artifact binding")
+    require(type(record["size"]) is int and 0 < record["size"] <= cap, "invalid artifact size")
+
+
+def check_image(record, policy):
+    check_artifact_record(record, IMAGE_FIELDS, policy.filename, policy.cap)
+    require(
+        record["alias"] == policy.alias and record["owner"] == policy.owner
+        and record["oc_hash"] == policy.oc_hash and is_digest(record["config_id"]),
+        "invalid image declaration",
+    )
+
+
+def check_cache(record):
+    check_artifact_record(record, CACHE_FIELDS, CACHE_FILE, min(CACHE_CAP, CACHE_PROFILE_CAP))
+    require(
+        record["tree_sha256"] == CACHE_TREE and type(record["receipt_size"]) is int
+        and record["receipt_size"] == CACHE_RECEIPT_SIZE
+        and record["receipt_sha256"] == CACHE_RECEIPT_DIGEST,
+        "invalid cache declaration",
+    )
+    require(
+        all(type(record[key]) is int and 0 <= record[key] < 2**32 - 1 for key in ("uid", "gid")),
+        "invalid cache owner declaration",
+    )
+    tail = record["zero_tail_size"]
+    require(
+        type(tail) is int and 1024 <= tail <= record["size"] and tail % BLOCK == 0,
+        "invalid cache tail declaration",
+    )
+
+
+def artifact_records(raw, pin, expected_source):
+    require(hashlib.sha256(raw).hexdigest() == pin, "independent artifact pin mismatch")
+    try:
+        document = json.loads(raw.decode("ascii"), object_pairs_hook=unique_fields, **strict_json_options())
+    except Rejected:
+        raise
+    except (ValueError, RecursionError):
+        raise Rejected("invalid artifact pin document") from None
+    require(
+        type(document) is dict and document.keys() == {"schema", "source", "images", "cache"}
+        and type(document["schema"]) is int and document["schema"] == 1
+        and document["source"] == expected_source,
+        "invalid artifact pin document",
+    )
+    images = document["images"]
+    require(type(images) is list and len(images) == len(IMAGES), "invalid image inventory")
+    for record, policy in zip(images, IMAGES, strict=True):
+        check_image(record, policy)
+    cache = document["cache"]
+    check_cache(cache)
+    artifacts = [*images, cache]
+    require(len({entry["config_id"] for entry in images}) == len(images), "duplicate declared image ID")
+    require(len({entry["sha256"] for entry in artifacts}) == len(artifacts), "duplicate artifact digest")
+    require(sum(entry["size"] for entry in artifacts) <= ARTIFACT_TOTAL_CAP, "artifact total exceeds cap")
+    return artifacts
+
+
+def check_distinct_inputs(inputs):
+    stats = [os.fstat(stream.fileno()) for stream, _ in inputs.values()]
+    require(len({(info.st_dev, info.st_ino) for info in stats}) == len(stats), "aliased intake inputs")
+
+
+def measure_artifact(stream, record):
+    size = record["size"]
+    remaining = size
+    digest = hashlib.sha256()
+    while remaining:
+        payload = exact(stream, min(remaining, CHUNK_CAP))
+        digest.update(payload)
+        remaining -= len(payload)
+    require(stream.read(1) == b"", "artifact length changed")
+    measured = digest.hexdigest()
+    require(measured == record["sha256"], "artifact digest mismatch")
+    return {"filename": record["filename"], "size": size, "sha256": measured}
+
+
+def verify_artifact_bytes(stage, manifest_pin, pin_directory, pin_digest, *, binding=FROZEN):
+    require(is_digest(manifest_pin) and is_digest(pin_digest), "invalid independent pin")
+    caps = {policy.filename: policy.cap for policy in IMAGES}
+    caps[CACHE_FILE] = min(CACHE_CAP, CACHE_PROFILE_CAP)
+    source = source_pins(binding, manifest_pin)
+    with (
+        private_stage(stage, (ARCHIVE, MANIFEST, *caps)) as directory,
+        private_stage(pin_directory, (PIN_FILE,)) as pin_dir,
+        proc_descriptor_directory() as proc,
+        ExitStack() as resources,
+    ):
+        inputs = {
+            name: resources.enter_context(open_input(directory, proc, name, cap))
+            for name, cap in {ARCHIVE: SOURCE_CAP, MANIFEST: MANIFEST_CAP, **caps}.items()
+        }
+        inputs[PIN_FILE] = resources.enter_context(open_input(pin_dir, proc, PIN_FILE, PIN_CAP))
+        check_distinct_inputs(inputs)
+        require(inputs[ARCHIVE][1] == binding.size, "invalid source length")
+        require(sum(inputs[name][1] for name in caps) <= ARTIFACT_TOTAL_CAP, "artifact total exceeds cap")
+        pin_bytes = read_document(*inputs[PIN_FILE])
+        records = artifact_records(pin_bytes, pin_digest, source)
+        require(
+            all(inputs[record["filename"]][1] == record["size"] for record in records),
+            "artifact size mismatch",
+        )
+        manifest = read_document(*inputs[MANIFEST])
+        entries = manifest_entries(manifest, manifest_pin, binding, strict=True)
+        verify_archive(inputs[ARCHIVE][0], entries, binding)
+        measured = [measure_artifact(inputs[record["filename"]][0], record) for record in records]
+    return {
+        "scope": "offline-artifact-bytes", "source": source, "members": len(entries),
+        "pins_sha256": pin_digest, "artifacts": measured,
+        "declared_image_ids": [entry["config_id"] for entry in records[:-1]],
+    }
+
+
+def artifact_main(args):
+    if len(args) != 4:
+        print("Usage: verify_source.py --artifact-bytes STAGE MANIFEST_SHA256 PIN_DIR PIN_SHA256", file=sys.stderr)
+        return 2
+    try:
+        result = verify_artifact_bytes(*args)
+    except (OSError, OverflowError, ValueError):
+        print("Offline artifact bytes rejected.", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == ARTIFACT_OPTION:
+        return artifact_main(args[1:])
     if len(args) != 2:
         print("Usage: verify_source.py PRIVATE_STAGE INDEPENDENT_MANIFEST_SHA256", file=sys.stderr)
         return 2
