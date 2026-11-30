@@ -2,6 +2,7 @@
 
 import contextlib
 from dataclasses import replace
+from functools import partial
 import hashlib
 import os
 import tempfile
@@ -32,10 +33,10 @@ def approved(process):
     return fixture.sample_placement(process.proc, process.pid, "worker")
 
 
-def collect(process, placement, directory, child, deadline, *, events=None):
-    return fixture.observe_marker(process, placement, directory, child.stdin.fileno(),
-                                  child.stdout.fileno() if events is None else events,
-                                  child.wait, deadline)
+def prepare_observation(process, placement, directory, child, deadline, *, events=None):
+    commands = child.stdin.fileno()
+    events = child.stdout.fileno() if events is None else events
+    return partial(fixture.observe_marker, process, placement, directory, commands, events, child.wait, deadline)
 
 
 class MarkerEffectTest(unittest.TestCase):
@@ -51,8 +52,9 @@ class MarkerEffectTest(unittest.TestCase):
         deadline = time.monotonic() + fixture.CONTROL_WINDOW
         with job() as (path, directory), fixture.local_subject(path, deadline) as worker:
             with fixture.observe_process(worker.pid) as process, fixture.local_subject(path, deadline) as impostor:
+                observe = prepare_observation(process, approved(process), directory, impostor, deadline)
                 with self.assertRaisesRegex(fixture.Refusal, "^(observer-fd-missing|observer-directory-binding)$"):
-                    collect(process, approved(process), directory, impostor, deadline)
+                    observe()
                 self.assertIsNone(worker.poll())
                 self.assertIsNone(impostor.poll())
                 self.assertTrue(fixture.absent(directory, fixture.TARGET))
@@ -79,8 +81,11 @@ class MarkerEffectTest(unittest.TestCase):
                 relay = threading.Thread(target=lose_after_hold)
                 relay.start()
                 try:
+                    observe = prepare_observation(
+                        process, approved(process), directory, child, deadline, events=reader,
+                    )
                     with self.assertRaisesRegex(fixture.Refusal, "^observer-channel-closed$"):
-                        collect(process, approved(process), directory, child, deadline, events=reader)
+                        observe()
                 finally:
                     os.close(reader)
                     relay.join(timeout=fixture.CONTROL_WINDOW)
@@ -93,8 +98,10 @@ class MarkerEffectTest(unittest.TestCase):
         with job() as (path, directory), fixture.local_subject(path, deadline) as child:
             with fixture.observe_process(child.pid) as process:
                 placement = approved(process)
+                wrong_start = replace(placement, start=placement.start + 1)
+                observe = prepare_observation(process, wrong_start, directory, child, deadline)
                 with self.assertRaisesRegex(fixture.Refusal, "^observer-actor$"):
-                    collect(process, replace(placement, start=placement.start + 1), directory, child, deadline)
+                    observe()
                 self.assertTrue(fixture.absent(directory, fixture.TARGET))
 
     def test_changed_context_refuses_before_open(self):
@@ -103,8 +110,9 @@ class MarkerEffectTest(unittest.TestCase):
             with fixture.observe_process(child.pid) as process:
                 placement = approved(process)
                 wrong_context = replace(placement, contexts=("invalid-context", *placement.contexts[1:]))
+                observe = prepare_observation(process, wrong_context, directory, child, deadline)
                 with self.assertRaisesRegex(fixture.Refusal, "^observer-actor$"):
-                    collect(process, wrong_context, directory, child, deadline)
+                    observe()
                 self.assertTrue(fixture.absent(directory, fixture.TARGET))
 
     def test_silent_event_channel_has_bounded_refusal(self):
@@ -124,8 +132,9 @@ class MarkerEffectTest(unittest.TestCase):
             with open(os.path.join(path, fixture.POSITIVE), "wb") as positive:
                 positive.write(b"")
             with fixture.observe_process(child.pid) as process:
+                observe = prepare_observation(process, approved(process), directory, child, deadline)
                 with self.assertRaisesRegex(fixture.Refusal, "^observer-file-content$"):
-                    collect(process, approved(process), directory, child, deadline)
+                    observe()
                 self.assertTrue(fixture.absent(directory, fixture.TARGET))
 
     def test_wrong_live_scratch_is_rejected_before_creating_in_either_root(self):
@@ -133,8 +142,9 @@ class MarkerEffectTest(unittest.TestCase):
         with job() as (_, approved_dir), job() as (wrong_path, wrong_dir):
             with fixture.local_subject(wrong_path, deadline) as child, fixture.observe_process(child.pid) as process:
                 try:
+                    observe = prepare_observation(process, approved(process), approved_dir, child, deadline)
                     with self.assertRaisesRegex(fixture.Refusal, "^observer-directory-binding$"):
-                        collect(process, approved(process), approved_dir, child, deadline)
+                        observe()
                 finally:
                     self.assertTrue(fixture.absent(approved_dir, fixture.TARGET))
                     self.assertTrue(fixture.absent(wrong_dir, fixture.TARGET),
@@ -146,8 +156,9 @@ class MarkerEffectTest(unittest.TestCase):
             with open(os.path.join(path, fixture.TARGET), "xb", opener=private_file) as target:
                 target.write(fixture.MARKER)
             with fixture.observe_process(child.pid) as process:
+                observe = prepare_observation(process, approved(process), directory, child, deadline)
                 with self.assertRaisesRegex(fixture.Refusal, "^observer-target-preexists$"):
-                    collect(process, approved(process), directory, child, deadline)
+                    observe()
                 fixture.check_bytes(directory, fixture.TARGET, fixture.MARKER)
 
 
