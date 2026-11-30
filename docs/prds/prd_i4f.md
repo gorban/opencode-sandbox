@@ -131,6 +131,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-split-offline-proofs`). Synthetic tests cover exact role frames and launch inputs,
   observer finalization, and session list and export evidence. Physical role custody and sealed
   stock capture remain open.
+- [x] Verify [offline musl package closure](spikes/i4f/stock-text-envelope/split_package.py)
+  (`codex/stock-musl-package-closure`). The builder binds exact Git blobs and roles to a fixed
+  archive inventory. The reader verifies independently supplied pins, measures the data archives
+  through held descriptors, and checks the declared disk budget. Synthetic round trips verify
+  the package controls. Review of the executable package, guest readback, physical monitor
+  qualification, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 

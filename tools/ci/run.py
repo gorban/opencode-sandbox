@@ -144,6 +144,9 @@ SUITES = (
     script('Offline stock Full archive intake',
            'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py',
            'python3', '-B', unittest=True),
+    script('Offline musl split package closure',
+           'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py',
+           'python3', '-B', unittest=True),
     Suite(
         'Offline held marker effect preflight',
         'tests/e2e/test_marker_effect_preflight.py',
