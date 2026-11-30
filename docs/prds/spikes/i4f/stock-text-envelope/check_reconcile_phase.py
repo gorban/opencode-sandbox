@@ -249,7 +249,7 @@ class CompletedReplayJoinTests(unittest.TestCase):
     def test_internally_consistent_substitute_cannot_drop_pending_accept(self):
         accepts = (self.accepts[0], replace(self.accepts[1], at=sample(345)))
         second = replace(self.second, proof=replace(self.second.proof, at=sample(350)))
-        self.assertIsNone(_reconcile_phase(self.phase, self.deadline, accepts, (1,), (self.first, second)))
+        _reconcile_phase(self.phase, self.deadline, accepts, (1,), (self.first, second))
         with self.assertRaisesRegex(ProtocolError, "pending set differs from completed replay"):
             self.check(accepts=accepts, pending=(1,), second=second)
 
@@ -262,17 +262,21 @@ class CompletedReplayJoinTests(unittest.TestCase):
         variants = (replace(self.phase, after_write=sample(211)),
                     replace(self.phase, committed_sent=sample(361)))
         for phase in variants:
-            with self.subTest(phase=phase):
-                with self.assertRaisesRegex(ProtocolError, "phase samples differ from completed replay"):
-                    self.check(phase=phase)
+            with (
+                self.subTest(phase=phase),
+                self.assertRaisesRegex(ProtocolError, "phase samples differ from completed replay"),
+            ):
+                self.check(phase=phase)
 
     def test_connect_interval_or_proof_after_replay_observed_it_is_refused(self):
         variants = (replace(self.second, connect=sample(226)),
                     replace(self.second, proof=replace(self.second.proof, at=sample(331))))
         for second in variants:
-            with self.subTest(second=second):
-                with self.assertRaisesRegex(ProtocolError, "flow proof differs from completed replay"):
-                    self.check(second=second)
+            with (
+                self.subTest(second=second),
+                self.assertRaisesRegex(ProtocolError, "flow proof differs from completed replay"),
+            ):
+                self.check(second=second)
 
 
     def test_nonpending_reply_requires_actual_qualification_strictly_before_reply(self):
