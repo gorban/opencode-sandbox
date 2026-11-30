@@ -296,6 +296,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
   original socket evidence, and phase timing without forwarding. Stock execution, independent
   measurement, and same-launch rediscovery remain open.
+- [x] Sequence the [inert Full fake-pair controller](spikes/i4f/ordinary-dual-provider/fake_pair_controller.py)
+  (`codex/full-fake-pair-inert-controller-integrated`, Gate 1 R3 `d9558ad2`). Synthetic GPT and Gemini
+  cases verify the picker proposal, consume one owner submission and require joined no-forward
+  and retirement evidence before emitting a receipt. Refused input and ambiguous evidence
+  quarantine the case. The physical adapter, independent monitor and stock execution remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
