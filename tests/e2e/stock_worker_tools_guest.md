@@ -95,7 +95,10 @@ through services. Use guest account `oc-gemini-proof`, home `/home/oc-gemini-pro
 rootless Podman storage with subordinate IDs, a qualified Distrobox devbox with `host-spawn`,
 tmux and a session bus, the installed `attr` and Python PyJWT prerequisites, and the same
 root-owned sticky host `/tmp` visible inside devbox. Use a fresh account without a sandbox
-directory, prior OpenCode state or prior provider registration. A run is single-use.
+directory, prior OpenCode state or prior provider registration. Ensure that existing
+`~/.local` and `~/.local/share` belong to the proof account and are protected from group
+or other writes. The driver sets a private umask before creating any missing directories.
+A run is single-use.
 
 Before disabling egress, load only the reviewed immutable launcher images. Give the private
 test account only the reviewed image archives and inventory, with its Podman store otherwise
@@ -155,8 +158,13 @@ cd /home/.oc-stock-tools-proof/source
 /usr/bin/python3 -IB /home/.oc-stock-tools-proof/source/tests/e2e/stock_worker_tools_guest.py
 ```
 
-The driver waits for the exact route and billing disclosure, exercises decline before
-approval, and verifies stock attachment, filesystem and shell results. It checks worker
+The driver waits for the exact route and billing disclosure. Decline must leave the
+sealed inventory unchanged. The first approved tool case starts on that same baseline,
+then the driver verifies the resulting support resources. It seeds a synthetic marker
+in a separately created, labeled legacy volume after checking that only this volume
+was added. It rechecks the marker's identity around subsequent managed launches.
+The final report records the decline and final inventories separately. The driver
+verifies stock attachment, filesystem and shell results. It checks worker
 and relay mounts, synthetic credential isolation, outside-pod reachability, private relay
 proof, incorrect bearer, hosted tool rejection, the broker reasoning vault and revoked
 stream closure. The network probes check the relay's kernel listener, no published ports,

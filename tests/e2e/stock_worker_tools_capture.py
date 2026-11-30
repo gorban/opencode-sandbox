@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import shlex
 import shutil
 import socket
@@ -34,7 +35,7 @@ from stock_worker_tools_protocol import (
     FixtureMismatch, ToolScript, refused_events, require, response_events, validate_export,
     validate_refused_export,
 )
-from stock_worker_tools_stream import project_stream, scripted_response, terminal_output
+from stock_worker_tools_stream import project_stream, scripted_response
 from stock_worker_tools_turns import HANDOFF_END, Authority, FixtureTurns, PinnedLedger
 
 STOCK_SHA256 = "9e0cb0e096666f955c3f72d1b517fd2cb5cca65c2876e1012492d955fc974a7b"
@@ -133,9 +134,13 @@ class Terminal:
             self.run("kill-server", timeout=max(0, deadline - time.monotonic()))
             server.wait(timeout=max(0, deadline - time.monotonic()))
 
-    def start(self, *command, width=104):
+    def start(self, *command, width=104, cwd=None):
         launcher = shlex.join(command) + '; result=$?; printf "\\nFixture exit %s\\n" "$result"; sleep 120'
-        self.run("new-session", "-d", "-s", "stock", "-x", str(width), "-y", "38", "/usr/bin/bash", "-c", launcher)
+        if cwd is not None and not Path(cwd).is_absolute():
+            raise ValueError("Foreground launch directory must be absolute")
+        cwd_args = ("-c", str(cwd)) if cwd is not None else ()
+        self.run("new-session", "-d", "-s", "stock", "-x", str(width), "-y", "38", *cwd_args,
+                 "/usr/bin/bash", "-c", launcher)
 
     def type_line(self, value):
         self.run("send-keys", "-t", "stock", "-l", value)
@@ -218,11 +223,11 @@ class Observer(ThreadingHTTPServer):
                 if handler.is_alive():
                     raise TimeoutError("Capture observer request handlers did not stop")
 
-    def dispatch(self, body, outbound):
+    def dispatch(self, body, outbound, *, worker=None):
         history = classify(body)
         require(history is not None, "Local title reached first-write boundary")
         return self.turns.dispatch(AUTHORITY, body["prompt_cache_key"], history,
-                                   lambda _request: self.upstream.start(outbound))
+                                   lambda _request: self.upstream.start(outbound), worker=worker)
 
     def check_prior_prefix(self, body, outbound):
         """Give each changed old prefix the exact genuine stock newest batch."""
@@ -304,14 +309,12 @@ class WireHandler(BaseHTTPRequestHandler):
             outbound = upstream_body(parsed)
             if self.server.case == "tools" and len(history.pairs) == 3:
                 self.server.check_prior_prefix(body, outbound)
-            request, upstream = self.server.dispatch(body, outbound)
+            request, upstream = self.server.dispatch(body, outbound, worker=self.connection)
             frames, usage = project_stream(upstream, self.server.vault, (tool["name"] for tool in outbound["tools"]),
                                            f"resp_local_{request.sequence}")
-            calls, message = terminal_output(frames[-1])
-            pending = self.server.turns.settle(AUTHORITY, request, calls=calls, completed_message=message, usage=usage)
+            pending = self.server.turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
             self._stream_headers()
-            self.server.turns.deliver(AUTHORITY, request, pending, self._send_frame,
-                                      (*map(encode_chunk, frames), HANDOFF_END))
+            self.server.turns.deliver_handoff(AUTHORITY, request, pending)
         except StreamAborted as error:
             self.server.turns.fail(request)
             if self.server.case == "tools":
@@ -392,6 +395,9 @@ class ExposureScratch:
         self.identity = os.fstat(directory)
         self._descriptor_lock = Lock()
         self._revoked = False
+        self.discarded = False
+        self.evidence_commit = None
+        self.journal_unlinked = False
 
     def verify_parent(self, parent=None):
         parent = self.parent if parent is None else parent
@@ -446,8 +452,10 @@ class ExposureScratch:
             return False
         return True
 
-    def discard(self, ledger=None):
+    def discard(self, ledger=None, *, require_published=False):
         self.verify()
+        if require_published:
+            ledger.verify_published(self.directory)
         # A fresh file description sees entries published after the held
         # descriptor was opened, without sharing its enumeration position.
         scanner = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.directory)
@@ -460,13 +468,19 @@ class ExposureScratch:
                             and ledger.owns(entry.stat(follow_symlinks=False)),
                             "Unexpected capture exposure artifacts")
                     identified = entry.stat(follow_symlinks=False)
+        if require_published:
+            ledger.verify_published(self.directory)
         if entry is not None:
             named = os.stat(ledger.name, dir_fd=self.directory, follow_symlinks=False)
             require(ledger.owns(named) and os.path.samestat(identified, named),
                     "Capture exposure ledger changed before cleanup")
+            if require_published:
+                ledger.verify_published(self.directory, read_version=named)
             os.unlink(ledger.name, dir_fd=self.directory)
+            self.journal_unlinked = True
         self.verify()
         os.rmdir(self.root.name, dir_fd=self.parent)
+        self.discarded = True
 
 
 @contextmanager
@@ -512,11 +526,50 @@ def write_capture_evidence(directory, name, data):
         raise
 
 
-def save_failed_capture(scratch, evidence_name, observer, stopped, primary):
-    status = "unavailable"
+def _remove_owned_evidence(directory, name, identity):
+    try:
+        actual = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    require(os.path.samestat(actual, identity), "Capture evidence file changed before removal")
+    os.unlink(name, dir_fd=directory)
+
+
+def write_verified_capture_evidence(scratch, ledger, name, data):
+    """Commit a checked report snapshot without changing its journal."""
+    directory = scratch.parent
+    stage = f".capture-report-{token_hex(12)}"
+    scratch.verify()
+    ledger.verify_published(scratch.directory)
+    write_capture_evidence(directory, stage, data)
+    identity = os.stat(stage, dir_fd=directory, follow_symlinks=False)
+
+    def remove_stage():
+        _remove_owned_evidence(directory, stage, identity)
+
+    with preserving_cleanup(remove_stage, "verified report staging cleanup"):
+        scratch.verify()
+        ledger.verify_published(scratch.directory)
+        # The fixture owner and its helpers are stopped. The exclusive final
+        # link commits the snapshot checked above, before any journal retirement.
+        scratch.evidence_commit = "uncertain"
+        try:
+            os.link(stage, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        except FileExistsError:
+            actual = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(actual, identity):
+                scratch.evidence_commit = None
+            raise
+        remove_stage()
+        os.fsync(directory)
+        scratch.evidence_commit = "durable"
+
+
+def save_failed_capture(scratch, evidence_name, observer, stopped, primary, ledger):
+    status = "corrupt" if ledger.committed_version_changed else "unavailable"
     if stopped and scratch.still_named():
         try:
-            claims = observer.turns.verified_records()
+            claims, handoffs = observer.turns.verified_evidence()
         except FixtureMismatch:
             status = "corrupt"
         except OSError:
@@ -531,25 +584,35 @@ def save_failed_capture(scratch, evidence_name, observer, stopped, primary):
             status = "verified"
     if stopped and not scratch.still_named():
         stopped = False
-        status = "unavailable"
-    evidence = {"status": status}
+        status = "corrupt" if ledger.committed_version_changed else "unavailable"
     if status == "verified":
-        evidence["claims"] = claims
-    else:
+        evidence = {"status": status, "claims": claims}
+        if handoffs:
+            evidence["handoffs"] = handoffs
+        report = {"phase": "failed", "exposure": evidence, "requests": observer.requests}
+        try:
+            write_verified_capture_evidence(scratch, ledger, evidence_name, report)
+            scratch.discard(ledger, require_published=True)
+        except (OSError, FixtureMismatch):
+            if scratch.evidence_commit is not None or not ledger.publication_uncertain:
+                raise
+            stopped = False
+            status = "corrupt" if ledger.committed_version_changed else "unavailable"
+    if status != "verified":
         primary.add_note(f"Synthetic exposure evidence {status}")
-    report = {"phase": "failed", "exposure": evidence}
-    if stopped:
-        report["requests"] = observer.requests
-    scratch.verify_parent()
-    write_capture_evidence(scratch.parent, evidence_name, report)
+        report = {"phase": "failed", "exposure": {"status": status}}
+        if stopped:
+            report["requests"] = observer.requests
+        scratch.verify_parent()
+        write_capture_evidence(scratch.parent, evidence_name, report)
     if stopped:
         print(json.dumps(summarize(observer.requests)), file=sys.stderr)
 
 
 def capture_report(observer, case, exported):
+    records, handoffs = observer.turns.verified_evidence()
     if case == "tools":
         script = observer.upstream.script
-        records = observer.turns.records()
         require(len(script.requests) == len(records) == observer.upstream.writes == 4
                 and len(script.outputs) == 3 and observer.local_titles == 1
                 and observer.prefix_refusals == 5 and script.title_requests == 0,
@@ -557,6 +620,10 @@ def capture_report(observer, case, exported):
         require(records[0]["parent"] is None and all(record["parent"] for record in records[1:])
                 and all((record["actual_input"], record["actual_output"]) == (2, 3) for record in records),
                 "Synthetic exposure does not link and settle every write")
+        require([row[0] for row in handoffs] == [1, 2, 3, 4]
+                and all(row[3] == "submitted" for row in handoffs)
+                and [row[1] for row in handoffs[:-1]] == [record["parent"] for record in records[1:]],
+                "Synthetic continuation was not linked to a durable handoff")
         require((WORKSPACE / FILE_NAME).read_bytes() == FILE_TEXT.encode(), "Independent workspace bytes differ")
         validate_export(exported, script)
     else:
@@ -564,32 +631,40 @@ def capture_report(observer, case, exported):
         require(not (WORKSPACE / REFUSED_FILE).exists() and observer.abort == verify_abort,
                 "Refused stock tool crossed the execution boundary")
         validate_refused_export(exported)
-        records = observer.turns.records()
         require(len(records) == observer.upstream.writes == observer.local_titles == 1
-                and records[0]["actual_input"] is None and records[0]["parent"] is None,
+                and records[0]["actual_input"] is None and records[0]["parent"] is None and not handoffs,
                 "A refused upstream tool acquired extra synthetic exposure")
     return {"binary_sha256": STOCK_SHA256, "model": f"{PROVIDER}/{MODEL}", "tools": TOOL_NAMES,
             "requests": summarize(observer.requests), "stock_export": exported, "abort": observer.abort,
-            "synthetic_claims": records, "synthetic_writes": observer.upstream.writes,
+            "synthetic_claims": records, "synthetic_writes": observer.upstream.writes, "handoffs": handoffs,
             "local_titles": observer.local_titles, "earlier_prefix_refusals": observer.prefix_refusals}
 
 
 def record_capture_failure(scratch, evidence_name, observer, stopped, primary, ledger, local):
     turns = observer.turns if observer is not None else None
     publication_uncertain = ledger.publication_uncertain or (turns is not None and turns.settlement_uncertain)
-    retain = not (stopped and not publication_uncertain and scratch.still_named())
+    retain = (not stopped or publication_uncertain or scratch.evidence_commit is not None or not scratch.still_named())
     if retain:
         scratch.revoke()
-    try:
-        save_failed_capture(scratch, evidence_name, observer, not retain and turns is not None, primary)
-    except BaseException as evidence_error:
-        primary.add_note(f"Unable to save secondary evidence: {type(evidence_error).__name__}")
+    if scratch.evidence_commit is None:
+        try:
+            save_failed_capture(scratch, evidence_name, observer, not retain and turns is not None, primary, ledger)
+        except BaseException as evidence_error:
+            primary.add_note(f"Unable to save secondary evidence: {type(evidence_error).__name__}")
+    if scratch.discarded:
+        return False
     named = scratch.still_named()
-    retain = retain or not named
+    publication_uncertain = publication_uncertain or ledger.publication_uncertain or (
+        turns is not None and turns.settlement_uncertain
+    )
+    # Only verified publication retires a known journal. A status-only
+    # report leaves the original evidence available for recovery.
+    identities = ledger.recovery_identities() if stopped and not scratch.journal_unlinked else ()
+    retain = retain or bool(identities) or not named or publication_uncertain or scratch.evidence_commit is not None
     if retain:
         scratch.revoke()
-        identities = ledger.recovery_identities() if stopped and ledger.publication_uncertain else ()
-        save_recovery_receipt(scratch, ledger.name, *local, primary, named=named, identities=identities)
+        save_recovery_receipt(scratch, ledger.name, *local, primary, named=named, identities=identities,
+                              report_name=evidence_name)
     return retain
 
 
@@ -608,7 +683,7 @@ def capture_in_scope(command, evidence_name, case, scratch):
     thread = server = None
 
     def remove_exposure_scratch():
-        if not retain:
+        if not retain and not scratch.discarded:
             scratch.discard(ledger)
 
     def remove_local_scratch():
@@ -661,8 +736,9 @@ def capture_in_scope(command, evidence_name, case, scratch):
                     exported = await_idle(lambda: session_export(command, env), observer=observer)
             scratch.verify()
             report = capture_report(observer, case, exported)
-            scratch.verify()
-            write_capture_evidence(scratch.parent, evidence_name, {"requests": observer.requests, "report": report})
+            write_verified_capture_evidence(scratch, ledger, evidence_name,
+                                            {"requests": observer.requests, "report": report})
+            scratch.discard(ledger, require_published=True)
         except BaseException as primary:
             retain = record_capture_failure(scratch, evidence_name, observer, observer_stopped and terminal_stopped,
                                             primary, ledger, (local_root, local_identity))
@@ -680,7 +756,8 @@ def terminal_socket_identity(local_root, local_identity):
     return {"path": str(local_root / "t"), "device": info.st_dev, "inode": info.st_ino}
 
 
-def save_recovery_receipt(scratch, ledger_name, local_root, local_identity, primary, *, named, identities):
+def save_recovery_receipt(scratch, ledger_name, local_root, local_identity, primary, *, named, identities,
+                          report_name):
     if named:
         primary.add_note(f"Private synthetic exposure journal retained in {scratch.root}")
     else:
@@ -706,6 +783,10 @@ def save_recovery_receipt(scratch, ledger_name, local_root, local_identity, prim
         }
         if identities:
             receipt["owned_ledger_identities"] = identities
+        if scratch.evidence_commit is not None:
+            receipt["report"] = {"name": report_name, "publication": scratch.evidence_commit}
+        if scratch.journal_unlinked:
+            receipt["journal_unlinked"] = True
         write_capture_evidence(scratch.directory, "recovery.json", receipt)
     except BaseException as receipt_error:
         primary.add_note(f"Unable to save private recovery receipt: {type(receipt_error).__name__}")
