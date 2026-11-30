@@ -255,33 +255,42 @@ def accounting_record(accounting, observer, binding, projected):
             and accounting["title_writes"] == 0, "ACCOUNTING")
 
 
+def _decode(payload):
+    require(type(payload) is bytes and 0 < len(payload) <= MAX_BYTES, "SIZE")
+    return json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_int=integer, parse_float=reject_number, parse_constant=reject_number)
+
+
+def _validated_receipts(payload):
+    receipts = _decode(payload)
+    fields(receipts, "format approval initial continuation call handoff history writer peer")
+    enum(receipts["format"], "synthetic-stock-tool-v2")
+    approval = receipts["approval"]
+    initial, continuation = receipts["initial"], receipts["continuation"]
+    approval_record(approval)
+    binding = digest(approval)
+    initial_ref = observe_hop(initial, approval, binding, "initial")
+    continuation_ref = observe_hop(continuation, approval, binding, "continuation")
+    require(all(initial["transfer"][key] != continuation["transfer"][key]
+                for key in ("lifetime", "request_id", "worker_request")), "TRANSFER_REUSE")
+
+    consistent_bytes(initial, continuation)
+    call, handoff = receipts["call"], receipts["handoff"]
+    call_record(call, approval, initial, initial_ref)
+    handoff_record(handoff, call, initial, continuation, binding, initial_ref, continuation_ref)
+    history_record(receipts["history"], handoff, call, continuation,
+                   initial["ingress"]["accepted_prefix"], approval["result"])
+    projected = [hop["projection"]["envelope"] for hop in (initial, continuation)]
+    require(projected[0] != projected[1], "PROJECTION_REUSE")
+    accounting_record(receipts["writer"], "physical-submission", binding, projected)
+    accounting_record(receipts["peer"], "fake-peer-count", binding, projected)
+    return receipts
+
+
 def check(trusted_receipts):
     """Return a fixed status for a caller-supplied trusted synthetic document."""
     try:
-        require(type(trusted_receipts) is bytes and 0 < len(trusted_receipts) <= MAX_BYTES, "SIZE")
-        receipts = json.loads(trusted_receipts.decode("utf-8"), object_pairs_hook=unique_object,
-                              parse_int=integer, parse_float=reject_number, parse_constant=reject_number)
-        fields(receipts, "format approval initial continuation call handoff history writer peer")
-        enum(receipts["format"], "synthetic-stock-tool-v2")
-        approval = receipts["approval"]
-        initial, continuation = receipts["initial"], receipts["continuation"]
-        approval_record(approval)
-        binding = digest(approval)
-        initial_ref = observe_hop(initial, approval, binding, "initial")
-        continuation_ref = observe_hop(continuation, approval, binding, "continuation")
-        require(all(initial["transfer"][key] != continuation["transfer"][key]
-                    for key in ("lifetime", "request_id", "worker_request")), "TRANSFER_REUSE")
-
-        consistent_bytes(initial, continuation)
-        call, handoff = receipts["call"], receipts["handoff"]
-        call_record(call, approval, initial, initial_ref)
-        handoff_record(handoff, call, initial, continuation, binding, initial_ref, continuation_ref)
-        history_record(receipts["history"], handoff, call, continuation,
-                       initial["ingress"]["accepted_prefix"], approval["result"])
-        projected = [hop["projection"]["envelope"] for hop in (initial, continuation)]
-        require(projected[0] != projected[1], "PROJECTION_REUSE")
-        accounting_record(receipts["writer"], "physical-submission", binding, projected)
-        accounting_record(receipts["peer"], "fake-peer-count", binding, projected)
+        _validated_receipts(trusted_receipts)
     except Refusal as error:
         return str(error)
     except (ValueError, RecursionError):
