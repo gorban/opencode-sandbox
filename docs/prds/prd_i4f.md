@@ -137,6 +137,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   through held descriptors, and checks the declared disk budget. Synthetic round trips verify
   the package controls. Review of the executable package, guest readback, physical monitor
   qualification, and sealed stock capture remain open.
+- [x] Validate [held musl control records](spikes/i4f/stock-text-envelope/held_musl_records.py)
+  against independent synthetic pins (`codex/held-musl-record-validation`). The checks cover the
+  role and mount census, complete supplied observation accounting, per-probe timing, and a
+  separate otherwise-valid loss case. Physical collector coverage, exact package approval,
+  guest readback, independently verified guest stop, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 
