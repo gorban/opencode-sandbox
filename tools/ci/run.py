@@ -147,6 +147,9 @@ SUITES = (
     script('Offline musl split package closure',
            'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py',
            'python3', '-B', unittest=True),
+    script('Offline held musl record validation',
+           'docs/prds/spikes/i4f/stock-text-envelope/check_held_musl_records.py',
+           'python3', '-B', unittest=True),
     Suite(
         'Offline held marker effect preflight',
         'tests/e2e/test_marker_effect_preflight.py',
