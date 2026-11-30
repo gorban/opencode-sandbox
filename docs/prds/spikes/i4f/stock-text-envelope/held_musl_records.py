@@ -7,8 +7,8 @@ from hashlib import sha256
 from ipaddress import IPv4Address, ip_network
 import json
 import re
-from types import UnionType
-from typing import Annotated, Literal, get_args, get_origin, get_type_hints
+from types import NoneType, UnionType
+from typing import Annotated, Literal, Union, get_args, get_origin, get_type_hints
 
 _SCHEMA = "oc-held-musl-records-v1"
 _NS_PER_DAY = 86_400_000_000_000
@@ -50,7 +50,7 @@ _NATIVE = {
 _ROLE_NAMES = frozenset(("controller", "holder", "observer", "pty_writer", "packet", "destination"))
 _TARGETS = {"A": ("127.0.0.1", 46001), "B": ("192.0.2.1", 46002), "C": ("127.0.0.1", 46003)}
 _PTY_KINDS = frozenset(("pty_master", "pty_slave"))
-_OBSERVERS = ("observer", "packet", "destination")
+_MISSING = object()
 
 
 class RecordError(ValueError):
@@ -468,8 +468,10 @@ def _typed(raw, annotation, *, pins: bool = False):
     if origin is Annotated:
         base, constraint = options
         return _constrained(raw, base, constraint, pins=pins)
-    if origin is UnionType:
-        return None if raw is None else _typed(raw, options[0], pins=pins)
+    if origin in (Union, UnionType):
+        _require(len(options) == 2 and NoneType in options, reason)
+        nonnull = options[1] if options[0] is NoneType else options[0]
+        return None if raw is None else _typed(raw, nonnull, pins=pins)
     if origin is Literal:
         _require(_scalar_matches(raw, options), reason)
         return raw
@@ -496,7 +498,8 @@ def _record(raw, record, *, pins: bool):
     schema = _field_types(record)
     if pins:
         _require(type(raw) is record, "PINS")
-        values = {name: getattr(raw, name) for name in schema}
+        values = {name: getattr(raw, name, _MISSING) for name in schema}
+        _require(all(value is not _MISSING for value in values.values()), "PINS")
     else:
         _require(type(raw) is dict and raw.keys() == schema.keys(), "KEYS")
         values = raw
@@ -681,9 +684,10 @@ def _check_pty(fds: dict[str, dict[int, Fd]], roles: dict[str, Role]) -> None:
     slaves = [fd for fd in fds["holder"].values() if fd.kind == "pty_slave"]
     _require(len(slaves) == 3 and all(fd.tty_pair == holder.tty.terminal for fd in slaves), "TTY")
     _require(len({fd.backing for fd in slaves}) == 1 and slaves[0].backing != master_fd.backing, "TTY")
-    for role in _OBSERVERS:
-        _require(roles[role].tty.mode == "none", "TTY")
-        _require(not any(fd.kind in _PTY_KINDS or fd.backing == slaves[0].backing for fd in fds[role].values()), "TTY")
+    for name in roles.keys() - {"holder"}:
+        _require(roles[name].tty.mode == "none", "TTY")
+        _require(not any(fd.kind == "pty_slave" or fd.backing == slaves[0].backing for fd in fds[name].values()),
+                 "TTY")
 
 
 def _check_unprivileged(actor: Actor) -> None:

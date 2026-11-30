@@ -1,9 +1,13 @@
 """Offline synthetic held-musl control checks."""
 
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+from types import UnionType
+from typing import Annotated, Literal, Optional, Union
 import unittest
+from unittest.mock import patch
 
 import held_musl_records as m
 
@@ -21,6 +25,7 @@ ABSENT = (
 STATE = "/run/oc-stock"
 STOCK_ROOT = "/stock"
 WORKSPACE = "/sandbox/construct"
+PTY_SLAVE = "pty_slave"
 STATE_DIRS = ("home", "config", "data", "state", "cache", "run")
 EMPTY = (
     *(f"{STATE}/{name}" for name in STATE_DIRS),
@@ -77,9 +82,9 @@ def role_census(base):
     slave = m.Tty("slave", pairs, base + 2, base + 2)
     roles = (
         ("controller", 101, (fd(8, "hold", "write", base + 22),), plain),
-        ("holder", 102, (fd(0, "pty_slave", "read", base + 23, pairs),
-                         fd(1, "pty_slave", "write", base + 23, pairs),
-                         fd(2, "pty_slave", "write", base + 23, pairs),
+        ("holder", 102, (fd(0, PTY_SLAVE, "read", base + 23, pairs),
+                         fd(1, PTY_SLAVE, "write", base + 23, pairs),
+                         fd(2, PTY_SLAVE, "write", base + 23, pairs),
                          fd(7, "hold", "read", base + 22)), slave),
         ("observer", 103, (fd(4, "evidence", "write", base + 24),), plain),
         ("pty_writer", 101, (fd(9, "pty_master", "read_write", base + 25, pairs),), plain),
@@ -250,6 +255,40 @@ class ControlTests(unittest.TestCase):
                          m.ControlSummary(CASE, GENERATIONS[0], GENERATIONS[1],
                                           sha256(raw).hexdigest(), "MONITOR_LOSS"))
 
+    def test_partially_initialized_typed_pins_have_a_bounded_refusal(self):
+        root = object.__new__(m.ControlPins)
+        object.__setattr__(root, "case", CASE)
+        epoch = object.__new__(m.EpochPins)
+        object.__setattr__(epoch, "generation", GENERATIONS[0])
+        for pins in (root, replace(self.pins, bracket=epoch)):
+            with self.subTest(pins_type=type(pins).__name__):
+                self.rejects(branch_payload(), "PINS", pins=pins)
+
+    def test_optional_decoding_with_distinct_union_origins(self):
+        limited = Annotated[int, m._Range(1, 2)]
+        forms = (
+            (int | None, 3, False),
+            (limited | None, 2, 3),
+            (Literal["TCP"] | None, "TCP", "UDP"),
+            (Optional[limited], 1, "1"),
+            (Union[None, limited], 1, True),
+        )
+        # Older Python distinguishes typing.Union from types.UnionType.
+        distinct_origins = patch.object(m, "UnionType", object()) if UnionType is Union else nullcontext()
+        with distinct_origins:
+            for annotation, accepted, rejected in forms:
+                with self.subTest(annotation=annotation):
+                    self.assertIsNone(m._typed(None, annotation))
+                    self.assertIs(m._typed(accepted, annotation), accepted)
+                    with self.assertRaisesRegex(m.RecordError, "^FORMAT$"):
+                        m._typed(rejected, annotation)
+            self.assertEqual(m.check_control(self.pins, encode(branch_payload())).loss_refusal, "MONITOR_LOSS")
+
+    def test_optional_decoder_rejects_general_unions(self):
+        for annotation in (int | str, Union[int, str, None]):
+            with self.subTest(annotation=annotation), self.assertRaisesRegex(m.RecordError, "^FORMAT$"):
+                m._typed(1, annotation)
+
     def test_permitted_event_interval_overlap(self):
         payload = branch_payload()
         records = payload[BRACKET][DESTINATION_RECORDS]
@@ -384,26 +423,48 @@ class ControlTests(unittest.TestCase):
     def test_pty_master_backing_exclusive_even_with_matching_pins(self):
         for role_index, role in ((0, "controller"), (3, "pty_writer")):
             with self.subTest(role=role):
-                pins, payload = self.with_census_evidence_fd(role_index, 1025)
+                pins, payload = self.with_census_fd(role_index, 1025)
+                self.rejects(payload, "TTY", pins=pins)
+
+    def test_nonholder_cannot_have_slave_fd_or_equivalent_backing(self):
+        for role_index in (0, 3):
+            for inode, options in ((1023, {}), (1390, {"kind": PTY_SLAVE, "pair": token(1018)})):
+                with self.subTest(role_index=role_index, inode=inode):
+                    pins, payload = self.with_census_fd(role_index, inode, **options)
+                    self.rejects(payload, "TTY", pins=pins)
+
+    def test_nonholder_cannot_have_controlling_terminal(self):
+        for role_index in (0, 3):
+            with self.subTest(role_index=role_index):
+                census = self.pins.bracket.census
+                roles = list(census.roles)
+                roles[role_index] = replace(roles[role_index], tty=m.Tty("slave", token(1018), 1010, 1010))
+                pins = replace(self.pins, bracket=replace(self.pins.bracket, census=replace(
+                    census, roles=tuple(roles),
+                )))
+                payload = branch_payload()
+                payload[BRACKET]["census"]["roles"][role_index]["tty"] = {
+                    "mode": "slave", "terminal": token(1018), "pgrp": 1010, "tpgid": 1010,
+                }
                 self.rejects(payload, "TTY", pins=pins)
 
     def test_pty_check_allows_benign_census_backing_alias(self):
-        pins, payload = self.with_census_evidence_fd(0, 1024)
+        pins, payload = self.with_census_fd(0, 1024)
         self.assertEqual(m.check_control(pins, encode(payload)).loss_refusal, "MONITOR_LOSS")
 
-    def with_census_evidence_fd(self, role_index, inode):
+    def with_census_fd(self, role_index, inode, *, kind="evidence", pair=None):
         census = self.pins.bracket.census
         expected = list(census.roles)
         role = expected[role_index]
-        expected[role_index] = replace(role, fds=(*role.fds, fd(10, "evidence", "write", inode)))
+        expected[role_index] = replace(role, fds=(*role.fds, fd(10, kind, "write", inode, pair)))
         pins = replace(self.pins, bracket=replace(self.pins.bracket, census=replace(
             census, roles=tuple(expected),
         )))
         payload = branch_payload()
         observed = payload[BRACKET]["census"]["roles"][role_index]
         observed["fds"] += ({
-            "number": 10, "kind": "evidence", "access": "write",
-            "backing": {"dev": 72, "ino": inode}, "cloexec": True, "tty_pair": None,
+            "number": 10, "kind": kind, "access": "write",
+            "backing": {"dev": 72, "ino": inode}, "cloexec": True, "tty_pair": pair,
         },)
         return pins, payload
 
@@ -418,7 +479,7 @@ class ControlTests(unittest.TestCase):
         self.rejects(payload, "SCOPE", pins=pins)
 
     def test_probe_fd_backings_exclude_held_and_monitor_descriptors(self):
-        for inode, role in ((1022, "hold"), (1023, "pty_slave"), (1025, "pty_master"), (1026, "net")):
+        for inode, role in ((1022, "hold"), (1023, PTY_SLAVE), (1025, "pty_master"), (1026, "net")):
             with self.subTest(role=role):
                 pins, payload = self.probe_output_backing(inode)
                 self.rejects(payload, "FD", pins=pins)
