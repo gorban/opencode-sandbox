@@ -91,6 +91,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-text-envelope-capture`). Nineteen synthetic checks passed, including regressions
   that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
   in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [x] Verify the [frozen musl inputs offline](spikes/i4f/stock-text-envelope/WALKTHROUGH.md#offline-archive-intake)
+  (`codex/musl-full-archive-intake`). Verify the image and image-build source bytes, all 14
+  OCI layers, and the stock ELF and library closure. Guest custody, actual disk capacity,
+  image import, and stock execution remain open.
 - [x] Replay the synthetic [prompt submit witness](spikes/i4f/stock-text-envelope/submit_witness.py)
   in memory. The checks bind the write and both flow intervals to one generation, reject uncertain
   order or delayed delivery, and retain a failed state after malformed evidence. The guest

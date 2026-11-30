@@ -9,6 +9,18 @@ This is a scratch measurement precursor to the public text implementation. The c
 - Build the worker config with the repository's provider projector and validate it with the existing strict proof-hardened schema. Use one static `openai--harbor/gpt-6.2-sol` model pointing at `127.0.0.1:8401/v1`. The only authorization header uses a fixed public fixture sentinel. Disable tools in model capabilities, deny permissions, disable the tool plugin pattern and snapshots, omit MCP, and retain managed integration denial. Point OpenCode at this single config and disable project config, model fetch, free models, automatic updates and Claude Code as in the repository's managed worker path.
 - Expected exact config SHA-256 `804ee8dce3aaeedd6c1044dd4995d581021904f75a5c408ad6fff6e418f8d504`. Fresh HOME and private XDG config, data, state, cache and runtime directories start empty. Replace XDG fallback search paths with empty private directories. Use an empty `/sandbox/construct` at the stock capture's fixed path. Inventory system-wide config, including `/etc/opencode`, before execution and expect no extra configuration. Do not mount any host home, auth stores, proxy configuration, sockets, devices, or services.
 
+## Offline archive intake
+
+Run the [intake checker](musl_intake.py) from the trusted source tree. Supply the pinned
+`image.tar` and `capture-source.tar` in a private Linux directory. Pass the package and
+evidence allowances, available disk bytes, and remaining quota as separate arguments in bytes.
+Use `--help` for the argument names.
+
+The checker validates both archives, OCI blob and uncompressed layer digests, the stock ELF
+and library closure, and the two source lineages. Its minimum capacity is a calculation
+over the caller's bounds. The guest controller must measure actual storage and import
+footprint and reverify the staged bytes before any use.
+
 ## Sealed run and observations
 
 Use a new disposable Fedora VM, separate from the shared Mini guest. The VM has no host mounts or provider profile, SELinux enforcing, and guest-owned scratch and fixed test dependencies. Transfer only exact tracked source and reviewed artifacts. Verify the VM provider egress policy before execution. Use its rootless Podman with an exact local image ID, pull disabled, network none, no published ports, capabilities dropped, no new privileges, and no forwarded environment or sockets. Use a private read-only source mount and fresh guest-owned output directory with mode 0700. Enable only the namespace's own loopback. Prepare isolated empty project and runtime scratch. Verify host PID/start identity, image, mounts, network, and exact container ID from the controller before running the measured stock binary. Refuse if the controller cannot verify the preconditions or recover ownership.
