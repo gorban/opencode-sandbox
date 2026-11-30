@@ -112,6 +112,11 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
   against synthetic evidence using the offline packet codec and replay suite
   (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
+- [x] Bind normalized phase and socket observations to the completed replay's own
+  [accept and pending-flow record](spikes/i4f/stock-text-envelope/reconcile_phase.py)
+  (`codex/stock-phase-replay-binding`). The offline tests reject substituted accept
+  times and cover proof observed before submit receipt. Independent post-bind and wire
+  attribution, visible stock reply ordering, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 

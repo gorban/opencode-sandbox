@@ -6,7 +6,7 @@ descriptors and does not establish the provenance of fixture inputs.
 """
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from enum import Enum, auto
 from hmac import compare_digest
 
@@ -47,6 +47,35 @@ def _local_sample(sample: ClockSample, now: int) -> ClockSample:
     return sample
 
 
+@dataclass(frozen=True, slots=True)
+class AcceptReceipt:
+    token: str
+    realtime_ns: int
+    monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProofReceipt:
+    flow: FlowObservation
+    observed_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseReceipt:
+    startup: ClockSample
+    arm: ClockSample
+    after_write: ClockSample
+    submit_read: ClockSample
+    committed_sent_ns: int
+    committed_read: ClockSample
+    export: ClockSample
+    deadline_ns: int
+    accepts: tuple[AcceptReceipt, ...]
+    pending_tokens: tuple[str, ...]
+    proofs: tuple[ProofReceipt, ...]
+    qualified_ns: tuple[int, ...]
+
+
 class Replay:
     """One offline exchange. A refused event prevents every later transition."""
 
@@ -73,13 +102,14 @@ class Replay:
         self._local_write = None
         self._observed_write = None
         self._observer_receipt = None
+        self._committed_sent_ns = None
         self._controller_receipt = None
         self._submit_continuity = False
         self._export = None
         self._accepts = {}
         self._pending_tokens = ()
         self._proofs = {}
-        self._released = set()
+        self._released = {}
 
     @property
     def ready_for_list_export(self) -> bool:
@@ -141,6 +171,7 @@ class Replay:
         elif operation is Operation.COMMITTED:
             require(body is None, "COMMITTED must use the original receipt sample")
             self._commit_pending()
+            self._committed_sent_ns = now
             body = self._observer_receipt
         elif operation is Operation.EXPORT:
             require(type(body) is Export, "missing controller export proof")
@@ -272,7 +303,7 @@ class Replay:
             require(type(token) is str and token and token not in self._accepts and uint64(accepted_realtime_ns),
                     "invalid or duplicate accepted flow")
             require(len(self._accepts) < EXPECTED_FLOWS, "accepted flow buffer overflow")
-            self._accepts[token] = accepted_realtime_ns
+            self._accepts[token] = AcceptReceipt(token, accepted_realtime_ns, now)
 
     def observe(self, flow: FlowObservation, now: int) -> None:
         """Supply separately attributed connect and first-SYN evidence for one accept."""
@@ -280,7 +311,7 @@ class Replay:
             require(self._prompt_open() and type(flow) is FlowObservation
                     and type(flow.token) is str and flow.token in self._accepts and flow.token not in self._proofs,
                     "unmatched or duplicate flow proof")
-            self._proofs[flow.token] = flow
+            self._proofs[flow.token] = ProofReceipt(flow, now)
             if self._turn > Operation.COMMITTED or (self._turn is Operation.COMMITTED and self._sent_frame is not None):
                 self._release(flow)
 
@@ -289,28 +320,39 @@ class Replay:
         self._qualify(flow.token)
 
     def _qualify(self, token: str) -> None:
-        require(self._observed_write.after.realtime_after_ns < self._accepts[token],
+        require(self._observed_write.after.realtime_after_ns < self._accepts[token].realtime_ns,
                 "accept not strictly after trusted submit")
-        self._released.add(token)
+        self._released[token] = self._now
 
     def _commit_pending(self) -> None:
         require(all(token in self._proofs for token in self._pending_tokens), "pending accept lacks attributed proof")
         for token in self._pending_tokens:
-            self._barrier.observe(self._proofs[token])
+            self._barrier.observe(self._proofs[token].flow)
         released = self._barrier.commit(self._observed_write, self._observer_receipt,
                                         clock_continuous=self._submit_continuity)
         for flow in released:
             self._qualify(flow.token)
-        for token, flow in self._proofs.items():
+        for token, proof in self._proofs.items():
             if token not in self._released:
-                self._release(flow)
+                self._release(proof.flow)
 
     def _finish_export(self, continuous: bool) -> None:
         export = self._export
         require(compare_digest(export.shutdown_digest, self._shutdown_digest), "shutdown digest mismatch")
         self._barrier.finish(export.sample, clock_continuous=continuous)
-        require(all(at < export.sample.realtime_before_ns for at in self._accepts.values()),
+        require(all(accept.realtime_ns < export.sample.realtime_before_ns for accept in self._accepts.values()),
                 "accept not strictly before export")
+
+    def phase_receipt(self) -> PhaseReceipt:
+        """Return the original replay observations only after both EOF gates."""
+        require(self.ready_for_list_export, self._failure or "exchange has not completed")
+        return PhaseReceipt(
+            self._startup, self._observer_arm, self._observed_write.after, self._observer_receipt,
+            self._committed_sent_ns, self._controller_receipt, self._export.sample, self._deadline,
+            tuple(self._accepts.values()), self._pending_tokens,
+            tuple(self._proofs[token] for token in self._accepts),
+            tuple(self._released[token] for token in self._accepts),
+        )
 
     def report(self) -> dict:
         """Project archive-shaped phase and accept evidence after both EOF gates."""
@@ -320,8 +362,8 @@ class Replay:
         return {
             "phase_events": [{"phase": phase, **asdict(sample)} for phase, sample in markers],
             "records": [
-                {"ordinal": ordinal, "phase": "prompt-submitted", "accepted_realtime_ns": at}
-                for ordinal, at in enumerate(self._accepts.values(), 1)
+                {"ordinal": ordinal, "phase": "prompt-submitted", "accepted_realtime_ns": accept.realtime_ns}
+                for ordinal, accept in enumerate(self._accepts.values(), 1)
             ],
             "barrier": {
                 "armed_receipt": asdict(self._armed_receipt),
