@@ -78,16 +78,19 @@ class ReleaseCustodyTests(unittest.TestCase):
             self.assertEqual(fixture.activations, 1)
         self.assertFalse(root.exists())
 
+    def _leave_only_selected_holder(self, fixture, held):
+        if held != "owner":
+            fixture.close_owner_guard()
+        for role in ("worktree", "lifecycle"):
+            if role != held:
+                fixture.finish_helper(role)
+                self.assertTrue(fixture.helpers[role].exit_ok())
+
     def test_exact_early_release_cannot_bypass_each_independent_holder(self):
         for held in ("worktree", "lifecycle", "owner"):
             with self.subTest(held=held), scratch_release() as fixture:
                 self._accept_created(fixture)
-                if held != "owner":
-                    fixture.close_owner_guard()
-                for role in ("worktree", "lifecycle"):
-                    if role != held:
-                        fixture.finish_helper(role)
-                        self.assertTrue(fixture.helpers[role].exit_ok())
+                self._leave_only_selected_holder(fixture, held)
                 busy = "lifecycle" if held == "owner" else held
                 free = "lifecycle" if busy == "worktree" else "worktree"
                 self.assertFalse(fixture.probe(busy))
@@ -242,9 +245,11 @@ with scratch_release(helper_status=7) as fixture:
                 fixture.ordinary.close_writer()
                 return readback
 
-            with patch.object(fixture, "_verify_receipt", side_effect=read_then_cancel):
-                with self.assertRaisesRegex(CustodyRefused, "activation no longer current"):
-                    fixture.accept_release()
+            with (
+                patch.object(fixture, "_verify_receipt", side_effect=read_then_cancel),
+                self.assertRaisesRegex(CustodyRefused, "activation no longer current"),
+            ):
+                fixture.accept_release()
             self._assert_retained(fixture)
 
     def test_missing_release_times_out_with_a_helper_still_held(self):
@@ -266,9 +271,11 @@ with scratch_release(helper_status=7) as fixture:
     def test_release_at_deadline_keeps_custody(self):
         with scratch_release() as fixture:
             self._prepare_release(fixture)
-            with patch("release_transport.time.monotonic", return_value=fixture.deadline):
-                with self.assertRaises(ReleaseTransportError):
-                    fixture.accept_release()
+            with (
+                patch("release_transport.time.monotonic", return_value=fixture.deadline),
+                self.assertRaises(ReleaseTransportError),
+            ):
+                fixture.accept_release()
             self._assert_retained(fixture)
 
     def test_custody_drift_and_same_bytes_inode_replacement_refuse(self):

@@ -20,6 +20,7 @@ from release_transport import Stage, encode_frame, receive_frame
 
 _OPEN = os.O_NOFOLLOW | os.O_CLOEXEC
 _WINDOW = 5.0
+_HELPER_EXIT_UNVERIFIED = "helper exit unverified"
 _CHILD = """\
 import fcntl
 import os
@@ -158,10 +159,10 @@ class _Child:
         flags = os.WEXITED | os.WNOHANG
         try:
             evidence = os.waitid(os.P_PIDFD, self.pidfd, flags | os.WNOWAIT)
-            _require(evidence is not None and evidence.si_pid == self.process.pid, "helper exit unverified")
+            _require(evidence is not None and evidence.si_pid == self.process.pid, _HELPER_EXIT_UNVERIFIED)
             reaped = os.waitid(os.P_PIDFD, self.pidfd, flags)
         except ChildProcessError:
-            raise CustodyRefused("helper exit unverified") from None
+            raise CustodyRefused(_HELPER_EXIT_UNVERIFIED) from None
         _require(evidence == reaped, "helper reap unverified")
         exited = evidence.si_code == os.CLD_EXITED
         # Keep Popen's bookkeeping in sync after the explicit kernel reap.
@@ -317,7 +318,7 @@ class ScratchRelease:
         _require(self.owner_guard is None, "owner still holds lifecycle")
         receive_frame(self.released.take_reader(), Stage.RELEASED, self.generation, self.digest,
                       deadline=self.deadline, checkpoint=self._current)
-        _require(all(helper.exit_ok() for helper in self.helpers.values()), "helper exit unverified")
+        _require(all(helper.exit_ok() for helper in self.helpers.values()), _HELPER_EXIT_UNVERIFIED)
         _require(self.exit_order == ["worktree", "lifecycle"], "helper exit order changed")
         _require(all(self.probe(role) for role in self.paths), "scratch lock still held")
         self._verify_receipt()
