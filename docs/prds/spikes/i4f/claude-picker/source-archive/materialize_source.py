@@ -18,7 +18,7 @@ import verify_source as source
 
 
 TREE = "tree"
-MOUNT_ID = re.compile(rb"^mnt_id:[ \t]+([0-9]+)$", re.MULTILINE)
+MOUNT_ID = re.compile(rb"^mnt_id:[ \t]+(\d+)$", re.ASCII | re.MULTILINE)
 NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 CHANGED = "quarantine entry changed"
 UNSAFE = "unsafe quarantine metadata"

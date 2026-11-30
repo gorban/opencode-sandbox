@@ -62,9 +62,11 @@ class MaterializeTests(unittest.TestCase):
         with archive.open("r+b") as stream:
             stream.seek(-1, os.SEEK_END)
             stream.write(b"x")
-        with patch.object(os, "mkdir", side_effect=AssertionError("output before validation")):
-            with self.assertRaisesRegex(source.Rejected, "tar ending"):
-                self.run_copy()
+        with (
+            patch.object(os, "mkdir", side_effect=AssertionError("output before validation")),
+            self.assertRaisesRegex(source.Rejected, "tar ending"),
+        ):
+            self.run_copy()
         self.assertEqual(list(self.quarantine.iterdir()), [])
 
     def test_finite_short_writes_are_completed(self):
@@ -86,15 +88,17 @@ class MaterializeTests(unittest.TestCase):
                 self.scratch_retry()
                 progress = iter((None, failure))
 
-                def interrupted(fd, contents):
+                def interrupted(fd, contents, progress=progress):
                     outcome = next(progress)
                     if isinstance(outcome, OSError):
                         raise outcome
                     return write(fd, contents[:2]) if outcome is None else outcome
 
-                with patch.object(os, "write", side_effect=interrupted):
-                    with self.assertRaises((source.Rejected, OSError)):
-                        self.run_copy()
+                with (
+                    patch.object(os, "write", side_effect=interrupted),
+                    self.assertRaises((source.Rejected, OSError)),
+                ):
+                    self.run_copy()
                 self.assertTrue(self.tree.is_dir())
                 with self.assertRaises(source.Rejected):
                     self.run_copy()
@@ -128,11 +132,12 @@ class MaterializeTests(unittest.TestCase):
             same = real_mount(fdinfo, fd)
             return same + int(stat.S_ISREG(os.fstat(fd).st_mode))
 
-        with patch.object(materializer, "mount_id", side_effect=wrong_mount), patch.object(
-            os, "write", side_effect=AssertionError("write on wrong mount")
+        with (
+            patch.object(materializer, "mount_id", side_effect=wrong_mount),
+            patch.object(os, "write", side_effect=AssertionError("write on wrong mount")),
+            self.assertRaisesRegex(source.Rejected, "mount changed"),
         ):
-            with self.assertRaisesRegex(source.Rejected, "mount changed"):
-                self.run_copy()
+            self.run_copy()
 
     def test_reopen_refuses_byte_identical_file_replacement(self):
         verify_tree = materializer.Quarantine.verify_tree
@@ -146,9 +151,11 @@ class MaterializeTests(unittest.TestCase):
                 substitute.replace(target)
             return verify_tree(instance, directory, relative, children)
 
-        with patch.object(materializer.Quarantine, "verify_tree", replace):
-            with self.assertRaisesRegex(source.Rejected, "entry changed"):
-                self.run_copy()
+        with (
+            patch.object(materializer.Quarantine, "verify_tree", replace),
+            self.assertRaisesRegex(source.Rejected, "entry changed"),
+        ):
+            self.run_copy()
 
     def test_reopen_refuses_private_directory_mode_and_owner_changes(self):
         verify_tree = materializer.Quarantine.verify_tree
@@ -158,13 +165,17 @@ class MaterializeTests(unittest.TestCase):
                 (self.tree / "tests").chmod(0o755)
             return verify_tree(instance, directory, relative, children)
 
-        with patch.object(materializer.Quarantine, "verify_tree", downgrade):
-            with self.assertRaisesRegex(source.Rejected, "unsafe quarantine metadata"):
-                self.run_copy()
+        with (
+            patch.object(materializer.Quarantine, "verify_tree", downgrade),
+            self.assertRaisesRegex(source.Rejected, "unsafe quarantine metadata"),
+        ):
+            self.run_copy()
         self.scratch_retry()
-        with patch.object(os, "getegid", return_value=os.getegid() + 1):
-            with self.assertRaisesRegex(source.Rejected, "unsafe quarantine metadata"):
-                self.run_copy()
+        with (
+            patch.object(os, "getegid", return_value=os.getegid() + 1),
+            self.assertRaisesRegex(source.Rejected, "unsafe quarantine metadata"),
+        ):
+            self.run_copy()
 
     def test_late_input_rename_rejects_quarantine_receipt(self):
         populate = materializer.populate
@@ -178,9 +189,11 @@ class MaterializeTests(unittest.TestCase):
             archive.chmod(0o600)
             return result
 
-        with patch.object(materializer, "populate", side_effect=move):
-            with self.assertRaisesRegex(source.Rejected, "input changed"):
-                self.run_copy()
+        with (
+            patch.object(materializer, "populate", side_effect=move),
+            self.assertRaisesRegex(source.Rejected, "input changed"),
+        ):
+            self.run_copy()
         self.assertTrue(self.tree.is_dir())
 
     def test_quarantine_path_replaced_after_verification_refuses_receipt(self):
