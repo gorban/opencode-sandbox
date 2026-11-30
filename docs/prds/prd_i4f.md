@@ -146,6 +146,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   write and holds a common revocation fence across physical submissions.
 - [ ] Obtain external security and general review of the exact walkthrough. Its separately
   reviewed synthetic public-launch text predecessor must be merged before tool implementation.
+- [x] Exercise a [synthetic marker collector](../../tests/e2e/marker_effect_preflight.py)
+  (`codex/stock-marker-effect-preflight`). In a local process fixture, verify the held subject's
+  directory and file descriptors before authorizing the write and read back the exact marker
+  through the controller's directory handle. A mismatched directory produces no file. The
+  enforcing guest placement, independent stock effects and tool qualification remain open.
 - [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
   before admitting stock tools on any live subscription route.
 - [ ] Review and implement the [stock tool coverage receipt checker](spikes/i4f/stock-tool-coverage/WALKTHROUGH.md).
