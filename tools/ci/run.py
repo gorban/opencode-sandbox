@@ -189,6 +189,13 @@ SUITES = (
          '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_two_turn_lifecycle.py'),
         unittest=True,
     ),
+    Suite(
+        'Offline Full fake-pair controller',
+        'docs/prds/spikes/i4f/ordinary-dual-provider/test_fake_pair_controller.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_fake_pair_controller.py'),
+        unittest=True,
+    ),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
     discover('Workflow schema and plan compiler', 'test_oc_workflow_schema_plan.py'),
     discover('Workflow hardened SQLite store', 'test_oc_workflow_store.py'),

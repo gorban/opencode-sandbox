@@ -238,6 +238,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_split_export_proof.py'),
             ('python3', '-B', '-m', 'unittest', 'discover',
              '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_two_turn_lifecycle.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover',
+             '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_fake_pair_controller.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),
