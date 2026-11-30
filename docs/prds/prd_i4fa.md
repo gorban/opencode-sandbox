@@ -148,6 +148,10 @@ configuration and policy. One provider can reach this milestone while the others
 - [x] Implemented the offline host-only [v2 policy transaction](../../oc_providers/standing_policy.py)
   at `cc21fd0a5877d63f1a9194002fdf957354144f37`. Scratch tests use fake continuity and
   observations to verify approval, revocation, stale-rule retirement, recovery, and reset.
+- [x] Exercise [attended recovery in a synthetic policy fixture](spikes/i4f/standing-subscription-policy/ATTENDED_REVOCATION_GATE1.md).
+  On `codex/attended-policy-recovery-offline`, the fixture tests scoped assent, hold enforcement,
+  and authenticated retry after an uncertain reply. Real foreground recovery and launcher
+  wiring remain open.
 - [ ] Before launch wiring, add attended revocation under the approval writer lock and
   verify durable receipt removal or invalidation. Define the recovery path for a cancelled
   decision reported as published. Block launch and resolve the published approval before
