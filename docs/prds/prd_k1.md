@@ -22,7 +22,7 @@ implemented on `sonar-ci-coverage`, dormant until the owner switches it on
   `.github/workflows/ci-baselines.yml`) measures statement and branch coverage of
   `oc_bridge_merge.py` and `oc_controller.py`. It uses a hash-pinned Coverage.py wheel in a
   private venv, and writes `coverage.xml` to scratch. On `main` it then discards it. With
-  `--report-dir` (`sonar-ci-coverage`) it keeps the framed report for the producer.
+  `--keep-report` (`sonar-ci-coverage`) it keeps the framed report for the producer.
 - The [maintainer-run publisher](../sonar-publisher.md) already measures those two cores in a
   rootless Podman sandbox, validates and rewrites the report (`tools/ci/sonar_coverage.py`), and
   runs a digest-pinned scanner image (`tools/ci/sonar_sandbox.py`) with the token on standard
@@ -454,7 +454,7 @@ Revision 2 answers the first round of both reviews:
 |---|---|---|
 | `.github/workflows/sonar-coverage.yml` (name `oc-sandbox sonar coverage`) | Producer: measures coverage and uploads the report | Runs PR code. No secrets. |
 | `.github/workflows/sonar-analysis.yml` (name `oc-sandbox sonar analysis`) | Consumer: `validate` checks the report without a token; `scan` runs the scanner | Loaded from `main`. Only `scan` holds the token. Never runs PR code. |
-| `tools/ci/core_coverage.py` | Gains `--report-dir DIR`, which writes the framed report and `meta.json` | Runs in the producer |
+| `tools/ci/core_coverage.py` | Gains `--keep-report`, which writes the framed report and `meta.json` to `$RUNNER_TEMP/sonar-coverage` | Runs in the producer |
 | `tools/ci/sonar_ci.py` (new) | Consumer logic: `validate`, `prepare` and `scan`. Reuses `sonar_checkout`, `sonar_coverage`, `sonar_cloud`, `sonar_sandbox` and `sonar_exec` | Runs from the `main` checkout at `M` |
 | `tools/ci/sonar-project.properties` (new) | Trusted scanner settings: scope, exclusions, Python versions, coverage exclusions | Read only from the `main` checkout at `M` |
 | `tests/test_ci.py`, `tests/test_sonar_ci.py` (new) | Contract and unit tests | |
@@ -474,7 +474,7 @@ job measure (permissions: contents: read; timeout 10 min; ubuntu-24.04):
   sha = pull_request ? event.pull_request.head.sha : github.sha
   checkout sha, persist-credentials false, fetch-depth 1, no LFS, no submodules
   assert HEAD == sha
-  python3 -IB tools/ci/core_coverage.py --report-dir $RUNNER_TEMP/sonar-coverage
+  python3 -IB tools/ci/core_coverage.py --keep-report      # into $RUNNER_TEMP/sonar-coverage
      # same pinned wheel and private venv as today; also writes
      #   report.xml : b'OC-COVERAGE-XML\n' + Coverage.py XML (the framing canonical_report expects)
      #   meta.json  : exactly {"schema": 1, "event": "pull_request" | "push",

@@ -86,13 +86,12 @@ def report_metadata(event, head_sha, pr):
     return {'schema': 1, 'event': event, 'head_sha': head_sha, 'pr': number}
 
 
-def report_directory(requested):
-    """A new directory inside the runner's temporary directory, never elsewhere."""
-    base = os.path.realpath(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir())
-    target = os.path.realpath(os.path.join(base, requested))
-    if not target.startswith(base + os.sep) or os.path.dirname(target) != base:
-        raise ValueError(f'--report-dir must name a new directory directly inside {base}')
-    return Path(target)
+def report_directory():
+    """The one place the kept report goes: sonar-coverage in the runner's temporary directory.
+
+    No path comes from the command line, so a caller cannot redirect the write.
+    """
+    return Path(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir()) / 'sonar-coverage'
 
 
 def write_report(directory, xml_report, metadata):
@@ -104,21 +103,22 @@ def write_report(directory, xml_report, metadata):
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--report-dir', help='new directory, inside $RUNNER_TEMP or the temporary '
-                        'directory, for report.xml and meta.json')
+    parser.add_argument('--keep-report', action='store_true',
+                        help='write report.xml and meta.json to sonar-coverage in $RUNNER_TEMP '
+                        '(or the temporary directory)')
     parser.add_argument('--event', choices=('pull_request', 'push'))
     parser.add_argument('--head-sha')
     parser.add_argument('--pr', default='')
     opts = parser.parse_args(argv)
-    opts.metadata = None
-    if opts.report_dir is not None:
+    opts.metadata = opts.report_dir = None
+    if opts.keep_report:
         if opts.event is None or opts.head_sha is None:
-            parser.error('--report-dir needs --event and --head-sha')
+            parser.error('--keep-report needs --event and --head-sha')
         try:
             opts.metadata = report_metadata(opts.event, opts.head_sha, opts.pr)
-            opts.report_dir = report_directory(opts.report_dir)
         except ValueError as error:
             parser.error(str(error))
+        opts.report_dir = report_directory()
     return opts
 
 

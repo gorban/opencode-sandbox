@@ -16,7 +16,7 @@ Sonar rejects scanner runs while automatic analysis is on.
 1. [`sonar-coverage.yml`](../.github/workflows/sonar-coverage.yml) (the producer) runs on
    `pull_request` and on `push` to `main`. It runs PR code, so it has no secrets and only
    `contents: read`. It measures the PR head (not the merge commit) with
-   `tools/ci/core_coverage.py --report-dir`. Then it uploads the artifact `sonar-coverage`,
+   `tools/ci/core_coverage.py --keep-report`. Then it uploads the artifact `sonar-coverage`,
    kept for one day, which holds the framed `report.xml` and a `meta.json` with exactly
    `schema`, `event`, `head_sha` and `pr`.
 2. [`sonar-analysis.yml`](../.github/workflows/sonar-analysis.yml) (the consumer) runs on

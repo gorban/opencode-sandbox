@@ -69,15 +69,15 @@ class MetadataTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 wheel.report_metadata(*args)
 
-    def test_report_directory_stays_directly_inside_the_runner_temp_directory(self):
+    def test_kept_report_goes_only_to_the_runner_temp_directory(self):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {'RUNNER_TEMP': directory}):
-            base = Path(os.path.realpath(directory))
-            self.assertEqual(wheel.report_directory(f'{directory}/sonar-coverage'), base / 'sonar-coverage')
-            self.assertEqual(wheel.report_directory('sonar-coverage'), base / 'sonar-coverage')
-            (base / 'link').symlink_to('/etc')
-            for requested in ('../escape', '/etc/sonar-coverage', 'nested/dir', directory, 'link/x', '.'):
-                with self.subTest(requested=requested), self.assertRaises(ValueError):
-                    wheel.report_directory(requested)
+            opts = wheel.arguments(['--keep-report', '--event', 'push', '--head-sha', MAIN])
+            self.assertEqual(opts.report_dir, Path(directory) / 'sonar-coverage')
+            self.assertIsNone(wheel.arguments([]).report_dir)
+        for argv in (['--keep-report'], ['--report-dir', '/etc/x', '--event', 'push', '--head-sha', MAIN],
+                     ['--keep-report', '--event', 'push', '--head-sha', MAIN, '--pr', '7']):
+            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                wheel.arguments(argv)
 
     def test_report_is_framed_for_canonical_report(self):
         with TemporaryDirectory() as directory:
