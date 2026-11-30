@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 import subprocess
 import sys
@@ -78,11 +79,20 @@ def report_metadata(event, head_sha, pr):
         raise ValueError('expected a full commit SHA')
     if event == 'push' and not pr:
         number = None
-    elif event == 'pull_request' and re.fullmatch(r'[1-9][0-9]{0,8}', pr or ''):
+    elif event == 'pull_request' and re.fullmatch(r'[1-9]\d{0,8}', pr or '', re.ASCII):
         number = int(pr)
     else:
         raise ValueError('expected a push without a PR number, or a pull request with one')
     return {'schema': 1, 'event': event, 'head_sha': head_sha, 'pr': number}
+
+
+def report_directory(requested):
+    """A new directory inside the runner's temporary directory, never elsewhere."""
+    base = os.path.realpath(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir())
+    target = os.path.realpath(os.path.join(base, requested))
+    if not target.startswith(base + os.sep) or os.path.dirname(target) != base:
+        raise ValueError(f'--report-dir must name a new directory directly inside {base}')
+    return Path(target)
 
 
 def write_report(directory, xml_report, metadata):
@@ -94,7 +104,8 @@ def write_report(directory, xml_report, metadata):
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--report-dir', type=Path, help='new directory for report.xml and meta.json')
+    parser.add_argument('--report-dir', help='new directory, inside $RUNNER_TEMP or the temporary '
+                        'directory, for report.xml and meta.json')
     parser.add_argument('--event', choices=('pull_request', 'push'))
     parser.add_argument('--head-sha')
     parser.add_argument('--pr', default='')
@@ -103,7 +114,11 @@ def arguments(argv=None):
     if opts.report_dir is not None:
         if opts.event is None or opts.head_sha is None:
             parser.error('--report-dir needs --event and --head-sha')
-        opts.metadata = report_metadata(opts.event, opts.head_sha, opts.pr)
+        try:
+            opts.metadata = report_metadata(opts.event, opts.head_sha, opts.pr)
+            opts.report_dir = report_directory(opts.report_dir)
+        except ValueError as error:
+            parser.error(str(error))
     return opts
 
 

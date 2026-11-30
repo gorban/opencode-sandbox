@@ -255,7 +255,7 @@ class SonarWorkflowTests(unittest.TestCase):
                     self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                     self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
         self.assertEqual(self.consumer_text.count(self.CHECKOUT), 2)
-        self.assertEqual(self.consumer_text.count('ref: ${{ github.sha }}'), 2)
+        self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):

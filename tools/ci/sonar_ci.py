@@ -47,7 +47,13 @@ BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'da
 META_LIMIT = 1024
 RECEIPT_LIMIT = 16_384
 BASELINE_WAIT = 600
-SETTINGS = Path(__file__).resolve().with_name('sonar-project.properties')
+REPORT = 'report.xml'
+META = 'meta.json'
+RECEIPT = 'receipt.json'
+STATE = 'state.json'
+BASELINE = 'baseline.json'
+PROPERTIES = 'sonar-project.properties'
+SETTINGS = Path(__file__).resolve().with_name(PROPERTIES)
 SHA = re.compile(r'[0-9a-f]{40}')
 HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 
@@ -177,19 +183,19 @@ def scratch(name):
 def validate(opts):
     run = workflow_run()
     base = bind_main(opts.trusted)
-    exact_files(opts.input, ('report.xml', 'meta.json'))
-    meta = read_json(opts.input / 'meta.json', META_LIMIT, META_KEYS)
-    raw = read_bytes(opts.input / 'report.xml', coverage.REPORT_LIMIT)
+    exact_files(opts.input, (REPORT, META))
+    meta = read_json(opts.input / META, META_LIMIT, META_KEYS)
+    raw = read_bytes(opts.input / REPORT, coverage.REPORT_LIMIT)
     if meta['event'] != run['event'] or meta['head_sha'] != run['head_sha']:
         fail('Report metadata does not match the producer run')
     revision = revision_for(run, base, meta['pr'])
     repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision)
-    if (repo / 'sonar-project.properties').exists():
+    if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
     report = coverage.canonical_report(raw, repo, wheel.CORES)
     opts.output.mkdir(mode=0o700)
-    (opts.output / 'report.xml').write_bytes(report.xml)
-    write_json(opts.output / 'receipt.json', {
+    (opts.output / REPORT).write_bytes(report.xml)
+    write_json(opts.output / RECEIPT, {
         'schema': 1, 'run_id': run['id'], 'event': run['event'], 'head': revision.head,
         'base': revision.base, 'pr': revision.number, 'branch': revision.branch,
         'repository': revision.repository, 'merge_base': merge_base,
@@ -201,9 +207,9 @@ def validate(opts):
 
 
 def load_receipt(directory, run):
-    exact_files(directory, ('report.xml', 'receipt.json'))
-    receipt = read_json(directory / 'receipt.json', RECEIPT_LIMIT, RECEIPT_KEYS)
-    data = read_bytes(directory / 'report.xml', coverage.REPORT_LIMIT)  # hashed, never parsed
+    exact_files(directory, (REPORT, RECEIPT))
+    receipt = read_json(directory / RECEIPT, RECEIPT_LIMIT, RECEIPT_KEYS)
+    data = read_bytes(directory / REPORT, coverage.REPORT_LIMIT)  # hashed, never parsed
     if receipt['run_id'] != run['id'] or sha256(data).hexdigest() != receipt['report_sha256']:
         fail('The validated report does not match its receipt')
     return receipt
@@ -265,7 +271,7 @@ def prepare(opts):
         fail('The merge base changed after validation')
     state = {'schema': 1, 'run_id': run['id'], 'identity': identity(base), 'policy': current_policy(),
              'baseline_run': find_baseline(base) if revision.number else None, 'baseline': None}
-    write_json(opts.work / 'state.json', state)
+    write_json(opts.work / STATE, state)
     output('main', base)
     output('baseline-run', state['baseline_run'] or '')
 
@@ -274,11 +280,11 @@ def baseline(opts):
     """Accept a PR's main only if it is the analysis the K1-A main run published and recorded."""
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
-    state = read_json(opts.work / 'state.json', RECEIPT_LIMIT, STATE_KEYS)
+    state = read_json(opts.work / STATE, RECEIPT_LIMIT, STATE_KEYS)
     if state['run_id'] != run['id'] or receipt['pr'] is None or state['baseline_run'] is None:
         fail('No pull request baseline is expected for this run')
-    exact_files(opts.baseline, ('baseline.json',))
-    record = read_json(opts.baseline / 'baseline.json', RECEIPT_LIMIT, BASELINE_KEYS)
+    exact_files(opts.baseline, (BASELINE,))
+    record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
     base = receipt['base']
     if (record['main'] != base or record['identity'] != state['identity']
             or record['policy'] != state['policy'] or set(record['measures']) != set(wheel.CORES)):
@@ -289,7 +295,7 @@ def baseline(opts):
     if cloud.latest_main()[:2] != (record['analysis'], base):
         fail('The main analysis changed during verification')
     state['baseline'] = record['analysis']
-    write_json(opts.work / 'state.json', state)
+    write_json(opts.work / STATE, state)
 
 
 def scanner_properties(revision):
@@ -315,13 +321,13 @@ def scan(opts):
             fail('SONAR_TOKEN is empty')
         run = workflow_run()
         receipt = load_receipt(opts.input, run)
-        state = read_json(opts.work / 'state.json', RECEIPT_LIMIT, STATE_KEYS)
+        state = read_json(opts.work / STATE, RECEIPT_LIMIT, STATE_KEYS)
         revision = receipt_revision(receipt)
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
         inputs = scratch('sonar-inputs')
-        (inputs / 'coverage.xml').write_bytes(read_bytes(opts.input / 'report.xml', coverage.REPORT_LIMIT))
-        (inputs / 'sonar-project.properties').write_bytes(SETTINGS.read_bytes())
+        (inputs / 'coverage.xml').write_bytes(read_bytes(opts.input / REPORT, coverage.REPORT_LIMIT))
+        (inputs / PROPERTIES).write_bytes(SETTINGS.read_bytes())
         if sha256((inputs / 'coverage.xml').read_bytes()).hexdigest() != receipt['report_sha256']:
             fail('The report changed after validation')
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
@@ -339,7 +345,7 @@ def scan(opts):
                       'result': outcome}, sort_keys=True))
     if revision.number is None:
         opts.output.mkdir(mode=0o700)
-        write_json(opts.output / 'baseline.json', {
+        write_json(opts.output / BASELINE, {
             'schema': 1, 'main': revision.base, 'identity': state['identity'], 'policy': state['policy'],
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})

@@ -69,6 +69,16 @@ class MetadataTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 wheel.report_metadata(*args)
 
+    def test_report_directory_stays_directly_inside_the_runner_temp_directory(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {'RUNNER_TEMP': directory}):
+            base = Path(os.path.realpath(directory))
+            self.assertEqual(wheel.report_directory(f'{directory}/sonar-coverage'), base / 'sonar-coverage')
+            self.assertEqual(wheel.report_directory('sonar-coverage'), base / 'sonar-coverage')
+            (base / 'link').symlink_to('/etc')
+            for requested in ('../escape', '/etc/sonar-coverage', 'nested/dir', directory, 'link/x', '.'):
+                with self.subTest(requested=requested), self.assertRaises(ValueError):
+                    wheel.report_directory(requested)
+
     def test_report_is_framed_for_canonical_report(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -150,26 +160,31 @@ class BindingTest(unittest.TestCase):
             push = producer_run(event='push', head_sha=MAIN, head_branch='main')
             self.assertEqual(ci.revision_for(push, MAIN, None), MAIN_REVISION)
             resolve.assert_called_once_with(cloud.github, MAIN, MAIN)
+            stale = producer_run(event='push', head_sha=OLD, head_branch='main')
             with self.assertRaises(ci.Skip):
-                ci.revision_for(producer_run(event='push', head_sha=OLD, head_branch='main'), MAIN, None)
+                ci.revision_for(stale, MAIN, None)
             with self.assertRaises(PublishError):
                 ci.revision_for(push, MAIN, 7)
+            feature = {**push, 'head_branch': 'feature'}
             with self.assertRaises(PublishError):
-                ci.revision_for({**push, 'head_branch': 'feature'}, MAIN, None)
+                ci.revision_for(feature, MAIN, None)
 
     def test_pr_identity_comes_from_github_not_the_artifact(self):
         with patch.object(checkout, 'resolve', return_value=PR_REVISION) as resolve:
             self.assertEqual(ci.revision_for(producer_run(), MAIN, 7), PR_REVISION)
             resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7)
             # A fork event has no pull_requests list; the claimed number is still resolved.
+            other = producer_run(head_repository={'full_name': 'other/fork'})
             with self.assertRaises(PublishError):
-                ci.revision_for(producer_run(head_repository={'full_name': 'other/fork'}), MAIN, 7)
+                ci.revision_for(other, MAIN, 7)
+            run = producer_run()
             for number in (None, 0, True, '7'):
                 with self.subTest(number=number), self.assertRaises(PublishError):
-                    ci.revision_for(producer_run(), MAIN, number)
-        with patch.object(checkout, 'resolve', side_effect=PublishError('stale')):
-            with self.assertRaises(PublishError):
-                ci.revision_for(producer_run(), MAIN, 8)
+                    ci.revision_for(run, MAIN, number)
+        run = producer_run()
+        with patch.object(checkout, 'resolve', side_effect=PublishError('stale')), \
+                self.assertRaises(PublishError):
+            ci.revision_for(run, MAIN, 8)
 
 
 def git(repo, *args):
@@ -234,14 +249,16 @@ class ReceiptTest(unittest.TestCase):
             with patch.object(coverage, 'canonical_report', side_effect=AssertionError('parsed')):
                 self.assertEqual(ci.load_receipt(directory, producer_run())['pr'], 7)
             (directory / 'report.xml').write_bytes(b'changed')
+            run = producer_run()
             with self.assertRaises(PublishError):
-                ci.load_receipt(directory, producer_run())
+                ci.load_receipt(directory, run)
 
     def test_receipt_from_another_run_is_rejected(self):
         with actions_env() as root:
             directory = validated(root, run_id=40)
+            run = producer_run()
             with self.assertRaises(PublishError):
-                ci.load_receipt(directory, producer_run())
+                ci.load_receipt(directory, run)
 
 
 def consumer_run(run_id, **changes):

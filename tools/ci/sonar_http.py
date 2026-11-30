@@ -9,12 +9,34 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 
+GITHUB_API = 'api.github.com'
+SONAR = 'sonarcloud.io'
+PYPI = 'files.pythonhosted.org'
+
+
 def api_host(host):
-    if host == 'api.github.com':
-        return 'api.github.com'
-    if host == 'sonarcloud.io':
-        return 'sonarcloud.io'
+    if host == GITHUB_API:
+        return GITHUB_API
+    if host == SONAR:
+        return SONAR
     raise ValueError('Unexpected publisher API host')
+
+
+def origin(url, parsed, mode, credential):
+    """The fixed host and extra headers for one request mode."""
+    if mode == 'wheel':
+        wheel = run_path(str(Path(__file__).with_name('core_coverage.py')))['WHEEL']
+        if url != wheel or parsed.netloc != PYPI:
+            raise ValueError('Unexpected coverage wheel URL')
+        return PYPI, {}
+    if mode == 'api':
+        return api_host(parsed.netloc), {'Accept': 'application/json'}
+    if mode == 'github':
+        # A read-only Actions token, given on stdin and sent only to the GitHub API origin.
+        if parsed.netloc != GITHUB_API or not credential:
+            raise ValueError('An authenticated request needs the GitHub API origin and a token')
+        return GITHUB_API, {'Accept': 'application/vnd.github+json', 'Authorization': f'Bearer {credential}'}
+    raise ValueError('Unexpected publisher request mode')
 
 
 def request(url, limit, mode='api', credential=None):
@@ -22,24 +44,8 @@ def request(url, limit, mode='api', credential=None):
     path = parsed.path or '/'
     if parsed.scheme != 'https' or path.startswith('//'):
         raise ValueError('Unexpected publisher request target')
-    headers = {'User-Agent': 'opencode-sandbox-sonar-publisher'}
-    if mode == 'wheel':
-        wheel = run_path(str(Path(__file__).with_name('core_coverage.py')))['WHEEL']
-        if url != wheel or parsed.netloc != 'files.pythonhosted.org':
-            raise ValueError('Unexpected coverage wheel URL')
-        host = 'files.pythonhosted.org'
-    elif mode == 'api':
-        host = api_host(parsed.netloc)
-        headers['Accept'] = 'application/json'
-    elif mode == 'github':
-        # A read-only Actions token, given on stdin and sent only to the GitHub API origin.
-        if parsed.netloc != 'api.github.com' or not credential:
-            raise ValueError('An authenticated request needs the GitHub API origin and a token')
-        host = 'api.github.com'
-        headers['Accept'] = 'application/vnd.github+json'
-        headers['Authorization'] = f'Bearer {credential}'
-    else:
-        raise ValueError('Unexpected publisher request mode')
+    host, extra = origin(url, parsed, mode, credential)
+    headers = {'User-Agent': 'opencode-sandbox-sonar-publisher', **extra}
 
     # Connect to a fixed HTTPS origin and send only the path and query.
     target = f'{path}?{parsed.query}' if parsed.query else path

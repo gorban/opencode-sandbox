@@ -173,30 +173,42 @@ def gate_for(revision, analysis_id, expected_gate, coverable=None):
     gate = sonar('qualitygates/project_status', analysisId=analysis_id)['projectStatus']
     if gate['status'] != expected_gate:
         raise PublishError('Published gate does not match the scanner result')
-    if revision.number is not None:
-        condition = next((c for c in gate['conditions'] if c['metricKey'] == 'new_coverage'), None)
-        if coverable is not None:
-            if gate.get('ignoredConditions'):
-                raise PublishError('Sonar ignored a quality gate condition')
-            if new_lines_to_cover(revision) != coverable:
-                raise PublishError('Sonar and the consumer disagree on new lines to cover')
-            if coverable == 0 and (condition is None or 'actualValue' not in condition):
-                # Nothing new to cover: Sonar leaves the condition out, or reports it without a value.
-                if condition is not None and (condition.get('errorThreshold') != '100'
-                                              or condition.get('comparator') != 'LT'
-                                              or condition['status'] != 'OK'):
-                    raise PublishError('PR coverage condition is not the reviewed policy')
-                return gate
-        if (gate.get('ignoredConditions') or not condition or condition.get('errorThreshold') != '100'
-                or condition.get('comparator') != 'LT' or condition['status'] not in ('OK', 'ERROR')
-                or 'actualValue' not in condition):
-            raise PublishError('PR coverage condition is absent, waived or uncomputed')
-        value = Decimal(condition['actualValue'])
-        if (not value.is_finite() or not 0 <= value <= 100
-                or (value == 100) != (condition['status'] == 'OK')
-                or (expected_gate == 'OK' and value != 100)):
-            raise PublishError('Computed PR coverage does not match the native gate result')
+    if revision.number is None:
+        return gate
+    condition = next((c for c in gate['conditions'] if c['metricKey'] == 'new_coverage'), None)
+    if coverable is not None and nothing_to_cover(revision, gate, condition, coverable):
+        return gate
+    computed_coverage(gate, condition, expected_gate)
     return gate
+
+
+def reviewed_condition(condition):
+    return condition.get('errorThreshold') == '100' and condition.get('comparator') == 'LT'
+
+
+def nothing_to_cover(revision, gate, condition, coverable):
+    """True when the PR has no new coverable lines and Sonar agrees, so no value is expected."""
+    if gate.get('ignoredConditions'):
+        raise PublishError('Sonar ignored a quality gate condition')
+    if new_lines_to_cover(revision) != coverable:
+        raise PublishError('Sonar and the consumer disagree on new lines to cover')
+    if coverable or (condition is not None and 'actualValue' in condition):
+        return False
+    # Sonar leaves the condition out, or reports it without a value.
+    if condition is not None and (not reviewed_condition(condition) or condition['status'] != 'OK'):
+        raise PublishError('PR coverage condition is not the reviewed policy')
+    return True
+
+
+def computed_coverage(gate, condition, expected_gate):
+    if (gate.get('ignoredConditions') or not condition or not reviewed_condition(condition)
+            or condition['status'] not in ('OK', 'ERROR') or 'actualValue' not in condition):
+        raise PublishError('PR coverage condition is absent, waived or uncomputed')
+    value = Decimal(condition['actualValue'])
+    if (not value.is_finite() or not 0 <= value <= 100
+            or (value == 100) != (condition['status'] == 'OK')
+            or (expected_gate == 'OK' and value != 100)):
+        raise PublishError('Computed PR coverage does not match the native gate result')
 
 
 def check_context(check, revision):
