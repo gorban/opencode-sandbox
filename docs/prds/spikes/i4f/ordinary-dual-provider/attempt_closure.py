@@ -7,7 +7,7 @@ from ipaddress import IPv4Address, IPv6Address
 import json
 import re
 from types import UnionType
-from typing import get_args, get_origin
+from typing import Union, get_args, get_origin
 from uuid import UUID
 
 from fake_pair_probe import (
@@ -512,7 +512,7 @@ def _check_tuple_shape(value, shape):
 
 def _check_shape(value, shape):
     origin = get_origin(shape)
-    if origin is UnionType:
+    if origin in (UnionType, Union):
         choices = get_args(shape)
         _require(any(type(value) is item for item in choices), "shape")
         _check_shape(value, type(value))
@@ -891,8 +891,10 @@ class _Inventory:
         if socket in self._sockets:
             _require(allow_existing and self._sockets[socket] == signature, "inventory")
             return
-        cookie = socket.netns, socket.cookie
-        inode = socket.netns, socket.inode
+        # Distinct sockets may cross namespaces, but a repeated identity in
+        # this bounded capture window is not safe to reconcile.
+        cookie = socket.cookie
+        inode = socket.inode
         _require(cookie not in self._cookies and inode not in self._inodes, "inventory")
         self._cookies.add(cookie)
         self._inodes.add(inode)
@@ -1046,10 +1048,11 @@ def _inventory(batch, policy, roles, stock):
     stock_exit = batch.clocks.stock_exit
     for event in inventory.events:
         _require(previous < event.at < policy.window.last, "inventory")
-        if stock_exit is not None and event.at > stock_exit.clock.monotonic_ns:
-            # A later retirement record can document an already empty census.
+        if stock_exit is not None and event.at >= stock_exit.clock.monotonic_ns:
+            # Retirement may coincide with exit or document an empty census later.
             if event.actor == stock:
-                _require(event.action == "retire" and not final[stock], "timing")
+                _require(event.action == "retire" and (
+                    event.at == stock_exit.clock.monotonic_ns or not final[stock]), "timing")
             _require(event.origin is None or event.origin.actor != stock, "timing")
         timeline.apply(event)
         previous = event.at
@@ -1293,7 +1296,8 @@ def _control_write(write, actor, descriptor, operations, length, window):
 
 def _control_custody(timeline, pin, packet, accepted):
     sockets = (pin.owner.socket, pin.relay.socket, packet.socket, accepted.socket)
-    _unique(((socket.cookie, socket.inode) for socket in sockets), "control")
+    _unique((socket.cookie for socket in sockets), "control")
+    _unique((socket.inode for socket in sockets), "control")
     for descriptor in (pin.owner, pin.relay):
         owners = timeline.owners(descriptor.socket)
         _require(len(owners) == 1, "control")

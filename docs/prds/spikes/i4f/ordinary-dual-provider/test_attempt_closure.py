@@ -3,14 +3,14 @@
 import ast
 import builtins
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from errno import EACCES, ECONNREFUSED, EHOSTUNREACH, EINPROGRESS, EINTR
 from hashlib import sha256
 import os
 from pathlib import Path
 import socket
 import subprocess
-from typing import cast
+from typing import Union, cast
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -271,7 +271,23 @@ def replace_batch(batch: closure.ObservationBatchV1, **changes: object) -> closu
     return replace(batch, **changes)
 
 
-def replace_stream(policy, batch, stream, records):
+def alias_socket(policy: closure.MonitorPolicyV1, batch: closure.ObservationBatchV1,
+                 source: closure.SocketId, replacement: closure.SocketId
+                 ) -> tuple[closure.MonitorPolicyV1, closure.ObservationBatchV1]:
+    def rewrite(value):
+        if isinstance(value, closure.SocketId):
+            return replacement if value == source else value
+        if isinstance(value, tuple):
+            return tuple(rewrite(item) for item in value)
+        if is_dataclass(value):
+            return replace(value, **{item.name: rewrite(getattr(value, item.name)) for item in fields(value)})
+        return value
+
+    return cast(closure.MonitorPolicyV1, rewrite(policy)), cast(closure.ObservationBatchV1, rewrite(batch))
+
+
+def replace_stream(policy: closure.MonitorPolicyV1, batch: closure.ObservationBatchV1,
+                   stream: str, records) -> closure.ObservationBatchV1:
     records = sequenced(records)
     if stream == "inventory":
         coverage = cover(policy, policy.inventory, records)
@@ -427,8 +443,9 @@ class AttemptClosureTests(unittest.TestCase):
         for policy, batch in ((self.policy, self.batch), discovery(self.fixture)):
             for peer in (replace(batch.peer, bytes_seen=1), replace(batch.peer, target=replace(PEER, netns="other")),
                          replace(batch.peer, coverage=replace(batch.peer.coverage, producer=policy.attempts))):
+                changed = replace_batch(batch, peer=peer)
                 with self.subTest(mode=policy.mode, peer=peer), self.assertRaises(closure.ClosureRefused):
-                    closure.reconcile(policy, replace_batch(batch, peer=peer))
+                    closure.reconcile(policy, changed)
 
     def test_quiescent_inherited_socket_requires_expected_census(self):
         policy, batch = discovery(self.fixture)
@@ -443,6 +460,20 @@ class AttemptClosureTests(unittest.TestCase):
                 self.refuses("inventory", policy=policy, batch=replace(
                     batch, inventory=replace(batch.inventory, **inventories),
                 ))
+
+    def test_distinct_sockets_cannot_reuse_cookie_or_inode_across_namespaces(self):
+        owner = self.policy.capture.control.owner.socket
+        relay = self.policy.capture.control.relay.socket
+        second = self.batch.packets[1].socket
+        cases = (
+            (relay, replace(relay, cookie=owner.cookie)),
+            (relay, replace(relay, inode=owner.inode)),
+            (second, replace(second, cookie=owner.cookie, inode=owner.inode)),
+        )
+        for source, replacement in cases:
+            with self.subTest(source=source, replacement=replacement):
+                policy, batch = alias_socket(self.policy, self.batch, source, replacement)
+                self.refuses("inventory", policy=policy, batch=batch)
 
     def test_inventoried_initial_socket_can_be_retired_under_pinned_disposition(self):
         policy, _ = discovery(self.fixture)
@@ -593,6 +624,8 @@ class AttemptClosureTests(unittest.TestCase):
         self.assertEqual(closure.reconcile(self.policy, batch).attempts.count, 2)
         before_last_close = replace(clocks, stock_exit=StockExit(self.policy.pins.stock, stock_fixture.sample(935)))
         self.refuses("timing", batch=replace(self.batch, clocks=before_last_close))
+        at_last_close = replace(clocks, stock_exit=StockExit(self.policy.pins.stock, stock_fixture.sample(940)))
+        self.refuses("timing", batch=replace_batch(self.batch, clocks=at_last_close))
 
     def test_nonempty_stock_retirement_census_must_align_with_exit(self):
         stock = replace(self.policy.roles[0], retirement_closes=True)
@@ -601,11 +634,12 @@ class AttemptClosureTests(unittest.TestCase):
         last_close = next(item for item in events if item.actor == stock.actor and item.at == 940)
         batch = replace_stream(policy, self.batch, "inventory", tuple(item for item in events if item != last_close))
         census = replace(batch.inventory.final[0], sockets=(last_close.descriptor,))
-        batch = replace(batch, inventory=replace(batch.inventory, final=(census, *batch.inventory.final[1:])))
+        batch = replace_batch(batch, inventory=replace(batch.inventory, final=(census, *batch.inventory.final[1:])))
         self.assertEqual(closure.reconcile(policy, batch).attempts.count, 2)
 
         earlier_exit = StockExit(policy.pins.stock, stock_fixture.sample(945))
-        self.refuses("timing", policy=policy, batch=replace(batch, clocks=replace(batch.clocks, stock_exit=earlier_exit)))
+        self.refuses("timing", policy=policy,
+                     batch=replace_batch(batch, clocks=replace(batch.clocks, stock_exit=earlier_exit)))
 
     def test_write_stream_must_reconstruct_exact_frame_in_causal_order(self):
         head, body = self.batch.writes[:2]
@@ -724,7 +758,7 @@ class AttemptClosureTests(unittest.TestCase):
                        if record.site.socket == original.owner.socket else record for record in self.batch.writes)
         batch = batch_for(policy, attempts=self.batch.attempts, writes=writes, events=events,
                           packets=self.batch.packets, capture=evidence)
-        self.refuses("control", policy=policy, batch=batch)
+        self.refuses("inventory", policy=policy, batch=batch)
 
     def test_control_endpoint_must_close_after_the_pinned_window(self):
         owner = self.policy.capture.control.owner
@@ -947,6 +981,13 @@ class AttemptClosureTests(unittest.TestCase):
         self.refuses("shape", batch=replace(self.batch, attempt_coverage=replace(self.batch.attempt_coverage, count=True)))
         altered = replace(self.batch.writes[0], accepted=BytesSubclass(b"synthetic"))
         self.refuses("shape", batch=replace(self.batch, writes=(altered,)))
+
+    def test_legacy_union_shape_accepts_exact_member_types(self):
+        shape = Union[closure.SocketId, None]
+        closure._check_shape(None, shape)
+        closure._check_shape(self.policy.capture.control.owner.socket, shape)
+        with self.assertRaises(closure.ClosureRefused):
+            closure._check_shape("not-a-socket", shape)
 
     def test_exact_uuid_with_malformed_storage_is_refused(self):
         for declared in (True, -1, 1 << 128):
