@@ -172,7 +172,7 @@ class TwoTurnLifecycleTests(unittest.TestCase):
     def test_cross_route_and_fresh_same_route(self):
         for same, narrow in ((False, False), (True, False), (True, True)):
             with self.subTest(same=same, narrow=narrow):
-                self.assertIsNone(validate_two_turn(expected_fixture(same, narrow), observed_fixture(same, narrow)))
+                validate_two_turn(expected_fixture(same, narrow), observed_fixture(same, narrow))
 
     def test_equal_text_digests_preserve_independent_turn_freshness(self):
         expected = expected_fixture(same=True)
@@ -183,7 +183,11 @@ class TwoTurnLifecycleTests(unittest.TestCase):
         observed = changed(observed, "turns.1.request.literal_sha256", digest(102))
         observed = changed(observed, "turns.1.settlement.reply_sha256", digest(103))
         observed = changed(observed, "turns.1.visible.reply_sha256", digest(103))
-        self.assertIsNone(validate_two_turn(expected, observed))
+        first, second = observed.turns
+        self.assertEqual(first.submit.literal_sha256, second.submit.literal_sha256)
+        self.assertEqual(first.visible.reply_sha256, second.visible.reply_sha256)
+        self.assertNotEqual(first.generation_id, second.generation_id)
+        validate_two_turn(expected, observed)
 
     def test_closed_schema_and_bounds(self):
         self.assertMutationsRefused((

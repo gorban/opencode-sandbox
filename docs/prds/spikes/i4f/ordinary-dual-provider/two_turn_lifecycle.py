@@ -4,7 +4,7 @@ from dataclasses import dataclass, fields
 from itertools import pairwise
 import re
 from types import UnionType
-from typing import Annotated, Any, Literal, get_args, get_origin
+from typing import Annotated, Any, Literal, cast, get_args, get_origin
 
 
 MAX_EVENT = (1 << 63) - 1
@@ -314,9 +314,11 @@ def _valid_bounded(value: object, base: object, bounds: list) -> bool:
         minimum, maximum = bounds
         return type(value) is int and minimum <= value <= maximum
     # The only other bounded declarations are homogeneous inventory tuples.
+    if type(value) is not tuple:
+        return False
+    items = cast(tuple[object, ...], value)
     item_type, _ = get_args(base)
-    return (type(value) is tuple and len(value) <= bounds[0]
-            and all(_valid_annotation(item, item_type) for item in value))
+    return len(items) <= bounds[0] and all(_valid_annotation(item, item_type) for item in items)
 
 
 def _distinct(*values: str) -> bool:
