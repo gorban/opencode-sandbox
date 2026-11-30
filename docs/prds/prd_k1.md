@@ -51,18 +51,18 @@ data and runs the scanner.
 
 - Pros: every PR is covered automatically, including fork, Dependabot and Renovate PRs, with no
   maintainer step. No job that runs PR code ever sees the token. Reuses the reviewed publisher's
-  validation and pinned scanner image. `main` gets a branch analysis on every merge, so new code
-  compares with a fresh baseline.
+  validation and pinned scanner image. `main` gets a branch analysis on every merge, and a PR
+  analysis publishes only against Sonar's analysis of the exact current `main`.
 - Cons: the most moving parts. `workflow_run` runs with secrets from the default branch, so its
   inputs (artifact, run metadata, PR number) need strict validation. The consumer file only runs
   from `main`, so it cannot be exercised on the PR that adds it (see the cutover below). A fork PR
   can still influence its own coverage numbers through its tests. Coverage stays a quality
   signal, not a security control, and reviewers still read test changes. The token is stored in
   GitHub.
-- Estimate: about 3 to 4 days. That covers the Gate 1 walkthrough and reviews (0.5 day), the
-  producer and consumer reusing the publisher modules plus contract tests in `tests/test_ci.py`
-  (1.5 to 2 days), and an attended cutover with qualification across every PR source (0.5 to
-  1 day).
+- Estimate: about 3.5 to 4.5 days. That covers the Gate 1 walkthrough and reviews (0.5 day), the
+  producer and consumer reusing the publisher modules, the base freshness check, and contract
+  tests in `tests/test_ci.py` (2 to 2.5 days), and an attended cutover with qualification across
+  every PR source (0.5 to 1 day).
 
 **K1-B · Maintainer-run publisher only**
 
@@ -146,10 +146,39 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   scanner at run time, and that download needs its own checksum check. Either way, Renovate keeps
   the pin current and nothing runs from a tag.
 - [ ] **Ordering and concurrency.** One concurrency group per PR and one for `main`, without
-  cancelling runs already in progress. A queued older `main` analysis may be replaced by a newer
-  one.
-  Pass the analyzed SHA explicitly (`sonar.scm.revision`) and PR keys explicitly
-  (`sonar.pullrequest.key`, `.branch` and `.base`).
+  cancelling runs already in progress. Pass the analyzed SHA explicitly (`sonar.scm.revision`)
+  and PR keys explicitly (`sonar.pullrequest.key`, `.branch` and `.base`).
+- [ ] **Exact-base freshness, failing closed.** Carry the publisher's baseline check
+  (`verify_baseline` in `tools/ci/sonar_publish.py`) into the consumer. The separate concurrency
+  groups do not order a PR analysis after the `main` analysis it compares with.
+  - A `main` run publishes only if its pushed SHA is still GitHub's `main` tip when it starts and
+    again just before the scanner runs. Otherwise it skips, because a newer run publishes. A
+    failed `main` run blocks PR qualification until it is re-run.
+  - A PR run binds to one exact `main` SHA: GitHub's tip when the run starts. The analyzed
+    checkout fetches `main` at that SHA, so Sonar's new-code diff uses it. Before publishing, the
+    run requires that Sonar's latest computed `main` analysis is for that SHA and contains every
+    measured file. If the `main` analysis is queued, running or failed, the run rechecks for a
+    bounded time (for example 10 minutes). It then fails with a message naming the missing
+    baseline. No PR analysis is published, so the required check stays missing and the PR stays
+    blocked until a re-run.
+  - Just before publishing, the run checks again that the PR head and the bound `main` SHA are
+    still current. If either has moved, it skips, and the run for the newer revision publishes.
+  - `(decision needed)` **An old green check after `main` moves.** "Require branches to be up to
+    date" is off, so a PR's green Sonar check stays green after `main` advances.
+    (a) After each successful `main` analysis, a separate job with only `actions: write` re-runs
+    the latest producer run for the current head of each open PR, up to a fixed limit. Each PR is
+    then analyzed again against the new baseline. Producer runs hold no secrets, so re-running
+    them is safe. Recommended. About 0.5 day. It narrows the stale window to one re-analysis but
+    does not close it.
+    (b) The owner turns on "Require branches to be up to date". This closes the window, but every
+    merge makes each other open PR update before it can merge.
+    (c) Rely on the trusted companion verifier in
+    [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud), checking at merge time that the PR
+    analysis's base is current `main`. This closes the window without (b)'s cost, but the
+    verifier is not designed yet.
+  - Gate 1 tests cover: overlapping `main` runs that finish out of order; a failed `main` run; a
+    PR run that starts before its `main` analysis exists; the PR head or `main` moving during an
+    analysis; and an old green PR check after `main` advances.
 - [ ] **Qualify the bot paths.** Confirm on a real Dependabot PR that the `workflow_run` consumer
   gets the Environment secret. GitHub restricts secrets on runs that Dependabot starts. If the
   consumer is restricted, the fallback is the maintainer publisher for those PRs, or a maintainer
@@ -158,6 +187,10 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
 - [ ] **Dormant merge, attended cutover.** The consumer can only run from `main`, and Sonar rejects
   a scanner run while automatic analysis is on. So merge the consumer behind an owner-set
   repository variable (for example `SONAR_CI_ANALYSIS`), which keeps it a no-op until switched on.
+  Prerequisite: the consumer itself has passed external and human review. If K1-A is chosen,
+  this replaces the publisher prerequisite in
+  [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). The publisher does not need to qualify
+  before this cutover.
   Then, in a quiet window: turn off automatic analysis, set the variable, analyze `main`, push or
   re-run one PR of each kind (same-repository, fork, Dependabot, Renovate, documentation-only), and
   record the Sonar task, App 12526 check, analyzed SHA and imported counters for each. To roll back,
@@ -167,9 +200,11 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
 - [ ] Keep the publisher as the documented break-glass path, or retire it after a stable period
-  `(decision needed)`. Update `docs/ci-baselines.md`, `docs/sonarqube.md` and
-  `docs/sonar-publisher.md` in the implementing PR, along with the "free of GitHub Actions
-  secrets" wording in [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud) if K1-A is chosen.
+  `(decision needed)`. If it is kept, it stays unused until it passes its own qualification in
+  [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). Update `docs/ci-baselines.md`,
+  `docs/sonarqube.md` and `docs/sonar-publisher.md` in the implementing PR. If K1-A is chosen,
+  also update the "free of GitHub Actions secrets" wording in
+  [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud).
 
 ## 2 · What the report measures
 
@@ -220,8 +255,7 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
 GitHub rulesets offer "Restrict code coverage" and "Require code quality results". Both evaluate
 GitHub's own coverage and Code Quality results, not Sonar's.
 
-- [ ] `(decision needed)` Turn either rule on. **Recommended: leave both off for now** (the owner's
-  current choice).
+- [ ] `(decision needed)` Turn either rule on. **Recommended: leave both off for now.**
   - Pros of turning them on: a coverage or quality gate held by GitHub, independent of the Sonar
     App and its token.
   - Cons: this repository feeds neither feature, so turning a rule on blocks every PR until it does.
@@ -244,8 +278,9 @@ Change this list together with the matching item in
 3. A feature PR from current `main`: the producer keeps the report, the consumer is added in its
    dormant state, scanner settings are added, and contract tests are added.
 4. External and human review, then merge.
-5. The attended cutover and its qualification (section 1). The ruleset contexts are updated if
-   needed.
+5. The attended cutover and its qualification (section 1), including the exact-base freshness
+   cases. The ruleset contexts are updated if needed. For K1-A, publisher qualification is not a
+   prerequisite.
 6. A separate PR adds `tools/dashboard/` to the measured scope.
 
 Human review of this plan is part of [prd_k](prd_k.md)'s Human review checkbox.
