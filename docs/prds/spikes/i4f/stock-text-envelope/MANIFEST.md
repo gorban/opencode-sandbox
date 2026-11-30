@@ -22,11 +22,13 @@ control, VM operation, or provider interaction.
   strict raw timestamp order and A/C pairs. The private link check separates
   snapshot structure from ordering to preserve that wrapper’s behavior
   and allow the LOSS wrapper to classify boundary contact. The packet
-  test file is identical.
+  test file was identical in the initial published candidate. The later
+  Sonar cleanup changes only test syntax and exception setup, as recorded below.
 - Clock source SHA256SUMS
   `4e7d545b082de75cf59a69053b24f100df2d5491f7f43733ca63fb5f5a214da2`.
   All entries in the original verified. clock_readback.py,
-  held_musl_records.py and test_clock_readback.py are identical.
+  held_musl_records.py and the original test_clock_readback.py were identical.
+  The later Sonar cleanup changes only test syntax, as recorded below.
   The loss verifier calls the original reconcile once per timestamp against
   the same pinned witnesses because the multi-event API requires strictly
   disjoint converted intervals. It checks preserved capture order and the
@@ -64,8 +66,8 @@ From the repository root, run:
 cd docs/prds/spikes/i4f/stock-text-envelope &&
 python3 -B -m unittest -q test_packet_readback test_clock_readback test_loss_evidence
 ```
-The frozen candidate passed 45 tests, 14 unchanged packet-reader tests,
-12 unchanged clock-reader tests and 19 LOSS evidence tests.
+The frozen candidate passed 45 tests, 14 packet-reader tests,
+12 clock-reader tests and 19 LOSS evidence tests.
 The new tests assert exact refusal codes and include valid 1x and 2x
 calibration, a 7,064-byte pcap, EOF and digest checks, temporal and role
 binding, augmented freshness and retirement checks, tolerated pair
@@ -101,3 +103,34 @@ INCONCLUSIVE. This reviewed synthetic package is integrated here as a public
 source-only spike. Physical record provenance, exact executable custody, guest
 execution, and sealed stock qualification remain open and are not implied by
 these offline checks.
+
+## Hosted quality follow-up
+
+The initial published PR passed all 46 synthetic tests but SonarCloud reported
+50 test-only maintainability issues. A mechanical cleanup replaces redundant
+collection constructors with literals, moves fixture construction outside
+exception assertions, and uses an assertion context for the sanitized error.
+That cleanup changed no verifier code, test cases, or expected results. All
+46 then-existing tests passed. The subsequent classification fix adds two
+regressions, for 48 passing tests.
+
+The initially published and mechanically cleaned SHA-256 values, respectively, are:
+
+- test_packet_readback.py: `593b9a13452ecc4c2925b705ccbf039cd61cfd857dbef960a7d4da2b2feea50c` → `a55fb940ec275a0ef9561ab76279d427c84e07a4580347dcf3d58931fe5bbffd`.
+- test_clock_readback.py: `af5d1529aa31eca511c39379f705402b1103fc8f2f4c0cc1f96ee8779f445b0f` → `786d89768b6307633a2ca67d0c6442724b315534d1f30e7bdad234bce162f2ca`.
+- test_loss_evidence.py: `289595d9744242295fc9b4bef323a5627796696bda3de7d7c67c23ca0a543695` → `5080b1db3de392cccce9f33f96eef4136a3fbf315aee27dce28dd691f632ba7d`.
+
+## Security review classification follow-up
+
+The reciprocal review found two cases where malformed supplied evidence could
+be classified as uncertainty. The two new regression methods produced five
+failed assertions before the fix and pass afterward. Pin validation now rejects
+an all-zero boot token and malformed clock pins before missing capture evidence
+can mask them. Clock witness validation classifies a physically reversed
+monotonic or boottime interval, a reversed watcher interval, and a zero lower
+bound on outside elapsed time as INVALID_EVIDENCE. Missing or overlapping
+coverage still remains INCONCLUSIVE. This changes no physical qualification
+claim. The current loss_evidence.py SHA-256 is
+`6a58db77e01800d6f4920951988d89110d04ca1a63155178e875a024b665b916`;
+the current test_loss_evidence.py SHA-256 is
+`f3762384167ed503588f90a3b9d0403c38926f461b06446e0505cd6ca79d145e`.

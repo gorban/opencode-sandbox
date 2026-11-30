@@ -43,10 +43,10 @@ class ClockReadbackTest(unittest.TestCase):
         )
         self.kernel = Timestamp(self.scope, "bpf-ktime-get-ns", self.mono + 1_000_000)
         self.packet = Timestamp(self.scope, "packet-software-realtime", self.origin + self.mono + 2_000_000)
-        self.default = dict(
-            pins=self.pins, before=self.before, after=self.after, cancel=self.cancel,
-            outside=self.outside, ordered=(self.kernel, self.packet),
-        )
+        self.default = {
+            "pins": self.pins, "before": self.before, "after": self.after, "cancel": self.cancel,
+            "outside": self.outside, "ordered": (self.kernel, self.packet),
+        }
 
     def reconcile(self, **changes):
         return reconcile(**(self.default | changes))

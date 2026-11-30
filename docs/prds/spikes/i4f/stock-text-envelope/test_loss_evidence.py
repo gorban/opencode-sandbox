@@ -117,10 +117,10 @@ class LossEvidenceTests(unittest.TestCase):
         return _stats(64 * multiplier).replace(b"4 packets captured", b"64 packets captured")
 
     def verify(self, **changes):
-        defaults = dict(
-            pins=self.pins, capture=self.capture, clocks=self.clocks, actors=self.actors,
-            destination=self.destination,
-        )
+        defaults = {
+            "pins": self.pins, "capture": self.capture, "clocks": self.clocks, "actors": self.actors,
+            "destination": self.destination,
+        }
         return loss.verify(**(defaults | changes))
 
     def refuse(self, code, **changes):
@@ -133,7 +133,7 @@ class LossEvidenceTests(unittest.TestCase):
     def pinned_artifact(self, field, raw):
         digest_field = {"pcap": "pcap_sha256", "tcpdump_stats": "stats_sha256"}[field]
         capture_pins = replace(self.pins.capture, **{digest_field: sha256(raw).hexdigest()})
-        return dict(pins=replace(self.pins, capture=capture_pins), capture=replace(self.capture, **{field: raw}))
+        return {"pins": replace(self.pins, capture=capture_pins), "capture": replace(self.capture, **{field: raw})}
 
     def test_positive_receipt_is_bounded(self):
         receipt = self.verify()
@@ -274,6 +274,35 @@ class LossEvidenceTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.refuse(_INVALID, clocks=replace(self.clocks, **changes))
 
+    def test_malformed_clock_pins_precede_missing_capture(self):
+        self.assertFalse(loss._scope(replace(_SCOPE, boot="00000000-0000-0000-0000-000000000000")))
+        malformed = (
+            replace(self.pins.clocks, max_span_ns=0),
+            replace(self.pins.clocks, packet_error_ns=-1),
+            replace(self.pins.clocks, fast_mono_error_ns=1_000_000),
+            replace(self.pins.clocks, scope=replace(self.pins.clocks.scope, initial_time_ns=None)),
+        )
+        unavailable = replace(self.capture, continuous=False)
+        for clock_pins in malformed:
+            with self.subTest(clock_pins=clock_pins):
+                self.refuse(_INVALID, pins=replace(self.pins, clocks=clock_pins), capture=unavailable)
+
+    def test_physically_reversed_clock_witnesses_are_invalid(self):
+        reversed_after = replace(self.clocks.after, monotonic=_point(500))
+        reversed_monotonic = replace(
+            self.clocks, after=reversed_after,
+            outside=replace(self.clocks.outside, guest_after=reversed_after.monotonic),
+        )
+        malformed = (
+            reversed_monotonic,
+            replace(self.clocks, after=replace(self.clocks.after, boottime=_point(1000))),
+            replace(self.clocks, cancel=replace(self.clocks.cancel, checked=_point(900))),
+            replace(self.clocks, outside=replace(self.clocks.outside, elapsed=_point(0))),
+        )
+        for evidence in malformed:
+            with self.subTest(evidence=evidence):
+                self.refuse(_INVALID, clocks=evidence)
+
     def test_binds_retirement_and_fresh_observation(self):
         first, second = self.actors[:2]
         for changes, code in (
@@ -361,7 +390,7 @@ class LossEvidenceTests(unittest.TestCase):
         self.refuse(_UNCERTAIN, actors=self.actors[:-1])
         self.refuse(_UNCERTAIN, actors=(None, *self.actors[1:]))
         self.refuse(_INVALID, actors=(*self.actors, self.actors[-1]))
-        self.refuse(_INVALID, actors=list(self.actors))
+        self.refuse(_INVALID, actors=[*self.actors])
 
     def test_closed_r6_refusal_without_records(self):
         self.refuse(_UNCERTAIN, destination=None)

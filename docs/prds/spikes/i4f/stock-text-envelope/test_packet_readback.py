@@ -72,7 +72,9 @@ class ReadbackTests(unittest.TestCase):
     def read(self, *, pcap=None, stats=None, pin_bytes=True, **overrides):
         pcap = _pcap() if pcap is None else pcap
         stats = _stats() if stats is None else stats
-        arguments = dict(pins=self.pins, calibration=self.calibration, before=self.before, after=self.after)
+        arguments = {
+            "pins": self.pins, "calibration": self.calibration, "before": self.before, "after": self.after,
+        }
         arguments.update(overrides)
         if pin_bytes:
             arguments["pins"] = replace(
@@ -97,8 +99,9 @@ class ReadbackTests(unittest.TestCase):
     def test_big_endian_and_single_receive_count_require_separate_calibration(self):
         self.assertEqual(len(self.read(pcap=_pcap(endian=">"), stats=_stats(4),
                                       calibration=replace(self.calibration, received_by_filter=2))), 4)
+        single_receive = _stats(4)
         with self.assertRaisesRegex(readback.Inconclusive, "tcpdump"):
-            self.read(stats=_stats(4))
+            self.read(stats=single_receive)
 
     def test_real_loopback_source_port_may_equal_another_role_destination(self):
         frames = _frames()
@@ -106,7 +109,7 @@ class ReadbackTests(unittest.TestCase):
         self.assertEqual(self.read(pcap=_pcap(frames))[0].sport, 46002)
 
     def test_artifact_pins_reject_substitution(self):
-        for changes in (dict(pcap=_pcap(endian=">")), dict(stats=_stats() + b"0 packets dropped by interface\n")):
+        for changes in ({"pcap": _pcap(endian=">")}, {"stats": _stats() + b"0 packets dropped by interface\n"}):
             with self.subTest(changes=tuple(changes)), self.assertRaisesRegex(readback.Inconclusive, "pinned"):
                 self.read(pin_bytes=False, **changes)
 
@@ -126,14 +129,15 @@ class ReadbackTests(unittest.TestCase):
 
     def test_malformed_link_ipv4_or_tcp(self):
         changes = [
-            dict(mac=b"\x01" + bytes(11)), dict(ether=b"\x86\xdd"), dict(fragment=0x2000),
-            dict(version_ihl=0x46), dict(protocol=17), dict(options=b"\x02\x00\x00\x00"),
-            dict(options=b"\x00\x00\x01\x00"), dict(options=b"\x01\x01\x02\xff"),
-            dict(options=b"\x02\x03\x00\x00"), dict(options=b"\x05\x04\x00\x00"),
+            {"mac": b"\x01" + bytes(11)}, {"ether": b"\x86\xdd"}, {"fragment": 0x2000},
+            {"version_ihl": 0x46}, {"protocol": 17}, {"options": b"\x02\x00\x00\x00"},
+            {"options": b"\x00\x00\x01\x00"}, {"options": b"\x01\x01\x02\xff"},
+            {"options": b"\x02\x03\x00\x00"}, {"options": b"\x05\x04\x00\x00"},
         ]
         for fields in changes:
+            malformed = _pcap([_frame(49901, 46001, 0xFFFFFFFF, 0, 2, **fields), *_frames()[1:]])
             with self.subTest(fields=tuple(fields)), self.assertRaises(readback.Inconclusive):
-                self.read(pcap=_pcap([_frame(49901, 46001, 0xFFFFFFFF, 0, 2, **fields), *_frames()[1:]]))
+                self.read(pcap=malformed)
 
     def test_wrong_tuple_and_tcp_control_fields(self):
         replacements = (
@@ -153,22 +157,26 @@ class ReadbackTests(unittest.TestCase):
         for index, (slot, frame) in enumerate(replacements):
             frames = _frames()
             frames[slot] = frame
+            malformed = _pcap(frames)
             with self.subTest(index=index), self.assertRaisesRegex(readback.Inconclusive, "SYN or reset"):
-                self.read(pcap=_pcap(frames))
+                self.read(pcap=malformed)
 
     def test_wrong_frame_or_timestamp_order(self):
-        for frames in (list(reversed(_frames())), _frames()[2:] + _frames()[:2]):
+        for frames in ([*reversed(_frames())], _frames()[2:] + _frames()[:2]):
+            malformed = _pcap(frames)
             with self.assertRaises(readback.Inconclusive):
-                self.read(pcap=_pcap(frames))
+                self.read(pcap=malformed)
         for deltas in ((1, 1, 3, 4), (1, 3, 2, 4)):
+            malformed = _pcap(stamps=tuple(_WALL_NS + offset for offset in deltas))
             with self.assertRaisesRegex(readback.Inconclusive, "timestamp order"):
-                self.read(pcap=_pcap(stamps=tuple(_WALL_NS + offset for offset in deltas)))
+                self.read(pcap=malformed)
 
     def test_exact_stats_and_no_interface_default(self):
         zero_footer = b"0 packets dropped by interface\n"
         self.assertEqual(len(self.read(stats=_stats() + zero_footer)), 4)
+        stats_with_footer = _stats() + zero_footer
         with self.assertRaisesRegex(readback.Inconclusive, "loopback drop"):
-            self.read(stats=_stats() + zero_footer, after=None)
+            self.read(stats=stats_with_footer, after=None)
         changes = (
             b"", _stats() + b"extra\n", _stats() + b"\xff\n", _stats() + zero_footer * 2,
             _stats() + zero_footer.replace(b"0", b"1"), _stats()[:-1],
@@ -191,66 +199,71 @@ class ReadbackTests(unittest.TestCase):
             ("independently_observed_frames", 1), ("received_by_filter", 3),
             ("received_by_filter", 2**64 + 4), ("dropped_by_kernel", 1),
         ):
+            calibration = replace(self.calibration, **{field: value})
             with self.subTest(field=field), self.assertRaises(readback.Inconclusive):
-                self.read(calibration=replace(self.calibration, **{field: value}))
+                self.read(calibration=calibration)
         for field, value in (
             ("boot_id", "3dd35326-80f1-4fe2-b4cc-89bc6be93898"),
             ("interface", replace(self.interface, ifindex=2)), ("tcpdump_sha256", "d" * 64),
             ("libpcap_sha256", "d" * 64), ("filter_sha256", "d" * 64), ("drop_user", "other"),
         ):
+            placement = replace(self.placement, **{field: value})
+            calibration = replace(self.calibration, placement=placement)
             with self.subTest(field=field), self.assertRaisesRegex(readback.Inconclusive, "calibration"):
-                self.read(calibration=replace(self.calibration, placement=replace(self.placement, **{field: value})))
+                self.read(calibration=calibration)
 
     def test_link_stats_are_typed_explicit_zero_and_custody_bound(self):
         changes = (
-            dict(boot_id="3dd35326-80f1-4fe2-b4cc-89bc6be93898"), dict(attachment="other"),
-            dict(interface=replace(self.interface, netns_device=5)),
-            dict(interface=replace(self.interface, netns_inode=4026533061)),
-            dict(interface=replace(self.interface, ifindex=2)),
-            dict(interface=replace(self.interface, name="eth0")),
-            dict(interface=replace(self.interface, arphrd_type=1)),
-            dict(rx_dropped=None), dict(tx_dropped=False), dict(rx_dropped=-1),
-            dict(tx_dropped=2**64), dict(rx_dropped=1), dict(tx_dropped=1),
+            {"boot_id": "3dd35326-80f1-4fe2-b4cc-89bc6be93898"}, {"attachment": "other"},
+            {"interface": replace(self.interface, netns_device=5)},
+            {"interface": replace(self.interface, netns_inode=4026533061)},
+            {"interface": replace(self.interface, ifindex=2)},
+            {"interface": replace(self.interface, name="eth0")},
+            {"interface": replace(self.interface, arphrd_type=1)},
+            {"rx_dropped": None}, {"tx_dropped": False}, {"rx_dropped": -1},
+            {"tx_dropped": 2**64}, {"rx_dropped": 1}, {"tx_dropped": 1},
         )
         for value in (None, {"rx_dropped": 0, "tx_dropped": 0}):
             with self.assertRaises(readback.Inconclusive):
                 self.read(before=value)
         for change in changes:
             for label, sample in (("before", self.before), ("after", self.after)):
+                changed_sample = replace(sample, **change)
                 with self.subTest(change=change, label=label), self.assertRaises(readback.Inconclusive):
-                    self.read(**{label: replace(sample, **change)})
+                    self.read(**{label: changed_sample})
+        changed_before = replace(self.before, rx_dropped=1)
+        changed_after = replace(self.after, rx_dropped=1)
         with self.assertRaises(readback.Inconclusive):
-            self.read(before=replace(self.before, rx_dropped=1), after=replace(self.after, rx_dropped=1))
+            self.read(before=changed_before, after=changed_after)
 
     def test_link_snapshot_order_capture_bounds_and_distinctness(self):
         for change in (
-            dict(before=self.after, after=self.before), dict(after=self.before),
-            dict(before=replace(self.before, sample_monotonic_ns=2000)),
-            dict(after=replace(self.after, sample_monotonic_ns=3000)),
-            dict(after=replace(self.after, sample_monotonic_ns=30_000_001_901)),
+            {"before": self.after, "after": self.before}, {"after": self.before},
+            {"before": replace(self.before, sample_monotonic_ns=2000)},
+            {"after": replace(self.after, sample_monotonic_ns=3000)},
+            {"after": replace(self.after, sample_monotonic_ns=30_000_001_901)},
         ):
             with self.subTest(change=tuple(change)), self.assertRaisesRegex(readback.Inconclusive, "Link snapshots"):
                 self.read(**change)
 
     def test_invalid_pin_schema(self):
         for fields in (
-            dict(attachment=""), dict(attachment="secret\n"), dict(armed_monotonic_ns=False),
-            dict(quiesced_monotonic_ns=2000), dict(quiesced_monotonic_ns=30_000_002_001),
-            dict(pcap_sha256="A" * 64), dict(stats_sha256="a" * 63),
-            dict(placement=replace(self.placement, boot_id="not-a-boot")),
+            {"attachment": ""}, {"attachment": "secret\n"}, {"armed_monotonic_ns": False},
+            {"quiesced_monotonic_ns": 2000}, {"quiesced_monotonic_ns": 30_000_002_001},
+            {"pcap_sha256": "A" * 64}, {"stats_sha256": "a" * 63},
+            {"placement": replace(self.placement, boot_id="not-a-boot")},
         ):
+            pins = replace(self.pins, **fields)
             with self.subTest(fields=tuple(fields)), self.assertRaisesRegex(readback.Inconclusive, "capture pins"):
-                self.read(pin_bytes=False, pins=replace(self.pins, **fields))
+                self.read(pin_bytes=False, pins=pins)
 
     def test_no_print_or_raw_data_in_rejection(self):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-            try:
-                self.read(stats=_stats() + b"SECRET injected\n")
-            except readback.Inconclusive as exc:
-                self.assertNotIn("SECRET", str(exc))
-            else:
-                self.fail("expected a rejection")
+            bad_stats = _stats() + b"SECRET injected\n"
+            with self.assertRaises(readback.Inconclusive) as caught:
+                self.read(stats=bad_stats)
+            self.assertNotIn("SECRET", str(caught.exception))
             self.read()
         self.assertEqual(stream.getvalue(), "")
 

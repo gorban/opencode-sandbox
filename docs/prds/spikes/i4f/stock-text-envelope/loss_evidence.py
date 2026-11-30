@@ -160,6 +160,7 @@ def _scope(value: object) -> bool:
     return (
         type(value) is Scope and clock._token(value.case)
         and packet._matches(packet._BOOT_ID, value.boot)
+        and clock._token(value.boot.replace("-", ""))
         and clock._token(value.generation)
         and len({value.case, value.boot.replace("-", ""), value.generation}) == 3
     )
@@ -209,6 +210,11 @@ def _check_pins(pins: Pins) -> tuple[Custody, ...]:
         and type(pins.clocks) is clock.ClockPins and type(pins.clocks.scope) is clock.ClockScope
         and clock._label(pins.clocks.scope.boot, pins.scope.boot.replace("-", ""))
         and clock._label(pins.clocks.scope.generation, pins.scope.generation)
+        and clock._backing(pins.clocks.scope.initial_time_ns)
+        and clock._uint(pins.clocks.max_span_ns) and pins.clocks.max_span_ns > 0
+        and clock._uint(pins.clocks.packet_error_ns)
+        and clock._uint(pins.clocks.fast_mono_error_ns)
+        and max(pins.clocks.packet_error_ns, pins.clocks.fast_mono_error_ns) <= clock._MAX_ERROR_NS // 2
     )
     return roles
 
@@ -359,6 +365,10 @@ def _clock_witness_shape(evidence: ClockEvidence) -> bool:
         and clock._interval(outside.guest_after)
         and outside.guest_after == evidence.after.monotonic
         and clock._interval(outside.elapsed)
+        and not evidence.after.monotonic.before(evidence.before.monotonic)
+        and not evidence.after.boottime.before(evidence.before.boottime)
+        and not cancel.checked.before(cancel.armed)
+        and outside.elapsed.lo_ns > 0
         and type(outside.pause_detected) is bool
     )
 

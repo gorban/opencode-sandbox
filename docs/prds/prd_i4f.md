@@ -3,6 +3,10 @@
 Parent: [I4](prd_i4.md) · related: [I3a worker credential isolation](prd_i3a.md),
 [I4d provider settings](prd_i4d.md), [M1 provider-side tools and fallback](prd_m1.md)
 
+Acceptance children: [I4fc multi-profile inference and tools](prd_i4fc.md)
+is the primary user outcome, with [I4fa ordinary launch](prd_i4fa.md) and
+[I4fb physical proxy evidence](prd_i4fb.md) as its qualification lanes.
+
 The first outcome is a maintainer selecting a model from a connected subscription and getting a
 real text response, first in the orchestrator and then in a managed OpenCode sandbox. Keep the
 provider login on the workstation. Apply the same boundary when OpenCode has full file and shell
