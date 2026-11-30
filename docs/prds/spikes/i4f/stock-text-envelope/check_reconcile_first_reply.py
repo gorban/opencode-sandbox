@@ -20,6 +20,7 @@ REQUEST_BODY = b"{}"
 RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
 SCOPE_ERROR = "does not match pinned flow scope"
 INGRESS_ERROR = "bytes exceed the framed stream"
+LATE_INGRESS_ERROR = "complete ingress did not precede FirstReply"
 ACK_ERROR = "ACK exceeds observed sequence coverage"
 
 
@@ -113,13 +114,13 @@ class FirstReplyTests(unittest.TestCase):
         packets = wire(430, request=request)
         late = packet(421, offset=len(request) - 1, payload=request[-1:])
         self.change(packets=(replace(packets[0], payload=request[:-1]), late, *packets[1:]))
-        self.refuse("complete ingress did not precede FirstReply")
+        self.refuse(LATE_INGRESS_ERROR)
 
     def test_ingress_monotonic_equality_refused_with_earlier_realtime(self):
         packets = wire(430)
         at = replace(packets[0].at, monotonic_ns=self.phase.flows[0].first_reply.at.monotonic_ns)
         self.change(packets=(replace(packets[0], at=at), *packets[1:]))
-        self.refuse("complete ingress did not precede FirstReply")
+        self.refuse(LATE_INGRESS_ERROR)
 
     def test_earlier_ingress_byte_overlap_cannot_be_hidden_by_later_narrow_sample(self):
         request = REQUEST_HEAD + REQUEST_BODY
@@ -129,7 +130,7 @@ class FirstReplyTests(unittest.TestCase):
         first = replace(packets[0], at=broad, payload=request[:-1])
         last = replace(packets[0], at=narrow, offset=len(request) - 1, payload=request[-1:])
         self.change(packets=(first, last, *packets[1:]))
-        self.refuse("complete ingress did not precede FirstReply")
+        self.refuse(LATE_INGRESS_ERROR)
 
     def reorder_server_fin(self, at):
         packets = wire(430)
@@ -188,7 +189,7 @@ class FirstReplyTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 scope = replace(self.expected.scope, **fields)
                 pins = tuple(replace(pin, key=replace(pin.key, scope=scope)) for pin in self.expected.flows)
-                expected = replace(self.expected, scope=scope, flows=pins)
+                expected = Expected(scope=scope, deadline=self.expected.deadline, flows=pins)
                 records = tuple(
                     replace(record, packet_key=pin.key, proof=replace(record.proof, key=pin.key),
                             first_reply=replace(record.first_reply, key=pin.key),
@@ -211,7 +212,8 @@ class FirstReplyTests(unittest.TestCase):
         for pin in (replace(left, proof_event_ids=(left.proof_event_ids[0],) * 3),
                     replace(left, proof_event_ids=right.proof_event_ids)):
             with self.subTest(pin=pin):
-                expected = replace(self.expected, flows=(pin, right))
+                expected = Expected(scope=self.expected.scope, deadline=self.expected.deadline,
+                                    flows=(pin, right))
                 with self.assertRaisesRegex(ProtocolError, "invalid or reused pinned proof event"):
                     reconcile_first_reply(expected, self.phase, self.records)
 

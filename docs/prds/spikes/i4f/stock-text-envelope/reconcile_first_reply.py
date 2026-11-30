@@ -19,11 +19,11 @@ MAX_PACKET_BYTES = 2 * 1024 * 1024
 END_HEAD = b"\r\n\r\n"
 REQUEST_LINE = re.compile(rb"[A-Z]{1,12} [\x21-\x7e]+ HTTP/1\.[01]")
 HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-CONTENT_LENGTH = re.compile(rb"0|[1-9][0-9]{0,4}")
+CONTENT_LENGTH = re.compile(rb"0|[1-9]\d{0,4}")
 UNSUPPORTED_REQUEST_HEADERS = frozenset({b"transfer-encoding", b"expect", b"trailer", b"upgrade"})
 REPLY_HEAD = re.compile(
     rb"HTTP/1\.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-    rb"Content-Length: (0|[1-9][0-9]{0,4})\r\nConnection: close\r\n\r\n"
+    rb"Content-Length: (0|[1-9]\d{0,4})\r\nConnection: close\r\n\r\n"
 )
 
 
