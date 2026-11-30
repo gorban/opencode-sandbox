@@ -231,6 +231,28 @@ class FakePairControllerTests(unittest.TestCase):
             case.hold_discovery(self.held(plan, "discovery"))
             self.quarantined(case, "display_refused", self.display, plan, case, frames=frames, inputs=inputs)
 
+    def bad_owner_input(self, plan, case, status):
+        endpoint, tick, command, epoch, literal = self.endpoint, 20, b"DISPLAY_ACK", EPOCH, b""
+        if status == "queued":
+            command = b"ENTER"
+        elif status == "old_epoch":
+            epoch = b"b" * 32
+        elif status == "wrong_endpoint":
+            endpoint = object()
+        elif status == "stale_time":
+            tick = 10
+        elif status == "deadline":
+            tick = 30_000_000_010
+        elif status == "long_frame":
+            literal = b"s" * 1024
+        else:
+            self.frame(plan, case, 20, b"DISPLAY_ACK")
+            tick = 30
+            if status != "repeated":
+                command = b"INPUT"
+                literal = b"s" * 513 if status == "long_literal" else b"\xff"
+        return endpoint, tick, fixture._owner_input(command, literal, epoch=epoch)
+
     def test_stale_queued_repeated_and_wrong_endpoint_input_irreversibly_close_the_gate(self):
         for status in ("queued", "old_epoch", "wrong_endpoint", "stale_time", "repeated", "deadline", "long_frame",
                        "long_literal", "invalid_utf8"):
@@ -239,27 +261,8 @@ class FakePairControllerTests(unittest.TestCase):
                 case.hold_discovery(self.held(plan, "discovery"))
                 self.display(plan, case)
                 owner = case._owner
-                endpoint, tick, command, epoch, literal = self.endpoint, 20, b"DISPLAY_ACK", EPOCH, b""
-                if status == "queued":
-                    command = b"ENTER"
-                elif status == "old_epoch":
-                    epoch = b"b" * 32
-                elif status == "wrong_endpoint":
-                    endpoint = object()
-                elif status == "stale_time":
-                    tick = 10
-                elif status == "deadline":
-                    tick = 30_000_000_010
-                elif status == "long_frame":
-                    literal = b"s" * 1024
-                else:
-                    self.frame(plan, case, 20, b"DISPLAY_ACK")
-                    tick = 30
-                    if status != "repeated":
-                        command = b"INPUT"
-                        literal = b"s" * 513 if status == "long_literal" else b"\xff"
-                self.quarantined(case, "input_refused", case.frame, endpoint, tick,
-                                 fixture._owner_input(command, literal, epoch=epoch))
+                endpoint, tick, frame = self.bad_owner_input(plan, case, status)
+                self.quarantined(case, "input_refused", case.frame, endpoint, tick, frame)
                 self.assertIs(case._owner, owner)
                 with self.assertRaisesRegex(PickerRefused, "closed"):
                     owner.frame(self.endpoint, 40, fixture._owner_input(b"DISPLAY_ACK"))
@@ -275,8 +278,9 @@ class FakePairControllerTests(unittest.TestCase):
         self.assertIs(case.state, controller.ControllerState.RETIRED)
         with self.assertRaisesRegex(PickerRefused, "closed"):
             owner.frame(self.endpoint, 30, fixture._owner_input(b"INPUT", LITERAL))
+        held, prepared = self.held(plan, "prepared"), self.fixture.prepared(plan.route)
         with self.assertRaisesRegex(controller.ControllerRefused, "^unexpected_phase$"):
-            case.hold_prepared(self.held(plan, "prepared"), self.fixture.prepared(plan.route))
+            case.hold_prepared(held, prepared)
         self.assertIsNone(case._prepared)
 
     def test_unverified_cancel_or_discovery_retirement_quarantines(self):
@@ -357,8 +361,9 @@ class FakePairControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(PickerRefused, "^Missing current owner submit$"):
                     owner.take_submission(token)
                 self.assertIs(case._owner, owner)
+                terminal_evidence = self.evidence(plan)
                 with self.assertRaisesRegex(controller.ControllerRefused, "^capture_refused$"):
-                    case.capture(*self.evidence(plan), monitor_complete=True, stream_closed=True)
+                    case.capture(*terminal_evidence, monitor_complete=True, stream_closed=True)
 
     def test_receipt_refuses_changed_flow_identity_and_builtin_endpoint_labels(self):
         literal = b"operator-private-literal"
@@ -391,8 +396,9 @@ class FakePairControllerTests(unittest.TestCase):
                 self.assertEqual(case.retire().flow_token, FLOW)
 
     def test_case_refuses_auth_sentinel_in_independent_identity_pins(self):
+        initial_plan = self.plan()
         with self.assertRaisesRegex(controller.ControllerRefused, "^invalid_identity_pin$"):
-            controller.FullFakePairController(self.plan(), expected_flow_token="prefix-" + CAPTURE_SENTINEL)
+            controller.FullFakePairController(initial_plan, expected_flow_token="prefix-" + CAPTURE_SENTINEL)
         stock = self.pins.prepared.stock
         scope = replace(stock.scope, time_namespace="prefix-" + CAPTURE_SENTINEL)
         prepared = replace(self.pins.prepared, stock=replace(stock, scope=scope))
@@ -436,9 +442,9 @@ class FakePairControllerTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 related = replace(self.pins, prepared=replace(self.pins.prepared, **change))
+                plan = replace(self.plan(), run_pins=related)
                 with self.assertRaisesRegex(controller.ControllerRefused, "^invalid_case_plan$"):
-                    controller.FullFakePairController(replace(self.plan(), run_pins=related),
-                                                      expected_flow_token=FLOW)
+                    controller.FullFakePairController(plan, expected_flow_token=FLOW)
 
     def test_case_refuses_aliased_resources_or_guards_within_prepared_generation(self):
         first, second = self.pins.prepared.guards
@@ -450,9 +456,9 @@ class FakePairControllerTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes):
                 pins = replace(self.pins, prepared=replace(self.pins.prepared, **changes))
+                plan = replace(self.plan(), run_pins=pins)
                 with self.assertRaisesRegex(controller.ControllerRefused, "^invalid_case_plan$"):
-                    controller.FullFakePairController(replace(self.plan(), run_pins=pins),
-                                                      expected_flow_token=FLOW)
+                    controller.FullFakePairController(plan, expected_flow_token=FLOW)
 
     def test_both_retirements_refuse_mislabeled_nested_guard_identity(self):
         class LookalikeRole(str):
@@ -582,7 +588,7 @@ class FakePairControllerTests(unittest.TestCase):
         }
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                self.assertTrue({name.name for name in node.names} <= imports)
+                self.assertLessEqual({name.name for name in node.names}, imports)
             elif isinstance(node, ast.ImportFrom):
                 self.assertIn(node.module, imports)
             elif isinstance(node, ast.Call):
