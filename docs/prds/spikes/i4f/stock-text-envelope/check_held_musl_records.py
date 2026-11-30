@@ -19,10 +19,12 @@ ABSENT = (
     "/usr/local/lib/libgcc_s.so.1", "/usr/local/lib/libstdc++.so.6",
 )
 STATE = "/run/oc-stock"
+STOCK_ROOT = "/stock"
+WORKSPACE = "/sandbox/construct"
 STATE_DIRS = ("home", "config", "data", "state", "cache", "run")
 EMPTY = (
     *(f"{STATE}/{name}" for name in STATE_DIRS),
-    f"{STATE}/config-defaults", f"{STATE}/data-defaults", "/sandbox/construct",
+    f"{STATE}/config-defaults", f"{STATE}/data-defaults", WORKSPACE,
 )
 NATIVE_FILES = (
     ("/stock/opencode", "9e0cb0e096666f955c3f72d1b517fd2cb5cca65c2876e1012492d955fc974a7b"),
@@ -90,8 +92,8 @@ def role_census(base):
 
 def mount_census(base):
     paths = (
-        ("/", True, False), ("/stock", True, False), (STATE, False, True),
-        ("/sandbox/construct", True, True), ("/run/oc-stock-config", True, True),
+        ("/", True, False), (STOCK_ROOT, True, False), (STATE, False, True),
+        (WORKSPACE, True, True), ("/run/oc-stock-config", True, True),
     )
     return tuple(m.Mount(path, base + index, base, backing(base + index + 200), ro, True, True, noexec)
                  for index, (path, ro, noexec) in enumerate(paths))
@@ -332,8 +334,8 @@ class ControlTests(unittest.TestCase):
             ("/run/oc-stock/data-defaults/nonempty", "regular", first_file.bytes, first_file.sha256, None),
         ):
             with self.subTest(path=path):
-                mount_id = {"/stock": 1001, STATE: 1002, "/sandbox/construct": 1003}.get(
-                    next((root for root in ("/stock", STATE, "/sandbox/construct") if path.startswith(root)), ""),
+                mount_id = {STOCK_ROOT: 1001, STATE: 1002, WORKSPACE: 1003}.get(
+                    next((root for root in (STOCK_ROOT, STATE, WORKSPACE) if path.startswith(root)), ""),
                     1000,
                 )
                 bad_file = replace(first_file, path=path, kind=kind, bytes=size, sha256=digest, target=target,
@@ -361,7 +363,7 @@ class ControlTests(unittest.TestCase):
         self.rejects(payload, "FILES", pins=pins)
 
     def test_projection_rejects_explicit_nondirectory_ancestors(self):
-        for path in ("/stock", "/stock/lib", "/run/oc-stock-config"):
+        for path in (STOCK_ROOT, "/stock/lib", "/run/oc-stock-config"):
             with self.subTest(path=path):
                 mount_id = 1004 if path.startswith("/run/") else 1001
                 census = self.pins.bracket.census

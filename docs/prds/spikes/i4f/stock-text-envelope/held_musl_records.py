@@ -845,11 +845,12 @@ def _check_probe(
     _check_unprivileged(actor)
     _check_probe_fds(pins.probe_fds, attempt, held.protected_fds)
     clock.interval(attempt.launched)
-    exit = attempt.exit
-    clock.interval(exit.at)
-    _require(left.before(attempt.launched) and attempt.launched.before(exit.at) and exit.at.before(right),
+    probe_exit = attempt.exit
+    clock.interval(probe_exit.at)
+    _require(left.before(attempt.launched) and attempt.launched.before(probe_exit.at) and probe_exit.at.before(right),
              _ORDER_ERROR)
-    _require(exit.code == exit.descendant_count == exit.live_tasks == 0 and exit.holder_only, "CLEANUP")
+    _require(probe_exit.code == probe_exit.descendant_count == probe_exit.live_tasks == 0 and probe_exit.holder_only,
+             "CLEANUP")
 
 
 def _check_own_lifetime(attempt: Attempt, at: Interval) -> None:
