@@ -349,6 +349,7 @@ _SECOND_EPOCH = b"b" * 32
 _CAPTURE_ADDRESS = ("127.0.0.1", CAPTURE_PORT)
 _WIRE_TEXT = "  snow 雪  ".encode("utf-8")
 _HEAD = b"POST /v1/chat/completions HTTP/1.1\r\n\r\n"
+_OWNER_LITERAL_LIMIT_ERROR = "Owner literal exceeds"
 _DISCOVERY_TICKS = (1, 2, 3, 4, 5, 45, 47, 50)
 _PREPARED_TICKS = (55, 60, 65, 70, 75, 975, 1050, 1100)
 
@@ -599,10 +600,10 @@ class ScriptedFullChecks(unittest.TestCase):
 
     def test_frame_and_literal_caps_precede_decoding(self):
         for payload, error in ((b"\xff" * 1025, "Owner frame exceeds"),
-                               (b"\xff" * 513, "Owner literal exceeds"),
-                               ("雪".encode() * 171, "Owner literal exceeds"),
+                               (b"\xff" * 513, _OWNER_LITERAL_LIMIT_ERROR),
+                               ("雪".encode() * 171, _OWNER_LITERAL_LIMIT_ERROR),
                                (b"\xff", "not complete UTF-8"),
-                               (b"", "Owner literal exceeds")):
+                               (b"", _OWNER_LITERAL_LIMIT_ERROR)):
             with self.subTest(error=error, size=len(payload)):
                 owner = self.owner()
                 owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK"))
