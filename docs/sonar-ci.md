@@ -1,0 +1,102 @@
+# CI coverage for SonarQube Cloud
+
+[SonarQube Cloud](sonarqube.md) · [Coverage baselines](ci-baselines.md) ·
+[PRD K1](prds/prd_k1.md#6--k1-a-gate-1-walkthrough)
+
+Two workflows import Python coverage into SonarQube Cloud for every pull request and every
+`main` commit. The design is K1-A in [PRD K1](prds/prd_k1.md). It passed its Gate 1 reviews as
+walkthrough revision 2.
+
+They are **dormant**. Nothing is sent to Sonar until the owner completes
+[Switching on](#switching-on). Until then, automatic analysis keeps posting the required checks.
+Sonar rejects scanner runs while automatic analysis is on.
+
+## How it works
+
+1. [`sonar-coverage.yml`](../.github/workflows/sonar-coverage.yml) (the producer) runs on
+   `pull_request` and on `push` to `main`. It runs PR code, so it has no secrets and only
+   `contents: read`. It measures the PR head (not the merge commit) with
+   `tools/ci/core_coverage.py --report-dir`. Then it uploads the artifact `sonar-coverage`,
+   kept for one day, which holds the framed `report.xml` and a `meta.json` with exactly
+   `schema`, `event`, `head_sha` and `pr`.
+2. [`sonar-analysis.yml`](../.github/workflows/sonar-analysis.yml) (the consumer) runs on
+   `workflow_run`, so GitHub always loads it from `main`. Both of its jobs check that the
+   workflow's own commit is the current `main` tip. Otherwise they stop, and the run for the
+   newer `main` publishes.
+   - `validate` has no environment and no secrets. It is the only code that reads the
+     producer's files. It resolves the PR from the GitHub API, not from the artifact, fetches
+     the PR head as data, and rewrites the report through `canonical_report`. It uploads only
+     that canonical report and a receipt.
+   - `scan` needs `validate` and is the only job with the `sonar-analysis` environment. Its
+     steps run [`tools/ci/sonar_ci.py`](../tools/ci/sonar_ci.py) as four phases (see the
+     list below). Only the last step has `SONAR_TOKEN`. The scanner is the digest-pinned
+     image in [`sonar_sandbox.py`](../tools/ci/sonar_sandbox.py), run under rootless Podman
+     with `pasta` networking. It gets the token on standard input. This sandbox was tried on
+     the `ubuntu-24.04` runner on 2026-11-30. It verified its private store, pulled the
+     scanner, and reached sonarcloud.io.
+3. After a `main` analysis is confirmed, `scan` uploads `sonar-baseline-<sha>`, kept for 90 days.
+   A PR run accepts only the newest such receipt from a successful `main` consumer run at the
+   PR's exact base. It also requires that the receipt's analysis is Sonar's latest `main`
+   analysis and that Sonar's imported counters match the receipt.
+
+The `scan` job runs these phases of `sonar_ci.py`:
+
+- `prepare` checks the receipt and fetches the PR tree. On a PR, it finds the `main` baseline.
+- `baseline` verifies that baseline against SonarQube Cloud.
+- `scan` runs the scanner, then `confirm`.
+
+Scanner settings come only from the trusted
+[`tools/ci/sonar-project.properties`](../tools/ci/sonar-project.properties). The analyzed tree
+must not have its own root `sonar-project.properties`.
+`sonar.coverage.exclusions` lists every Python file that is not measured. A contract test
+fails if a tracked Python file is neither measured nor excluded. When a module joins the
+measured list in `core_coverage.py`, remove its exclusion in the same PR.
+
+On a PR, the consumer counts new coverable lines itself, from the PR's diff against its merge
+base and the canonical report. It requires Sonar's `new_lines_to_cover` to match.
+- When both counts are 0, as on a documentation-only PR, it accepts a `new_coverage` condition
+  that Sonar left out or reported without a value.
+- Otherwise the condition must be computed, and must be 100 for a passing gate.
+- It never accepts a gate with `ignoredConditions`.
+
+## Switching on
+
+Only the owner does these steps. Agents never change rulesets, environments, Actions policies or
+Sonar settings.
+
+1. In Sonar, create a token for a dedicated account that has only **Browse** and **Execute
+   Analysis** on this project. Give it an expiry, and note when to rotate it.
+2. In GitHub, create the environment `sonar-analysis` **before** setting the variable. GitHub
+   creates a referenced environment automatically, without protections. Limit its deployment
+   branches to `main`, and add the token as the environment secret `SONAR_TOKEN`. Never store
+   it as a repository or Dependabot secret.
+3. Optional, and proposed in [PRD K1 section 5](prds/prd_k1.md#5--restrictions-on-new-workflows):
+   add an Actions policy that lets `.github/workflows/sonar-analysis.yml` start only on
+   `workflow_run`, and exclude it from the block policy.
+4. In the Sonar project's quality gate settings, turn off ignoring coverage and duplication on
+   small changes. Otherwise every PR with fewer than 20 new lines fails the consumer, because
+   it rejects ignored conditions. Check that the gate still has `new_coverage` less than 100
+   as an error condition.
+5. In a quiet window:
+   1. Turn off automatic analysis (**Administration → Analysis Method**).
+   2. Set the repository variable `SONAR_CI_ANALYSIS` to `on`.
+   3. Re-run the latest producer run on `main`, and wait for the consumer to publish and upload
+      `sonar-baseline-<sha>`.
+   4. Re-run the producer on open PRs. Qualify one PR of each kind: same repository, fork,
+      Dependabot, Renovate, documentation only, excluded Python only, and a comment-only change
+      to a measured file.
+   5. Record each Sonar task, App 12526 check, analyzed SHA and imported counters in
+      [PRD K1](prds/prd_k1.md).
+   6. Check which check contexts appear. If `SonarCloud` (App 57789) stops appearing, update
+      the ruleset in the same window.
+6. **Rollback**, in the same window, if any case fails: set `SONAR_CI_ANALYSIS` to anything
+   other than `on`, and turn automatic analysis back on.
+
+## Recovery
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| PR has no Sonar check | Producer failed, fork run awaiting approval, or the run was skipped because the head or `main` moved | Fix tests, approve, or update the branch or re-run the producer |
+| "No verified K1-A baseline for main" | The `main` consumer failed or has not finished | Re-run the `main` producer, then re-run the PR's producer |
+| Authentication failure | Token expired or revoked | The owner rotates `SONAR_TOKEN` in the environment |
+| "Automatic Analysis is still enabled" | Variable on, automatic analysis on | Finish or roll back the switch |

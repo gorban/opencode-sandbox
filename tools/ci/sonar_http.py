@@ -17,7 +17,7 @@ def api_host(host):
     raise ValueError('Unexpected publisher API host')
 
 
-def request(url, limit, mode='api'):
+def request(url, limit, mode='api', credential=None):
     parsed = urlsplit(url)
     path = parsed.path or '/'
     if parsed.scheme != 'https' or path.startswith('//'):
@@ -31,6 +31,13 @@ def request(url, limit, mode='api'):
     elif mode == 'api':
         host = api_host(parsed.netloc)
         headers['Accept'] = 'application/json'
+    elif mode == 'github':
+        # A read-only Actions token, given on stdin and sent only to the GitHub API origin.
+        if parsed.netloc != 'api.github.com' or not credential:
+            raise ValueError('An authenticated request needs the GitHub API origin and a token')
+        host = 'api.github.com'
+        headers['Accept'] = 'application/vnd.github+json'
+        headers['Authorization'] = f'Bearer {credential}'
     else:
         raise ValueError('Unexpected publisher request mode')
 
@@ -51,7 +58,8 @@ def request(url, limit, mode='api'):
 
 if __name__ == '__main__':
     try:
-        sys.stdout.buffer.write(request(sys.argv[1], int(sys.argv[2]), sys.argv[3]))
+        credential = sys.stdin.readline().strip() if sys.argv[3] == 'github' else None
+        sys.stdout.buffer.write(request(sys.argv[1], int(sys.argv[2]), sys.argv[3], credential))
     except HTTPError as error:
         # The parent uses 404 to distinguish an analysis that is still pending.
         print(error.code, file=sys.stderr)

@@ -1,0 +1,48 @@
+name: oc-sandbox sonar coverage
+
+# Producer for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md). It runs PR code, so it holds
+# no secrets and only uploads the framed coverage report and its metadata. The trusted consumer,
+# sonar-analysis.yml, validates and publishes it.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions: {}
+
+# A newer run replaces an older one for the same pull request. Every main commit keeps its run.
+concurrency:
+  group: sonar-coverage-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Sonar coverage report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The PR head, not the merge commit: GitHub counts Sonar's check on the head SHA, and the
+      # report's line numbers must match the tree Sonar analyzes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Measure the Python cores
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          [[ "$(git rev-parse --verify HEAD)" == "$HEAD_SHA" ]]
+          exec python3 -IB tools/ci/core_coverage.py --report-dir "$RUNNER_TEMP/sonar-coverage" \
+            --event "$EVENT" --head-sha "$HEAD_SHA" --pr "$PR_NUMBER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-coverage
+          path: ${{ runner.temp }}/sonar-coverage/
+          retention-days: 1
+          if-no-files-found: error

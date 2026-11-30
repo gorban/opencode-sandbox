@@ -49,7 +49,7 @@ class CoverageTests(unittest.TestCase):
             with patch.object(core_coverage, 'ROOT', root), \
                     patch.object(core_coverage, 'install_coverage', return_value=str(python)), \
                     patch.object(core_coverage, 'report_coverage'):
-                core_coverage.main()
+                core_coverage.main([])
             self.assertEqual((root / 'calls').read_text().splitlines(), ['run', 'run', 'json', 'xml'])
 
 
@@ -129,6 +129,156 @@ class BaselineWorkflowTests(unittest.TestCase):
         self.assertNotIn('secrets.', self.text)
 
 
+def run_blocks(text):
+    """The body of every `run:` step, including folded and literal block scalars."""
+    lines, blocks = text.splitlines(), []
+    for index, line in enumerate(lines):
+        match = re.match(r'^(\s*)(?:- )?run: ?(.*)$', line)
+        if not match:
+            continue
+        indent, body = len(match[1]), [match[2]]
+        for following in lines[index + 1:]:
+            if following.strip() and len(following) - len(following.lstrip()) <= indent:
+                break
+            body.append(following)
+        blocks.append('\n'.join(body))
+    return blocks
+
+
+def sonar_pattern(pattern):
+    """Sonar's Ant-style path pattern as a regular expression over a repository-relative path."""
+    out, index = '', 0
+    while index < len(pattern):
+        if pattern.startswith('**/', index):
+            out, index = out + '(?:.*/)?', index + 3
+        elif pattern.startswith('**', index):
+            out, index = out + '.*', index + 2
+        elif pattern[index] == '*':
+            out, index = out + '[^/]*', index + 1
+        elif pattern[index] == '?':
+            out, index = out + '[^/]', index + 1
+        else:
+            out, index = out + re.escape(pattern[index]), index + 1
+    return re.compile(out)
+
+
+class SonarWorkflowTests(unittest.TestCase):
+    """CI-based Sonar analysis (K1-A): an untrusted producer and a trusted, dormant consumer."""
+
+    CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+
+    def setUp(self):
+        self.producer_text = (ci.ROOT / '.github/workflows/sonar-coverage.yml').read_text()
+        self.consumer_text = (ci.ROOT / '.github/workflows/sonar-analysis.yml').read_text()
+        self.producer = workflow_blocks(self.producer_text.splitlines(), 0)
+        self.consumer = workflow_blocks(self.consumer_text.splitlines(), 0)
+        self.consumer_jobs = workflow_blocks(self.consumer['jobs'], 2)
+
+    def job(self, name):
+        return workflow_blocks(self.consumer_jobs[name], 4)
+
+    def test_producer_runs_pr_code_without_secrets_on_every_pr_and_main_commit(self):
+        self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
+        self.assertEqual(stripped(self.producer['on']), [
+            'pull_request:', 'branches: [main]', 'types: [opened, synchronize, reopened, edited]',
+            'push:', 'branches: [main]',
+        ])
+        self.assertEqual(self.producer['permissions'], ['{}'])
+        jobs = workflow_blocks(self.producer['jobs'], 2)
+        self.assertEqual(list(jobs), ['measure'])
+        measure = workflow_blocks(jobs['measure'], 4)
+        self.assertEqual(stripped(measure['permissions']), ['contents: read'])
+        self.assertNotIn('environment', measure)
+        self.assertNotIn('secrets.', self.producer_text)
+        self.assertNotIn('paths', self.producer_text)
+        self.assertIn('ref: ${{ github.event.pull_request.head.sha || github.sha }}', self.producer_text)
+        for setting in ('name: sonar-coverage', 'retention-days: 1', 'if-no-files-found: error'):
+            self.assertIn(setting, stripped(self.producer_text.splitlines()))
+
+    def test_consumer_is_loaded_from_main_only_and_dormant_until_switched_on(self):
+        self.assertEqual(self.consumer['name'], ['oc-sandbox sonar analysis'])
+        self.assertEqual(stripped(self.consumer['on']), [
+            'workflow_run:', 'workflows: [oc-sandbox sonar coverage]', 'types: [completed]'])
+        self.assertEqual(self.consumer['permissions'], ['{}'])
+        self.assertIn('cancel-in-progress: false', stripped(self.consumer['concurrency']))
+        gate = stripped(self.job('validate')['if'])
+        self.assertEqual(gate, [
+            '>-',
+            "vars.SONAR_CI_ANALYSIS == 'on'",
+            "&& github.event.workflow_run.conclusion == 'success'",
+            "&& github.event.workflow_run.path == '.github/workflows/sonar-coverage.yml'",
+            "&& (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')",
+        ])
+        self.assertEqual(self.job('scan')['if'], [
+            "${{ needs.validate.result == 'success' && needs.validate.outputs.skip != 'true' }}"])
+        self.assertEqual(self.job('scan')['needs'], ['validate'])
+
+    def test_only_the_scan_step_holds_the_token_and_only_scan_has_the_environment(self):
+        self.assertEqual(list(self.consumer_jobs), ['validate', 'scan'])
+        self.assertNotIn('environment', self.job('validate'))
+        self.assertNotIn('secrets.', '\n'.join(self.consumer_jobs['validate']))
+        self.assertEqual(self.job('scan')['environment'], ['sonar-analysis'])
+        self.assertEqual(self.consumer_text.count('secrets.'), 1)
+        self.assertEqual(self.consumer_text.count('SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}'), 1)
+        steps = '\n'.join(self.consumer_jobs['scan']).split('\n      - ')
+        holders = [step for step in steps if 'secrets.' in step]
+        self.assertEqual(len(holders), 1)
+        self.assertIn('sonar_ci.py scan', holders[0])
+        for name in ('validate', 'scan'):
+            with self.subTest(job=name):
+                self.assertEqual(stripped(self.job(name)['permissions']),
+                                 ['actions: read', 'contents: read', 'pull-requests: read'])
+
+    def test_baseline_receipts_come_only_from_main_scan_runs(self):
+        uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
+        self.assertEqual(uploads, ['name: sonar-coverage', 'name: sonar-validated', 'name: sonar-validated',
+                                   'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
+                                   'name: sonar-baseline-${{ github.sha }}'])
+        scan = '\n'.join(self.consumer_jobs['scan'])
+        upload = scan[scan.index('uses: actions/upload-artifact'):]
+        self.assertIn("github.event.workflow_run.event == 'push'", scan[scan.rindex('- if:'):])
+        self.assertIn('retention-days: 90', upload)
+        self.assertNotIn('sonar-baseline', '\n'.join(self.consumer_jobs['validate']))
+
+    def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
+        for name, text in (('producer', self.producer_text), ('consumer', self.consumer_text)):
+            with self.subTest(workflow=name):
+                blocks = run_blocks(text)
+                self.assertTrue(blocks)
+                for block in blocks:
+                    self.assertNotIn('${{', block)
+                self.assertNotIn('pull_request_target', text)
+                names = re.findall(r'^\s*name: (.*)$', text, re.MULTILINE)
+                self.assertFalse([value for value in names if 'SonarCloud' in value])
+                self.assertEqual(text.count('uses: actions/checkout@'), text.count('persist-credentials: false'))
+                for action, comment in re.findall(r'uses: (\S+)(.*)', text):
+                    self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
+                    self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
+        self.assertEqual(self.consumer_text.count(self.CHECKOUT), 2)
+        self.assertEqual(self.consumer_text.count('ref: ${{ github.sha }}'), 2)
+        self.assertEqual(self.consumer_text.count('path: trusted'), 2)
+
+    def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
+        settings = {}
+        for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
+            if line and not line.startswith('#'):
+                key, _, value = line.partition('=')
+                settings[key] = value
+        patterns = [sonar_pattern(item) for item in settings['sonar.coverage.exclusions'].split(',')]
+        tracked = subprocess.run(['git', 'ls-files', '-z', '*.py'], cwd=ci.ROOT, check=True,
+                                 capture_output=True).stdout.decode().split('\0')[:-1]
+        self.assertGreater(len(tracked), 100)
+        for name in tracked:
+            with self.subTest(path=name):
+                excluded = any(pattern.fullmatch(name) for pattern in patterns)
+                self.assertNotEqual(excluded, name in core_coverage.CORES)
+        auto = (ci.ROOT / '.sonarcloud.properties').read_text()
+        for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions',
+                    'sonar.python.version'):
+            with self.subTest(key=key):
+                self.assertIn(f'{key}={settings[key]}', auto.splitlines())
+
+
 class PortableTests(unittest.TestCase):
     def test_inventory_order_and_separate_clean_environments(self):
         inherited = dict.fromkeys((
@@ -185,6 +335,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_supervisor.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_toolchain.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_publisher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli_launcher.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_proof_harness.py'),
