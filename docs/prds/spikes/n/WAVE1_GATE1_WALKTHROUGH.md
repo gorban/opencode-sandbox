@@ -4584,10 +4584,11 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 
 ### 6. Maintainer Rulings (2026-11-29): Inbox Item Authority, Digests & Replacement Identity (Wave 1C)
 
-> **DECIDED (2026-11-29):** The maintainer approved rulings 6.1–6.6 below; 6.7 specifies how 6.6
-> is applied safely. They let the shared UI contract (`oc.dashboard@1`, PR #163 and its successors)
-> cite PRD N's stored data model instead of marking these points pending. Wave 1C implements them.
-> Nothing below changes Wave 1B (PR #126, merged at `0d968a9`) behaviour until Wave 1C lands.
+> **DECIDED (2026-11-29):** The maintainer approved rulings 6.1–6.6 below; 6.7 and 6.8 specify how
+> they are applied safely. They let the shared UI contract (`oc.dashboard@1`, PR #163 and its
+> successors) cite PRD N's stored data model instead of marking these points pending. Wave 1C
+> implements them. Nothing below changes Wave 1B (PR #126, merged at `0d968a9`) behaviour until
+> Wave 1C lands.
 
 #### 6.1 Resolver-Role Mapping (Stored Uppercase to Contract Lowercase)
 
@@ -4853,9 +4854,24 @@ item, and SQLite checks both references at `COMMIT`. No `UPDATE` ever writes `it
 does not reveal that the other awakeable exists.
 
 **Migration and legacy origin.** SQLite cannot add a table check or a deferred reference to an
-existing table with `ALTER TABLE`, so the Wave 1C migration rebuilds `workflow_awakeables` in one
-transaction: create the new table, copy every row with its existing `token_hash` unchanged, swap the
-names, recreate the indexes and trigger, then run `PRAGMA foreign_key_check` and abort on any row.
+existing table with `ALTER TABLE`, and two tables reference `workflow_awakeables` immediately
+(`workflow_lane_state.awaiting_awakeable_ref` and `human_inbox_items.awakeable_ref`). The Wave 1C
+migration therefore uses SQLite's documented table-rebuild sequence on the exclusive migration
+connection:
+
+1. Outside any transaction, run `PRAGMA foreign_keys = OFF` (SQLite ignores it inside one). A
+   `try ... finally` restores `PRAGMA foreign_keys = ON` after `COMMIT` or `ROLLBACK` and re-reads
+   it, refusing to continue unless it is `1`.
+2. `BEGIN IMMEDIATE`. Create `workflow_awakeables_new` with the new column, check, and the existing
+   columns and constraints. Copy every row with its `token_hash` unchanged and the verified
+   `item_id` (below).
+3. `DROP TABLE workflow_awakeables`, then `ALTER TABLE workflow_awakeables_new RENAME TO
+   workflow_awakeables`. The old table is never renamed: with `legacy_alter_table = OFF`, renaming
+   it would rewrite the two incoming references to point at the renamed table.
+4. Recreate `idx_workflow_awakeables_open_lane`, `idx_workflow_awakeables_run_open`,
+   `idx_workflow_awakeables_item` and the `item_id` trigger.
+5. Run `PRAGMA foreign_key_check`; roll back and abort on any row. Otherwise `COMMIT`.
+
 The backfilled `item_id` comes only from verified origin evidence, never from the mutable
 `awakeable_ref` alone:
 
@@ -4863,7 +4879,8 @@ The backfilled `item_id` comes only from verified origin evidence, never from th
    wrote.
 2. For each awakeable, exactly one `gate_posted` event must name its `token_hash` as `awakeable_ref`,
    with the event's `run_id`, `lane_key` and `step_id` equal to the awakeable's, and the item that
-   event names must still have that `awakeable_ref`.
+   event names must still have that `awakeable_ref` and a `workflow_run_id` equal to the
+   awakeable's `run_id`.
 3. An awakeable that passes gets that `item_id`.
 4. An awakeable that fails, and is already consumed or invalidated, keeps `item_id = NULL`; row 2
    would refuse any reject on it anyway.
@@ -4903,10 +4920,60 @@ the refusal code, and asserts that the run, lane, step, item, awakeable and even
 - **Fresh post.** `post_gate` inserts the awakeable, then the item, and commits with no `UPDATE` to
   `item_id`; an `UPDATE` of `item_id` afterwards is refused by the trigger.
 - **Migration.** A Wave 1B store migrates with `PRAGMA foreign_key_check` empty and every existing
-  `item_id` and `token_hash` unchanged. Before migration, a store where an open item's
+  `item_id` and `token_hash` unchanged. Afterwards, the `sqlite_master` DDL of `human_inbox_items`
+  and `workflow_lane_state` still references `workflow_awakeables(token_hash)`, and
+  `PRAGMA foreign_keys` reads `1`; a migration that fails part-way also leaves it at `1`. Before
+  migration, a store where an open item's
   `awakeable_ref` has been rewritten to another run's live awakeable (same swap as above) makes the
   migration refuse and name both runs; the same swap on consumed awakeables migrates with
   `item_id = NULL` for them.
+
+#### 6.8 Apply-Time Checks for Every Gate Action, and Proving `gate_kind`
+
+**Every action, not only `reject`.** Rows 1–9 of the 6.7 table run in `consume_gate_in_tx` for
+every action on every path, normal and anomaly: origin binding and audience, awakeable state, run,
+lease and grant, lane and step, and snapshot integrity, all taken from the awakeable. Row 10 is
+generalised: the pinned gate state must declare the clicked action, with the transition its kind
+maps to. The same zero-mutation rule and tests apply.
+
+**`gate_kind` is proved, not trusted.** Neither `content_digest` nor `review_pin_v2_sha256` covers
+`gate_kind`, and the classifier only runs pin checks for `code_review`. A `code_review` row whose
+`gate_kind` had become `decision`, through a stamping bug or a one-column change, would otherwise
+skip every pin check and could be approved without a verified snapshot. Three layers close this:
+
+1. **Storage.** A table check makes `decision` rows carry no pins:
+
+   ```sql
+   CHECK (gate_kind IS NOT 'decision' OR (
+       expected_repo_id IS NULL AND expected_base_commit_sha IS NULL
+       AND expected_commit_sha IS NULL AND expected_tree_oid IS NULL
+       AND expected_artifact_digest IS NULL AND diff_digest IS NULL AND spool_relpath IS NULL))
+   ```
+
+   A `BEFORE UPDATE OF gate_kind, audience_role` trigger raises, so neither column changes after
+   `post_gate`.
+2. **Classifier.** The shared classifier accepts `gate_kind = 'decision'` only when every pin column
+   is `NULL`; otherwise the item is unprojectable (`inbox.get` returns `UNAUTHORIZED`, `inbox.list`
+   counts it in `inbox_unprojectable`) and `inbox_resolve` refuses it with `UNAUTHORIZED` at the
+   shape match.
+3. **Apply.** After 6.7 row 9, `consume_gate_in_tx` derives the gate kind from the pinned plan: a
+   `human_gate_async` state with `require_commit_pin = true` is `code_review`, one without is
+   `decision`. A mismatch with the item's `gate_kind` is refused `TARGET_CHANGED` before any write.
+   An approving action on a `require_commit_pin` state is refused `TARGET_CHANGED` unless a
+   `GateSnapshotPin` was verified in the same transaction (Section 3 §4.4).
+
+Tests: a `code_review` item with `gate_kind` changed to `decision` (written around the trigger by
+the fixture) is unprojectable and every action on it is refused with no mutation; the same with all
+pin columns cleared is refused at apply by the plan check; a forged decision-shaped `approve` is
+never settled without a verified pin.
+
+**Interim (before Wave 1C lands).** The `oc.dashboard@1` host derives `gate_kind` from the item row
+read in step one only, with zero `workflow_runs` or `workflow_spec_snapshots` reads: `code_review`
+when `kind = 'human_gate_async' AND source_kind = 'host_workflow_engine' AND lane_paused = 1`
+(Wave 1 compiles only the built-in pipeline, whose one gate is a pinned review), and `UNAUTHORIZED`
+for any other row. Because origin binding (6.7 row 1) does not exist yet, the dashboard refuses an
+anomaly-path `reject` with `UNAUTHORIZED` until Wave 1C; the attended CLI revoke is the recovery.
+Wave 1B's own host API keeps its current behaviour.
 
 ---
 
