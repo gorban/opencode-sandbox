@@ -141,6 +141,9 @@ SUITES = (
     discover('Claude offline upstream admission', 'test_claude_offline_upstream.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
+    script('Offline stock Full archive intake',
+           'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py',
+           'python3', '-B', unittest=True),
     Suite(
         'Offline held marker effect preflight',
         'tests/e2e/test_marker_effect_preflight.py',
