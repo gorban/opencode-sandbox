@@ -159,6 +159,8 @@ configuration and policy. One provider can reach this milestone while the others
 - [ ] Before exposing configuration writes, validate config bytes before publication and
   test refusal of invalid TOML. Reconcile stale preparation files under the writer lock.
   Remove only files with verified ownership and identity, and retain ambiguous files for inspection.
+  The inactive standing approval writer now validates the exact proposed bytes before
+  taking the writer lock or staging a file. Stale-file reconciliation remains open.
 - [ ] After G1 and placement qualification, wire the transaction into trusted configuration and
   the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
   policy under the existing fences, then test admission and cancellation through the public launcher.

@@ -9,9 +9,11 @@ import stat
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from oc_providers import config as provider_config
 from oc_providers import standing_approval as approval
+from oc_providers.config import ProviderConfigError, load_managed_provider_config_with_digest
 from oc_providers.standing_approval import (
     ApprovalAuthority,
     Foreground,
@@ -23,6 +25,32 @@ from oc_providers.standing_approval import (
 
 ORIGINAL_CONFIG = b"[launch]\nmini = false\n"
 NEW_CONFIG = b"[launch]\nmini = true\n"
+NAMED_CONFIG = b"""# Workstation subscription picks
+
+[providers.openai.harbor]
+enabled = true
+auth_mode = "subscription"
+
+[providers.google.orchard]
+enabled = true
+auth_mode = "subscription"
+
+[providers.claude.birch]
+enabled = true
+auth_mode = "subscription"
+
+[launch]
+profile_set   = "subscriptions" # Keep the exact operator formatting.
+
+[profile_sets.subscriptions]
+default_provider = "openai/harbor"
+default_model = "gpt-test"
+
+[profile_sets.subscriptions.members]
+"openai/harbor" = ["gpt-test"]
+"google/orchard" = ["gemini-test"]
+"claude/birch" = ["claude-test"]
+"""
 AUTHORITY = ApprovalAuthority(
     "1" * 64, "2" * 64, (("openai", "harbor", "a" * 32), ("openai", "meridian", "b" * 32)),
 )
@@ -162,6 +190,81 @@ class StandingApprovalTests(unittest.TestCase):
         self.assertEqual(after.receipt, approved.receipt)
         self.assertFalse(after.covers(AUTHORITY))
         self.assertTrue(os.path.samestat(lock_stat, self.lock.stat()))
+
+    def test_replace_config_rejects_invalid_bytes_before_preparing(self):
+        approved = self.commit(self.store.observe())
+        receipt_bytes = self.receipt.read_bytes()
+        config_stat = self.config.stat()
+        receipt_stat = self.receipt.stat()
+        sandbox_cli = self.sandbox_dir / "fake-cli"
+        invalid_configs = (
+            ("utf8", b"# \xff"),
+            ("toml", b"[launch\nmini = false\n"),
+            ("undeclared member", NAMED_CONFIG.replace(b'"google/orchard"', b'"google/unknown"')),
+            ("disabled default", NAMED_CONFIG.replace(b"enabled = true", b"enabled = false", 1)),
+            ("sandbox cli", NAMED_CONFIG.replace(
+                b"[providers.google.orchard]\n",
+                f'[providers.google.orchard]\ncli_path = "{sandbox_cli}"\n'.encode(),
+            )),
+        )
+        for label, data in invalid_configs:
+            with self.subTest(label=label), patch.object(
+                approval, "_prepare", side_effect=AssertionError("invalid config staged"),
+            ) as stage:
+                checkpoint = Mock(return_value=Foreground.LIVE)
+                with self.assertRaisesRegex(StandingApprovalError, "^approval_invalid_config$") as raised:
+                    self.store.replace_config(approved, data, checkpoint=checkpoint)
+                self.assertEqual(raised.exception.code, "approval_invalid_config")
+                self.assertIs(raised.exception.publication, Publication.UNCHANGED)
+                stage.assert_not_called()
+                checkpoint.assert_not_called()
+                self.assertEqual(self.config.read_bytes(), ORIGINAL_CONFIG)
+                self.assertEqual(self.receipt.read_bytes(), receipt_bytes)
+                self.assertTrue(os.path.samestat(config_stat, self.config.stat()))
+                self.assertTrue(os.path.samestat(receipt_stat, self.receipt.stat()))
+
+    def test_replace_config_rejects_cli_path_encoding_failure_before_preparing(self):
+        approved = self.commit(self.store.observe())
+        cli_path = str(self.sandbox_dir.parent / "caf\u00e9")
+        data = NAMED_CONFIG.replace(
+            b"[providers.google.orchard]\n",
+            f'[providers.google.orchard]\ncli_path = "{cli_path}"\n'.encode(),
+        )
+        encoding_error = UnicodeEncodeError("ascii", cli_path, len(cli_path) - 1, len(cli_path), "ordinal out of range")
+        checkpoint = Mock(return_value=Foreground.LIVE)
+        with (
+            patch.object(provider_config.os.path, "realpath", side_effect=encoding_error) as realpath,
+            patch.object(approval, "_prepare", side_effect=AssertionError("invalid config staged")) as stage,
+            self.assertRaisesRegex(StandingApprovalError, "^approval_invalid_config$") as raised,
+        ):
+            self.store.replace_config(approved, data, checkpoint=checkpoint)
+        self.assertIs(raised.exception.publication, Publication.UNCHANGED)
+        realpath.assert_called_once_with(cli_path)
+        stage.assert_not_called()
+        checkpoint.assert_not_called()
+        self.assertEqual(self.store.observe(), approved)
+
+    def test_replace_config_validates_even_while_writer_lock_is_held(self):
+        expected = self.store.observe()
+        with self.lock.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(approval, "_LOCK_WAIT_SECONDS", 0.02):
+                self.assert_refusal(
+                    lambda: self.store.replace_config(expected, b"[launch", checkpoint=live),
+                    "approval_invalid_config",
+                )
+
+    def test_replace_config_preserves_exact_named_bytes_and_launch_refusal(self):
+        approved = self.commit(self.store.observe())
+        installed = self.store.replace_config(approved, NAMED_CONFIG, checkpoint=live)
+        self.assertEqual(installed.config_bytes, NAMED_CONFIG)
+        self.assertEqual(self.config.read_bytes(), NAMED_CONFIG)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertEqual(installed.receipt, approved.receipt)
+        self.assertFalse(installed.covers(AUTHORITY))
+        with self.assertRaises(ProviderConfigError) as raised:
+            load_managed_provider_config_with_digest(config_dir=self.config_dir, sandbox_dir=self.sandbox_dir)
+        self.assertEqual(raised.exception.code, "named_profile_set_unavailable")
 
     def test_config_change_during_prompt_including_same_bytes_replacement(self):
         for data in (NEW_CONFIG, ORIGINAL_CONFIG):
