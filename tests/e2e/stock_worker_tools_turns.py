@@ -2,18 +2,23 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
+import re
 from secrets import token_hex
+import socket
 import sqlite3
 import stat
 from threading import Lock
 import time
 
+from oc_openai.session_protocol import encode_chunk
 from stock_worker_tools_history import (
     MAX_BATCH, MAX_CONTINUATIONS, MAX_INPUT, MAX_OUTPUT, MAX_TURNS, digest,
 )
-from stock_worker_tools_protocol import require
+from stock_worker_tools_protocol import FixtureMismatch, require
+from stock_worker_tools_stream import terminal_output
 
 DEADLINE_SECONDS = 300
 MAX_WRITES = 8
@@ -24,6 +29,8 @@ _EXPOSURE_FIELDS = ("sequence", "authority", "turn", "parent", "suffix", "reserv
 _MAX_EXPOSURE_ROW_BYTES = 4096
 _MAX_LEDGER_BYTES = 256 * 1024
 HANDOFF_END = b"0\r\n\r\n"
+_MAX_HANDOFF_BYTES = 512 * 1024
+_HANDOFF_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,25 @@ class Pending:
     completed_message: str | None
 
 
+@dataclass(frozen=True)
+class WorkerHandoff:
+    worker: socket.socket
+    frames: tuple[bytes, ...]
+    wire_digest: str
+
+    @classmethod
+    def prepare(cls, worker, frames):
+        require(type(worker) is socket.socket and worker.gettimeout() is not None and worker.gettimeout() > 0,
+                "Stock handoff requires the original bounded worker socket")
+        require(type(frames) is tuple and bool(frames) and all(type(frame) is bytes and frame for frame in frames)
+                and sum(map(len, frames)) <= _MAX_HANDOFF_BYTES, "Invalid stock fixture handoff framing")
+        chunks = (*map(encode_chunk, frames), HANDOFF_END)
+        wire_hash = sha256()
+        for chunk in chunks:
+            wire_hash.update(chunk)
+        return cls(worker, chunks, wire_hash.hexdigest())
+
+
 class PinnedLedger:
     """Keep SQLite's filesystem VFS out of the descriptor-bound capture journal."""
 
@@ -58,6 +84,7 @@ class PinnedLedger:
         self.scratch = scratch
         self._identity = self._candidate = self._published = None
         self.publication_uncertain = False
+        self.committed_version_changed = False
 
     def owns(self, info):
         return (
@@ -94,11 +121,17 @@ class PinnedLedger:
             == (second.st_size, second.st_mtime_ns, second.st_ctime_ns)
         )
 
-    def verify_published(self, directory):
+    def verify_published(self, directory, *, read_version=None):
         try:
             current = os.stat(self.name, dir_fd=directory, follow_symlinks=False)
-            require(self._published is not None and self.owns(current) and self._same_version(self._published, current),
+            require(self._published is not None and self.owns(current) and self._same_version(self._published, current)
+                    and (read_version is None or self._same_version(self._published, read_version)),
                     "Published capture exposure ledger changed")
+        except FixtureMismatch:
+            if not self.publication_uncertain and self._published is not None:
+                self.committed_version_changed = True
+            self.publication_uncertain = True
+            raise
         except BaseException:
             self.publication_uncertain = True
             raise
@@ -170,13 +203,25 @@ class PinnedLedger:
             primary.add_note(f"Unable to remove exposure staging file: {type(secondary).__name__}")
 
     @contextmanager
-    def database(self, *, write, initialize):
+    def database(self, *, write, initialize, require_published):
         with self.scratch.borrow() as (directory, verify), closing(sqlite3.connect(":memory:")) as db:
             previous = None
             if not initialize:
-                payload, previous = self.read(directory)
+                if require_published:
+                    require(not self.publication_uncertain, "Capture exposure ledger publication is uncertain")
+                    self.verify_published(directory)
+                try:
+                    payload, previous = self.read(directory)
+                except (OSError, FixtureMismatch):
+                    if require_published:
+                        self.publication_uncertain = True
+                    raise
+                if require_published:
+                    self.verify_published(directory, read_version=previous)
                 db.deserialize(payload)
             yield db
+            if require_published:
+                self.verify_published(directory, read_version=previous)
             if write:
                 self.publish(db, directory, verify, previous)
             else:
@@ -200,6 +245,9 @@ class FixtureTurns:
         self._owner_current = True
         self._request = None
         self._pending = None
+        self._worker = self._handoff = None
+        self._delivering = False
+        self._handoff_anchor = digest([])
         self._eligible = None
         self._closed = ()
         self._call_ids = set()
@@ -220,6 +268,11 @@ class FixtureTurns:
                 reserved_output INTEGER NOT NULL,
                 actual_input INTEGER,
                 actual_output INTEGER)""")
+            db.execute("""CREATE TABLE handoff (
+                sequence INTEGER PRIMARY KEY,
+                batch TEXT NOT NULL,
+                frame_digest TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'submitted')))""")
         self._confirm_publication()
         self._deadline = clock() + DEADLINE_SECONDS
 
@@ -227,10 +280,10 @@ class FixtureTurns:
         # mode=rw prevents a removed ledger from being silently recreated.
         return sqlite3.connect(self._path.resolve().as_uri() + "?mode=rw", uri=True)
 
-    def _database(self, *, write=False, initialize=False):
+    def _database(self, *, write=False, initialize=False, require_published=False):
         if self._ledger is None:
             return closing(self._connect())
-        return self._ledger.database(write=write, initialize=initialize)
+        return self._ledger.database(write=write, initialize=initialize, require_published=require_published)
 
     def _confirm_publication(self):
         if self._ledger is not None:
@@ -256,16 +309,32 @@ class FixtureTurns:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute("SELECT * FROM exposure ORDER BY sequence")]
 
-    def verified_records(self):
-        """Snapshot bounded durable records after the fixture observer has stopped."""
-        with self._lock, self._database() as db:
+    def _evidence_snapshot(self, *, require_published):
+        with self._database(require_published=require_published) as db:
+            db.execute("BEGIN")
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_EXPOSURE_ROW_BYTES)
             columns = db.execute("SELECT * FROM exposure LIMIT 0").description
             require(tuple(column[0] for column in columns) == _EXPOSURE_FIELDS, "Wrong stock exposure schema")
             rows = self._rows(db)
             unresolved = self._request if rows and rows[-1][-2:] == (None, None) else None
             self._verify_journal(rows, request=unresolved)
-            return [dict(zip(_EXPOSURE_FIELDS, row, strict=True)) for row in rows]
+            handoffs = self._handoff_rows(db)
+            self._verify_handoffs(handoffs)
+            return [dict(zip(_EXPOSURE_FIELDS, row, strict=True)) for row in rows], handoffs
+
+    def verified_evidence(self):
+        """Read both sets of records from the same exact published journal version."""
+        with self._lock:
+            try:
+                return self._evidence_snapshot(require_published=True)
+            except (OSError, FixtureMismatch, sqlite3.Error):
+                self._owner_current = False
+                raise
+
+    def forensic_records(self):
+        """Inspect owned rows after uncertain publication without certifying the snapshot."""
+        with self._lock:
+            return self._evidence_snapshot(require_published=False)[0]
 
     def _validate_history(self, history):
         require(history.closed == self._closed, "Unverified completed stock history")
@@ -303,12 +372,40 @@ class FixtureTurns:
             self._owner_current = False
         require(matched, "Stock fixture exposure needs reconciliation")
 
+    def _handoff_rows(self, db):
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_EXPOSURE_ROW_BYTES)
+        try:
+            return db.execute("SELECT sequence, batch, frame_digest, state FROM handoff ORDER BY sequence LIMIT ?",
+                              (MAX_WRITES + 1,)).fetchall()
+        except sqlite3.Error:
+            self._refuse_handoff_journal()
+
+    def _refuse_handoff_journal(self):
+        self._owner_current = False
+        self.settlement_uncertain = True
+        require(False, "Stock fixture handoff needs reconciliation")
+
+    @staticmethod
+    def _valid_handoff_row(row):
+        if type(row) is not tuple or len(row) != 4:
+            return False
+        sequence, batch, frames, state = row
+        return (type(sequence) is int and 1 <= sequence <= MAX_WRITES
+                and type(batch) is str and _HANDOFF_DIGEST.fullmatch(batch) is not None
+                and type(frames) is str and _HANDOFF_DIGEST.fullmatch(frames) is not None
+                and type(state) is str and state in ("pending", "submitted"))
+
+    def _verify_handoffs(self, rows):
+        if len(rows) > MAX_WRITES or not all(map(self._valid_handoff_row, rows)) or digest(rows) != self._handoff_anchor:
+            self._refuse_handoff_journal()
+
     def _claim(self, request):
-        with self._database(write=True) as db, db:
+        with self._database(write=True, require_published=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._require_current(self._authority)
             rows = self._rows(db)
             self._verify_journal(rows)
+            self._verify_handoffs(self._handoff_rows(db))
             used_input = sum(row[-2] for row in rows)
             used_output = sum(row[-1] for row in rows)
             require(len(rows) < MAX_WRITES and used_input + MAX_INPUT <= TOTAL_INPUT
@@ -316,7 +413,7 @@ class FixtureTurns:
             db.execute("INSERT INTO exposure VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self._claimed_row(request))
         self._confirm_publication()
 
-    def dispatch(self, authority, session, history, start):
+    def dispatch(self, authority, session, history, start, *, worker=None):
         """Claim and consume one batch under the same fence as the synthetic first write."""
         with self._lock:
             self._require_current(authority)
@@ -327,7 +424,7 @@ class FixtureTurns:
             try:
                 # A commit can persist even when its caller sees an error. Keep
                 # the exact candidate for evidence before touching the ledger.
-                self._request = request
+                self._request, self._worker = request, worker
                 self._claim(request)
                 if self._user is None:
                     self._turn = request.turn
@@ -351,40 +448,129 @@ class FixtureTurns:
                 raise
 
     def _settle_usage(self, request, input_tokens, output_tokens):
-        with self._database(write=True) as db, db:
+        with self._database(write=True, require_published=self._handoff is not None) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = self._rows(db)
             self._verify_journal(rows, request=request)
             db.execute("UPDATE exposure SET actual_input = ?, actual_output = ? WHERE sequence = ?",
                        (input_tokens, output_tokens, request.sequence))
             anchor = digest(self._rows(db))
-        self._anchor = anchor
+            self._verify_handoffs(self._handoff_rows(db))
+            if self._handoff is not None:
+                db.execute("INSERT INTO handoff VALUES (?, ?, ?, 'pending')",
+                           (request.sequence, self._pending.identity, self._handoff.wire_digest))
+            handoff_anchor = digest(self._handoff_rows(db))
+        self._anchor, self._handoff_anchor = anchor, handoff_anchor
         self._confirm_publication()
 
+    def settle_handoff(self, authority, request, *, frames, usage):
+        """Prepare one verified projected terminal and the exact original-peer bytes."""
+        try:
+            with self._lock:
+                self._require_current(authority)
+                require(request is self._request and self._worker is not None, "Wrong stock fixture settlement")
+                handoff = WorkerHandoff.prepare(self._worker, frames)
+                calls, message = terminal_output(frames[-1])
+                return self._settle(authority, request, calls, message, usage, handoff)
+        except BaseException:
+            self.fail(request)
+            raise
+
     def settle(self, authority, request, *, calls, completed_message, usage):
-        """Stage only verified terminal data. No continuation is eligible during settlement."""
         with self._lock:
-            self._require_current(authority)
-            require(request is self._request and self._pending is None, "Wrong stock fixture settlement")
-            try:
-                require(usage is not None and len(usage) == 3 and all(type(value) is int and 0 <= value <= 2**31
-                                                                     for value in usage)
-                        and usage[0] + usage[1] == usage[2], "Invalid stock fixture terminal usage")
-                require(bool(calls) != bool(completed_message) and len(calls) <= MAX_BATCH
-                        and len({call.call_id for call in calls}) == len(calls)
-                        and not self._call_ids.intersection(call.call_id for call in calls),
-                        "Invalid stock fixture terminal output")
-                self._pending = Pending(digest([self._binding, request.turn, request.sequence,
-                                                [call.call_id for call in calls]]), calls, completed_message)
-                self._settle_usage(request, *usage[:2])
-                require(usage[0] <= MAX_INPUT and usage[1] <= MAX_OUTPUT, "Stock fixture terminal usage exceeded reservation")
-                require(not calls or self._continuations < MAX_CONTINUATIONS, "Stock fixture continuation limit reached")
-            except BaseException:
-                if self._ledger is not None and self._ledger.publication_uncertain:
-                    self.settlement_uncertain = True
-                self._owner_current = False
-                raise
-            return self._pending
+            require(self._worker is None, "Use exact worker handoff for a socket-bound dispatch")
+            return self._settle(authority, request, calls, completed_message, usage, None)
+
+    def _settle(self, authority, request, calls, completed_message, usage, handoff):
+        """Stage only verified terminal data. No continuation is eligible during settlement."""
+        self._require_current(authority)
+        require(request is self._request and self._pending is None, "Wrong stock fixture settlement")
+        try:
+            require(usage is not None and len(usage) == 3 and all(type(value) is int and 0 <= value <= 2**31
+                                                                 for value in usage)
+                    and usage[0] + usage[1] == usage[2], "Invalid stock fixture terminal usage")
+            require(bool(calls) != bool(completed_message) and len(calls) <= MAX_BATCH
+                    and len({call.call_id for call in calls}) == len(calls)
+                    and not self._call_ids.intersection(call.call_id for call in calls),
+                    "Invalid stock fixture terminal output")
+            self._pending = Pending(digest([self._binding, request.turn, request.sequence,
+                                            [call.identity for call in calls]]), calls, completed_message)
+            self._handoff = handoff
+            self._settle_usage(request, *usage[:2])
+            require(usage[0] <= MAX_INPUT and usage[1] <= MAX_OUTPUT, "Stock fixture terminal usage exceeded reservation")
+            require(not calls or self._continuations < MAX_CONTINUATIONS, "Stock fixture continuation limit reached")
+        except BaseException:
+            if self._ledger is not None and self._ledger.publication_uncertain:
+                self.settlement_uncertain = True
+            self._owner_current = False
+            raise
+        return self._pending
+
+    def _require_delivery(self, authority, request, pending):
+        self._require_current(authority)
+        require(request is self._request and pending is self._pending, "Wrong stock fixture handoff")
+
+    def _finish_delivery(self, pending):
+        if pending.calls:
+            self._eligible = pending
+        else:
+            self._closed += (self._user, *self._prefix, pending.completed_message)
+            self._prefix = ()
+            self._user = None
+        self._pending = self._request = self._worker = self._handoff = None
+        self._delivering = False
+
+    def _require_pending_record(self, db, request, pending):
+        self._verify_journal(self._rows(db))
+        rows = self._handoff_rows(db)
+        self._verify_handoffs(rows)
+        require(bool(rows) and rows[-1] == (request.sequence, pending.identity, self._handoff.wire_digest, "pending"),
+                "No durable pending stock handoff")
+
+    def _submit_handoff(self, request, pending):
+        with self._database(write=True, require_published=True) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_pending_record(db, request, pending)
+            db.execute("UPDATE handoff SET state = 'submitted' WHERE sequence = ?", (request.sequence,))
+            anchor = digest(self._handoff_rows(db))
+        self._handoff_anchor = anchor
+        self._confirm_publication()
+
+    def _require_published_handoff(self):
+        if self._ledger is not None:
+            self._ledger.scratch.authorize_first_write(deadline=self._deadline, clock=self._clock,
+                                                       verify_ledger=self._ledger.verify_published)
+
+    def deliver_handoff(self, authority, request, pending):
+        """Submit the persisted frames to the original socket before qualifying a continuation."""
+        try:
+            with self._lock:
+                self._require_delivery(authority, request, pending)
+                handoff = self._handoff
+                require(handoff is not None and not self._delivering, "Stock handoff missing or already in progress")
+                self._delivering = True
+                with self._database(require_published=True) as db, db:
+                    db.execute("BEGIN")
+                    self._require_pending_record(db, request, pending)
+            for frame in handoff.frames[:-1]:
+                with self._lock:
+                    self._require_delivery(authority, request, pending)
+                    self._require_published_handoff()
+                    handoff.worker.sendall(frame)
+            # A continuation can arrive as soon as the last chunk reaches the
+            # worker. Keep the fence through the final write and publication.
+            with self._lock:
+                self._require_delivery(authority, request, pending)
+                self._require_published_handoff()
+                handoff.worker.sendall(handoff.frames[-1])
+                self._require_current(authority)
+                self._submit_handoff(request, pending)
+                self._require_published_handoff()
+                self._require_current(authority)
+                self._finish_delivery(pending)
+        except BaseException:
+            self.fail(request)
+            raise
 
     def deliver(self, authority, request, pending, send, frames):
         """Open only after every broker-observed socket write and the final owner check."""
@@ -399,8 +585,8 @@ class FixtureTurns:
                     require(sent_payload and next(chunks, exhausted) is exhausted,
                             "Invalid stock fixture handoff framing")
                 with self._lock:
-                    self._require_current(authority)
-                    require(request is self._request and pending is self._pending, "Wrong stock fixture handoff")
+                    self._require_delivery(authority, request, pending)
+                    require(self._worker is None, "Use exact worker handoff for a socket-bound dispatch")
                     if not final:
                         send(frame)
                         sent_payload = True
@@ -413,13 +599,7 @@ class FixtureTurns:
                         self._require_current(authority)
                         send(frame)
                     self._require_current(authority)
-                    if pending.calls:
-                        self._eligible = pending
-                    else:
-                        self._closed += (self._user, *self._prefix, pending.completed_message)
-                        self._prefix = ()
-                        self._user = None
-                    self._pending = self._request = None
+                    self._finish_delivery(pending)
                     return
             require(False, "Incomplete stock fixture handoff")
         except Exception:

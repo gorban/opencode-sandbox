@@ -240,6 +240,15 @@ routing, exposure or revocation goes through both reviews before use by another 
   fake-upstream TLS socket began after terminal grant readback. Actual closure time and causal
   attribution remain open. The retained redacted proof result has SHA-256
   `055646826beb32ca7a1e769674032c72c36e000f61ab89aeb03a9f0ec7aa54d6`.
+- [x] Recheck the synthetic Full-tools sealed fixture after managed launch stopped touching
+  the legacy home volume. On PR #121 at `4e61add3b1526d3dcaa0ba2eceda7636f8870476`
+  (tree `eb07216855f7ef00b1f471b8614685132ad8df38`), the fixture created its own
+  labeled legacy volume after managed support setup. Stock OpenCode completed patch,
+  read, and shell with three continuations; the separate guest summary corroborated the
+  peer and job results. Every stage exited 0, cleanup was verified, and the isolated guest
+  stopped. The redacted result has SHA-256
+  `4179c02f47c881a4864059d0fbbb67d4d5a4a5f3110a20756fb32afb2c91c8bc`.
+  This qualifies that frozen synthetic source; the final-source repeat below remains open.
 - [ ] Repeat the sealed proof on the final source after
   [failed-launch cleanup (#125)](https://github.com/gorban/opencode-sandbox/pull/125),
   [prepared provider admission (#133)](https://github.com/gorban/opencode-sandbox/pull/133), and the
@@ -247,6 +256,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   [text admission walkthrough (#145)](https://github.com/gorban/opencode-sandbox/pull/145) have
   merged. Requalify the [durable handoff fixture (#121)](https://github.com/gorban/opencode-sandbox/pull/121)
   on that exact source.
+- [ ] Verify the [offline durable handoff fixture](spikes/i4f/tool-continuation/WALKTHROUGH.md)
+  on the exact reviewed head. It records a pending batch before stock OpenCode receives tool
+  frames and requires full submission to the original socket before enabling continuation.
+  Stock OpenCode writes through `patch`, reads through `read`, and executes through `shell`.
 - [ ] Land the [synthetic public Full text predecessor](spikes/i4f/public-text-admission/WALKTHROUGH.md)
   before stock tool admission. Verify one approved zero-tool turn on the original worker
   descriptor, durable settlement before response delivery, and owned-resource retirement in a

@@ -7,6 +7,7 @@ import re
 import runpy
 import selectors
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -182,6 +183,8 @@ def verify_isolation(worker, relay):
     wid, rid = worker["Id"], relay["Id"]
     require(worker["State"]["Running"] and relay["State"]["Running"] and worker["Pod"] == relay["Pod"],
             "Worker and relay are outside the admitted pod")
+    require(worker.get("Config", {}).get("WorkingDir") == WORKSPACE,
+            "Managed worker working directory differs from the approved job")
     require(run_worker(wid, "sha256sum", "/usr/local/bin/opencode").stdout.decode().split()[0] == STOCK_SHA256,
             "Worker OpenCode binary differs from the stock pin")
     for item in (worker, relay):
@@ -425,16 +428,22 @@ def confirm_foreground(terminal, *, approve):
     prompt = "Start interactive OpenCode session for instance 'default'? [y/N]"
     screen = terminal.await_screen(lambda page: any(line.strip() == prompt for line in page.splitlines()),
                                    "the exact foreground launch confirmation")
-    lines = [line.strip() for line in screen.splitlines()]
-    provider = (f"Provider openai/{LABEL} [{PROVIDER}]: auth=subscription, "
+    lines = [stripped for line in screen.splitlines() if (stripped := line.strip())]
+    provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                 f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
-    launch = f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | Workspace: {WORKSPACE}"
-    require([line for line in lines if line.startswith("Provider ")] == [provider]
-            and [line for line in lines if line.startswith("Initial active model:")] == [launch]
-            and any(line.startswith("No API-key fallback will be forwarded.") for line in lines),
+    launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "
+              f"Workspace: automatic selection for {ascii(str(PROJECTED_TREE))}")
+    provider_rows = [index for index, line in enumerate(lines) if line.startswith("Provider ")]
+    launch_rows = [index for index, line in enumerate(lines) if line.startswith("Initial active model:")]
+    fallback_rows = [index for index, line in enumerate(lines)
+                     if line.startswith("No API-key fallback will be forwarded.")]
+    prompt_rows = [index for index, line in enumerate(lines) if line.endswith("[y/N]")]
+    require(not any(line.startswith("Excluded provider ") for line in lines)
+            and len(provider_rows) == len(launch_rows) == len(fallback_rows) == len(prompt_rows) == 1
+            and lines[provider_rows[0]] == provider and lines[launch_rows[0]] == launch
+            and provider_rows[0] < launch_rows[0] < fallback_rows[0] < prompt_rows[0]
+            and lines[prompt_rows[0]] == prompt and prompt_rows[0] == len(lines) - 1,
             "Foreground route, billing, model or workspace differs from the approved launch")
-    require([line for line in lines if line.endswith("[y/N]")] == [prompt],
-            "An unapproved foreground confirmation was displayed")
     assert_no_slot()
     terminal.type_line("y" if approve else "n")
 
@@ -498,7 +507,7 @@ def launch(state, case, verify_active=None, *, verify_inventory=None):
         terminal = Terminal(Path(temporary), {**TERM_ENV, "CONTAINER_ID": os.environ.get("CONTAINER_ID", "")})
         failure = None
         try:
-            terminal.start(str(PROJECTED_TREE / "oc-sandbox"), width=160)
+            terminal.start(str(PROJECTED_TREE / "oc-sandbox"), width=160, cwd=PROJECTED_TREE)
             register(int(terminal.run("display-message", "-p", "-t", "stock", "#{pane_pid}")))
             confirm_foreground(terminal, approve=case != "decline")
             if case == "decline":
@@ -537,8 +546,9 @@ def launch(state, case, verify_active=None, *, verify_inventory=None):
 
 
 def verify_support_inventory(before, after):
-    require(all(after[key] == before[key] for key in ("images", "networks", "secrets"))
-            and len(after["pods"]) == 1 and after["volumes"] == ["oc-chrome", "oc-home", "oc-openai-home"],
+    require(before["pods"] == before["volumes"] == []
+            and all(after[key] == before[key] for key in ("images", "networks", "secrets"))
+            and len(after["pods"]) == 1 and after["volumes"] == ["oc-chrome", "oc-openai-home"],
             "Support setup changed the sealed inventory unexpectedly")
     (pod_id,) = after["pods"]
     pod = json.loads(podman("pod", "inspect", pod_id).stdout)
@@ -692,14 +702,72 @@ def prove_vault(worker, token, offset, previous=None):
     return opaque
 
 
-def seed_legacy_marker():
+def open_legacy_volume(mountpoint, uid):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open("/", flags)
+    try:
+        for part in mountpoint.parts[1:]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            info = os.fstat(directory)
+            require(info.st_uid in (0, uid) and not info.st_mode & 0o022,
+                    "The legacy volume has an unsafe directory component")
+        require(os.fstat(directory).st_uid == uid, "The legacy volume is not owned by the proof account")
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
+def marker_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_nlink,
+            info.st_uid, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def legacy_marker_identity(*, create=False):
     (volume,) = json.loads(podman("volume", "inspect", "oc-home").stdout)
-    home = Path(volume["Mountpoint"])
-    require(volume["Name"] == "oc-home" and home.is_relative_to(TEST_HOME / ".local/share/containers/storage"),
+    mountpoint = Path(volume["Mountpoint"])
+    storage = TEST_HOME / ".local/share/containers/storage"
+    require(volume["Name"] == "oc-home" and str(mountpoint) == volume["Mountpoint"]
+            and mountpoint.is_absolute() and ".." not in mountpoint.parts and storage in mountpoint.parents,
             "Could not locate the qualified synthetic legacy volume")
-    marker = home / "legacy-credential-marker"
-    private_write(marker, LEGACY_MARKER + "\n")
-    require(marker.read_text() == LEGACY_MARKER + "\n", "Legacy synthetic credential was missing")
+    uid = os.getuid()
+    directory = open_legacy_volume(mountpoint, uid)
+    try:
+        name = "legacy-credential-marker"
+        expected = (LEGACY_MARKER + "\n").encode()
+        created = None
+        flags = os.O_NOFOLLOW | os.O_CLOEXEC
+        if create:
+            fd = os.open(name, flags | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(expected)
+                stream.flush()
+                created = marker_identity(os.fstat(stream.fileno()))
+        fd = os.open(name, flags | os.O_RDONLY | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            identity = marker_identity(info)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+                    "The synthetic legacy marker has unsafe metadata")
+            require(created is None or created == identity, "The newly created legacy marker changed")
+            require(stream.read(len(expected) + 1) == expected
+                    and marker_identity(os.fstat(stream.fileno())) == identity,
+                    "The synthetic legacy marker changed")
+        info = os.fstat(directory)
+        return mountpoint, (info.st_dev, info.st_ino), identity
+    finally:
+        os.close(directory)
+
+
+def seed_legacy_marker():
+    return legacy_marker_identity(create=True)
+
+
+def verify_legacy_marker(expected):
+    require(legacy_marker_identity() == expected, "The synthetic legacy volume or marker identity changed")
 
 
 def main():
@@ -707,32 +775,60 @@ def main():
     state = capsule()
     sealed = verify(state, bridge_host, podman)["inventory"]
     bootstrap()
-    launch(state, "decline", verify_inventory=lambda: verify_support_inventory(sealed, inventory(podman, state.uid)))
-    after_decline = inventory(podman, state.uid)
-    verify_support_inventory(sealed, after_decline)
-    seed_legacy_marker()
+
+    def sealed_inventory():
+        current = inventory(podman, state.uid)
+        require(current == sealed, "The sealed inventory changed before approved setup")
+        return current
+
+    sealed_inventory()
+    launch(state, "decline", verify_inventory=sealed_inventory)
+    decline_inventory = sealed_inventory()
 
     def active(terminal, worker, token, scratch, offset):
         inside_denials(worker, token, scratch)
         prove_tools(terminal, worker, offset)
 
-    def stable_inventory():
-        require(inventory(podman, state.uid) == after_decline, "An owned launch resource survived the proof")
+    def support_inventory():
+        current = inventory(podman, state.uid)
+        verify_support_inventory(sealed, current)
+        return current
 
-    launch(state, "tools", active, verify_inventory=stable_inventory)
+    sealed_inventory()
+    launch(state, "tools", active, verify_inventory=support_inventory)
+    warm_inventory = support_inventory()
+    created = podman("volume", "create", "--label", "oc.sandbox=1",
+                     "--label", "oc.instance=shared", "oc-home").stdout.decode().strip()
+    require(created == "oc-home", "Could not create the synthetic legacy volume")
+    seeded_inventory = inventory(podman, state.uid)
+    require(seeded_inventory == {**warm_inventory, "volumes": sorted([*warm_inventory["volumes"], "oc-home"])},
+            "Synthetic legacy volume creation changed other resources")
+    legacy_identity = seed_legacy_marker()
+
+    def stable_inventory():
+        current = inventory(podman, state.uid)
+        require(current == seeded_inventory, "An owned launch resource survived the proof")
+        verify_legacy_marker(legacy_identity)
+        return current
+
+    def launch_with_legacy(case, verify_active):
+        stable_inventory()
+        launch(state, case, verify_active, verify_inventory=stable_inventory)
+
     for case in ("hosted", "undeclared"):
-        launch(state, case, invalid_upstream, verify_inventory=stable_inventory)
+        launch_with_legacy(case, invalid_upstream)
     prior = []
     for _ in range(2):
-        launch(state, "vault", lambda terminal, worker, token, scratch, offset:
-               prior.append(prove_vault(worker, token, offset, previous=prior[-1] if prior else None)),
-               verify_inventory=stable_inventory)
-    launch(state, "held", retirement, verify_inventory=stable_inventory)
+        launch_with_legacy("vault", lambda terminal, worker, token, scratch, offset:
+                           prior.append(prove_vault(worker, token, offset, previous=prior[-1] if prior else None)))
+    launch_with_legacy("held", retirement)
+    final_inventory = stable_inventory()
     print(json.dumps({"source_sha256": state.source_sha256, "projection_sha256": state.projection_sha256,
                       "stock_binary_sha256": STOCK_SHA256, "model": f"{PROVIDER}/{MODEL}",
                       "stock_session": "patch/read/shell completed", "continuations": 3,
-                      "inventory": after_decline}, sort_keys=True))
+                      "decline_inventory": decline_inventory, "inventory": final_inventory}, sort_keys=True))
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     main()

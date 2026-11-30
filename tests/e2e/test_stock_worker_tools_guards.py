@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from copy import deepcopy
 import errno
+import hashlib
+from http.client import HTTPConnection
 from io import StringIO
 import json
 import os
@@ -16,7 +18,9 @@ import stat
 import subprocess
 import sys
 import tempfile
-from threading import Event
+import textwrap
+from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -25,9 +29,15 @@ sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
 from oc_openai.session_broker import SessionBroker
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
+from oc_providers.catalog import plan_interactive_launch
+from oc_providers.config import LaunchDefaults, ProviderConfig
+from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
 import stock_worker_tools_capture as capture_fixture
+import stock_worker_tools_guest as guest_fixture
+import stock_worker_tools_projection as projection_fixture
 from stock_worker_tools_capture import AUTHORITY, Observer, Terminal, WireHandler, await_idle, capture, verify_scope
-from stock_worker_tools_history import stock_history
+from stock_worker_tools_history import digest, stock_history
+from stock_worker_tools_stream import project_stream, scripted_response
 from stock_worker_tools_turns import FixtureTurns, PinnedLedger
 from stock_worker_tools_guest import (
     HOLD_READER, TCP_CONNECT, WIRE, broker_exchange, confirm_foreground, reap_held_child, run_cleanup,
@@ -39,6 +49,197 @@ from stock_worker_tools_protocol import (
     LABEL, MODEL, PROMPT, PROVIDER, REFUSED_FILE, TITLE, TITLE_PROMPT, TOOL_NAMES, FixtureMismatch, ToolScript, call_id,
     expected_result, refused_events, response_events,
 )
+
+
+class SealedGuestInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.sealed = {"containers": ["devbox"], "images": ["base"], "networks": ["podman"],
+                       "secrets": [], "pods": [], "volumes": []}
+        self.warm = {**self.sealed, "containers": ["browser", "devbox", "infra"], "pods": ["support"],
+                     "volumes": ["oc-chrome", "oc-openai-home"]}
+        self.seeded = {**self.warm, "volumes": ["oc-chrome", "oc-home", "oc-openai-home"]}
+        self.current = self.sealed
+        self.phases = []
+        self.marker_checks = 0
+        self.drift = ""
+
+    def launch(self, state, case, verify_active=None, *, verify_inventory):
+        self.phases.append(case)
+        if case == "tools" or (case == "decline" and self.drift == "decline"):
+            self.current = self.warm
+        if case == "hosted" and self.drift == "warm":
+            self.current = self.sealed
+        verify_inventory()
+        if case == "held" and self.drift == "final":
+            self.current = self.sealed
+
+    def inventory(self, podman, uid):
+        return self.current
+
+    def inspect_support(self, *args):
+        if args == ("volume", "create", "--label", "oc.sandbox=1", "--label", "oc.instance=shared", "oc-home"):
+            self.phases.append("volume-create")
+            self.current = self.seeded
+            return SimpleNamespace(stdout=b"oc-home\n")
+        self.assertEqual(args, ("pod", "inspect", "support"))
+        self.phases.append("support")
+        result = {"Name": "oc", "InfraContainerID": "infra", "Containers": [
+            {"Id": "infra"}, {"Id": "browser", "Name": "oc-chromium"},
+        ]}
+        return SimpleNamespace(stdout=json.dumps(result))
+
+    def seed_marker(self):
+        self.phases.append("seed")
+        return "marker"
+
+    def verify_marker(self, identity):
+        self.assertEqual(identity, "marker")
+        self.marker_checks += 1
+        if (self.drift, self.marker_checks) in {("marker", 2), ("final-marker", 11)}:
+            raise FixtureMismatch("The synthetic legacy marker changed")
+
+    def run_guest(self):
+        output = StringIO()
+        state = SimpleNamespace(uid=os.getuid(), source_sha256="source", projection_sha256="projection")
+        with (patch.object(sys, "argv", ["fixture"]), patch.object(sys, "stdout", output),
+              patch.object(guest_fixture, "capsule", return_value=state),
+              patch.object(guest_fixture, "verify", return_value={"inventory": self.sealed}),
+              patch.object(guest_fixture, "bootstrap"), patch.object(guest_fixture, "launch", self.launch),
+              patch.object(guest_fixture, "inventory", self.inventory),
+              patch.object(guest_fixture, "podman", self.inspect_support),
+              patch.object(guest_fixture, "seed_legacy_marker", self.seed_marker),
+              patch.object(guest_fixture, "verify_legacy_marker", self.verify_marker, create=True)):
+            guest_fixture.main()
+        return json.loads(output.getvalue())
+
+    def test_sealed_guest_decline_precedes_warm_setup_and_final_report(self):
+        result = self.run_guest()
+        self.assertEqual(self.phases, ["decline", "tools", "support", "support", "volume-create", "seed",
+                                      "hosted", "undeclared", "vault", "vault", "held"])
+        self.assertEqual(self.marker_checks, 11)
+        self.assertEqual(result["decline_inventory"], self.sealed)
+        self.assertEqual(result["inventory"], self.seeded)
+
+    def test_sealed_guest_decline_rejects_support_creation_before_tools(self):
+        self.drift = "decline"
+        with self.assertRaisesRegex(FixtureMismatch, "sealed inventory changed"):
+            self.run_guest()
+        self.assertEqual(self.phases, ["decline"])
+
+    def test_sealed_guest_warm_inventory_and_marker_drift_stop_success(self):
+        for drift, message in (("warm", "resource survived"), ("marker", "legacy marker changed"),
+                               ("final", "resource survived"), ("final-marker", "legacy marker changed")):
+            with self.subTest(drift=drift):
+                self.current = self.sealed
+                self.phases.clear()
+                self.marker_checks = 0
+                self.drift = drift
+                with self.assertRaisesRegex(FixtureMismatch, message):
+                    self.run_guest()
+                self.assertEqual(self.phases[-1], "held" if drift.startswith("final") else "hosted")
+
+
+class SealedGuestLegacyMarkerTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        home = Path(scratch).resolve()
+        host_anchors = {(info.st_dev, info.st_ino) for info in (path.stat() for path in home.parents)}
+        self.real_fstat = os.fstat
+        self.walked = set()
+
+        def synthetic_anchors(fd):
+            info = self.real_fstat(fd)
+            if (info.st_dev, info.st_ino) in host_anchors:
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_uid=0, st_mode=info.st_mode & ~0o022)
+            self.walked.add((info.st_dev, info.st_ino))
+            return info
+
+        # Model the sealed guest's protected ancestors outside the owned fixture.
+        # Directory traversal, ownership and file checks below this boundary use real metadata.
+        self.enterContext(patch.object(guest_fixture.os, "fstat", side_effect=synthetic_anchors))
+        self.storage = home / ".local/share/containers/storage"
+        self.mountpoint = self.storage / "volumes/oc-home/_data"
+        current = home
+        for part in self.mountpoint.relative_to(home).parts:
+            current /= part
+            current.mkdir(mode=0o700)
+        self.marker = self.mountpoint / "legacy-credential-marker"
+        self.enterContext(patch.object(guest_fixture, "TEST_HOME", home))
+        self.enterContext(patch.object(guest_fixture, "podman", self.inspect_volume))
+
+    def inspect_volume(self, *args):
+        self.assertEqual(args, ("volume", "inspect", "oc-home"))
+        return SimpleNamespace(stdout=json.dumps([{"Name": "oc-home", "Mountpoint": str(self.mountpoint)}]))
+
+    def test_sealed_guest_legacy_marker_rejects_unsafe_ancestor(self):
+        ancestor = self.mountpoint.parent
+        outside = self.storage / "target"
+        ancestor.rename(outside)
+        ancestor.symlink_to(outside)
+        with self.assertRaises(OSError):
+            guest_fixture.seed_legacy_marker()
+        self.assertFalse((outside / self.mountpoint.name / self.marker.name).exists())
+
+    def test_sealed_guest_legacy_marker_rejects_writable_volume_or_parent(self):
+        for directory in (self.mountpoint, self.mountpoint.parent):
+            with self.subTest(directory=directory.name):
+                self.walked.clear()
+                directory.chmod(0o770)
+                info = directory.stat()
+                with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                    guest_fixture.seed_legacy_marker()
+                self.assertIn((info.st_dev, info.st_ino), self.walked)
+                self.assertFalse(self.marker.exists())
+                directory.chmod(0o700)
+
+    def test_sealed_guest_legacy_volume_refuses_a_real_writable_host_ancestor(self):
+        public_tmp = Path("/tmp").resolve()
+        if not public_tmp.stat().st_mode & 0o022:
+            self.skipTest("The actual /tmp directory is protected")
+        with (tempfile.TemporaryDirectory(dir=public_tmp) as scratch,
+              patch.object(guest_fixture.os, "fstat", self.real_fstat)):
+            directory = Path(scratch)
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.open_legacy_volume(directory, os.getuid())
+
+    def test_sealed_guest_legacy_marker_rejects_wrong_owner(self):
+        target = self.mountpoint.stat()
+        fstat = os.fstat
+        rejected = []
+
+        def wrong_owner(fd):
+            info = fstat(fd)
+            if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                rejected.append(info.st_ino)
+                return SimpleNamespace(st_uid=target.st_uid + 1, st_mode=info.st_mode)
+            return info
+
+        with patch.object(guest_fixture.os, "fstat", side_effect=wrong_owner):
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.seed_legacy_marker()
+        self.assertEqual(rejected, [target.st_ino])
+        self.assertFalse(self.marker.exists())
+
+    def test_sealed_guest_legacy_marker_rejects_changed_contents_and_mode(self):
+        identity = guest_fixture.seed_legacy_marker()
+        guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o644)
+        with self.assertRaisesRegex(FixtureMismatch, "unsafe metadata"):
+            guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o600)
+        self.marker.write_text("different")
+        with self.assertRaisesRegex(FixtureMismatch, "legacy marker changed"):
+            guest_fixture.verify_legacy_marker(identity)
+
+    def test_sealed_guest_legacy_marker_rejects_absence_and_replacement(self):
+        identity = guest_fixture.seed_legacy_marker()
+        self.marker.rename(self.marker.with_suffix(".original"))
+        with self.assertRaises(FileNotFoundError):
+            guest_fixture.verify_legacy_marker(identity)
+        guest_fixture.seed_legacy_marker()
+        with self.assertRaisesRegex(FixtureMismatch, "marker identity changed"):
+            guest_fixture.verify_legacy_marker(identity)
 
 
 class CaptureGuardTests(unittest.TestCase):
@@ -404,7 +605,9 @@ class CaptureGuardTests(unittest.TestCase):
                     turns.dispatch(AUTHORITY, "ses_capture", history, upstream)
             self.assertIs(raised.exception, primary)
             upstream.assert_not_called()
-            claim, = turns.verified_records()
+            with self.assertRaisesRegex(FixtureMismatch, "publication is uncertain"):
+                turns.verified_evidence()
+            claim, = turns.forensic_records()
             self.assertEqual((claim["sequence"], claim["parent"], claim["actual_input"], claim["actual_output"]),
                              (1, None, None, None))
             with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
@@ -442,7 +645,8 @@ class CaptureGuardTests(unittest.TestCase):
                         return patch.object(scratch, "authorize_first_write", side_effect=move_before_authorization)
 
                     expected = FixtureMismatch if replacement else FileNotFoundError
-                    ledger, receipt, _ = self.assert_claim_fault_preserves_recovery(root, fault, expected)
+                    status = "corrupt" if replacement and phase == "final authorization" else "unavailable"
+                    ledger, receipt, _ = self.assert_claim_fault_preserves_recovery(root, fault, expected, status=status)
                     owned = ledger.with_name("owned-pending.sqlite")
                     self.assert_unresolved_claim(owned)
                     info = owned.stat()
@@ -480,7 +684,7 @@ class CaptureGuardTests(unittest.TestCase):
                 info = ledger.stat()
                 self.assertIn({"device": info.st_dev, "inode": info.st_ino}, receipt["owned_ledger_identities"])
 
-    def assert_claim_fault_preserves_recovery(self, root, fault, expected_error):
+    def assert_claim_fault_preserves_recovery(self, root, fault, expected_error, *, status="unavailable"):
         upstream = MagicMock()
         observed = {}
 
@@ -510,7 +714,7 @@ class CaptureGuardTests(unittest.TestCase):
         self.assertEqual(receipt["run_id"], ledger.parent.name)
         self.assertEqual(receipt["exposure_ledger"], ledger.name)
         self.assertTrue(any(str(ledger.parent) in note for note in raised.exception.__notes__))
-        self.assertEqual(json.loads(evidence.read_text()), {"phase": "failed", "exposure": {"status": "unavailable"}})
+        self.assertEqual(json.loads(evidence.read_text()), {"phase": "failed", "exposure": {"status": status}})
         return ledger, receipt, raised.exception
 
     def assert_unresolved_claim(self, ledger):
@@ -599,6 +803,425 @@ class CaptureGuardTests(unittest.TestCase):
     def first_turn():
         return stock_history([{"type": "message", "role": "user",
                                "content": [{"type": "input_text", "text": PROMPT}]}])
+
+    def test_loopback_observer_publishes_pending_before_worker_response(self):
+        instructions = "Synthetic stock tool instructions"
+        tools = [
+            {"type": "function", "name": name, "parameters": {"properties": props}}
+            for name, props in (("patch", {"patchText": {}}), ("read", {"path": {}}), ("shell", {}))
+        ]
+        body = {"model": MODEL, "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": PROMPT}]}],
+                "instructions": instructions, "stream": True, "store": False, "prompt_cache_key": "ses_capture",
+                "include": ["reasoning.encrypted_content"], "max_output_tokens": 16_384, "tools": tools}
+        observed = []
+        send_headers = WireHandler._stream_headers
+
+        def witness_headers(handler):
+            with closing(sqlite3.connect(journal)) as db:
+                observed.extend(db.execute("SELECT sequence, state FROM handoff").fetchall())
+            send_headers(handler)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(capture_fixture, "PORT", 0):
+            journal = Path(directory) / "exposure.sqlite"
+            with Observer("tools", journal) as observer:
+                port = observer.server_address[1]
+                serving = Thread(target=observer.serve_until_stopped, daemon=True)
+                serving.start()
+                try:
+                    with patch.object(capture_fixture, "PORT", port), patch.object(WireHandler, "_stream_headers", witness_headers), \
+                            patch.multiple("stock_worker_tools_history",
+                                           _CHAT_INSTRUCTIONS=hashlib.sha256(instructions.encode()).hexdigest(),
+                                           _TOOL_DEFINITIONS={tool["name"]: digest(tool) for tool in tools}), \
+                            closing(HTTPConnection("127.0.0.1", port, timeout=3)) as connection:
+                        connection.request("POST", AUTHORITY.route, json.dumps(body), {
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {capture_fixture.FIXTURE_BEARER}",
+                        })
+                        try:
+                            response = connection.getresponse()
+                        except OSError:
+                            if observer.error is not None:
+                                raise observer.error
+                            raise
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(b"call_worker_proof_patch", response.read())
+                finally:
+                    observer.stop(serving, capture_fixture.time.monotonic() + 4)
+                self.assertEqual(observed, [(1, "pending")])
+                self.assertIsNone(observer.error)
+                self.assertEqual(observer.upstream.writes, 1)
+                self.assertEqual(len(observer.turns.records()), 1)
+                with closing(sqlite3.connect(journal)) as db:
+                    self.assertEqual(db.execute("SELECT sequence, state FROM handoff").fetchall(), [(1, "submitted")])
+
+    def stage_pinned_handoff(self, scratch, *, text_reply=None):
+        ledger = PinnedLedger("exposure.sqlite", scratch)
+        path = scratch.root / ledger.name
+        turns = FixtureTurns(path, AUTHORITY, ledger=ledger)
+        broker, worker = socket.socketpair()
+        self.addCleanup(broker.close)
+        self.addCleanup(worker.close)
+        broker.settimeout(1)
+        worker.settimeout(1)
+        upstream = MagicMock()
+        request, _ = turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), upstream, worker=broker)
+        events = (response_events(0, {"patchText": "synthetic"}) if text_reply is None
+                  else response_events("title", reply=text_reply))
+        frames, usage = project_stream(scripted_response(events), ReasoningVault(), ("patch",), "resp_local_guard")
+        pending = turns.settle_handoff(AUTHORITY, request, frames=frames, usage=usage)
+        return turns, ledger, worker, upstream, request, pending
+
+    def assert_handoff_recovery(self, scratch, turns, ledger, error):
+        observer = MagicMock(turns=turns, requests=[])
+        with patch("sys.stderr", StringIO()):
+            retained = capture_fixture.record_capture_failure(scratch, "failure.json", observer, True,
+                                                              error, ledger, (None, None))
+        self.assertTrue(retained)
+        receipt = json.loads((scratch.root / "recovery.json").read_text())
+        self.assertEqual(receipt["exposure_ledger"], ledger.name)
+        retained = (scratch.root / ledger.name).stat()
+        self.assertIn({"device": retained.st_dev, "inode": retained.st_ino}, receipt["owned_ledger_identities"])
+        self.assertNotEqual(json.loads((scratch.root.parent / "failure.json").read_text())["exposure"]["status"],
+                            "verified")
+
+    def test_malformed_pinned_handoff_retires_during_recovery_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, _worker, upstream, _request, _pending = self.stage_pinned_handoff(scratch)
+            with closing(sqlite3.connect(scratch.root / ledger.name)) as db, db:
+                db.execute("UPDATE handoff SET batch = X'73656e74696e656c'")
+            self.assert_handoff_recovery(scratch, turns, ledger, FixtureMismatch("synthetic capture failure"))
+            history = self.first_turn()
+            with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+                turns.dispatch(AUTHORITY, "ses_capture", history, upstream)
+            upstream.assert_called_once()
+
+    def test_published_handoff_version_drift_before_frames_or_after_submission_retires(self):
+        for phase in ("before frames", "after submission"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                turns, ledger, worker, upstream, request, pending = self.stage_pinned_handoff(scratch)
+                path = scratch.root / ledger.name
+                def drift():
+                    original = path.stat()
+                    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 42_000_000))
+
+                submit = turns._submit_handoff
+
+                def drift_after_submit(*args):
+                    submit(*args)
+                    drift()
+
+                mutation = nullcontext()
+                if phase == "before frames":
+                    drift()
+                else:
+                    mutation = patch.object(turns, "_submit_handoff", side_effect=drift_after_submit)
+                with mutation, self.assertRaisesRegex(FixtureMismatch, "Published capture exposure ledger changed") as raised:
+                    turns.deliver_handoff(AUTHORITY, request, pending)
+                if phase == "before frames":
+                    worker.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        worker.recv(1)
+                else:
+                    self.assertIn(b"event: ", worker.recv(4096))
+                self.assert_handoff_recovery(scratch, turns, ledger, raised.exception)
+                history = self.first_turn()
+                with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+                    turns.dispatch(AUTHORITY, "ses_capture", history, upstream)
+                upstream.assert_called_once()
+
+    def test_published_handoff_version_drift_before_continuation_never_claims_or_sends(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch)
+            turns.deliver_handoff(AUTHORITY, request, pending)
+            path = scratch.root / ledger.name
+            version = path.stat()
+            os.utime(path, ns=(version.st_atime_ns, version.st_mtime_ns + 42_000_000))
+            causal_history = stock_history([
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": PROMPT}]},
+                {"type": "function_call", "id": "fc_local_1", "call_id": call_id(0),
+                 "name": "patch", "arguments": '{"patchText":"synthetic"}'},
+                {"type": "function_call_output", "call_id": call_id(0), "output": "synthetic tool result"},
+            ])
+            with self.assertRaisesRegex(FixtureMismatch, "Published capture exposure ledger changed") as raised:
+                turns.dispatch(AUTHORITY, "ses_capture", causal_history, upstream)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT sequence FROM exposure").fetchall(), [(1,)])
+            self.assert_handoff_recovery(scratch, turns, ledger, raised.exception)
+            upstream.assert_called_once()
+
+    def drift_completed_text_ledger(self, scratch):
+        reply = "completed synthetic text"
+        turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply=reply)
+        turns.deliver_handoff(AUTHORITY, request, pending)
+        path = scratch.root / ledger.name
+        version = path.stat()
+        os.utime(path, ns=(version.st_atime_ns, version.st_mtime_ns + 42_000_000))
+        next_turn = stock_history([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": PROMPT}]},
+            {"type": "message", "id": "msg_local_1", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": reply}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "synthetic follow-up"}]},
+        ])
+        return turns, ledger, upstream, next_turn
+
+    def test_drift_after_completed_text_never_claims_or_sends_next_turn(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, upstream, next_turn = self.drift_completed_text_ledger(scratch)
+            with self.assertRaisesRegex(FixtureMismatch, "Published capture exposure ledger changed") as raised:
+                turns.dispatch(AUTHORITY, "ses_capture", next_turn, upstream)
+            with closing(sqlite3.connect(scratch.root / ledger.name)) as db:
+                self.assertEqual(db.execute("SELECT sequence FROM exposure").fetchall(), [(1,)])
+            self.assert_handoff_recovery(scratch, turns, ledger, raised.exception)
+            upstream.assert_called_once()
+
+    def test_drift_after_completed_text_never_produces_verified_evidence(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, upstream, next_turn = self.drift_completed_text_ledger(scratch)
+            self.assert_handoff_recovery(scratch, turns, ledger, FixtureMismatch("synthetic capture failure"))
+            with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+                turns.dispatch(AUTHORITY, "ses_capture", next_turn, upstream)
+            upstream.assert_called_once()
+
+    def test_drift_first_seen_by_normal_capture_report_is_preserved_as_corrupt(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, upstream, _next_turn = self.drift_completed_text_ledger(scratch)
+            observer = MagicMock(turns=turns, requests=[])
+            with self.assertRaisesRegex(FixtureMismatch, "Published capture exposure ledger changed") as raised:
+                capture_fixture.capture_report(observer, "tools", {})
+            with patch.object(turns, "verified_evidence", side_effect=AssertionError("unsafe evidence reread")) as snapshot:
+                self.assert_handoff_recovery(scratch, turns, ledger, raised.exception)
+            snapshot.assert_not_called()
+            report = json.loads((scratch.root.parent / "failure.json").read_text())
+            self.assertEqual(report, {"phase": "failed", "exposure": {"status": "corrupt"}})
+            upstream.assert_called_once()
+
+    @staticmethod
+    def drift_journal_version(path):
+        version = path.stat()
+        os.utime(path, ns=(version.st_atime_ns, version.st_mtime_ns + 42_000_000))
+
+    def test_drift_during_export_validation_retracts_success_and_retains_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = root / "failure.json"
+            observed = {}
+            terminal_server = MagicMock()
+            terminal_server.poll.return_value = None
+
+            def start_terminal(term, *_args):
+                self.addCleanup(shutil.rmtree, Path(term.command[4]).parent, ignore_errors=True)
+
+            def seed_capture(_predicate, _description, observer):
+                observer.turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), lambda _: None)
+                observer.abort = "unsupported_event"
+                observer.upstream.writes = observer.local_titles = 1
+                observed["journal"] = observer.turns._path
+
+            def drift_in_export(_exported):
+                self.drift_journal_version(observed["journal"])
+
+            with patch.object(capture_fixture, "PORT", 0), patch.object(capture_fixture, "stock_config", return_value={}), \
+                    patch.object(capture_fixture, "await_idle", return_value={}), \
+                    patch.object(capture_fixture, "validate_refused_export", side_effect=drift_in_export), \
+                    patch.object(Terminal, "launch_server", return_value=terminal_server), \
+                    patch.object(Terminal, "await_server"), patch.object(Terminal, "start", start_terminal), \
+                    patch.object(Terminal, "await_screen", side_effect=seed_capture), patch.object(Terminal, "run"), \
+                    patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertRaisesRegex(FixtureMismatch, "Published capture exposure ledger changed"):
+                    capture(("/unused-stock-fixture",), evidence, "hosted")
+            report = json.loads(evidence.read_text())
+            self.assertEqual(report, {"phase": "failed", "exposure": {"status": "corrupt"}})
+            journal = observed["journal"]
+            self.assertTrue(journal.is_file())
+            self.assertTrue(journal.with_name("recovery.json").is_file())
+            self.assertEqual(list(root.glob(".capture-report-*")), [])
+
+    def test_drift_during_report_staging_never_exposes_verified_report(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply="done")
+            turns.deliver_handoff(AUTHORITY, request, pending)
+            evidence = scratch.root.parent / "failure.json"
+            observed = []
+            sync = os.fsync
+
+            def drift_at_stage_sync(fd):
+                result = sync(fd)
+                stages = list(scratch.root.parent.glob(".capture-report-*"))
+                if stages and not observed and os.path.samestat(os.fstat(fd), stages[0].stat()):
+                    observed.append(evidence.exists())
+                    self.drift_journal_version(scratch.root / ledger.name)
+                return result
+
+            with patch.object(capture_fixture.os, "fsync", side_effect=drift_at_stage_sync):
+                self.assert_handoff_recovery(scratch, turns, ledger, FixtureMismatch("synthetic capture failure"))
+            self.assertEqual(observed, [False])
+            self.assertEqual(json.loads(evidence.read_text()), {"phase": "failed", "exposure": {"status": "corrupt"}})
+            self.assertEqual(list(scratch.root.parent.glob(".capture-report-*")), [])
+            upstream.assert_called_once()
+
+    def commit_report_with_retirement_fault(self, scratch, turns, ledger):
+        observer = MagicMock(turns=turns, requests=[])
+        with patch("sys.stderr", StringIO()):
+            keep = capture_fixture.record_capture_failure(scratch, "failure.json", observer, True,
+                                                           FixtureMismatch("synthetic capture failure"), ledger, (None, None))
+        self.assertTrue(keep)
+        receipt = json.loads((scratch.root / "recovery.json").read_text())
+        self.assertEqual(receipt["exposure_ledger"], ledger.name)
+        self.assertEqual(list(scratch.root.parent.glob(".capture-report-*")), [])
+        return receipt
+
+    def test_post_link_drift_preserves_report_snapshot_without_retraction(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply="done")
+            turns.deliver_handoff(AUTHORITY, request, pending)
+            evidence = scratch.root.parent / "failure.json"
+            observed = []
+            retractions = []
+            sync, unlink = os.fsync, os.unlink
+
+            def drift_at_final_sync(fd):
+                result = sync(fd)
+                if evidence.is_file() and not observed:
+                    observed.append(json.loads(evidence.read_text())["exposure"]["status"])
+                    self.drift_journal_version(scratch.root / ledger.name)
+                return result
+
+            def reject_report_retraction(name, *args, **kwargs):
+                if name == evidence.name:
+                    retractions.append(name)
+                    raise OSError(errno.EIO, "synthetic report retraction failure")
+                return unlink(name, *args, **kwargs)
+
+            with patch.object(capture_fixture.os, "fsync", side_effect=drift_at_final_sync), \
+                    patch.object(capture_fixture.os, "unlink", side_effect=reject_report_retraction):
+                receipt = self.commit_report_with_retirement_fault(scratch, turns, ledger)
+            self.assertEqual(observed, ["verified"])
+            self.assertEqual(retractions, [])
+            self.assertEqual(receipt["report"], {"name": evidence.name, "publication": "durable"})
+            self.assertEqual(json.loads(evidence.read_text())["exposure"]["status"], "verified")
+            self.assertTrue((scratch.root / ledger.name).is_file())
+            upstream.assert_called_once()
+
+    def test_ambiguous_report_link_or_parent_sync_preserves_report_and_journal(self):
+        link, sync = os.link, os.fsync
+        for fault in ("link before installation", "link after installation", "parent sync"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply="done")
+                turns.deliver_handoff(AUTHORITY, request, pending)
+                evidence = scratch.root.parent / "failure.json"
+
+                def fault_link(source, destination, **options):
+                    if destination != evidence.name or fault == "parent sync":
+                        return link(source, destination, **options)
+                    if fault == "link after installation":
+                        link(source, destination, **options)
+                    raise OSError(errno.EIO, "synthetic final report link failure")
+
+                def fault_sync(fd):
+                    if (fault == "parent sync" and evidence.is_file()
+                            and os.path.samestat(os.fstat(fd), scratch.root.parent.stat())):
+                        raise OSError(errno.EIO, "synthetic report parent sync failure")
+                    return sync(fd)
+
+                with patch.object(capture_fixture.os, "link", side_effect=fault_link), \
+                        patch.object(capture_fixture.os, "fsync", side_effect=fault_sync):
+                    receipt = self.commit_report_with_retirement_fault(scratch, turns, ledger)
+                self.assertEqual(receipt["report"], {"name": evidence.name, "publication": "uncertain"})
+                self.assertTrue((scratch.root / ledger.name).is_file())
+                if fault == "link before installation":
+                    self.assertFalse(evidence.exists())
+                else:
+                    self.assertEqual(json.loads(evidence.read_text())["exposure"]["status"], "verified")
+                upstream.assert_called_once()
+
+    def test_failed_rmdir_after_journal_unlink_preserves_durable_verified_report(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply="done")
+            turns.deliver_handoff(AUTHORITY, request, pending)
+            evidence = scratch.root.parent / "failure.json"
+            rmdir = os.rmdir
+
+            def fault_rmdir(path, **options):
+                if path == scratch.root.name:
+                    self.assertFalse((scratch.root / ledger.name).exists())
+                    raise OSError(errno.EIO, "synthetic scratch rmdir failure")
+                return rmdir(path, **options)
+
+            with patch.object(capture_fixture.os, "rmdir", side_effect=fault_rmdir):
+                receipt = self.commit_report_with_retirement_fault(scratch, turns, ledger)
+            self.assertTrue(evidence.is_file(), "A durable report was lost after unlinking the journal")
+            self.assertEqual(json.loads(evidence.read_text())["exposure"]["status"], "verified")
+            self.assertEqual(receipt["report"], {"name": evidence.name, "publication": "durable"})
+            self.assertIs(receipt["journal_unlinked"], True)
+            upstream.assert_called_once()
+
+    def test_failed_report_stage_or_collision_preserves_owned_settled_journal(self):
+        sync = os.fsync
+        for failure in ("stage sync", "canonical collision"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
+                    capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+                turns, ledger, _worker, upstream, request, pending = self.stage_pinned_handoff(scratch, text_reply="done")
+                turns.deliver_handoff(AUTHORITY, request, pending)
+                evidence = scratch.root.parent / "failure.json"
+                if failure == "canonical collision":
+                    evidence.write_bytes(b"pre-existing report")
+                faulted = []
+
+                def fail_stage_sync(fd):
+                    stages = list(scratch.root.parent.glob(".capture-report-*"))
+                    if failure == "stage sync" and stages and os.path.samestat(os.fstat(fd), stages[0].stat()):
+                        faulted.append(True)
+                        raise OSError(errno.EIO, "synthetic report stage sync failure")
+                    return sync(fd)
+
+                with patch.object(capture_fixture.os, "fsync", side_effect=fail_stage_sync):
+                    receipt = self.commit_report_with_retirement_fault(scratch, turns, ledger)
+                journal = scratch.root / ledger.name
+                version = journal.stat()
+                self.assertEqual(receipt["owned_ledger_identities"], [{"device": version.st_dev, "inode": version.st_ino}])
+                self.assertNotIn("report", receipt)
+                with closing(sqlite3.connect(journal)) as db:
+                    self.assertEqual(db.execute("SELECT sequence, state FROM handoff").fetchall(), [(1, "submitted")])
+                if failure == "stage sync":
+                    self.assertEqual(faulted, [True])
+                    self.assertFalse(evidence.exists())
+                else:
+                    self.assertEqual(evidence.read_bytes(), b"pre-existing report")
+                upstream.assert_called_once()
+
+    def test_status_only_report_retains_owned_journal_when_verification_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            ledger = PinnedLedger("exposure.sqlite", scratch)
+            path = scratch.root / ledger.name
+            turns = FixtureTurns(path, AUTHORITY, ledger=ledger)
+            upstream = MagicMock()
+            turns.dispatch(AUTHORITY, "ses_capture", self.first_turn(), upstream)
+            with patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("synthetic unavailable snapshot")):
+                receipt = self.commit_report_with_retirement_fault(scratch, turns, ledger)
+            report = json.loads((scratch.root.parent / "failure.json").read_text())
+            self.assertEqual(report, {"phase": "failed", "exposure": {"status": "unavailable"}, "requests": []})
+            self.assertFalse(ledger.publication_uncertain)
+            self.assertFalse(turns.settlement_uncertain)
+            info = path.stat()
+            self.assertEqual(receipt["owned_ledger_identities"], [{"device": info.st_dev, "inode": info.st_ino}])
+            self.assertNotIn("report", receipt)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT sequence, actual_input FROM exposure").fetchall(), [(1, None)])
+            upstream.assert_called_once()
+
+    def test_failed_report_save_does_not_retain_empty_uninitialized_scratch(self):
+        with tempfile.TemporaryDirectory() as directory, capture_fixture.make_exposure_scratch(Path(directory)) as scratch:
+            ledger = PinnedLedger("uninitialized.sqlite", scratch)
+            primary = RuntimeError("synthetic capture failure")
+            with patch.object(capture_fixture, "write_capture_evidence", side_effect=OSError(errno.EIO, "report failure")):
+                retained = capture_fixture.record_capture_failure(scratch, "failure.json", None, True, primary, ledger,
+                                                                  (None, None))
+            self.assertFalse(retained)
+            scratch.discard(ledger)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_observer_joins_serving_and_handlers_with_one_remaining_budget(self):
         with tempfile.TemporaryDirectory() as directory, patch("stock_worker_tools_capture.PORT", 0), \
@@ -732,8 +1355,8 @@ class CaptureGuardTests(unittest.TestCase):
         def fail_terminal(_predicate, _description, observer):
             observed["ledger"] = observer.turns._path
             observed["observer"] = observer
-            observed["snapshot"] = MagicMock(wraps=observer.turns.verified_records)
-            observer.turns.verified_records = observed["snapshot"]
+            observed["snapshot"] = MagicMock(wraps=observer.turns.verified_evidence)
+            observer.turns.verified_evidence = observed["snapshot"]
             history = stock_history([{"type": "message", "role": "user",
                                       "content": [{"type": "input_text", "text": PROMPT}]}])
             observer.turns.dispatch(AUTHORITY, "ses_capture", history, lambda _request: None)
@@ -793,9 +1416,12 @@ class CaptureGuardTests(unittest.TestCase):
         for damage, status in ((alter_ledger, "corrupt"), (Path.unlink, "unavailable")):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
                 evidence = Path(directory) / "failure.json"
-                primary, _ = self.capture_with_failed_send(evidence, damage=damage)
+                primary, observed = self.capture_with_failed_send(evidence, damage=damage, retain=True)
                 self.assertEqual(json.loads(evidence.read_text())["exposure"], {"status": status})
                 self.assertIn(f"Synthetic exposure evidence {status}", primary.__notes__)
+                path = observed["observer"].turns._path
+                receipt = json.loads(path.with_name("recovery.json").read_text())
+                self.assertEqual(receipt["exposure_ledger"], path.name)
 
     def test_failed_capture_never_changes_existing_evidence_leaf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -804,7 +1430,7 @@ class CaptureGuardTests(unittest.TestCase):
             existing.write_text("sentinel")
             evidence = root / "failure.json"
             evidence.symlink_to(existing)
-            primary, _ = self.capture_with_failed_send(evidence)
+            primary, _ = self.capture_with_failed_send(evidence, retain=True)
             self.assertTrue(evidence.is_symlink())
             self.assertEqual(existing.read_text(), "sentinel")
             self.assertTrue(any("Unable to save secondary evidence" in note for note in primary.__notes__))
@@ -842,6 +1468,66 @@ class CaptureGuardTests(unittest.TestCase):
 
 
 class DriverGuardTests(unittest.TestCase):
+    def test_measured_admission_supervisor_and_driver_have_distinct_exact_argv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / "measured"
+            project.mkdir()
+            proc = root / "proc/25"
+            proc.mkdir(parents=True)
+            python = Path(sys.executable)
+            (proc / "exe").symlink_to(python.resolve())
+            (proc / "cwd").symlink_to(project)
+            (proc / "status").write_text("Uid:\t1001\t1001\t1001\t1001\n")
+            supervisor = project / projection_fixture.SUPERVISOR
+            supervisor.write_text("measured supervisor")
+            driver = project / projection_fixture.LAUNCH_DRIVER
+            driver.parent.mkdir(parents=True)
+            driver.write_text("measured fixture driver")
+            state = SimpleNamespace(uid=1001, supervisor_sha256=projection_fixture.path_digest(supervisor),
+                                    driver_sha256=projection_fixture.path_digest(driver))
+
+            def argv(source, *arguments, executable=python):
+                (proc / "cmdline").write_bytes(b"\0".join((os.fsencode(executable), b"-IB", os.fsencode(source),
+                                                          *arguments, b"")))
+
+            with patch.multiple(
+                projection_fixture, PROJECTED_TREE=project, PYTHON=python, Path=lambda _: root / "proc",
+                checked_node=MagicMock(), process_start=lambda _: 9,
+            ):
+                argv(supervisor, b"--admission")
+                projection_fixture.verify_supervisor(25, 9, state)
+                for extra in ((), (b"--admission", b"--admission"), (b"--other",),
+                              (b"--other", b"--admission")):
+                    argv(supervisor, *extra)
+                    with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                (proc / "cmdline").write_bytes((proc / "cmdline").read_bytes().removesuffix(b"\0"))
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_supervisor(25, 9, state)
+                for source, executable in ((driver, python), (supervisor, "/other/python3")):
+                    argv(source, b"--admission", executable=executable)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                for start, uid in ((8, 1001), (9, 1002)):
+                    refused = SimpleNamespace(uid=uid, supervisor_sha256=state.supervisor_sha256)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, start, refused)
+                argv(driver)
+                projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                  state.driver_sha256)
+                argv(driver, b"--admission")
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                      state.driver_sha256)
+
+    def test_measured_process_rejects_invalid_argument_types(self):
+        for arguments in ([b"--admission"], (b"",), ("--admission",), (b"--admission\0",)):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, "Invalid measured"):
+                projection_fixture.verify_process(25, 9, None, "unused", "unused", arguments=arguments)
+
     def test_foreground_wait_returns_the_matching_terminal_capture(self):
         term = Terminal(Path("/tmp/unopened"), {})
         expected = "Start interactive OpenCode session for instance 'default'? [y/N]"
@@ -925,28 +1611,90 @@ class DriverGuardTests(unittest.TestCase):
         upstream.assert_not_called()
 
     def test_foreground_checks_complete_disclosure_before_sending_yes(self):
-        provider = (f"Provider openai/{LABEL} [{PROVIDER}]: auth=subscription, "
+        provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                     f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
         launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "
-                  "Workspace: /sandbox/construct")
+                  f"Workspace: automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}")
         prompt = "Start interactive OpenCode session for instance 'default'? [y/N]"
         term = MagicMock()
-        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected"):
+        fallback = "No API-key fallback will be forwarded. Provider tokens stay on the workstation"
+        valid = (provider, launch, fallback, "behind isolated relays.", prompt)
+        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected",
+                        launch.replace("automatic selection for", "explicit selection for")):
             with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
                 term.await_screen.return_value = "\n".join(
-                    (provider, altered, "No API-key fallback will be forwarded.", prompt))
-                # Both prefixes matched the earlier launcher predicate.
+                    (provider, altered, fallback, prompt))
                 self.assertIn(f"Initial active model: {PROVIDER}/{MODEL}", altered)
-                self.assertIn("Workspace: /sandbox/construct", altered)
                 with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
                     confirm_foreground(term, approve=True)
                 term.type_line.assert_not_called()
                 no_slot.assert_not_called()
-        term.await_screen.return_value = "\n".join((provider, launch, "No API-key fallback will be forwarded.", prompt))
+        for altered in (valid[:1] + valid[:1] + valid[1:],
+                        (launch, provider, *valid[2:]),
+                        (*valid[:-1], prompt, "Unexpected trailing text"),
+                        ("Excluded provider google/other", *valid),
+                        (provider, launch, prompt, fallback)):
+            with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
+                term.await_screen.return_value = "\n".join(altered)
+                with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
+                    confirm_foreground(term, approve=True)
+                term.type_line.assert_not_called()
+                no_slot.assert_not_called()
+        term.await_screen.return_value = "\n".join(valid)
         with patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
             confirm_foreground(term, approve=True)
         no_slot.assert_called_once_with()
         term.type_line.assert_called_once_with("y")
+        term.type_line.reset_mock()
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(term, approve=False)
+        term.type_line.assert_called_once_with("n")
+
+    def test_foreground_launch_directory_is_explicit_and_absolute(self):
+        term = Terminal(Path("/tmp/unused-stock-terminal"), {})
+        with patch.object(term, "run") as run:
+            term.start("/source/oc-sandbox", width=160, cwd=guest_fixture.PROJECTED_TREE)
+            self.assertEqual(run.call_args.args[0:11],
+                             ("new-session", "-d", "-s", "stock", "-x", "160", "-y", "38", "-c",
+                              str(guest_fixture.PROJECTED_TREE), "/usr/bin/bash"))
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "absolute"):
+                term.start("/source/oc-sandbox", cwd="relative")
+            run.assert_not_called()
+
+    def test_current_admission_disclosure_survives_terminal_wrapping(self):
+        spec = ProviderInstanceSpec("openai", LABEL, True, "subscription")
+        ready = InstancePreflight(spec, ReadinessState.READY, (MODEL,),
+                                  route_policy="subscription (no verified spending ceiling)")
+        config = ProviderConfig((spec,), {}, LaunchDefaults(("openai", LABEL), MODEL))
+        adapter = MagicMock(requires_prepared_grant=False)
+        adapter.is_qualified.return_value = True
+        lines = []
+        terminal = MagicMock()
+        terminal.write.side_effect = lines.append
+        terminal.confirm.side_effect = lambda prompt: lines.append(prompt + " [y/N]") or True
+        plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="default",
+            config=config, adapters={"openai": adapter}, terminal=terminal,
+            workspace_description=f"automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}",
+            preflight=lambda _adapter, _spec: ready,
+        )
+        wrapped = "\n".join(part for line in lines for part in textwrap.wrap(line, width=160))
+        self.assertIn("No API-key fallback will be forwarded.", wrapped)
+        screen = MagicMock()
+        screen.await_screen.return_value = wrapped + "\n" * 33
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(screen, approve=False)
+        screen.type_line.assert_called_once_with("n")
+
+    def test_worker_directory_is_verified_before_any_worker_command(self):
+        worker = {"Id": "worker", "Pod": "owned", "State": {"Running": True},
+                  "Config": {"WorkingDir": "/wrong"}}
+        relay = {"Id": "relay", "Pod": "owned", "State": {"Running": True}}
+        with patch("stock_worker_tools_guest.run_worker") as run_worker:
+            with self.assertRaisesRegex(FixtureMismatch, "working directory"):
+                guest_fixture.verify_isolation(worker, relay)
+            run_worker.assert_not_called()
 
     def test_idle_requires_the_final_title(self):
         pending = {"messages": [{"type": "idle"}], "info": {"title": "pending"}}
