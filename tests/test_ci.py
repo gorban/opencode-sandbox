@@ -205,6 +205,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_prepared_provider_route.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_mixed_provider_launch.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_picker_fixture.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s',
+             'docs/prds/spikes/i4f/claude-picker/source-archive', '-p', 'test_*.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_picker_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_standing_approval.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_standing_policy.py'),

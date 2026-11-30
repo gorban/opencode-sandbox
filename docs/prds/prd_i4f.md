@@ -138,6 +138,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/claude-picker-artifact-bytes`). Synthetic fixtures check independent pins for sizes
   and digests, with declared image IDs reported separately. Checking the real archives,
   archive format, image import, and sealed execution remains open.
+- [x] Stage the [verified source in unprivileged quarantine](spikes/i4f/claude-picker/source-archive/README.md#unprivileged-source-materialization)
+  (`codex/claude-source-materialization`). The frozen picker archive replay matched 630 files
+  and 92 directories. Read-only promotion, the image cache producer, and the three sealed
+  picker runs remain open.
 
 ## Offline stock tool proof
 
