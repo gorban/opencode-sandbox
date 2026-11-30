@@ -176,11 +176,13 @@ def _json(raw: bytes) -> object:
 def verify_list(scope: Scope, expected: ExpectedRole, evidence: RoleEvidence) -> str:
     """Return the private ID for this generation's completed singleton LIST."""
     sessions = _json(_completed_stdout(scope, "list", expected, evidence))
-    if type(sessions) is not list or len(sessions) != 1:
-        raise ExportProofError("stock LIST did not return exactly one session")
-    session = sessions[0]
+    shape_error = "stock LIST did not return exactly one session"
+    if type(sessions) is not list:
+        raise ExportProofError(shape_error)
+    _require(len(sessions) == 1, shape_error)
+    (session,) = sessions
     if type(session) is not dict:
-        raise ExportProofError("stock LIST did not return exactly one session")
+        raise ExportProofError(shape_error)
     session_id = session.get("id")
     _require(_session_id(session_id), "invalid stock LIST session ID")
     return session_id

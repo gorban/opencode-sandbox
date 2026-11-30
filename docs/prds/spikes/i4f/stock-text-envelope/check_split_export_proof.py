@@ -165,14 +165,17 @@ class SplitExportProofTest(unittest.TestCase):
             self.verify(export_pin=expected, exported=evidence)
 
     def test_wrong_scope_refuses_even_matching_role_pin(self):
-        for field_name, value in (
-            ("generation", "00000000000000000000000000000002"),
-            ("source_sha256", digest(b"other source")),
-            ("custody_sha256", digest(b"other custody")),
-            ("shutdown_sha256", digest(b"other shutdown")),
+        for field_name, scope in (
+            ("generation", Scope(SCOPE.source_sha256, "00000000000000000000000000000002",
+                                 SCOPE.custody_sha256, SCOPE.shutdown_sha256)),
+            ("source_sha256", Scope(digest(b"other source"), SCOPE.generation,
+                                    SCOPE.custody_sha256, SCOPE.shutdown_sha256)),
+            ("custody_sha256", Scope(SCOPE.source_sha256, SCOPE.generation,
+                                     digest(b"other custody"), SCOPE.shutdown_sha256)),
+            ("shutdown_sha256", Scope(SCOPE.source_sha256, SCOPE.generation,
+                                      SCOPE.custody_sha256, digest(b"other shutdown"))),
         ):
             with self.subTest(field=field_name):
-                scope = replace(SCOPE, **{field_name: value})
                 expected, evidence = role_fixture("list", self.listed.stdout, scope=scope)
                 with self.assertRaisesRegex(ExportProofError, SCOPE_MISMATCH):
                     self.verify(list_pin=expected, listed=evidence)
