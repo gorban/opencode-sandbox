@@ -4766,9 +4766,10 @@ CREATE UNIQUE INDEX idx_human_inbox_supersedes
 - A back-edge (`verify_failed` or `gate_request_changes`) gives the next pass a new `step_id`
   (`<lane>.s<n>`), so its items never mix with the earlier pass.
 
-**Existing stores:** the Wave 1C migration adds the columns (`replacement_seq = 0`,
-`supersedes_item_id = NULL` for existing rows), builds the indexes, and refuses to proceed if two
-existing items would collide. Wave 1B posts one item per gate step, so no collision is expected.
+**Existing stores:** the Wave 1C migration rebuilds `human_inbox_items` (6.7, Migration and legacy
+origin), setting `replacement_seq = 0` and `supersedes_item_id = NULL` for existing rows, builds the
+indexes, and refuses to proceed if two existing items would collide. Wave 1B posts one item per gate
+step, so no collision is expected.
 
 **Squatting test (extends V10):** an `orchestrator_advisory` and a `supervision_escalation` that name
 the same `(workflow_run_id, lane_key, step_id)`, both open and both resolved, do not stop `post_gate`
@@ -4855,21 +4856,28 @@ does not reveal that the other awakeable exists.
 
 **Migration and legacy origin.** SQLite cannot add a table check or a deferred reference to an
 existing table with `ALTER TABLE`, and two tables reference `workflow_awakeables` immediately
-(`workflow_lane_state.awaiting_awakeable_ref` and `human_inbox_items.awakeable_ref`). The Wave 1C
-migration therefore uses SQLite's documented table-rebuild sequence on the exclusive migration
-connection:
+(`workflow_lane_state.awaiting_awakeable_ref` and `human_inbox_items.awakeable_ref`). The 6.2, 6.5
+and 6.8 checks on `human_inbox_items` cannot be added that way either. The Wave 1C migration
+therefore rebuilds both tables with SQLite's documented table-rebuild sequence, in one transaction
+on the exclusive migration connection:
 
 1. Outside any transaction, run `PRAGMA foreign_keys = OFF` (SQLite ignores it inside one). A
    `try ... finally` restores `PRAGMA foreign_keys = ON` after `COMMIT` or `ROLLBACK` and re-reads
    it, refusing to continue unless it is `1`.
-2. `BEGIN IMMEDIATE`. Create `workflow_awakeables_new` with the new column, check, and the existing
-   columns and constraints. Copy every row with its `token_hash` unchanged and the verified
-   `item_id` (below).
-3. `DROP TABLE workflow_awakeables`, then `ALTER TABLE workflow_awakeables_new RENAME TO
-   workflow_awakeables`. The old table is never renamed: with `legacy_alter_table = OFF`, renaming
-   it would rewrite the two incoming references to point at the renamed table.
-4. Recreate `idx_workflow_awakeables_open_lane`, `idx_workflow_awakeables_run_open`,
-   `idx_workflow_awakeables_item` and the `item_id` trigger.
+2. `BEGIN IMMEDIATE`. Create `workflow_awakeables_new` and `human_inbox_items_new` with the new
+   columns and checks and every existing column and constraint. Copy every row with its
+   `token_hash` and `item_id` unchanged, the verified `workflow_awakeables.item_id` (below), and
+   the new `human_inbox_items` columns: `replacement_seq = 0` and `supersedes_item_id = NULL` for
+   every row; for host gate rows, `gate_kind = 'code_review'` (the only gate the built-in pipeline
+   posts) and `audience_role` from the 6.1 mapping of the row's awakeable; `NULL` for both on other
+   rows.
+3. Drop each old table, then rename its `_new` table to the old name. An old table is never
+   renamed: with `legacy_alter_table = OFF`, renaming it would rewrite incoming references to point
+   at the renamed table.
+4. Recreate every index and trigger of both tables: `idx_workflow_awakeables_open_lane`,
+   `idx_workflow_awakeables_run_open`, `idx_workflow_awakeables_item`, the existing
+   `human_inbox_items` indexes, the 6.5 step indexes, and the `item_id`, `gate_kind` and
+   `audience_role` triggers.
 5. Run `PRAGMA foreign_key_check`; roll back and abort on any row. Otherwise `COMMIT`.
 
 The backfilled `item_id` comes only from verified origin evidence, never from the mutable
@@ -4910,20 +4918,22 @@ the refusal code, and asserts that the run, lane, step, item, awakeable and even
 `PRAGMA foreign_keys = ON`:
 
 - **Origin mismatch reaches the guard.** Two open items A and B, in different runs, with awakeables
-  a and b. In one fixture transaction, one `UPDATE` per step so the unique `awakeable_ref` index,
-  both foreign keys and the item checks hold throughout: set A to `lane_paused = 0` with no
-  `awakeable_ref`, point B at a, then point A at b with `lane_paused = 1` again. A `reject` on A
-  reaches row 1 with a live, unconsumed, unexpired b whose `item_id` is B, is refused
-  `UNAUTHORIZED`, and leaves both items, both awakeables and both runs unchanged. (Checked in an
-  in-memory SQLite control with `PRAGMA foreign_keys = ON`: the swap commits and
-  `foreign_key_check` is empty.)
+  a and b. In one fixture transaction, one statement per step so the unique `awakeable_ref` index,
+  both foreign keys and every table check (including the 6.2 gate check) hold throughout: insert a
+  temporary awakeable c that is already consumed and has no `item_id`, point A at c, point B at a,
+  point A at b, then delete c. A `reject` on A reaches row 1 with a live, unconsumed, unexpired b
+  whose `item_id` is B, is refused `UNAUTHORIZED`, and leaves both items, both awakeables and both
+  runs unchanged. (Checked in an in-memory SQLite control with `PRAGMA foreign_keys = ON` and the
+  Wave 1C checks: the swap commits and `foreign_key_check` is empty.) The same swap builds the
+  pre-migration store for the migration test.
 - **Fresh post.** `post_gate` inserts the awakeable, then the item, and commits with no `UPDATE` to
   `item_id`; an `UPDATE` of `item_id` afterwards is refused by the trigger.
-- **Migration.** A Wave 1B store migrates with `PRAGMA foreign_key_check` empty and every existing
-  `item_id` and `token_hash` unchanged. Afterwards, the `sqlite_master` DDL of `human_inbox_items`
-  and `workflow_lane_state` still references `workflow_awakeables(token_hash)`, and
-  `PRAGMA foreign_keys` reads `1`; a migration that fails part-way also leaves it at `1`. Before
-  migration, a store where an open item's
+- **Migration.** A Wave 1B store migrates with `PRAGMA foreign_key_check` empty, every existing
+  `human_inbox_items.item_id` and `workflow_awakeables.token_hash` unchanged, and the new
+  `workflow_awakeables.item_id` filled only from verified origin evidence. Afterwards, the
+  `sqlite_master` DDL of `human_inbox_items` and `workflow_lane_state` still references
+  `workflow_awakeables(token_hash)`, and `PRAGMA foreign_keys` reads `1`; a migration that fails
+  part-way also leaves it at `1`. Before migration, a store where an open item's
   `awakeable_ref` has been rewritten to another run's live awakeable (same swap as above) makes the
   migration refuse and name both runs; the same swap on consumed awakeables migrates with
   `item_id = NULL` for them.
@@ -4962,8 +4972,9 @@ skip every pin check and could be approved without a verified snapshot. Three la
    An approving action on a `require_commit_pin` state is refused `TARGET_CHANGED` unless a
    `GateSnapshotPin` was verified in the same transaction (Section 3 §4.4).
 
-Tests: a `code_review` item with `gate_kind` changed to `decision` (written around the trigger by
-the fixture) is unprojectable and every action on it is refused with no mutation; the same with all
+Tests: a `code_review` item with `gate_kind` changed to `decision` (the fixture writes it with
+`PRAGMA ignore_check_constraints = ON` and the trigger dropped, then restores both) is unprojectable
+and every action on it is refused with no mutation; the same with all
 pin columns cleared is refused at apply by the plan check; a forged decision-shaped `approve` is
 never settled without a verified pin.
 
