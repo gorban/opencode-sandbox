@@ -40,8 +40,10 @@ CHUNK = 128 * 1024
 OID = re.compile(r"[0-9a-f]{40}")
 CASE = re.compile(r"[0-9a-f]{32}")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
-PATH = re.compile(r"[\x20-\x7e]+")
+PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]+")
 GIT_MODE = {b"100644", b"100755"}
+OCI_SHA_PREFIX = "sha256:"
+CLEANUP_FAILURE = "could not completely discard owned scratch stage"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +145,7 @@ def _is_oid(value):
 
 
 def _path(value):
-    _require(type(value) is str and PATH.fullmatch(value) and "\\" not in value
+    _require(type(value) is str and PRINTABLE_ASCII.fullmatch(value) and "\\" not in value
              and all(part not in ("", ".", "..") for part in value.split("/")),
              "invalid relative inventory path")
     return value
@@ -189,8 +191,15 @@ def _padding(size):
 
 def _roles(value):
     return (type(value) is tuple and bool(value)
-            and all(type(role) is str and role for role in value)
+            and all(type(role) is str and PRINTABLE_ASCII.fullmatch(role) for role in value)
             and tuple(sorted(set(value))) == value)
+
+
+def _git_origin_path(origin):
+    _require(type(origin) is GitOrigin and _is_oid(origin.blob), "invalid Git origin pin")
+    path = _path(origin.repo_path)
+    _require(path != "oc-sandbox", "launcher restricted to provenance")
+    return path
 
 
 def _selection(selection):
@@ -218,17 +227,14 @@ def _selection(selection):
                  "invalid reviewed member pin")
         _ustar_path(member.path)
         paths.append(member.path)
+        origin_path = None
         if member.origin is None:
             config_count += 1
             _require(member.sha256 == selection.config_sha256 == CONFIG_SHA, "fixed config pin mismatch")
         else:
-            _require(type(member.origin) is GitOrigin and _is_oid(member.origin.blob), "invalid Git origin pin")
-            origin_path = _path(member.origin.repo_path)
-            _require(origin_path != "oc-sandbox", "launcher restricted to provenance")
+            origin_path = _git_origin_path(member.origin)
             origins.append(origin_path)
-            if origin_path == CAPTURE:
-                _require(member.sha256 == controller.capture_sha256, "packed capture digest mismatch")
-        if member.path.rsplit("/", 1)[-1] == "capture.py":
+        if origin_path == CAPTURE or member.path.rsplit("/", 1)[-1] == "capture.py":
             _require(member.sha256 == controller.capture_sha256, "packed capture digest mismatch")
     _inventory(paths)
     _inventory(origins)
@@ -373,9 +379,9 @@ def _archive_records(files):
              "measured archive size mismatch")
     oci = {
         "bytes": image["bytes"], "sha256": image["sha256"],
-        "converted_manifest_sha256": image["manifest"].removeprefix("sha256:"),
-        "source_local_manifest_sha256": image["source_local_manifest_pin"].removeprefix("sha256:"),
-        "config_sha256": image["config_id"].removeprefix("sha256:"),
+        "converted_manifest_sha256": image["manifest"].removeprefix(OCI_SHA_PREFIX),
+        "source_local_manifest_sha256": image["source_local_manifest_pin"].removeprefix(OCI_SHA_PREFIX),
+        "config_sha256": image["config_id"].removeprefix(OCI_SHA_PREFIX),
         "closure_sha256": _sha(_canonical(image)),
     }
     return oci, {key: value for key, value in source.items() if key != "file"}, image["layers"]
@@ -650,6 +656,16 @@ def _assemble_stage(stage, repo, selection, data, copies):
         return receipt
 
 
+def _try_cleanup(remove, name, directory, failure):
+    try:
+        remove(name, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        if CLEANUP_FAILURE not in getattr(failure, "__notes__", ()):
+            failure.add_note(CLEANUP_FAILURE)
+
+
 def assemble(trusted_repo, reviewed_selection, held_data_inputs):
     """Create an exclusive package under a trusted, private scratch parent.
 
@@ -678,26 +694,25 @@ def assemble(trusted_repo, reviewed_selection, held_data_inputs):
             _require(stat.S_IMODE(_identity(parent).mode) == 0o700 and os.fstat(parent).st_uid == os.geteuid(),
                      "unsafe scratch parent")
             _provenance(trusted_repo, selection.controller)
+            output_path = Path(data.scratch_parent).absolute()
             stage_name = Path(tempfile.mkdtemp(prefix="split-package-", dir=f"/proc/self/fd/{parent}")).name
-            stage_path = Path(data.scratch_parent).absolute() / stage_name
-            complete = False
+            stage_path = output_path / stage_name
             try:
                 with _opened(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent) as stage:
                     try:
                         receipt = _assemble_stage(stage, trusted_repo, selection, data, copies)
                         with _opened(stage_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) as current:
                             _require(_identity(current) == receipt.stage, "scratch stage path changed")
-                    except BaseException:
+                    except BaseException as failure:
                         for name in STAGE_FILES:
-                            try:
-                                os.unlink(name, dir_fd=stage)
-                            except FileNotFoundError:
-                                pass
+                            _try_cleanup(os.unlink, name, stage, failure)
                         raise
-                complete = True
-                return Assembly(stage_path, receipt)
-            finally:
-                if not complete:
-                    os.rmdir(stage_name, dir_fd=parent)
+            except BaseException as failure:
+                _try_cleanup(os.rmdir, stage_name, parent, failure)
+                raise
+            return Assembly(stage_path, receipt)
     except OSError as error:
-        raise PreflightError("trusted source or held assembly input unavailable") from error
+        public_error = PreflightError("trusted source or held assembly input unavailable")
+        if CLEANUP_FAILURE in getattr(error, "__notes__", ()):
+            public_error.add_note(CLEANUP_FAILURE)
+        raise public_error from error

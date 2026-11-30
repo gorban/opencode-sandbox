@@ -24,6 +24,11 @@ TEST_IMAGE = b"synthetic stock OCI data"
 TEST_SOURCE = b"synthetic image-build source data"
 FIRST_PATH = "zero"
 SECOND_PATH = "z" * 105 + "/module"
+FD_DIRECTORY = "/proc/self/fd"
+SHORT_CAPACITY_ERROR = "falls short"
+REVIEWED_INVENTORY_ERROR = "reviewed inventory"
+TEST_MODULE = "module[1]"
+TEST_SHA_PREFIX = "sha256:"
 
 
 def sha(raw):
@@ -50,11 +55,11 @@ def measure_fixture(image_fd, source_fd):
             raise ERROR("synthetic intake pin mismatch")
     oci = {
         "file": IMAGE, "bytes": len(TEST_IMAGE), "sha256": sha(TEST_IMAGE),
-        "manifest": "sha256:" + "a" * 64, "source_local_manifest_pin": "sha256:" + "b" * 64,
-        "config_id": "sha256:" + "c" * 64, "config_runtime": {"synthetic": True},
+        "manifest": TEST_SHA_PREFIX + "a" * 64, "source_local_manifest_pin": TEST_SHA_PREFIX + "b" * 64,
+        "config_id": TEST_SHA_PREFIX + "c" * 64, "config_runtime": {"synthetic": True},
         "referenced_blob_count": 3,
-        "layers": [{"digest": "sha256:" + "d" * 64, "bytes": 10,
-                    "diff_id": "sha256:" + "e" * 64, "expanded_bytes": 200}],
+        "layers": [{"digest": TEST_SHA_PREFIX + "d" * 64, "bytes": 10,
+                    "diff_id": TEST_SHA_PREFIX + "e" * 64, "expanded_bytes": 200}],
         "elf": {"stock": {"sha256": "f" * 64}}, "aliases": {"loader": "libc"},
     }
     source = {
@@ -77,10 +82,10 @@ class PackageChecks(unittest.TestCase):
         capture.write_bytes(Path(__file__).with_name("capture.py").read_bytes())
         launcher = b'#!/bin/bash\natomic_host_file "$BUILD/Containerfile.agent" 0644 <<\'EOF\'\nFROM fixture\nEOF\n'
         (self.repo / "oc-sandbox").write_bytes(launcher)
-        (self.repo / "module[1]").write_bytes(b"trusted tool\n")
-        (self.repo / "module[1]").chmod(0o755)
+        (self.repo / TEST_MODULE).write_bytes(b"trusted tool\n")
+        (self.repo / TEST_MODULE).chmod(0o755)
         (self.repo / "empty").touch()
-        (self.repo / "link").symlink_to("module[1]")
+        (self.repo / "link").symlink_to(TEST_MODULE)
         self.git("add", ".")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "fixture")
         head = self.git("rev-parse", "HEAD")
@@ -88,7 +93,7 @@ class PackageChecks(unittest.TestCase):
         self.controller = package.Controller(head, tree, sha(launcher), sha(b"FROM fixture\n"), sha(capture.read_bytes()))
         self.selection = package.Selection("1234567890abcdef" * 2, "2026-11-30", self.controller, (
             self.pin(FIRST_PATH, "empty", ("controller",)),
-            self.pin(SECOND_PATH, "module[1]", ("observer", "terminal")),
+            self.pin(SECOND_PATH, TEST_MODULE, ("observer", "terminal")),
         ), 512)
         self.image_fd = self.data_file(IMAGE, TEST_IMAGE)
         self.source_fd = self.data_file(SOURCE, TEST_SOURCE)
@@ -163,30 +168,42 @@ class PackageChecks(unittest.TestCase):
             built = self.assemble(selection, data)
             self.assertEqual(self.verify(built.stage, selection=selection, pins=built.measurement.pins),
                              built.measurement)
+            wrong_config = replace(data, fixed_config=b"unexpected")
             with self.assertRaisesRegex(ERROR, "config bytes"):
-                self.assemble(selection, replace(data, fixed_config=b"unexpected"))
+                self.assemble(selection, wrong_config)
+            second_config = replace(pin, path="second")
+            duplicate = replace(selection, members=(pin, second_config, *self.selection.members))
             with self.assertRaisesRegex(ERROR, "config count"):
-                self.assemble(replace(selection, members=(pin, replace(pin, path="second"), *self.selection.members)), data)
+                self.assemble(duplicate, data)
+            missing_pin = replace(selection, config_sha256=None)
             with self.assertRaisesRegex(ERROR, "config pin"):
-                self.assemble(replace(selection, config_sha256=None), data)
+                self.assemble(missing_pin, data)
             with self.assertRaisesRegex(ERROR, "unrequested fixed config"):
                 self.assemble(self.selection, data)
 
     def test_independent_case_date_and_provenance(self):
         built = self.assemble()
-        for change in (dict(case_id="2" * 32), dict(utc_day="2026-11-29"), dict(
-            controller=replace(self.controller, launcher_sha256="9" * 64),
-        )):
+        for change in (
+            {"case_id": "2" * 32},
+            {"utc_day": "2026-11-29"},
+            {"controller": replace(self.controller, launcher_sha256="9" * 64)},
+        ):
+            selection = replace(self.selection, **change)
             with self.subTest(change=change), self.assertRaisesRegex(ERROR, "case|provenance"):
-                self.verify(built.stage, selection=replace(self.selection, **change))
-        for change in (dict(tree="0" * 40), dict(commit=self.controller.tree),
-                       dict(launcher_sha256="a" * 64), dict(containerfile_agent_sha256="a" * 64),
-                       dict(capture_sha256="a" * 64)):
+                self.verify(built.stage, selection=selection)
+        for change in (
+            {"tree": "0" * 40}, {"commit": self.controller.tree},
+            {"launcher_sha256": "a" * 64}, {"containerfile_agent_sha256": "a" * 64},
+            {"capture_sha256": "a" * 64},
+        ):
+            controller = replace(self.controller, **change)
+            selection = replace(self.selection, controller=controller)
             with self.subTest(change=change), self.assertRaisesRegex(ERROR, "commit|provenance"):
-                self.assemble(replace(self.selection, controller=replace(self.controller, **change)))
-        for change in (dict(utc_day="2026-02-29"), dict(case_id="0" * 32)):
+                self.assemble(selection)
+        for change in ({"utc_day": "2026-02-29"}, {"case_id": "0" * 32}):
+            selection = replace(self.selection, **change)
             with self.subTest(change=change), self.assertRaisesRegex(ERROR, "case ID|UTC day"):
-                self.assemble(replace(self.selection, **change))
+                self.assemble(selection)
 
     def test_literal_git_entry_modes_and_blob_pins(self):
         first, second = self.selection.members
@@ -197,8 +214,10 @@ class PackageChecks(unittest.TestCase):
             (replace(second.origin, repo_path="module*"), second.sha256, "literal Git"),
             (replace(second.origin, repo_path="oc-sandbox"), second.sha256, "launcher restricted"),
         ):
+            member = replace(second, origin=origin, sha256=digest)
+            selection = replace(self.selection, members=(first, member))
             with self.subTest(origin=origin), self.assertRaisesRegex(ERROR, expected):
-                self.assemble(replace(self.selection, members=(first, replace(second, origin=origin, sha256=digest))))
+                self.assemble(selection)
         stage = self.assemble().stage
         origin = replace(second.origin, blob=first.origin.blob)
         self.update(stage, lambda manifest: manifest["control"]["members"][1]["origin"].update(blob=origin.blob))
@@ -213,24 +232,27 @@ class PackageChecks(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ERROR, key.split("_")[0] + " pin"):
                 self.verify(built.stage, pins=wrong)
         (built.stage / MANIFEST).write_bytes(b"invalid JSON")
-        with patch.object(package, "_read_manifest", side_effect=AssertionError("decoded before checking pin")):
-            with self.assertRaisesRegex(ERROR, "manifest pin"):
-                self.verify(built.stage, pins=built.measurement.pins)
+        with (
+            patch.object(package, "_read_manifest", side_effect=AssertionError("decoded before checking pin")),
+            self.assertRaisesRegex(ERROR, "manifest pin"),
+        ):
+            self.verify(built.stage, pins=built.measurement.pins)
 
     def test_repinned_manifest_does_not_expand_selection(self):
         stage = self.assemble().stage
         original = (stage / MANIFEST).read_bytes()
         for mutate, expected in (
             (lambda record: record["control"]["members"].append(record["control"]["members"][0]), "member count"),
-            (lambda record: record["control"]["members"][0].update(roles=["stock"]), "reviewed inventory"),
+            (lambda record: record["control"]["members"][0].update(roles=["stock"]), REVIEWED_INVENTORY_ERROR),
             (lambda record: record["capacity"].update(evidence_bytes=511), "evidence budget"),
-            (lambda record: record["control"]["members"][0].update(bytes=False), "reviewed inventory"),
-            (lambda record: record["control"]["members"][0]["origin"].update(extra=True), "reviewed inventory"),
+            (lambda record: record["control"]["members"][0].update(bytes=False), REVIEWED_INVENTORY_ERROR),
+            (lambda record: record["control"]["members"][0]["origin"].update(extra=True), REVIEWED_INVENTORY_ERROR),
         ):
-            with self.subTest(expected=expected), self.assertRaisesRegex(ERROR, expected):
+            with self.subTest(expected=expected):
                 (stage / MANIFEST).write_bytes(original)
                 self.update(stage, mutate)
-                self.verify(stage)
+                with self.assertRaisesRegex(ERROR, expected):
+                    self.verify(stage)
 
     def test_json_encoding_key_closure_and_caps(self):
         stage = self.assemble().stage
@@ -243,9 +265,10 @@ class PackageChecks(unittest.TestCase):
             (json_bytes({**json.loads(original), "unreviewed": True}), "field set"),
             (b" " * (package.MAX_MANIFEST + 1), "size outside"),
         ):
-            with self.subTest(expected=expected), self.assertRaisesRegex(ERROR, expected):
+            with self.subTest(expected=expected):
                 path.write_bytes(data)
-                self.verify(stage)
+                with self.assertRaisesRegex(ERROR, expected):
+                    self.verify(stage)
 
     def test_manifest_and_control_include_their_exact_upper_bounds(self):
         stage = self.assemble().stage
@@ -266,8 +289,9 @@ class PackageChecks(unittest.TestCase):
         package._read_manifest(json_bytes(manifest), selection)
         manifest["control"]["bytes"] += package.BLOCK
         manifest["control"]["members"][0]["bytes"] += package.BLOCK
+        oversized = json_bytes(manifest)
         with self.assertRaisesRegex(ERROR, "invalid control archive pin"):
-            package._read_manifest(json_bytes(manifest), selection)
+            package._read_manifest(oversized, selection)
 
     def test_exact_ustar_path_fields_and_termination(self):
         stage = self.assemble().stage
@@ -280,24 +304,39 @@ class PackageChecks(unittest.TestCase):
         for at, value, message in ((104, b"6", "header"), (156, b"1", "header"),
                                    (124, b"\x80", "header"), (155, b"\0", "header"),
                                    (1040, b"\x01", "padding"), (len(control) - 1, b"x", "terminator")):
-            with self.subTest(at=at), self.assertRaisesRegex(ERROR, message):
+            with self.subTest(at=at):
                 self.change_control(stage, control[:at] + value + control[at + 1:])
-                self.verify(stage)
+                with self.assertRaisesRegex(ERROR, message):
+                    self.verify(stage)
         self.change_control(stage, control + bytes(512))
         with self.assertRaisesRegex(ERROR, "control size mismatch"):
             self.verify(stage)
+
+    def test_role_names_require_printable_ascii(self):
+        first, second = self.selection.members
+        for role in ("stock\nreader", "stock\0reader", "stock-café"):
+            member = replace(first, roles=(role,))
+            selection = replace(self.selection, members=(member, second))
+            with self.subTest(role=role), self.assertRaisesRegex(ERROR, "invalid reviewed member pin"):
+                self.assemble(selection)
 
     def test_paths_and_count_limits(self):
         first, second = self.selection.members
         for path in ("/x", "x/", "x//y", "../x", ".", "x/./z", "a\\b", "é", "raw\n", "a" * 101,
                      "a" * 156 + "/file", first.path, first.path + "/x"):
+            member = replace(second, path=path)
+            selection = replace(self.selection, members=(first, member))
             with self.subTest(path=path), self.assertRaisesRegex(ERROR, "path|collision"):
-                self.assemble(replace(self.selection, members=(first, replace(second, path=path))))
+                self.assemble(selection)
         for origin_path in ("../x", "empty", "empty/x"):
+            origin = replace(second.origin, repo_path=origin_path)
+            member = replace(second, origin=origin)
+            selection = replace(self.selection, members=(first, member))
             with self.subTest(path=origin_path), self.assertRaisesRegex(ERROR, "path|collision"):
-                self.assemble(replace(self.selection, members=(first, replace(second, origin=replace(second.origin, repo_path=origin_path)))))
+                self.assemble(selection)
+        selection = replace(self.selection, members=(first,) * 129)
         with self.assertRaisesRegex(ERROR, "member count"):
-            self.assemble(replace(self.selection, members=(first,) * 129))
+            self.assemble(selection)
         self.assertEqual(package.MAX_CONTROL, 134_152_192)
         self.assertEqual(len(package._header("a" * 155 + "/" + "b" * 100, 0)), 512)
         with self.assertRaisesRegex(ERROR, "member size"):
@@ -315,8 +354,8 @@ class PackageChecks(unittest.TestCase):
         with self.assertRaisesRegex(ERROR, "unsafe held package file"):
             self.verify(stage, pins=pins)
         image.chmod(0o400)
+        (stage / "extra").touch()
         with self.assertRaisesRegex(ERROR, "inventory"):
-            (stage / "extra").touch()
             self.verify(stage, pins=pins)
         (stage / "extra").unlink()
         for kind in ("hardlink", "symlink", "fifo"):
@@ -338,7 +377,7 @@ class PackageChecks(unittest.TestCase):
                 stage = self.assemble().stage
                 pins = independent_pins(stage)
 
-                def drift(*args):
+                def drift(*args, change=change, stage=stage):
                     if change == "same-bytes-inode":
                         other = self.scratch / "replacement"
                         other.write_bytes(TEST_SOURCE)
@@ -350,19 +389,22 @@ class PackageChecks(unittest.TestCase):
                         (stage / SOURCE).chmod(0o400)
                     return measure_fixture(*args)
 
-                with patch.object(package.musl_intake, "measure_archives", side_effect=drift):
-                    with self.assertRaisesRegex(ERROR, "changed|inventory"):
-                        self.verify(stage, pins=pins)
+                with (
+                    patch.object(package.musl_intake, "measure_archives", side_effect=drift),
+                    self.assertRaisesRegex(ERROR, "changed|inventory"),
+                ):
+                    self.verify(stage, pins=pins)
 
     def test_intake_and_capacity_match_independent_observations(self):
         built = self.assemble()
         stage = built.stage
         original = (stage / MANIFEST).read_bytes()
         for record, field in (("oci", "closure_sha256"), ("image_build_source", "sha256")):
-            with self.subTest(record=record), self.assertRaisesRegex(ERROR, "held OCI or image-build source"):
+            with self.subTest(record=record):
                 (stage / MANIFEST).write_bytes(original)
-                self.update(stage, lambda manifest: manifest[record].update({field: "0" * 64}))
-                self.verify(stage)
+                self.update(stage, lambda manifest, record=record, field=field: manifest[record].update({field: "0" * 64}))
+                with self.assertRaisesRegex(ERROR, "held OCI or image-build source"):
+                    self.verify(stage)
         (stage / MANIFEST).write_bytes(original)
         required = built.measurement.required_bytes
         self.assertEqual(required, (stage / CONTROL).stat().st_size + 65536 + len(TEST_SOURCE)
@@ -371,7 +413,7 @@ class PackageChecks(unittest.TestCase):
         self.assertEqual(receipt.pins, built.measurement.pins)
         self.assertEqual(receipt.required_bytes, required)
         for capacity in (package.Capacity(required - 1, required), package.Capacity(required, required - 1)):
-            with self.subTest(capacity=capacity), self.assertRaisesRegex(ERROR, "falls short"):
+            with self.subTest(capacity=capacity), self.assertRaisesRegex(ERROR, SHORT_CAPACITY_ERROR):
                 self.verify(stage, capacity=capacity)
         self.update(stage, lambda manifest: manifest["capacity"].update(required_bytes=required - 1))
         with self.assertRaisesRegex(ERROR, "measured budget"):
@@ -381,18 +423,45 @@ class PackageChecks(unittest.TestCase):
         with self.assertRaisesRegex(ERROR, "synthetic intake pin"):
             self.verify(stage)
 
+    def test_scratch_rmdir_failure_keeps_the_primary_error(self):
+        insufficient = package.Capacity(1, 1)
+        data = replace(self.data, capacity=insufficient)
+        with (
+            patch.object(package.os, "rmdir", side_effect=PermissionError("private cleanup detail")) as cleanup,
+            self.assertRaisesRegex(ERROR, SHORT_CAPACITY_ERROR) as caught,
+        ):
+            self.assemble(data=data)
+        cleanup.assert_called_once()
+        self.assertEqual(caught.exception.__notes__, ["could not completely discard owned scratch stage"])
+
+    def test_scratch_rmdir_note_survives_primary_oserror_wrapper(self):
+        failure = OSError("primary diagnostic detail")
+        failure.add_note("unrelated cause note")
+        with (
+            patch.object(package, "_assemble_stage", side_effect=failure),
+            patch.object(package.os, "rmdir", side_effect=PermissionError("private cleanup detail")) as cleanup,
+            self.assertRaisesRegex(ERROR, "^trusted source or held assembly input unavailable$") as caught,
+        ):
+            self.assemble()
+        cleanup.assert_called_once()
+        self.assertIs(caught.exception.__cause__, failure)
+        self.assertEqual(getattr(caught.exception, "__notes__", None),
+                         ["could not completely discard owned scratch stage"])
+
     def test_failure_closes_owned_fds_and_cleans_partial_stage(self):
-        before = set(os.listdir("/proc/self/fd"))
-        with self.assertRaisesRegex(ERROR, "falls short"):
-            self.assemble(data=replace(self.data, capacity=package.Capacity(1, 1)))
+        before = set(os.listdir(FD_DIRECTORY))
+        insufficient = package.Capacity(1, 1)
+        data = replace(self.data, capacity=insufficient)
+        with self.assertRaisesRegex(ERROR, SHORT_CAPACITY_ERROR):
+            self.assemble(data=data)
         self.assertEqual(list(self.output.iterdir()), [])
-        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        self.assertEqual(set(os.listdir(FD_DIRECTORY)), before)
         self.assertEqual(os.pread(self.image_fd, len(TEST_IMAGE), 0), TEST_IMAGE)
         self.assertEqual(os.pread(self.source_fd, len(TEST_SOURCE), 0), TEST_SOURCE)
         built = self.assemble()
-        with self.assertRaisesRegex(ERROR, "falls short"):
-            self.verify(built.stage, capacity=package.Capacity(1, 1))
-        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        with self.assertRaisesRegex(ERROR, SHORT_CAPACITY_ERROR):
+            self.verify(built.stage, capacity=insufficient)
+        self.assertEqual(set(os.listdir(FD_DIRECTORY)), before)
         flags = os.O_PATH | os.O_DIRECTORY
         fd = os.open(built.stage, flags)
         try:
