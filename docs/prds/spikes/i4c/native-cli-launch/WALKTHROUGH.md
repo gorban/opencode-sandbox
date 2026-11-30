@@ -12,6 +12,9 @@ profile and no holder network or provider transport. The inert program has its o
 and contains no vendor code, credentials or inference. The walkthrough is ready for design review. It
 supplies no authority to implement or run the vendor path.
 
+Review the [readback-only verified projection](VERIFIED_PROJECTION_GATE1.md) before
+building or attaching the image. Keep the entry release and mapping review separate.
+
 The later target is one real, pinned Antigravity CLI holder with one synthetic credential,
 one inference-free model discovery, and one challenge-bound ACP prompt to a fake upstream.
 A stock OpenCode response depends on that holder and the shared launch path qualifying in

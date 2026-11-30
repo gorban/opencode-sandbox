@@ -91,12 +91,27 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-text-envelope-capture`). Nineteen synthetic checks passed, including regressions
   that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
   in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [x] Verify the [frozen musl inputs offline](spikes/i4f/stock-text-envelope/WALKTHROUGH.md#offline-archive-intake)
+  (`codex/musl-full-archive-intake`). Verify the image and image-build source bytes, all 14
+  OCI layers, and the stock ELF and library closure. Guest custody, actual disk capacity,
+  image import, and stock execution remain open.
+- [x] Replay the synthetic [prompt submit witness](spikes/i4f/stock-text-envelope/submit_witness.py)
+  in memory. The checks bind the write and both flow intervals to one generation, reject uncertain
+  order or delayed delivery, and retain a failed state after malformed evidence. The guest
+  controller still has to establish the clock and shutdown evidence used by the witness.
 - [ ] Measure the pinned stock binary in a sealed guest with independently reconciled TCP bytes,
   process attribution and phase timestamps; review the exact observed envelope before using it
   to implement public text admission. Review the exact [split guest controller](spikes/i4f/stock-text-envelope/SEALED_CONTROLLER_GATE1.md)
   before guest execution, then review both captures and the
   [public text implementation walkthrough](spikes/i4f/public-text-admission/IMPLEMENTATION_GATE1.md)
   before coding. No real provider or subscription is part of this capture.
+
+- [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
+  The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
+  pidfd. The stock capture and public launcher integration remain open.
+- [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
+  against synthetic evidence using the offline packet codec and replay suite
+  (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
 
 ## Offline Google delivery core
 
@@ -119,6 +134,19 @@ routing, exposure or revocation goes through both reviews before use by another 
   crash-collector containment, public routing, worker tool calls, and final human review remain
   open.
 
+- [x] Verify the frozen named-Claude picker source archive offline
+  (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
+  matched all 722 members against the independently pinned Git manifest. Image and outer
+  receipt checks and the three sealed picker runs remain open.
+- [x] Implement and test the [offline archive byte checker](spikes/i4f/claude-picker/source-archive/README.md)
+  (`codex/claude-picker-artifact-bytes`). Synthetic fixtures check independent pins for sizes
+  and digests, with declared image IDs reported separately. Checking the real archives,
+  archive format, image import, and sealed execution remains open.
+- [x] Stage the [verified source in unprivileged quarantine](spikes/i4f/claude-picker/source-archive/README.md#unprivileged-source-materialization)
+  (`codex/claude-source-materialization`). The frozen picker archive replay matched 630 files
+  and 92 directories. Read-only promotion, the image cache producer, and the three sealed
+  picker runs remain open.
+
 ## Offline stock tool proof
 
 - [x] Define and adversarially review the [stock Full tool admission walkthrough](spikes/i4f/stock-tool-admission/WALKTHROUGH.md)
@@ -126,8 +154,16 @@ routing, exposure or revocation goes through both reviews before use by another 
   write and holds a common revocation fence across physical submissions.
 - [ ] Obtain external security and general review of the exact walkthrough. Its separately
   reviewed synthetic public-launch text predecessor must be merged before tool implementation.
+- [x] Exercise a [synthetic marker collector](../../tests/e2e/marker_effect_preflight.py)
+  (`codex/stock-marker-effect-preflight`). In a local process fixture, verify the held subject's
+  directory and file descriptors before authorizing the write and read back the exact marker
+  through the controller's directory handle. A mismatched directory produces no file. The
+  enforcing guest placement, independent stock effects and tool qualification remain open.
 - [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
   before admitting stock tools on any live subscription route.
+- [ ] Review and implement the [stock tool coverage receipt checker](spikes/i4f/stock-tool-coverage/WALKTHROUGH.md).
+  The offline checker verifies synthetic evidence consistency for one native tool and
+  continuation. Measure each built-in and route separately before enabling it.
 
 - [x] Record the synthetic stock OpenCode result through bare `oc-sandbox` from the
   earlier fixture on [PR #99](https://github.com/gorban/opencode-sandbox/pull/99). In a sealed SELinux-enforcing
@@ -139,6 +175,15 @@ routing, exposure or revocation goes through both reviews before use by another 
   through the synthetic loopback fixture (`codex/stock-tool-loop-r3-fixture`). Three linked
   continuations settled, the title stayed local, and changes to already accepted history
   produced no additional claims or sends.
+- [x] Check the consistency of pretrusted synthetic two-hop tool receipts
+  (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
+  joins the observed prefix, call, durable handoff, continuation, and request counts.
+- [x] Check pretrusted synthetic workspace and visibility receipts for one in-process Add File call
+  with the [workspace receipt checker](spikes/i4f/stock-tool-coverage/check_workspace_receipts.py).
+  The 58 focused tests cover both transfer windows, exact workspace readback, and matched role and
+  owner controls.
+- [ ] Qualify independent filesystem and shell effects and role-matched credential visibility on
+  the measured stock path. Human review remains open.
 - [x] Record the cumulative synthetic sealed run on #107 at
   `1a7e42955204181a2b630d1ba44effec55f484be` (tree `e993cf51`). The
   sealed public launcher completed patch, read, and shell with three continuations using
@@ -230,6 +275,14 @@ routing, exposure or revocation goes through both reviews before use by another 
   on the displayed route. Each reply appears in stock OpenCode without a trial prompt or
   recurring confirmation. Keep the workstation owner and workspace across generation replacement,
   including a new conversation on the same route. A picker proposal has zero lifecycle effects.
+- [x] Check the [scripted Full no-forward composition](spikes/i4f/ordinary-dual-provider/FULL_NO_FORWARD_DRIVER_GATE1.md)
+  (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
+  original socket evidence, and phase timing without forwarding. Stock execution, independent
+  measurement, and same-launch rediscovery remain open.
+- [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
+  (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
+  snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
+  Guest admission and independent physical monitor evidence remain open.
 - [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
@@ -243,6 +296,13 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Qualify the exact synthetic Full path in an enforcing Podman guest, then separately authorized
   live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
   record each placement, source revision, route attribution, isolation and verified cleanup.
+
+## Named Claude picker qualification
+
+- [ ] Review the [Full picker walkthrough for two named Claude instances](spikes/i4f/claude-picker/NAMED_GATE1.md)
+  before implementing its isolated fixture. Require exact scoped row counts, independent refusal
+  cases and preserved worker credential isolation. Keep named-set admission and live provider
+  qualification open.
 
 ## Same-worker provider switching
 

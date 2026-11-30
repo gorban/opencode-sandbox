@@ -123,6 +123,9 @@ configuration and policy. One provider can reach this milestone while the others
   - [*] **Codex · fake-pair stock measurement** — review the
     [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
     before writing the probe. Keep public wiring, live provider qualification, and Human review open.
+  - [ ] Review the [ordinary named-profile discovery projection](spikes/i4f/ordinary-dual-provider/COMMON_DISCOVERY_GATE1.md)
+    before implementing the offline shared catalog seam. Stock measurement and public launch
+    custody remain separate prerequisites to wiring.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
@@ -145,6 +148,10 @@ configuration and policy. One provider can reach this milestone while the others
 - [x] Implemented the offline host-only [v2 policy transaction](../../oc_providers/standing_policy.py)
   at `cc21fd0a5877d63f1a9194002fdf957354144f37`. Scratch tests use fake continuity and
   observations to verify approval, revocation, stale-rule retirement, recovery, and reset.
+- [x] Exercise [attended recovery in a synthetic policy fixture](spikes/i4f/standing-subscription-policy/ATTENDED_REVOCATION_GATE1.md).
+  On `codex/attended-policy-recovery-offline`, the fixture tests scoped assent, hold enforcement,
+  and authenticated retry after an uncertain reply. Real foreground recovery and launcher
+  wiring remain open.
 - [ ] Before launch wiring, add attended revocation under the approval writer lock and
   verify durable receipt removal or invalidation. Define the recovery path for a cancelled
   decision reported as published. Block launch and resolve the published approval before
@@ -282,6 +289,10 @@ contract. Claude and Antigravity coordinate any edits to `oc-orchestrate.py`, sh
 configuration, or broker APIs before integration. Keep the picker probe and OpenAI-only
 acceptance independent. The combined live sandbox test follows individual qualifications.
 
+- [x] Build and test the [offline ordinary catalog](../../oc_providers/catalog.py) over synthetic
+  evidence. It checks whole-rule eligibility, exact Full or Mini placement, and declared
+  defaults before projecting redacted model rows (`codex/ordinary-discovery-offline`).
+  Stock wiring, provider custody, and live qualification remain open.
 - [ ] Reciprocal security and PR-style reviewers approve the common contract and each walkthrough.
 - [ ] Verify the common pytest opt-in and source pin using fake transport before subscription use.
 - [ ] Integrate reviewed lane outputs, rerun the affected checks, and obtain reciprocal reviews

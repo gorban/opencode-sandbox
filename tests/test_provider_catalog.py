@@ -1,15 +1,31 @@
 """Unit tests for multi-provider catalog resolution, disclosure, narrowing, and --mini mode."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from oc_providers.catalog import (
+    DiscoveryBilling,
+    DiscoveryConfig,
+    DiscoveryContext,
+    DiscoveryExclusionReason,
+    DiscoveryInstance,
+    DiscoveryObservation,
+    DiscoveryPlacement,
+    DiscoveryPolicy,
+    DiscoveryPolicyState,
+    DiscoveryReadiness,
+    DiscoverySuggestionStatus,
+    DiscoveryTarget,
+    DiscoveryUiMode,
     LaunchRefusedError,
     build_multi_provider_opencode_config,
     expected_provider_display_name,
     plan_interactive_launch,
+    project_ordinary_discovery,
     project_picker_rows,
     validate_opencode_config,
 )
@@ -26,6 +42,22 @@ from oc_providers.contracts import (
     sanitize_display_text,
 )
 from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
+from oc_providers.standing_policy import PolicySnapshot
+from oc_providers.standing_policy_records import (
+    Billing,
+    BillingConsent,
+    ChargeTerms,
+    ConfigSeal,
+    Control,
+    CredentialIdentity,
+    ExposureLimits,
+    ExposureObservation,
+    PolicyError,
+    Registration,
+    RouteRule,
+    digest,
+    encode_rules,
+)
 
 
 class _FakeTerminal:
@@ -545,6 +577,379 @@ class ProviderCatalogTests(unittest.TestCase):
                         mutated, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens,
                         proof_hardened=True, expected_model="google--personal/gemini-pro",
                     )
+
+
+class OrdinaryDiscoveryTests(unittest.TestCase):
+    seal = ConfigSeal(2, "a" * 64, "b" * 64)
+    topology = "isolated-worker"
+    placement = DiscoveryPlacement(DiscoveryUiMode.FULL, topology)
+    full_rule_placement = f"sandbox/full/{topology}"
+    shared = "model-common"
+    known_consent = BillingConsent(True, True, False, False)
+    unknown_consent = BillingConsent(True, True, True, True)
+
+    def rule(self, kind="openai", label="personal", models=None):
+        credential = CredentialIdentity("private-instance-marker", "private-account-marker", "private-lineage-marker", 1)
+        billing = Billing(
+            f"billing-{kind}-{label}", 2,
+            ChargeTerms("private-credit-terms", True), ChargeTerms("private-overage-terms", False),
+        )
+        exposure = ExposureLimits(f"exposure-{kind}-{label}", "tokens", "window-1", 4, 2, 1000, 200, 2)
+        return RouteRule(self.seal, kind, label, credential, "subscription", self.full_rule_placement,
+                         models or (self.shared,), None, None, billing, self.known_consent, exposure)
+
+    def observation(self, rule, context):
+        registration = Registration(rule.credential, "subscription", frozenset(rule.models),
+                                    rule.billing.scope, rule.exposure.scope)
+        exposure = ExposureObservation(rule.exposure, False, 4, 2, 1000)
+        return DiscoveryObservation(context, rule.kind, rule.label, DiscoveryReadiness.QUALIFIED,
+                                    registration, rule.billing, exposure, rule.models)
+
+    def inputs(self, *rules):
+        rules = tuple(sorted(rules, key=lambda rule: rule.key))
+        head = Control(2, digest(encode_rules(rules)), not rules)
+        context = DiscoveryContext(self.seal, "c" * 64, head, "d" * 64, self.placement)
+        policy = DiscoveryPolicy(context.policy_store, head, DiscoveryPolicyState.TERMINAL, rules)
+        instances = tuple(DiscoveryInstance(rule.kind, rule.label, True, "subscription") for rule in rules
+                          if rule.set_name is None)
+        observations = tuple(self.observation(rule, context) for rule in rules if rule.set_name is None)
+        return {"config": DiscoveryConfig(self.seal, instances), "context": context,
+                "policy": policy, "observations": observations}
+
+    def add_instance(self, inputs, spec, observation):
+        inputs["config"] = replace(inputs["config"], instances=(*inputs["config"].instances, spec))
+        inputs["observations"] += (observation,)
+
+    def refusal(self, inputs, code="invalid_discovery_evidence"):
+        with self.assertRaises((ProviderIntegrityError, LaunchRefusedError)) as caught:
+            project_ordinary_discovery(**inputs)
+        self.assertEqual(caught.exception.code, code)
+        return str(caught.exception)
+
+    def test_scoped_order_overlap_and_closed_billing(self):
+        inputs = self.inputs(self.rule(), self.rule("google"), self.rule("claude"), self.rule("google", "work"))
+        catalog = project_ordinary_discovery(**inputs)
+        self.assertEqual([row.scoped_provider_id for row in catalog.rows],
+                         ["claude--personal", "google--personal", "openai--personal", "google--work"])
+        self.assertEqual([row.display_label for row in catalog.rows],
+                         [f"{self.shared} - {label}" for label in ("claude/personal", "google/personal",
+                                                                   "openai/personal", "work")])
+        self.assertEqual({(row.credit, row.overage) for row in catalog.rows},
+                         {(DiscoveryBilling.KNOWN_CHARGE, DiscoveryBilling.NO_CHARGE)})
+        self.assertEqual(catalog.exclusions, ())
+
+    def test_inventory_removes_unavailable_models_after_whole_rule_qualification(self):
+        inputs = self.inputs(self.rule(models=(self.shared, "model-other")))
+        observed, = inputs["observations"]
+        observed = replace(observed, inventory=(self.shared, "unapproved"))
+        inputs["observations"] = (observed,)
+        catalog = project_ordinary_discovery(**inputs)
+        self.assertEqual([row.target.model for row in catalog.rows], [self.shared])
+        registration = replace(observed.registration, qualified_models=frozenset({self.shared}))
+        self.refusal({**inputs, "observations": (replace(observed, registration=registration),)})
+
+    def test_corrupt_config_policy_snapshot_and_pending_revocation(self):
+        inputs = self.inputs(self.rule())
+        policy, context, config = (inputs[name] for name in ("policy", "context", "config"))
+        for state in (DiscoveryPolicyState.PENDING, DiscoveryPolicyState.UNCERTAIN):
+            with self.subTest(state=state):
+                self.refusal({**inputs, "policy": replace(policy, state=state)})
+        for broken in (replace(policy, store="e" * 64),
+                       replace(policy, head=replace(policy.head, revision=1)),
+                       replace(policy, rules=()),
+                       PolicySnapshot(policy.head, policy.rules),
+                       PolicyError("private-diagnostic-marker")):
+            with self.subTest(value=type(broken)):
+                self.refusal({**inputs, "policy": broken})
+        self.refusal({**inputs, "config": replace(config, seal=replace(self.seal, epoch=1))})
+        self.refusal(self.inputs(replace(self.rule(), config=replace(self.seal, epoch=1))))
+        self.refusal({**inputs, "config": b"invalid config"})
+        self.refusal({**inputs, "context": replace(context, observation="A" * 64)})
+        self.refusal({**inputs, "config": replace(config, selected_set="work")},
+                     "named_profile_set_unavailable")
+
+    def test_terminal_revocation_and_dormant_set_do_not_admit(self):
+        removed = self.rule("claude", "work")
+        dormant = replace(removed, set_name="dormant", declaration_digest="a" * 64)
+        for rules in ((self.rule(),), (self.rule(), dormant)):
+            with self.subTest(dormant=len(rules) > 1):
+                inputs = self.inputs(*rules)
+                self.add_instance(inputs, DiscoveryInstance("claude", "work", True, "subscription"),
+                                  self.observation(removed, inputs["context"]))
+                result = project_ordinary_discovery(**inputs)
+                self.assertEqual([row.scoped_provider_id for row in result.rows], ["openai--personal"])
+                self.assertEqual(result.exclusions[0].reason, DiscoveryExclusionReason.UNAPPROVED)
+
+    def test_binding_requires_current_placement_account_and_lineage(self):
+        inputs = self.inputs(self.rule())
+        observed, = inputs["observations"]
+        owner = observed.registration.credential
+        for registration in (
+            replace(observed.registration, credential=replace(owner, generation=2)),
+            replace(observed.registration, credential=replace(owner, account_id="other-account-marker")),
+            replace(observed.registration, credential=replace(owner, lineage_id="other-lineage-marker")),
+            replace(observed.registration, auth_mode="api_key"),
+        ):
+            with self.subTest(registration=registration):
+                self.refusal({**inputs, "observations": (replace(observed, registration=registration),)})
+        for placement in (replace(self.placement, ui_mode=DiscoveryUiMode.MINI),
+                          replace(self.placement, topology="another-worker")):
+            with self.subTest(placement=placement):
+                other = replace(observed.context, placement=placement)
+                self.refusal({**inputs, "observations": (replace(observed, context=other),)})
+
+    def test_coherent_frontend_replay_does_not_qualify(self):
+        inputs = self.inputs(self.rule())
+        observed, = inputs["observations"]
+        full_result = project_ordinary_discovery(**inputs)
+        self.assertEqual(len(full_result.rows), 1)
+        mini_placement = replace(self.placement, ui_mode=DiscoveryUiMode.MINI)
+        copied_context = replace(inputs["context"], placement=mini_placement)
+        replay = {**inputs, "context": copied_context, "observations": (replace(observed, context=copied_context),)}
+        self.refusal(replay, "no_discovery_rows")
+
+        mini = self.inputs(replace(self.rule(), placement=f"sandbox/mini/{self.topology}"))
+        mini_context = replace(mini["context"], placement=mini_placement)
+        mini["context"] = mini_context
+        mini["observations"] = (replace(mini["observations"][0], context=mini_context),)
+        self.assertEqual(project_ordinary_discovery(**mini).rows, full_result.rows)
+
+    def test_rule_placement_requires_canonical_frontend_and_exact_topology(self):
+        for rule_placement in ("sandbox-full", "sandbox", "sandbox/full/another-worker"):
+            with self.subTest(rule_placement=rule_placement):
+                self.refusal(self.inputs(replace(self.rule(), placement=rule_placement)), "no_discovery_rows")
+        inputs = self.inputs(self.rule())
+        for malformed in ("sandbox-full", replace(self.placement, ui_mode="full"),
+                          replace(self.placement, topology="nested/worker"),
+                          replace(self.placement, topology="x" * 116)):
+            with self.subTest(placement=malformed):
+                context = replace(inputs["context"], placement=malformed)
+                self.refusal({**inputs, "context": context})
+        topology = "x" * 115
+        maximal = self.inputs(replace(self.rule(), placement=f"sandbox/full/{topology}"))
+        context = replace(maximal["context"], placement=replace(self.placement, topology=topology))
+        maximal["context"] = context
+        maximal["observations"] = (replace(maximal["observations"][0], context=context),)
+        self.assertEqual(len(project_ordinary_discovery(**maximal).rows), 1)
+
+    def test_billing_terms_must_match_even_when_unknown_risk_was_accepted(self):
+        rule = replace(self.rule(), consent=self.unknown_consent)
+        inputs = self.inputs(rule)
+        observed, = inputs["observations"]
+        for billing in (replace(rule.billing, credit=None), replace(rule.billing, epoch=3),
+                        replace(rule.billing, overage=replace(rule.billing.overage, charges=True)), None):
+            with self.subTest(billing=billing):
+                self.refusal({**inputs, "observations": (replace(observed, billing=billing),)})
+        unknown = replace(rule, billing=replace(rule.billing, credit=None))
+        result = project_ordinary_discovery(**self.inputs(unknown))
+        self.assertIs(result.rows[0].credit, DiscoveryBilling.UNKNOWN_RISK)
+        self.refusal(self.inputs(replace(unknown, consent=self.known_consent)))
+        self.refusal(self.inputs(replace(rule, consent=replace(self.known_consent, known_credit=False))))
+
+    def test_google_requires_known_billing_and_no_overage(self):
+        rule = self.rule("google")
+        for billing in (replace(rule.billing, credit=None), replace(rule.billing, overage=None),
+                        replace(rule.billing, overage=replace(rule.billing.overage, charges=True))):
+            with self.subTest(billing=billing):
+                self.refusal(self.inputs(replace(rule, billing=billing, consent=self.unknown_consent)))
+
+    def test_verified_hold_and_exhaustion_exclude_uncertainty_refuses(self):
+        inputs = self.inputs(self.rule(), self.rule("claude"))
+        claude = next(obs for obs in inputs["observations"] if obs.kind == "claude")
+        others = tuple(obs for obs in inputs["observations"] if obs is not claude)
+        for delta, reason in (({"held": True}, DiscoveryExclusionReason.HELD),
+                              ({"concurrency_remaining": 0}, DiscoveryExclusionReason.EXHAUSTED),
+                              ({"usage_remaining": 199}, DiscoveryExclusionReason.EXHAUSTED),
+                              ({"requests_remaining": 1}, DiscoveryExclusionReason.EXHAUSTED)):
+            with self.subTest(delta=delta):
+                modified = replace(claude, exposure=replace(claude.exposure, **delta))
+                result = project_ordinary_discovery(**{**inputs, "observations": (*others, modified)})
+                self.assertEqual(result.exclusions[0].reason, reason)
+        for modified in (replace(claude, exposure=None), replace(claude, readiness=DiscoveryReadiness.UNCERTAIN),
+                         replace(claude, exposure=replace(claude.exposure, held=1)),
+                         replace(claude, exposure=replace(claude.exposure, limits=replace(claude.exposure.limits,
+                                                                                         window="other")))):
+            self.refusal({**inputs, "observations": (*others, modified)})
+
+    def test_shared_scope_observations_must_agree(self):
+        first = self.rule()
+        second = replace(self.rule("claude"), billing=first.billing, exposure=first.exposure)
+        inputs = self.inputs(first, second)
+        a, b = inputs["observations"]
+        self.assertEqual(len(project_ordinary_discovery(**inputs).rows), 2)
+        opposed = replace(b, exposure=replace(b.exposure, held=True))
+        self.refusal({**inputs, "observations": (a, opposed)})
+        changed = replace(b, billing=replace(b.billing, epoch=b.billing.epoch + 1))
+        self.refusal({**inputs, "observations": (a, changed)})
+
+    def test_narrowing_resolves_one_kind_label_without_fallback(self):
+        personal, work = self.rule(), self.rule("openai", "work")
+        inputs = self.inputs(personal, work)
+        inputs["config"] = replace(inputs["config"], provider_defaults=(DiscoveryTarget("openai", "work"),))
+        for provider_filter, selection, label in (
+            ("openai/personal", None, "personal"),
+            ("openai", PersistedSelection(SelectionState.SELECTED, "personal"), "personal"),
+            ("openai", PersistedSelection(SelectionState.UNSET), "work"),
+        ):
+            with self.subTest(provider_filter=provider_filter, selection=selection):
+                observed = tuple(obs for obs in inputs["observations"] if obs.label == label)
+                result = project_ordinary_discovery(**{**inputs, "observations": observed,
+                                                      "provider_filter": provider_filter, "selection": selection})
+                self.assertEqual([row.target.label for row in result.rows], [label])
+        for selection in (PersistedSelection(SelectionState.DISCONNECTED),
+                          PersistedSelection(SelectionState.SELECTED, "missing")):
+            self.refusal({**inputs, "provider_filter": "openai", "selection": selection},
+                         "discovery_target_unavailable")
+        self.refusal({**inputs, "provider_filter": "openai"})
+        self.refusal({**inputs, "provider_filter": "openai", "selection": PersistedSelection(SelectionState.UNSET),
+                      "config": replace(inputs["config"], provider_defaults=())}, "discovery_target_unavailable")
+        observed = tuple(obs for obs in inputs["observations"] if obs.label == "personal")
+        held = replace(observed[0], exposure=replace(observed[0].exposure, held=True))
+        self.refusal({**inputs, "provider_filter": "openai/personal", "observations": (held,)},
+                     "discovery_target_unavailable")
+
+    def test_fixed_exclusions_and_complete_observations(self):
+        inputs = self.inputs(self.rule())
+        context = inputs["context"]
+        for label, enabled, mode, readiness in (
+            ("disabled", False, "subscription", DiscoveryReadiness.UNQUALIFIED),
+            ("api", True, "api_key", DiscoveryReadiness.UNQUALIFIED),
+            ("retired", True, "subscription", DiscoveryReadiness.DISCONNECTED),
+            ("unqualified", True, "subscription", DiscoveryReadiness.UNQUALIFIED),
+        ):
+            self.add_instance(inputs, DiscoveryInstance("claude", label, enabled, mode),
+                              DiscoveryObservation(context, "claude", label, readiness))
+        result = project_ordinary_discovery(**inputs)
+        self.assertEqual({entry.reason for entry in result.exclusions},
+                         {DiscoveryExclusionReason.DISABLED, DiscoveryExclusionReason.API_KEY,
+                          DiscoveryExclusionReason.UNQUALIFIED, DiscoveryExclusionReason.DISCONNECTED})
+        observations = inputs["observations"]
+        for incomplete in (observations[:-1], (*observations[:-1], observations[0]), (*observations, observations[0])):
+            self.refusal({**inputs, "observations": incomplete})
+        config = replace(inputs["config"], instances=inputs["config"].instances[1:])
+        self.refusal({**inputs, "config": config, "observations": observations[1:]})
+        empty = self.inputs()
+        self.refusal(empty, "no_discovery_rows")
+        empty_inventory = self.inputs(self.rule())
+        observed, = empty_inventory["observations"]
+        self.refusal({**empty_inventory, "observations": (replace(observed, inventory=()),)}, "no_discovery_rows")
+
+    def test_suggestions_are_exact_and_have_closed_precedence(self):
+        inputs = self.inputs(self.rule(), self.rule("claude"))
+        a = DiscoveryTarget("openai", "personal", self.shared)
+        b = DiscoveryTarget("claude", "personal", self.shared)
+        incomplete = replace(a, model=None)
+        missing = replace(a, model="absent")
+        for default, saved, status, chosen in (
+            (None, None, DiscoverySuggestionStatus.ABSENT, None),
+            (a, None, DiscoverySuggestionStatus.SELECTED, a),
+            (None, b, DiscoverySuggestionStatus.SELECTED, b),
+            (a, a, DiscoverySuggestionStatus.SELECTED, a),
+            (a, b, DiscoverySuggestionStatus.CONFLICT, None),
+            (b, missing, DiscoverySuggestionStatus.UNAVAILABLE, None),
+            (missing, b, DiscoverySuggestionStatus.UNAVAILABLE, None),
+            (incomplete, b, DiscoverySuggestionStatus.INCOMPLETE, None),
+            (missing, incomplete, DiscoverySuggestionStatus.INCOMPLETE, None),
+        ):
+            with self.subTest(default=default, saved=saved):
+                result = project_ordinary_discovery(**{
+                    **inputs, "config": replace(inputs["config"], configured_default=default), "saved_row": saved,
+                })
+                self.assertEqual((result.suggestion_status, result.suggestion), (status, chosen))
+        self.refusal({**inputs, "saved_row": replace(a, model="bad/model")})
+
+    def test_configured_defaults_require_declared_instances_before_narrowing(self):
+        inputs = self.inputs(self.rule())
+        narrow = {**inputs, "provider_filter": "openai/personal"}
+        undeclared = DiscoveryTarget("claude", "vanished")
+        for config in (
+            replace(inputs["config"], configured_default=replace(undeclared, model=self.shared)),
+            replace(inputs["config"], provider_defaults=(undeclared,)),
+        ):
+            with self.subTest(config=config):
+                self.refusal({**narrow, "config": config})
+        result = project_ordinary_discovery(**narrow, saved_row=replace(undeclared, model=self.shared))
+        self.assertIs(result.suggestion_status, DiscoverySuggestionStatus.UNAVAILABLE)
+        self.assertIsNone(result.suggestion)
+        self.assertEqual(len(result.rows), 1)
+
+        self.add_instance(inputs, DiscoveryInstance("claude", "disabled", False, "subscription"),
+                          DiscoveryObservation(inputs["context"], "claude", "disabled", DiscoveryReadiness.UNQUALIFIED))
+        disabled = DiscoveryTarget("claude", "disabled")
+        config = replace(inputs["config"], provider_defaults=(disabled,),
+                         configured_default=replace(disabled, model=self.shared))
+        result = project_ordinary_discovery(**{**inputs, "config": config})
+        self.assertIs(result.suggestion_status, DiscoverySuggestionStatus.UNAVAILABLE)
+        self.assertIsNone(result.suggestion)
+        self.assertEqual(result.exclusions[0].reason, DiscoveryExclusionReason.DISABLED)
+        self.refusal({**inputs, "config": config, "observations": inputs["observations"][1:],
+                      "provider_filter": "claude", "selection": PersistedSelection(SelectionState.UNSET)},
+                     "discovery_target_unavailable")
+
+    def test_bounds_accept_maximum_and_refuse_overflow(self):
+        models = tuple(f"model-{index:02}" for index in range(64))
+        inputs = self.inputs(*(self.rule(label=f"scope-{index:02}", models=models) for index in range(16)))
+        for index in range(48):
+            label = f"disabled-{index:02}"
+            self.add_instance(inputs, DiscoveryInstance("openai", label, False, "subscription"),
+                              DiscoveryObservation(inputs["context"], "openai", label, DiscoveryReadiness.UNQUALIFIED))
+        result = project_ordinary_discovery(**inputs)
+        self.assertEqual((len(result.rows), len(result.exclusions)), (1024, 48))
+        observations = inputs["observations"]
+        first = observations[0]
+        for observation in (replace(first, inventory=(*models, "extra")),
+                            replace(first, inventory=(models[0], models[0])),
+                            replace(first, registration=replace(first.registration, qualified_models=frozenset((*models, "extra"))))):
+            self.refusal({**inputs, "observations": (observation, *observations[1:])})
+        self.refusal({**inputs, "policy": replace(inputs["policy"], rules=(*inputs["policy"].rules, self.rule()))})
+        instances = inputs["config"].instances
+        self.refusal({**inputs, "config": replace(inputs["config"], instances=(*instances, instances[-1]))})
+        self.refusal({**inputs, "config": replace(inputs["config"],
+                                                  instances=(*instances[:-1], replace(instances[-1], enabled=True)))})
+        with self.assertRaises(PolicyError):
+            self.rule(models=(*models, "model-z"))
+
+    def test_maximal_display_identity_has_no_truncation(self):
+        label, model = "a" * 32, "M" * 64
+        result = project_ordinary_discovery(**self.inputs(
+            self.rule("google", label, (model,)), self.rule("claude", label, (model,)),
+        ))
+        self.assertEqual(result.rows[0].display_label, f"{model} - claude/{label}")
+        self.assertEqual(len(result.rows[0].display_label), 106)
+        inputs = self.inputs(self.rule())
+        observed, = inputs["observations"]
+        self.refusal({**inputs, "observations": (replace(observed, inventory=(model + "x",)),)})
+        self.refusal({**inputs, "saved_row": DiscoveryTarget("openai", label + "x", model)})
+
+    def test_projection_is_inert(self):
+        inputs = self.inputs(self.rule())
+        unexpected = AssertionError("unexpected side effect")
+        with (
+            patch("builtins.open", side_effect=unexpected),
+            patch("pathlib.Path.open", side_effect=unexpected),
+            patch("socket.socket", side_effect=unexpected),
+            patch("subprocess.Popen", side_effect=unexpected),
+            patch("oc_providers.catalog.preflight_admission_route", side_effect=unexpected),
+        ):
+            result = project_ordinary_discovery(**inputs)
+        self.assertEqual(len(result.rows), 1)
+
+    def test_private_markers_never_reach_outputs_or_errors(self):
+        inputs = self.inputs(self.rule())
+        rendered = repr(project_ordinary_discovery(**inputs))
+        private_spec = ProviderInstanceSpec("openai", "personal", True, "subscription",
+                                            credential_ref="private-credential-ref")
+        adapter_input = InstancePreflight(private_spec, ReadinessState.READY, (self.shared,),
+                                          route_policy="private-adapter-policy")
+        messages = (
+            self.refusal({**inputs, "observations": (adapter_input,)}),
+            self.refusal({**inputs, "policy": PolicyError("bad", "private-diagnostic-marker")}),
+            self.refusal({**inputs, "provider_filter": "private-credential-ref"}, "invalid_provider_filter"),
+        )
+        for marker in ("private-instance-marker", "private-account-marker", "private-lineage-marker",
+                       "private-credit-terms", "private-overage-terms", "private-credential-ref",
+                       "private-adapter-policy", "private-diagnostic-marker"):
+            self.assertNotIn(marker, rendered + repr(messages))
 
 
 if __name__ == "__main__":
