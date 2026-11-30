@@ -105,6 +105,12 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
   The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
   pidfd. The stock capture and public launcher integration remain open.
+- [x] Exercise [receipt-bound release](spikes/i4f/public-text-admission/release_custody.py) with two
+  pinned Linux helpers, three real scratch lock holders and [offline controls](spikes/i4f/public-text-admission/test_release_custody.py).
+  An exact premature frame passes the framing-only control. The release fixture requires
+  ordered helper exit, free scratch locks and unchanged, synced synthetic custody before fake
+  activation. Scratch can be tmpfs. Stock envelope measurement, public launcher linkage and
+  Human review remain open.
 - [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
   against synthetic evidence using the offline packet codec and replay suite
   (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.

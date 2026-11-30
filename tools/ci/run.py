@@ -138,6 +138,13 @@ SUITES = (
            'python3', '-IB', unittest=True),
     script('Offline stock worker tool-loop turns', 'tests/e2e/test_stock_worker_tools_turns.py',
            'python3', '-IB', unittest=True),
+    Suite(
+        'Offline stock launcher release custody',
+        'docs/prds/spikes/i4f/public-text-admission/test_release_custody.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4f/public-text-admission', '-p', 'test_release_*.py'),
+        unittest=True,
+    ),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
     discover('Workflow schema and plan compiler', 'test_oc_workflow_schema_plan.py'),
     discover('Workflow hardened SQLite store', 'test_oc_workflow_store.py'),

@@ -222,6 +222,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-IB', 'tests/e2e/test_stock_worker_tools_guards.py'),
             ('python3', '-IB', 'tests/e2e/test_stock_worker_tools_turns.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover',
+             '-s', 'docs/prds/spikes/i4f/public-text-admission', '-p', 'test_release_*.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),
