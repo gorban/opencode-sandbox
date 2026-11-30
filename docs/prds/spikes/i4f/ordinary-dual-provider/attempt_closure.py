@@ -498,6 +498,18 @@ _EXISTING_SHAPES = {
 }
 
 
+def _check_tuple_shape(value, shape):
+    _require(type(value) is tuple and len(value) <= _LIMIT, "shape")
+    item_types = get_args(shape)
+    if item_types[-1] is Ellipsis:
+        for item in value:
+            _check_shape(item, item_types[0])
+        return
+    _require(len(value) == len(item_types), "shape")
+    for item, item_type in zip(value, item_types, strict=True):
+        _check_shape(item, item_type)
+
+
 def _check_shape(value, shape):
     origin = get_origin(shape)
     if origin is UnionType:
@@ -506,15 +518,7 @@ def _check_shape(value, shape):
         _check_shape(value, type(value))
         return
     if origin is tuple:
-        _require(type(value) is tuple and len(value) <= _LIMIT, "shape")
-        item_types = get_args(shape)
-        if item_types[-1] is Ellipsis:
-            for item in value:
-                _check_shape(item, item_types[0])
-        else:
-            _require(len(value) == len(item_types), "shape")
-            for item, item_type in zip(value, item_types, strict=True):
-                _check_shape(item, item_type)
+        _check_tuple_shape(value, shape)
         return
     _require(type(value) is shape, "shape")
     if shape is int:

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+from typing import cast
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -266,6 +267,10 @@ def prepared(fixture):
     return policy, batch
 
 
+def replace_batch(batch: closure.ObservationBatchV1, **changes: object) -> closure.ObservationBatchV1:
+    return replace(batch, **changes)
+
+
 def replace_stream(policy, batch, stream, records):
     records = sequenced(records)
     if stream == "inventory":
@@ -347,9 +352,11 @@ class AttemptClosureTests(unittest.TestCase):
                        for item in self.batch.inventory.events)
         attempts = early, self.batch.attempts[1]
         packets = first_syn, self.batch.packets[1]
-        early_batch = replace(self.batch, attempts=attempts, packets=packets,
-                              inventory=replace(self.batch.inventory, events=events),
-                              clocks=clock_evidence(self.policy, attempts, packets))
+        early_batch = replace_batch(
+            self.batch, attempts=attempts, packets=packets,
+            inventory=replace(self.batch.inventory, events=events),
+            clocks=clock_evidence(self.policy, attempts, packets),
+        )
         ledger = closure.reconcile(self.policy, early_batch).ledger
         early_flow = replace(timing.pending[0], timing=replace(
             timing.pending[0].timing, connect=ledger.attempts[0].connect, first_syn=ledger.attempts[0].first_syn,
@@ -420,9 +427,8 @@ class AttemptClosureTests(unittest.TestCase):
         for policy, batch in ((self.policy, self.batch), discovery(self.fixture)):
             for peer in (replace(batch.peer, bytes_seen=1), replace(batch.peer, target=replace(PEER, netns="other")),
                          replace(batch.peer, coverage=replace(batch.peer.coverage, producer=policy.attempts))):
-                with self.subTest(mode=policy.mode, peer=peer):
-                    with self.assertRaises(closure.ClosureRefused):
-                        closure.reconcile(policy, replace(batch, peer=peer))
+                with self.subTest(mode=policy.mode, peer=peer), self.assertRaises(closure.ClosureRefused):
+                    closure.reconcile(policy, replace_batch(batch, peer=peer))
 
     def test_quiescent_inherited_socket_requires_expected_census(self):
         policy, batch = discovery(self.fixture)
@@ -446,7 +452,7 @@ class AttemptClosureTests(unittest.TestCase):
         policy = replace(policy, roles=(stock,))
         batch = batch_for(policy, events=(event(policy.epoch, LIFETIME.last, "retire", stock.actor),))
         final = (closure.FdCensus(stock.actor, (original,)),)
-        batch = replace(batch, inventory=replace(batch.inventory, final=final))
+        batch = replace_batch(batch, inventory=replace(batch.inventory, final=final))
         self.assertEqual(closure.reconcile(policy, batch).ledger.attempts, ())
         self.refuses("inventory", policy=replace(policy, roles=(replace(stock, retirement_closes=False),)), batch=batch)
 
@@ -533,7 +539,7 @@ class AttemptClosureTests(unittest.TestCase):
         after = replace(later, realtime_after_ns=later.realtime_after_ns + 1)
         wide = stock_fixture.RealtimeInterval(entry.realtime.earliest_ns - 1, entry.realtime.latest_ns + 1)
         candidate = replace(entry, before=before, after=after, realtime=wide)
-        updated = replace(self.batch, clocks=replace(clocks, calls=(replace(first, entry=candidate), second)))
+        updated = replace_batch(self.batch, clocks=replace(clocks, calls=(replace(first, entry=candidate), second)))
         self.assertEqual(closure.reconcile(self.policy, updated).ledger.attempts[0].connect, wide)
         syn = clocks.packets[0].syn.realtime
         spans_return = stock_fixture.RealtimeInterval(wide.earliest_ns, first.exit.realtime.latest_ns)
@@ -583,13 +589,14 @@ class AttemptClosureTests(unittest.TestCase):
     def test_stock_exit_allows_later_retirement_but_no_later_process_event(self):
         clocks = self.batch.clocks
         after_last_close = replace(clocks, stock_exit=StockExit(self.policy.pins.stock, stock_fixture.sample(945)))
-        self.assertEqual(closure.reconcile(self.policy, replace(self.batch, clocks=after_last_close)).attempts.count, 2)
+        batch = replace_batch(self.batch, clocks=after_last_close)
+        self.assertEqual(closure.reconcile(self.policy, batch).attempts.count, 2)
         before_last_close = replace(clocks, stock_exit=StockExit(self.policy.pins.stock, stock_fixture.sample(935)))
         self.refuses("timing", batch=replace(self.batch, clocks=before_last_close))
 
     def test_nonempty_stock_retirement_census_must_align_with_exit(self):
         stock = replace(self.policy.roles[0], retirement_closes=True)
-        policy = replace(self.policy, roles=(stock, *self.policy.roles[1:]))
+        policy = cast(closure.MonitorPolicyV1, replace(self.policy, roles=(stock, *self.policy.roles[1:])))
         events = self.batch.inventory.events
         last_close = next(item for item in events if item.actor == stock.actor and item.at == 940)
         batch = replace_stream(policy, self.batch, "inventory", tuple(item for item in events if item != last_close))
@@ -838,7 +845,7 @@ class AttemptClosureTests(unittest.TestCase):
                                result=len(payload)) for record, payload in ((head, ingress.head), (body, ingress.body)))
         writes = (*worker, *control_writes)
         batch = replace_stream(self.policy, self.batch, "writes", writes)
-        batch = replace(batch, capture=evidence)
+        batch = replace_batch(batch, capture=evidence)
         self.assertEqual(closure.reconcile(self.policy, batch).writes.count, 5)
         oversized = replace(control_writes[0], accepted=CHALLENGE + b"!")
         batch = replace(batch, writes=(*worker, oversized, *control_writes[1:]))
