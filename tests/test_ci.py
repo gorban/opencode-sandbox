@@ -230,6 +230,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover',
              '-s', 'docs/prds/spikes/i4f/public-text-admission', '-p', 'test_release_*.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_reconcile_phase.py'),
+            ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_reconcile_first_reply.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),

@@ -123,6 +123,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-phase-replay-binding`). The offline tests reject substituted accept
   times and cover proof observed before submit receipt. Independent post-bind and wire
   attribution, visible stock reply ordering, and sealed stock capture remain open.
+- [x] Reconcile the [offline first-reply evidence](spikes/i4f/stock-text-envelope/FIRST_REPLY_REVIEW.md)
+  (`codex/stock-first-reply-evidence`). Synthetic tests bind the original request and reply
+  bytes, connection identity, and close order to the completed phase replay. Physical record
+  custody, provisional framing and bounds, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 
