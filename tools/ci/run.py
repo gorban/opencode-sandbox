@@ -179,6 +179,13 @@ SUITES = (
     script('Offline split stock session export',
            'docs/prds/spikes/i4f/stock-text-envelope/check_split_export_proof.py',
            'python3', '-B', unittest=True),
+    Suite(
+        'Offline ordinary launch two-turn evidence',
+        'docs/prds/spikes/i4f/ordinary-dual-provider/test_two_turn_lifecycle.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_two_turn_lifecycle.py'),
+        unittest=True,
+    ),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
     discover('Workflow schema and plan compiler', 'test_oc_workflow_schema_plan.py'),
     discover('Workflow hardened SQLite store', 'test_oc_workflow_store.py'),
