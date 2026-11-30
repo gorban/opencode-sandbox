@@ -127,6 +127,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-first-reply-evidence`). Synthetic tests bind the original request and reply
   bytes, connection identity, and close order to the completed phase replay. Physical record
   custody, provisional framing and bounds, and sealed stock capture remain open.
+- [x] Check the [offline split stock inputs and receipts](spikes/i4f/stock-text-envelope/OFFLINE_SPLIT_PROOFS.md)
+  (`codex/stock-split-offline-proofs`). Synthetic tests cover exact role frames and launch inputs,
+  observer finalization, and session list and export evidence. Physical role custody and sealed
+  stock capture remain open.
 
 ## Offline Google delivery core
 
