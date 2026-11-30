@@ -119,6 +119,13 @@ SUITES = (
     discover('Prepared provider routes and original worker sockets', 'test_prepared_provider_route.py'),
     discover('Mixed-provider launcher and synthetic proof contracts', 'test_mixed_provider_launch.py'),
     discover('Closed Claude stock picker fixture', 'test_claude_picker_fixture.py'),
+    Suite(
+        'Offline Claude picker source staging',
+        'docs/prds/spikes/i4f/claude-picker/source-archive/test_materialize_source.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4f/claude-picker/source-archive', '-p', 'test_*.py'),
+        unittest=True,
+    ),
     discover('Google picker fixture', 'test_google_picker_fixture.py'),
     discover('Standing provider approval', 'test_standing_approval.py'),
     discover('Standing subscription policy', 'test_standing_policy.py'),
