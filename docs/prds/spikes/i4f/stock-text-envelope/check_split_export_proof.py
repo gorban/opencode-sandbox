@@ -3,6 +3,7 @@
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+from typing import cast
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,9 @@ from split_export_proof import (
 SESSION = "ses_Exact1"
 OTHER = "ses_Other2"
 GENERATION = "00000000000000000000000000000001"
+INDEPENDENT_PIN = "independent pin"
+SCOPE_MISMATCH = "scope mismatch"
+EXCEEDED_BOUND = "exceeded bound"
 
 
 def digest(value):
@@ -45,7 +49,8 @@ def export_json():
     }
 
 
-def role_fixture(role, stdout, stderr=b"", scope=SCOPE, export_id=None):
+def role_fixture(role: str, stdout: bytes, stderr: bytes = b"", scope: Scope = SCOPE,
+                 export_id: str | None = None) -> tuple[ExpectedRole, RoleEvidence]:
     """Build fictional independent pins and an observation with matching values."""
     pins = (
         scope, role, digest(role.encode()), digest((role + "-cgroup").encode()),
@@ -64,10 +69,6 @@ class SplitExportProofTest(unittest.TestCase):
     def verify(self, *, scope=SCOPE, list_pin=None, listed=None, export_pin=None, exported=None):
         return verify_session(scope, list_pin or self.list_pin, export_pin or self.export_pin,
                               listed or self.listed, exported or self.exported)
-
-    def verify_export_payload(self, payload, export_id=SESSION):
-        expected, evidence = role_fixture("export", payload, export_id=export_id)
-        return self.verify(export_pin=expected, exported=evidence)
 
     def test_matching_session_projects_only_the_id_digest(self):
         self.assertEqual(verify_list(SCOPE, self.list_pin, self.listed), SESSION)
@@ -116,27 +117,31 @@ class SplitExportProofTest(unittest.TestCase):
             b'{"info":{"id":"\xff"}}', b'[{}]', b'{"info":[]}',
             b'{"info":{"id":"ses_Exact1","title":"Synthetic text"},"messages":42}',
         ):
+            expected, evidence = role_fixture("export", raw, export_id=SESSION)
             with self.subTest(raw=raw), self.assertRaises(ExportProofError):
-                self.verify_export_payload(raw)
+                self.verify(export_pin=expected, exported=evidence)
 
     def test_id_changes_in_list_output_export_exec_and_export_output(self):
         other_list_pin, other_listed = role_fixture("list", encoded([{"id": OTHER}]))
-        with self.assertRaisesRegex(ExportProofError, "independent pin"):
+        with self.assertRaisesRegex(ExportProofError, INDEPENDENT_PIN):
             self.verify(listed=other_listed)
         with self.assertRaisesRegex(ExportProofError, "exec did not use"):
             self.verify(list_pin=other_list_pin, listed=other_listed)
+        expected, evidence = role_fixture("export", encoded(export_json()), export_id=OTHER)
         with self.assertRaisesRegex(ExportProofError, "exec did not use"):
-            self.verify_export_payload(encoded(export_json()), export_id=OTHER)
+            self.verify(export_pin=expected, exported=evidence)
         wrong = export_json()
         wrong["info"]["id"] = OTHER
+        expected, evidence = role_fixture("export", encoded(wrong), export_id=SESSION)
         with self.assertRaisesRegex(ExportProofError, "output did not match"):
-            self.verify_export_payload(encoded(wrong))
+            self.verify(export_pin=expected, exported=evidence)
 
     def test_title_checked_independently(self):
         wrong = export_json()
         wrong["info"]["title"] = "Different title"
+        expected, evidence = role_fixture("export", encoded(wrong), export_id=SESSION)
         with self.assertRaisesRegex(ExportProofError, "expected title"):
-            self.verify_export_payload(encoded(wrong))
+            self.verify(export_pin=expected, exported=evidence)
 
     def test_transcript_model_provider_and_outcome_use_capture_export_proof(self):
         for index, key, value in (
@@ -150,12 +155,14 @@ class SplitExportProofTest(unittest.TestCase):
             with self.subTest(index=index, key=key):
                 wrong = export_json()
                 wrong["messages"][index][key] = value
+                expected, evidence = role_fixture("export", encoded(wrong), export_id=SESSION)
                 with self.assertRaisesRegex(ExportProofError, "tool-free reply"):
-                    self.verify_export_payload(encoded(wrong))
+                    self.verify(export_pin=expected, exported=evidence)
         wrong = export_json()
         wrong["info"]["outcome"] = "failed"
+        expected, evidence = role_fixture("export", encoded(wrong), export_id=SESSION)
         with self.assertRaisesRegex(ExportProofError, "tool-free reply"):
-            self.verify_export_payload(encoded(wrong))
+            self.verify(export_pin=expected, exported=evidence)
 
     def test_wrong_scope_refuses_even_matching_role_pin(self):
         for field_name, value in (
@@ -167,39 +174,46 @@ class SplitExportProofTest(unittest.TestCase):
             with self.subTest(field=field_name):
                 scope = replace(SCOPE, **{field_name: value})
                 expected, evidence = role_fixture("list", self.listed.stdout, scope=scope)
-                with self.assertRaisesRegex(ExportProofError, "scope mismatch"):
+                with self.assertRaisesRegex(ExportProofError, SCOPE_MISMATCH):
                     self.verify(list_pin=expected, listed=evidence)
                 expected, evidence = role_fixture("export", self.exported.stdout, scope=scope, export_id=SESSION)
-                with self.assertRaisesRegex(ExportProofError, "scope mismatch"):
+                with self.assertRaisesRegex(ExportProofError, SCOPE_MISMATCH):
                     self.verify(export_pin=expected, exported=evidence)
 
     def test_role_and_all_identity_records_are_compared(self):
-        with self.assertRaisesRegex(ExportProofError, "scope mismatch"):
+        with self.assertRaisesRegex(ExportProofError, SCOPE_MISMATCH):
             verify_list(SCOPE, self.export_pin, self.exported)
         for field_name in ("exec_sha256", "cgroup_sha256", "task_exits_sha256"):
             with self.subTest(field=field_name):
                 changed = replace(self.listed.record, **{field_name: digest(b"substitute")})
-                with self.assertRaisesRegex(ExportProofError, "independent pin"):
-                    verify_list(SCOPE, self.list_pin, replace(self.listed, record=changed))
+                evidence = RoleEvidence(changed, self.listed.stdout, self.listed.stderr)
+                with self.assertRaisesRegex(ExportProofError, INDEPENDENT_PIN):
+                    verify_list(SCOPE, self.list_pin, evidence)
 
     def test_list_and_export_cannot_share_one_exec_identity(self):
         same_exec = self.listed.record.exec_sha256
         expected_record = replace(self.export_pin.record, exec_sha256=same_exec)
         observed_record = replace(self.exported.record, exec_sha256=same_exec)
+        expected = ExpectedRole(expected_record, self.export_pin.stdout_limit, self.export_pin.stderr_limit)
+        evidence = RoleEvidence(observed_record, self.exported.stdout, self.exported.stderr)
         with self.assertRaisesRegex(ExportProofError, "must have distinct exec identities"):
-            self.verify(export_pin=replace(self.export_pin, record=expected_record),
-                        exported=replace(self.exported, record=observed_record))
+            self.verify(export_pin=expected, exported=evidence)
         self.assertEqual(self.verify(), SessionProof(sha256(SESSION.encode()).hexdigest()))
 
     def test_repinning_observed_record_does_not_reauthorize_outputs(self):
-        for stream in ("stdout", "stderr"):
+        changed = b"[]"
+        for stream, stdout, stderr in (
+            ("stdout", changed, self.listed.stderr),
+            ("stderr", self.listed.stdout, changed),
+        ):
             with self.subTest(stream=stream):
-                changed = b"[]"
-                updates = {stream: changed, "record": replace(self.listed.record, **{stream: pin(changed)})}
-                with self.assertRaisesRegex(ExportProofError, "independent pin"):
-                    verify_list(SCOPE, self.list_pin, replace(self.listed, **updates))
+                repinned = replace(self.listed.record, **{stream: pin(changed)})
+                evidence = RoleEvidence(repinned, stdout, stderr)
+                with self.assertRaisesRegex(ExportProofError, INDEPENDENT_PIN):
+                    verify_list(SCOPE, self.list_pin, evidence)
+                evidence = RoleEvidence(self.listed.record, stdout, stderr)
                 with self.assertRaisesRegex(ExportProofError, "stream differs"):
-                    verify_list(SCOPE, self.list_pin, replace(self.listed, **{stream: changed}))
+                    verify_list(SCOPE, self.list_pin, evidence)
 
     def test_exit_status_pipe_eof_and_entire_role_retirement_required(self):
         for field_name, value in (
@@ -216,32 +230,37 @@ class SplitExportProofTest(unittest.TestCase):
                                 exported=replace(self.exported, record=export_record))
 
     def test_bounds_checked_before_json_and_cover_both_streams(self):
+        list_limit = ExpectedRole(self.list_pin.record, len(self.listed.stdout) - 1, self.list_pin.stderr_limit)
         with patch("split_export_proof._json") as parser:
-            with self.assertRaisesRegex(ExportProofError, "exceeded bound"):
-                verify_list(SCOPE, replace(self.list_pin, stdout_limit=len(self.listed.stdout) - 1), self.listed)
+            with self.assertRaisesRegex(ExportProofError, EXCEEDED_BOUND):
+                verify_list(SCOPE, list_limit, self.listed)
             expected, evidence = role_fixture("list", self.listed.stdout, stderr=b"e" * 129)
-            with self.assertRaisesRegex(ExportProofError, "exceeded bound"):
+            with self.assertRaisesRegex(ExportProofError, EXCEEDED_BOUND):
                 verify_list(SCOPE, expected, evidence)
             parser.assert_not_called()
-        with self.assertRaisesRegex(ExportProofError, "exceeded bound"):
-            self.verify(export_pin=replace(self.export_pin, stdout_limit=len(self.exported.stdout) - 1))
+        export_limit = ExpectedRole(self.export_pin.record, len(self.exported.stdout) - 1, self.export_pin.stderr_limit)
+        with self.assertRaisesRegex(ExportProofError, EXCEEDED_BOUND):
+            self.verify(export_pin=export_limit)
         expected, evidence = role_fixture("export", self.exported.stdout, stderr=b"e" * 129, export_id=SESSION)
-        with self.assertRaisesRegex(ExportProofError, "exceeded bound"):
+        with self.assertRaisesRegex(ExportProofError, EXCEEDED_BOUND):
             self.verify(export_pin=expected, exported=evidence)
 
     def test_bounds_accept_exact_length_and_deny_non_integer_caps_or_non_bytes(self):
-        exact_limit = replace(self.list_pin, stdout_limit=len(self.listed.stdout), stderr_limit=1)
+        exact_limit = ExpectedRole(self.list_pin.record, len(self.listed.stdout), 1)
         self.assertEqual(verify_list(SCOPE, exact_limit, self.listed), SESSION)
         for limit in (True, 0, -1, 1.5):
             with self.subTest(limit=limit), self.assertRaises(ExportProofError):
-                replace(self.list_pin, stdout_limit=limit)
+                ExpectedRole(self.list_pin.record, cast(int, limit), self.list_pin.stderr_limit)
+        evidence = RoleEvidence(self.listed.record, cast(bytes, bytearray(self.listed.stdout)), self.listed.stderr)
         with self.assertRaisesRegex(ExportProofError, "invalid"):
-            verify_list(SCOPE, self.list_pin, replace(self.listed, stdout=bytearray(self.listed.stdout)))
+            verify_list(SCOPE, self.list_pin, evidence)
 
     def test_refused_list_does_not_consult_export(self):
         expected, evidence = role_fixture("list", b"[]")
+        missing_pin = cast(ExpectedRole, None)
+        missing_evidence = cast(RoleEvidence, None)
         with self.assertRaisesRegex(ExportProofError, "exactly one session"):
-            verify_session(SCOPE, expected, None, evidence, None)
+            verify_session(SCOPE, expected, missing_pin, evidence, missing_evidence)
 
     def test_constructors_reject_invalid_types_and_zero_generation(self):
         with self.assertRaisesRegex(ExportProofError, "generation"):

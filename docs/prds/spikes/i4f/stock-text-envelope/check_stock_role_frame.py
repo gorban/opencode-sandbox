@@ -61,10 +61,11 @@ class RoleFrameTests(unittest.TestCase):
                 )
 
     def test_stock_projection_matches_all_exact_vectors(self):
+        stock_executable = b"/stock/opencode"
         for role, frame, argv in (
-            ("tui", TUI_FRAME, (b"/stock/opencode", b"/sandbox/construct")),
-            ("list", LIST_FRAME, (b"/stock/opencode", b"--standalone", b"session", b"list", b"--format", b"json")),
-            ("export", EXPORT_FRAME, (b"/stock/opencode", b"--standalone", b"session", b"export", SESSION_ID)),
+            ("tui", TUI_FRAME, (stock_executable, b"/sandbox/construct")),
+            ("list", LIST_FRAME, (stock_executable, b"--standalone", b"session", b"list", b"--format", b"json")),
+            ("export", EXPORT_FRAME, (stock_executable, b"--standalone", b"session", b"export", SESSION_ID)),
         ):
             with self.subTest(role=role):
                 result = project_read(frame, role)

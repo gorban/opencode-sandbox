@@ -422,31 +422,49 @@ class ObserverAdapterTests(unittest.TestCase):
         absent = Fixture()
         self.refuses(absent, absent.adapter.record_committed_send, dispatch, f.completion(dispatch))
 
-    def test_committed_short_failed_substituted_or_bad_hash(self):
-        for kind in ("short", "failed", "changed", "digest", "substitute", "stale", "duplicate"):
-            with self.subTest(kind=kind):
+    def test_committed_short_sink_is_refused(self):
+        f = Fixture()
+        dispatch = f.dispatch()
+        sink = ShortSink()
+        completion = f.completion(dispatch, sink)
+        self.assertEqual(sink.getvalue(), dispatch.frame[:-1])
+        self.assertEqual(completion.written, len(sink.getvalue()))
+        self.refuses(f, f.adapter.record_committed_send, dispatch, completion)
+
+    def test_committed_altered_sink_is_refused_at_full_length(self):
+        f = Fixture()
+        dispatch = f.dispatch()
+        sink = AlteredSink()
+        completion = f.completion(dispatch, sink)
+        self.assertEqual(len(sink.getvalue()), len(dispatch.frame))
+        self.assertNotEqual(sink.getvalue(), dispatch.frame)
+        self.assertEqual(completion.digest, digest(sink.getvalue()))
+        self.refuses(f, f.adapter.record_committed_send, dispatch, completion)
+
+    def test_committed_failed_write_or_bad_digest_is_refused(self):
+        for changes in ({"written": -1}, {"digest": digest(b"x")}):
+            with self.subTest(changes=changes):
                 f = Fixture()
                 dispatch = f.dispatch()
-                sink = ShortSink() if kind == "short" else AlteredSink() if kind == "changed" else BytesIO()
-                completion = f.completion(dispatch, sink)
-                if kind == "short":
-                    self.assertEqual(sink.getvalue(), dispatch.frame[:-1])
-                    self.assertEqual(completion.written, len(sink.getvalue()))
-                if kind == "failed":
-                    completion = replace(completion, written=-1)
-                if kind == "changed":
-                    self.assertEqual(len(sink.getvalue()), len(dispatch.frame))
-                    self.assertNotEqual(sink.getvalue(), dispatch.frame)
-                    self.assertEqual(completion.digest, digest(sink.getvalue()))
-                if kind == "digest":
-                    completion = replace(completion, digest=digest(b"x"))
-                if kind == "substitute":
-                    dispatch = replace(dispatch, event=replace(dispatch.event, clock=clock(361)))
-                if kind == "stale":
-                    completion = replace(completion, event=replace(completion.event, clock=clock(360)))
-                if kind == "duplicate":
-                    f.deliver(f.adapter.record_committed_send, dispatch, completion)
+                completion = replace(f.completion(dispatch), **changes)
                 self.refuses(f, f.adapter.record_committed_send, dispatch, completion)
+
+    def test_committed_substituted_dispatch_or_stale_completion_is_refused(self):
+        for substitute_dispatch in (False, True):
+            with self.subTest(substitute_dispatch=substitute_dispatch):
+                f = Fixture()
+                dispatch = f.dispatch()
+                completion = f.completion(dispatch)
+                if substitute_dispatch:
+                    dispatch = replace(dispatch, event=replace(dispatch.event, clock=clock(361)))
+                else:
+                    completion = replace(completion, event=replace(completion.event, clock=clock(360)))
+                self.refuses(f, f.adapter.record_committed_send, dispatch, completion)
+
+    def test_committed_duplicate_write_is_refused(self):
+        f = Fixture()
+        dispatch, completion = f.full_send()
+        self.refuses(f, f.adapter.record_committed_send, dispatch, completion)
 
     def test_mismatched_normalized_dispatch_realtime_or_monotonic(self):
         for sent in (sample(361, mono=360), sample(360, mono=361)):
@@ -468,23 +486,27 @@ class ObserverAdapterTests(unittest.TestCase):
         self.assertIsNone(f.prepare(1))
         self.refuses(f, f.adapter.begin_export, clock(600))
 
+    def _refuses_substituted_replay_receipt(self, *, realtime_offset, monotonic_offset):
+        f = Fixture()
+        original_accept = f.replay.accept
+
+        def substituted_receipt(token, realtime, now):
+            original_accept(token, realtime + realtime_offset, now + monotonic_offset)
+
+        # The altered realtime remains in the original bracket. The
+        # replay sees the same tokens and otherwise completes normally.
+        with patch.object(f.replay, "accept", side_effect=substituted_receipt):
+            f.full_turns()
+        f.deliver(f.adapter.begin_export, clock(600))
+        f.replay_export()
+        self.assertTrue(f.replay.ready_for_list_export)
+        self.refuses(f, f.finish)
+
     def test_replay_receipt_uses_exact_original_accept_values(self):
-        for field in ("realtime", "monotonic"):
-            with self.subTest(field=field):
-                f = Fixture()
-                original_accept = f.replay.accept
-
-                def substituted_receipt(token, realtime, now):
-                    original_accept(token, realtime + (field == "realtime"), now + (field == "monotonic"))
-
-                # The altered realtime remains in the original bracket. The
-                # replay sees the same tokens and otherwise completes normally.
-                with patch.object(f.replay, "accept", side_effect=substituted_receipt):
-                    f.full_turns()
-                f.deliver(f.adapter.begin_export, clock(600))
-                f.replay_export()
-                self.assertTrue(f.replay.ready_for_list_export)
-                self.refuses(f, f.finish)
+        with self.subTest(field="realtime"):
+            self._refuses_substituted_replay_receipt(realtime_offset=1, monotonic_offset=0)
+        with self.subTest(field="monotonic"):
+            self._refuses_substituted_replay_receipt(realtime_offset=0, monotonic_offset=1)
 
     def test_replay_qualification_must_match_independent_invocation_sample(self):
         f = Fixture()
@@ -506,31 +528,50 @@ class ObserverAdapterTests(unittest.TestCase):
         f.observe(0, observation_clock=clock(360, mono=330))
         self.refuses(f, f.adapter.dispatch_committed, f.committed)
 
-    def test_reply_and_eof_count_digest_and_identity(self):
-        for kind in ("count", "digest", "trailing", "absent", "foreign", "repeated"):
-            with self.subTest(kind=kind):
+    def test_reply_short_sink_is_refused(self):
+        f = Fixture()
+        f.full_send()
+        reply = f.prepare(0)
+        sink = ShortSink()
+        write, eof = f.close_records(reply, 0, sink=sink)
+        self.assertEqual(sink.getvalue(), reply.sse[:-1])
+        self.assertEqual(write.written, len(sink.getvalue()))
+        self.refuses(f, f.adapter.complete, write, eof)
+
+    def test_reply_altered_sink_is_refused_at_full_length(self):
+        f = Fixture()
+        f.full_send()
+        reply = f.prepare(0)
+        sink = AlteredSink()
+        write, eof = f.close_records(reply, 0, sink=sink)
+        self.assertEqual(write.written, reply.byte_count)
+        self.assertEqual(write.digest, digest(sink.getvalue()))
+        self.assertNotEqual(write.digest, reply.digest)
+        self.refuses(f, f.adapter.complete, write, eof)
+
+    def test_peer_trailing_byte_is_refused_even_if_next_read_is_empty(self):
+        f = Fixture()
+        f.full_send()
+        write, eof = f.close_records(f.prepare(0), 0, incoming=b"x")
+        self.assertEqual(eof.read, 1)
+        self.assertEqual(f.sinks[-1].read(1), b"")
+        self.refuses(f, f.adapter.complete, write, eof)
+
+    def test_missing_or_foreign_peer_eof_is_refused(self):
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign):
                 f = Fixture()
                 f.full_send()
-                reply = f.prepare(0)
-                sink = ShortSink() if kind == "count" else AlteredSink() if kind == "digest" else BytesIO()
-                write, eof = f.close_records(reply, 0, sink=sink, incoming=b"x" if kind == "trailing" else b"")
-                if kind == "count":
-                    self.assertEqual(sink.getvalue(), reply.sse[:-1])
-                    self.assertEqual(write.written, len(sink.getvalue()))
-                if kind == "digest":
-                    self.assertEqual(write.written, reply.byte_count)
-                    self.assertEqual(write.digest, digest(sink.getvalue()))
-                    self.assertNotEqual(write.digest, reply.digest)
-                if kind == "trailing":
-                    self.assertEqual(eof.read, 1)
-                    self.assertEqual(f.sinks[-1].read(1), b"")
-                if kind == "absent":
-                    eof = None
-                if kind == "foreign":
-                    eof = replace(eof, ref=f.accepts[1].ref)
-                if kind == "repeated":
-                    f.deliver(f.adapter.complete, write, eof)
-                self.refuses(f, f.adapter.complete, write, eof)
+                write, eof = f.close_records(f.prepare(0), 0)
+                invalid_eof = replace(eof, ref=f.accepts[1].ref) if foreign else None
+                self.refuses(f, f.adapter.complete, write, invalid_eof)
+
+    def test_repeated_peer_eof_is_refused(self):
+        f = Fixture()
+        f.full_send()
+        write, eof = f.close_records(f.prepare(0), 0)
+        f.deliver(f.adapter.complete, write, eof)
+        self.refuses(f, f.adapter.complete, write, eof)
 
     def test_each_reply_prerequisite_is_independently_ordered(self):
         # The pending proof qualifies at dispatch. The later proof can be the

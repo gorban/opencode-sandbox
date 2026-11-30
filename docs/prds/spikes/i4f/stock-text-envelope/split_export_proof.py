@@ -176,9 +176,12 @@ def _json(raw: bytes) -> object:
 def verify_list(scope: Scope, expected: ExpectedRole, evidence: RoleEvidence) -> str:
     """Return the private ID for this generation's completed singleton LIST."""
     sessions = _json(_completed_stdout(scope, "list", expected, evidence))
-    _require(type(sessions) is list and len(sessions) == 1 and type(sessions[0]) is dict,
-             "stock LIST did not return exactly one session")
-    session_id = sessions[0].get("id")
+    if type(sessions) is not list or len(sessions) != 1:
+        raise ExportProofError("stock LIST did not return exactly one session")
+    session = sessions[0]
+    if type(session) is not dict:
+        raise ExportProofError("stock LIST did not return exactly one session")
+    session_id = session.get("id")
     _require(_session_id(session_id), "invalid stock LIST session ID")
     return session_id
 
@@ -192,8 +195,11 @@ def verify_session(scope: Scope, expected_list: ExpectedRole, expected_export: E
              "stock LIST and EXPORT must have distinct exec identities")
     _require(exported.record.export_id == session_id, "stock EXPORT exec did not use the verified LIST ID")
     session = _json(raw)
-    _require(type(session) is dict and type(session.get("info")) is dict, "invalid stock EXPORT document")
-    info = session["info"]
+    if type(session) is not dict:
+        raise ExportProofError("invalid stock EXPORT document")
+    info = session.get("info")
+    if type(info) is not dict:
+        raise ExportProofError("invalid stock EXPORT document")
     _require(info.get("id") == session_id, "stock EXPORT output did not match the verified LIST ID")
     _require(info.get("title") == TITLE, "stock EXPORT did not have the expected title")
     try:
