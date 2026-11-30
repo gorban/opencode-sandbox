@@ -253,6 +253,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
   original socket evidence, and phase timing without forwarding. Stock execution, independent
   measurement, and same-launch rediscovery remain open.
+- [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
+  (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
+  snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
+  Guest admission and independent physical monitor evidence remain open.
 - [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
