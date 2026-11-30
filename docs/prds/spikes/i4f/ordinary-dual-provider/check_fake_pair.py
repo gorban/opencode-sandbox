@@ -6,10 +6,28 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from uuid import UUID
+
+# The scripted driver consumes the exact sibling witness and repository records.
+# Keep direct execution of this checker from its own directory reproducible.
+_HERE = Path(__file__).resolve()
+sys.path[:0] = [str(_HERE.parents[5]), str(_HERE.parents[5] / "tests"),
+              str(_HERE.parents[1] / "stock-text-envelope")]
+
+from oc_providers.catalog import DiscoveryBilling, DiscoveryCatalog, DiscoveryRow, DiscoverySuggestionStatus
+from oc_providers.catalog import DiscoveryTarget, project_ordinary_discovery
+from oc_providers.worker_handoff import WorkerHandoffBinding
+from submit_witness import ClockSample, ClockScope, FlowObservation, RealtimeInterval, SubmitWrite
+from check_submit_witness import ARM, EXPORT, RECEIPT, sample
+import test_provider_catalog as catalog_checks
 
 from fake_pair_probe import (
     CAPTURE_PORT, CAPTURE_SENTINEL, CATALOG, COLUMNS, DISCOVERY_PORT, LINES, MINI_END, Frame, PickerRefused, Route,
-    capture_config, discovery_config, parse_viewport, picker_proposal,
+    CaptureInconclusive, CustodyReadback, DestinationAttempt, GenerationPins, GuardPin, GuardReadback,
+    NoForwardEvidence, OwnerSubmission, PreparedCapture, RunPins, ScopedLedger, ScriptedIngress, StockFlow,
+    StockExit, StockIdentity, SubmitEvidence, TransportIdentity, UserStream, capture_config, complete_scripted_capture,
+    discovery_config,
+    open_scripted_owner, parse_viewport, picker_proposal,
 )
 
 
@@ -324,6 +342,493 @@ class MeasuredLayoutChecks(unittest.TestCase):
                     observed = replace(source, screen="\n".join(changed))
                     with self.assertRaisesRegex(PickerRefused, "unrendered controls|dimensions"):
                         parse_viewport("mini", CATALOG, observed)
+
+
+_DISPLAY_EPOCH = b"a" * 32
+_SECOND_EPOCH = b"b" * 32
+_CAPTURE_ADDRESS = ("127.0.0.1", CAPTURE_PORT)
+_WIRE_TEXT = "  snow 雪  ".encode("utf-8")
+_HEAD = b"POST /v1/chat/completions HTTP/1.1\r\n\r\n"
+_DISCOVERY_TICKS = (1, 2, 3, 4, 5, 45, 47, 50)
+_PREPARED_TICKS = (55, 60, 65, 70, 75, 975, 1050, 1100)
+
+
+def _catalog(routes=CATALOG):
+    rows = []
+    for route in routes:
+        kind, label = route.provider_name.split("/")
+        rows.append(DiscoveryRow(
+            DiscoveryTarget(kind, label, route.model_id), route.provider_id, route.label,
+            DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE,
+        ))
+    return DiscoveryCatalog(tuple(rows), (), None, DiscoverySuggestionStatus.ABSENT)
+
+
+def _projected_catalog():
+    fixture = catalog_checks.OrdinaryDiscoveryTests()
+    rules = tuple(fixture.rule(*route.provider_name.split("/"), models=(route.model_id,)) for route in CATALOG)
+    return project_ordinary_discovery(**fixture.inputs(*rules))
+
+
+def _user_stream(body, head=_HEAD):
+    return UserStream(len(head), len(head) + len(body), hashlib.sha256(body).hexdigest(),
+                      hashlib.sha256(head + body).hexdigest())
+
+
+def _owner_input(command, literal=b"", epoch=_DISPLAY_EPOCH):
+    return command + b" " + epoch + b"\n" + literal
+
+
+def _scripted_body(model, literal):
+    return json.dumps(
+        {"model": model, "messages": [{"role": "user", "content": literal.decode("utf-8")}]},
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+
+
+class ScriptedFullChecks(unittest.TestCase):
+    def setUp(self):
+        self.endpoint = object()
+        self.discovery_scope = ClockScope(UUID(int=99), UUID(int=2), "fixture-clock")
+        self.pin_stock(StockIdentity(224, 10001, 15, ClockScope(UUID(int=1), UUID(int=2), "fixture-clock"),
+                                     "fixture-terminal", "fixture-loopback"))
+
+    def pin_stock(self, stock):
+        self.stock = stock
+        self.alpha = TransportIdentity(self.stock.namespace, _CAPTURE_ADDRESS, ("127.0.0.1", 50001))
+        self.beta = TransportIdentity(self.stock.namespace, _CAPTURE_ADDRESS, ("127.0.0.1", 50002))
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        self.first = self.flow("fixture-1", self.alpha, 500, user=_user_stream(wire))
+        self.second = self.flow("fixture-2", self.beta, 900)
+
+    def flow(self, token, transport, beginning, stock=None, *, first_syn=None, user=None):
+        stock = self.stock if stock is None else stock
+        syn_time = beginning + 10 if first_syn is None else first_syn
+        before, after = sample(beginning), sample(syn_time)
+        connect = RealtimeInterval(before.realtime_before_ns, before.realtime_after_ns)
+        syn = RealtimeInterval(after.realtime_before_ns, after.realtime_after_ns)
+        last = sample(syn_time + 20)
+        last_event = RealtimeInterval(last.realtime_before_ns, last.realtime_after_ns)
+        return StockFlow(FlowObservation(stock.scope, token, connect, syn), stock, transport, last_event, user)
+
+    def pins(self):
+        old = StockIdentity(223, 10000, 14, self.discovery_scope, "discovery-terminal", "discovery-loopback")
+        return RunPins(self.pinned(old, 2), self.pinned(self.stock, 3))
+
+    def pinned(self, stock, resources):
+        generation = stock.scope.generation.hex
+
+        def pin(role):
+            return hashlib.sha256(f"{generation}:{role}".encode()).hexdigest()
+
+        return GenerationPins(stock, tuple(pin(i) for i in range(resources)), pin("custody"),
+                              (GuardPin("worktree", "inode-worktree", pin("worktree")),
+                               GuardPin("lifecycle", "inode-lifecycle", pin("lifecycle"))),
+                              pin("observer"), pin("worker-incarnation"),
+                              pin("relay-incarnation") if resources == 3 else None)
+
+    def custody(self, pins, ticks, *, guards=None, remaining=()):
+        acquired, read, first, second, started, exited, observed, retired = ticks
+        identities = pins.guards if guards is None else guards
+        releases = (GuardReadback(identities[0], first), GuardReadback(identities[1], second))
+        return CustodyReadback(pins, acquired, read, releases, started, exited, observed, retired, remaining)
+
+    def attempts(self, timing):
+        flows = (*timing.pending, *timing.later)
+        return tuple(DestinationAttempt(item.stock, item.transport, item.timing.connect,
+                                        item.timing.first_syn, item.timing.token) for item in flows)
+
+    def observed(self, pins, timing, *, discovery=None, prepared=None, old_ledger=None, new_ledger=None):
+        if discovery is None:
+            discovery = self.custody(pins.discovery, _DISCOVERY_TICKS)
+        if prepared is None:
+            prepared = self.custody(pins.prepared, _PREPARED_TICKS)
+        if old_ledger is None:
+            old_ledger = ScopedLedger(pins.discovery, (), 0, 0, 0, True)
+        if new_ledger is None:
+            new_ledger = ScopedLedger(pins.prepared, self.attempts(timing), 0, 0, 0, True)
+        return NoForwardEvidence(discovery, prepared, old_ledger, new_ledger)
+
+    def owner(self, route=GOOGLE, catalog=None, *, epoch=14):
+        previous = OPENAI if route != OPENAI else GOOGLE
+        before = moment("full", "", CATALOG, current=previous)
+        search = moment("full", route.label, (route,))
+        after = moment("full", "", CATALOG, current=route)
+        catalog = _catalog() if catalog is None else catalog
+        return open_scripted_owner(
+            catalog, ((before,), search, search, (after,)), pid=223, epoch=epoch,
+            scope=self.discovery_scope, display_epoch=_DISPLAY_EPOCH, endpoint=self.endpoint, displayed_ns=10,
+        )
+
+    def submit(self, route=GOOGLE, literal=_WIRE_TEXT, *, catalog=None):
+        owner = self.owner(route, catalog)
+        self.assertIsNone(owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK")))
+        self.assertIsNone(owner.frame(self.endpoint, 30, _owner_input(b"INPUT", literal)))
+        result = owner.frame(self.endpoint, 40, _owner_input(b"ENTER"))
+        self.assertEqual(result.literal, literal)
+        return owner, result
+
+    def prepared(self, route, *, config_route=None, label_route=None, custody=True, guards=True, empty=True,
+                 worker=None, relay=None):
+        config_route = route if config_route is None else config_route
+        label_route = route if label_route is None else label_route
+        observed = moment("full", "", (label_route,), current=label_route)
+        frame = Frame(self.stock.pid, self.stock.epoch, observed.screen)
+        pins = self.pins().prepared
+        return PreparedCapture(
+            self.stock, pins.worker_incarnation if worker is None else worker,
+            pins.relay_incarnation if relay is None else relay,
+            hashlib.sha256(capture_config(config_route)).hexdigest(),
+            frame, (223, 14, self.discovery_scope), custody, guards, empty,
+        )
+
+    def timing(self, *, pending=None, later=None, written=1, terminal=None, continuous=True,
+               wire=None, observer=None, exit_clock=None):
+        terminal = self.stock.terminal if terminal is None else terminal
+        write = SubmitWrite(self.stock.scope, terminal, b"\r", written, sample(400), sample(450))
+        first = self.first if wire is None else self.flow("fixture-1", self.alpha, 500, user=_user_stream(wire))
+        before = (first,) if pending is None else pending
+        after = (self.second,) if later is None else later
+        authority = self.pins().prepared.observer if observer is None else observer
+        exit_proof = StockExit(self.stock, sample(_PREPARED_TICKS[5]) if exit_clock is None else exit_clock)
+        return SubmitEvidence(authority, ARM, write, RECEIPT, exit_proof, EXPORT, continuous, before, after)
+
+    def ingress(self, route, wire, *, token="fixture-1", released=True, authenticated=True,
+                head=_HEAD, worker=None, relay=None):
+        pins = self.pins().prepared
+        binding = WorkerHandoffBinding(route.provider_id, pins.worker_incarnation if worker is None else worker,
+                                       pins.relay_incarnation if relay is None else relay, CAPTURE_PORT)
+        return ScriptedIngress(pins, binding, self.alpha, token, authenticated, released, head, wire)
+
+    def capture(self, route=GOOGLE, *, prepared=None, timing=None, ingress=None, observed=None, pins=None):
+        owner, submission = self.submit(route)
+        return self.complete(owner, submission, prepared=prepared, timing=timing, ingress=ingress,
+                             observed=observed, pins=pins)
+
+    def complete(self, owner, submission, *, prepared=None, timing=None, ingress=None, observed=None, pins=None):
+        route = submission.route
+        prepared = self.prepared(route) if prepared is None else prepared
+        expected_wire = _scripted_body(route.model_id, submission.literal)
+        timing = self.timing(wire=expected_wire) if timing is None else timing
+        ingress = self.ingress(route, expected_wire) if ingress is None else ingress
+        pins = self.pins() if pins is None else pins
+        observed = self.observed(pins, timing) if observed is None else observed
+        return complete_scripted_capture(owner, submission, prepared, timing, ingress, observed, pins=pins)
+
+    def assert_refused(self, operation, *args, error=PickerRefused, reason="", **kwargs):
+        with self.assertRaisesRegex(error, reason):
+            operation(*args, **kwargs)
+
+    def test_exact_targets_complete_separate_no_forward_receipts(self):
+        for index, (route, literal) in enumerate(((OPENAI, b"first"), (GOOGLE, _WIRE_TEXT)), 1):
+            with self.subTest(route=route):
+                self.discovery_scope = ClockScope(UUID(int=99 + index), UUID(int=2), "fixture-clock")
+                scope = ClockScope(UUID(int=index), self.discovery_scope.boot_id,
+                                   self.discovery_scope.time_namespace)
+                self.pin_stock(StockIdentity(223 + index, 10000 + index, 14 + index, scope,
+                                             "fixture-terminal", "fixture-loopback"))
+                catalog = _projected_catalog()
+                owner, submission = self.submit(route, literal, catalog=catalog)
+                selected = next(row for row in catalog.rows if row.scoped_provider_id == route.provider_id)
+                self.assertEqual(owner.display.epoch, submission.display_epoch)
+                self.assertEqual(owner.display.route, route)
+                self.assertEqual(owner.display.credit, selected.credit)
+                result = self.complete(owner, submission)
+                wire = _scripted_body(route.model_id, literal)
+                self.assertEqual(result.route, route)
+                self.assertEqual(result.clock_scope, self.stock.scope)
+                pins = self.pins()
+                self.assertEqual(result.custody_digests, (pins.discovery.custody_sha256, pins.prepared.custody_sha256))
+                self.assertEqual(result.flow_token, self.first.timing.token)
+                self.assertEqual(result.body_sha256, hashlib.sha256(wire).hexdigest())
+                self.assertFalse(hasattr(result, "literal"))
+                self.assert_refused(self.complete, owner, submission, reason="Missing current owner submit")
+
+    def test_identical_wire_and_port_do_not_supply_scope(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        for route in (OPENAI, GOOGLE_WORK):
+            with self.subTest(route=route):
+                right = self.ingress(GOOGLE, wire)
+                wrong = self.ingress(route, wire)
+                self.assertEqual(wrong.body, right.body)
+                self.assertEqual(wrong.binding.listening_port, right.binding.listening_port)
+                self.assert_refused(self.capture, ingress=wrong, reason="chosen scope")
+                config = self.prepared(GOOGLE, config_route=route)
+                self.assert_refused(self.capture, prepared=config, ingress=right, reason="Mounted singleton")
+                other_label = self.prepared(GOOGLE, label_route=route)
+                self.assert_refused(self.capture, prepared=other_label, ingress=right)
+        other_flow = self.ingress(GOOGLE, wire, token=self.second.timing.token)
+        self.assert_refused(self.capture, ingress=other_flow, reason="independently observed flow")
+
+    def test_unverified_handoff_and_stock_flow_identity_refuse(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        for ingress in (self.ingress(GOOGLE, wire, released=False),
+                        self.ingress(GOOGLE, wire, authenticated=False)):
+            with self.subTest(ingress=ingress):
+                self.assert_refused(self.capture, ingress=ingress, reason="Original descriptor handoff")
+        stock = StockIdentity(225, 10001, self.stock.epoch, self.stock.scope,
+                              self.stock.terminal, self.stock.namespace)
+        stranger = self.flow(self.first.timing.token, self.alpha, 500, stock=stock)
+        timing = self.timing(pending=(stranger,))
+        self.assert_refused(self.capture, timing=timing, reason="Independent flow is outside")
+
+    def test_discovery_catalog_and_pane_epoch_must_match(self):
+        incomplete = _catalog((OPENAI, GOOGLE))
+        self.assert_refused(self.owner, catalog=incomplete, reason="Unexpected synthetic discovery")
+        self.assert_refused(self.owner, epoch=17, reason="pinned discovery process")
+
+    def test_distinct_input_actions_and_sticky_cancel(self):
+        for frame in (_owner_input(b"INPUT", b"text"), _owner_input(b"ENTER"),
+                      _owner_input(b"DISPLAY_ACK", epoch=_SECOND_EPOCH)):
+            with self.subTest(frame=frame):
+                owner = self.owner()
+                self.assert_refused(owner.frame, self.endpoint, 11, frame)
+                valid = _owner_input(b"DISPLAY_ACK")
+                self.assert_refused(owner.frame, self.endpoint, 12, valid, reason="closed")
+        owner = self.owner()
+        self.assertIsNone(owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK")))
+        owner.cancel()
+        self.assert_refused(owner.frame, self.endpoint, 30, _owner_input(b"INPUT", b"text"))
+
+    def test_input_from_wrong_endpoint_or_outside_window_refuses(self):
+        for endpoint, tick in ((object(), 20), (self.endpoint, 10),
+                               (self.endpoint, 30_000_000_010)):
+            with self.subTest(tick=tick):
+                owner = self.owner()
+                self.assert_refused(owner.frame, endpoint, tick, _owner_input(b"DISPLAY_ACK"))
+
+    def test_frame_and_literal_caps_precede_decoding(self):
+        for payload, error in ((b"\xff" * 1025, "Owner frame exceeds"),
+                               (b"\xff" * 513, "Owner literal exceeds"),
+                               ("雪".encode() * 171, "Owner literal exceeds"),
+                               (b"\xff", "not complete UTF-8"),
+                               (b"", "Owner literal exceeds")):
+            with self.subTest(error=error, size=len(payload)):
+                owner = self.owner()
+                owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK"))
+                self.assert_refused(owner.frame, self.endpoint, 30, _owner_input(b"INPUT", payload), reason=error)
+        for payload in (b"x" * 512, "雪".encode() * 170 + b"xy"):
+            self.submit(literal=payload)
+
+    def test_owner_literal_rejects_control_text_and_trailing_bytes_on_enter(self):
+        controls = (0, 0x1f, 0x7f, 0x9f, 0x061c, 0x200e, 0x200f, *range(0x2028, 0x202f), *range(0x2066, 0x206a))
+        for codepoint in controls:
+            with self.subTest(codepoint=codepoint):
+                owner = self.owner()
+                owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK"))
+                payload = ("a" + chr(codepoint) + "b").encode()
+                self.assert_refused(owner.frame, self.endpoint, 30, _owner_input(b"INPUT", payload),
+                                    reason="forbidden controls")
+        owner = self.owner()
+        owner.frame(self.endpoint, 20, _owner_input(b"DISPLAY_ACK"))
+        owner.frame(self.endpoint, 30, _owner_input(b"INPUT", b"text"))
+        self.assert_refused(owner.frame, self.endpoint, 40, _owner_input(b"ENTER", b"surplus"),
+                            reason="contains text")
+
+    def test_only_exact_fresh_user_body_matches_scoped_ingress(self):
+        for body in (_scripted_body("wrong-model", _WIRE_TEXT),
+                     _scripted_body(GOOGLE.model_id, b"same model, wrong text"),
+                     b'{"model":"gpt-fixture","model":"gpt-fixture","messages":[]}',
+                     b'{"model":"gpt-fixture","messages":[],"previous_response_id":"old"}'):
+            with self.subTest(body=body):
+                timing = self.timing(wire=body)
+                self.assert_refused(self.capture, ingress=self.ingress(GOOGLE, body), timing=timing)
+
+    def test_exact_non_two_observations_are_inconclusive(self):
+        for pending, later in (((), ()), ((self.first,), ()),
+                               ((self.first,), (self.second, self.flow("fixture-3", self.beta, 950)))):
+            with self.subTest(count=len(pending) + len(later)):
+                timing = self.timing(pending=pending, later=later)
+                self.assert_refused(self.capture, timing=timing, error=CaptureInconclusive,
+                                    reason="flow count differs")
+
+    def test_submit_witness_refuses_early_flow_and_unverified_actual_write(self):
+        early = self.flow(self.first.timing.token, self.alpha, 200)
+        for timing in (self.timing(pending=(early,)), self.timing(written=0),
+                       self.timing(terminal="wrong-terminal"), self.timing(continuous=False)):
+            with self.subTest(timing=timing):
+                self.assert_refused(self.capture, timing=timing, error=CaptureInconclusive)
+
+    def test_no_new_capture_without_retirement_or_guard_proof(self):
+        for prepared in (self.prepared(GOOGLE, custody=False), self.prepared(GOOGLE, guards=False),
+                         self.prepared(GOOGLE, empty=False)):
+            with self.subTest(prepared=prepared):
+                self.assert_refused(self.capture, prepared=prepared, reason="Fresh guarded")
+
+    def test_generation_and_clock_cannot_be_reused_or_substituted(self):
+        for scope in (self.discovery_scope, ClockScope(UUID(int=1), UUID(int=3), "fixture-clock"),
+                      ClockScope(UUID(int=1), UUID(int=2), "other-clock")):
+            with self.subTest(scope=scope):
+                self.pin_stock(StockIdentity(224, 10001, 15, scope, "fixture-terminal", "fixture-loopback"))
+                self.assert_refused(self.capture, reason="expected generation|clock continuity is unverified")
+
+    def test_peer_activity_and_missing_independent_readback_fail(self):
+        pins, timing = self.pins(), self.timing()
+        for index in range(3):
+            with self.subTest(counter=index):
+                counts = tuple(1 if i == index else 0 for i in range(3))
+                ledger = ScopedLedger(pins.prepared, self.attempts(timing), *counts, True)
+                observed = self.observed(pins, timing, new_ledger=ledger)
+                self.assert_refused(self.capture, observed=observed, reason="Nonzero peer activity")
+        for phase in ("discovery", "prepared"):
+            with self.subTest(phase=phase):
+                ledger = ScopedLedger(getattr(pins, phase), (), 0, 0, 0, False)
+                option = "old_ledger" if phase == "discovery" else "new_ledger"
+                observed = self.observed(pins, timing, **{option: ledger})
+                self.assert_refused(self.capture, observed=observed, reason="role inventory")
+        remaining = self.custody(pins.prepared, _PREPARED_TICKS, remaining=(pins.prepared.resource_ids[0],))
+        observed = self.observed(pins, timing, prepared=remaining)
+        self.assert_refused(self.capture, observed=observed, reason="still lists owned resources")
+
+    def test_equal_value_prior_case_observations_do_not_bind_a_fresh_run(self):
+        stale = self.observed(self.pins(), self.timing())
+        scope = ClockScope(UUID(int=3), UUID(int=2), "fixture-clock")
+        self.discovery_scope = ClockScope(UUID(int=98), UUID(int=2), "fixture-clock")
+        self.pin_stock(StockIdentity(224, 10001, 15, scope, "fixture-terminal", "fixture-loopback"))
+        pins = self.pins()
+        timing = self.timing()
+        for observed in (self.observed(pins, timing, discovery=stale.discovery),
+                         self.observed(pins, timing, prepared=stale.prepared),
+                         self.observed(pins, timing, old_ledger=stale.discovery_ledger),
+                         self.observed(pins, timing, new_ledger=stale.prepared_ledger)):
+            with self.subTest(observed=observed):
+                self.assert_refused(self.capture, observed=observed, pins=pins,
+                                    reason="independently pinned generation")
+
+    def test_resource_receipt_observer_and_guard_identity_must_all_match(self):
+        pins = self.pins()
+        expected = pins.prepared
+        timing = self.timing()
+        changed = (
+            GenerationPins(expected.stock, (expected.resource_ids[0], expected.resource_ids[1], "a" * 64),
+                           expected.custody_sha256, expected.guards, expected.observer,
+                           expected.worker_incarnation, expected.relay_incarnation),
+            GenerationPins(expected.stock, expected.resource_ids, "b" * 64, expected.guards, expected.observer,
+                           expected.worker_incarnation, expected.relay_incarnation),
+            GenerationPins(expected.stock, expected.resource_ids, expected.custody_sha256, expected.guards,
+                           "wrong-observer", expected.worker_incarnation, expected.relay_incarnation),
+        )
+        for stale in changed:
+            with self.subTest(stale=stale):
+                custody = self.custody(stale, _PREPARED_TICKS)
+                observed = self.observed(pins, timing, prepared=custody)
+                self.assert_refused(self.capture, observed=observed, pins=pins, reason="pinned generation")
+        worktree, lifecycle = expected.guards
+        wrong_guard = GuardPin(worktree.role, worktree.inode, "wrong-holder")
+        custody = self.custody(expected, _PREPARED_TICKS, guards=(wrong_guard, lifecycle))
+        observed = self.observed(pins, timing, prepared=custody)
+        self.assert_refused(self.capture, observed=observed, pins=pins, reason="Guard readback differs")
+        other_timing = self.timing(observer=pins.discovery.observer)
+        self.assert_refused(self.capture, timing=other_timing, pins=pins, reason="differs from the pinned observer")
+
+    def test_custody_acquisition_and_close_require_ordered_readbacks(self):
+        pins = self.pins()
+        timing = self.timing()
+        for sample_index, time_value, reason in (
+            (0, 48, "Discovery retirement"),
+            (2, 58, "Custody acquisition"),
+            (6, 990, "observer close"),
+            (7, 1049, "retirement readbacks are out of order"),
+        ):
+            with self.subTest(sample=sample_index):
+                samples = list(_PREPARED_TICKS)
+                samples[sample_index] = time_value
+                custody = self.custody(pins.prepared, samples)
+                observed = self.observed(pins, timing, prepared=custody)
+                self.assert_refused(self.capture, observed=observed, pins=pins, reason=reason)
+
+    def test_syn_cannot_precede_connect_even_after_enter(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        reversed_flow = self.flow(self.first.timing.token, self.alpha, 500, first_syn=490,
+                                  user=_user_stream(wire))
+        timing = self.timing(pending=(reversed_flow,))
+        self.assert_refused(self.capture, timing=timing, reason="connect does not precede")
+
+    def test_distinct_tokens_cannot_reuse_one_transport_identity(self):
+        duplicate = self.flow(self.second.timing.token, self.alpha, 900)
+        timing = self.timing(later=(duplicate,))
+        self.assert_refused(self.capture, timing=timing, reason="reuse a transport identity")
+
+    def test_identical_model_text_and_port_cannot_substitute_stream_readback(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        for ingress in (self.ingress(GOOGLE, wire + b" "),
+                        self.ingress(GOOGLE, wire, head=b"PUT  /v1/chat/completions HTTP/1.1\r\n\r\n")):
+            with self.subTest(ingress=ingress):
+                self.assert_refused(self.capture, ingress=ingress, reason="body range or digest")
+        exact = _user_stream(wire)
+        proofs = (
+            UserStream(exact.body_start + 1, exact.body_end, exact.body_sha256, exact.stream_sha256),
+            UserStream(exact.body_start, exact.body_end, "a" * 64, exact.stream_sha256),
+            UserStream(exact.body_start, exact.body_end, exact.body_sha256, "b" * 64),
+        )
+        for proof in proofs:
+            with self.subTest(proof=proof):
+                scoped = self.flow(self.first.timing.token, self.alpha, 500, user=proof)
+                timing = self.timing(pending=(scoped,))
+                self.assert_refused(self.capture, timing=timing, reason="body range or digest")
+        first = self.flow(self.first.timing.token, self.alpha, 500)
+        other = self.flow(self.second.timing.token, self.beta, 900, user=exact)
+        timing = self.timing(pending=(first,), later=(other,))
+        self.assert_refused(self.capture, timing=timing, reason="independently observed flow")
+
+    def test_same_port_failed_connect_without_syn_is_not_a_valid_flow(self):
+        pins = self.pins()
+        timing = self.timing()
+        failed = DestinationAttempt(self.stock, self.alpha, self.flow("ignored", self.alpha, 200).timing.connect,
+                                    None, None)
+        attempts = (failed, *self.attempts(timing))
+        ledger = ScopedLedger(pins.prepared, attempts, 0, 0, 0, True)
+        observed = self.observed(pins, timing, new_ledger=ledger)
+        self.assert_refused(self.capture, observed=observed, timing=timing, reason="attempts without SYN")
+
+    def test_stock_close_must_follow_enter_and_the_last_attributed_event(self):
+        pins = self.pins()
+        for closed, reason in ((300, "follow witnessed Enter"), (920, "last attributed stock event")):
+            with self.subTest(closed=closed):
+                ticks = list(_PREPARED_TICKS)
+                ticks[5] = closed
+                timing = self.timing(exit_clock=sample(closed))
+                custody = self.custody(pins.prepared, ticks)
+                observed = self.observed(pins, timing, prepared=custody)
+                self.assert_refused(self.capture, timing=timing, observed=observed, pins=pins, reason=reason)
+
+    def test_stock_close_uses_real_clock_bound_and_matches_custody(self):
+        after_enter = sample(450)
+        overlap = ClockSample(after_enter.realtime_before_ns, _PREPARED_TICKS[5],
+                              after_enter.realtime_after_ns)
+        self.assert_refused(self.capture, timing=self.timing(exit_clock=overlap), reason="follow witnessed Enter")
+        self.assert_refused(self.capture, timing=self.timing(exit_clock=sample(974)), reason="pinned custody close")
+
+    def test_exact_prior_ingress_object_does_not_bind_fresh_stock(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        prior = self.ingress(GOOGLE, wire)
+        self.assertEqual(self.capture(ingress=prior).prepared_epoch, 15)
+
+        scope = ClockScope(UUID(int=3), UUID(int=2), "fixture-clock")
+        self.pin_stock(StockIdentity(225, 10002, 16, scope, "fixture-terminal", "fixture-loopback"))
+        current = self.ingress(GOOGLE, wire)
+        self.assertEqual(prior.body, current.body)
+        self.assertEqual(prior.transport, current.transport)
+        self.assert_refused(self.capture, ingress=prior, reason="freshly pinned custody generation")
+        self.assertEqual(self.capture(ingress=current).prepared_epoch, 16)
+
+    def test_matching_source_records_cannot_override_expected_incarnations(self):
+        wire = _scripted_body(GOOGLE.model_id, _WIRE_TEXT)
+        for field in ("worker", "relay"):
+            with self.subTest(field=field):
+                wrong_identity = "a" * 64
+                identity = {field: wrong_identity}
+                changed = self.prepared(GOOGLE, **identity)
+                ingress = self.ingress(GOOGLE, wire, **identity)
+                self.assert_refused(self.capture, prepared=changed, ingress=ingress,
+                                    reason="independently pinned custody")
+
+    def test_typed_but_unattested_submission_cannot_be_used(self):
+        owner, submission = self.submit()
+        forged = OwnerSubmission(submission.route, submission.discovery_pid, submission.discovery_epoch,
+                                 submission.discovery_scope, submission.display_epoch,
+                                 submission.literal, submission.submitted_ns, submission.displayed_ns)
+        self.assert_refused(self.complete, owner, forged, reason="Missing current owner submit")
 
 
 def check_retained_panes(root):
