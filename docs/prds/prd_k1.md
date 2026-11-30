@@ -108,9 +108,11 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   producer stays on `pull_request` (and `push` to `main`) with `permissions: contents: read`,
   `persist-credentials: false` and no secrets. It measures the PR **head** commit, not the merge
   commit, because GitHub counts the Sonar check only on the head SHA and the line numbers in the
-  report must match the analyzed tree. It uploads only the framed report and a small
-  metadata file (head SHA, PR number, base SHA) with a pinned `actions/upload-artifact` and one
-  day of retention. It has no `paths` filter, so documentation-only PRs still get a check.
+  report must match the analyzed tree. It uploads only the framed report and a small metadata
+  file with exactly the keys in [section 6.2](#62-producer-normal-flow): schema version, event,
+  head SHA and PR number. It has no base SHA, because the consumer binds the base itself. The
+  upload uses a pinned `actions/upload-artifact` with one day of retention. It has no `paths`
+  filter, so documentation-only PRs still get a check.
 - [ ] **The consumer trusts nothing in the artifact.** `on: workflow_run` with `types: [completed]`,
   limited to the producer workflow. It proceeds only when the triggering run succeeded, its event
   is `pull_request` or `push`, its workflow path is the expected file, and its `head_sha` is a full
@@ -118,6 +120,15 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   into an empty directory outside any checkout, and enforces a size cap. It accepts the report only
   through `canonical_report` (framing, size, measured-file allowlist, line and condition syntax),
   then writes its own rewritten copy.
+- [ ] **Untrusted bytes never reach a token-bearing process.** The consumer has two jobs, each on
+  a fresh runner. `validate` has no Environment and no secrets. It downloads the producer's
+  artifact, validates it, and uploads only a canonical, bounded report and a small identity
+  receipt. `scan` needs `validate` and is the only job with the Environment. It checks the
+  receipt and the report's hash, and hands the canonical report to the scanner as a file. Its
+  Python never parses the producer's bytes. If validation fails, `scan` never starts, so the
+  token is never loaded. Inside `scan`, the PR head is fetched in a step without the token. With
+  the token, the untrusted tree is read only by the scanner in its container, as with the
+  publisher.
 - [ ] **PR identity comes from GitHub, not from the artifact.** For fork PRs
   `workflow_run.pull_requests` is empty, so the artifact's PR number is a claim. The consumer
   reads that PR from the API and requires that its head SHA equals `workflow_run.head_sha`, that it
@@ -138,32 +149,53 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   dedicated Sonar account with only Browse and Execute Analysis on this one project, an expiry, and
   a written rotation step. The scanner receives the token on standard input, as the publisher does.
   Nothing prints it.
-- [ ] **Least privilege.** The consumer job has `actions: read` (artifact), `contents: read` and
-  `pull-requests: read`, nothing else. Sonar's GitHub App posts the check, so no `checks: write`
-  is needed. `permissions: {}` at workflow level.
+- [ ] **Least privilege.** Each consumer job has `actions: read` (artifacts), `contents: read`
+  and `pull-requests: read`, nothing else. Only `scan` names the Environment. Sonar's GitHub App
+  posts the check, so no `checks: write` is needed. `permissions: {}` at workflow level.
 - [ ] `(decision needed)` **Scanner pinning.** (i) Run the digest-pinned `sonar-scanner-cli` image
   from `tools/ci/sonar_sandbox.py` under Podman on the runner, the same artifact the host
   publisher uses. Recommended: one reviewed scanner for both paths, and the token handling is
   already written. About 0.5 day more to qualify Podman on `ubuntu-24.04`. (ii)
-  `SonarSource/sonarqube-scan-action` pinned by full commit SHA. Less code, but it fetches the
-  scanner at run time, and that download needs its own checksum check. Either way, Renovate keeps
-  the pin current and nothing runs from a tag.
+  `SonarSource/sonarqube-scan-action` pinned by full commit SHA. Less code, but a pinned action
+  and a download checksum do not give the read-only container, private store, source-as-data and
+  standard-input token boundaries that (i) has. So (ii) is not a fallback. It can be chosen only
+  after its own design for isolation, credentials, artifacts and scanner settings passes a
+  separate Gate 1 review. If (i) cannot qualify on `ubuntu-24.04`, the cutover stays blocked
+  until it does or a reviewed alternative exists. Either way, Renovate keeps the pin current and
+  nothing runs from a tag.
 - [ ] **Ordering and concurrency.** One concurrency group per PR and one for `main`, without
   cancelling runs already in progress. Pass the analyzed SHA explicitly (`sonar.scm.revision`)
   and PR keys explicitly (`sonar.pullrequest.key`, `.branch` and `.base`).
-- [ ] **Exact-base freshness, failing closed.** Carry the publisher's baseline check
-  (`verify_baseline` in `tools/ci/sonar_publish.py`) into the consumer. The separate concurrency
-  groups do not order a PR analysis after the `main` analysis it compares with.
+- [ ] **Exact-base freshness, failing closed.** The separate concurrency groups do not order a
+  PR analysis after the `main` analysis it compares with. So every consumer run binds to one exact
+  `main` SHA, `M`, and runs trusted code from that same SHA.
+  - Both consumer jobs require that `github.sha`, the commit the workflow was loaded from, is
+    GitHub's current `main` tip, and check out `trusted/` at exactly that SHA. If `main` moved
+    first, the run stops without publishing. Code, properties and exclusions therefore always come
+    from the `main` the analysis compares with, never from an older one.
   - A `main` run publishes only if its pushed SHA is still GitHub's `main` tip when it starts and
     again just before the scanner runs. Otherwise it skips, because a newer run publishes. A
     failed `main` run blocks PR qualification until it is re-run.
   - A PR run binds to one exact `main` SHA: GitHub's tip when the run starts. The analyzed
     checkout fetches `main` at that SHA, so Sonar's new-code diff uses it. Before publishing, the
-    run requires that Sonar's latest computed `main` analysis is for that SHA and contains every
-    measured file. If the `main` analysis is queued, running or failed, the run rechecks for a
-    bounded time (for example 10 minutes). It then fails with a message naming the missing
-    baseline. No PR analysis is published, so the required check stays missing and the PR stays
-    blocked until a re-run.
+    run requires a verified K1-A baseline for that SHA (next item). If the `main` analysis is
+    queued, running or failed, the run rechecks for a bounded time (for example 10 minutes). It
+    then fails with a message naming the missing baseline. No PR analysis is published, so the
+    required check stays missing and the PR stays blocked until a re-run.
+  - **The `main` analysis must be a K1-A coverage baseline.** This replaces the publisher's
+    `verify_baseline` and its host state file. When a `main` run's `confirm` succeeds, its `scan`
+    job uploads a receipt artifact named `sonar-baseline-<M>`. The receipt holds the Sonar task,
+    analysis key and date, the identity (trusted commit `M`, scanner digest, wheel hash,
+    properties hash, measured files), the gate policy from `mode_policy`, and the imported
+    counters. A PR run accepts only a receipt from a successful `workflow_run` run of
+    `.github/workflows/sonar-analysis.yml` on `main` at commit `M`. Then it requires:
+    - that the receipt's identity equals its own (both run trusted code `M`);
+    - that its policy equals the current policy, with automatic analysis off;
+    - that Sonar's latest `main` analysis is the receipt's analysis, at `M`;
+    - that Sonar's imported counters for every measured file equal the receipt's.
+
+    An automatic or other analysis of the same `M`, or one with missing or different coverage,
+    fails. The receipt's contents are claims checked against Sonar, not trusted on their own.
   - Just before publishing, the run checks again that the PR head and the bound `main` SHA are
     still current. If either has moved, it skips, and the run for the newer revision publishes.
   - `(decision needed)` **A merge-time gate on a current base, required before the K1-A
@@ -187,9 +219,33 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
     runs hold no secrets, so re-running them is safe. This is only a supplement, because it narrows
     the stale window without closing it, and PRs beyond the limit stay stale. It is useful with
     (c). With (b) it is unnecessary. About 0.5 day.
-  - Gate 1 tests cover: overlapping `main` runs that finish out of order; a failed `main` run; a
-    PR run that starts before its `main` analysis exists; the PR head or `main` moving during an
-    analysis; and an old green PR check after `main` advances.
+  - Gate 1 tests cover:
+    - overlapping `main` runs that finish out of order;
+    - a failed `main` run;
+    - a PR run that starts before its `main` analysis exists;
+    - `main` moving before a run binds it;
+    - the PR head or `main` moving during an analysis;
+    - a same-SHA `main` analysis without the receipt, or with absent or mismatched imported
+      coverage;
+    - an old green PR check after `main` advances.
+- [ ] **A fresh check, including when no new line is coverable.** Keep every input of the
+  existing `confirm`, which compares checks from before and after the scan:
+  - the latest App 12526 check ID, and a timestamp taken just before the scanner starts;
+  - the canonical counters;
+  - the measured files the PR changes.
+
+  `confirm` then requires a newer, completed check on the head after that time, whose
+  conclusion matches the gate. A documentation-only PR has no new coverable lines. Neither does
+  one that changes only excluded Python, or only comments in a measured file. The existing
+  `gate_for` rejects a PR whose `new_coverage` condition has no value. So the consumer counts new
+  coverable lines itself, from the diff between the merge base and the head over the measured
+  files, intersected with the canonical report's coverable lines. It accepts a `new_coverage`
+  condition without a value only when that count is 0 and Sonar's `new_lines_to_cover` is also 0.
+  Otherwise it requires a computed value, which must be 100 when the gate passes. It never
+  accepts `ignoredConditions`. The policy check also requires `sonar.qualitygate.ignoreSmallChanges`
+  to be off, so a small PR cannot get an ignored condition. The cutover records Sonar's actual
+  response for each of these PRs. If it differs from this rule, the switch rolls back, and the
+  rule is revised and reviewed again.
 - [ ] **Qualify the bot paths.** Confirm on a real Dependabot PR that the `workflow_run` consumer
   gets the Environment secret. GitHub restricts secrets on runs that Dependabot starts. If the
   consumer is restricted, the fallback is the maintainer publisher for those PRs, or a maintainer
@@ -205,8 +261,9 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
   Qualification can only happen during the switch, because Sonar rejects scanner runs while
   automatic analysis is on. So the switch is bounded and attended. In a quiet window: turn off
   automatic analysis, set the variable, analyze `main`, push or re-run one PR of each kind
-  (same-repository, fork, Dependabot, Renovate, documentation-only), and record the Sonar task,
-  App 12526 check, analyzed SHA and imported counters for each. If any case fails, roll back
+  (same-repository, fork, Dependabot, Renovate, documentation-only, excluded Python only, and a
+  comment-only change to a measured file), and record the Sonar task, App 12526 check, analyzed
+  SHA and imported counters for each. If any case fails, roll back
   within the same window: unset the variable and turn automatic analysis back on. Re-run the
   producer on PRs that were open before the switch.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
@@ -347,20 +404,29 @@ cutover.
 
 ## 6 · K1-A Gate 1 walkthrough
 
-Revision 1, for the security review and the general PR-style review required by the
+Revision 2, for the security review and the general PR-style review required by the
 [implementation review gates](README.md#implementation-review-gates). Nothing here is
 implemented. Section 6.5 lists the proposed resolution of every open K1-A choice. The owner
 confirms or changes each one.
+
+Revision 2 answers the first round of both reviews:
+
+- Validation moves to a job with no token, and the token job never parses the producer's bytes.
+- The scanner fallback is removed.
+- The trusted code is bound to the exact `main` it compares with.
+- The `main` analysis must carry a verified K1-A baseline receipt.
+- `confirm` keeps its fresh-check inputs, and a rule covers PRs with no new coverable lines.
+- One metadata schema is defined, and section 3's choice is listed in 6.5.
 
 ### 6.1 Files
 
 | File | Role | Trust |
 |---|---|---|
 | `.github/workflows/sonar-coverage.yml` (name `oc-sandbox sonar coverage`) | Producer: measures coverage and uploads the report | Runs PR code. No secrets. |
-| `.github/workflows/sonar-analysis.yml` (name `oc-sandbox sonar analysis`) | Consumer: validates the report and runs the scanner | Loaded from `main`. Holds the token. Never runs PR code. |
+| `.github/workflows/sonar-analysis.yml` (name `oc-sandbox sonar analysis`) | Consumer: `validate` checks the report without a token; `scan` runs the scanner | Loaded from `main`. Only `scan` holds the token. Never runs PR code. |
 | `tools/ci/core_coverage.py` | Gains `--report-dir DIR`, which writes the framed report and `meta.json` | Runs in the producer |
-| `tools/ci/sonar_ci.py` (new) | Consumer logic. Reuses `sonar_checkout`, `sonar_coverage`, `sonar_cloud`, `sonar_sandbox` and `sonar_exec` | Runs from the `main` checkout |
-| `tools/ci/sonar-project.properties` (new) | Trusted scanner settings: scope, exclusions, Python versions, coverage exclusions | Read only from the `main` checkout |
+| `tools/ci/sonar_ci.py` (new) | Consumer logic: `validate`, `prepare` and `scan`. Reuses `sonar_checkout`, `sonar_coverage`, `sonar_cloud`, `sonar_sandbox` and `sonar_exec` | Runs from the `main` checkout at `M` |
+| `tools/ci/sonar-project.properties` (new) | Trusted scanner settings: scope, exclusions, Python versions, coverage exclusions | Read only from the `main` checkout at `M` |
 | `tests/test_ci.py`, `tests/test_sonar_ci.py` (new) | Contract and unit tests | |
 
 `ci-baselines.yml` is unchanged, so CodeQL's workflow path, job and categories stay as they are.
@@ -381,7 +447,8 @@ job measure (permissions: contents: read; timeout 10 min; ubuntu-24.04):
   python3 -IB tools/ci/core_coverage.py --report-dir $RUNNER_TEMP/sonar-coverage
      # same pinned wheel and private venv as today; also writes
      #   report.xml : b'OC-COVERAGE-XML\n' + Coverage.py XML (the framing canonical_report expects)
-     #   meta.json  : {"event", "head_sha": sha, "pr": number or null, "base_ref": "main"}
+     #   meta.json  : exactly {"schema": 1, "event": "pull_request" | "push",
+     #                         "head_sha": sha, "pr": number | null}
   upload-artifact (pinned SHA) name sonar-coverage, those two files only,
      retention-days 1, if-no-files-found error
 ```
@@ -389,6 +456,8 @@ job measure (permissions: contents: read; timeout 10 min; ubuntu-24.04):
 It measures the PR **head**, not the merge commit, because GitHub counts Sonar's check only on the
 head SHA, and the report's line numbers must match the analyzed tree. It has no `paths` filter, so
 documentation-only PRs still get an analysis. If the tests fail, the job fails and uploads nothing.
+`meta.json` has no base SHA. Every field in it is a claim that the consumer checks against
+GitHub.
 
 ### 6.3 Consumer: normal flow
 
@@ -397,35 +466,47 @@ on: workflow_run (workflows ["oc-sandbox sonar coverage"]; types [completed])
 permissions: {}
 concurrency: sonar-analysis-<"main" for push, else head_repository/head_branch>,
              cancel-in-progress false
-job analyze:
+both jobs:
   if: vars.SONAR_CI_ANALYSIS == 'on'
       && workflow_run.conclusion == 'success'
       && workflow_run.path == '.github/workflows/sonar-coverage.yml'
       && workflow_run.event in (pull_request, push)
-  environment: sonar-analysis   # deployment branches: main only; secret SONAR_TOKEN
   permissions: actions: read, contents: read, pull-requests: read
-  timeout 20 min
-  steps:
-    checkout github.sha (main) into trusted/, persist-credentials false
-    download-artifact (pinned SHA) name sonar-coverage, run-id workflow_run.id,
-        into $RUNNER_TEMP/in (created empty)
-    python3 -IB trusted/tools/ci/sonar_ci.py --event $GITHUB_EVENT_PATH --input $RUNNER_TEMP/in
-        env SONAR_TOKEN only on this step
+  first step: checkout github.sha into trusted/, persist-credentials false
+
+job validate:                  # no environment, no secrets; timeout 10 min
+  download-artifact (pinned SHA) name sonar-coverage, run-id workflow_run.id,
+      into $RUNNER_TEMP/in (created empty)
+  python3 -IB trusted/tools/ci/sonar_ci.py validate --event $GITHUB_EVENT_PATH
+      --input $RUNNER_TEMP/in --output $RUNNER_TEMP/out
+  upload-artifact (pinned SHA) name sonar-validated: report.xml and receipt.json only,
+      retention-days 1, if-no-files-found error
+
+job scan:
+  needs: validate
+  environment: sonar-analysis  # deployment branches: main only; secret SONAR_TOKEN
+  timeout 25 min
+  download-artifact (pinned SHA) name sonar-validated from this run, into an empty directory
+  python3 -IB trusted/tools/ci/sonar_ci.py prepare ...      # no token in this step
+  python3 -IB trusted/tools/ci/sonar_ci.py scan ...         # env SONAR_TOKEN only on this step
+  push only: upload-artifact (pinned SHA) name sonar-baseline-<M>: baseline.json only,
+      retention-days 90, if-no-files-found error
 ```
 
-`sonar_ci.py` does the rest:
+`sonar_ci.py validate` runs without a token, and is the only code that reads the producer's bytes:
 
 ```text
-token = pop SONAR_TOKEN from os.environ; fail if empty      # never in argv or child env
 run = event.workflow_run
 require run.head_sha is 40 hex; run.path and run.event as above
-files = input dir: exactly {report.xml, meta.json}, regular files, no links,
-        report <= REPORT_LIMIT, meta <= 4 KiB
-meta = strict JSON with exactly the expected keys; meta.head_sha == run.head_sha
 M = GitHub main tip (git/ref/heads/main)                   # the bound base
+require github.sha == M and trusted/ HEAD == M              # else stop: main moved, and the
+                                                           # run for the newer main publishes
+files = input dir: exactly {report.xml, meta.json}, regular files, no links,
+        report <= REPORT_LIMIT, meta <= 1 KiB
+meta = strict JSON with exactly the four keys; meta.event == run.event;
+       meta.head_sha == run.head_sha
 if run.event == 'push':
-    require run.head_branch == 'main' and meta.pr is null
-    if run.head_sha != M: skip (newer run publishes)
+    require run.head_branch == 'main', meta.pr is null, run.head_sha == M; else stop
     revision = sonar_checkout.resolve(github, head=M, base=M)
 else:
     n = meta.pr (a claim: run.pull_requests is empty for fork PRs)
@@ -433,81 +514,159 @@ else:
         # existing check: PR n is open, targets main of this repository, base.sha == M,
         # head.sha == run.head_sha, branch name matches a strict pattern
     require revision.repository == run.head_repository.full_name
-source = sonar_checkout.checkout(scratch, revision)        # fetches main and the PR head into a
-        # private repo with object and size limits, then writes the head tree as plain files;
-        # no hooks, filters, LFS or submodules
+source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
+        # fetches main and the PR head into a private repo with object and size limits,
+        # then writes the head tree as plain files; no hooks, filters, LFS or submodules
 coverage = canonical_report(report, source, CORES)         # rewrites the only accepted data
-if PR: wait_for_main(M, limit 10 min)                      # Sonar's latest computed main
-       # analysis is for M and has every measured file; else fail "no Sonar analysis of main M"
-recheck: PR head and M still current (push: M still the tip); else skip
-sonar_sandbox.scanner(image pinned by digest, read-only tree, trusted properties from
-                      trusted/tools/ci/sonar-project.properties, canonical report,
-                      token on stdin, sonar.scm.revision = head,
-                      PR keys or none for main, sonar.qualitygate.wait=true)
-sonar_cloud.confirm(revision, task, metrics)               # task, revision, imported counters
-                                                           # and App 12526 check on the head
+required = changed_cores(source, git_env, merge_base, revision, CORES)   # all cores on main
+new_coverable = per measured file, lines added or changed in
+        git diff -U0 --no-ext-diff --no-textconv --no-renames merge_base head
+        that the canonical report marks coverable           # 0 for documentation-only PRs
+write report.xml = coverage.xml
+write receipt.json = {schema, workflow_run id, event, head, base M, pr, branch, repository,
+        merge_base, report_sha256, counts: coverage.metrics, required, new_coverable}
+```
+
+`sonar_ci.py prepare` runs in `scan` without the token, and parses no producer bytes:
+
+```text
+receipt = strict JSON <= 16 KiB with exactly the schema keys; its workflow_run id is this
+          run's; sha256(report.xml) == receipt.report_sha256 (the XML is not parsed)
+require github.sha == receipt.base == GitHub main tip, and trusted/ HEAD == receipt.base
+revision = sonar_checkout.resolve(... as in validate ...), equal to the receipt's fields
+source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
+require merge_base == receipt.merge_base
+automatic, policy = sonar_cloud.mode_policy()
+require automatic is false, and sonar.qualitygate.ignoreSmallChanges is false
+identity = {trusted: M, scanner and python image digests, wheel hash,
+            sha256 of trusted/tools/ci/sonar-project.properties, measured files}
+if PR: baseline = wait_for_baseline(M, identity, policy, limit 10 min)
+    # the artifact sonar-baseline-<M> whose run is a successful workflow_run run of
+    # .github/workflows/sonar-analysis.yml on main with head_sha M, and whose analysis is
+    # Sonar's latest main analysis (exactly one); strict JSON <= 16 KiB in an empty directory;
+    # baseline.identity == identity; baseline.policy == policy;
+    # latest_main() == (baseline.analysis, M, ...);
+    # verify_metrics(Revision(M, M), baseline.measures, all measured files)
+    # else fail "no verified K1-A baseline for main M"
+write state.json for the next step (revision, identity, policy, baseline analysis)
+```
+
+`sonar_ci.py scan` is the only process with the token:
+
+```text
+token = pop SONAR_TOKEN from os.environ; fail if empty      # never in argv or child env
+read state.json and receipt.json (both written by trusted code); check report.xml's hash again
+recheck: PR head and M still current (push: M still the tip); mode_policy() unchanged;
+         PR: latest_main() still the baseline's analysis; else skip without scanning
+previous_check_id = sonar_cloud.native_check_id(revision) if PR
+since = sonar_cloud.now()
+result = sonar_sandbox.scanner(image pinned by digest, read-only tree, trusted properties,
+                               report.xml, token on stdin, sonar.scm.revision = head,
+                               PR keys or none for main, sonar.qualitygate.wait=true)
+del token
+outcome = sonar_cloud.confirm(revision, result, since, receipt.counts, receipt.required,
+                              previous_check_id)
+        # existing: task snapshot, analysis identity, gate, imported counters for the changed
+        # measured files, and for a PR a newer completed App 12526 check on the head, after
+        # `since`, whose conclusion matches the gate; the identity must not change meanwhile
+coverage rule (replaces gate_for's PR coverage check):
+    never accept ignoredConditions; the condition is ('new_coverage', LT, 100)
+    if receipt.new_coverable == 0 and Sonar's new_lines_to_cover == 0:
+        accept the condition without an actualValue, and require status OK
+    else: require new_lines_to_cover == receipt.new_coverable, a computed actualValue,
+          and 100 when the gate is OK
+recheck policy, and for a PR the baseline analysis, unchanged
+push: write baseline.json = {schema, main_sha M, identity, policy, task, analysis, date,
+      measures: outcome.measures}
 ```
 
 Branch names and titles are only ever passed as argument values, and no workflow expression puts
-PR-controlled text into a `run:` line. The consumer job never checks out PR code into its
-workspace. The scanner reads the head tree only as data, in a container with no write mount.
+PR-controlled text into a `run:` line. The consumer never checks out PR code into its workspace.
+The scanner reads the head tree only as data, in a container with no write mount. The untrusted
+tree is fetched by `git` in steps without the token, and read with the token only by the
+scanner in its container, as with the publisher.
 
 ### 6.4 Failure and recovery
 
 | Case | Result | Recovery |
 |---|---|---|
 | Producer fails, or a fork run is still awaiting approval | No consumer job and no Sonar check, so the PR stays blocked | Fix the tests, or approve the run |
-| Consumer is dormant (variable unset) | Job skipped. Automatic analysis keeps posting the checks | None needed |
-| Artifact missing, extra, oversized or malformed | Consumer fails before the token is used | Re-run the producer |
-| PR claim mismatch (number, head, base, repository) | Fails | Investigate; possible spoofing |
+| Consumer is dormant (variable unset) | Both jobs skipped. Automatic analysis keeps posting the checks | None needed |
+| Artifact missing, extra, oversized or malformed | `validate` fails. `scan`, the only job with the Environment, never starts | Re-run the producer |
+| PR claim mismatch (number, head, base, repository) | `validate` fails | Investigate; possible spoofing |
 | PR's `base.sha` is not the current `main` (the existing `resolve` check) | Fails | Update the branch; required anyway under (b) |
+| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | A PR updates, which (b) requires anyway, or re-runs the producer. On `main`, the newer run publishes |
 | PR head or `main` moved before the scan | Skips with a notice | The newer run publishes |
-| Sonar's `main` analysis queued, failed or for another SHA | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` consumer, then this one |
+| No verified baseline for `M`: no receipt, a receipt from another workflow, event or commit, Sonar's latest `main` analysis is not the receipt's, or its imported counters differ | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` producer, so its consumer publishes a baseline, then re-run this one |
 | Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
+| Automatic analysis on, the gate policy changed, or small-change ignoring on | Fails before the scanner | The owner restores the reviewed settings |
+| No newer App 12526 check after the scan, or one that disagrees with the gate | Fails | Re-run |
+| Documentation-only PR, or no new coverable lines | Published. The coverage condition is accepted without a value only if both counts are 0 | None needed |
 | Scanner, network or Sonar error | Fails. A partial task is not confirmed | Re-run |
 | Token expired or revoked | Fails at authentication. The token is not printed | The owner rotates the Environment secret |
 | Green check left over after `main` advances | Blocked by the merge-time gate (b): the PR must update, which starts a new run | Update the branch |
+| Rootless Podman cannot run on `ubuntu-24.04` | Fails at qualification. The cutover stays blocked | Fix it, or design and review another scanner path |
 | Cutover qualification fails | The owner unsets the variable and turns automatic analysis back on in the same window | Fix, then re-review |
 
 ### 6.5 Proposed resolutions for the open choices
 
-The owner confirms each one. Each is marked `(decision needed)` in sections 1 to 3 and 5.
+The owner confirms each one. Each is marked `(decision needed)` in sections 1, 2, 3 or 5, and
+stays unchecked there until the owner confirms it.
 
 | Choice | Proposed |
 |---|---|
-| Merge-time current-base gate | (b) "Require branches to be up to date", turned on before cutover |
-| Scanner pinning | (i) the digest-pinned scanner image under rootless Podman. If rootless Podman with pasta cannot run on `ubuntu-24.04`, fall back to (ii) the action pinned by SHA, plus a checksum check on the scanner download |
-| Measured scope | The two cores now. `tools/dashboard/` follows in a separate PR after `dashboard-gates` |
-| Unmeasured Python | (a) list it in `sonar.coverage.exclusions` in the trusted properties. A contract test fails if any tracked Python file is neither measured nor excluded |
-| Coverage condition on new code | 100% on measured files, set by the owner in the Sonar quality gate |
-| Publisher | Keep it as break-glass, unused until it is qualified |
-| Actions policy | Section 5 (ii), done by the owner before cutover |
-| Bash coverage | None |
+| Merge-time current-base gate (section 1) | (b) "Require branches to be up to date", turned on before cutover |
+| Scanner pinning (section 1) | (i) the digest-pinned scanner image under rootless Podman, with no fallback. If it cannot run on `ubuntu-24.04`, the cutover stays blocked until it can or another path passes its own Gate 1 review |
+| Measured scope (section 2) | The two cores now. `tools/dashboard/` follows in a separate PR after `dashboard-gates` |
+| Unmeasured Python (section 2) | (a) list it in `sonar.coverage.exclusions` in the trusted properties. A contract test fails if any tracked Python file is neither measured nor excluded |
+| Coverage condition on new code (section 2) | 100% on measured files, set by the owner in the Sonar quality gate, with `sonar.qualitygate.ignoreSmallChanges` off |
+| GitHub's coverage and code quality rules (section 3) | Leave both off |
+| Publisher (section 1) | Keep it as break-glass, unused until it is qualified |
+| Actions policy (section 5) | (ii), done by the owner before cutover |
+| Bash coverage (section 2) | None |
 
 ### 6.6 Tests
 
 - Contract tests (`tests/test_ci.py`):
   - Both workflow files: exact triggers and types, workflow-level `permissions: {}`, the job
     permissions listed above, `persist-credentials: false`, and action pins with version comments.
-  - The consumer: its `if:` condition, the Environment name, the token on one step only, and no
+  - The consumer: its `if:` conditions; `validate` has no `environment` and no `secrets.`
+    reference; `scan` needs `validate` and is the only job with the Environment; the token is on
+    the `scan` step only; only `scan` uploads `sonar-baseline-*`, and only for `push`; no
     `${{ github.event.* }}` text in any `run:` line.
   - Names: no `pull_request_target`, and no job or workflow name containing `SonarCloud`.
   - The trusted properties file covers every tracked Python file through the measured list or
     the exclusions.
 - Unit tests (`tests/test_sonar_ci.py`, with GitHub, Sonar, Git and Podman stubbed and a scratch
   `HOME`):
-  - every artifact rejection;
+  - every artifact rejection, each raised in `validate` before any `scan` entry point runs;
+  - `prepare` and `scan` never parsing the producer's report, and rejecting a report whose
+    hash differs from the receipt;
+  - `meta.json` with a missing, extra or mistyped key;
   - a forged PR number, head, base or repository;
   - a fork event with an empty `pull_requests`;
+  - `main` moving before binding, so `github.sha` is not the tip;
   - the PR head or `main` moving before the scan;
   - the `main` analysis missing, failed, out of order or for another SHA;
+  - baseline receipts: none; from another workflow path, event, branch or commit; more than one
+    match; a same-SHA automatic analysis; imported coverage absent or different; a changed policy
+    or identity;
   - a `main` run that is no longer the tip;
+  - the fresh check: no newer check, one completed before `since`, or a conclusion that
+    disagrees with the gate;
+  - the coverage rule: documentation-only and excluded-only PRs accepted only when both counts
+    are 0; a missing value rejected when either count is above 0; `ignoredConditions` and
+    small-change ignoring rejected;
   - the token never appearing in argv, a child environment, logs or exceptions;
   - every skip path exiting without calling the scanner.
 - Regression rule from `AGENTS.md`: each review finding gets a test that fails on the previous
   commit and passes on the new one.
-- Live qualification happens only during the attended cutover (section 1): `main` plus a
-  same-repository, fork, Dependabot, Renovate and documentation-only PR, an old green check after
-  `main` advances, and a failed `main` run.
+- Live qualification happens only during the attended cutover (section 1):
+  - `main`;
+  - a same-repository, fork, Dependabot, Renovate and documentation-only PR;
+  - a PR that changes only excluded Python;
+  - a comment-only change to a measured file;
+  - an old green check after `main` advances;
+  - a failed `main` run.
 
 Human review of this plan is part of [prd_k](prd_k.md)'s Human review checkbox.
