@@ -25,6 +25,7 @@ SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
+ORDINARY_DUAL_PROVIDER_SPIKE = 'docs/prds/spikes/i4f/ordinary-dual-provider'
 
 
 @dataclass(frozen=True)
@@ -186,14 +187,21 @@ SUITES = (
         'Offline ordinary launch two-turn evidence',
         'docs/prds/spikes/i4f/ordinary-dual-provider/test_two_turn_lifecycle.py',
         ('python3', '-B', '-m', 'unittest', 'discover',
-         '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_two_turn_lifecycle.py'),
+         '-s', ORDINARY_DUAL_PROVIDER_SPIKE, '-p', 'test_two_turn_lifecycle.py'),
         unittest=True,
     ),
     Suite(
         'Offline Full fake-pair controller',
         'docs/prds/spikes/i4f/ordinary-dual-provider/test_fake_pair_controller.py',
         ('python3', '-B', '-m', 'unittest', 'discover',
-         '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_fake_pair_controller.py'),
+         '-s', ORDINARY_DUAL_PROVIDER_SPIKE, '-p', 'test_fake_pair_controller.py'),
+        unittest=True,
+    ),
+    Suite(
+        'Offline Full fake-pair attempt closure',
+        'docs/prds/spikes/i4f/ordinary-dual-provider/test_attempt_closure.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', ORDINARY_DUAL_PROVIDER_SPIKE, '-p', 'test_attempt_closure.py'),
         unittest=True,
     ),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
