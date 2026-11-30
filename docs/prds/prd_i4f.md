@@ -105,6 +105,9 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Verify bounded custody receipt framing in the [offline release fixture](spikes/i4f/public-text-admission/RELEASE_TRANSPORT_GATE1.md) (`codex/launcher-receipt-transport`).
   The tests cover exact frames, EOF, deadlines and a live or exited child through a pinned
   pidfd. The stock capture and public launcher integration remain open.
+- [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
+  against synthetic evidence using the offline packet codec and replay suite
+  (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
 
 ## Offline Google delivery core
 
