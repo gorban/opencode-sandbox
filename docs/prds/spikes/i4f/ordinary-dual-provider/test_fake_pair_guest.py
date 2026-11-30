@@ -261,15 +261,23 @@ class HeldInspectionTests(unittest.TestCase):
 
         @contextmanager
         def replace_after_read(directory, name):
-            with real_readable(directory, name) as held:
-                yield held
-            if name == "stock/opencode":
-                replacement = path / "stock/replacement"
-                replacement.write_bytes(file.read_bytes())
-                replacement.replace(file)
+            entered = False
+            try:
+                with real_readable(directory, name) as held:
+                    entered = True
+                    yield held
+            finally:
+                if entered and name == "stock/opencode":
+                    replacement = path / "stock/replacement"
+                    replacement.write_bytes(file.read_bytes())
+                    replacement.replace(file)
 
         with patch.object(guest, "_readable", replace_after_read):
             self.refused(fd, pins, observed, "path changed")
+        previous_inode = file.stat().st_ino
+        with self.assertRaises(RuntimeError), replace_after_read(fd, "stock/opencode"):
+            raise RuntimeError("synthetic read failed")
+        self.assertNotEqual(file.stat().st_ino, previous_inode)
 
     def test_missing_or_duplicate_artifact_pins_refused(self):
         _, fd, pins, observed = self.stage()

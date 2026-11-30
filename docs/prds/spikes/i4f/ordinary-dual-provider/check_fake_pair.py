@@ -81,6 +81,7 @@ class _WireClock:
 
 
 class CaptureWireTests(unittest.TestCase):
+    _deadline_exceeded = "capture deadline exceeded"
     _head = b"POST /v1/chat/completions HTTP/1.1\r\n"
     _request = _head + b"Content-Length: 3\r\n\r\n"
 
@@ -152,7 +153,7 @@ class CaptureWireTests(unittest.TestCase):
             return True
 
         endpoint = _WireEndpoint([self._request + b"abc"])
-        with self.assertRaisesRegex(WireRefused, "capture deadline exceeded"):
+        with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
             self.run_capture(endpoint, clock=clock, wait=wait)
         self.assertFalse(endpoint.read_limits)
 
@@ -177,20 +178,20 @@ class CaptureWireTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 clock = _WireClock()
 
-                def late_receive():
+                def late_receive(clock=clock):
                     clock.now = 4.0
                     return self._request + b"abc"
 
                 endpoint = _WireEndpoint([late_receive if stage == "receive" else self._request + b"abc"])
                 close_once = endpoint.close
 
-                def late_close():
+                def late_close(close_once=close_once, clock=clock):
                     close_once()
                     clock.now = 4.0
 
                 if stage == "close":
                     endpoint.close = late_close
-                with self.assertRaisesRegex(WireRefused, "capture deadline exceeded"):
+                with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
                     self.run_capture(endpoint, clock=clock)
 
     def test_wait_budget_never_resets_after_fragments(self):
@@ -201,7 +202,7 @@ class CaptureWireTests(unittest.TestCase):
             return True
 
         endpoint = _WireEndpoint([self._request[:20], self._request[20:], b"abc"])
-        with self.assertRaisesRegex(WireRefused, "capture deadline exceeded"):
+        with self.assertRaisesRegex(WireRefused, self._deadline_exceeded):
             self.run_capture(endpoint, clock=clock, wait=wait)
         self.assertEqual(len(endpoint.read_limits), 2)
         self.assertFalse(endpoint.peek_count)
@@ -212,7 +213,7 @@ class CaptureWireTests(unittest.TestCase):
                 with self.subTest(state=state, event=event):
                     clock = _WireClock()
 
-                    def interrupted_peek():
+                    def interrupted_peek(state=state, clock=clock, event=event):
                         if state == "cancelled":
                             clock.cancelled = True
                         else:
@@ -235,9 +236,9 @@ class CaptureWireTests(unittest.TestCase):
             ([self._head + b"X-Long: " + b"x" * 16384 + b"\r\n\r\n"], ()),
         )
         for chunks, peek in cases:
-            with self.subTest(chunks=len(chunks), peek=bool(peek)):
-                with self.assertRaises(CaptureError):
-                    self.run_capture(_WireEndpoint(chunks, peek=peek))
+            endpoint = _WireEndpoint(chunks, peek=peek)
+            with self.subTest(chunks=len(chunks), peek=bool(peek)), self.assertRaises(CaptureError):
+                self.run_capture(endpoint)
 
     def test_missing_and_zero_content_lengths_refuse(self):
         for header in (b"", b"Content-Length: 0\r\n"):

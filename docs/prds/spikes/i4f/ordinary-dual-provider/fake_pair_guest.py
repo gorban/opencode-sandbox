@@ -19,14 +19,16 @@ _DISCOVERY, _PREPARED = "discovery", "prepared"
 _LOADER = "/lib64/ld-linux-x86-64.so.2"
 _LOADER_FILE = "stock/lib/ld-linux-x86-64.so.2"
 _CONFIG_FILE = "config.json"
+_IMAGE_ARCHIVE = "image.tar"
+_SOURCE_ARCHIVE = "source.tar"
 _MIB = 1024**2
 _FILE_LIMITS = {
-    "source.tar": 64 * _MIB, "image.tar": 2048 * _MIB, "stock/opencode": 512 * _MIB,
+    _SOURCE_ARCHIVE: 64 * _MIB, _IMAGE_ARCHIVE: 2048 * _MIB, "stock/opencode": 512 * _MIB,
     _LOADER_FILE: 128 * _MIB, _CONFIG_FILE: 64 * 1024,
 }
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
-_LIBRARY = re.compile(r"lib[A-Za-z0-9_.+-]{1,80}\.so(?:\.[0-9]{1,4})*")
+_LIBRARY = re.compile(r"lib[A-Za-z0-9_.+-]{1,80}\.so(?:\.\d{1,4})*", re.ASCII)
 _ROLE_FDS = {
     "operator": ("display_in", "input_out"),
     "owner": ("display_out", "input_in", "pty_master", "lifecycle_out", "worktree_out",
@@ -429,7 +431,7 @@ def _check_inventory(stage_fd, library_files):
         _opened("state", flags, dir_fd=root) as state_fd,
     ):
         _require(_identity(root) == _identity(stage_fd), "Held stage changed during inventory")
-        _exact_entries(root, {"source.tar", "image.tar", _CONFIG_FILE, "stock", "state"})
+        _exact_entries(root, {_SOURCE_ARCHIVE, _IMAGE_ARCHIVE, _CONFIG_FILE, "stock", "state"})
         _exact_entries(stock_fd, {"opencode", "lib"})
         _exact_entries(lib_fd, {path.rsplit("/", 1)[1] for path in library_files} | {_LOADER.rsplit("/", 1)[1]})
         _exact_entries(state_fd, set())
@@ -496,5 +498,5 @@ def inspect_held(stage_fd, expected, observed):
             raise
         raise CaptureInconclusive("Held artifact changed") from None
     return HeldSnapshot(expected.case, expected.phase, generation.stock.epoch,
-                        digests["source.tar"], digests["image.tar"], expected.image_id,
+                        digests[_SOURCE_ARCHIVE], digests[_IMAGE_ARCHIVE], expected.image_id,
                         digests[_CONFIG_FILE], generation.custody_sha256)
