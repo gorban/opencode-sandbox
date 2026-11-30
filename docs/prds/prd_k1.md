@@ -163,19 +163,27 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
     blocked until a re-run.
   - Just before publishing, the run checks again that the PR head and the bound `main` SHA are
     still current. If either has moved, it skips, and the run for the newer revision publishes.
-  - `(decision needed)` **An old green check after `main` moves.** "Require branches to be up to
-    date" is off, so a PR's green Sonar check stays green after `main` advances.
+  - `(decision needed)` **A merge-time gate on a current base, required before the K1-A
+    cutover.** "Require branches to be up to date" is off, so a PR's green Sonar check stays green
+    after `main` advances, and it can satisfy the ruleset before any new analysis posts. The checks
+    above do not close that window. One of these must be in place before cutover:
+    (b) The owner turns on "Require branches to be up to date". Recommended for the cutover:
+    GitHub enforces it natively and it needs no new code. The cost is that after each merge,
+    every other open PR must be updated before it can merge. Updating moves the head, so a fresh
+    analysis against the current `main` follows. Dependabot and Renovate rebase their own PRs.
+    About 0 days to build. Turning it on is the owner's ruleset change.
+    (c) A trusted merge-time verifier, extending the companion verifier in
+    [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). It is a required context that reports
+    success only while the PR's Sonar analysis is bound to the current `main` SHA, and is
+    invalidated on every open PR as soon as `main` advances. If invalidation fails for any open
+    PR, its job fails. This avoids (b)'s update churn, but it needs its own design, Gate 1
+    review and qualification, which no one has started. About 2 to 3 days. It can replace (b)
+    later.
     (a) After each successful `main` analysis, a separate job with only `actions: write` re-runs
-    the latest producer run for the current head of each open PR, up to a fixed limit. Each PR is
-    then analyzed again against the new baseline. Producer runs hold no secrets, so re-running
-    them is safe. Recommended. About 0.5 day. It narrows the stale window to one re-analysis but
-    does not close it.
-    (b) The owner turns on "Require branches to be up to date". This closes the window, but every
-    merge makes each other open PR update before it can merge.
-    (c) Rely on the trusted companion verifier in
-    [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud), checking at merge time that the PR
-    analysis's base is current `main`. This closes the window without (b)'s cost, but the
-    verifier is not designed yet.
+    the latest producer run for the current head of each open PR, up to a fixed limit. Producer
+    runs hold no secrets, so re-running them is safe. This is only a supplement, because it narrows
+    the stale window without closing it, and PRs beyond the limit stay stale. It is useful with
+    (c). With (b) it is unnecessary. About 0.5 day.
   - Gate 1 tests cover: overlapping `main` runs that finish out of order; a failed `main` run; a
     PR run that starts before its `main` analysis exists; the PR head or `main` moving during an
     analysis; and an old green PR check after `main` advances.
@@ -187,15 +195,17 @@ These go into the Gate 1 walkthrough. Each needs a regression or contract test.
 - [ ] **Dormant merge, attended cutover.** The consumer can only run from `main`, and Sonar rejects
   a scanner run while automatic analysis is on. So merge the consumer behind an owner-set
   repository variable (for example `SONAR_CI_ANALYSIS`), which keeps it a no-op until switched on.
-  Prerequisite: the consumer itself has passed external and human review. If K1-A is chosen,
-  this replaces the publisher prerequisite in
-  [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). The publisher does not need to qualify
-  before this cutover.
-  Then, in a quiet window: turn off automatic analysis, set the variable, analyze `main`, push or
-  re-run one PR of each kind (same-repository, fork, Dependabot, Renovate, documentation-only), and
-  record the Sonar task, App 12526 check, analyzed SHA and imported counters for each. To roll back,
-  unset the variable and turn automatic analysis back on. Re-run the producer on PRs that were
-  open before the switch.
+  Prerequisites: the consumer has passed external and human review, and the merge-time
+  current-base gate, (b) or a reviewed (c), is in place. If K1-A is chosen, this replaces the
+  publisher prerequisite in [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). The publisher
+  does not need to qualify before this cutover.
+  Qualification can only happen during the switch, because Sonar rejects scanner runs while
+  automatic analysis is on. So the switch is bounded and attended. In a quiet window: turn off
+  automatic analysis, set the variable, analyze `main`, push or re-run one PR of each kind
+  (same-repository, fork, Dependabot, Renovate, documentation-only), and record the Sonar task,
+  App 12526 check, analyzed SHA and imported counters for each. If any case fails, roll back
+  within the same window: unset the variable and turn automatic analysis back on. Re-run the
+  producer on PRs that were open before the switch.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
@@ -278,9 +288,10 @@ Change this list together with the matching item in
 3. A feature PR from current `main`: the producer keeps the report, the consumer is added in its
    dormant state, scanner settings are added, and contract tests are added.
 4. External and human review, then merge.
-5. The attended cutover and its qualification (section 1), including the exact-base freshness
-   cases. The ruleset contexts are updated if needed. For K1-A, publisher qualification is not a
-   prerequisite.
-6. A separate PR adds `tools/dashboard/` to the measured scope.
+5. The merge-time current-base gate is in place: (b) is turned on, or (c) is reviewed and merged.
+6. A bounded, attended switch, with qualification during it and rollback if it fails (section 1),
+   including the exact-base freshness cases. The ruleset contexts are updated if needed. For K1-A,
+   publisher qualification is not a prerequisite.
+7. A separate PR adds `tools/dashboard/` to the measured scope.
 
 Human review of this plan is part of [prd_k](prd_k.md)'s Human review checkbox.
