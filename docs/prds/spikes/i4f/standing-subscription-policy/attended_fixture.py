@@ -13,7 +13,7 @@ import time
 
 from oc_providers.contracts import PROVIDERS, is_valid_instance_label
 from oc_providers.standing_policy import Completion, Decision, Head, Proposal, Transaction, _control
-from oc_providers.standing_policy_records import _TOKEN, number, require
+from oc_providers.standing_policy_records import PolicyError, _TOKEN, number, require
 from test_standing_policy import Assent, FakeContinuity
 
 _DENIED = "fixture_attended_denied"
@@ -168,8 +168,9 @@ class ScratchAuthority(FakeContinuity):
 
     def _check_scope(self):
         scope = self._scope
-        require(scope is not None and scope.thread == threading.get_ident()
-                and self.clock() < scope.deadline, _DENIED)
+        if scope is None:
+            raise PolicyError(_DENIED)
+        require(scope.thread == threading.get_ident() and self.clock() < scope.deadline, _DENIED)
         require(self.current_hold(scope.binding) == scope.hold, _STALE)
         return scope
 
@@ -313,8 +314,9 @@ class ScratchAuthority(FakeContinuity):
     def _permitted(self, transaction=None):
         self._check_scope()
         writer = self._writer
-        require(writer is not None and writer.thread == threading.get_ident()
-                and self.clock() < writer.deadline, _DENIED)
+        if writer is None:
+            raise PolicyError(_DENIED)
+        require(writer.thread == threading.get_ident() and self.clock() < writer.deadline, _DENIED)
         self.expect(writer.hold)
         if transaction is not None:
             require(writer.transaction == transaction, _STALE)
