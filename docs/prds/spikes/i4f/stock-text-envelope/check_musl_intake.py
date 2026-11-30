@@ -12,6 +12,10 @@ import unittest
 import musl_intake as intake
 
 
+INDEX_NAME = "index.json"
+SHA256_PREFIX = "sha256:"
+
+
 def member(archive, name, raw=b"", *, kind=tarfile.REGTYPE, target=""):
     entry = tarfile.TarInfo(name)
     entry.size = len(raw)
@@ -26,7 +30,7 @@ def oci(member_name=None, tail=None):
         member(archive, "blobs", kind=tarfile.DIRTYPE)
         member(archive, "blobs/sha256", kind=tarfile.DIRTYPE)
         member(archive, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
-        member(archive, "index.json", b"{}")
+        member(archive, INDEX_NAME, b"{}")
         if member_name is not None:
             member(archive, member_name, b"unrecognized")
     if tail is not None:
@@ -43,13 +47,16 @@ class IntakeChecks(unittest.TestCase):
             stream.write(data)
             stream.seek(0)
             valid = hashlib.sha256(data).hexdigest()
-            intake.archive_digest(stream.fileno(), len(data), len(data), valid)
+            fd = stream.fileno()
+            size = len(data)
+            intake.archive_digest(fd, size, size, valid)
+            wrong_size = size + 1
             with self.assertRaisesRegex(intake.PreflightError, "size mismatch"):
-                intake.archive_digest(stream.fileno(), len(data), len(data) + 1, valid)
+                intake.archive_digest(fd, size, wrong_size, valid)
             stream.write(b"t")
             stream.seek(0)
             with self.assertRaisesRegex(intake.PreflightError, "digest mismatch"):
-                intake.archive_digest(stream.fileno(), len(data), len(data), valid)
+                intake.archive_digest(fd, size, size, valid)
 
     def test_stale_archive_pin_fails_before_tar_decode(self):
         with tempfile.TemporaryDirectory() as stage:
@@ -72,7 +79,7 @@ class IntakeChecks(unittest.TestCase):
                 intake.trusted_source(path, "0" * 64)
 
     def test_wrong_blob_size_duplicate_and_media_type(self):
-        sha = "sha256:" + "a" * 64
+        sha = SHA256_PREFIX + "a" * 64
         entry = tarfile.TarInfo("blobs/sha256/" + sha[7:])
         entry.size = 2
         record = {"digest": sha, "size": 2, "mediaType": intake.LAYER_TYPE}
@@ -88,24 +95,29 @@ class IntakeChecks(unittest.TestCase):
 
     def test_outer_inventory_rejects_extra_or_duplicate_file(self):
         with tarfile.open(fileobj=oci(), mode="r:") as archive:
-            self.assertEqual({"oci-layout", "index.json"}, intake.index_members(archive).keys())
-        for name in ("extra", "./index.json", "index.json"):
-            with self.subTest(name=name), tarfile.open(fileobj=oci(name), mode="r:") as archive:
-                with self.assertRaisesRegex(intake.PreflightError, "unexpected outer OCI member"):
-                    intake.index_members(archive)
+            self.assertEqual({"oci-layout", INDEX_NAME}, intake.index_members(archive).keys())
+        for name in ("extra", f"./{INDEX_NAME}", INDEX_NAME):
+            with (
+                self.subTest(name=name),
+                tarfile.open(fileobj=oci(name), mode="r:") as archive,
+                self.assertRaisesRegex(intake.PreflightError, "unexpected outer OCI member"),
+            ):
+                intake.index_members(archive)
 
     def test_outer_inventory_rejects_pax_before_reading_its_payload(self):
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT, pax_headers={"comment": "extension"}) as archive:
-            member(archive, "index.json", b"{}")
+            member(archive, INDEX_NAME, b"{}")
         raw.seek(0)
         with self.assertRaisesRegex(intake.PreflightError, "unsupported outer OCI tar header"):
             tarfile.open(fileobj=raw, mode="r:", tarinfo=intake.OCIEntry)
 
     def test_outer_inventory_rejects_post_terminator_content(self):
-        with tarfile.open(fileobj=oci(tail=b"nonzero"), mode="r:") as archive:
-            with self.assertRaisesRegex(intake.PreflightError, "unexpected outer OCI trailer"):
-                intake.index_members(archive)
+        with (
+            tarfile.open(fileobj=oci(tail=b"nonzero"), mode="r:") as archive,
+            self.assertRaisesRegex(intake.PreflightError, "unexpected outer OCI trailer"),
+        ):
+            intake.index_members(archive)
 
     def test_layer_bounds_and_diff_id_cover_post_tar_bytes(self):
         raw = b"data before and after an end marker" + bytes(1024)
@@ -114,8 +126,8 @@ class IntakeChecks(unittest.TestCase):
             reader = intake.MeasuredStream(inflated, len(raw))
             self.assertEqual(raw, reader.read(intake.MIB))
             self.assertEqual(b"", reader.read(intake.MIB))
-            reader.check("sha256:" + hashlib.sha256(raw).hexdigest())
-            changed = "sha256:" + hashlib.sha256(raw[:-1]).hexdigest()
+            reader.check(SHA256_PREFIX + hashlib.sha256(raw).hexdigest())
+            changed = SHA256_PREFIX + hashlib.sha256(raw[:-1]).hexdigest()
             with self.assertRaisesRegex(intake.PreflightError, "digest or size mismatch"):
                 reader.check(changed)
         with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as inflated:

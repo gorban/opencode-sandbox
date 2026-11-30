@@ -77,6 +77,7 @@ LAYER_COUNT = 14
 MAX_LAYER_BYTES = 2 * 1024 * MIB
 MAX_EXPANDED_BYTES = 3 * 1024 * MIB
 MAX_LAYER_MEMBERS = 32_768
+INDEX_NAME = "index.json"
 CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
@@ -137,10 +138,10 @@ def index_members(archive):
             directories.add(name)
         else:
             _require(entry.type == tarfile.REGTYPE and name not in files and (
-                name in {"oci-layout", "index.json"} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name)
+                name in {"oci-layout", INDEX_NAME} or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", name)
             ), "unexpected outer OCI member")
             files[name] = entry
-    _require(directories == {"blobs", "blobs/sha256"} and {"oci-layout", "index.json"} <= files.keys(),
+    _require(directories == {"blobs", "blobs/sha256"} and {"oci-layout", INDEX_NAME} <= files.keys(),
              "incomplete OCI layout")
     archive.fileobj.seek(archive.offset)
     tail = archive.fileobj.read(tarfile.RECORDSIZE + 1)
@@ -172,13 +173,13 @@ def checked_json(archive, entry, sha):
 def image_graph(archive, files):
     _require(read_json(archive, files["oci-layout"]) == {"imageLayoutVersion": "1.0.0"},
              "unsupported OCI layout")
-    index = read_json(archive, files["index.json"])
+    index = read_json(archive, files[INDEX_NAME])
     refs = index.get("manifests")
     _require(index.keys() == {"schemaVersion", "mediaType", "manifests"}
              and type(index["schemaVersion"]) is int and index["schemaVersion"] == 2
              and index["mediaType"] == INDEX_TYPE and type(refs) is list and len(refs) == 1,
              "unexpected OCI index")
-    seen = {"oci-layout", "index.json"}
+    seen = {"oci-layout", INDEX_NAME}
     manifest = checked_json(archive, reference(refs[0], MANIFEST_TYPE, files, seen, MANIFEST), MANIFEST)
     layers = manifest.get("layers")
     _require(manifest.keys() == {"schemaVersion", "mediaType", "config", "layers", "annotations"}
@@ -356,8 +357,9 @@ def verify_layers(archive, records, entries, diff_ids):
                 measure_members(expanded, files, aliases)
                 # The tar iterator stops at its first end marker. The OCI diff
                 # ID covers the complete decompressed stream, including padding.
-                while expanded.read(MIB):
-                    pass
+                while True:
+                    if not expanded.read(MIB):
+                        break
             expanded.check(diff_id)
             blobs.check(desc["digest"], entry.size)
         total += expanded.count
