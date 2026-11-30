@@ -142,6 +142,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   role and mount census, complete supplied observation accounting, per-probe timing, and a
   separate otherwise-valid loss case. Physical collector coverage, exact package approval,
   guest readback, independently verified guest stop, and sealed stock capture remain open.
+- [x] Reconcile the [offline LOSS evidence](spikes/i4f/stock-text-envelope/LOSS_EVIDENCE.md)
+  (`codex/held-loss-evidence`). The source-only spike validates bounded packet, clock, actor,
+  refusal-counter, and retirement evidence against synthetic fixtures without capture or process
+  actions. Physical record provenance, executable custody, guest execution, sealed stock capture,
+  and product qualification remain open.
 
 ## Offline Google delivery core
 
