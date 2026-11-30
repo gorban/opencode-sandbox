@@ -91,6 +91,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/stock-text-envelope-capture`). Nineteen synthetic checks passed, including regressions
   that failed on earlier harness revisions. The dedicated adversarial review found no P1–P3
   in the final offline bundle. This records a measurement method, not a measured stock envelope.
+- [x] Verify the [frozen musl inputs offline](spikes/i4f/stock-text-envelope/WALKTHROUGH.md#offline-archive-intake)
+  (`codex/musl-full-archive-intake`). Verify the image and image-build source bytes, all 14
+  OCI layers, and the stock ELF and library closure. Guest custody, actual disk capacity,
+  image import, and stock execution remain open.
 - [x] Replay the synthetic [prompt submit witness](spikes/i4f/stock-text-envelope/submit_witness.py)
   in memory. The checks bind the write and both flow intervals to one generation, reject uncertain
   order or delayed delivery, and retain a failed state after malformed evidence. The guest
@@ -114,6 +118,11 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the [sealed phase packet and replay contract](spikes/i4f/stock-text-envelope/SEALED_PHASE_CONTROL_WALKTHROUGH.md)
   against synthetic evidence using the offline packet codec and replay suite
   (`codex/stock-phase-control-offline`). Controller integration and sealed stock measurement remain open.
+- [x] Bind normalized phase and socket observations to the completed replay's own
+  [accept and pending-flow record](spikes/i4f/stock-text-envelope/reconcile_phase.py)
+  (`codex/stock-phase-replay-binding`). The offline tests reject substituted accept
+  times and cover proof observed before submit receipt. Independent post-bind and wire
+  attribution, visible stock reply ordering, and sealed stock capture remain open.
 
 ## Offline Google delivery core
 
@@ -144,6 +153,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/claude-picker-artifact-bytes`). Synthetic fixtures check independent pins for sizes
   and digests, with declared image IDs reported separately. Checking the real archives,
   archive format, image import, and sealed execution remains open.
+- [x] Stage the [verified source in unprivileged quarantine](spikes/i4f/claude-picker/source-archive/README.md#unprivileged-source-materialization)
+  (`codex/claude-source-materialization`). The frozen picker archive replay matched 630 files
+  and 92 directories. Read-only promotion, the image cache producer, and the three sealed
+  picker runs remain open.
 
 ## Offline stock tool proof
 
@@ -152,6 +165,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   write and holds a common revocation fence across physical submissions.
 - [ ] Obtain external security and general review of the exact walkthrough. Its separately
   reviewed synthetic public-launch text predecessor must be merged before tool implementation.
+- [x] Exercise a [synthetic marker collector](../../tests/e2e/marker_effect_preflight.py)
+  (`codex/stock-marker-effect-preflight`). In a local process fixture, verify the held subject's
+  directory and file descriptors before authorizing the write and read back the exact marker
+  through the controller's directory handle. A mismatched directory produces no file. The
+  enforcing guest placement, independent stock effects and tool qualification remain open.
 - [ ] Implement and qualify one synthetic patch and continuation through the ordinary launcher
   before admitting stock tools on any live subscription route.
 - [ ] Review and implement the [stock tool coverage receipt checker](spikes/i4f/stock-tool-coverage/WALKTHROUGH.md).
@@ -259,6 +277,10 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
   original socket evidence, and phase timing without forwarding. Stock execution, independent
   measurement, and same-launch rediscovery remain open.
+- [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
+  (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
+  snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
+  Guest admission and independent physical monitor evidence remain open.
 - [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with

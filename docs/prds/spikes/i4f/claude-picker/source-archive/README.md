@@ -25,6 +25,28 @@ The output separates measured byte counts and SHA-256 digests from declared
 image IDs. Archive-format qualification, image import, the cache producer
 and sealed picker runs remain separate.
 
+## Unprivileged source materialization
+
+The separate materializer writes the verified source into a fresh, empty
+0700 quarantine directory. Use an unprivileged staging account with no other
+processes using that account or directory during the operation. Run the pinned
+materializer and its verifier together from a trusted controller directory in
+a trusted Linux mount namespace. Use disk-backed quarantine for producer runs.
+
+```bash
+/usr/bin/python3 -BEsS /trusted/controls/materialize_source.py \
+  PRIVATE_INPUT MANIFEST_SHA256 EMPTY_QUARANTINE
+```
+
+The materializer checks the whole archive before creating `tree` inside
+quarantine. It verifies the held archive again while copying and then checks
+the complete copied inventory, bytes, ownership and private modes. Success
+emits a receipt bound to the quarantine tree's device and inode. Treat the
+tree as discarded on any failed status, missing or mismatched receipt or
+later verification failure. Allocate a fresh quarantine for retry. Promotion
+requires a separate controller to reverify the copy against the original
+manifest before publishing a root-owned read-only source tree.
+
 Run the synthetic suite from the repository root.
 
 ```bash
