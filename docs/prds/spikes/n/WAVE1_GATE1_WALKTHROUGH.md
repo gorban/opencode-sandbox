@@ -4584,10 +4584,10 @@ Auto-resolve (corroborated progress, reserved for Wave 2 advisories) is **uncond
 
 ### 6. Maintainer Rulings (2026-11-29): Inbox Item Authority, Digests & Replacement Identity (Wave 1C)
 
-> **DECIDED (2026-11-29):** The maintainer approved the six rulings below so that the shared UI
-> contract (`oc.dashboard@1`, PR #163 and its successors) can cite PRD N's stored data model instead
-> of marking these points pending. Wave 1C implements them. Nothing below changes Wave 1B (PR #126,
-> merged at `0d968a9`) behaviour until Wave 1C lands.
+> **DECIDED (2026-11-29):** The maintainer approved rulings 6.1–6.6 below; 6.7 specifies how 6.6
+> is applied safely. They let the shared UI contract (`oc.dashboard@1`, PR #163 and its successors)
+> cite PRD N's stored data model instead of marking these points pending. Wave 1C implements them.
+> Nothing below changes Wave 1B (PR #126, merged at `0d968a9`) behaviour until Wave 1C lands.
 
 #### 6.1 Resolver-Role Mapping (Stored Uppercase to Contract Lowercase)
 
@@ -4613,7 +4613,12 @@ one host function used by both the projector and `inbox_resolve`; neither may de
 `post_gate` stamps both in the same `BEGIN IMMEDIATE` that inserts the item and its awakeable.
 `audience_role` is the 6.1 mapping of the awakeable's `allowed_resolver_role`. Both columns are
 immutable: a change of audience supersedes the item and posts a replacement (6.5). They never come
-from `workflow_runs.owner_role` or `owner_scope`, which stay separate concerns.
+from `workflow_runs.owner_role` or `owner_scope`, which stay separate concerns. Non-gate items
+(`advisory`, `captain_hold` and so on) leave both `NULL`; a table check forbids that for gates:
+
+```sql
+CHECK (kind != 'human_gate_async' OR (gate_kind IS NOT NULL AND audience_role IS NOT NULL))
+```
 
 **Until Wave 1C lands (interim rule):** target authority is principal-level only. A non-operator
 principal is refused with `UNAUTHORIZED` before any `human_inbox_items` read. An operator passes.
@@ -4622,13 +4627,51 @@ that kind is a test failure, not a skipped case.
 
 #### 6.3 Two Separate Digests
 
-- **Stored `content_digest`** proves the persisted source row is intact. It is computed over the full
-  row at write time, exactly as Wave 1B does today.
-- **Projected anomaly digest** covers only the anomaly view the operator saw (the leaf without pins
-  or pin inputs). On the anomaly path, the operator's click binds to the projected digest.
+**Stored `content_digest` (source-row commitment).** The exact Wave 1B preimage
+(`oc_workflow/inbox.py` `compute_content_digest`) is unchanged:
 
-The two digests are never compared with each other. The anomaly path compares the stored
-`content_digest` only for row integrity, without recomputing it over the action set.
+```text
+content_digest = sha256(canonical_json_bytes({
+    "actions_json":  <stored actions_json text>,
+    "evidence_json": <stored evidence_json text>,
+    "summary_md":    <stored summary_md>,
+    "title":         <stored title>,
+}))
+```
+
+Recomputing it from the four stored columns and finding it equal proves only that those four columns
+are byte-identical to what `post_gate` wrote. It proves nothing about pins, the run or the lane. The
+stored `review_pin_v2_sha256` (`compute_review_pin_v2_sha256`) covers `content_digest` and the
+parsed actions in turn, so neither commitment can be checked without the `actions_json` bytes.
+
+**Projected anomaly digest (what the operator saw).** For an item projected as a pin anomaly, the
+host computes a second digest under its own domain, `oc-n3-inbox-anomaly-leaf-v1:`, over exactly
+the fields the anomaly leaf displays, as the UI contract defines them. Its preimage excludes
+`actions_json`, every pin and every pin input. On the anomaly path the operator's click binds
+`displayed_item_revision`, this projected digest and the `pin_state` tag; the host recomputes the
+projected digest from the live row in section 1 and compares.
+
+The two digests are never compared with each other, and neither substitutes for the other:
+
+- **Normal path:** `pin_state = normal` already means the recomputed `content_digest` and
+  `review_pin_v2_sha256` equal the stored values (6.4 step 2). Section 2 compares the click's
+  `displayed_content_digest` and `review_pin_v2_sha256` with those verified values.
+- **Anomaly path:** the stored `content_digest` is not rechecked; the classifier has already found
+  the row untrusted, and the only action the path accepts (`reject`) ends the run.
+
+**Action-only change (negative control).** If only `actions_json` changes after posting:
+
+1. The classifier recomputes `content_digest`, finds a mismatch, and sets `pin_state = anomaly`
+   (reason `review_pin_mismatch`; `malformed_item_metadata` if the bytes no longer parse).
+2. The projector shows the anomaly leaf. It displays no action taken from `actions_json`; the only
+   button is `reject`, which comes from the pinned plan (6.4 step 3).
+3. `approve`, `mark_reviewed` and `request_changes` are refused at the anomaly path's kind check with
+   `INVALID_ACTION_FOR_REVISION`; a normal-tagged click is refused with `TARGET_CHANGED` at the tag
+   match. Neither mutates a row.
+4. `reject` succeeds through 6.7 and settles the run as `'cancelled'`.
+
+Wave 1B already treats a `content_digest` mismatch as an anomaly reason, so this matches today's
+behaviour; Wave 1C only moves the action authorization onto the plan snapshot.
 
 #### 6.4 Classifier Ordering Inside `inbox_resolve`
 
@@ -4637,13 +4680,20 @@ One decision-mutex hold and one `BEGIN IMMEDIATE`, in this order:
 1. Per-item authority (6.1, 6.2). Zero `workflow_runs` reads before this step.
 2. Shape and tag match against the live row's `gate_kind`, then `pin_state`. Zero `workflow_runs`
    reads on a `gate_kind` mismatch. After a matching `code_review` `gate_kind`, the shared
-   `pin_state` classifier may read the run's `spec_digest` and `workflow_plan_digest`, because the
-   Wave 1B anomaly detection needs them.
-3. Action-kind check (anomaly path: `reject` only).
+   `pin_state` classifier may read the run's `spec_digest` and `workflow_plan_digest`. It reads
+   `actions_json` only as opaque bytes for the `content_digest` and `review_pin_v2_sha256`
+   recomputation (and to detect unparseable bytes). It never uses `actions_json` to decide which
+   actions are allowed. The projector and `inbox_resolve` call this one function on the same row.
+3. Action check: the host maps `action_id` to its kind with the fixed host table, and checks that
+   the pinned plan snapshot's gate state declares that action. `actions_json` is not consulted.
+   The anomaly path accepts `reject` only.
+4. Section 2 (normal path only): compare the click's bound values (revision, digests, pins, lane
+   position) with the live, already-verified values, then the awakeable, run and lease checks.
 
-Anomaly reasons that depend on the stored action set are decided in the second section, after the
-`action_id` check, and are tested as their own cases. On an invalid action or a shape mismatch the
-host never reads pause or action state and never mutates a row.
+On an invalid action or a shape mismatch the host never reads pause state and never mutates a row.
+Wave 1B checks the click's `content_digest` before the action (`inbox.py`
+`_check_item_status_and_content`); Wave 1C moves that comparison after step 3 so an action-only
+change is classified rather than stranded on `STALE_ITEM_REVISION`.
 
 #### 6.5 Replacement Identity and Lookup Indexes
 
@@ -4656,8 +4706,15 @@ host never reads pause or action state and never mutates a row.
   chain.
 
 `item_id` derives from `(workflow_run_id, lane_key, step_id, expected_lane_seq, replacement_seq)`, so
-a replacement never reuses an earlier ID. Old rows are never deleted, only marked superseded; nothing
-in Wave 1 removes them.
+a replacement never reuses an earlier ID. Wave 1C folds `replacement_seq` into
+`compute_gate_dedupe_and_item_id`, so `dedupe_key` changes with it too and
+`idx_human_inbox_open_dedupe` stays collision-free across replacements. Old rows are never deleted,
+only marked superseded; nothing in Wave 1 removes them. A table check keeps the chain whole:
+
+```sql
+CHECK ((replacement_seq = 0 AND supersedes_item_id IS NULL)
+    OR (replacement_seq > 0 AND supersedes_item_id IS NOT NULL))
+```
 
 ```sql
 -- Full history at a step, oldest first; no two items share a sequence number.
@@ -4705,14 +4762,51 @@ Consequences:
 - A `terminal_reject` settlement sets the run status to `'cancelled'` (Wave 1B
   `oc_workflow/engine.py`).
 - Whether `reject` is available is read from the pinned plan snapshot (`workflow_spec_snapshots`),
-  never from the item's mutable `actions_json`. An `actions_json`-only tamper projects
-  `pin_state: "normal"` (6.4: the classifier reads no `actions_json`); section 2 then refuses
-  approving kinds and `request_changes` with `TARGET_CHANGED` after the `action_id` check, while
-  `reject` still succeeds.
+  never from the item's mutable `actions_json` (6.4 step 3). An `actions_json`-only change makes the
+  item a pin anomaly whose only action is `reject` (6.3 negative control).
+
+Compiler admission covers new snapshots only. At apply time the host re-proves the edge (6.7).
 
 Alternative considered and not chosen: a dedicated anomaly-reject engine path that terminates the run
 even when the gate declares no `reject`. It would add a second termination path needing its own
 security review, and would show a button the workflow never declared.
+
+#### 6.7 Atomic Refusal When a `reject` Cannot Be Applied
+
+A `reject`, on the normal or the anomaly path, settles through `consume_gate_in_tx` in the same
+`BEGIN IMMEDIATE` as every check below. The run, lane and step it acts on come from the awakeable
+found by `item_id` (`awakeable_ref`): `workflow_awakeables.run_id`, `lane_key` and `step_id`. The
+item's own `lane_key` and `step_id` columns may be the tampered values that made it an anomaly, so
+they are never passed to the engine. Each check runs before the first write. Any failure raises,
+the transaction rolls back, and no row in `workflow_runs`, `workflow_lane_state`, `workflow_steps`,
+`human_inbox_items`, `workflow_awakeables`, `workflow_event_log` or the receipt chain of `audit_log`
+changes:
+
+| Check (live rows, same transaction) | Refusal |
+|---|---|
+| Plan snapshot loads and passes `require_snapshot_integrity` | `SNAPSHOT_INTEGRITY_FAILED` |
+| Gate state declares `reject` and a `gate_reject` transition to a `terminal_reject` state | `INVALID_ACTION_FOR_REVISION` |
+| Run exists and is not `paused` | `STEP_SUPERSEDED` (missing), `RUN_PAUSED` (paused) |
+| Run is `running` (already terminal or `admitted_staging` runs are left untouched) | `STEP_SUPERSEDED` |
+| Run lease unexpired at `decision_now_us` (a cancel dispatches no work, but an expired lease means the scheduler revokes the run; the refusal keeps one owner of that transition) | `STEP_SUPERSEDED` |
+| Awakeable exists and maps to an allowed audience (6.1) | `UNAUTHORIZED` |
+| Awakeable unconsumed and not invalidated | `STEP_SUPERSEDED` |
+| Awakeable not expired at `decision_now_us` | `AWAKEABLE_EXPIRED` |
+| Lane `active_step_id`, `status` and `awaiting_awakeable_ref` match the awakeable's step and token, and `lane_seq` equals the awakeable's `expected_lane_seq` | `STEP_SUPERSEDED` |
+
+The only write a refusal makes is the bounded `inbox_resolve_rejected` audit row, written in its own
+transaction after the rollback, exactly as Wave 1B does today.
+
+**Recovery** when `reject` cannot be applied: revoke the run through the attended CLI
+(`local_cli_attended`; `stop_paused_run` for a paused run). `revoke_run_in_tx` supersedes the run's
+open gates in the same transaction. The gate's `on_timeout` path also ends the wait. A snapshot that
+predates the 6.6 compiler rule and lacks the edge is refused as above. Wave 1 compiles only the
+built-in pipeline, which declares the edge, so no existing Wave 1 snapshot is affected.
+
+**Tests:** for each row of the table, a fixture that breaks only that condition, then a `reject`.
+Each asserts the refusal code, and asserts that the run, lane, step, item, awakeable and event-log
+rows and the `audit_log` receipt chain are byte-identical before and after, apart from the one
+`inbox_resolve_rejected` row.
 
 ---
 
