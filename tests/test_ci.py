@@ -126,6 +126,29 @@ class CoverageTests(unittest.TestCase):
                 patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True):
             self.assertEqual(core_coverage.measured_files(Path(directory)), (set(core_coverage.CORES), set()))
 
+    def test_byte_limit_applies_before_a_large_file_is_read_whole(self):
+        # PR #229 re-review: read at most the remaining budget plus one byte, never the whole file.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 64), \
+                patch.object(Path, 'read_bytes', side_effect=AssertionError('read whole file')):
+            root = Path(directory)
+            (root / 'pkg').mkdir()
+            (root / 'pkg/large.py').write_text('x = 1\n' * 1000)
+            reads = []
+            real_fdopen = os.fdopen
+
+            def tracked(descriptor, mode):
+                handle = real_fdopen(descriptor, mode)
+                read = handle.read
+                handle.read = lambda size=-1: reads.append(size) or read(size)
+                return handle
+
+            with patch.object(core_coverage.os, 'fdopen', side_effect=tracked), \
+                    self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.measured_files(root)
+        self.assertEqual(reads, [65])
+
     def test_suites_and_include_list_follow_the_cores_and_packages(self):
         self.assertEqual(core_coverage.SUITES[:2], tuple(core_coverage.CORES.values()))
         self.assertEqual(len(core_coverage.SUITES), len(set(core_coverage.SUITES)))

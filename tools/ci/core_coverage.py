@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -73,6 +74,18 @@ def statement_free(source, name):
                         and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str))
 
 
+def read_bounded(path, name, budget):
+    """Read a regular file without following a link, refusing more than `budget` bytes."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(f'Measured path {name} is not a regular file')
+        source = handle.read(budget + 1)
+    if len(source) > budget:
+        raise ValueError('Measured packages exceed the inventory byte limit')
+    return source
+
+
 def measured_files(root):
     """The files a report must hold: those with coverable lines, and the statement-free ones.
 
@@ -105,10 +118,8 @@ def measured_files(root):
                     continue
                 path = Path(directory, item)
                 name = path.relative_to(root).as_posix()
-                source = path.read_bytes()
+                source = read_bounded(path, name, INVENTORY_BYTE_LIMIT - size)
                 size += len(source)
-                if size > INVENTORY_BYTE_LIMIT:
-                    raise ValueError('Measured packages exceed the inventory byte limit')
                 (empty if statement_free(source, name) else required).add(name)
     return required, empty
 
