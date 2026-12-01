@@ -227,8 +227,8 @@ Trust boundaries:
     - `workflow_runs` adds `lease_boot_id TEXT` and `lease_boottime_expires_at_us INTEGER`, and
       `workflow_resume_batch_cards` adds `card_boot_id TEXT`, `card_boottime_expires_at_us INTEGER`,
       `entries_boottime_json TEXT`, and `consuming_request_id TEXT` (idempotent Wave 1D migration
-      on `open_workflow_store`), plus `workflow_lease_revocations` table for durable SQLite
-      revocation records.
+      on `open_workflow_store`), plus `workflow_lease_revocations` and `workflow_daemon_sessions`
+      tables for durable SQLite revocation records and the pre-activation clean-shutdown guard.
   - **Complete dual-clock enforcement across ALL lease/card gates (using trailing `boot_after_us`):**
     - **Shared helper `_is_persisted_lease_expired(run_row, *, wall_us, boottime_us, boot_id)`:**
       returns expired (`lease_expired` / `lease_boottime_expired` / `lease_boot_id_unprovable`) if
@@ -364,55 +364,83 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
   | `mint_operator_lease` | `OPERATOR` on `local_cli_attended` only | Validates `OperatorDisplayConfirmation` digests, allocates durable `grant_generation` in `txn`, samples bracketed clock + `boot_id`, mints dual-clock `WorkflowRunLeaseGrant` (refuses `dashboard_http` with `WorkflowAuthError`). |
   | `mint_auto_observer_lease` | `OPERATOR` or `ORCHESTRATOR` with `autonomy == "observe_only"` and `reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS` | Allocates durable `grant_generation` in `txn`, mints dual-clock `WorkflowRunLeaseGrant` (fails closed on any mutating effect). |
   | `verify_active_lease` | Host engine / probe / restart (`engine.py`, `probe.py`, `restart.py`) | Checks local `_grants[run_id]` under `adapter._lock`: present, not revoked, not in `_revoked_run_ids`, unconditionally non-`None` `boottime_expires_at_us` & `boot_id`, `now_us < expires_at_us`, `boottime_us < boottime_expires_at_us`, `boot_id == grant.boot_id`, `grant_generation`, `daemon_incarnation`, and all 6 pins. |
-  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Tombstone-first durable ordering, zero lock-held DB/FS/controller I/O:** (1) under `adapter._lock`, authorize against active `_grants[run_id]` or pending proposal for `run_id` (`LEASE_NOT_FOUND` if neither) and **release `adapter._lock`**; (2) outside `adapter._lock`, atomically write durable tombstone `<store_dir>/.revocations/<run_id>.json` using `O_NOFOLLOW` primitives (`mkstemp` + `fsync` + `os.replace` + dir `fsync`; on write failure/stall-timeout, latch local fence, attempt `.coord_degraded`, and raise `WorkflowDegradedError`); (3) re-acquire `adapter._lock`, add `run_id` to `_revoked_run_ids`, re-read and mark `_grants[run_id]` `revoked=True` if present, append `WorkflowLeaseRevocation`, and release `adapter._lock`; (4) outside `adapter._lock`, best-effort short-timeout SQLite sync. |
+  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Bounded tombstone-first durable ordering (`<= 250ms` deadline), zero lock-held DB/FS/controller I/O:** (1) under `adapter._lock`, authorize against active `_grants[run_id]` or pending proposal for `run_id` (`LEASE_NOT_FOUND` if neither) and **release `adapter._lock`**; (2) outside `adapter._lock`, execute `write_file_atomic_nofollow` into `<store_dir>/.revocations/<run_id>.json` (`0o600`) under an enforceable `REVOCATION_PERSIST_DEADLINE_MS = 250` bound (strictly `< 1s`); (3) re-acquire `adapter._lock`, add `run_id` to `_revoked_run_ids`, re-read and mark `_grants[run_id]` `revoked=True` if present, and on Step 2 failure/timeout ALSO latch `_unproved_revocation_latched = True` (blocking clean shutdown), append `WorkflowLeaseRevocation`, and release `adapter._lock` (if Step 2 failed/timed out, attempt bounded `.coord_degraded` outside lock and raise `WorkflowDegradedError`); (4) on Step 2 success, best-effort short-timeout SQLite sync outside `adapter._lock`. |
   | `revoke_pending_proposal` | `OPERATOR` | Explicit pre-invoke controller revocation path: persists durable tombstone + local fence first if `run_id` known, calls `controller.revoke(ctrl_operator, request_id)` outside `adapter._lock`, and settles pending `instance_name`. |
   | `release_run_lease_in_tx` | Host-internal terminal cleanup | Releases matching `(run_id, grant_generation)` directly under `adapter._lock` without calling `Controller.revoke`. |
   | `has_active_human_input_lease` | Host probe / dispatch | Delegates to injected checker; fails closed (`True`) if checker raises or is unavailable. |
   | `propose_resume_batch` / `decide_and_invoke_resume_batch` | `OPERATOR` (`dashboard_http` / `local_cli_attended`) | Enforces one-request-per-card dedup (`_pending_resume_by_card_id`) via `_InFlightProposal`, proposes `workflow_resume_batch` via `propose_typed`; on `APPROVE`, invokes single-tx `WorkflowRestartController.approve_resume_batch(..., consuming_request_id=attempt.request_id)` and registers dual-clock resumed grants. |
-- **Tombstone-first durable revocation ordering & fail-closed restart rule (zero DB/FS I/O inside `adapter._lock`):**
-  - **Zero I/O under `adapter._lock`:** Neither `revoke_lease()` nor `dispatch()` EVER performs
-    SQLite I/O, filesystem I/O, or `Controller` calls while holding `adapter._lock`. Thus a stalled
-    SQLite writer or stalled `dispatch()` can never delay local revocation of any run (`<1s`
-    guaranteed).
-  - **Durable ordering point BEFORE the observable local fence (`<store_dir>/.revocations/<run_id>.json`, `0o600`):**
-    - `revoke_lease()` authorizes the caller under `adapter._lock` and immediately releases
-      `adapter._lock` **without** mutating `_revoked_run_ids` yet.
-    - Outside `adapter._lock`, it persists the durable tombstone using `oc_workflow/staging.py`'s
-      `O_NOFOLLOW` primitives (`open_trusted_dir_nofollow`, `write_file_atomic_nofollow`,
-      `read_regular_nofollow`, `unlink_nofollow`) with strict `validate_opaque_id(run_id)`:
-      1. **Step 2a (`mkstemp` + write + `fsync` + dir `fsync`):** creates `.tmp-<run_id>-*` on
-         disk. Any crash after Step 2a and before Step 2b leaves `.tmp-*` inside `.revocations/`.
-      2. **Step 2b (`os.replace` -> `<run_id>.json` + dir `fsync`):** atomically publishes the
-         exact per-run durable tombstone.
-    - **Only AFTER Step 2b commits durably on disk** does `revoke_lease()` re-acquire
-      `adapter._lock`, add `run_id` to `_revoked_run_ids`, re-read `_grants.get(run_id)` (catching
-      any concurrent `dispatch()` that committed during Step 2) and mark it `revoked=True`, record
-      `WorkflowLeaseRevocation`, and release `adapter._lock`.
-    - **Consequence — zero unbacked local-fence window:** It is impossible for a concurrent
-      `dispatch()` to observe `run_id in _revoked_run_ids` (or for `revoke_lease()` to return
-      success) before durable revocation evidence is ALREADY on disk!
-    - **If Step 2 fails (I/O error / EROFS / disk full) or times out:** The failure handler still
-      acquires `adapter._lock` to latch `_revoked_run_ids.add(run_id)` and `_grants[run_id].revoked=True`
-      in memory, releases `adapter._lock`, attempts to write `.coord_degraded` (outside
-      `adapter._lock`), and **raises `WorkflowDegradedError` / `WorkflowStoreError`** (never
-      returning success silently). If a concurrent `dispatch()` observes `_revoked_run_ids` while
-      no tombstone exists on disk (because Step 2 failed), `dispatch()` itself writes the durable
-      tombstone or `.coord_degraded` outside `adapter._lock` before returning.
-    - **Step 4 (best-effort SQLite sync):** Outside `adapter._lock`, `revoke_lease()` attempts a
-      short-timeout SQLite `workflow_lease_revocations` / `workflow_runs` update (skipping cleanly
-      if a stalled SQLite writer holds the write lock, leaving the durable tombstone on disk).
+- **Pre-activation durable session guard, bounded `<1s` tombstone-first revocation & fail-closed restart (zero DB/FS I/O inside `adapter._lock`):**
+  - **Independent durable recovery guard BEFORE any grant can become active (`workflow_daemon_sessions`):**
+    - Before a `ControllerWorkflowLeasePort`-backed daemon incarnation can auto-resume or activate
+      any grant, `boot_workflow_engine` / `_run_boot_transaction` durably records the active
+      incarnation in SQLite table `workflow_daemon_sessions(daemon_incarnation TEXT PRIMARY KEY,
+      status TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')), started_at_us INTEGER NOT NULL,
+      shutdown_at_us INTEGER)` with `status = 'active'` (added via idempotent Wave 1D migration).
+    - `shutdown_cleanly()` transitions that incarnation to `status = 'clean_shutdown'` **ONLY**
+      when `self._unproved_revocation_latched is False` and every `.revocations/` tombstone has
+      been durably flushed into SQLite `workflow_runs` (`status = 'revoked'`) +
+      `workflow_lease_revocations`.
+    - **Why simultaneous tombstone + `.coord_degraded` storage failure can NEVER lose a revocation
+      across restart:** Because `workflow_daemon_sessions.status = 'active'` was committed *before*
+      any grant became active (while storage was writable), even if storage later goes 100%
+      read-only (failing BOTH the tombstone write AND `.coord_degraded`!) or stalls past deadline
+      and the process then crashes/exits, the prior incarnation remains `'active'` (never
+      `'clean_shutdown'`). On the next boot when storage is writable again, `_run_boot_transaction`
+      sees the unclean prior session and **fails closed**: ZERO runs are treated as active — even
+      `observe_only` runs do NOT auto-resume; every surviving non-terminal run boots `paused` and
+      held apart (`ExcludedPausedRun` with reason `needs_reconcile`), requiring an explicit
+      fail-closed attended-CLI operator recovery action (inspect + stop/revoke revoked runs, or
+      explicitly clear unproved-revocation hold after operator verification). (Existing
+      `InMemoryWorkflowLeasePort` Wave 1A/1B/1C fixture tests keep `require_clean_shutdown_guard=False`
+      by default; `ControllerWorkflowLeasePort` enables `require_clean_shutdown_guard=True`
+      unconditionally.)
+  - **Zero I/O under `adapter._lock` & enforceable `<1s` local revocation deadline (`REVOCATION_PERSIST_DEADLINE_MS = 250`):**
+    - Neither `revoke_lease()` nor `dispatch()` EVER performs SQLite I/O, filesystem I/O, or
+      `Controller` calls while holding `adapter._lock`.
+    - `revoke_lease()` authorizes under `adapter._lock` (Step 1) and releases `adapter._lock`
+      without mutating `_revoked_run_ids` yet.
+    - Outside `adapter._lock` (Step 2), it runs `oc_workflow/staging.py`'s
+      `write_file_atomic_nofollow(revocations_dir, f"{run_id}.json", data, mode=0o600)` (with
+      strict `validate_opaque_id(run_id)`) on a bounded persistence worker with an enforceable
+      deadline of **`REVOCATION_PERSIST_DEADLINE_MS = 250`** (strictly `< 1s`, configurable in
+      tests):
+      - **Exact `staging.py:484–505` helper semantics:** `write_file_atomic_nofollow` creates
+        `.{run_id}.json.tmp.{hex16}` (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW`), writes + `fchmod(0o600)`
+        + `fsync(fd)`, atomically `os.replace`s to `{run_id}.json`, and `fsync`s `dir_fd`. On a
+        raised Python error it unlinks its temp file in `finally`; on a hard `SIGKILL`/power-loss
+        crash between `os.open` and `os.replace`, `.{run_id}.json.tmp.{hex16}` may remain on disk.
+      - **Success within `<= 250ms`:** Durable `{run_id}.json` is ALREADY on disk before Step 3
+        re-acquires `adapter._lock`, adds `run_id` to `_revoked_run_ids`, re-reads and marks
+        `_grants.get(run_id)` `revoked=True` (catching any concurrent `dispatch()` that committed
+        during Step 2), records `WorkflowLeaseRevocation`, and releases `adapter._lock`. Step 4
+        then runs best-effort short-timeout SQLite sync outside `adapter._lock`.
+      - **Failure (EROFS / I/O error) OR stall timeout at `250ms`:** Immediately upon failure or
+        at the `250ms` deadline (guaranteeing the local fence is live in **`<= 250ms < 1s`** even
+        if the filesystem write stalls indefinitely!), Step 3 acquires `adapter._lock` (zero I/O!),
+        latches `_revoked_run_ids.add(run_id)`, marks `_grants.get(run_id)` `revoked=True`, AND
+        latches **`self._unproved_revocation_latched = True`** (permanently blocking
+        `'clean_shutdown'`), then releases `adapter._lock`. Outside `adapter._lock`, it attempts a
+        bounded best-effort `.coord_degraded` write (never exceeding the `<1s` budget) and **raises
+        `WorkflowDegradedError("REVOCATION_DURABILITY_UNPROVED", ...)`** (never returning success).
   - **Fail-closed restart rule (`boot_workflow_engine` / `_run_boot_transaction`):**
-    - Before classifying any run at boot, `_run_boot_transaction` scans `<store_dir>/.revocations/`
-      using `O_NOFOLLOW` primitives (and reads `workflow_lease_revocations`).
+    - Before classifying any run at boot, `_run_boot_transaction` checks prior
+      `workflow_daemon_sessions` AND scans `<store_dir>/.revocations/` using `O_NOFOLLOW`
+      primitives (`open_trusted_dir_nofollow`, `read_regular_nofollow`, `unlink_nofollow`).
     - **If `.revocations/` is unreadable, contains a symlink/non-regular file, contains ANY
-      leftover `.tmp-*` file from a mid-write crash, or contains ANY malformed/unparseable file:**
-      revocation state is **unproved** -> **fail closed** by marking `.coord_degraded` and
-      refusing boot/auto-resume/resume cards (treating NO run as active!).
-    - For every valid durable tombstone `<run_id>.json`: `_run_boot_transaction` unconditionally
+      unexpected filename (including any hard-crash leftover `.{run_id}.json.tmp.{hex16}` matching
+      `staging.py:484`), or contains ANY malformed/unparseable JSON:** revocation state is
+      **unproved** -> **fail closed** by marking `.coord_degraded` and halting boot/auto-resume/
+      resume cards (treating NO run as active!).
+    - For every valid durable tombstone `{run_id}.json`: `_run_boot_transaction` unconditionally
       marks that `workflow_runs` row `status = 'revoked'` (`reason = 'durable_revocation_tombstone_at_boot'`),
       even for `observe_only` runs (never auto-resuming or offering a resume card), records
-      `workflow_lease_revocations` + `audit_log`, and unlinks `<run_id>.json` (`unlink_nofollow`)
+      `workflow_lease_revocations` + `audit_log`, and unlinks `{run_id}.json` (`unlink_nofollow`)
       only *after* SQLite commits.
+    - If a prior `ControllerWorkflowLeasePort`-guarded `workflow_daemon_sessions` row did NOT
+      record `'clean_shutdown'` (crash, stalled-write timeout, or simultaneous EROFS failure of
+      tombstone + `.coord_degraded`), boot treats ZERO remaining runs as active: even
+      `observe_only` runs are paused and every surviving non-terminal run is held apart with
+      `needs_reconcile` for explicit fail-closed operator recovery.
     - Both `admit_fn` and `reconcile` also check durable tombstones + `workflow_lease_revocations`
       so a crash between `revoke_lease` and `dispatch`/`reconcile` can never admit or resurrect a
       revoked run.
@@ -443,7 +471,7 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
       (`revoked=True` if concurrently revoked, else active) + `SUCCEEDED` receipt, settles pending
       fences, and **RELEASES `adapter._lock` FIRST**.
       - Only **after releasing `adapter._lock`**: also checks `<store_dir>/.revocations/<run_id>.json`
-        (catching Step 2b completed before Step 3); if concurrently revoked or tombstone present,
+        (catching Step 2 completed before Step 3); if concurrently revoked or tombstone present,
         re-marks `_grants[run_id]` `revoked=True` under `adapter._lock` (releasing lock immediately),
         ensures durable tombstone (or `.coord_degraded`) is on disk, and runs the best-effort
         follow-up SQLite revocation transaction (`UPDATE workflow_runs SET status = 'revoked'`).
@@ -622,7 +650,7 @@ decide_and_invoke_run_lease(operator, request_id, revision, digest, decision, *,
                    _grants[run_id] = stored_grant
                    record SUCCEEDED receipt; settle pending instance_name
                  RELEASE adapter._lock.
-               - OUTSIDE adapter._lock: also check durable tombstone on disk (catches Step 2b
+               - OUTSIDE adapter._lock: also check durable tombstone on disk (catches Step 2
                  completed before Step 3); if revoked_concurrently or tombstone present: ensure
                  grant is revoked=True under adapter._lock (releasing lock immediately), ensure
                  durable tombstone (or .coord_degraded) is persisted, and best-effort mark SQLite
@@ -636,21 +664,27 @@ revoke_lease(actor, run_id, reason):
      - If both are None: raise WorkflowLeaseError("LEASE_NOT_FOUND", ...).
      - Authorize actor (OPERATOR any run; ORCHESTRATOR only if owner_role == "orchestrator" and
        owner_principal == actor.identifier on whichever record exists; else WorkflowAuthError).
-     RELEASE adapter._lock.   # Do NOT expose local fence before durable ordering point.
-  2. OUTSIDE adapter._lock (DURABLE ORDERING POINT — O_NOFOLLOW primitives):
-     - Step 2a: create .revocations/.tmp-<run_id>-*, write revocation record, fsync fd, dir fsync.
-       (Crash between Step 2a and Step 2b leaves .tmp-* -> boot fails closed via .coord_degraded.)
-     - Step 2b: os.replace -> .revocations/<run_id>.json, dir fsync.
-       (Crash after Step 2b -> boot unconditionally revokes run_id, even observe_only.)
-     - On persistence failure / timeout: acquire adapter._lock, latch _revoked_run_ids.add(run_id)
-       and mark _grants[run_id] revoked=True if present, release adapter._lock, attempt to write
-       .coord_degraded outside lock, and raise WorkflowDegradedError (never returning success).
-  3. Re-acquire ONLY adapter._lock (ZERO DB/FS/Controller I/O):
+     RELEASE adapter._lock.   # Do NOT expose local fence before bounded durable ordering point.
+  2. OUTSIDE adapter._lock (BOUNDED DURABLE ORDERING POINT — <= REVOCATION_PERSIST_DEADLINE_MS = 250ms):
+     - Run write_file_atomic_nofollow(revocations_dir, f"{run_id}.json", data, mode=0o600)
+       (staging.py:484: creates .{run_id}.json.tmp.{hex16}, fsyncs fd, os.replace -> {run_id}.json,
+       fsyncs dir_fd; unlinks temp on Python error) on a bounded worker waiting <= 250ms.
+     - If write FAILED (EROFS / I/O error) OR TIMED OUT at 250ms (stalled filesystem write):
+       - Re-acquire ONLY adapter._lock (ZERO I/O; guarantees local fence in <= 250ms < 1s):
+           _revoked_run_ids.add(run_id)
+           current_grant = _grants.get(run_id)
+           if current_grant is not None: _grants[run_id] = replace(current_grant, revoked=True)
+           _unproved_revocation_latched = True   # blocks workflow_daemon_sessions clean_shutdown
+         RELEASE adapter._lock.
+       - Attempt bounded best-effort .coord_degraded write outside lock.
+       - Raise WorkflowDegradedError("REVOCATION_DURABILITY_UNPROVED", ...) (never returns success;
+         prior workflow_daemon_sessions='active' guard forces fail-closed operator recovery at boot).
+  3. (Step 2 succeeded within <= 250ms) Re-acquire ONLY adapter._lock (ZERO DB/FS/Controller I/O):
      - Add run_id to _revoked_run_ids.
      - Re-read current_grant = _grants.get(run_id) (catches dispatch committed during Step 2);
        if current_grant is not None: _grants[run_id] = replace(current_grant, revoked=True).
      - Append WorkflowLeaseRevocation (current_grant.grant_generation if current_grant else 0).
-     RELEASE adapter._lock.   # Local fence is live immediately with durable evidence already on disk.
+     RELEASE adapter._lock.   # Local fence is live in <= 250ms with durable tombstone on disk.
   4. OUTSIDE adapter._lock:
      - Best-effort short-timeout SQLite workflow_lease_revocations / workflow_runs sync (returns
        immediately if SQLite write lock is held by a stalled writer, leaving tombstone on disk).
@@ -695,14 +729,19 @@ revoke_lease(actor, run_id, reason):
    `consumed_at_us IS NOT NULL` AND `consuming_request_id == attempt.request_id` (returning
    `DEFINITE_FAILURE` if unconsumed or consumed by a different request, and never resurrecting a
    revoked/terminal run).
-7. **Tombstone-first crash-safe revocation & stalled dispatch/writer:** `revoke_lease` performs
-   zero DB, filesystem, or controller I/O under `adapter._lock` (cannot be delayed by a stalled
-   `dispatch()` holding `Controller._lock` or a stalled SQLite writer). The durable `O_NOFOLLOW`
-   tombstone (`<store_dir>/.revocations/<run_id>.json`) is persisted *before* exposing the local
-   `_revoked_run_ids` fence, eliminating any crash window where `dispatch()` could observe an
-   unbacked memory fence; a crash between `.tmp-*` creation and `os.replace` leaves `.tmp-*` on
-   disk so boot fails closed (`.coord_degraded`, treating no run as active), and a persistence
-   failure latches the local fence, attempts `.coord_degraded`, and raises `WorkflowDegradedError`.
+7. **Pre-activation session guard, bounded `<1s` tombstone-first revocation & stalled dispatch/writer/FS:**
+   `workflow_daemon_sessions` durably records `status = 'active'` *before* any grant can become
+   active and transitions to `'clean_shutdown'` only when zero revocations failed/timed out and all
+   tombstones were flushed. `revoke_lease` performs zero DB, filesystem, or controller I/O under
+   `adapter._lock`, bounds `write_file_atomic_nofollow` (`staging.py:484`) with an enforceable
+   `REVOCATION_PERSIST_DEADLINE_MS = 250` (`< 1s`) deadline, and on either failure (including
+   simultaneous tombstone + `.coord_degraded` EROFS) or stall timeout immediately latches
+   `_revoked_run_ids` + `revoked=True` + `_unproved_revocation_latched = True` under
+   `adapter._lock` (guaranteeing `<1s` local fencing!) and raises `WorkflowDegradedError`. On
+   restart, any leftover `.{run_id}.json.tmp.{hex16}` / corrupt / symlink entry in `.revocations/`
+   marks `.coord_degraded`, and any unclean prior `workflow_daemon_sessions` row fails closed
+   (zero runs active, even `observe_only`, all held apart as `needs_reconcile` for explicit
+   operator recovery).
 8. **Fence-read discipline (V12):** `Payload.incarnation`, `Payload.expires_at`,
    `Pin.alias_generation`, and `Pin.revision` are read only in `_live()`, `Payload.digest()`, and
    whole-record equality across `oc_controller.py` and `oc_workflow/controller_adapter.py`;
@@ -769,20 +808,28 @@ revoke_lease(actor, run_id, reason):
        runs for run A and run B; both return locally in `<100ms` (zero DB I/O under `adapter._lock`),
        write durable tombstones under `<store_dir>/.revocations/`, and fail `verify_active_lease`
        immediately.
-     - **Crash point 1 (mid-tombstone crash between Step 2a `.tmp-*` creation and Step 2b
-       `os.replace`, before any local fence):** leftover `.tmp-*` file inside
-       `<store_dir>/.revocations/` -> fresh `WorkflowRestartController` boot treats revocation
-       durability as unproved, marks `.coord_degraded`, and halts boot/auto-resume/resume cards
-       (treating NO run as active).
-     - **Crash point 2 (crash after Step 2b durable tombstone write, before Step 3 local fence or
-       before follow-up SQLite revocation update, including concurrent `dispatch()` commit):**
-       fresh `WorkflowRestartController` boot reads `<run_id>.json` and revokes the
+     - **Stalled tombstone filesystem write test (enforceable `<1s` bound):** inject a stalled
+       tombstone writer (blocked on a barrier longer than `REVOCATION_PERSIST_DEADLINE_MS = 250`);
+       assert `revoke_lease()` trips the deadline in `<500ms` (`<1s`), latches `_revoked_run_ids`
+       + `revoked=True` + `_unproved_revocation_latched = True`, immediately fails
+       `verify_active_lease()`, raises `WorkflowDegradedError`, refuses `shutdown_cleanly()`, and
+       on restart fails closed with zero active runs (all held apart as `needs_reconcile`).
+     - **Crash point 1 (hard-crash leftover `staging.py:484` temp file `.{run_id}.json.tmp.{hex16}`):**
+       simulate a leftover `.{run_id}.json.tmp.{hex16}` file inside `<store_dir>/.revocations/` ->
+       fresh `WorkflowRestartController` boot treats revocation durability as unproved, marks
+       `.coord_degraded`, and halts boot/auto-resume/resume cards (treating NO run as active).
+     - **Crash point 2 (crash after durable `{run_id}.json` tombstone write, before Step 3 local
+       fence or before follow-up SQLite revocation update, including concurrent `dispatch()` commit):**
+       fresh `WorkflowRestartController` boot reads `{run_id}.json` and revokes the
        `workflow_runs` row permanently (including `observe_only` runs), never auto-resuming or
        offering a resume card.
-     - **Crash point 3 (tombstone persistence failure / read-only `.revocations/`):**
-       `revoke_lease()` latches `_revoked_run_ids` + `revoked=True` locally, attempts
-       `.coord_degraded` (verified fail-closed on restart when writable), and raises
-       `WorkflowDegradedError` (never returning success silently).
+     - **Crash point 3 (simultaneous tombstone + `.coord_degraded` write failure, e.g. 100% EROFS,
+       then restart with storage writable):** `revoke_lease()` latches local fence +
+       `_unproved_revocation_latched = True` within `<250ms` and raises `WorkflowDegradedError`
+       with zero new disk writes; after process crash/exit and making storage writable again,
+       fresh boot sees prior `workflow_daemon_sessions.status == 'active'` (unclean) and fails
+       closed with ZERO active runs (even `observe_only` paused & held apart as `needs_reconcile`
+       for explicit operator recovery — proving the revoked run is never treated as active).
      - **Crash point 4 (corrupt, unreadable, or symlink `.revocations/` entry):** fresh boot fails
        closed (`O_NOFOLLOW`), marks `.coord_degraded`, and refuses auto-resume and resume cards.
      - Revoking a pending proposal before `dispatch()` enters `admit_fn` returns
