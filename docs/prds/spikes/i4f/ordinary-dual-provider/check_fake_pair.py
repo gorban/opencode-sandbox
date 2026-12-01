@@ -314,7 +314,7 @@ def mini_row(label, footer):
     return "  " + label + " " * (MINI_END - 2 - len(label) - len(footer)) + footer
 
 
-def moment(mode, query, routes, current=None):
+def moment(mode, query, routes, current=None, *, total=3):
     """Modeled current-marker and search panes for the new fixture catalog."""
     if mode == "full":
         return full(query, [full_row(route.label, current=route == current) for route in routes])
@@ -329,7 +329,7 @@ def moment(mode, query, routes, current=None):
         else:
             footer = "current" if route == current else route.model_id
         rows.append(mini_row(route.label, footer))
-    return mini(query, rows, count=f"{len(routes)}/3" if query else "3")
+    return mini(query, rows, count=f"{len(routes)}/{total}" if query else str(total))
 
 
 class FixtureConfigChecks(unittest.TestCase):
@@ -380,6 +380,43 @@ class FixtureConfigChecks(unittest.TestCase):
         other = replace(GOOGLE, provider_id="google--other")
         with self.assertRaisesRegex(ValueError, "synthetic capture route"):
             capture_config(other)
+
+    def test_three_provider_configs_are_keyless_and_discovery_only(self):
+        encoded, routes = discovery_config("three-provider")
+        payload = json.loads(encoded)
+        model = "shared-fixture"
+        names = {
+            "openai--personal": "openai/personal",
+            "google--personal": "google/personal",
+            "google--work": "google/work",
+            "claude--personal": "claude/personal",
+        }
+        self.assertEqual(tuple(route.scoped_model for route in routes),
+                         tuple(f"{provider}/{model}" for provider in names))
+        self.assertEqual(set(payload["providers"]), set(names))
+        self.assertEqual(payload["model"], f"openai--personal/{model}")
+        self.assertEqual(payload["plugins"], ["-opencode.tool.*"])
+        self.assertEqual(
+            {rule["resource"] for rule in payload["policies"]
+             if rule["action"] == "provider.use" and rule["effect"] == "allow"},
+            set(names),
+        )
+        for route in routes:
+            with self.subTest(route=route.scoped_model):
+                name = names[route.provider_id]
+                label = f"{model} - {name} [synthetic subscription]"
+                provider = payload["providers"][route.provider_id]
+                self.assertEqual(route.label, label)
+                self.assertEqual(route.provider_name, name)
+                self.assertEqual(provider["name"], name)
+                self.assertEqual(provider["package"], "@opencode/ai/providers/openai-compatible")
+                self.assertEqual(provider["settings"], {"baseURL": f"http://127.0.0.1:{DISCOVERY_PORT}/v1"})
+                self.assertEqual(set(provider["models"]), {model})
+                self.assertEqual(provider["models"][model]["name"], label)
+                self.assertEqual(provider["models"][model]["capabilities"],
+                                 {"tools": False, "input": ["text"], "output": ["text"]})
+                with self.assertRaisesRegex(ValueError, "synthetic capture route"):
+                    capture_config(route)
 
 
 class RetainedShapeChecks(unittest.TestCase):
@@ -506,6 +543,72 @@ class ModeledTransitionChecks(unittest.TestCase):
         observed = full("", [full_row(GOOGLE.label), "", full_row(GOOGLE.label)])
         with self.assertRaisesRegex(PickerRefused, "Duplicate"):
             parse_viewport("full", CATALOG, observed)
+
+
+class ThreeProviderTransitionChecks(unittest.TestCase):
+    def setUp(self):
+        _, self.routes = discovery_config("three-provider")
+        self.openai, _, self.google_work, self.claude = self.routes
+        self.total = len(self.routes)
+
+    def evidence(self, mode):
+        baseline = moment(mode, "", self.routes, current=self.openai, total=self.total)
+        searched = moment(mode, self.claude.label, (self.claude,), total=self.total)
+        after = moment(mode, "", self.routes, current=self.claude, total=self.total)
+        return {"baseline": (baseline,), "search_before": searched,
+                "search_after": searched, "browse_after": (after,)}
+
+    def test_complete_full_and_mini_panes_propose_exact_claude_scope(self):
+        for mode in ("full", "mini"):
+            with self.subTest(mode=mode):
+                evidence = self.evidence(mode)
+                baseline = parse_viewport(mode, self.routes, evidence["baseline"][0])
+                after = parse_viewport(mode, self.routes, evidence["browse_after"][0])
+                self.assertEqual((baseline.rows, baseline.current), (self.routes, self.openai))
+                self.assertEqual((after.rows, after.current), (self.routes, self.claude))
+                proposal = picker_proposal(mode, self.routes, **evidence)
+                self.assertEqual(proposal.scoped_model, "claude--personal/shared-fixture")
+                self.assertIsNone(picker_proposal(mode, self.routes, **evidence, canceled=True))
+
+    def test_search_refuses_cross_kind_results_and_clipped_labels(self):
+        clipped = replace(self.claude, label=self.claude.label[:-1])
+        for mode in ("full", "mini"):
+            for rows, error in (
+                ((self.claude, self.openai), "isolate"),
+                ((self.claude, self.google_work), "isolate"),
+                ((clipped,), "clipped stock picker row"),
+            ):
+                with self.subTest(mode=mode, rows=rows):
+                    evidence = self.evidence(mode)
+                    evidence["search_before"] = moment(mode, self.claude.label, rows, total=self.total)
+                    with self.assertRaisesRegex(PickerRefused, error):
+                        picker_proposal(mode, self.routes, **evidence)
+
+    def test_browse_refuses_a_missing_google_sibling(self):
+        for mode in ("full", "mini"):
+            with self.subTest(mode=mode):
+                evidence = self.evidence(mode)
+                visible = tuple(route for route in self.routes if route != self.google_work)
+                evidence["browse_after"] = (moment(mode, "", visible, current=self.claude, total=self.total),)
+                with self.assertRaisesRegex(PickerRefused, "complete rows"):
+                    picker_proposal(mode, self.routes, **evidence)
+
+    def test_refuses_catalog_label_collision_and_duplicate_visible_rows(self):
+        collision = (*self.routes[:-1], replace(self.claude, label=self.openai.label))
+        for mode in ("full", "mini"):
+            with self.subTest(mode=mode):
+                evidence = self.evidence(mode)
+                with self.assertRaisesRegex(PickerRefused, "ambiguous"):
+                    picker_proposal(mode, collision, **evidence)
+                evidence["search_before"] = moment(mode, self.claude.label, (self.claude,) * 2, total=self.total)
+                with self.assertRaisesRegex(PickerRefused, "Duplicate stock picker row"):
+                    picker_proposal(mode, self.routes, **evidence)
+
+    def test_full_refuses_claude_marked_current_before_selection(self):
+        evidence = self.evidence("full")
+        evidence["search_before"] = moment("full", self.claude.label, (self.claude,), current=self.claude)
+        with self.assertRaisesRegex(PickerRefused, "marked current before selection"):
+            picker_proposal("full", self.routes, **evidence)
 
 
 class MeasuredLayoutChecks(unittest.TestCase):
