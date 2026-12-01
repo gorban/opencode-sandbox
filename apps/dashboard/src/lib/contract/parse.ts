@@ -58,7 +58,11 @@ export type ParseResult =
 
 /** Internal: thrown by the scanner and caught in `parseFrame`. Never leaves this module. */
 class ParseFault {
-  constructor(readonly reason: ParseReason) {}
+  readonly reason: ParseReason;
+
+  constructor(reason: ParseReason) {
+    this.reason = reason;
+  }
 }
 
 function fault(reason: ParseReason): never {

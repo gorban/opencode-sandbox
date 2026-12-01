@@ -2,6 +2,7 @@
 import { putFile, ok, err, authored, T0_MS, CANARY_TOKEN, CONTRACT, MINOR, gapPatches } from './lib.mjs';
 import { applyPatch } from '../patch.ts';
 import { defs } from './crew.mjs';
+import { hostileFrames } from './hostile.mjs';
 import { miniTree } from './mini.mjs';
 import { designTree, designThread, designApprovals, designSurfaces } from './design.mjs';
 import { describeFrame, E1, streamCursor } from './common.mjs';
@@ -112,13 +113,25 @@ export function buildNegatives() {
   neg('inbox-status-auto-resolved', 'query.inbox.get:hi-pl-01', closed, I('status'), 'auto_resolved', schema('FRAME_INVALID', I('status'), 'auto_resolved is projected as resolved (DP-38)'));
   neg('inbox-status-open', 'query.inbox.get:hi-pl-01', gate, I('status'), 'open', schema('FRAME_INVALID', I('status'), 'prd_n3 open is pending on the wire (DP-38)'));
   neg('inbox-decision-with-pins', 'query.inbox.get:hi-pl-03', dec, I('expected_commit_sha'), 'a'.repeat(40), schema('FRAME_INVALID', I('expected_commit_sha'), 'a decision view carries no pins'));
-  neg('inbox-duplicate-action-kind', 'query.inbox.get:hi-pl-01', gate, I('actions/3'), { kind: 'mark_reviewed', action_id: 'approve-2', label: null }, semantic('FRAME_INVALID', I('actions'), 'at most one mark_reviewed per item (a semantic rule)'), [{ op: 'truncate', path: '/data/actions', max: 3 }]);
+  neg('inbox-duplicate-action-kind', 'query.inbox.get:hi-pl-01', gate, I('actions/1'), { kind: 'mark_reviewed', action_id: 'approve', label: null }, semantic('FRAME_INVALID', I('actions'), 'two approve/mark_reviewed actions (the leaf holds three const pairs, maxItems 3): only the semantic rule "at most once per kind, distinct action_ids" catches it'));
   const nine = [...Array.from({ length: 8 }, (_, i) => ({ kind: 'choose_option', action_id: `opt-${i + 1}`, ordinal: i + 1, label: authored(`Option ${i + 1}`, 'builtin') })), { kind: 'reject', action_id: 'reject', label: null }];
   neg('inbox-nine-actions', 'query.inbox.get:hi-pl-03', dec, I('actions'), nine, schema('FRAME_INVALID', I('actions'), 'actions[] has maxItems 8'), [{ op: 'truncate', path: '/data/actions', max: 8 }]);
   neg('inbox-choose-option-without-ordinal', 'query.inbox.get:hi-pl-03', dec, I('actions/0/ordinal'), DEL, schema('FRAME_INVALID', I('actions'), 'ordinal is required on choose_option (the action def is tagged by kind)'));
   neg('inbox-advisory-gate-kind', 'query.inbox.get:hi-pl-02', frameOf('pl-gate-open-advisory', 'query.inbox.get:hi-pl-02'), I('kind'), 'captain_hold', schema('FRAME_INVALID', I('kind'), 'an -o advisory never carries a host gate kind (DP-38)'));
   neg('inbox-advisory-approving-action', 'query.inbox.get:hi-pl-02', frameOf('pl-gate-open-advisory', 'query.inbox.get:hi-pl-02'), I('actions/0'), { kind: 'mark_reviewed', action_id: 'approve', label: null }, schema('FRAME_INVALID', I('actions/0'), 'an advisory has only snooze, navigate and dismiss'));
   neg('inbox-advisory-lane-paused', 'query.inbox.get:hi-pl-02', frameOf('pl-gate-open-advisory', 'query.inbox.get:hi-pl-02'), I('lane_paused'), true, schema('FRAME_INVALID', I('lane_paused'), 'an advisory never pauses a lane (lane_paused const false)'));
+  // Security audit P2-2: a thread entry shows sandbox text under a verified badge only as an unverified leaf (provenance_anomaly true, a reason, untrusted true)
+  const dthread = valid(designThread());
+  const EN0 = '/data/entries/0', EN1 = '/data/entries/1', EN3 = '/data/entries/3';
+  neg('thread-operator-badge-sandbox-body', 'query.thread.events:feat-dashboard:t1', dthread, `${EN0}/body/source`, 'sandbox', schema('FRAME_INVALID', `${EN0}/body/source`, 'P2-2: an operator badge over sandbox text, untrusted_content false'));
+  neg('thread-orchestrator-badge-sandbox-body', 'query.thread.events:feat-dashboard:t1', dthread, `${EN3}/body/source`, 'sandbox', schema('FRAME_INVALID', `${EN3}/body/source`, 'P2-2: an orchestrator badge over sandbox text, untrusted_content false'));
+  neg('thread-agent-untrusted-false', 'query.thread.events:feat-dashboard:t1', dthread, `${EN1}/untrusted_content`, false, schema('FRAME_INVALID', `${EN1}/untrusted_content`, 'P2-2: a sandbox badge always has untrusted_content true'));
+  // built from the positive unverified entry (hostile thread, entry 11) with its anomaly_reason removed
+  neg('thread-anomaly-without-reason', 'query.thread.events:long-name-row:th-long-name-row', valid(hostileFrames().thread), '/data/entries/10/anomaly_reason', DEL, schema('FRAME_INVALID', '/data/entries/10/anomaly_reason', 'P2-2: an unverified entry (provenance_anomaly true, sandbox body, untrusted) must carry an anomaly_reason'));
+  neg('thread-reason-without-anomaly', 'query.thread.events:feat-dashboard:t1', dthread, `${EN0}/anomaly_reason`, 'badge_mismatch', schema('FRAME_INVALID', `${EN0}/anomaly_reason`, 'P2-2: an anomaly_reason with provenance_anomaly false'));
+  // Security audit P2-3: a code_review gate carries exactly the three const action pairs, labels null
+  neg('inbox-approve-sandbox-label', 'query.inbox.get:hi-pl-01', gate, I('actions/0/label'), authored('Approve and push to main', 'sandbox'), schema('FRAME_INVALID', I('actions/0/label'), 'P2-3: the approve button of a code-review gate carries no authored label'));
+  neg('inbox-choose-option-approve-id', 'query.inbox.get:hi-pl-01', gate, I('actions/3'), { kind: 'choose_option', action_id: 'approve', ordinal: 1, label: authored('Approve', 'builtin') }, schema('FRAME_INVALID', I('actions/3'), 'P2-3: a choose_option with the action_id approve on a code-review gate'), [{ op: 'truncate', path: '/data/actions', max: 3 }]);
   // evidence descriptor rules (semantic)
   const E = '/data/evidence_artifact';
   neg('artifact-content-too-large-formula', 'query.inbox.get:hi-pl-01', bigArt, `${E}/content_too_large`, false, semantic('FRAME_INVALID', `${E}/content_too_large`, 'differs from size_bytes > 262144 or total_pages > 16'));
@@ -150,6 +163,8 @@ export function buildNegatives() {
     'inbox-anomaly-approving-action': 'oneOf', 'inbox-anomaly-reason-unknown': 'enum', 'inbox-anomaly-with-pin': 'additionalProperties', 'inbox-choose-option-without-ordinal': ['/data/actions/0', 'oneOf'],
     'inbox-closed-pin-verified': 'const', 'inbox-closed-with-actions': 'maxItems', 'inbox-decision-with-pins': 'additionalProperties', 'inbox-gate-kind-unknown': 'const', 'inbox-nine-actions': 'maxItems',
     'inbox-normal-missing-pin': ['/data/expected_tree_oid', 'required'], 'inbox-normal-pin-anomaly-true': 'const', 'inbox-pin-state-missing': ['/data/pin_state', 'required'], 'inbox-status-auto-resolved': 'enum', 'inbox-status-open': 'const',
+    'thread-operator-badge-sandbox-body': 'enum', 'thread-orchestrator-badge-sandbox-body': 'enum', 'thread-agent-untrusted-false': 'const', 'thread-anomaly-without-reason': 'required', 'thread-reason-without-anomaly': 'additionalProperties',
+    'inbox-approve-sandbox-label': 'type', 'inbox-choose-option-approve-id': 'oneOf',
     'lease-base-commit-short': 'pattern', 'lease-effects-unknown': 'enum', 'lease-format-version-99': 'const', 'lease-instance-name-bidi': 'pattern', 'lease-instance-name-upper': 'pattern', 'lease-is-resume-batch-true': 'const',
     'lease-semantics-version': 'const', 'lease-sixth-input': 'additionalProperties', 'number-float': 'type', 'number-unsafe-integer': 'maximum', 'page-cursor-oversize': 'maxLength', 'surface-chip-kind-unknown': 'enum',
     'surface-chip-own-label': 'additionalProperties', 'surface-kind-outside-closed-eight': 'const', 'surface-title-source-sandbox': 'enum', 'thread-badge-fake-verified': 'const', 'thread-badge-unknown': 'const', 'withheld-bad-reason': 'enum'

@@ -1016,7 +1016,7 @@ describe('bound-view annotations (L10 shape)', () => {
   });
   it('covers review_pin_v2_sha256 with exactly the list of 1.3 lines 403-407 (P2-7)', () => {
     const c = qdefs['inbox_get_code_review_normal']!['x-oc-digest-covers'] as Record<string, string[]>;
-    const actions = ['action_id', 'kind', 'minutes', 'ordinal', 'label'].map((e) => `/actions/*/${e}`);
+    const actions = ['action_id', 'kind', 'label'].map((e) => `/actions/*/${e}`);
     expect([...c['/review_pin_v2_sha256']!].sort()).toEqual([
       '/expected_lane_seq', '/expected_repo_id', '/expected_base_commit_sha', '/expected_commit_sha', '/expected_tree_oid', '/expected_artifact_digest',
       '/content_digest', '/item_id', '/item_revision', '/workflow_run_id', '/lane_key', '/step_id', '/spec_digest', '/workflow_plan_digest',
@@ -1122,21 +1122,86 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     tree.data.projects[0].sandboxes[0].status = 'retired';
     expect(isValid('queries/res_workspace_tree', tree)).toBe(false);
   });
-  it('ties the body source of a thread entry to its badge (4.1 line 2472)', () => {
-    const body = (badge: string, source: string) => ({ ...entry(), badge, body: A('x', source) });
-    const ok: Record<string, string[]> = {
-      operator: ['operator', 'sandbox'], orchestrator: ['orchestrator', 'sandbox'], agent: ['sandbox'], tui_input: ['sandbox'],
-      sandbox_local_unverified: ['sandbox'], peer: ['sandbox'], workflow: ['operator', 'orchestrator', 'sandbox']
+  it('ties badge, body source, untrusted_content, provenance_anomaly and anomaly_reason together (4.1 line 2472; P2-2)', () => {
+    const e = (badge: string, source: string, untrusted: boolean, anomaly: boolean, reason?: string) => {
+      const { anomaly_reason: _r, ...base } = entry() as Json;
+      return { ...base, badge, body: A('x', source), untrusted_content: untrusted, provenance_anomaly: anomaly, ...(reason ? { anomaly_reason: reason } : {}) };
     };
-    for (const [badge, allowed] of Object.entries(ok))
-      for (const source of ['builtin', 'operator', 'orchestrator', 'sandbox'])
-        expect(check('queries', 'thread_entry', body(badge, source)), `${badge} ${source}`).toBe(allowed.includes(source));
-    expect(Object.keys(ok).sort()).toEqual([...en('badge')].filter((b) => b !== 'tool_call').sort());
+    const ok = (x: Json) => check('queries', 'thread_entry', x);
+    // verified: the badge's own source, trusted, no anomaly
+    expect(ok(e('operator', 'operator', false, false))).toBe(true);
+    expect(ok(e('orchestrator', 'orchestrator', false, false))).toBe(true);
+    // unverified: sandbox body, untrusted, anomaly with a reason
+    expect(ok(e('operator', 'sandbox', true, true, 'unverified_badge'))).toBe(true);
+    expect(ok(e('orchestrator', 'sandbox', true, true, 'badge_mismatch'))).toBe(true);
+    // the five cases of the review: sandbox text under a verified badge marked trusted, and the mismatched anomaly pairs
+    expect(ok(e('operator', 'sandbox', false, false)), 'operator, sandbox body, trusted').toBe(false);
+    expect(ok(e('orchestrator', 'sandbox', false, false)), 'orchestrator, sandbox body, trusted').toBe(false);
+    expect(ok(e('agent', 'sandbox', false, false)), 'agent, trusted').toBe(false);
+    expect(ok(e('operator', 'sandbox', true, true)), 'anomaly without a reason').toBe(false);
+    expect(ok(e('operator', 'operator', false, false, 'unverified_badge')), 'reason without an anomaly').toBe(false);
+    // cross-source and half-set combinations
+    expect(ok(e('operator', 'orchestrator', false, false))).toBe(false);
+    expect(ok(e('orchestrator', 'operator', false, false))).toBe(false);
+    expect(ok(e('operator', 'operator', true, false))).toBe(false);
+    expect(ok(e('operator', 'operator', false, true, 'unverified_badge'))).toBe(false);
+    expect(ok(e('operator', 'sandbox', true, false))).toBe(false);
+    expect(ok(e('operator', 'sandbox', false, true, 'unverified_badge'))).toBe(false);
+    expect(ok(e('operator', 'builtin', false, false))).toBe(false);
+    // sandbox badges: always untrusted, with or without an anomaly
+    for (const b of ['agent', 'tui_input', 'sandbox_local_unverified', 'peer']) {
+      expect(ok(e(b, 'sandbox', true, false)), b).toBe(true);
+      expect(ok(e(b, 'sandbox', true, true, 'malformed_metadata')), b).toBe(true);
+      expect(ok(e(b, 'sandbox', false, false)), `${b} trusted`).toBe(false);
+      expect(ok(e(b, 'sandbox', false, true, 'malformed_metadata')), `${b} trusted anomaly`).toBe(false);
+      expect(ok(e(b, 'operator', true, false)), `${b} operator body`).toBe(false);
+      expect(ok(e(b, 'orchestrator', true, false)), `${b} orchestrator body`).toBe(false);
+      expect(ok(e(b, 'sandbox', true, true)), `${b} anomaly without reason`).toBe(false);
+      expect(ok(e(b, 'sandbox', true, false, 'malformed_metadata')), `${b} reason without anomaly`).toBe(false);
+    }
+    // workflow badge: pending its gap, operator or orchestrator when trusted, sandbox when not
+    expect(ok(e('workflow', 'operator', false, false))).toBe(true);
+    expect(ok(e('workflow', 'orchestrator', false, false))).toBe(true);
+    expect(ok(e('workflow', 'sandbox', true, true, 'unverified_badge'))).toBe(true);
+    expect(ok(e('workflow', 'sandbox', false, false))).toBe(false);
+    expect(ok(e('workflow', 'builtin', false, false))).toBe(false);
+    // the union carries badge and provenance_anomaly as required consts on every leaf
+    for (const l of qdefs['thread_entry']!.oneOf as Json[]) {
+      expect(l.required).toEqual(expect.arrayContaining(['badge', 'provenance_anomaly', 'untrusted_content']));
+      expect('const' in l.properties.badge && 'const' in l.properties.provenance_anomaly).toBe(true);
+      expect(l.required.includes('anomaly_reason')).toBe(l.properties.provenance_anomaly.const === true);
+      expect('anomaly_reason' in l.properties).toBe(l.properties.provenance_anomaly.const === true);
+    }
+    expect(new Set((qdefs['thread_entry']!.oneOf as Json[]).map((l) => l.properties.badge.const))).toEqual(new Set(en('badge')));
   });
-  it('makes a tool call untrusted content: const true', () => {
+  it('makes a tool call untrusted content: const true, with the same anomaly pairing', () => {
     expect(check('queries', 'thread_entry', toolEntry())).toBe(true);
     expect(check('queries', 'thread_entry', { ...toolEntry(), untrusted_content: false })).toBe(false);
-    expect(check('queries', 'thread_entry', { ...entry(), untrusted_content: false })).toBe(true); // other badges: the host's flag
+    expect(check('queries', 'thread_entry', { ...toolEntry(), provenance_anomaly: true })).toBe(false);
+    expect(check('queries', 'thread_entry', { ...toolEntry(), provenance_anomaly: true, anomaly_reason: 'malformed_metadata' })).toBe(true);
+    expect(check('queries', 'thread_entry', { ...toolEntry(), anomaly_reason: 'malformed_metadata' })).toBe(false);
+  });
+  it('closes the actions of a code_review normal leaf to the three fixed pairs with a null label (P2-3)', () => {
+    const acts = (a: Json[]) => check('queries', 'inbox_view', { ...inboxNormal(), actions: a });
+    const A3 = [action('approve', 'mark_reviewed'), action('request_changes', 'request_changes'), action('reject', 'reject')];
+    expect(acts(A3)).toBe(true);
+    expect(acts([action('request_changes', 'request_changes'), action('reject', 'reject')])).toBe(true); // content_too_large: no approving action
+    expect(acts([])).toBe(true);
+    expect(acts([{ ...A3[0], label: A('Reject', 'sandbox') }]), 'sandbox label on approve').toBe(false);
+    expect(acts([{ ...A3[2], label: A('x', 'builtin') }]), 'authored label on reject').toBe(false);
+    expect(acts([{ action_id: 'approve', kind: 'choose_option', ordinal: 1, label: null }]), 'approve id on choose_option').toBe(false);
+    expect(acts([action('approve', 'reject')]), 'approve id on reject').toBe(false);
+    expect(acts([action('reject', 'mark_reviewed')]), 'reject id on mark_reviewed').toBe(false);
+    expect(acts([action('go', 'mark_reviewed')]), 'other id').toBe(false);
+    for (const k of ['hold', 'snooze', 'navigate', 'dismiss', 'choose_option']) expect(acts([action(k, k)]), k).toBe(false);
+    expect(acts([...A3, action('reject', 'reject')]), 'four actions').toBe(false);
+    expect(acts([{ ...A3[0], minutes: 5 }])).toBe(false);
+    // the decision gate keeps the general union
+    expect(check('queries', 'inbox_view', { ...inboxDecision(), actions: [action('approve', 'mark_reviewed', A('Go', 'sandbox')), { action_id: 'o1', kind: 'choose_option', ordinal: 1, label: A('Light', 'orchestrator') }] })).toBe(true);
+    // the anomaly leaf keeps its one reject
+    expect(check('queries', 'inbox_view', { ...inboxAnomaly(), actions: [action('reject', 'reject')] })).toBe(true);
+    expect(JSON.stringify(qdefs['action']!.$comment)).toContain('distinct within a leaf');
+    expect(JSON.stringify(qdefs['code_review_action']!.$comment)).toContain('distinct within a leaf');
   });
   it('makes evidence_artifact optional on a normal leaf: absent unless the evidence is spooled (1.3 lines 681-683)', () => {
     const n = inboxNormal() as Json;
@@ -1175,7 +1240,7 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     expect(check('queries', 'thread_entry', { ...m, badge: 'tool_call' })).toBe(false);
     expect(check('queries', 'thread_entry', { ...m, collapsed: false })).toBe(true);
     const kinds = (qdefs['thread_entry']!.oneOf as Json[]).map((l) => l.properties.badge.const);
-    expect(kinds.sort()).toEqual([...en('badge')].sort());
+    expect([...new Set(kinds)].sort()).toEqual([...en('badge')].sort());
   });
   it('types scope keys capabilities and model, and gives the paid grant a security_delta', () => {
     const scope = (x: Json) => check('queries', 'scope', x);
@@ -1319,7 +1384,7 @@ describe('size budget (L9, 1.1 limits)', () => {
     }
     expect(seen).toBe(13);
     // The margin of the two largest assumes compact JSON separators: a request to the host owners (json.dumps separators=(",", ":")).
-    expect(CAP.bound_view_bytes - worst({ $ref: '#/$defs/inbox_get_code_review_normal' }, 'queries.schema.json')).toBe(990);
+    expect(CAP.bound_view_bytes - worst({ $ref: '#/$defs/inbox_get_code_review_normal' }, 'queries.schema.json')).toBe(6556);
     expect(CAP.bound_view_bytes - worst({ $ref: '#/$defs/inbox_get_decision' }, 'queries.schema.json')).toBe(2297);
   });
   it('prices only single-class pattern strings, and the named defs, below 6 bytes per code point', () => {

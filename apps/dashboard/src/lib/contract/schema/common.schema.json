@@ -382,6 +382,79 @@
         }
       ]
     },
+    "authored_entry_o": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 2000,
+          "x-oc-max-bytes": 8192
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "operator"
+          ],
+          "x-oc-authority": true
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "source",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "authored_entry_o_w": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/authored_entry_o"
+        },
+        {
+          "$ref": "#/$defs/Withheld"
+        }
+      ]
+    },
+    "authored_entry_or": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 2000,
+          "x-oc-max-bytes": 8192
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "operator",
+            "orchestrator"
+          ],
+          "x-oc-authority": true
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "source",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "authored_entry_or_w": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/authored_entry_or"
+        },
+        {
+          "$ref": "#/$defs/Withheld"
+        }
+      ]
+    },
     "authored_entry_ors": {
       "type": "object",
       "properties": {
@@ -420,7 +493,7 @@
         }
       ]
     },
-    "authored_entry_os": {
+    "authored_entry_r": {
       "type": "object",
       "properties": {
         "text": {
@@ -431,8 +504,7 @@
         "source": {
           "type": "string",
           "enum": [
-            "operator",
-            "sandbox"
+            "orchestrator"
           ],
           "x-oc-authority": true
         },
@@ -447,47 +519,10 @@
       ],
       "additionalProperties": false
     },
-    "authored_entry_os_w": {
+    "authored_entry_r_w": {
       "oneOf": [
         {
-          "$ref": "#/$defs/authored_entry_os"
-        },
-        {
-          "$ref": "#/$defs/Withheld"
-        }
-      ]
-    },
-    "authored_entry_rs": {
-      "type": "object",
-      "properties": {
-        "text": {
-          "type": "string",
-          "maxLength": 2000,
-          "x-oc-max-bytes": 8192
-        },
-        "source": {
-          "type": "string",
-          "enum": [
-            "orchestrator",
-            "sandbox"
-          ],
-          "x-oc-authority": true
-        },
-        "truncated": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "text",
-        "source",
-        "truncated"
-      ],
-      "additionalProperties": false
-    },
-    "authored_entry_rs_w": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/authored_entry_rs"
+          "$ref": "#/$defs/authored_entry_r"
         },
         {
           "$ref": "#/$defs/Withheld"

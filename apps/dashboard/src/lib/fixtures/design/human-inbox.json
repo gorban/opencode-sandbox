@@ -103,7 +103,7 @@
         "actions": [
           {
             "kind": "mark_reviewed",
-            "action_id": "mark_reviewed",
+            "action_id": "approve",
             "label": null
           },
           {

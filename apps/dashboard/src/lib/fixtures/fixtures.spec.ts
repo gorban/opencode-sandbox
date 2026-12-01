@@ -452,6 +452,64 @@ describe('crew projection is consistent', () => {
   });
 });
 
+describe('provenance rules the schema now holds (Security audit P2-2, P2-3)', () => {
+  const entriesOf = (): { where: string; e: O }[] => {
+    const out: { where: string; e: O }[] = [];
+    for (const s of scenarios) for (const name of Object.keys(s.frames).filter((n) => n.startsWith('query.thread.events:'))) {
+      for (const e of (frameOf(s, name) as O)['data'].entries as O[]) out.push({ where: `${s.id} ${name} ${e['msg_id']}`, e });
+    }
+    for (const rel of ['events/pl-happy-path.json', 'events/pl-restart.json']) for (const item of (readFixture(rel) as O)['script'] as O[]) {
+      if (item['frame']?.['event'] === 'thread.entries') for (const e of item['frame'].data.entries as O[]) out.push({ where: `${rel} ${e['msg_id']}`, e });
+    }
+    return out;
+  };
+
+  it('shows a body under a verified badge only when the host verified it, and draws every sandbox text untrusted', () => {
+    const all = entriesOf();
+    const kinds = new Set<string>();
+    let unverified = 0;
+    for (const { where, e } of all) {
+      kinds.add(e['badge']);
+      if (e['badge'] === 'tool_call') { expect(e['untrusted_content'], where).toBe(true); continue; }
+      if (e['provenance_anomaly']) {
+        unverified += 1;
+        expect(e['body'].source, where).toBe('sandbox');
+        expect(e['untrusted_content'], where).toBe(true);
+        expect(e['anomaly_reason'], where).toBeTypeOf('string');
+      } else {
+        expect(e['anomaly_reason'], where).toBeUndefined();
+        if (e['badge'] === 'operator' || e['badge'] === 'orchestrator') { expect(e['body'].source, where).toBe(e['badge']); expect(e['untrusted_content'], where).toBe(false); }
+        else if (e['badge'] === 'workflow') expect(e['untrusted_content'], where).toBe(false);
+        else { expect(e['body'].source, where).toBe('sandbox'); expect(e['untrusted_content'], where).toBe(true); }
+      }
+    }
+    expect(all.length).toBeGreaterThan(30);
+    expect([...kinds].sort()).toEqual(expect.arrayContaining(['agent', 'operator', 'orchestrator', 'peer', 'sandbox_local_unverified', 'tool_call', 'tui_input', 'workflow']));
+    expect(unverified, 'the hostile thread holds one unverified Operator badge').toBe(1);
+  });
+
+  it('gives a code-review gate exactly the three const action pairs with null labels, apart from the design Snooze gap', () => {
+    const pairs: { [kind: string]: string } = { mark_reviewed: 'approve', request_changes: 'request_changes', reject: 'reject' };
+    const snoozeGap = new Set(((readFixture('schema-gaps.json') as O)['uses'] as O[]).filter((u) => u['gap'] === 'code-review-snooze').map((u) => `${u['file']}|${u['frame']}`));
+    let leaves = 0, exempt = 0;
+    for (const s of scenarios) for (const name of Object.keys(s.frames).filter((n) => n.startsWith('query.inbox.get:'))) {
+      const d = (frameOf(s, name) as O)['data'];
+      if (d['gate_kind'] !== 'code_review') continue;
+      leaves += 1;
+      const ids = new Set<string>();
+      for (const a of d['actions'] as O[]) {
+        if (a['kind'] === 'snooze' && snoozeGap.has(`${s.frames[name]}|${name}`)) { exempt += 1; continue; }
+        expect(pairs[a['kind']], `${s.id} ${name} ${a['kind']}`).toBe(a['action_id']);
+        expect(a['label'], `${s.id} ${name}`).toBeNull();
+        expect(ids.has(a['action_id'])).toBe(false);
+        ids.add(a['action_id']);
+      }
+    }
+    expect(leaves).toBeGreaterThan(10);
+    expect(exempt).toBe(1);
+  });
+});
+
 describe('generation log (fixtures.md)', () => {
   const log = readFixture('crew/generation-log.json') as O;
   type Alloc = { n: number; branch: string; kind: string; run_id: string; generation: number; at: number; approved_at: number | null };

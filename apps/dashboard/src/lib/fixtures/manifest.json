@@ -56,6 +56,8 @@
     "negative/inbox-anomaly-approving-action.json",
     "negative/inbox-anomaly-reason-unknown.json",
     "negative/inbox-anomaly-with-pin.json",
+    "negative/inbox-approve-sandbox-label.json",
+    "negative/inbox-choose-option-approve-id.json",
     "negative/inbox-choose-option-without-ordinal.json",
     "negative/inbox-closed-pin-verified.json",
     "negative/inbox-closed-with-actions.json",
@@ -84,8 +86,13 @@
     "negative/surface-chip-own-label.json",
     "negative/surface-kind-outside-closed-eight.json",
     "negative/surface-title-source-sandbox.json",
+    "negative/thread-agent-untrusted-false.json",
+    "negative/thread-anomaly-without-reason.json",
     "negative/thread-badge-fake-verified.json",
     "negative/thread-badge-unknown.json",
+    "negative/thread-operator-badge-sandbox-body.json",
+    "negative/thread-orchestrator-badge-sandbox-body.json",
+    "negative/thread-reason-without-anomaly.json",
     "negative/withheld-bad-reason.json",
     "schema-gaps.json"
   ],
@@ -1610,6 +1617,14 @@
       "origin": "neutral",
       "canary": "fx6c1dx3747gwnrkfdaiumhfekdltfpk"
     },
+    "negative/inbox-approve-sandbox-label.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dcugn6n45xhqpq2yhfur3gz54ll"
+    },
+    "negative/inbox-choose-option-approve-id.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dvlbqrejmpb5xl2red57kwwg532"
+    },
     "negative/inbox-choose-option-without-ordinal.json": {
       "origin": "neutral",
       "canary": "fx6c1deyutvyako32ckpu6fsmsulcvqv"
@@ -1722,6 +1737,14 @@
       "origin": "neutral",
       "canary": "fx6c1dzeooqdrt7aswqeyat6uubz6ftq"
     },
+    "negative/thread-agent-untrusted-false.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dlegcbsp5vablimj7wjmpx55ixl"
+    },
+    "negative/thread-anomaly-without-reason.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dbwlqg74dcqqovyp55ootmz26tj"
+    },
     "negative/thread-badge-fake-verified.json": {
       "origin": "neutral",
       "canary": "fx6c1d2phrmjmh4chhoguxfwvw4lvbx4"
@@ -1729,6 +1752,18 @@
     "negative/thread-badge-unknown.json": {
       "origin": "neutral",
       "canary": "fx6c1dl2ziaqpzwzxo7zcwxncf2n6s62"
+    },
+    "negative/thread-operator-badge-sandbox-body.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dzxyttkdywcvaqthllcx3p6s5lo"
+    },
+    "negative/thread-orchestrator-badge-sandbox-body.json": {
+      "origin": "neutral",
+      "canary": "fx6c1di5enfluohj4yexqtmr7asmkzjb"
+    },
+    "negative/thread-reason-without-anomaly.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dppnj2poyfifsyn426hwnxv3mru"
     },
     "negative/withheld-bad-reason.json": {
       "origin": "neutral",

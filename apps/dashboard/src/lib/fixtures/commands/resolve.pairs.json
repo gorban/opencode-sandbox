@@ -2383,7 +2383,7 @@
           "session_generation": 1
         },
         "params": {
-          "action_id": "mark_reviewed"
+          "action_id": "approve"
         },
         "idempotency_key": "rxsF3TgkEh-6l37ixcKt3DSu0QaT_l_5nz3lxaXBfZ4",
         "binding": {

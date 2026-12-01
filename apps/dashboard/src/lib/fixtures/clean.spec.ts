@@ -66,6 +66,33 @@ describe('cleanListed', () => {
     expect(existsSync(join(outside, 'victim.json'))).toBe(true);
   });
 
+  it('refuses anything under conformance/, and deletes nothing when the manifest lists it', () => {
+    const { root } = scratch();
+    mkdirSync(join(root, 'conformance'));
+    writeFileSync(join(root, 'conformance', 'case.json'), '{}');
+    writeFileSync(join(root, 'crew', 'a.json'), '{}');
+    expect(() => resolveInside(root, 'conformance/case.json')).toThrow('conformance/ belongs to another stream');
+    manifest(root, ['crew/a.json', 'conformance/case.json']);
+    expect(() => cleanListed(root)).toThrow('conformance/');
+    expect(existsSync(join(root, 'conformance', 'case.json'))).toBe(true);
+    expect(existsSync(join(root, 'crew', 'a.json'))).toBe(true);
+    expect(resolveInside(root, 'conformance-notes.json').endsWith('conformance-notes.json')).toBe(true);
+  });
+
+  it('refuses a path whose directory is an in-root symlink into conformance/, and deletes nothing', () => {
+    const { root } = scratch();
+    mkdirSync(join(root, 'conformance', 'deep'), { recursive: true });
+    writeFileSync(join(root, 'conformance', 'case.json'), '{}');
+    writeFileSync(join(root, 'conformance', 'deep', 'case.json'), '{}');
+    symlinkSync(join(root, 'conformance'), join(root, 'conf'));
+    symlinkSync(join(root, 'conformance', 'deep'), join(root, 'conf-deep'));
+    for (const rel of ['conf/case.json', 'conf-deep/case.json']) expect(() => resolveInside(root, rel), rel).toThrow('resolves into conformance/');
+    manifest(root, ['conf/case.json']);
+    expect(() => cleanListed(root)).toThrow('conformance/');
+    expect(existsSync(join(root, 'conformance', 'case.json'))).toBe(true);
+    expect(existsSync(join(root, 'conformance', 'deep', 'case.json'))).toBe(true);
+  });
+
   it('accepts a normal nested path, existing or not', () => {
     const { root } = scratch();
     expect(resolveInside(root, 'crew/pl-gate-open.json').endsWith('fixtures/crew/pl-gate-open.json')).toBe(true);

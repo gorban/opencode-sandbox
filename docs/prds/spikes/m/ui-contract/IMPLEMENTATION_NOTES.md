@@ -100,8 +100,11 @@ every finding before reporting it.
 11. `action_id`: 1.3 (210) puts it in `params`, and 4.3 (2569) lists it in the binding tuple. The
     implementation follows 1.3.
 12. The depth pre-scan's treatment of stray closing brackets is unspecified. Some invisible
-    characters outside the 2.2 list (U+2065, U+206A to U+206F, U+E0000, U+E0080, U+E0100 to
-    U+E01EF) pass through.
+    characters outside the 2.2 list pass through: U+034F, U+17B4, U+17B5, U+180B to U+180D,
+    U+180F, U+2065, U+206A to U+206F, U+1D173 to U+1D17A, U+FFF9 to U+FFFB, U+E0000, U+E0080 and
+    U+E0100 to U+E01EF. U+2800 (the Braille blank) is neither blank nor replaced, so a title made of
+    it looks empty. The security review suggests replacing the whole format category (Cf) except
+    the joiners, instead of keeping a list.
 13. Which `Authored` positions are single-line and which multi-line. The proposal: multi-line
     exactly where `x-oc-format` is `md_inert`.
 14. Line 1758 says "any U+0000" is `parse.string`. A raw NUL byte is `parse.syntax`, and only a
@@ -111,15 +114,28 @@ every finding before reporting it.
 16. Whether `sandbox.mailbox` rows carry a badge (4.1's mailbox-message row at 2472).
 17. The shape of a closed decision row, and a resolve binding for advisory actions. Today advisory
     actions cannot be sent, which fails closed.
+18. The `inbox.resolve` `note` (`commands.schema.json`, up to 2,048 characters) has no stated
+    rule. Is it rejected like the start inputs, or sanitised at intake?
+19. May a Wave 1 `code_review` gate offer Snooze? Its actions are now closed to the three
+    fixed pairs (`approve`/`mark_reviewed`, `request_changes`, `reject`, 1.3 line 689). The
+    locked design item `hi-1` offers Snooze, which the fixtures carry as a gap.
 
 ### For the host owners (PRD M coordination, PRD N)
 
 1. The host must serialise with compact separators (`separators=(",", ":")`,
    `ensure_ascii=False`). The 17,655-byte figure and the 990-byte spare on the largest inbox view
    both assume it.
-2. Projected fields that no digest covers: Tier A `status` and `requester_role`, and Tier B `kind`,
-   `status`, `lane_paused`, `source_kind`, `owner_role` and the tags. That conflicts with DP-30's
-   self-check, so either extend the digests or accept the `item_revision` bump as their cover.
+2. Projected fields that no digest covers:
+   - Tier A: `status` and `requester_role`.
+   - Tier B: `kind`, `status`, `lane_paused`, `source_kind`, `owner_role` and the tags.
+   - On a `decision` leaf, also `target_addr`, `target_incarnation_id`, `workflow_run_id` and
+     `snooze_until`, none of which is in that leaf's binding.
+   - On a code-review leaf, `review_ready`.
+
+   That conflicts with DP-30's self-check, so either extend the digests or accept the
+   `item_revision` bump as their cover. The `item_revision` bump covers them only while every write
+   path bumps it. The security review recommends putting the three target fields into the decision
+   leaf's `content_digest`.
 3. The `approval.decide` and `inbox.resolve` result shapes. `approval.decide` returns a status from
    `oc_controller.State` (`approved | rejected | stale | expired`) and `receipt_id`, and
    `inbox.resolve` returns `receipt_id`. Neither is confirmed.
@@ -134,7 +150,9 @@ every finding before reporting it.
    `targets.list` and `workflows.list` have no cursor. Tree paging is needed beyond 6 sandboxes in
    one project.
 8. Rules the schema cannot express, which the semantic layer must enforce: distinct `choose_option`
-   ordinals, each action kind at most once, `Addr` and `HostUrl` grammar, the `workflow.start`
+   ordinals, each action kind at most once, distinct `action_id` values within an item, a
+   decision gate's `action_id` matching the pinned plan's own id-to-kind map (else
+   `INVALID_ACTION_FOR_REVISION`), `Addr` and `HostUrl` grammar, the `workflow.start`
    invalidate key equal to `request_id`, the `repo_id` first-character rule on `expected_repo_id`,
    and refusing `-0` (Ajv accepts it).
 
@@ -144,12 +162,25 @@ every finding before reporting it.
    Python profiles agree on them, and no Rust toolchain was available here.
 2. Compare `fixtures/host/hello-vectors.json` with an independent computation.
 
+### For the owner of `tests/`
+
+1. A Python test that loads `unicode-policy.json` and compares its `reject` copy with
+   `has_forbidden_control_or_bidi` in `oc_address.py` over every code point. Today
+   `unicode.spec.ts` compares the copy with ranges typed into the spec. They match, but a later
+   change to `oc_address.py` would leave that test green.
+
 ### For the foundation lane
 
 1. Dev dependencies: `ajv` 8.20.0, `vitest` and `@vitest/coverage-v8`, `typescript`, `tsx` and
    `@types/node`, pinned as in the harness lockfile and reviewed under prd_f.
 2. The fixture import lint rule (3.6), and `resolveJsonModule` in the project tsconfig.
 3. The fixture server stamps only the response `id` and the event `session.read_session_id`.
+
+## Validation is not complete without the semantic layer
+
+Wave 1 validates shape only. `Addr` and `HostUrl` have no schema character rule (`common.schema.json`),
+so a `target_addr` holding U+202E passes the schema. No consumer may treat wave 1 validation as
+complete until the semantic layer enforces the rules listed under host question 8.
 
 ## Wave 2
 
@@ -161,7 +192,9 @@ every finding before reporting it.
 - The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
 - `contract/arming.ts` (DP-45).
 - Fixture follow-ups:
-  - each gap declares the paths and operations it may touch;
+  - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
+    or `map` patch could hide a second defect);
+  - `clean.ts` must never delete files under `conformance/`, which are written by hand;
   - a separate PENDING pair for `resolve.shape.decision-frame`;
   - the `run-pl-03` restart scenario;
   - the approval-twin anchors, once the oracle PR lands.

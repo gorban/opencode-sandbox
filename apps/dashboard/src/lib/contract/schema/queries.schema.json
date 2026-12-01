@@ -4,7 +4,7 @@
   "$comment": "Query params, results and frames (WALKTHROUGH 1.2). One params_*, data_*, req_* and res_* def per op.",
   "$defs": {
     "action": {
-      "$comment": "{action_id: HostId, kind, label: Authored | null} tagged by kind (L12): ordinal (1 to 8) exists and is required on choose_option only, and minutes (1 to 1440, optional: the design shows a bare Snooze, merge-map hi-1, and 1.3 line 659 writes minutes?) on snooze only (1.3 lines 659-668). Two choose_option actions of one item must carry distinct ordinals, and mark_reviewed, request_changes, reject, hold and snooze appear at most once: the portable subset has no uniqueness keyword, so these are semantic rules (action multiplicity). The button text comes from kind only; the label sits beside it.",
+      "$comment": "{action_id: HostId, kind, label: Authored | null} tagged by kind (L12); the decision gate keeps this general union, and a code_review normal leaf uses code_review_action. action_id values are distinct within a leaf (semantic rule, with action multiplicity): ordinal (1 to 8) exists and is required on choose_option only, and minutes (1 to 1440, optional: the design shows a bare Snooze, merge-map hi-1, and 1.3 line 659 writes minutes?) on snooze only (1.3 lines 659-668). Two choose_option actions of one item must carry distinct ordinals, and mark_reviewed, request_changes, reject, hold and snooze appear at most once: the portable subset has no uniqueness keyword, so these are semantic rules (action multiplicity). The button text comes from kind only; the label sits beside it.",
       "oneOf": [
         {
           "type": "object",
@@ -2992,6 +2992,80 @@
       ],
       "x-oc-authority": true
     },
+    "code_review_action": {
+      "$comment": "A code_review gate (Wave 1) emits exactly these three {action_id, kind, label} (1.3 line 689: a host gate mints one fixed action_id per kind, approve for mark_reviewed, request_changes and reject for their own kinds), each with label null: the button text and the id are the host's, never sandbox text. action_id values are distinct within a leaf: a semantic rule, like the at-most-once kind rule.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "mark_reviewed"
+            },
+            "action_id": {
+              "type": "string",
+              "const": "approve"
+            },
+            "label": {
+              "type": "null",
+              "const": null
+            }
+          },
+          "required": [
+            "kind",
+            "action_id",
+            "label"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "request_changes"
+            },
+            "action_id": {
+              "type": "string",
+              "const": "request_changes"
+            },
+            "label": {
+              "type": "null",
+              "const": null
+            }
+          },
+          "required": [
+            "kind",
+            "action_id",
+            "label"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "reject"
+            },
+            "action_id": {
+              "type": "string",
+              "const": "reject"
+            },
+            "label": {
+              "type": "null",
+              "const": null
+            }
+          },
+          "required": [
+            "kind",
+            "action_id",
+            "label"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "config_kind": {
       "type": "string",
       "enum": [
@@ -4253,9 +4327,9 @@
         "actions": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/action"
+            "$ref": "#/$defs/code_review_action"
           },
-          "maxItems": 8
+          "maxItems": 3
         },
         "gate_kind": {
           "type": "string",
@@ -4369,8 +4443,6 @@
           "/evidence",
           "/actions/*/action_id",
           "/actions/*/kind",
-          "/actions/*/minutes",
-          "/actions/*/ordinal",
           "/actions/*/label",
           "/evidence_artifact/blob_sha256",
           "/evidence_artifact/size_bytes",
@@ -4399,8 +4471,6 @@
           "/target_incarnation_id",
           "/actions/*/action_id",
           "/actions/*/kind",
-          "/actions/*/minutes",
-          "/actions/*/ordinal",
           "/actions/*/label"
         ]
       },
@@ -4430,8 +4500,6 @@
         "/evidence",
         "/actions/*/action_id",
         "/actions/*/kind",
-        "/actions/*/minutes",
-        "/actions/*/ordinal",
         "/actions/*/label",
         "/gate_kind",
         "/pin_state",
@@ -7595,7 +7663,7 @@
       "additionalProperties": false
     },
     "thread_entry": {
-      "$comment": "4.1 Mailbox message and thread entry, tagged by badge (L12). A tool call has untrusted_content const true (its tool and summary are sandbox text) and a tool and a summary (Authored, sandbox) and a collapsed flag and no body or msg_kind (merge-map thread_example row, lines 29); every other badge has msg_kind and a body: operator or orchestrator only when the host verified the badge, else sandbox. A peer is identified by badge and sender.",
+      "$comment": "4.1 Mailbox message and thread entry (line 2472), tagged by badge then provenance_anomaly (L12; every leaf carries both required consts). A verified operator or orchestrator entry has a body of the badge's own source, untrusted_content false and provenance_anomaly false. An unverified one has a sandbox body, untrusted_content true, provenance_anomaly true and a required anomaly_reason; sandbox badges and tool_call always have untrusted_content true. A tool call has a tool and a summary (Authored, sandbox) and a collapsed flag and no body or msg_kind (merge-map thread_example row). The workflow badge keeps operator or orchestrator as its verified body source until the workflow-entry-body-source gap is decided. A peer is identified by badge and sender.",
       "oneOf": [
         {
           "type": "object",
@@ -7604,11 +7672,19 @@
               "type": "string",
               "const": "operator"
             },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": false
+            },
             "msg_kind": {
               "$ref": "#/$defs/msg_kind"
             },
             "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_os_w"
+              "$ref": "common.schema.json#/$defs/authored_entry_o_w"
             },
             "msg_id": {
               "$ref": "common.schema.json#/$defs/HostId"
@@ -7618,15 +7694,6 @@
             },
             "authority_rank": {
               "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
             },
             "sender": {
               "$ref": "common.schema.json#/$defs/Addr"
@@ -7643,13 +7710,73 @@
           },
           "required": [
             "badge",
+            "provenance_anomaly",
+            "untrusted_content",
             "msg_kind",
             "body",
             "msg_id",
             "seq",
             "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "operator"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
             "provenance_anomaly",
+            "anomaly_reason",
             "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
             "time"
           ],
           "additionalProperties": false
@@ -7661,11 +7788,19 @@
               "type": "string",
               "const": "orchestrator"
             },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": false
+            },
             "msg_kind": {
               "$ref": "#/$defs/msg_kind"
             },
             "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_rs_w"
+              "$ref": "common.schema.json#/$defs/authored_entry_r_w"
             },
             "msg_id": {
               "$ref": "common.schema.json#/$defs/HostId"
@@ -7675,15 +7810,6 @@
             },
             "authority_rank": {
               "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
             },
             "sender": {
               "$ref": "common.schema.json#/$defs/Addr"
@@ -7700,13 +7826,13 @@
           },
           "required": [
             "badge",
+            "provenance_anomaly",
+            "untrusted_content",
             "msg_kind",
             "body",
             "msg_id",
             "seq",
             "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
             "time"
           ],
           "additionalProperties": false
@@ -7716,7 +7842,18 @@
           "properties": {
             "badge": {
               "type": "string",
-              "const": "agent"
+              "const": "orchestrator"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
             },
             "msg_kind": {
               "$ref": "#/$defs/msg_kind"
@@ -7733,15 +7870,6 @@
             "authority_rank": {
               "$ref": "common.schema.json#/$defs/HostNum"
             },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
-            },
             "sender": {
               "$ref": "common.schema.json#/$defs/Addr"
             },
@@ -7757,184 +7885,14 @@
           },
           "required": [
             "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
             "msg_kind",
             "body",
             "msg_id",
             "seq",
             "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
-            "time"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "badge": {
-              "type": "string",
-              "const": "tui_input"
-            },
-            "msg_kind": {
-              "$ref": "#/$defs/msg_kind"
-            },
-            "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
-            },
-            "msg_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "seq": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "authority_rank": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
-            },
-            "sender": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "workflow_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "time": {
-              "$ref": "common.schema.json#/$defs/HostTime"
-            },
-            "collapsed": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "badge",
-            "msg_kind",
-            "body",
-            "msg_id",
-            "seq",
-            "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
-            "time"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "badge": {
-              "type": "string",
-              "const": "sandbox_local_unverified"
-            },
-            "msg_kind": {
-              "$ref": "#/$defs/msg_kind"
-            },
-            "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
-            },
-            "msg_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "seq": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "authority_rank": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
-            },
-            "sender": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "workflow_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "time": {
-              "$ref": "common.schema.json#/$defs/HostTime"
-            },
-            "collapsed": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "badge",
-            "msg_kind",
-            "body",
-            "msg_id",
-            "seq",
-            "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
-            "time"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "badge": {
-              "type": "string",
-              "const": "peer"
-            },
-            "msg_kind": {
-              "$ref": "#/$defs/msg_kind"
-            },
-            "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
-            },
-            "msg_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "seq": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "authority_rank": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
-            },
-            "sender": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "workflow_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "time": {
-              "$ref": "common.schema.json#/$defs/HostTime"
-            },
-            "collapsed": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "badge",
-            "msg_kind",
-            "body",
-            "msg_id",
-            "seq",
-            "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
             "time"
           ],
           "additionalProperties": false
@@ -7946,11 +7904,19 @@
               "type": "string",
               "const": "workflow"
             },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": false
+            },
             "msg_kind": {
               "$ref": "#/$defs/msg_kind"
             },
             "body": {
-              "$ref": "common.schema.json#/$defs/authored_entry_ors_w"
+              "$ref": "common.schema.json#/$defs/authored_entry_or_w"
             },
             "msg_id": {
               "$ref": "common.schema.json#/$defs/HostId"
@@ -7960,15 +7926,6 @@
             },
             "authority_rank": {
               "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "provenance_anomaly": {
-              "type": "boolean"
-            },
-            "anomaly_reason": {
-              "$ref": "#/$defs/anomaly_reason_thread"
-            },
-            "untrusted_content": {
-              "type": "boolean"
             },
             "sender": {
               "$ref": "common.schema.json#/$defs/Addr"
@@ -7985,13 +7942,537 @@
           },
           "required": [
             "badge",
+            "provenance_anomaly",
+            "untrusted_content",
             "msg_kind",
             "body",
             "msg_id",
             "seq",
             "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "workflow"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "agent"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
             "provenance_anomaly",
             "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "agent"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "tui_input"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "tui_input"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "sandbox_local_unverified"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "sandbox_local_unverified"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "peer"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "peer"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
+            },
+            "anomaly_reason": {
+              "$ref": "#/$defs/anomaly_reason_thread"
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
+            },
+            "msg_kind": {
+              "$ref": "#/$defs/msg_kind"
+            },
+            "body": {
+              "$ref": "common.schema.json#/$defs/authored_entry_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
+            "msg_kind",
+            "body",
+            "msg_id",
+            "seq",
+            "authority_rank",
             "time"
           ],
           "additionalProperties": false
@@ -8002,6 +8483,14 @@
             "badge": {
               "type": "string",
               "const": "tool_call"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": false
+            },
+            "untrusted_content": {
+              "type": "boolean",
+              "const": true
             },
             "tool": {
               "$ref": "common.schema.json#/$defs/authored_name_s_w"
@@ -8018,8 +8507,42 @@
             "authority_rank": {
               "$ref": "common.schema.json#/$defs/HostNum"
             },
-            "provenance_anomaly": {
+            "sender": {
+              "$ref": "common.schema.json#/$defs/Addr"
+            },
+            "workflow_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "time": {
+              "$ref": "common.schema.json#/$defs/HostTime"
+            },
+            "collapsed": {
               "type": "boolean"
+            }
+          },
+          "required": [
+            "badge",
+            "provenance_anomaly",
+            "untrusted_content",
+            "tool",
+            "summary",
+            "msg_id",
+            "seq",
+            "authority_rank",
+            "time"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "badge": {
+              "type": "string",
+              "const": "tool_call"
+            },
+            "provenance_anomaly": {
+              "type": "boolean",
+              "const": true
             },
             "anomaly_reason": {
               "$ref": "#/$defs/anomaly_reason_thread"
@@ -8027,6 +8550,21 @@
             "untrusted_content": {
               "type": "boolean",
               "const": true
+            },
+            "tool": {
+              "$ref": "common.schema.json#/$defs/authored_name_s_w"
+            },
+            "summary": {
+              "$ref": "common.schema.json#/$defs/authored_detail_s_w"
+            },
+            "msg_id": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "seq": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "authority_rank": {
+              "$ref": "common.schema.json#/$defs/HostNum"
             },
             "sender": {
               "$ref": "common.schema.json#/$defs/Addr"
@@ -8043,13 +8581,14 @@
           },
           "required": [
             "badge",
+            "provenance_anomaly",
+            "anomaly_reason",
+            "untrusted_content",
             "tool",
             "summary",
             "msg_id",
             "seq",
             "authority_rank",
-            "provenance_anomaly",
-            "untrusted_content",
             "time"
           ],
           "additionalProperties": false

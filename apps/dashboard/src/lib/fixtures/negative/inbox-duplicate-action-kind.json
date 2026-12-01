@@ -69,18 +69,13 @@
             "label": null
           },
           {
-            "kind": "request_changes",
-            "action_id": "request_changes",
+            "kind": "mark_reviewed",
+            "action_id": "approve",
             "label": null
           },
           {
             "kind": "reject",
             "action_id": "reject",
-            "label": null
-          },
-          {
-            "kind": "mark_reviewed",
-            "action_id": "approve-2",
             "label": null
           }
         ],
@@ -101,12 +96,16 @@
       "semantic-validator"
     ]
   },
-  "defect": "at most one mark_reviewed per item (a semantic rule)",
+  "defect": "two approve/mark_reviewed actions (the leaf holds three const pairs, maxItems 3): only the semantic rule \"at most once per kind, distinct action_ids\" catches it",
   "repair": [
     {
-      "op": "truncate",
-      "path": "/data/actions",
-      "max": 3
+      "op": "relabel",
+      "path": "/data/actions/1",
+      "value": {
+        "kind": "request_changes",
+        "action_id": "request_changes",
+        "label": null
+      }
     }
   ],
   "_placeholders": [

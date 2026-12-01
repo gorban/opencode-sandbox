@@ -3,13 +3,16 @@
 // validated with Ajv 2020 in strict mode, a registry built from the files, no retriever (2.1, 2.3).
 //
 // A frame that follows the design where the schema cannot hold it is listed in schema-gaps.json with the patch that makes it
-// valid. The spec proves each such use is still needed (the frame is invalid without it) and sufficient (valid with it), so a
-// gap can neither hide a second defect nor outlive a schema fix.
+// valid. The spec proves each use is still needed (the frame is invalid without it, op by op) and sufficient (valid with it), that a
+// set only adds a member and a relabel is declared by its gap, and that a gap outlives no schema fix (a gapped frame that turns valid
+// fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
+// member the patch deletes or replaces (text_template, replayed, the relabelled escalation fields) is not seen until the schema holds
+// that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
 import { readdirSync, readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 import { applyPatch, type PatchOp } from './patch';
-import { listJsonFiles, loadScenarios, readFixture } from './load';
+import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
 
 type O = { [key: string]: any };
 const BASE = 'https://oc-sandbox.invalid/contract/oc.dashboard/1/';
@@ -43,6 +46,12 @@ const attributable = (errors: O[], path: string, keyword: string): O[] => errors
 const hasExact = (errors: O[], path: string, keyword: string): boolean => attributable(errors, path, keyword).some((e) => errorPath(e) === path && e['keyword'] === keyword);
 
 const errorPaths = (errors: O[]): string[] => errors.map(errorPath);
+/** A truncate repair removes exactly one element: the stated one, or the one over the cap. */
+const truncateRemovesOne = (frame: unknown, op: PatchOp): boolean => {
+  if (op.op !== 'truncate') return false;
+  const list = pointer(frame as never, op.path);
+  return Array.isArray(list) && list.length - op.max === 1;
+};
 const refForResponse = (op: string, frame: O): string => (frame['ok'] === false ? index.dispatch.errors : index.dispatch.responses[op]);
 
 // ---- gaps ------------------------------------------------------------------------------------------------------------
@@ -213,13 +222,23 @@ describe('negative fixtures fail for the stated reason, and only that one', () =
     for (const { rel, doc } of docs) {
       const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
       const [step] = doc['repair'] as PatchOp[];
-      expect(step!.path === doc['expect'].path || step!.path.startsWith(`${doc['expect'].path}/`), `${rel}: repair at ${step!.path} is not at or below ${doc['expect'].path}`).toBe(true);
+      expect(step!.path === doc['expect'].path || step!.path.startsWith(`${doc['expect'].path}/`) || (step!.op === 'truncate' && String(doc['expect'].path).startsWith(`${step!.path}/`)), `${rel}: repair at ${step!.path} is not at or below ${doc['expect'].path} (a truncate may sit on the array that holds the stated element)`).toBe(true);
       if (step!.op === 'relabel' && Array.isArray(step!.value) && !/^h22-/.test(rel.slice(9))) throw new Error(`${rel}: a whole array is swapped in; repair the one element or truncate`);
+      if (step!.op === 'truncate') expect(truncateRemovesOne(frame, step!), `${rel}: a truncate must remove exactly one element`).toBe(true);
       const fixed = applyPatch(frame as never, [step!]);
       expect(fixed.changed, `${rel}: the repair changes nothing`).toBe(true);
       const result = run(all, refFor(op, fixed.value as O), fixed.value);
       expect(result.valid, `${rel} repaired: ${JSON.stringify(errorPaths(result.errors).slice(0, 4))}`).toBe(true);
     }
+  });
+
+  it('rejects a truncate that removes two elements, or none, or a non-array (the rule behind the minimal repair)', () => {
+    const op = (max: number): PatchOp => ({ op: 'truncate', path: '/data/list', max });
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3, 4] } }, op(3))).toBe(true);
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3, 4, 5] } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3] } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: 'x' } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: [1] } }, { op: 'delete', path: '/data/list' })).toBe(false);
   });
 
   // R2-4: no semantic validator exists yet, so the semantic-stage negatives are only proved schema-valid and repairable. They are reported

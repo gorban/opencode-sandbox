@@ -6,6 +6,11 @@
   "note": "Each use is a frame that follows the design where the schema cannot hold it. The patch is the smallest change that makes the frame valid; contract-conformance.spec.ts proves the frame is invalid without it and valid with it, and that every gap is still needed. Delete a use when the schema or the design changes.",
   "gaps": [
     {
+      "id": "code-review-snooze",
+      "design": "Design hi-1 (a code_review gate) offers Snooze beside Mark reviewed and Request changes (merge-map hi-1 row; 1.3 L663 lists snooze as a kind). Open question for the design owner: may a Wave 1 code_review gate carry Snooze?",
+      "schema": "queries.schema.json $defs/code_review_action allows exactly approve/mark_reviewed, request_changes and reject, each with label null."
+    },
+    {
       "id": "replayed-flag",
       "design": "A replay returns the stored result with replayed true (1.3 L788, L937; 1.10 L1361).",
       "schema": "commands.schema.json response data is closed and has no replayed member."
@@ -929,6 +934,18 @@
           "table": {
             "terminal": "deterministic"
           }
+        }
+      ]
+    },
+    {
+      "gap": "code-review-snooze",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.get:hi-1",
+      "patch": [
+        {
+          "op": "truncate",
+          "path": "/data/actions",
+          "max": 2
         }
       ]
     },

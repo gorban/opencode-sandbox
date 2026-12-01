@@ -10,11 +10,20 @@ export function resolveInside(root: string, rel: string): string {
   if (typeof rel !== 'string' || isAbsolute(rel) || rel.split('/').includes('..') || !FIXTURE_FILE.test(rel)) {
     throw new Error(`refusing manifest path ${JSON.stringify(rel)}: not a plain fixture file path`);
   }
+  if (rel.startsWith('conformance/')) {
+    throw new Error(`refusing manifest path ${JSON.stringify(rel)}: conformance/ belongs to another stream`);
+  }
   const base = realpathSync(root);
   const target = resolve(base, rel); // the pattern above allows no `..`, so this stays inside `base`
   const parent = dirname(target);
   if (existsSync(parent) && !realpathSync(parent).startsWith(base + sep) && realpathSync(parent) !== base) {
     throw new Error(`refusing manifest path ${JSON.stringify(rel)}: its directory resolves outside the fixtures directory`);
+  }
+  if (existsSync(parent)) {
+    const real = realpathSync(parent);
+    if (real === join(base, 'conformance') || real.startsWith(join(base, 'conformance') + sep)) {
+      throw new Error(`refusing manifest path ${JSON.stringify(rel)}: its directory resolves into conformance/, which belongs to another stream`);
+    }
   }
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) {
     throw new Error(`refusing manifest path ${JSON.stringify(rel)}: a symbolic link`);

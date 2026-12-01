@@ -169,7 +169,8 @@ export function designInbox() {
     expected_artifact_digest: placeholder('design/inbox/hi-1/expected_artifact_digest', 'staged review artifact digest (T7), owned by PRD N'),
     review_pin_v2_sha256: placeholder('design/inbox/hi-1/review_pin_v2_sha256', 'review pin digest, owned by PRD N'),
     text_template: { code: 'prd_ready_for_review', prd_id: 'prd_m3a1', commit }, evidence: [],
-    actions: [{ kind: 'mark_reviewed', action_id: 'mark_reviewed', label: null }, { kind: 'request_changes', action_id: 'request_changes', label: null }, { kind: 'snooze', action_id: 'snooze', label: null }],
+    // a code_review gate carries exactly the three const pairs (approve/mark_reviewed, request_changes, reject); the design's Snooze is a gap
+    actions: [{ kind: 'mark_reviewed', action_id: 'approve', label: null }, { kind: 'request_changes', action_id: 'request_changes', label: null }, { kind: 'snooze', action_id: 'snooze', label: null }],
     gate_kind: 'code_review', pin_state: 'normal', pin_anomaly: false, pin_verified: true, review_ready: true, anomaly_reason: null, content_digest: dig('hi-1')
   };
   // hi-2: an -o advisory (DP-38): the advisory leaf has its own kind and only snooze, navigate and dismiss
@@ -194,6 +195,7 @@ export function designInbox() {
   G('supervision-escalation-leaf', list, [{ op: 'relabel', path: '/data/items/2/source_kind', value: 'host_workflow_engine' }, { op: 'relabel', path: '/data/items/2/lane_paused', value: true }, { op: 'set', path: '/data/items/2/workflow_run_id', value: 'wf-0192' }]);
   frames['query.inbox.list'] = list;
   const g1 = get(hi1);
+  G('code-review-snooze', g1, [{ op: 'truncate', path: '/data/actions', max: 2 }]);
   G('text-template', g1, [{ op: 'delete', path: '/data/text_template' }, { op: 'set', path: '/data/title', value: A('prd_m3a1 ready for human review', 'builtin') }, { op: 'set', path: '/data/summary_md', value: A('All checkboxes complete except Human review. Commit 4be19c2.', 'builtin') }]);
   frames['query.inbox.get:hi-1'] = g1;
   const g2 = get(hi2);
