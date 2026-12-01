@@ -47,6 +47,9 @@ components for an isolated Fedora guest.
   and capability fields. The command job returns bounded stdout. The proxy
   reports readiness and a terminal outcome that `peer_proxy_records.py` checks
   against the exact plan and process generation.
+- `peer_guest_bundle.py` verifies every member of the exact source-only archive
+  before materializing it in the supervisor's private directory. The supervisor
+  publishes the directory for execution only after verification succeeds.
 
 Run the offline tests from the repository root.
 
