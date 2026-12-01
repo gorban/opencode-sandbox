@@ -50,6 +50,13 @@ components for an isolated Fedora guest.
 - `peer_guest_bundle.py` verifies every member of the exact source-only archive
   before materializing it in the supervisor's private directory. The supervisor
   publishes the directory for execution only after verification succeeds.
+- `peer_guest_spawn.py` keeps the child held until its exact cgroup membership
+  and the supervisor's release checks pass. The supervisor retains custody of
+  a child after an uncertain release and rechecks cancellation before sending
+  the plan.
+- `peer_guest_role_io.py` sends the hash-pinned plan over private stdin and
+  collects bounded output. Proxy frames, command stdout, and pipe EOF are
+  checked independently of exact child exit and cgroup closure.
 
 Run the offline tests from the repository root.
 
@@ -68,3 +75,8 @@ registry configuration, enforce the reviewed firewall and account lifetime, conf
 client's output shapes, and verify owned-resource cleanup. The calibration uses the
 [separate peer identity fixture](https://github.com/gorban/opencode-sandbox/pull/212) only after it verifies
 the exact image archive and source receipt.
+
+The guest check also verifies rootless Podman helper lifetime. Podman can retain a
+namespace pause process, including when namespace file handles are unavailable.
+The package has to demonstrate empty role cgroups on the pinned guest kernel and
+Podman build before using their output.
