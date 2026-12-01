@@ -440,12 +440,16 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     docstring-only `__init__.py`, is accepted without lines and left out of the counters. Each
     root core must still have its own branch data (PR #229 review, P2).
   - The inventory of measured files refuses a link anywhere in a measured package, including a
-    linked package directory, and anything but regular files and directories. It stops at 5,000
-    entries or 32 MB, one budget shared by all measured packages, and charges each entry as it
-    streams in, so a very wide directory is refused without being listed whole. It opens the
-    checkout once, each package as one component relative to it, and every directory below
-    through its open parent, so no path is resolved again after a check. The consumer's checkout is already a bounded regular-file tree, but
-    `coverage_check.py` reads an ordinary checkout (PR #229 review, P3s).
+    linked package directory, and anything but regular files and directories. One budget is
+    shared by all measured packages: 5,000 entries of any kind, charged as each entry streams in
+    so a very wide directory is refused without being listed whole, and 32 MB of Python source.
+    Other files count as entries but not as bytes. The inventory opens the checkout once, each
+    package as one component relative to it, and every directory below through its open parent.
+    Each listed name is looked up again relative to that pinned parent when it is opened, with
+    `O_NOFOLLOW`, and its type is checked on the opened descriptor, so a link or special file
+    swapped in after the listing is refused, not followed. The consumer's checkout is already a
+    bounded regular-file tree, but `coverage_check.py` reads an ordinary checkout (PR #229
+    review, P3s).
   - Two lines of unreachable code were restructured, not excluded: the trailing `raise` in
     `fixture_protocol.read_answer` and the `parent is None` check in
     `PinnedProfile.verify_directory`. A contract test rejects `pragma: no cover` in measured files.
