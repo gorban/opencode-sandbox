@@ -170,8 +170,11 @@ def revision_for(run, base, number):
     if run['event'] == 'push':
         if run['head_branch'] != 'main' or number is not None:
             fail('A push run must be for main and name no pull request')
-        if run['head_sha'] != base:
-            raise Skip("This run's trusted code is a newer main than the push it serves; that main's run publishes")
+        # Every main run analyzes the main its trusted code is, the newest when GitHub created it,
+        # whichever push's producer finished last. A late producer for an older push then still
+        # publishes the current main, even when it displaced that main's own waiting run.
+        if checkout.comparison(cloud.github, run['head_sha'], base) not in ('identical', 'ahead'):
+            fail('The push is not in the history of the main this run binds')
         return checkout.resolve(cloud.github, base, base, base_moved_ok=True)
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         fail('A pull request run must name a pull request')
@@ -322,10 +325,10 @@ def prepare(opts):
     """
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
-    trusted = bind_main(opts.trusted)
-    if receipt['base'] != trusted:
+    bound = bind_main(opts.trusted)
+    if receipt['base'] != bound:
         fail('The receipt was validated against another main')
-    base = trusted if receipt['pr'] is None else checkout.main_at_or_after(cloud.github, trusted)
+    base = bound if receipt['pr'] is None else checkout.main_at_or_after(cloud.github, bound)
     revision = receipt_revision(receipt, base)
     if revision_for(run, base, receipt['pr']) != revision:
         fail('GitHub no longer matches the validated revision')

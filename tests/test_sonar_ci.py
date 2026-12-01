@@ -147,15 +147,28 @@ class BindingTest(unittest.TestCase):
                     self.assertRaisesRegex(PublishError, 'no longer contains the approved base'):
                 self.bind(NEWER, MAIN, MAIN, status=status, behind_by=behind_by)
 
-    def test_push_runs_publish_their_own_commit(self):
-        with patch.object(checkout, 'resolve', return_value=MAIN_REVISION) as resolve:
+    def test_push_runs_publish_the_main_their_trusted_code_is(self):
+        # PR #233 re-review: producers can finish out of commit order, and a late older one can
+        # displace the newest main's waiting run. Every main run analyzes its bound main.
+        def history(_read, base, other):
+            order = [OLD, MAIN, NEWER]
+            if base == other:
+                return 'identical'
+            if base in order and other in order:
+                return 'ahead' if order.index(other) > order.index(base) else 'behind'
+            return 'diverged'
+
+        with patch.object(checkout, 'resolve', return_value=MAIN_REVISION) as resolve, \
+                patch.object(checkout, 'comparison', side_effect=history):
+            for pushed in (MAIN, OLD):
+                with self.subTest(pushed=pushed):
+                    push = producer_run(event='push', head_sha=pushed, head_branch='main')
+                    self.assertEqual(ci.revision_for(push, MAIN, None), MAIN_REVISION)
+                    resolve.assert_called_with(cloud.github, MAIN, MAIN, base_moved_ok=True)
+            for pushed in (NEWER, 'f' * 40):
+                with self.subTest(pushed=pushed), self.assertRaisesRegex(PublishError, 'not in the history'):
+                    ci.revision_for(producer_run(event='push', head_sha=pushed, head_branch='main'), MAIN, None)
             push = producer_run(event='push', head_sha=MAIN, head_branch='main')
-            self.assertEqual(ci.revision_for(push, MAIN, None), MAIN_REVISION)
-            resolve.assert_called_once_with(cloud.github, MAIN, MAIN, base_moved_ok=True)
-            stale = producer_run(event='push', head_sha=OLD, head_branch='main')
-            with self.assertRaises(ci.Skip) as skipped:
-                ci.revision_for(stale, MAIN, None)
-            self.assertFalse(skipped.exception.retry)
             with self.assertRaises(PublishError):
                 ci.revision_for(push, MAIN, 7)
             feature = {**push, 'head_branch': 'feature'}
