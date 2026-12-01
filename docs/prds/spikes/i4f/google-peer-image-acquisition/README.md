@@ -30,8 +30,9 @@ components for an isolated Fedora guest.
   attribution. The independently verified archive binds the exported bytes to its
   configuration and filesystem contents.
 - `peer_acquisition_stage.py` publishes both receipts exclusively after checking
-  the held archive and directory identities. A failed publication leaves the
-  stage available for quarantine.
+  the held archive and directory identities. The guest supervisor takes custody
+  from the acquisition UID through those same descriptors after role retirement.
+  A failed publication leaves the stage available for quarantine.
 - `peer_acquisition_transaction.py` sequences the separate deny probe, pull and
   proxy retirement, local inspect and export, and stage verification. The
   supervisor verifies that all owned command processes have exited before the

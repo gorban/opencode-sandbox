@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import peer_acquisition_stage as stage
+from peer_acquisition_commands import GuestPaths
 import peer_image_archive as image_archive
 from test_peer_image_archive import _fixture, _json
 
@@ -27,6 +29,216 @@ def _synthetic_stage():
         archive.write_bytes(raw)
         archive.chmod(0o600)
         yield archive, raw, _json(source)
+
+
+_SOURCE = (33001, 33101)
+_STAT_FIELDS = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def _paths(archive):
+    return GuestPaths("/usr/bin/podman", "/var/tmp/acq/home", "/var/tmp/acq/run", "/var/tmp/acq/tmp",
+                      "/var/tmp/acq/auth.json", str(archive))
+
+
+@contextmanager
+def _simulated_root_custody(archive):
+    """Exact owned temp files with a synthetic UID/GID and fchown readback."""
+    actual_stat, actual_fstat = os.stat, os.fstat
+    files = archive.stat().st_ino, archive.parent.stat().st_ino
+    owners = {inode: (*_SOURCE, 0) for inode in files}
+    fd = os.open(archive.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        pin = actual_fstat(fd)
+
+        def with_owners(info):
+            uid, gid, ctime_delta = owners.get(info.st_ino, (0, 0, 0))
+            result = {name: getattr(info, name) for name in _STAT_FIELDS}
+            result.update(st_uid=uid, st_gid=gid)
+            result["st_ctime_ns"] += ctime_delta
+            return SimpleNamespace(**result)
+
+        def transfer(descriptor, uid, gid):
+            info = actual_fstat(descriptor)
+            _, _, ctime_delta = owners[info.st_ino]
+            owners[info.st_ino] = (uid, gid, ctime_delta + 100)
+
+        with (patch.object(stage.os, "getresuid", return_value=(0, 0, 0)),
+              patch.object(stage.os, "getresgid", return_value=(0, 0, 0)),
+              patch.object(stage.os, "geteuid", return_value=0),
+              patch.object(stage.os, "stat", side_effect=lambda *a, **k: with_owners(actual_stat(*a, **k))),
+              patch.object(stage.os, "fstat", side_effect=lambda held: with_owners(actual_fstat(held))),
+              patch.object(stage.os, "fchown", side_effect=transfer) as chown,
+              patch.object(stage.time, "monotonic", return_value=10) as clock):
+            yield SimpleNamespace(fd=fd, pin=pin, files=files, owners=owners, chown=chown, transfer=transfer,
+                                  clock=clock, actual_fstat=actual_fstat)
+    finally:
+        os.close(fd)
+
+
+def _guest_finalize(archive, receipt, custody, **overrides):
+    pins = {
+        "stage_fd": custody.fd, "stage_dev": custody.pin.st_dev, "stage_ino": custody.pin.st_ino,
+        "source_uid": _SOURCE[0], "source_gid": _SOURCE[1], "deadline": 20,
+    } | overrides
+    return stage.finalize_guest_stage(_paths(archive), receipt, hashlib.sha256(receipt).hexdigest(), **pins)
+
+
+class GuestStageHandoffTests(unittest.TestCase):
+    def assert_no_receipts(self, archive):
+        self.assertFalse(os.path.lexists(archive.with_name(stage.SOURCE_RECEIPT_NAME)))
+        self.assertFalse(os.path.lexists(archive.with_name(stage.EXPORT_RECEIPT_NAME)))
+
+    def test_handoff_preserves_default_rule_and_finalizes_root_owned_exact_archive(self):
+        with _synthetic_stage() as (archive, raw, receipt), _simulated_root_custody(archive) as custody:
+            with self.assertRaises(stage.StageError):
+                stage.finalize_stage(str(archive), receipt)
+            self.assert_no_receipts(archive)
+            effects = []
+
+            def record_transfer(fd, uid, gid):
+                effects.append((custody.actual_fstat(fd).st_ino, fd, uid, gid))
+                custody.transfer(fd, uid, gid)
+
+            custody.chown.side_effect = record_transfer
+            result = _guest_finalize(archive, receipt, custody)
+            self.assertEqual([effect[0] for effect in effects], list(custody.files))
+            self.assertEqual([effect[2:] for effect in effects], [(0, 0), (0, 0)])
+            self.assertEqual(effects[1][1], custody.fd)
+            self.assertEqual(custody.actual_fstat(custody.fd).st_ino, custody.pin.st_ino)
+            self.assertEqual(result.archive_sha256, hashlib.sha256(raw).hexdigest())
+            self.assertEqual(archive.with_name(stage.SOURCE_RECEIPT_NAME).read_bytes(), receipt)
+            self.assertEqual(archive.with_name(stage.EXPORT_RECEIPT_NAME).read_bytes(), result.export_receipt)
+
+    def test_invalid_pins_source_receipt_and_inventory_make_no_ownership_change(self):
+        with _synthetic_stage() as (archive, _, receipt), _simulated_root_custody(archive) as custody:
+            for override in ({"stage_ino": custody.pin.st_ino + 1}, {"source_gid": _SOURCE[1] + 1},
+                             {"deadline": 10}):
+                with self.subTest(pins=override), self.assertRaises(stage.StageError):
+                    _guest_finalize(archive, receipt, custody, **override)
+            with self.assertRaisesRegex(stage.StageError, "source receipt pin"):
+                stage.finalize_guest_stage(
+                    _paths(archive), receipt, "0" * 64, stage_fd=custody.fd, stage_dev=custody.pin.st_dev,
+                    stage_ino=custody.pin.st_ino, source_uid=_SOURCE[0], source_gid=_SOURCE[1], deadline=20,
+                )
+            extra = archive.with_name("unexpected")
+            extra.touch()
+            with self.assertRaisesRegex(stage.StageError, "inventory"):
+                _guest_finalize(archive, receipt, custody)
+            extra.unlink()
+            with (patch.object(stage.os, "getresuid", return_value=(0, 0, _SOURCE[0])),
+                  self.assertRaisesRegex(stage.StageError, "root supervisor")):
+                _guest_finalize(archive, receipt, custody)
+            custody.chown.assert_not_called()
+            self.assert_no_receipts(archive)
+
+    def test_links_and_linked_parent_are_refused_before_transfer(self):
+        with _synthetic_stage() as (archive, _, receipt):
+            link = archive.parent.parent / "linked-stage"
+            link.symlink_to(archive.parent, target_is_directory=True)
+            with _simulated_root_custody(archive) as custody:
+                with self.assertRaises(stage.StageError):
+                    _guest_finalize(link / archive.name, receipt, custody)
+                hardlink = archive.parent.parent / "extra-archive"
+                os.link(archive, hardlink)
+                with self.assertRaisesRegex(stage.StageError, "single-link 0600"):
+                    _guest_finalize(archive, receipt, custody)
+                hardlink.unlink()
+                archive.rename(hardlink)
+                archive.symlink_to(hardlink)
+                with self.assertRaisesRegex(stage.StageError, "single-link 0600"):
+                    _guest_finalize(archive, receipt, custody)
+                custody.chown.assert_not_called()
+                self.assert_no_receipts(archive)
+
+    def test_partial_transfer_is_terminal_with_no_receipts_or_followup_transfer(self):
+        with _synthetic_stage() as (archive, _, receipt), _simulated_root_custody(archive) as custody:
+            def fail_directory(fd, uid, gid):
+                if fd == custody.fd:
+                    raise OSError(errno.EPERM, "simulated directory refusal")
+                custody.transfer(fd, uid, gid)
+
+            custody.chown.side_effect = fail_directory
+            with (patch.object(stage, "_finalize") as finalize, self.assertRaises(stage.StageError)):
+                _guest_finalize(archive, receipt, custody)
+            finalize.assert_not_called()
+            with self.assertRaisesRegex(stage.StageError, "single-link 0600"):
+                _guest_finalize(archive, receipt, custody)
+            self.assertEqual(custody.chown.call_count, 2)
+            self.assertEqual(custody.owners[custody.files[0]][:2], (0, 0))
+            self.assertEqual(custody.owners[custody.files[1]][:2], _SOURCE)
+            self.assert_no_receipts(archive)
+
+    def test_deadline_or_same_byte_archive_replacement_after_file_transfer_refuses_directory(self):
+        for change in ("deadline", "archive"):
+            with self.subTest(change=change), _synthetic_stage() as (archive, raw, receipt):
+                with _simulated_root_custody(archive) as custody:
+                    def transfer_then_change(fd, uid, gid):
+                        custody.transfer(fd, uid, gid)
+                        if change == "deadline":
+                            custody.clock.return_value = 20
+                        else:
+                            archive.rename(archive.parent.parent / "old-archive")
+                            archive.write_bytes(raw)
+                            archive.chmod(0o600)
+
+                    custody.chown.side_effect = transfer_then_change
+                    with (patch.object(stage, "_finalize") as finalize, self.assertRaises(stage.StageError)):
+                        _guest_finalize(archive, receipt, custody)
+                    custody.chown.assert_called_once()
+                    finalize.assert_not_called()
+                    self.assert_no_receipts(archive)
+
+    def test_same_byte_stage_replacement_after_stage_transfer_is_refused(self):
+        with _synthetic_stage() as (archive, raw, receipt), _simulated_root_custody(archive) as custody:
+            def replace_directory_after_transfer(fd, uid, gid):
+                custody.transfer(fd, uid, gid)
+                if fd == custody.fd:
+                    archive.parent.rename(archive.parent.with_name("old-stage"))
+                    archive.parent.mkdir(mode=0o700)
+                    archive.write_bytes(raw)
+                    archive.chmod(0o600)
+
+            custody.chown.side_effect = replace_directory_after_transfer
+            with (patch.object(stage, "_finalize") as finalize,
+                  self.assertRaisesRegex(stage.StageError, "stage identity")):
+                _guest_finalize(archive, receipt, custody)
+            finalize.assert_not_called()
+            self.assertEqual(custody.chown.call_count, 2)
+            self.assert_no_receipts(archive)
+
+    def test_late_visible_stage_switch_never_publishes_in_the_substitute(self):
+        with _synthetic_stage() as (archive, raw, receipt), _simulated_root_custody(archive) as custody:
+            prior = archive.parent.with_name("prior-stage")
+            check_held = stage._check_held_archive
+            check_deadline = stage._check_handoff_deadline
+            after_readback = switched = False
+
+            def mark_exact_readback(*args):
+                nonlocal after_readback
+                check_held(*args)
+                if custody.owners[custody.files[1]][:2] == (0, 0):
+                    after_readback = True
+
+            def switch_at_final_handoff(deadline):
+                nonlocal switched
+                check_deadline(deadline)
+                if after_readback and not switched:
+                    archive.parent.rename(prior)
+                    archive.parent.mkdir(mode=0o700)
+                    archive.write_bytes(raw)
+                    archive.chmod(0o600)
+                    switched = True
+
+            with (patch.object(stage, "_check_held_archive", side_effect=mark_exact_readback),
+                  patch.object(stage, "_check_handoff_deadline", side_effect=switch_at_final_handoff),
+                  patch.object(stage, "_hash_fd", wraps=stage._hash_fd) as hash_fd,
+                  self.assertRaises(stage.StageError)):
+                _guest_finalize(archive, receipt, custody)
+            self.assertTrue(switched)
+            self.assertEqual(custody.chown.call_count, 2)
+            self.assert_no_receipts(archive)
+            self.assert_no_receipts(prior / archive.name)
+            hash_fd.assert_not_called()
 
 
 class StageTests(unittest.TestCase):

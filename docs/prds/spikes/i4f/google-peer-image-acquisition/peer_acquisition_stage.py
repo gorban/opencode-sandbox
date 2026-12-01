@@ -13,9 +13,14 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import time
 
+from peer_acquisition_commands import AcquisitionCommandError, GuestPaths, _check_path
 from peer_image_archive import (
     ArchiveError,
+    _DIR_FLAGS,
+    _HEX,
     _MAX_ARCHIVE,
     _MAX_JSON,
     _close_on_exit,
@@ -130,6 +135,7 @@ def _finalize(archive_path, source_receipt, stage, name):
         raise StageError("Acquisition archive name collides with a receipt")
     _require_receipt_names_absent(stage)
     with _open_archive(stage, name) as (archive_fd, size, fingerprint):
+        _check_current_archive(archive_path, stage, archive_fd, fingerprint)
         archive_sha = _hash_fd(archive_fd, size)
         source_sha = hashlib.sha256(source_receipt).hexdigest()
         report = verify_archive(archive_path, size, archive_sha, source_receipt,
@@ -165,3 +171,138 @@ def finalize_stage(archive_path: str, source_receipt: bytes) -> FinalizedStage:
             return _finalize(archive_path, source_receipt, stage, name)
     except (ArchiveError, OSError) as exc:
         raise StageError("Acquisition stage did not finalize") from exc
+
+
+def _check_handoff_deadline(deadline):
+    if type(deadline) not in (int, float) or not 0 < deadline <= sys.float_info.max or time.monotonic() >= deadline:
+        raise StageError("Guest stage handoff deadline expired or invalid")
+
+
+@contextmanager
+def _handoff_parent(archive_path, deadline):
+    parts = archive_path[1:].split("/")
+    if len(parts) < 2 or parts[-1] in {SOURCE_RECEIPT_NAME, EXPORT_RECEIPT_NAME}:
+        raise StageError("Invalid guest stage archive path")
+    directory = os.open("/", _DIR_FLAGS)
+    with _close_on_exit(lambda: os.close(directory)):
+        for part in parts[:-1]:
+            _check_handoff_deadline(deadline)
+            child = os.open(part, _DIR_FLAGS, dir_fd=directory)
+            previous, directory = directory, child
+            os.close(previous)
+        yield directory, parts[-1]
+
+
+def _owner_fingerprint(info):
+    return (*_file_fingerprint(info), info.st_gid)
+
+
+def _stable_metadata(info):
+    # A successful fchown changes owner and ctime, but preserves these pins.
+    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns
+
+
+def _stage_snapshot(archive_path, stage_fd, identity, owner, *, finalized, deadline):
+    with _handoff_parent(archive_path, deadline) as (visible, name):
+        held_info = os.fstat(stage_fd)
+        if (not stat.S_ISDIR(held_info.st_mode) or stat.S_IMODE(held_info.st_mode) != 0o700
+                or held_info.st_nlink == 0 or (held_info.st_dev, held_info.st_ino) != identity
+                or (held_info.st_uid, held_info.st_gid) != owner
+                or _owner_fingerprint(os.fstat(visible)) != _owner_fingerprint(held_info)):
+            raise StageError("Guest stage identity, ownership or mode did not match")
+        names = {name, SOURCE_RECEIPT_NAME, EXPORT_RECEIPT_NAME} if finalized else {name}
+        with os.scandir(visible) as entries:
+            for entry in entries:
+                if entry.name not in names:
+                    raise StageError("Guest stage inventory did not match")
+                names.remove(entry.name)
+        if names:
+            raise StageError("Guest stage inventory was incomplete")
+        archive_info = os.stat(name, dir_fd=visible, follow_symlinks=False)
+        _check_handoff_deadline(deadline)
+        return held_info, archive_info
+
+
+def _check_handoff_archive(info, device, owner):
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 0 < info.st_size <= _MAX_ARCHIVE or info.st_dev != device
+            or (info.st_uid, info.st_gid) != owner):
+        raise StageError("Expected a bounded owned single-link 0600 guest archive")
+
+
+def _check_held_archive(archive_fd, visible, prior, device, owner):
+    observed = os.fstat(archive_fd)
+    _check_handoff_archive(observed, device, owner)
+    if _owner_fingerprint(observed) != _owner_fingerprint(visible) or _stable_metadata(prior) != _stable_metadata(observed):
+        raise StageError("Guest archive identity changed during handoff")
+
+
+def _handoff_and_finalize(archive_path, source_receipt, stage_fd, identity, owner, deadline):
+    initial_dir, initial_archive = _stage_snapshot(
+        archive_path, stage_fd, identity, owner, finalized=False, deadline=deadline,
+    )
+    _check_handoff_archive(initial_archive, identity[0], owner)
+    name = archive_path.rsplit("/", 1)[1]
+    archive_fd = os.open(name, _READ_FLAGS, dir_fd=stage_fd)
+    with _close_on_exit(lambda: os.close(archive_fd)):
+        _check_held_archive(archive_fd, initial_archive, initial_archive, identity[0], owner)
+        _check_handoff_deadline(deadline)
+        os.fchown(archive_fd, 0, 0)
+        directory, root_archive = _stage_snapshot(
+            archive_path, stage_fd, identity, owner, finalized=False, deadline=deadline,
+        )
+        if _owner_fingerprint(directory) != _owner_fingerprint(initial_dir):
+            raise StageError("Guest stage changed before directory handoff")
+        _check_held_archive(archive_fd, root_archive, initial_archive, identity[0], (0, 0))
+        _check_handoff_deadline(deadline)
+        os.fchown(stage_fd, 0, 0)
+        root_dir, visible_archive = _stage_snapshot(
+            archive_path, stage_fd, identity, (0, 0), finalized=False, deadline=deadline,
+        )
+        if (_stable_metadata(root_dir) != _stable_metadata(initial_dir)
+                or _owner_fingerprint(visible_archive) != _owner_fingerprint(root_archive)):
+            raise StageError("Guest stage or archive changed before finalization")
+        _check_held_archive(archive_fd, visible_archive, root_archive, identity[0], (0, 0))
+        _check_handoff_deadline(deadline)
+        result = _finalize(archive_path, source_receipt, stage_fd, name)
+        _, visible_archive = _stage_snapshot(
+            archive_path, stage_fd, identity, (0, 0), finalized=True, deadline=deadline,
+        )
+        if _owner_fingerprint(visible_archive) != _owner_fingerprint(root_archive):
+            raise StageError("Guest archive changed during finalization")
+        _check_held_archive(archive_fd, visible_archive, root_archive, identity[0], (0, 0))
+    _check_handoff_deadline(deadline)
+    return result
+
+
+def finalize_guest_stage(paths: GuestPaths, source_receipt: bytes, source_receipt_sha256: str, *,
+                         stage_fd: int, stage_dev: int, stage_ino: int, source_uid: int,
+                         source_gid: int, deadline: float) -> FinalizedStage:
+    """Take custody from the closed acquisition UID, then use the usual finalizer.
+
+    The root supervisor retains the original stage FD, verifies closure of
+    all acquisition-UID processes and exclusive path/mount custody, and owns
+    the synchronous I/O watchdog. Any error requires terminal stage quarantine.
+    The caller's descriptor is borrowed. Ownership changes are never retried
+    or reversed, and files on disk after an error carry no receipt authority.
+    """
+    if (type(paths) is not GuestPaths or type(stage_fd) is not int or stage_fd < 3
+            or type(stage_dev) is not int or stage_dev < 0 or type(stage_ino) is not int or stage_ino <= 0
+            or any(type(value) is not int or not 1 <= value <= 2**32 - 2 for value in (source_uid, source_gid))):
+        raise StageError("Invalid held guest stage pins")
+    if os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0):
+        raise StageError("Guest stage handoff requires the dedicated root supervisor")
+    _check_handoff_deadline(deadline)
+    try:
+        _check_path(paths.archive)
+    except AcquisitionCommandError:
+        raise StageError("Invalid guest stage archive path") from None
+    _require_canonical_source(source_receipt)
+    if (type(source_receipt_sha256) is not str or not _HEX.fullmatch(source_receipt_sha256)
+            or hashlib.sha256(source_receipt).hexdigest() != source_receipt_sha256):
+        raise StageError("Guest stage source receipt pin did not match")
+    try:
+        return _handoff_and_finalize(paths.archive, source_receipt, stage_fd, (stage_dev, stage_ino),
+                                     (source_uid, source_gid), deadline)
+    except (ArchiveError, OSError):
+        raise StageError("Guest acquisition stage handoff failed") from None
