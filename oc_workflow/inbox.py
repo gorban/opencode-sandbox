@@ -57,6 +57,7 @@ from oc_workflow.errors import (
 )
 from oc_workflow.plan import require_snapshot_integrity
 from oc_workflow.ports import ClockPort, Principal, Role
+from oc_workflow.schema import APPROVING_GATE_ACTIONS, NON_APPROVING_GATE_ACTIONS
 from oc_workflow.spool import (
     EVIDENCE_PAGE_BYTES,
     MAX_APPROVABLE_PAGES,
@@ -130,10 +131,9 @@ _SQL_SELECT_ITEM_STEP_ONE_WAVE1B = (
     f"SELECT {_STEP_ONE_BASE_COLS} FROM human_inbox_items WHERE item_id = ?"
 )
 _SQL_SELECT_ACTIONS_JSON = "SELECT actions_json FROM human_inbox_items WHERE item_id = ?"
-_STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.s[1-9][0-9]{0,9}$")
+_MSG_INVALID_INBOX_SCHEMA = "Invalid inbox schema"
+_STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.s[1-9]\d{0,9}$", re.ASCII)
 
-APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"approve", "mark_reviewed"})
-NON_APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"request_changes", "reject"})
 VALID_GATE_ACTIONS: frozenset[str] = APPROVING_GATE_ACTIONS | NON_APPROVING_GATE_ACTIONS
 
 WAVE1_HOST_GATE_ACTIONS: Mapping[str, Mapping[str, str]] = {
@@ -1468,7 +1468,7 @@ def _row_is_authorized_for_actor(
         return False
     aw_ref = row.get("awakeable_ref")
     if aw_ref is None:
-        return True
+        return not _is_gate_row(row)
     if type(aw_ref) is not str:
         return False
     aw_row = conn.execute(
@@ -1898,15 +1898,13 @@ def _validate_gate_post_text_and_actions(req: GatePostRequest) -> None:
         raise GatePostError("INVALID_GATE_EVIDENCE", "Caller evidence may not set pin_anomaly")
 
 
-def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool, tuple[str, ...], str]:
+def _validate_gate_post_meta(req: GatePostRequest, now_us: int) -> None:
     require_strict_int(now_us, label="now_us", min_value=0)
     require_strict_int(req.expected_lane_seq, label="expected_lane_seq", min_value=1)
     require_strict_int(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
     require_strict_int(req.priority_rank, label="priority_rank", min_value=0, max_value=100)
     require_strict_int(req.replacement_seq, label="replacement_seq", min_value=0)
-    if (req.replacement_seq == 0 and req.supersedes_item_id is not None) or (
-        req.replacement_seq > 0 and req.supersedes_item_id is None
-    ):
+    if (req.replacement_seq == 0) != (req.supersedes_item_id is None):
         raise GatePostError(
             "INVALID_REPLACEMENT_CHAIN",
             "replacement_seq > 0 requires supersedes_item_id and replacement_seq == 0 requires None",
@@ -1926,16 +1924,9 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
         raise GatePostError("INVALID_ON_TIMEOUT", f"Unsupported on_timeout: {req.on_timeout!r}")
     if req.severity not in _VALID_SEVERITIES:
         raise GatePostError("INVALID_SEVERITY", f"Unsupported severity: {req.severity!r}")
-    _validate_gate_post_text_and_actions(req)
 
-    if req.gate_kind == "decision":
-        if req.spool is not None:
-            raise GatePostError("DECISION_GATE_FORBIDS_SPOOL", "decision gate must not carry spool")
-        evidence_json = canonical_json_str({**dict(req.evidence), "review_ready": True})
-        if len(evidence_json.encode(_UTF8)) > MAX_EVIDENCE_BYTES:
-            raise GatePostError("GATE_EVIDENCE_EXCEEDS_BOUND", "Gate evidence exceeds 32 KiB bound")
-        return False, req.actions, evidence_json
 
+def _build_code_review_gate_evidence(req: GatePostRequest) -> tuple[bool, tuple[str, ...], str]:
     spool = req.spool
     if spool is None:
         raise GatePostError("CODE_REVIEW_REQUIRES_SPOOL", "code_review gate requires spool")
@@ -1969,6 +1960,19 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
     if len(evidence_json.encode(_UTF8)) > MAX_EVIDENCE_BYTES:
         raise GatePostError("GATE_EVIDENCE_EXCEEDS_BOUND", "Gate evidence exceeds 32 KiB bound")
     return content_too_large, effective_actions, evidence_json
+
+
+def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool, tuple[str, ...], str]:
+    _validate_gate_post_meta(req, now_us)
+    _validate_gate_post_text_and_actions(req)
+    if req.gate_kind == "decision":
+        if req.spool is not None:
+            raise GatePostError("DECISION_GATE_FORBIDS_SPOOL", "decision gate must not carry spool")
+        evidence_json = canonical_json_str({**dict(req.evidence), "review_ready": True})
+        if len(evidence_json.encode(_UTF8)) > MAX_EVIDENCE_BYTES:
+            raise GatePostError("GATE_EVIDENCE_EXCEEDS_BOUND", "Gate evidence exceeds 32 KiB bound")
+        return False, req.actions, evidence_json
+    return _build_code_review_gate_evidence(req)
 
 
 def _validate_list_cursor(
@@ -2016,11 +2020,11 @@ def _build_list_items_query(
         if principal_holds_audience(actor, "operator_only"):
             where_clauses.append(
                 "("
-                "awakeable_ref IS NULL "
+                "(kind != 'human_gate_async' AND lane_paused = 0 AND awakeable_ref IS NULL) "
                 "OR EXISTS ("
                 "SELECT 1 FROM workflow_awakeables aw "
                 "WHERE aw.token_hash = human_inbox_items.awakeable_ref "
-                "AND aw.allowed_resolver_role IN ('OPERATOR_ONLY', 'OPERATOR_OR_ORCHESTRATOR')"
+                "AND aw.allowed_resolver_role = 'OPERATOR_ONLY'"
                 ")"
                 ")"
             )
@@ -2175,13 +2179,12 @@ def _check_awakeable_rows_1_to_3_in_tx(
         raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_audience_denied")
     if schema_mode == "wave1c" and not _safe_str_equal(awk.get("item_id"), item["item_id"]):
         raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_origin_mismatch")
-    if not is_anomaly:
-        if (
-            not _safe_str_equal(awk.get("run_id"), item.get("workflow_run_id"))
-            or not _safe_str_equal(awk.get("lane_key"), item.get("lane_key"))
-            or not _safe_str_equal(awk.get("step_id"), item.get("step_id"))
-        ):
-            raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_item_coordinate_mismatch")
+    if not is_anomaly and (
+        not _safe_str_equal(awk.get("run_id"), item.get("workflow_run_id"))
+        or not _safe_str_equal(awk.get("lane_key"), item.get("lane_key"))
+        or not _safe_str_equal(awk.get("step_id"), item.get("step_id"))
+    ):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_item_coordinate_mismatch")
     if awk["consumed_at_us"] is not None or awk["invalidated_at_us"] is not None:
         raise _ResolveReject(ERR_STEP_SUPERSEDED, "awakeable_inactive_or_invalidated")
     if decision_now_us >= int(awk["expires_at_us"]):
@@ -2199,6 +2202,35 @@ def _check_rows_4_to_5_in_tx(conn: sqlite3.Connection, aw: Mapping[str, Any]) ->
         raise _ResolveReject(ERR_STEP_SUPERSEDED, "run_missing")
     if str(run["status"]) == "paused" or str(run["pause_reasons_json"]) != _EMPTY_JSON_ARRAY:
         raise _ResolveReject(ERR_RUN_PAUSED, "run_paused")
+
+
+def _check_resolve_gate_kind_shape(
+    item: Mapping[str, Any],
+    cmd: InboxResolveCommand,
+    *,
+    schema_mode: Literal["wave1c", "wave1b"],
+) -> str:
+    gate_kind = _derive_row_gate_kind(item, schema_mode=schema_mode)
+    if gate_kind is None:
+        raise _ResolveReject(ERR_UNAUTHORIZED, "not_resolvable_gate")
+    if gate_kind == "decision" and _decision_row_has_pins(item):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "decision_row_has_pins")
+    expected_kind = "decision" if isinstance(cmd.pins, DecisionPinAssertion) else "code_review"
+    if gate_kind != expected_kind:
+        raise _ResolveReject(ERR_TARGET_CHANGED, "gate_kind_shape_mismatch")
+    return gate_kind
+
+
+def _classify_code_review_tag_in_tx(
+    conn: sqlite3.Connection,
+    item: Mapping[str, Any],
+    cmd: InboxResolveCommand,
+) -> tuple[PinClassification, bool]:
+    classification = classify_pin_state(conn, item)
+    frame_tag = "anomaly" if isinstance(cmd.pins, AnomalyPinAssertion) else "normal"
+    if classification.pin_state != frame_tag:
+        raise _ResolveReject(ERR_TARGET_CHANGED, "pin_state_tag_mismatch")
+    return classification, classification.pin_state == "anomaly"
 
 
 def _classify_and_authorize_in_tx(
@@ -2220,28 +2252,13 @@ def _classify_and_authorize_in_tx(
     if schema_mode == "wave1c" and not principal_holds_audience(actor, item.get("audience_role")):
         raise _ResolveReject(ERR_UNAUTHORIZED, "item_audience_denied")
 
-    gate_kind = _derive_row_gate_kind(item, schema_mode=schema_mode)
-    if gate_kind is None:
-        raise _ResolveReject(ERR_UNAUTHORIZED, "not_resolvable_gate")
-    if gate_kind == "decision" and _decision_row_has_pins(item):
-        raise _ResolveReject(ERR_UNAUTHORIZED, "decision_row_has_pins")
-
-    if isinstance(cmd.pins, DecisionPinAssertion):
-        if gate_kind != "decision":
-            raise _ResolveReject(ERR_TARGET_CHANGED, "gate_kind_shape_mismatch")
-    elif gate_kind != "code_review":
-        raise _ResolveReject(ERR_TARGET_CHANGED, "gate_kind_shape_mismatch")
-
+    gate_kind = _check_resolve_gate_kind_shape(item, cmd, schema_mode=schema_mode)
     _check_closed_status_exit(item)
 
     classification: PinClassification | None = None
     is_anomaly = False
     if gate_kind == "code_review":
-        classification = classify_pin_state(conn, item)
-        frame_tag = "anomaly" if isinstance(cmd.pins, AnomalyPinAssertion) else "normal"
-        if classification.pin_state != frame_tag:
-            raise _ResolveReject(ERR_TARGET_CHANGED, "pin_state_tag_mismatch")
-        is_anomaly = classification.pin_state == "anomaly"
+        classification, is_anomaly = _classify_code_review_tag_in_tx(conn, item, cmd)
 
     canonical_action = _map_stateless_action(cmd.action_id, is_anomaly=is_anomaly)
     if schema_mode == "wave1b" and is_anomaly:
@@ -2951,6 +2968,91 @@ class HumanInboxService:
                 "replacement_seq must be prior replacement_seq + 1",
             )
 
+    def _check_fresh_gate_preconditions_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        req: GatePostRequest,
+        run: Mapping[str, Any],
+        lane: Mapping[str, Any],
+    ) -> tuple[Literal["wave1c", "wave1b"], str]:
+        allowed_lane_statuses = ("active", "lane_paused") if req.replacement_seq > 0 else ("active",)
+        if str(lane["status"]) not in allowed_lane_statuses or lane["awaiting_awakeable_ref"] is not None:
+            raise GatePostError("LANE_NOT_ACTIVE", "Lane is not active for fresh gate posting")
+        schema_mode = detect_inbox_schema_mode(conn)
+        if schema_mode == "invalid":
+            raise GatePostError(ERR_INTERNAL, _MSG_INVALID_INBOX_SCHEMA)
+        self._validate_replacement_lineage_in_tx(conn, req=req, schema_mode=schema_mode)
+        caps = json.loads(str(run["lease_caps_json"]))
+        max_open = int(caps.get("max_open_inbox_items", 16))
+        open_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
+            (req.run_id,),
+        ).fetchone()
+        if open_row is not None and int(open_row["cnt"]) >= max_open:
+            raise GatePostError("MAX_OPEN_INBOX_ITEMS_EXCEEDED", "Open inbox item cap exceeded")
+        audience_role = map_allowed_resolver_role(req.allowed_resolver_role)
+        if audience_role is None:
+            raise GatePostError("INVALID_RESOLVER_ROLE", "Unsupported allowed_resolver_role")
+        return schema_mode, audience_role
+
+    @staticmethod
+    def _update_lane_and_step_for_gate_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        req: GatePostRequest,
+        token_hash: str,
+        now_us: int,
+    ) -> None:
+        spool = req.spool
+        lane_status_pred = (
+            "status IN ('active', 'lane_paused')" if req.replacement_seq > 0 else "status = 'active'"
+        )
+        lane_cur = conn.execute(
+            f"""
+            UPDATE workflow_lane_state
+               SET status = 'lane_paused',
+                   awaiting_awakeable_ref = ?,
+                   pinned_repo_id = ?,
+                   pinned_base_commit_sha = ?,
+                   pinned_commit_sha = ?,
+                   pinned_tree_oid = ?,
+                   pinned_artifact_digest = ?,
+                   spool_relpath = ?,
+                   updated_at_us = ?
+             WHERE run_id = ? AND lane_key = ? AND lane_seq = ?
+               AND {lane_status_pred}
+               AND awaiting_awakeable_ref IS NULL
+            """,
+            (
+                token_hash,
+                spool.repo_id if spool is not None else None,
+                spool.base_commit_sha if spool is not None else None,
+                spool.commit_sha if spool is not None else None,
+                spool.tree_oid if spool is not None else None,
+                spool.artifact_digest if spool is not None else None,
+                spool.spool_relpath if spool is not None else None,
+                now_us,
+                req.run_id,
+                req.lane_key,
+                req.expected_lane_seq,
+            ),
+        )
+        if lane_cur.rowcount != 1:
+            raise GatePostError("LANE_TRANSITION_CONFLICT", "Failed to pause lane for gate")
+        step_cur = conn.execute(
+            """
+            UPDATE workflow_steps
+               SET status = 'awaiting_gate',
+                   updated_at_us = ?
+             WHERE run_id = ? AND step_id = ? AND step_kind = 'await_human_gate'
+               AND status IN ('pending', 'awaiting_gate')
+            """,
+            (now_us, req.run_id, req.step_id),
+        )
+        if step_cur.rowcount != 1:
+            raise GatePostError("STEP_TRANSITION_CONFLICT", "Gate step not awaiting_gate/pending")
+
     def _insert_fresh_gate_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -2965,29 +3067,12 @@ class HumanInboxService:
         evidence_json: str,
         now_us: int,
     ) -> PostedGateItem:
-        allowed_lane_statuses = ("active", "lane_paused") if req.replacement_seq > 0 else ("active",)
-        if str(lane["status"]) not in allowed_lane_statuses or lane["awaiting_awakeable_ref"] is not None:
-            raise GatePostError("LANE_NOT_ACTIVE", "Lane is not active for fresh gate posting")
-        schema_mode = detect_inbox_schema_mode(conn)
-        if schema_mode == "invalid":
-            raise GatePostError(ERR_INTERNAL, "Invalid inbox schema")
-        self._validate_replacement_lineage_in_tx(conn, req=req, schema_mode=schema_mode)
-        caps = json.loads(str(run["lease_caps_json"]))
-        max_open = int(caps.get("max_open_inbox_items", 16))
-        open_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
-            (req.run_id,),
-        ).fetchone()
-        if open_row is not None and int(open_row["cnt"]) >= max_open:
-            raise GatePostError("MAX_OPEN_INBOX_ITEMS_EXCEEDED", "Open inbox item cap exceeded")
-
+        schema_mode, audience_role = self._check_fresh_gate_preconditions_in_tx(
+            conn, req=req, run=run, lane=lane
+        )
         token_hash = hashlib.sha256(secrets.token_hex(32).encode("ascii")).hexdigest()
         expires_at_us = now_us + req.gate_ttl_us
         spool = req.spool
-        audience_role = map_allowed_resolver_role(req.allowed_resolver_role)
-        if audience_role is None:
-            raise GatePostError("INVALID_RESOLVER_ROLE", "Unsupported allowed_resolver_role")
-
         self._insert_gate_awakeable_row_in_tx(
             conn,
             schema_mode=schema_mode,
@@ -3053,53 +3138,9 @@ class HumanInboxService:
             common_item_params=common_item_params,
             audience_role=audience_role,
         )
-        lane_status_pred = (
-            "status IN ('active', 'lane_paused')" if req.replacement_seq > 0 else "status = 'active'"
+        self._update_lane_and_step_for_gate_in_tx(
+            conn, req=req, token_hash=token_hash, now_us=now_us
         )
-        lane_cur = conn.execute(
-            f"""
-            UPDATE workflow_lane_state
-               SET status = 'lane_paused',
-                   awaiting_awakeable_ref = ?,
-                   pinned_repo_id = ?,
-                   pinned_base_commit_sha = ?,
-                   pinned_commit_sha = ?,
-                   pinned_tree_oid = ?,
-                   pinned_artifact_digest = ?,
-                   spool_relpath = ?,
-                   updated_at_us = ?
-             WHERE run_id = ? AND lane_key = ? AND lane_seq = ?
-               AND {lane_status_pred}
-               AND awaiting_awakeable_ref IS NULL
-            """,
-            (
-                token_hash,
-                spool.repo_id if spool is not None else None,
-                spool.base_commit_sha if spool is not None else None,
-                spool.commit_sha if spool is not None else None,
-                spool.tree_oid if spool is not None else None,
-                spool.artifact_digest if spool is not None else None,
-                spool.spool_relpath if spool is not None else None,
-                now_us,
-                req.run_id,
-                req.lane_key,
-                req.expected_lane_seq,
-            ),
-        )
-        if lane_cur.rowcount != 1:
-            raise GatePostError("LANE_TRANSITION_CONFLICT", "Failed to pause lane for gate")
-        step_cur = conn.execute(
-            """
-            UPDATE workflow_steps
-               SET status = 'awaiting_gate',
-                   updated_at_us = ?
-             WHERE run_id = ? AND step_id = ? AND step_kind = 'await_human_gate'
-               AND status IN ('pending', 'awaiting_gate')
-            """,
-            (now_us, req.run_id, req.step_id),
-        )
-        if step_cur.rowcount != 1:
-            raise GatePostError("STEP_TRANSITION_CONFLICT", "Gate step not awaiting_gate/pending")
         conn.execute(_SQL_BUMP_INBOX_SEQ)
         append_workflow_event_in_tx(
             conn,
@@ -3181,6 +3222,42 @@ class HumanInboxService:
                 self.ledger.evict_item(item_id)
         return tuple(affected)
 
+    @staticmethod
+    def _project_list_page_rows(
+        conn: sqlite3.Connection,
+        page_rows: list[Mapping[str, Any]],
+        actor: Principal,
+        *,
+        schema_mode: Literal["wave1c", "wave1b"],
+    ) -> tuple[list[dict[str, Any]], int]:
+        projected_list: list[dict[str, Any]] = []
+        unprojectable_count = 0
+        for raw_row in page_rows:
+            if not _row_is_authorized_for_actor(conn, raw_row, actor, schema_mode=schema_mode):
+                continue
+            proj = project_inbox_row_in_conn(conn, raw_row, schema_mode=schema_mode)
+            if proj is None:
+                unprojectable_count += 1
+                continue
+            projected_list.append(proj)
+        return projected_list, unprojectable_count
+
+    @staticmethod
+    def _compute_list_next_cursor(
+        page_rows: list[Mapping[str, Any]],
+        *,
+        has_more: bool,
+    ) -> tuple[int, int, str] | None:
+        if not has_more or not page_rows:
+            return None
+        last_row = page_rows[-1]
+        last_seq = (
+            MAX_SQLITE_INT64
+            if last_row[_COL_EXPECTED_LANE_SEQ] is None
+            else int(last_row[_COL_EXPECTED_LANE_SEQ])
+        )
+        return (int(last_row["priority_rank"]), last_seq, str(last_row[_COL_ITEM_ID]))
+
     def list_items(
         self,
         actor: Principal,
@@ -3203,7 +3280,7 @@ class HumanInboxService:
         with self._store.read_conn() as conn:
             schema_mode = detect_inbox_schema_mode(conn)
             if schema_mode == "invalid":
-                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
+                raise InboxResolveError(ERR_INTERNAL, _MSG_INVALID_INBOX_SCHEMA)
             seq_row = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()
             snapshot_seq = int(seq_row["last_seq"]) if seq_row is not None else 0
             if expected_inbox_seq is not None and snapshot_seq != expected_inbox_seq:
@@ -3222,25 +3299,10 @@ class HumanInboxService:
             rows = conn.execute(sql, params).fetchall()
             has_more = len(rows) > limit
             page_rows = rows[:limit]
-            projected_list: list[dict[str, Any]] = []
-            unprojectable_count = 0
-            for raw_row in page_rows:
-                if not _row_is_authorized_for_actor(conn, raw_row, actor, schema_mode=schema_mode):
-                    continue
-                proj = project_inbox_row_in_conn(conn, raw_row, schema_mode=schema_mode)
-                if proj is None:
-                    unprojectable_count += 1
-                    continue
-                projected_list.append(proj)
-        next_cursor: tuple[int, int, str] | None = None
-        if has_more and page_rows:
-            last_row = page_rows[-1]
-            last_seq = (
-                MAX_SQLITE_INT64
-                if last_row[_COL_EXPECTED_LANE_SEQ] is None
-                else int(last_row[_COL_EXPECTED_LANE_SEQ])
+            projected_list, unprojectable_count = self._project_list_page_rows(
+                conn, page_rows, actor, schema_mode=schema_mode
             )
-            next_cursor = (int(last_row["priority_rank"]), last_seq, str(last_row[_COL_ITEM_ID]))
+        next_cursor = self._compute_list_next_cursor(page_rows, has_more=has_more)
         return InboxListResult(
             snapshot_seq=snapshot_seq,
             items=tuple(projected_list),
@@ -3264,7 +3326,7 @@ class HumanInboxService:
         with self._store.read_conn() as conn:
             schema_mode = detect_inbox_schema_mode(conn)
             if schema_mode == "invalid":
-                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
+                raise InboxResolveError(ERR_INTERNAL, _MSG_INVALID_INBOX_SCHEMA)
             row = read_item_step_one(conn, item_id, schema_mode=schema_mode)
             if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
                 raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
@@ -3362,7 +3424,7 @@ class HumanInboxService:
         with self._store.read_conn() as conn:
             schema_mode = detect_inbox_schema_mode(conn)
             if schema_mode == "invalid":
-                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
+                raise InboxResolveError(ERR_INTERNAL, _MSG_INVALID_INBOX_SCHEMA)
             row = read_item_step_one(conn, item_id, schema_mode=schema_mode)
             if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
                 raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
@@ -3429,7 +3491,11 @@ class HumanInboxService:
             if not self._check_session_active(actor, session):
                 raise InboxResolveError(ERR_SESSION_FENCED, "Session retired during artifact read")
             with self._store.read_conn() as conn:
-                live = conn.execute(_SQL_SELECT_ITEM, (item_id,)).fetchone()
+                live = conn.execute(
+                    "SELECT status, item_revision, expected_artifact_digest "
+                    "FROM human_inbox_items WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()
             if (
                 live is None
                 or str(live["status"]) != "open"

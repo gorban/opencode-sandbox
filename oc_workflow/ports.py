@@ -549,11 +549,7 @@ class InMemoryWorkflowLeasePort:
             existing_pair = self._proposals.get(existing_req_id)
             if existing_pair is not None:
                 prev_actor, prev_req = existing_pair
-                same_op = (
-                    req.run_id is None
-                    or prev_req.run_id is None
-                    or req.run_id == prev_req.run_id
-                )
+                same_op = req.run_id == prev_req.run_id
                 same_start = (
                     same_op
                     and prev_actor.identifier == actor.identifier

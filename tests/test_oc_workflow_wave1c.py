@@ -469,23 +469,20 @@ class TestWave1CRulingsAndMigration(unittest.TestCase):
         run_id, _, _, _, posted = self.h.start_run_at_gate(instance_name="inst-r62")
         # Immutability triggers on gate_kind, audience_role, and workflow_awakeables.item_id
         with self.assertRaises(sqlite3.IntegrityError):
-            with self.h.store.write_tx() as conn:
-                conn.execute(
-                    "UPDATE human_inbox_items SET gate_kind = 'decision' WHERE item_id = ?",
-                    (posted.item_id,),
-                )
+            self.h.store.conn.execute(
+                "UPDATE human_inbox_items SET gate_kind = 'decision' WHERE item_id = ?",
+                (posted.item_id,),
+            )
         with self.assertRaises(sqlite3.IntegrityError):
-            with self.h.store.write_tx() as conn:
-                conn.execute(
-                    "UPDATE human_inbox_items SET audience_role = 'host_internal' WHERE item_id = ?",
-                    (posted.item_id,),
-                )
+            self.h.store.conn.execute(
+                "UPDATE human_inbox_items SET audience_role = 'host_internal' WHERE item_id = ?",
+                (posted.item_id,),
+            )
         with self.assertRaises(sqlite3.IntegrityError):
-            with self.h.store.write_tx() as conn:
-                conn.execute(
-                    "UPDATE workflow_awakeables SET item_id = NULL WHERE token_hash = ?",
-                    (posted.awakeable_ref,),
-                )
+            self.h.store.conn.execute(
+                "UPDATE workflow_awakeables SET item_id = NULL WHERE token_hash = ?",
+                (posted.awakeable_ref,),
+            )
 
         # SQLite set_authorizer: zero workflow_runs and zero actions_json reads on shape mismatch & closed exit!
         reads: list[tuple[str, str]] = []
@@ -1410,8 +1407,9 @@ when = "gate_timeout_fail"
     def test_prdn_repo_id_lowercase_and_held_apart_reread_and_orphan_spool_gc(self) -> None:
         # 1. prdn-repo-id-lowercase
         self.assertIsNone(REPO_ID_RE.fullmatch("Oc-Sandbox"))
+        upper_params = _make_params(repo_id="Oc-Sandbox")
         with self.assertRaises(WorkflowSchemaError):
-            validate_run_parameters_wave1(_make_params(repo_id="Oc-Sandbox"))
+            validate_run_parameters_wave1(upper_params)
         # Stored uppercase repo_id classifies as malformed_pin_input
         r_uc, _, _, _, p_uc = self.h.start_run_at_gate(instance_name="inst-upper-repo")
         with self.h.store.write_tx() as conn:
@@ -1491,12 +1489,13 @@ when = "gate_timeout_fail"
 
     def test_dashboard_wire_adapter_workflow_start_and_inbox_resolve_in_tx(self) -> None:
         # 1. START_INPUTS_INVALID with field/reason for uppercase repo_id
+        bad_repo_inputs = _make_params(instance_name="inst-wire-1", repo_id="Bad-Repo")
         with self.assertRaises(DashboardWireError) as ctx_uc:
             self.h.adapter.workflow_start(
                 self.h.operator_dash,
                 workflow_id=self.h.plan.workflow_id,
                 expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-                inputs=_make_params(instance_name="inst-wire-1", repo_id="Bad-Repo"),
+                inputs=bad_repo_inputs,
                 op_id="op_start_1",
             )
         self.assertEqual(ctx_uc.exception.code, ERR_START_INPUTS_INVALID)
@@ -1504,12 +1503,13 @@ when = "gate_timeout_fail"
         self.assertEqual(ctx_uc.exception.to_wire_dict()["field"], "repo_id")
 
         # 2. user/ workflow -> OP_DISABLED; stale digest -> DIGEST_MISMATCH
+        wire2_inputs = _make_params(instance_name="inst-wire-2")
         with self.assertRaises(DashboardWireError) as ctx_user:
             self.h.adapter.workflow_start(
                 self.h.operator_dash,
                 workflow_id="user/custom",
                 expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-                inputs=_make_params(instance_name="inst-wire-2"),
+                inputs=wire2_inputs,
                 op_id="op_start_2",
             )
         self.assertEqual(ctx_user.exception.code, ERR_OP_DISABLED)
@@ -1519,7 +1519,7 @@ when = "gate_timeout_fail"
                 self.h.operator_dash,
                 workflow_id=self.h.plan.workflow_id,
                 expected_workflow_plan_digest="0" * 64,
-                inputs=_make_params(instance_name="inst-wire-2"),
+                inputs=wire2_inputs,
                 op_id="op_start_2",
             )
         self.assertEqual(ctx_dig.exception.code, ERR_DIGEST_MISMATCH)
@@ -1541,12 +1541,13 @@ when = "gate_timeout_fail"
             self.assertIsNone(
                 conn.execute("SELECT 1 FROM workflow_runs WHERE run_id = ?", (run_id_derived,)).fetchone()
             )
+        dup_inputs = {**_make_params(instance_name="inst-wire-ok"), "task_brief_md": "Different brief"}
         with self.assertRaises(DashboardWireError) as ctx_dup:
             self.h.adapter.workflow_start(
                 self.h.operator_dash,
                 workflow_id=self.h.plan.workflow_id,
                 expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-                inputs={**_make_params(instance_name="inst-wire-ok"), "task_brief_md": "Different brief"},
+                inputs=dup_inputs,
                 op_id="op_start_dup",
             )
         self.assertEqual(ctx_dup.exception.code, ERR_START_ALREADY_PENDING)
@@ -1850,7 +1851,9 @@ when = "gate_timeout_fail"
                 "SELECT * FROM workflow_steps WHERE run_id = ? AND step_id = ?",
                 (r2, str(awk_row["step_id"])),
             ).fetchone()
-            assert run_row is not None and awk_row is not None and step_row is not None
+            assert run_row is not None
+            assert awk_row is not None
+            assert step_row is not None
             self.h.engine._escalate_awakeable_in_tx(
                 conn,
                 run=run_row,
@@ -2032,7 +2035,8 @@ class TestWave1CReviewRegressions(unittest.TestCase):
             step_row = conn.execute(
                 "SELECT * FROM workflow_steps WHERE run_id = ? AND step_id = ?", (r1, step_id)
             ).fetchone()
-            assert run_row is not None and step_row is not None
+            assert run_row is not None
+            assert step_row is not None
             # Omitting required args -> TypeError
             with self.assertRaises(TypeError):
                 self.h.engine.verify_gate_plan_and_state_in_tx(  # type: ignore[call-arg]
@@ -2194,32 +2198,37 @@ class TestWave1CReviewRegressions(unittest.TestCase):
 
         # 3. Closed blank list (NBSP, ideographic space) -> START_INPUTS_INVALID reason=blank
         for blank_val in ("\u00a0" * 5, "\u3000" * 3, "   "):
+            blank_inp = {**_make_params(), "task_title": blank_val}
             with self.assertRaises(DashboardWireError) as ctx_b:
-                validate_start_inputs_wire({**_make_params(), "task_title": blank_val})
+                validate_start_inputs_wire(blank_inp)
             self.assertEqual(ctx_b.exception.code, ERR_START_INPUTS_INVALID)
             self.assertEqual(ctx_b.exception.field, "task_title")
             self.assertEqual(ctx_b.exception.reason, "blank")
 
         # 4. Multi-byte too_long (<= maxLength code points, > max_bytes) -> START_INPUTS_INVALID too_long
+        too_long_inp = {**_make_params(), "task_title": "\u00e9" * 101}  # 202 bytes, 101 cp
         with self.assertRaises(DashboardWireError) as ctx_tl:
-            validate_start_inputs_wire({**_make_params(), "task_title": "\u00e9" * 101})  # 202 bytes, 101 cp
+            validate_start_inputs_wire(too_long_inp)
         self.assertEqual(ctx_tl.exception.code, ERR_START_INPUTS_INVALID)
         self.assertEqual(ctx_tl.exception.field, "task_title")
         self.assertEqual(ctx_tl.exception.reason, "too_long")
 
         # 5. Pattern failure -> START_INPUTS_INVALID reason=pattern
+        bad_pat_inp = {**_make_params(), "instance_name": "a_b"}
         with self.assertRaises(DashboardWireError) as ctx_pat:
-            validate_start_inputs_wire({**_make_params(), "instance_name": "a_b"})
+            validate_start_inputs_wire(bad_pat_inp)
         self.assertEqual(ctx_pat.exception.code, ERR_START_INPUTS_INVALID)
         self.assertEqual(ctx_pat.exception.field, "instance_name")
         self.assertEqual(ctx_pat.exception.reason, "pattern")
 
         # 6. Non-string & over-maxLength -> FRAME_INVALID
+        non_str_inp = {**_make_params(), "task_title": 123}
         with self.assertRaises(DashboardWireError) as ctx_ns:
-            validate_start_inputs_wire({**_make_params(), "task_title": 123})
+            validate_start_inputs_wire(non_str_inp)
         self.assertEqual(ctx_ns.exception.code, ERR_FRAME_INVALID)
+        over_ml_inp = {**_make_params(), "task_title": "a" * 201}
         with self.assertRaises(DashboardWireError) as ctx_ml:
-            validate_start_inputs_wire({**_make_params(), "task_title": "a" * 201})
+            validate_start_inputs_wire(over_ml_inp)
         self.assertEqual(ctx_ml.exception.code, ERR_FRAME_INVALID)
 
     def test_p3_1_wire_error_closed_extra_keys_op_id_and_oversized_action_id(self) -> None:
@@ -2250,12 +2259,13 @@ class TestWave1CReviewRegressions(unittest.TestCase):
         self.assertEqual(wire_dicts[0], wire_dicts[1])
 
         # 2. Bad op_id raises DashboardWireError(FRAME_INVALID), not raw WorkflowSchemaError
+        bad_op_inputs = _make_params(instance_name="inst-bad-op")
         with self.assertRaises(DashboardWireError) as ctx_op:
             self.h.adapter.workflow_start(
                 self.h.operator_dash,
                 workflow_id=self.h.plan.workflow_id,
                 expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-                inputs=_make_params(instance_name="inst-bad-op"),
+                inputs=bad_op_inputs,
                 op_id="../bad-op",
             )
         self.assertEqual(ctx_op.exception.code, ERR_FRAME_INVALID)
@@ -2420,11 +2430,12 @@ class TestWave1CReviewRegressions(unittest.TestCase):
         self.assertEqual(p_new.item_id, id_rep)
 
         # 3. Comment 2: .start-again (new op_id, same fields) -> START_ALREADY_PENDING; settle_proposal frees it
+        settle_inputs = _make_params(instance_name="inst-settle-1")
         out1 = self.h.adapter.workflow_start(
             self.h.operator_dash,
             workflow_id=self.h.plan.workflow_id,
             expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-            inputs=_make_params(instance_name="inst-settle-1"),
+            inputs=settle_inputs,
             op_id="op_settle_a",
         )
         with self.assertRaises(DashboardWireError) as ctx_again:
@@ -2432,7 +2443,7 @@ class TestWave1CReviewRegressions(unittest.TestCase):
                 self.h.operator_dash,
                 workflow_id=self.h.plan.workflow_id,
                 expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-                inputs=_make_params(instance_name="inst-settle-1"),
+                inputs=settle_inputs,
                 op_id="op_settle_b",
             )
         self.assertEqual(ctx_again.exception.code, ERR_START_ALREADY_PENDING)
@@ -2441,7 +2452,7 @@ class TestWave1CReviewRegressions(unittest.TestCase):
             self.h.operator_dash,
             workflow_id=self.h.plan.workflow_id,
             expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
-            inputs=_make_params(instance_name="inst-settle-1"),
+            inputs=settle_inputs,
             op_id="op_settle_b",
         )
         self.assertNotEqual(out2["data"]["request_id"], out1["data"]["request_id"])
@@ -2452,6 +2463,100 @@ class TestWave1CReviewRegressions(unittest.TestCase):
         )
         self.assertIn("implemented in PR #215", prd_text)
         self.assertNotIn("implemented on branch", prd_text)
+
+    def test_p2_1_wave1b_null_awakeable_gate_fails_closed_and_p3_1_hardening(self) -> None:
+        # 1. Wave 1B tampered HOST_INTERNAL gate with awakeable_ref=NULL fails closed on get/list/artifact!
+        with tempfile.TemporaryDirectory() as td1b:
+            h1b = _Wave1CHarness(td1b, schema_mode="wave1b")
+            try:
+                r_hi, _, _, sp_hi, p_hi = h1b.start_run_at_gate(
+                    instance_name="inst-1b-null-aw",
+                    allowed_resolver_role="HOST_INTERNAL",
+                )
+                h1b.store.conn.execute("PRAGMA ignore_check_constraints = ON")
+                try:
+                    with h1b.store.write_tx() as conn:
+                        conn.execute(
+                            "UPDATE human_inbox_items SET awakeable_ref = NULL WHERE item_id = ?",
+                            (p_hi.item_id,),
+                        )
+                finally:
+                    h1b.store.conn.execute("PRAGMA ignore_check_constraints = OFF")
+
+                with self.assertRaises(InboxResolveError) as ctx_g:
+                    h1b.inbox.get_item(
+                        h1b.operator_dash, owner_scope=f"run:{r_hi}", item_id=p_hi.item_id
+                    )
+                self.assertEqual(ctx_g.exception.code, ERR_UNAUTHORIZED)
+
+                listed = h1b.inbox.list_items(
+                    h1b.operator_dash, owner_scope=f"run:{r_hi}", limit=10
+                )
+                self.assertEqual(listed.items, ())
+                self.assertFalse(listed.has_more)
+                self.assertIsNone(listed.next_cursor)
+
+                with self.assertRaises(InboxResolveError) as ctx_a:
+                    h1b.inbox.read_artifact_page(
+                        h1b.operator_dash,
+                        h1b.session,
+                        owner_scope=f"run:{r_hi}",
+                        item_id=p_hi.item_id,
+                        blob_sha256=sp_hi.diff_digest,
+                        cursor=0,
+                    )
+                self.assertEqual(ctx_a.exception.code, ERR_UNAUTHORIZED)
+            finally:
+                h1b.close()
+
+        # 2. P3-1a: mixed run_id=None and run_id='wfrun_...' proposals on same instance_name -> START_ALREADY_PENDING
+        mix_inputs = _make_params(instance_name="inst-mix-runid")
+        self.h.engine.handle_dashboard_workflow_start(
+            self.h.operator_dash,
+            plan=self.h.plan,
+            inputs=mix_inputs,
+            requested_ttl_us=3_600_000_000,
+            displayed_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+            run_id=None,
+        )
+        with self.assertRaises(DashboardWireError) as ctx_mix:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs=mix_inputs,
+                op_id="op_mix_1",
+            )
+        self.assertEqual(ctx_mix.exception.code, ERR_START_ALREADY_PENDING)
+
+        # 3. P3-1b: _record_artifact_page_under_mutex never reads actions_json
+        r_ok, _, _, sp_ok, p_ok = self.h.start_run_at_gate(instance_name="inst-art-narrow")
+        live_item = self.h.inbox._load_open_item_for_artifact(
+            actor=self.h.operator_dash,
+            owner_scope=f"run:{r_ok}",
+            item_id=p_ok.item_id,
+            blob_sha256=sp_ok.diff_digest,
+            expected_revision=1,
+        )
+        reads: list[tuple[str, str]] = []
+
+        def _auth(action: int, arg1: str | None, arg2: str | None, _db: str | None, _t: str | None) -> int:
+            if action == sqlite3.SQLITE_READ and arg1 is not None:
+                reads.append((arg1, arg2 or ""))
+            return sqlite3.SQLITE_OK
+
+        self.h.store.conn.set_authorizer(_auth)
+        try:
+            self.h.inbox._record_artifact_page_under_mutex(
+                actor=self.h.operator_dash,
+                session=self.h.session,
+                item=live_item,
+                page_index=0,
+                total_pages=1,
+            )
+        finally:
+            self.h.store.conn.set_authorizer(None)
+        self.assertFalse(any(col == "actions_json" for _, col in reads))
 
 
 if __name__ == "__main__":

@@ -67,6 +67,9 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
 )
 
 REQUIRED_STORE_TABLES: frozenset[str] = WORKFLOW_STRICT_TABLES | frozenset({"audit_log"})
+_TABLE_NAME_PLACEHOLDER = "{table_name}"
+_SQL_PRAGMA_FK_ON = "PRAGMA foreign_keys = ON"
+_SQL_BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
 
 _DDL_WORKFLOW_AWAKEABLES_WAVE1B = """
     CREATE TABLE IF NOT EXISTS workflow_awakeables (
@@ -691,11 +694,11 @@ _DDL_WAVE1B_STATEMENTS: tuple[str, ...] = (
 
 _DDL_STATEMENTS: tuple[str, ...] = (
     *_DDL_PREFIX_STATEMENTS,
-    _DDL_WORKFLOW_AWAKEABLES_WAVE1C_TMPL.replace("{table_name}", "workflow_awakeables"),
+    _DDL_WORKFLOW_AWAKEABLES_WAVE1C_TMPL.replace(_TABLE_NAME_PLACEHOLDER, "workflow_awakeables"),
     *_DDL_AWAKEABLES_BASE_INDEXES,
     *_DDL_AWAKEABLES_WAVE1C_EXTRA_INDEXES,
     *_DDL_POST_AWAKEABLES_STATEMENTS,
-    _DDL_HUMAN_INBOX_ITEMS_WAVE1C_TMPL.replace("{table_name}", "human_inbox_items"),
+    _DDL_HUMAN_INBOX_ITEMS_WAVE1C_TMPL.replace(_TABLE_NAME_PLACEHOLDER, "human_inbox_items"),
     *_DDL_INBOX_BASE_INDEXES,
     *_DDL_INBOX_WAVE1C_EXTRA_INDEXES,
     *_DDL_WAVE1C_TRIGGERS,
@@ -847,7 +850,7 @@ def _verify_connected_db_identity(
 
 def _apply_connection_pragmas(conn: sqlite3.Connection, busy_timeout_ms: int) -> None:
     conn.execute("PRAGMA trusted_schema = OFF")
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(_SQL_PRAGMA_FK_ON)
     conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
     journal_mode = _first_column_value(conn.execute("PRAGMA journal_mode = WAL").fetchone())
     if journal_mode is None or str(journal_mode).lower() != "wal":
@@ -898,8 +901,8 @@ def _build_in_memory_db(statements: tuple[str, ...]) -> sqlite3.Connection:
     mem = sqlite3.connect(":memory:", isolation_level=None)
     mem.row_factory = _dict_row_factory
     mem.execute("PRAGMA legacy_alter_table = OFF")
-    mem.execute("PRAGMA foreign_keys = ON")
-    mem.execute("BEGIN IMMEDIATE")
+    mem.execute(_SQL_PRAGMA_FK_ON)
+    mem.execute(_SQL_BEGIN_IMMEDIATE)
     for stmt in statements:
         mem.execute(stmt)
     ensure_supervisor_meta_in_tx(mem, now_us=0, journal_id="wfj_schema_probe")
@@ -1253,7 +1256,7 @@ def _execute_wave1b_to_wave1c_rebuild(conn: sqlite3.Connection) -> Wave1CMigrati
     conn.execute("PRAGMA legacy_alter_table = OFF")
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(_SQL_BEGIN_IMMEDIATE)
         try:
             awakeables = [
                 dict(r) for r in conn.execute("SELECT * FROM workflow_awakeables").fetchall()
@@ -1267,12 +1270,12 @@ def _execute_wave1b_to_wave1c_rebuild(conn: sqlite3.Connection) -> Wave1CMigrati
             )
             conn.execute(
                 _DDL_WORKFLOW_AWAKEABLES_WAVE1C_TMPL.replace(
-                    "{table_name}", "workflow_awakeables_new"
+                    _TABLE_NAME_PLACEHOLDER, "workflow_awakeables_new"
                 )
             )
             conn.execute(
                 _DDL_HUMAN_INBOX_ITEMS_WAVE1C_TMPL.replace(
-                    "{table_name}", "human_inbox_items_new"
+                    _TABLE_NAME_PLACEHOLDER, "human_inbox_items_new"
                 )
             )
             _copy_awakeables_into_new_in_tx(conn, awakeables, backfill_ids)
@@ -1308,7 +1311,7 @@ def _execute_wave1b_to_wave1c_rebuild(conn: sqlite3.Connection) -> Wave1CMigrati
                 conn.execute("ROLLBACK")
             raise
     finally:
-        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(_SQL_PRAGMA_FK_ON)
         fk_val = _first_column_value(conn.execute("PRAGMA foreign_keys").fetchone())
         if fk_val is None or int(fk_val) != 1:
             raise WorkflowStoreError(
@@ -1342,7 +1345,7 @@ def migrate_wave1b_to_wave1c(conn: sqlite3.Connection) -> Wave1CMigrationResult:
 
 
 def _ensure_supervisor_meta_tx(conn: sqlite3.Connection, *, now_us: int) -> None:
-    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
         ensure_supervisor_meta_in_tx(conn, now_us=now_us)
         conn.execute("COMMIT")
@@ -1377,7 +1380,7 @@ def _initialize_schema(
             _ensure_supervisor_meta_tx(conn, now_us=now_us)
         return
     statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
-    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
         for stmt in statements:
             conn.execute(stmt)
@@ -1436,7 +1439,7 @@ class WorkflowStore:
         conn = self.conn
         if conn.in_transaction:
             raise WorkflowStoreError("NESTED_TRANSACTION", "write_tx cannot be nested")
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(_SQL_BEGIN_IMMEDIATE)
         try:
             yield conn
             if conn.in_transaction:
