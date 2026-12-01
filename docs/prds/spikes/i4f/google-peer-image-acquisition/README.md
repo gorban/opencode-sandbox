@@ -73,6 +73,9 @@ components for an isolated Fedora guest.
   CONNECT using two guest loopback endpoints. The supervisor correlates these
   observations with a reachable control listener, the installed firewall and
   the exact proxy worker's denial receipt.
+- `peer_guest_firewall.py` installs the exact policy in one exclusive
+  transaction, checks the kernel's ordered policy and object handles, and
+  removes the owned table only after verifying its current identity.
 
 Run the offline tests from the repository root.
 
