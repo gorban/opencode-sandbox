@@ -20,21 +20,24 @@ Wave 1D closes the remaining Tier-A controller boundary required by DP-47 and V1
 
 1. **Dual-clock `CLOCK_BOOTTIME` expiry & durable boot identity (`oc_controller.py` and `oc_workflow/`):**
    - Requests and leases expire at the **earlier** of their monotonic `CLOCK_BOOTTIME` deadline
-     and their wall-clock deadline (`expires_at_ms` / `expires_at_us`), returned together by a
-     single invocation of the injected clock callback.
+     and their wall-clock deadline (`expires_at_ms` / `expires_at_us`), sampled via bracketed
+     `CLOCK_BOOTTIME` reads (`boot_before -> wall -> boot_after`) inside a single clock-callback
+     invocation so issuance uses `boot_before` (cannot inflate) and expiry enforcement uses
+     `boot_after` (cannot miss an inter-read pause crossing the deadline).
    - Neither `oc_controller.py` nor `oc_workflow/ports.py` may reference `time.monotonic`,
      `time.monotonic_ns`, or `CLOCK_MONOTONIC*` (verified by an AST test).
    - `SystemClock` in `oc_workflow/ports.py` is upgraded with `CLOCK_BOOTTIME` (`boottime_us()`),
-     paired sampling (`read_pair_us()`), and host boot identity (`boot_id()` via
-     `/proc/sys/kernel/random/boot_id`), and `TrustedClock = SystemClock` is exported in both
-     `oc_workflow/ports.py` and `oc_workflow/__init__.py` so existing `SystemClock` callers and
-     UI-contract V12 (`prdn-trustedclock-boottime`) align.
+     bracketed and paired sampling (`read_bracket_us()`, `read_pair_us()`), and host boot identity
+     (`boot_id()` via `/proc/sys/kernel/random/boot_id`), and `TrustedClock = SystemClock` is
+     exported in both `oc_workflow/ports.py` and `oc_workflow/__init__.py` so existing
+     `SystemClock` callers and UI-contract V12 (`prdn-trustedclock-boottime`) align.
    - `workflow_runs` persists `lease_boot_id` and `lease_boottime_expires_at_us`, and
-     `workflow_resume_batch_cards` persists `card_boot_id`, `card_boottime_expires_at_us`, and
-     per-entry pinned boottime deadlines (via idempotent Wave 1D schema migration) so every lease
-     and card expiry check across `oc_workflow/restart.py`, `oc_workflow/inbox.py`,
-     `oc_workflow/engine.py`, and `oc_workflow/probe.py` enforces dual-clock expiry and fails
-     closed whenever boot identity or boottime liveness cannot be proved.
+     `workflow_resume_batch_cards` persists `card_boot_id`, `card_boottime_expires_at_us`,
+     `entries_boottime_json`, and `consuming_request_id` (via idempotent Wave 1D schema migration)
+     so every lease, card, and reconciliation check across `oc_workflow/restart.py`,
+     `oc_workflow/inbox.py`, `oc_workflow/engine.py`, and `oc_workflow/probe.py` enforces
+     dual-clock expiry and fails closed whenever boot identity or boottime liveness cannot be
+     proved.
 2. **`format_version = 2` covered `TypedPayload` bodies (`oc_controller.py`):**
    - Keeps the 14-field v1 `Payload` dataclass **unchanged** so `asdict(view.payload)` and
      `tests/test_controller_core.py` (`:229–240`) pass 100% unchanged.
@@ -47,13 +50,14 @@ Wave 1D closes the remaining Tier-A controller boundary required by DP-47 and V1
    - Implements every method of `WorkflowLeasePort` on top of `oc_controller.Controller` for both
      Flow A (`workflow_run_lease`) and Option A restart (`workflow_resume_batch`), including
      trusted actor translation, deadlock-free proposal dedup/settlement, atomic SQLite admission
-     commit + controller `APPLY_ONCE` receipt/reconciliation, strictly local-only `<1s` revocation
-     fencing, and restart incarnation fencing.
+     commit + controller `APPLY_ONCE` receipt/reconciliation bound to `attempt.request_id`,
+     crash-safe local-first `<1s` revocation fencing (with zero DB/controller I/O under
+     `adapter._lock`), and restart incarnation fencing.
    - Extends `WorkflowResumeBatchEntry` (`ports.py`), `compute_resume_batch_card_digest`
      (`ports.py`), `_mint_and_store_batch_card_in_tx` / `_validate_batch_entry_in_tx`
-     (`restart.py`), and `resume_batch_card_to_wire` (`dashboard_adapter.py`) with `target_scope`
-     and `allowed_orchestrator_signals` so the digest, controller body, and wire view cover all
-     DP-47 resume fields.
+     (`restart.py`), and `resume_batch_card_to_wire` (`dashboard_adapter.py`) with frozen
+     `target_scope: EffectiveTargetScope` and `allowed_orchestrator_signals: tuple[str, ...]` so
+     the digest, controller body, and wire view cover all DP-47 resume fields.
 
 Trust boundaries:
 - **`oc_controller.Controller`** is the sole authority for Tier-A operator approval decisions
@@ -117,42 +121,55 @@ Trust boundaries:
       `TypedPayload` (or `None` for v1 `Payload`), so a viewer mutating nested dicts/lists cannot
       alter `_Request.body`.
 
-### Choice 2 — Backward-compatible paired clock on `Controller` (sampling order & skew)
+### Choice 2 — Bracketed `CLOCK_BOOTTIME` + wall clock on `Controller` (no stale first read)
 - **Proposed:**
-  - Define `default_boottime_wall_clock() -> tuple[int, int]` in `oc_controller.py`:
+  - Linux has no single syscall returning both `CLOCK_BOOTTIME` and `CLOCK_REALTIME` atomically.
+    If `CLOCK_BOOTTIME` were sampled only *before* `time.time_ns()`, a scheduler pause between the
+    two reads combined with earlier skew or a backward wall-clock step could leave the first
+    boottime read stale and let an expired approval pass.
+  - Therefore, `oc_controller.py` defines **bracketed sampling** (`boot_before -> wall -> boot_after`):
     ```python
-    def default_boottime_wall_clock() -> tuple[int, int]:
-        boottime_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+    def default_boottime_wall_bracket_clock() -> tuple[int, int, int]:
+        boot_before_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
         wall_ms = time.time_ns() // 1_000_000
-        return boottime_ms, wall_ms
+        boot_after_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        return boot_before_ms, wall_ms, boot_after_ms
+
+    def default_boottime_wall_clock() -> tuple[int, int]:
+        _, wall_ms, boot_after_ms = default_boottime_wall_bracket_clock()
+        return boot_after_ms, wall_ms
     ```
-  - **Sampling order and skew:** Linux has no single syscall returning both `CLOCK_BOOTTIME` and
-    `CLOCK_REALTIME` atomically, so `default_boottime_wall_clock()` (and
-    `SystemClock.read_pair_us()`) performs two OS clock reads in a fixed order: **`CLOCK_BOOTTIME`
-    first, then `time.time_ns()`**. If the thread is preempted between the two reads:
-    - During liveness checks (`_live` / `verify_active_lease`), `wall` is strictly `>=` the instant
-      of `boottime`, so any inter-call skew can only fail **early** (`EXPIRED`), never late.
-    - At admission (`propose_typed` / lease mint), floor division (`// 1_000_000` or `// 1_000`)
-      and enforcing the earlier of both deadlines guarantee the displayed `expires_at_ms` is never
-      later than the enforced deadline; any positive preemption gap makes the `CLOCK_BOOTTIME`
-      deadline slightly earlier than the wall deadline (strictly fail-early).
-  - `Controller._now_pair() -> tuple[int, int | None]` invokes `self._clock()` **once** per
-    evaluation and accepts either:
-    - a 2-tuple `(ticks, wall_ms)` where `type(ticks) is int`, `type(wall_ms) is int` (strictly
-      rejecting `bool`), `0 <= ticks <= _MAX_TICKS`, and `0 <= wall_ms <= _MAX_TICKS`, or
-    - a legacy single strict `int` `ticks` (`0 <= ticks <= _MAX_TICKS`, returns `(ticks, None)`).
-    - Any exception, wrong type (including `bool`), negative value, or value `> _MAX_TICKS` raises
-      `Unavailable()`.
-  - `Controller._now()` delegates directly to `self._now_pair()[0]` so legacy v1 `propose()` and
-    `_revocation_ticks()` work seamlessly on controllers configured with
-    `default_boottime_wall_clock()`.
-  - `format_version = 2` proposals (`propose_typed(...)`) **require** a `(ticks, wall_ms)` clock
-    (fail closed with `Unavailable()` if `wall_ms is None`).
-  - `_live(request)` calls `self._now_pair()` **once** (after resolving the pin) across `decide`,
-    `invoke`, `view`, `status`, and `_complete_invocation`:
+    - **Trailing `boot_after_ms` for expiry enforcement (`_live`):** `boot_after_ms` is always
+      read **after** `wall_ms`. Any inter-read pause that crosses the boottime deadline makes
+      `boot_after_ms >= payload.expires_at` -> strictly `Reason.EXPIRED`, even under a backward
+      wall-clock step or prior skew.
+    - **Leading `boot_before_ms` for deadline issuance (`propose`, `propose_typed`):** using
+      `boot_before_ms` ensures an inter-read pause can never inflate an issued boottime deadline;
+      `expires_at_ms` uses floor division (`// 1_000_000`).
+    - `default_boottime_wall_clock()` preserves the V12 `(ticks, ms)` 2-tuple signature while
+      returning the trailing `boot_after_ms` read after `wall_ms` (and production `Controller`
+      instances default to `default_boottime_wall_bracket_clock` when constructed for Wave 1D).
+  - `Controller._now_sample() -> tuple[int, int | None, int]` invokes `self._clock()` **once** per
+    evaluation and accepts:
+    - a 3-tuple `(boot_before_ms, wall_ms, boot_after_ms)` of strict `int`s with
+      `0 <= boot_before_ms <= boot_after_ms <= _MAX_TICKS` and `0 <= wall_ms <= _MAX_TICKS`,
+    - a 2-tuple `(ticks, wall_ms)` of strict `int`s with `0 <= ticks <= _MAX_TICKS` and
+      `0 <= wall_ms <= _MAX_TICKS` (returns `(ticks, wall_ms, ticks)`, supporting DP-47 / V12
+      injected 2-tuple test clocks), or
+    - a legacy single strict `int` `ticks` (`0 <= ticks <= _MAX_TICKS`, returns `(ticks, None, ticks)`).
+    - Any exception, wrong type (including `bool`), `boot_after < boot_before`, negative value, or
+      value `> _MAX_TICKS` raises `Unavailable()`.
+  - `Controller._now()` delegates to `self._now_sample()[0]` (leading tick for legacy v1 `propose()`
+    and `_revocation_ticks()`) so v1 operations work seamlessly on paired/bracketed clocks.
+  - `format_version = 2` proposals (`propose_typed(...)`) **require** `wall_ms is not None`
+    (fail closed with `Unavailable()` otherwise) and compute `expires_at = boot_before_ms + ttl_ms`
+    and `expires_at_ms = wall_ms + ttl_ms`.
+  - `_live(request)` invokes `self._now_sample()` **once** (after resolving the pin) across
+    `decide`, `invoke`, `view`, `status`, and `_complete_invocation`, enforcing the **last**
+    (`boot_after_ms`) sample:
     ```python
-    now_ticks, now_ms = self._now_pair()
-    if now_ticks >= payload.expires_at:
+    _, now_ms, now_boot_after = self._now_sample()
+    if now_boot_after >= payload.expires_at:
         return Reason.EXPIRED
     if isinstance(payload, TypedPayload):
         if now_ms is None or now_ms >= payload.expires_at_ms:
@@ -163,42 +180,44 @@ Trust boundaries:
 - **Proposed:**
   - `ClockPort` keeps `wall_us() -> int` and adds:
     - `boottime_us() -> int`
-    - `read_pair_us() -> tuple[int, int]` returning `(boottime_us, wall_us)` (sampling
-      `CLOCK_BOOTTIME` first, then `time.time_ns()`)
+    - `read_bracket_us() -> tuple[int, int, int]` returning `(boot_before_us, wall_us, boot_after_us)`
+      (sampling `CLOCK_BOOTTIME` -> `time.time_ns()` -> `CLOCK_BOOTTIME`)
+    - `read_pair_us() -> tuple[int, int]` returning `(boot_after_us, wall_us)` (delegating to
+      `read_bracket_us()` so callers always receive the trailing boottime read after wall time)
     - `boot_id() -> str` returning the host boot UUID (from `/proc/sys/kernel/random/boot_id`,
       stripped ASCII non-empty string; fails closed if unreadable).
-  - `SystemClock` in `oc_workflow/ports.py` implements all four methods using
+  - `SystemClock` in `oc_workflow/ports.py` implements all five methods using
     `time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000` (zero `time.monotonic` / `CLOCK_MONOTONIC*`).
     `TrustedClock = SystemClock` is exported in `oc_workflow/ports.py` and `oc_workflow/__init__.py`.
-  - `FakeClock` adds `_boottime_us` and `_boot_id`, with `boottime_us()`, `read_pair_us()`,
-    `boot_id()`, `advance_boottime_us(delta)`, `step_wall_us(delta)`, and
-    `simulate_reboot(new_boot_id=..., reset_boottime_us=0)` (while `advance_us(delta)` advances
-    both counters together).
-  - **No boottime inflation on backward wall jumps (pin boottime deadlines at propose/mint time):**
-    - **`workflow_run_lease`:** `propose_run_lease` samples `(propose_boot_us, propose_wall_us)` +
-      `propose_boot_id = clock.boot_id()`, computes
-      `covered_lease_expires_at_ms = (propose_wall_us + req.requested_ttl_us) // 1000`, AND pins
-      `covered_lease_boottime_expires_at_us = propose_boot_us + req.requested_ttl_us` +
-      `propose_boot_id` on `_PendingLeaseProposal`. At invoke (`dispatch`), after sampling
-      `(invoke_boot_us, invoke_wall_us)` + `current_boot_id`, it fails closed
-      (`Outcome.DEFINITE_FAILURE`) if `current_boot_id != propose_boot_id`,
-      `invoke_boot_us >= covered_lease_boottime_expires_at_us`, or
-      `invoke_wall_us >= grant_expires_at_us`, and clamps:
-      `grant_boottime_expires_at_us = min(covered_lease_boottime_expires_at_us, invoke_boot_us + remaining_us)`.
-      Thus a backward wall jump between propose and invoke can never inflate the boottime deadline
-      past `propose_boot_us + req.requested_ttl_us`.
-    - **`workflow_resume_batch`:** `build_resume_batch_card` samples `(mint_boot_us, mint_wall_us)`
-      + `card_boot_id = clock.boot_id()`, persists `card_boot_id` and
-      `card_boottime_expires_at_us = mint_boot_us + self.card_ttl_us` on
+  - `FakeClock` adds `_boottime_us`, `_boot_id`, and an optional test hook `_inter_read_pause_us`
+    (so tests can inject an exact pause between `wall_us` and `boot_after_us` crossing an expiry
+    deadline!), alongside `boottime_us()`, `read_bracket_us()`, `read_pair_us()`, `boot_id()`,
+    `advance_boottime_us(delta)`, `step_wall_us(delta)`, and
+    `simulate_reboot(new_boot_id=..., reset_boottime_us=0)`.
+  - **No boottime inflation on backward wall jumps (pin boottime deadlines at propose/mint time using `boot_before_us`):**
+    - **`workflow_run_lease`:** `propose_run_lease` calls `clock.read_bracket_us()` ->
+      `(propose_boot_before, propose_wall, _)` + `propose_boot_id = clock.boot_id()`, computes
+      `covered_lease_expires_at_ms = (propose_wall + req.requested_ttl_us) // 1000`, AND pins
+      `covered_lease_boottime_expires_at_us = propose_boot_before + req.requested_ttl_us` +
+      `propose_boot_id` on `_PendingLeaseProposal`. At invoke (`dispatch`), it calls
+      `clock.read_bracket_us()` -> `(invoke_boot_before, invoke_wall, invoke_boot_after)` +
+      `current_boot_id`, fails closed (`Outcome.DEFINITE_FAILURE`) if
+      `current_boot_id != propose_boot_id`,
+      `invoke_boot_after >= covered_lease_boottime_expires_at_us`, or
+      `invoke_wall >= grant_expires_at_us`, and clamps:
+      `grant_boottime_expires_at_us = min(covered_lease_boottime_expires_at_us, invoke_boot_before + remaining_us)`.
+    - **`workflow_resume_batch`:** `build_resume_batch_card` calls `clock.read_bracket_us()` ->
+      `(mint_boot_before, mint_wall, _)` + `card_boot_id = clock.boot_id()`, persists
+      `card_boot_id` and `card_boottime_expires_at_us = mint_boot_before + self.card_ttl_us` on
       `workflow_resume_batch_cards`, AND pins per-entry `fresh_lease_boottime_expires_at_us`
-      (`mint_boot_us + fresh_lease_ttl_us` when renewing, or the verified same-boot
+      (`mint_boot_before + fresh_lease_ttl_us` when renewing, or the verified same-boot
       `int(run["lease_boottime_expires_at_us"])` when keeping the existing lease). In
-      `approve_resume_batch`, after sampling `(resume_boot_us, resume_wall_us)` +
-      `current_boot_id`, it fails closed on `current_boot_id != card_boot_id`,
-      `resume_boot_us >= card_boottime_expires_at_us`, `resume_wall_us >= card_expires_at_us`,
-      `resume_boot_us >= pinned_entry_boottime_exp`, or
-      `resume_wall_us >= entry.fresh_lease_expires_at_us`, and clamps:
-      `fresh_boottime_expires_at_us = min(pinned_entry_boottime_exp, resume_boot_us + (entry.fresh_lease_expires_at_us - resume_wall_us))`.
+      `approve_resume_batch`, it calls `clock.read_bracket_us()` ->
+      `(resume_boot_before, resume_wall, resume_boot_after)` + `current_boot_id`, fails closed on
+      `current_boot_id != card_boot_id`, `resume_boot_after >= card_boottime_expires_at_us`,
+      `resume_wall >= card_expires_at_us`, `resume_boot_after >= pinned_entry_boottime_exp`, or
+      `resume_wall >= entry.fresh_lease_expires_at_us`, and clamps:
+      `fresh_boottime_expires_at_us = min(pinned_entry_boottime_exp, resume_boot_before + (entry.fresh_lease_expires_at_us - resume_wall))`.
   - **Persistence & `ResumedGrantSpec` parity:**
     - `WorkflowRunLeaseGrant` and `ResumedGrantSpec` (`ports.py:199–246`) both carry
       `boottime_expires_at_us: int | None = None` and `boot_id: str | None = None`, and
@@ -207,9 +226,10 @@ Trust boundaries:
       resumed grant.
     - `workflow_runs` adds `lease_boot_id TEXT` and `lease_boottime_expires_at_us INTEGER`, and
       `workflow_resume_batch_cards` adds `card_boot_id TEXT`, `card_boottime_expires_at_us INTEGER`,
-      and per-entry pinned boottime deadlines in `entries_boottime_json TEXT` (idempotent Wave 1D
-      migration on `open_workflow_store`).
-  - **Complete dual-clock enforcement across ALL lease/card gates:**
+      `entries_boottime_json TEXT`, and `consuming_request_id TEXT` (idempotent Wave 1D migration
+      on `open_workflow_store`), plus `workflow_lease_revocations` table for durable SQLite
+      revocation records.
+  - **Complete dual-clock enforcement across ALL lease/card gates (using trailing `boot_after_us`):**
     - **Shared helper `_is_persisted_lease_expired(run_row, *, wall_us, boottime_us, boot_id)`:**
       returns expired (`lease_expired` / `lease_boottime_expired` / `lease_boot_id_unprovable`) if
       `int(run["lease_expires_at_us"]) <= wall_us`, OR `run["lease_boot_id"] is None`, OR
@@ -225,12 +245,13 @@ Trust boundaries:
       5. `oc_workflow/restart.py` `_find_expired_batch_runs_in_tx` (`:2112–2123`)
       6. `oc_workflow/restart.py` `_resolve_resume_generation_in_tx` (`:2605`)
       7. `oc_workflow/inbox.py` `HumanInboxService.post_gate_in_tx` (`:2665`, sampling
-         `read_pair_us()` + `boot_id()` via `self.clock`)
+         `self._clock.read_pair_us()` + `self._clock.boot_id()` or receiving `(boottime_us, boot_id)`
+         from callers consistently)
     - **`WorkflowLeasePort.verify_active_lease` across all 4 live callers:**
       - Extends signature with `boottime_us: int | None = None, boot_id: str | None = None`.
       - All 4 live callers (`engine.py:1110, 1326`, `probe.py:790/838` with `clock_port: ClockPort | None = None`
         defaulting to `TrustedClock()` when legacy `clock` is `None`, and `restart.py:2562`) pass
-        `now_us=wall_us`, `boottime_us=boottime_us`, and `boot_id=current_boot_id`.
+        `(boottime_after_us, wall_us)` from `read_pair_us()` and `boot_id=current_boot_id`.
       - **`ControllerWorkflowLeasePort.verify_active_lease` requires non-`None` `grant.boottime_expires_at_us`
         and `grant.boot_id` unconditionally** (refusing fail-closed with
         `LeaseCheckUnavailableError("BOOTTIME_SAMPLE_REQUIRED")` if either the grant or caller omits
@@ -289,9 +310,11 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
    - Wave 1D extends `WorkflowResumeBatchEntry` (`oc_workflow/ports.py:265–281`),
      `compute_resume_batch_card_digest` (`ports.py:302–320`), `_mint_and_store_batch_card_in_tx` /
      `_validate_batch_entry_in_tx` (`restart.py:1881–1911, 2216–2275`), and
-     `resume_batch_card_to_wire` (`dashboard_adapter.py:288–307`) with `target_scope` (canonical
-     dict) and `allowed_orchestrator_signals` (`tuple[str, ...]`) so `card_digest`, the controller
-     covered body, and the dashboard wire projection agree byte-for-byte.
+     `resume_batch_card_to_wire` (`dashboard_adapter.py:288–307`) with frozen
+     `target_scope: EffectiveTargetScope` (keeping `WorkflowResumeBatchEntry` immutable/hashable
+     while `asdict()` emits the canonical dict) and `allowed_orchestrator_signals: tuple[str, ...]`
+     so `card_digest`, the controller covered body, and the dashboard wire projection agree
+     byte-for-byte.
    - **Top-level fields:**
      - `card_id`: opaque `str`
      - `card_digest`: 64-hex `str` (must match `compute_resume_batch_card_digest(...)`)
@@ -311,7 +334,7 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
      - `excluded_runs_with_reasons`: `list` of `{run_id, workflow_id, exclusion_reasons, state_version}`
        (matching `ExcludedPausedRun`).
 
-### Choice 5 — Actor translation, `WorkflowLeasePort` contract, commit/recovery boundary, lock order, and strictly local-only `<1s` revocation
+### Choice 5 — Actor translation, `WorkflowLeasePort` contract, request-bound commit/reconcile, lock order, and crash-safe local-first `<1s` revocation
 - **Trusted actor translation & identifier boundary (`oc_workflow.ports.Principal` -> `oc_controller.Principal`):**
   - `ControllerWorkflowLeasePort` is initialized with host-trusted controller bindings:
     `proposer_job: oc_controller.Principal` (registered `oc_controller.Role.JOB` channel for
@@ -319,12 +342,10 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
     `oc_controller.Proposal(Intent.APPLY_ONCE, alias="workflow_lease_engine", reference="ref_workflow_apply")`
     whose `target_revision` tracks `daemon_incarnation`.
   - **Identifier grammar boundary (`oc_controller._ID` vs `OPAQUE_ID_RE`):** `oc_controller._ID`
-    permits `^[A-Za-z0-9_-]{1,64}$` (`oc_controller.py:260`), which is a strict subset of
-    `oc_workflow.canonical.OPAQUE_ID_RE` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`). Before translating
-    an `oc_workflow` `OPERATOR` into `oc_controller.Principal(oc_controller.Role.OPERATOR, actor.identifier)`,
-    `ControllerWorkflowLeasePort` explicitly checks `^[A-Za-z0-9_-]{1,64}$` with zero lossy
-    rewriting or truncation, failing closed with `WorkflowAuthError("INVALID_CONTROLLER_PRINCIPAL_ID", ...)`
-    if the operator identifier contains `.` or exceeds 64 characters.
+    permits `^[A-Za-z0-9_-]{1,64}$` (`oc_controller.py:260`), a strict subset of `OPAQUE_ID_RE`.
+    Before translating an `oc_workflow` `OPERATOR` into `oc_controller.Principal(Role.OPERATOR, actor.identifier)`,
+    `ControllerWorkflowLeasePort` validates `^[A-Za-z0-9_-]{1,64}$` with zero lossy rewriting,
+    failing closed with `WorkflowAuthError("INVALID_CONTROLLER_PRINCIPAL_ID", ...)`.
   - Incoming `oc_workflow.ports.Principal` is never passed blindly to `Controller`:
     - `propose_run_lease`: requires `actor.role == Role.OPERATOR`, `actor.channel in ("dashboard_http", "local_cli_attended")`,
       valid controller principal ID, and `actor.identifier == req.owner_principal` (fail closed
@@ -340,70 +361,103 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
   | Method | Allowed caller / channel | Behavior in `ControllerWorkflowLeasePort` |
   |---|---|---|
   | `propose_run_lease` | `OPERATOR` on `dashboard_http` or `local_cli_attended` | Validates closed body + `inputs` + controller ID, pins `propose_boot_id` + `covered_lease_boottime_expires_at_us`, enforces `_InFlightProposal` dedup, calls `controller.propose_typed(proposer_job, ..., kind="workflow_run_lease")`. Zero `workflow_runs` row. |
-  | `mint_operator_lease` | `OPERATOR` on `local_cli_attended` only | Validates `OperatorDisplayConfirmation` digests, allocates durable `grant_generation` in `txn`, samples `(boottime_us, wall_us)` + `boot_id`, mints dual-clock `WorkflowRunLeaseGrant` (refuses `dashboard_http` with `WorkflowAuthError`). |
+  | `mint_operator_lease` | `OPERATOR` on `local_cli_attended` only | Validates `OperatorDisplayConfirmation` digests, allocates durable `grant_generation` in `txn`, samples bracketed clock + `boot_id`, mints dual-clock `WorkflowRunLeaseGrant` (refuses `dashboard_http` with `WorkflowAuthError`). |
   | `mint_auto_observer_lease` | `OPERATOR` or `ORCHESTRATOR` with `autonomy == "observe_only"` and `reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS` | Allocates durable `grant_generation` in `txn`, mints dual-clock `WorkflowRunLeaseGrant` (fails closed on any mutating effect). |
-  | `verify_active_lease` | Host engine / probe / restart (`engine.py`, `probe.py`, `restart.py`) | Checks local `_grants[run_id]` under `adapter._lock`: present, not revoked, unconditionally non-`None` `boottime_expires_at_us` & `boot_id`, `now_us < expires_at_us`, `boottime_us < boottime_expires_at_us`, `boot_id == grant.boot_id`, `grant_generation`, `daemon_incarnation`, and all 6 pins. |
-  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Strictly local-only** under `adapter._lock` (zero `Controller._lock` calls): authorizes against active `_grants[run_id]` or pending proposal for `run_id` (`LEASE_NOT_FOUND` if neither exists), adds `run_id` to `_revoked_run_ids`, marks `_grants[run_id]` `revoked=True` if present, records `WorkflowLeaseRevocation`. Guaranteed `<1s` even during a stalled `dispatch()`. |
-  | `revoke_pending_proposal` | `OPERATOR` | Explicit pre-invoke controller revocation path: records local revocation tombstone if `run_id` known, calls `controller.revoke(ctrl_operator, request_id)` outside `adapter._lock`, and settles pending `instance_name`. |
+  | `verify_active_lease` | Host engine / probe / restart (`engine.py`, `probe.py`, `restart.py`) | Checks local `_grants[run_id]` under `adapter._lock`: present, not revoked, not in `_revoked_run_ids`, unconditionally non-`None` `boottime_expires_at_us` & `boot_id`, `now_us < expires_at_us`, `boottime_us < boottime_expires_at_us`, `boot_id == grant.boot_id`, `grant_generation`, `daemon_incarnation`, and all 6 pins. |
+  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Local-first, zero lock-held DB/controller I/O:** under `adapter._lock`, authorizes against active `_grants[run_id]` or pending proposal for `run_id` (`LEASE_NOT_FOUND` if neither), adds `run_id` to `_revoked_run_ids`, marks `_grants[run_id]` `revoked=True`, appends `WorkflowLeaseRevocation`, and **releases `adapter._lock`**. Outside `adapter._lock`: atomically writes durable tombstone `<store_dir>/.revocations/<run_id>.json` (`0o600`, `fsync` + `os.replace` + dir `fsync`; marks store degraded on I/O failure) so revocation survives crashes and never blocks on `Controller._lock` or a stalled SQLite writer. |
+  | `revoke_pending_proposal` | `OPERATOR` | Explicit pre-invoke controller revocation path: records local + durable tombstone if `run_id` known, calls `controller.revoke(ctrl_operator, request_id)` outside `adapter._lock`, and settles pending `instance_name`. |
   | `release_run_lease_in_tx` | Host-internal terminal cleanup | Releases matching `(run_id, grant_generation)` directly under `adapter._lock` without calling `Controller.revoke`. |
   | `has_active_human_input_lease` | Host probe / dispatch | Delegates to injected checker; fails closed (`True`) if checker raises or is unavailable. |
-  | `propose_resume_batch` / `decide_and_invoke_resume_batch` | `OPERATOR` (`dashboard_http` / `local_cli_attended`) | Proposes `workflow_resume_batch` via `propose_typed`; on `APPROVE`, invokes single-tx `WorkflowRestartController.approve_resume_batch` and registers dual-clock resumed grants. |
-- **Atomic SQLite admission commit & DP-49/50 controller receipt / recovery boundary:**
+  | `propose_resume_batch` / `decide_and_invoke_resume_batch` | `OPERATOR` (`dashboard_http` / `local_cli_attended`) | Enforces one-request-per-card dedup (`_pending_resume_by_card_id`) via `_InFlightProposal`, proposes `workflow_resume_batch` via `propose_typed`; on `APPROVE`, invokes single-tx `WorkflowRestartController.approve_resume_batch(..., consuming_request_id=attempt.request_id)` and registers dual-clock resumed grants. |
+- **Crash-safe durable revocation & fail-closed restart rule (zero DB I/O inside `adapter._lock`):**
+  - **Zero I/O under `adapter._lock`:** Neither `revoke_lease()` nor `dispatch()` EVER performs
+    SQLite I/O or calls `Controller` while holding `adapter._lock`. Thus a stalled SQLite writer
+    or a stalled `dispatch()` can never delay local revocation of any run (`<1s` guaranteed).
+  - **Durable crash-proof tombstone (`<store_dir>/.revocations/<run_id>.json`, `0o600`):**
+    - Written outside `adapter._lock` using `mkstemp` + `fsync` + `os.replace` + directory `fsync`
+      in the host-trusted store directory (completely independent of SQLite's single write lock
+      and `Controller._lock`). If writing the durable tombstone fails, the adapter marks the store
+      degraded (`.coord_degraded`) fail-closed so no further admissions or resumptions proceed.
+    - Best-effort SQLite `workflow_lease_revocations` / `workflow_runs` sync runs outside
+      `adapter._lock` with a short non-blocking timeout (skipping cleanly if a writer holds the
+      SQLite lock, leaving the durable tombstone on disk).
+  - **Fail-closed restart rule (`boot_workflow_engine` / `_run_boot_transaction`):**
+    - Before classifying any run at boot, `_run_boot_transaction` scans `<store_dir>/.revocations/`
+      (and `workflow_lease_revocations`).
+    - **If `.revocations/` is unreadable or ANY tombstone file is malformed/unparseable:**
+      revocation state is **unproved** -> **fail closed** by marking `.coord_degraded` and
+      refusing boot/auto-resume/resume cards!
+    - For every valid durable tombstone `run_id`: `_run_boot_transaction` unconditionally marks
+      that `workflow_runs` row `status = 'revoked'` (`reason = 'durable_revocation_tombstone_at_boot'`),
+      even for `observe_only` runs (never auto-resuming or offering a resume card), records
+      `workflow_lease_revocations` + `audit_log`, and removes the tombstone file only *after*
+      SQLite commits.
+    - Both `admit_fn` and `reconcile` also check durable tombstones + `workflow_lease_revocations`
+      so a crash between `revoke_lease` and `dispatch`/`reconcile` can never admit or resurrect a
+      revoked run.
+- **Atomic SQLite admission commit & request-bound `APPLY_ONCE` reconciliation:**
   - `Controller.invoke()` keeps its exact `Status` return type and calls
     `FixtureAdapter.dispatch(attempt, payload)` under `Controller._lock`.
   - The single SQLite `BEGIN IMMEDIATE` transaction IS the durable effect and journal for
     `APPLY_ONCE`:
     - **Pre-admit revocation guard:** Before calling `admit_fn` (or `approve_resume_batch`),
-      `dispatch` acquires `adapter._lock` briefly and checks whether `run_id` (or all target runs)
-      is already in `_revoked_run_ids`. If revoked pre-commit, it records a `DEFINITE_FAILURE`
-      receipt, settles `_pending_by_instance`, and returns `Outcome.DEFINITE_FAILURE` with **zero
-      SQLite writes**.
-    - **Single-tx commit:** Executes `admit_fn` (for `workflow_run_lease`: inserts `workflow_runs`
-      carrying `lease_request_id = attempt.request_id`, `lease_boot_id`, and
-      `lease_boottime_expires_at_us`) or `WorkflowRestartController.approve_resume_batch` (for
-      `workflow_resume_batch`: sets `workflow_resume_batch_cards.consumed_at_us` and updates
-      resumed runs' `lease_boot_id` + `lease_boottime_expires_at_us`).
+      `dispatch` checks `_revoked_run_ids` (under `adapter._lock`) AND durable tombstones (outside
+      `adapter._lock`). If revoked pre-commit, it records a `DEFINITE_FAILURE` receipt, settles
+      pending fences, and returns `Outcome.DEFINITE_FAILURE` with **zero SQLite writes**.
+    - **Single-tx commit:**
+      - `workflow_run_lease`: `admit_fn` inserts `workflow_runs` carrying
+        `lease_request_id = attempt.request_id`, `lease_boot_id`, and
+        `lease_boottime_expires_at_us`.
+      - `workflow_resume_batch`: `WorkflowRestartController.approve_resume_batch(...,
+        consuming_request_id=attempt.request_id)` atomically updates
+        `workflow_resume_batch_cards SET consumed_at_us = ?, consuming_request_id = ?
+        WHERE card_id = ? AND consumed_at_us IS NULL` and updates resumed runs'
+        `lease_boot_id` + `lease_boottime_expires_at_us`.
     - **Definite refusal before commit** (cap exceeded, name taken, `CARD_SUPERSEDED`, expired
       lease/boottime, boot mismatch): SQLite rolls back (zero rows mutated), adapter stores a
-      `DEFINITE_FAILURE` receipt, settles `_pending_by_instance`, and returns
-      `Outcome.DEFINITE_FAILURE` -> Controller clears `_fences` and sets `State.FAILED`.
+      `DEFINITE_FAILURE` receipt, settles pending fences, and returns `Outcome.DEFINITE_FAILURE` ->
+      Controller clears `_fences` and sets `State.FAILED`.
     - **Commit succeeded:** Adapter acquires `adapter._lock` (strictly `Controller._lock ->
-      adapter._lock`) and re-checks `_revoked_run_ids`. If `run_id` was revoked concurrently while
-      `admit_fn` ran, stores the grant with `revoked=True` (never active) and immediately marks the
-      SQLite run `'revoked'` in a follow-up transaction so no un-revoked grant or run is
-      resurrected. Otherwise stores the active grant + `SUCCEEDED` receipt, settles
-      `_pending_by_instance`, and returns `Outcome.SUCCEEDED` -> Controller clears `_fences` and
-      sets `State.SUCCEEDED`. The outer `decide_and_invoke_*` reads the settled receipt for
-      `request_id` and returns `(status, grant_or_grants)`.
+      adapter._lock`), checks `run_id in _revoked_run_ids`:
+      - Stores grant (`revoked=True` if concurrently revoked, else active) + `SUCCEEDED` receipt,
+        settles pending fences, and **RELEASES `adapter._lock` FIRST**.
+      - Only **after releasing `adapter._lock`**: if concurrently revoked while `admit_fn` ran,
+        runs the follow-up SQLite revocation transaction (`UPDATE workflow_runs SET status = 'revoked'`);
+        even if the process crashes before that follow-up completes, the durable tombstone on disk
+        guarantees fail-closed revocation on restart.
+      - Returns `Outcome.SUCCEEDED` -> Controller clears `_fences` and sets `State.SUCCEEDED`.
+        Outer `decide_and_invoke_*` reads the settled receipt for `request_id` and returns
+        `(status, grant_or_grants)`.
     - **Uncertain outcome (`Exception` or `Outcome.UNKNOWN`):** Controller transitions to
       `State.UNCERTAIN`, keeps `request.consumed = True`, and holds ONLY this request's
       `effect_key() == (Operation.APPLY, target, scope)` in `Controller._fences` (where `scope` is
-      `f"workflow_run_lease:{run_id}"` or `f"workflow_resume_batch:{card_id}"`).
-      `_pending_by_instance[instance_name]` remains fenced while `UNCERTAIN`.
-    - **Deterministic `reconcile(attempt, payload)`:**
-      - For `workflow_run_lease`: queries SQLite `workflow_runs` by `lease_request_id = attempt.request_id`.
-        If row present -> check `status` and `_revoked_run_ids`: rebuild grant as `revoked=True` if
-        SQLite `status` is terminal/`'revoked'` or `run_id in _revoked_run_ids` (never resurrecting
-        an active grant!), settle pending fence, return `Outcome.SUCCEEDED`. If store is healthy
-        and row absent -> settle pending fence, return `Outcome.DEFINITE_FAILURE`. If store
-        degraded/unavailable -> return `Outcome.UNKNOWN`.
+      `f"workflow_run_lease:{run_id}"` or `f"workflow_resume_batch:{card_id}"`). Pending
+      `instance_name` / `card_id` fences remain held while `UNCERTAIN`.
+    - **Deterministic request-bound `reconcile(attempt, payload)`:**
+      - For `workflow_run_lease`: queries SQLite `workflow_runs` by
+        `lease_request_id = attempt.request_id`. Row present -> check `status`, `_revoked_run_ids`,
+        and durable tombstones (never resurrecting an active grant for a revoked/terminal run),
+        settle pending fence, return `Outcome.SUCCEEDED`. Store healthy and row absent -> settle
+        pending fence, return `Outcome.DEFINITE_FAILURE`. Store degraded/unavailable -> return
+        `Outcome.UNKNOWN`.
       - For `workflow_resume_batch`: queries `workflow_resume_batch_cards` matching
-        `(card_id, daemon_incarnation, card_digest)` AND requires **`consumed_at_us IS NOT NULL`**
-        (because `_mint_and_store_batch_card_in_tx` inserts the row at mint time with
-        `consumed_at_us = NULL`!). If `consumed_at_us IS NOT NULL` -> check each resumed run's
-        SQLite `status` and `_revoked_run_ids` (only rebuilding active grants for still-`'running'`,
-        non-revoked runs!), settle fence, return `Outcome.SUCCEEDED`. If store is healthy and
-        `consumed_at_us IS NULL` (or card row absent) -> settle fence, return
-        `Outcome.DEFINITE_FAILURE`. If store degraded/unavailable -> return `Outcome.UNKNOWN`.
+        `(card_id, daemon_incarnation, card_digest)` AND requires **`consumed_at_us IS NOT NULL`
+        AND `hmac.compare_digest(consuming_request_id, attempt.request_id)`**! Only when that exact
+        `attempt.request_id` consumed the card does `reconcile` verify each resumed run's SQLite
+        `status` + `_revoked_run_ids` + tombstones, settle the fence, and return
+        `Outcome.SUCCEEDED`. If store is healthy and `consumed_at_us IS NULL`, card row is absent,
+        or `consuming_request_id != attempt.request_id` -> settle fence and return
+        `Outcome.DEFINITE_FAILURE`. Store degraded/unavailable -> return `Outcome.UNKNOWN`.
   - `propose_typed` enforces the exact same `proposal_budget` and
     `_reserved_events + _EVENTS_PER_REQUEST > _event_limit` -> `CapacityExceeded()` guards as
     `propose()`.
 - **Strict lock ordering (no ABBA deadlock):**
   - Global lock order is strictly **`Controller._lock` -> `ControllerWorkflowLeasePort._lock`**.
-  - `ControllerWorkflowLeasePort` **NEVER** holds `adapter._lock` across any `Controller` call.
-  - Concurrent `propose_run_lease` calls for the same `instance_name` use a short-locked
-    `_InFlightProposal` sentinel swapped after `controller.propose_typed` returns (and rolled back
-    on error).
+  - `ControllerWorkflowLeasePort` **NEVER** holds `adapter._lock` across any `Controller` call OR
+    any SQLite / filesystem I/O.
+  - Concurrent `propose_run_lease` (same `instance_name`) and `propose_resume_batch` (same
+    `card_id`) calls serialize via short-locked `_InFlightProposal` sentinels swapped after
+    `controller.propose_typed` returns (and rolled back on error).
 
 ---
 
@@ -431,11 +485,11 @@ propose_typed(actor, proposal, *, kind, body, ttl_ms):
     canonical_body, scope = validate_and_copy_typed_body(kind, body)
       # closed schema check, const checks, deep copy, derives f"{kind}:{run_id|card_id}"
     body_digest = compute_controller_body_digest(kind, canonical_body)
-    now_ticks, now_ms = self._now_pair()           # single callback read; rejects bool / <0 / >_MAX_TICKS
-    if now_ms is None:
+    boot_before_ms, wall_ms, _ = self._now_sample() # leading boottime prevents issuance inflation
+    if wall_ms is None:
       raise Unavailable()
-    expires_at = checked_add(now_ticks, ttl_ms)    # approval card boottime fence
-    expires_at_ms = checked_add(now_ms, ttl_ms)    # approval card displayed wall deadline
+    expires_at = checked_add(boot_before_ms, ttl_ms) # approval card boottime fence
+    expires_at_ms = checked_add(wall_ms, ttl_ms)     # approval card displayed wall deadline
     request_id = sha256(f"{self._incarnation}:{job.subject.channel}:{ordinal}")
     payload = TypedPayload(
       format_version=2, incarnation=self._incarnation, request_id=request_id,
@@ -461,7 +515,7 @@ decide(actor, request_id, revision, digest, decision):
     self._operator(actor, request.payload.subject.worker_enrollment)
     verify revision == request.payload.revision and digest == request.digest
     require request.state is State.PENDING and request.revocation is None
-    live = self._live(request)   # pin check -> single _now_pair() -> check BOTH expires_at and expires_at_ms
+    live = self._live(request)   # pin check -> single _now_sample() -> trailing boot_after_ms & wall_ms
     if live in (Reason.EXPIRED, Reason.STALE):
       return self._transition(request, corresponding_state, live)
     if live is not Reason.READY:
@@ -489,10 +543,10 @@ propose_run_lease(actor, req, *, expected_workflow_plan_digest, card_ttl_ms=None
        - Else: raise WorkflowLeaseError("START_ALREADY_PENDING", ...).
   3. Under adapter._lock, atomically insert _InFlightProposal sentinel for req.instance_name
      (refusing with START_ALREADY_PENDING if another thread raced in), then RELEASE adapter._lock.
-  4. Sample (propose_boot_us, propose_wall_us) = clock.read_pair_us() (CLOCK_BOOTTIME first)
+  4. Sample (propose_boot_before, propose_wall, _) = clock.read_bracket_us()
      and propose_boot_id = clock.boot_id().
-     Compute covered_lease_expires_at_ms = (propose_wall_us + req.requested_ttl_us) // 1000 (floor)
-     and pin covered_lease_boottime_expires_at_us = propose_boot_us + req.requested_ttl_us.
+     Compute covered_lease_expires_at_ms = (propose_wall + req.requested_ttl_us) // 1000 (floor)
+     and pin covered_lease_boottime_expires_at_us = propose_boot_before + req.requested_ttl_us.
      Build closed workflow_run_lease body (all DP-47 material fields + authenticated requested_by /
      owner_role + schema consts + nudge_caps {"max_total": 0} + expires_at_ms=covered_lease_expires_at_ms).
      Choose approval card_ttl_ms (strict int, 0 < card_ttl_ms <= controller._lifetime).
@@ -515,62 +569,73 @@ decide_and_invoke_run_lease(operator, request_id, revision, digest, decision, *,
      Inside FixtureAdapter.dispatch(attempt, payload) (called under Controller._lock):
        - NEVER read payload.expires_at, payload.incarnation, payload.pin.alias_generation,
          or payload.pin.revision (V12 fence rule). Look up pending record by attempt.request_id.
-       - Pre-admit revocation check under adapter._lock: if pending.run_id in _revoked_run_ids,
-         record DEFINITE_FAILURE receipt, settle pending instance_name, return Outcome.DEFINITE_FAILURE
-         (ZERO SQLite writes).
-       - Sample (invoke_boot_us, invoke_wall_us) = clock.read_pair_us() and current_boot_id = clock.boot_id().
+       - Pre-admit revocation check (memory under adapter._lock + durable tombstone outside lock):
+         if pending.run_id is revoked, record DEFINITE_FAILURE receipt, settle pending instance_name,
+         return Outcome.DEFINITE_FAILURE (ZERO SQLite writes).
+       - Sample (invoke_boot_before, invoke_wall, invoke_boot_after) = clock.read_bracket_us()
+         and current_boot_id = clock.boot_id().
        - Fail closed (DEFINITE_FAILURE) if current_boot_id != pending.propose_boot_id or
-         invoke_boot_us >= pending.covered_lease_boottime_expires_at_us.
+         invoke_boot_after >= pending.covered_lease_boottime_expires_at_us.
        - Compute grant_expires_at_us = min(
-           invoke_wall_us + pending.req.requested_ttl_us,
+           invoke_wall + pending.req.requested_ttl_us,
            pending.covered_lease_expires_at_ms * 1000,
          ).
-       - If invoke_wall_us >= grant_expires_at_us:
+       - If invoke_wall >= grant_expires_at_us:
          record DEFINITE_FAILURE receipt, settle pending instance_name, return Outcome.DEFINITE_FAILURE.
-       - Compute remaining_us = grant_expires_at_us - invoke_wall_us (> 0) and clamp
+       - Compute remaining_us = grant_expires_at_us - invoke_wall (> 0) and clamp
          grant_boottime_expires_at_us = min(
            pending.covered_lease_boottime_expires_at_us,
-           invoke_boot_us + remaining_us,
+           invoke_boot_before + remaining_us,
          ).
        - Execute admit_fn(request_id=attempt.request_id, grant_expires_at_us=...,
          grant_boottime_expires_at_us=..., boot_id=current_boot_id) in ONE SQLite BEGIN IMMEDIATE tx:
            - On definite policy/cap/name refusal: record DEFINITE_FAILURE receipt, settle pending,
              return Outcome.DEFINITE_FAILURE (SQLite rolled back, zero rows).
-           - On commit success: acquire adapter._lock (strictly Controller._lock -> adapter._lock):
-               - Re-check pending.run_id in _revoked_run_ids:
-                 if concurrently revoked, store grant with revoked=True and mark SQLite run revoked;
-                 else store active _grants[run_id].
-               - Record SUCCEEDED receipt, settle pending instance_name, release adapter._lock,
-                 return Outcome.SUCCEEDED.
+           - On commit success:
+               - Acquire adapter._lock (strictly Controller._lock -> adapter._lock; ZERO DB I/O):
+                   revoked_concurrently = pending.run_id in _revoked_run_ids
+                   stored_grant = replace(grant, revoked=True) if revoked_concurrently else grant
+                   _grants[run_id] = stored_grant
+                   record SUCCEEDED receipt; settle pending instance_name
+                 RELEASE adapter._lock.
+               - OUTSIDE adapter._lock: if revoked_concurrently, best-effort mark SQLite run
+                 revoked (durable tombstone on disk already protects against crash before commit).
+               - Return Outcome.SUCCEEDED.
   5. Read settled receipt for request_id under adapter._lock and return (status, receipt.grant).
 
 revoke_lease(actor, run_id, reason):
-  1. Acquire ONLY adapter._lock (NEVER calls Controller; NEVER waits on Controller._lock):
+  1. Acquire ONLY adapter._lock (ZERO DB I/O, ZERO Controller calls):
      - Look up grant = _grants.get(run_id) and pending = _pending_by_run_id.get(run_id).
      - If both are None: raise WorkflowLeaseError("LEASE_NOT_FOUND", ...).
      - Authorize actor (OPERATOR any run; ORCHESTRATOR only if owner_role == "orchestrator" and
        owner_principal == actor.identifier on whichever record exists; else WorkflowAuthError).
      - Add run_id to _revoked_run_ids tombstone set.
      - If grant is not None: _grants[run_id] = replace(grant, revoked=True).
-     - Append WorkflowLeaseRevocation (grant.grant_generation if grant else 0) and return.
-     # Local fence is immediately live (<1s guaranteed even when Controller._lock is stalled).
+     - Append WorkflowLeaseRevocation (grant.grant_generation if grant else 0).
+     RELEASE adapter._lock.   # Local fence is live immediately (<1ms).
+  2. OUTSIDE adapter._lock:
+     - Atomically write durable tombstone <store_dir>/.revocations/<run_id>.json (0o600, fsync,
+       os.replace, dir fsync); if tombstone write fails, mark store degraded (.coord_degraded).
+     - Best-effort short-timeout SQLite workflow_lease_revocations / workflow_runs sync (returns
+       immediately if SQLite write lock is held by a stalled writer, leaving tombstone on disk).
 ```
 
 ---
 
 ## 4. Failure and recovery paths
 
-1. **Clock failure / invalid sample:** `Controller._now_pair()` rejects exceptions, `bool`,
-   negative ints, and ints `> _MAX_TICKS` with `Unavailable`; `_live()` returns
-   `Reason.UNAVAILABLE`; no approval or dispatch succeeds.
+1. **Clock failure, invalid sample & inter-read pause:** `Controller._now_sample()` rejects
+   exceptions, `bool`, `boot_after < boot_before`, negative ints, and ints `> _MAX_TICKS` with
+   `Unavailable`; `_live()` uses trailing `boot_after_ms` (read after `wall_ms`), so an inter-read
+   pause crossing the deadline always returns `Reason.EXPIRED` even with a backward wall-clock step.
 2. **Independent wall-clock skew & backward wall jump across propose, restart, and resume:**
    - Wall clock jumps past `expires_at_ms` while `CLOCK_BOOTTIME` is frozen -> `Reason.EXPIRED` /
      `LEASE_EXPIRED`.
    - `CLOCK_BOOTTIME` advances past `expires_at` / `boottime_expires_at_us` while wall clock is
      frozen -> `Reason.EXPIRED` / `LEASE_EXPIRED`.
    - Wall clock steps backward between propose and invoke, or between `build_resume_batch_card` and
-     `approve_resume_batch` -> clamped by pinned `covered_lease_boottime_expires_at_us` /
-     `pinned_entry_boottime_exp`, so boottime deadlines can never inflate.
+     `approve_resume_batch` -> clamped by leading-`boot_before_us` pinned deadlines, so boottime
+     deadlines can never inflate.
    - Wall clock steps backward across same-boot daemon restart -> revoked via persisted
      `lease_boottime_expires_at_us` across `boot_workflow_engine`, `sweep_expired_paused_runs`,
      `_paused_run_exclusion_reasons_in_tx`, `_find_expired_batch_runs_in_tx`,
@@ -586,15 +651,20 @@ revoke_lease(actor, run_id, reason):
 5. **Controller restart inside one daemon life:** A new `Controller` gets a fresh 32-hex
    `incarnation`. Request IDs embed `incarnation`, so all IDs are disjoint and any `decide`/`invoke`
    naming a pre-restart `request_id` raises `Denied`.
-6. **`UNCERTAIN` dispatch & SQLite recovery:** If `dispatch` raises or returns `Outcome.UNKNOWN`,
-   `Controller` holds only that request's `(Operation.APPLY, target, scope)` fence and the adapter
-   keeps `_pending_by_instance[instance_name]` fenced; `reconcile(attempt, payload)` checks
-   `workflow_runs` by `lease_request_id` (and `status` / `_revoked_run_ids`) or
-   `workflow_resume_batch_cards` requiring `consumed_at_us IS NOT NULL` (never treating an
-   unconsumed minted card row as `SUCCEEDED` and never resurrecting a revoked/terminal run).
-7. **Stalled dispatch vs `<1s` revocation:** `revoke_lease` is strictly local-only under
-   `adapter._lock` (zero `Controller._lock` calls); pre-admit `_revoked_run_ids` check aborts
-   before SQLite writes, and post-commit re-check prevents resurrecting a concurrently revoked run.
+6. **`UNCERTAIN` dispatch & request-bound SQLite recovery:** If `dispatch` raises or returns
+   `Outcome.UNKNOWN`, `Controller` holds only that request's `(Operation.APPLY, target, scope)`
+   fence and the adapter keeps pending `instance_name` / `card_id` fences held; `reconcile(attempt,
+   payload)` checks `workflow_runs` by `lease_request_id = attempt.request_id` (plus `status` /
+   `_revoked_run_ids` / durable tombstones) or `workflow_resume_batch_cards` requiring BOTH
+   `consumed_at_us IS NOT NULL` AND `consuming_request_id == attempt.request_id` (returning
+   `DEFINITE_FAILURE` if unconsumed or consumed by a different request, and never resurrecting a
+   revoked/terminal run).
+7. **Crash-safe revocation & stalled dispatch/writer:** `revoke_lease` performs zero DB or
+   controller I/O under `adapter._lock` (cannot be delayed by a stalled `dispatch()` holding
+   `Controller._lock` or a stalled SQLite writer); durable tombstones under
+   `<store_dir>/.revocations/` survive crashes before SQLite sync; unreadable or corrupt
+   revocation tombstones fail closed at boot (marking `.coord_degraded` and halting auto-resume
+   and resume cards).
 8. **Fence-read discipline (V12):** `Payload.incarnation`, `Payload.expires_at`,
    `Pin.alias_generation`, and `Pin.revision` are read only in `_live()`, `Payload.digest()`, and
    whole-record equality across `oc_controller.py` and `oc_workflow/controller_adapter.py`;
@@ -605,10 +675,13 @@ revoke_lease(actor, run_id, reason):
 
 ## 5. Verification plan
 
-1. **Dual-clock skew, suspend, no-inflation & restart matrix (`tests/test_oc_workflow_controller_adapter.py`):**
+1. **Dual-clock skew, inter-read pause, suspend, no-inflation & restart matrix (`tests/test_oc_workflow_controller_adapter.py`):**
    - Tests all 5 DP-47 clock cases on `oc_controller.Controller`, `oc_workflow.ports.SystemClock` /
      `TrustedClock`, `ControllerWorkflowLeasePort`, and all 4 live `verify_active_lease` callers
      (`engine.py`, `probe.py`, `restart.py`).
+   - **Inter-read pause test:** injects a pause between `wall` and trailing `boot_after` crossing
+     the deadline with backward wall-clock skew; asserts both `Controller._live()` and
+     `ControllerWorkflowLeasePort.verify_active_lease()` expire strictly via `boot_after`.
    - Tests backward wall-clock jump between `propose_run_lease` and `invoke` AND between
      `build_resume_batch_card` and `approve_resume_batch` (verifying boottime deadlines never
      inflate past pinned TTL).
@@ -638,27 +711,38 @@ revoke_lease(actor, run_id, reason):
      `format_version`, `View.body` nested mutation attempts, and invalid controller principal IDs
      (`.` or `>64` chars) or unauthorized actor/channel translations.
    - Asserts v1 `Payload` (`asdict(view.payload)`) and `tests/test_controller_core.py` pass
-     100% unchanged, and v1 `propose()` + `_revocation_ticks()` work with `default_boottime_wall_clock()`.
-4. **End-to-end Flow A, Option A resume, SQLite recovery & stalled-dispatch revocation tests:**
+     100% unchanged, and v1 `propose()` + `_revocation_ticks()` work with bracketed/paired clocks.
+4. **End-to-end Flow A, Option A resume, request-bound SQLite recovery, crash-safe & stalled-writer revocation tests:**
    - Propose -> zero `workflow_runs` row -> concurrent barrier same-`instance_name` ->
      `START_ALREADY_PENDING` (zero ABBA deadlock) -> reject/expire settles `instance_name` ->
      approve + invoke commits `workflow_runs` + mints dual-clock grant atomically -> `UNCERTAIN`
      dispatch fences only that `run_id`/`card_id` and blocks duplicate `instance_name` ->
      `_reconcile` settles from SQLite (committed-present, definitely-absent, unconsumed minted
-     `workflow_resume_batch_cards` row with `consumed_at_us IS NULL` -> `DEFINITE_FAILURE`, and
-     revoked/terminal run never resurrected as active grant).
-   - **Stalled-dispatch & pre-admit revocation tests:**
+     `workflow_resume_batch_cards` row with `consumed_at_us IS NULL` -> `DEFINITE_FAILURE`,
+     consumed card with a *different* `consuming_request_id` -> `DEFINITE_FAILURE`, matching
+     `consuming_request_id` -> `SUCCEEDED`, and revoked/terminal run never resurrected as active
+     grant); competing `propose_resume_batch` for the same `card_id` refused.
+   - **Stalled-dispatch, stalled-SQLite-writer & crash-point revocation tests:**
      - Barrier stalls `dispatch()` while holding `Controller._lock`; another thread calls
-       `revoke_lease()` and returns immediately (`<100ms`, zero `Controller._lock` contention),
-       `verify_active_lease` fails closed immediately, and releasing the barrier never resurrects
-       an active grant or un-revoked SQLite run.
+       `revoke_lease()` and returns immediately (`<100ms`), `verify_active_lease` fails closed
+       immediately, and releasing the barrier never resurrects an active grant or un-revoked SQLite
+       run.
+     - Stalled SQLite writer holds `BEGIN IMMEDIATE` on another connection while `revoke_lease()`
+       runs for run A and run B; both return locally in `<100ms` (zero DB I/O under `adapter._lock`),
+       write durable tombstones under `<store_dir>/.revocations/`, and fail `verify_active_lease`
+       immediately.
+     - Crash point 1 (crash after durable tombstone write, before SQLite revocation update): fresh
+       `WorkflowRestartController` boot revokes the `workflow_runs` row permanently (including
+       `observe_only` runs) and never auto-resumes or offers a resume card.
+     - Crash point 2 (corrupt/unreadable `.revocations/` tombstone): fresh boot fails closed,
+       marking store degraded and refusing auto-resume and resume cards.
      - Revoking a pending proposal before `dispatch()` enters `admit_fn` returns
        `Outcome.DEFINITE_FAILURE` with zero `workflow_runs` rows inserted.
-   - Option A restart `WorkflowResumeBatchCard` (including `target_scope` and
-     `allowed_orchestrator_signals`) -> controller `workflow_resume_batch` proposal -> approve +
-     invoke resumes exact eligible set with persisted dual-clock deadlines; second approve fails
-     `Conflict`; `> 16` eligible entries refused; held-apart drift fails `CARD_SUPERSEDED`;
-     controller restart yields disjoint request IDs and `Denied` on old IDs.
+   - Option A restart `WorkflowResumeBatchCard` (including frozen `EffectiveTargetScope`
+     `target_scope` and `allowed_orchestrator_signals`) -> controller `workflow_resume_batch`
+     proposal -> approve + invoke resumes exact eligible set with persisted dual-clock deadlines;
+     second approve fails `Conflict`; `> 16` eligible entries refused; held-apart drift fails
+     `CARD_SUPERSEDED`; controller restart yields disjoint request IDs and `Denied` on old IDs.
 5. **Regression gates:**
    - `tests/test_controller_core.py` (unchanged), `tests/test_oc_workflow_*.py` (tmpfs + real Btrfs),
      `tests/test_ci*.py`, `tools/ci/run.py` registration, and real-Podman `tests/security.sh`.
