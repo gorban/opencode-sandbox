@@ -330,6 +330,27 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     runs `parse_tree` over the repository's own tree, so a PR that would break the consumer
     fails its own tests. A dry run of the real checkout passed for `main` at `370d940`
     (718 files) and for PR #211.
+  - Second attempt, 2026-12-01 (#213 merged as `d60b800`): `validate` measured `main`, and
+    the scanner ran in the rootless sandbox and published analysis `1645c21a…` (task
+    `AaIwLy5g…`). Sonar imported coverage for the first time: 862 lines to cover with 17
+    uncovered, and 230 conditions with 16 uncovered, equal to the trusted measurement. Then
+    `confirm` refused the task: for the main branch SonarQube Cloud leaves the task's `branch`
+    empty, and `task_snapshot` required `'main'`. So no baseline receipt was kept, PR runs had
+    nothing to compare against, and the owner rolled back after about 13 minutes. PRs pushed in
+    that window (#185, #212, #215, #216) were left without a Sonar check until a new push.
+  - The fix (`sonar-ci-main-task`) accepts an empty `branch` on a `main` task, still with no
+    `pullRequest`. The exact task ID and its analysis ID remain the binding. A replay of the
+    whole `main` `confirm` against the published analysis, with Sonar's token-free reads,
+    passed with this change: task, analysis identity, gate (`ERROR`) and imported counters.
+  - Observed during that replay: `api/ce/component` ignores `branch` and `pullRequest` and
+    returns the project's latest task and the whole queue. So `task_snapshot` fails closed if
+    any other analysis is queued, or finishes first, while a run confirms. With automatic
+    analysis off, only K1-A scans compete. Under heavy PR traffic, watch how often runs fail
+    this way and need a re-run.
+  - `main`'s gate is `ERROR` under both methods. Automatic analysis already counted 1 new
+    issue (a C const cast). The scanner adds 3 S3415 issues in spike scripts, and 97.2%
+    coverage on new code, because the new-code definition is "previous version" and no
+    version was ever set. PR gates use only the PR's own changes, so this does not block PRs.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
