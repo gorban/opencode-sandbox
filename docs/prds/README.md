@@ -55,14 +55,14 @@ reservation explicitly in this index.
     resolve path, and the Wave 1 restart path with its batched Tier A resume approval
     ([prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions)) — **PRD N workflows &
     supervision**. Module home decided 2026-11-28: root package `oc_workflow/` (registered in
-    `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). Wave 1A (`#116`),
+    `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). Wave 1A (`#118`),
     Wave 1B (`#126`), and Wave 1C (`#215`, `fec47160`) are merged on `main`. **Wave 1D (active
     under the 2026-11-28 maintainer exception):** implement `format_version = 2` covered bodies
     (`workflow_run_lease` and `workflow_resume_batch`) and DP-47 `CLOCK_BOOTTIME` dual-clock expiry
-    in `oc_controller.py`, add `CLOCK_BOOTTIME` parity to `TrustedClock` in `oc_workflow/ports.py`,
-    and ship the production `oc_workflow/` adapter wiring `WorkflowLeasePort` and
-    `WorkflowResumeBatchCard` to `oc_controller.Controller` (`oc-sandbox` and `oc-bridge.py`
-    remain untouched; Gate 1 design in
+    in `oc_controller.py`, upgrade `SystemClock` in `oc_workflow/ports.py` with `CLOCK_BOOTTIME`
+    parity (exporting `TrustedClock = SystemClock`), and ship the production `oc_workflow/` adapter
+    wiring `WorkflowLeasePort` and `WorkflowResumeBatchCard` to `oc_controller.Controller`
+    (`oc-sandbox` and `oc-bridge.py` remain untouched; Gate 1 design in
     [WAVE1D_GATE1_WALKTHROUGH.md](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md)).
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
@@ -184,7 +184,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), production port, and final review open |
 | [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
-| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#116`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
+| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#118`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
 
 The imported findings are evidence, not production implementation:
