@@ -77,6 +77,9 @@ components for an isolated Fedora guest.
 - `peer_guest_firewall.py` installs the exact policy in one exclusive
   transaction, checks the kernel's ordered policy and object handles, and
   removes the owned table only after verifying its current identity.
+- `peer_guest_nft.py` runs the fixed nft commands with a pinned binary and
+  namespace, bounded output and sealed installation input. A separate cleanup
+  deadline permits policy readback and removal after cancellation.
 - `peer_guest_session.py` composes the six roles, verifies the supervisor's
   current network namespace at each effect boundary, and requires closed
   role custody and confirmed firewall removal before returning a receipt.
