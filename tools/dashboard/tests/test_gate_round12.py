@@ -260,13 +260,13 @@ class AddedPathsAreRed(unittest.TestCase):
         self.assertEqual([(f[0], f[1]) for f in judge(base, head).findings], [('TC-MISE', 'tools/ci/sub/sonar_x.py')])
 
     def test_an_edit_of_an_existing_unwatched_file_stays_green(self):
-        base, head = build(base_changes={'tools/ci/sonar_state.py': 'a\n', 'tools/ci/core_coverage.py': 'c\n'},
-                           head_changes={'tools/ci/sonar_state.py': 'b\n', 'tools/ci/core_coverage.py': ('100755', b'c\n')})
+        base, head = build(base_changes={'tools/ci/lint_aux_c.py': 'a\n', 'tools/ci/lint_aux_b.py': 'c\n'},
+                           head_changes={'tools/ci/lint_aux_c.py': 'b\n', 'tools/ci/lint_aux_b.py': ('100755', b'c\n')})
         self.assertEqual(judge(base, head).findings, [])
 
     def test_the_removal_of_an_unwatched_file_stays_green(self):
-        base, head = build(base_changes={'tools/ci/sonar_state.py': 'a\n', 'tools/ci/x/y.py': 'b\n'},
-                           head_changes={'tools/ci/sonar_state.py': None, 'tools/ci/x/y.py': None})
+        base, head = build(base_changes={'tools/ci/lint_aux_c.py': 'a\n', 'tools/ci/x/y.py': 'b\n'},
+                           head_changes={'tools/ci/lint_aux_c.py': None, 'tools/ci/x/y.py': None})
         self.assertEqual(judge(base, head).findings, [])
 
     def test_paths_outside_the_directory_are_not_this_rule(self):

@@ -451,7 +451,7 @@ class GateJudgesEachNewFile(unittest.TestCase):
             self.assertNotIn('constants', found[path])
 
     def test_a_tools_ci_file_outside_the_set_is_still_no_finding(self):
-        for name in ('sonar_http.py', 'sonar_state.py', 'core_coverage.py', 'sonar_cloud.py'):
+        for name in ('lint_aux_a.py', 'lint_aux_c.py', 'lint_aux_b.py', 'lint_aux_d.py'):
             self.assertEqual(judged(extra_base={'tools/ci/' + name: 'a\n'}, extra_head={'tools/ci/' + name: 'b\n'}).findings, [])
 
     def test_widening_after_the_fact_is_still_one_edit_of_the_tuple(self):

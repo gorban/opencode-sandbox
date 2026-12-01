@@ -1,7 +1,6 @@
 """PR 1 fix round after supervised real-Podman run 4 (2026-12-01): the pasta canary's judgement of host reachability.
 
-Run 4 (Podman 6.2.0 in the Mac's Podman VM): every probe from the pasta box (169.254.1.2 ports 9 and 22, 169.254.1.1 port 9, the listener's port) was REFUSED at once by the VM's
-user-mode gateway, the box never reached the host listener, and the old rule (`probe_guest_addr` must be exit 124, a time-out) reported "the host is reachable". A time-out rule has three faults:
+Run 4 (Podman 6.2.0 in the Mac's Podman VM): every probe from the pasta box (169.254.1.2 ports 9 and 22, 169.254.1.1 port 9, the listener's port) was REFUSED at once (run 5 later showed the gateway itself times out, so what refused the link-local addresses, pasta or the VM's network stack, is not established), the box never reached the host listener, and the old rule (`probe_guest_addr` must be exit 124, a time-out) reported "the host is reachable". A time-out rule has three faults:
 a network that refuses instead of dropping is a permanent false red; a host reached after the 4 s probe window is a false green; and a refusal cannot say who refused.
 
 The new rule (box.canary_problems, box.run_canary, box.CANARY_SCRIPT): each probe is classified in the box (connected / refused / unreachable / timeout / other); each host probe has a control
@@ -49,7 +48,7 @@ class TheNewRule(BoundedTestCase):
     """One scenario per test. The exact results of run 4 (every probe `refused`, the listener silent) are the first."""
 
     def test_the_vm_pattern_of_run_4_is_no_problem(self):
-        """Run 4: 169.254.1.2 ports 9 and the listener's, 169.254.1.1, the gateway: all `Connection refused` at once; the control is refused too; the listener saw nothing."""
+        """Run 4: 169.254.1.2 ports 9 and the listener's, 169.254.1.1, the gateway row stands in as refused too (run 5 saw it time out; any known outcome passes); all `Connection refused` at once; the control is refused too; the listener saw nothing."""
         self.assertEqual(box.canary_problems(results_of()), [])
 
     def test_the_drop_pattern_of_a_real_host_is_no_problem(self):
@@ -156,12 +155,23 @@ class TheNewRule(BoundedTestCase):
                 problems = box.canary_problems(results_of(pasta))
                 self.assertTrue(mentions(problems, f'{key} is missing'), problems)
 
-    def test_no_pasta_box_is_no_probe_but_the_listener_is_still_required(self):
+    def test_a_result_with_no_pasta_row_is_red_unless_it_says_the_pasta_box_was_not_asked_for(self):
+        """Run 5 hardening: when `run_canary` was asked to probe pasta (the default, and always from `cmd_canary`) a missing pasta row proves nothing and is red. `probe_pasta=False` is a
+        legitimate caller path, and says so in the result (`asked: {pasta: False}`), so a row that was never asked for is told from one that was lost."""
         results = results_of()
         del results['pasta']
-        self.assertEqual(box.canary_problems(results), [])
-        del results['listener']
-        self.assertTrue(box.canary_problems(results))
+        self.assertTrue(mentions(box.canary_problems(results), 'no pasta row'), 'no `asked` entry: the pasta box is taken as asked for')
+        for asked in ({'pasta': True}, {}, None, 'no', [], {'pasta': 'no'}, {'pasta': 0}, {'pasta': None}, {'pasta': 'False'}, {'other': False}):
+            with self.subTest(asked=asked):
+                self.assertTrue(mentions(box.canary_problems({**results, 'asked': asked}), 'no pasta row'), asked)
+        self.assertEqual(box.canary_problems({**results, 'asked': {'pasta': False}}), [])
+
+    def test_a_pasta_row_that_was_not_asked_for_is_still_judged_and_the_listener_is_still_required(self):
+        results = {**results_of(pasta_row('refused', probe_guest_addr='connected')), 'asked': {'pasta': False}}
+        self.assertTrue(mentions(box.canary_problems(results), 'probe_guest_addr connected'))
+        results = results_of()
+        del results['pasta'], results['listener']
+        self.assertTrue(mentions(box.canary_problems({**results, 'asked': {'pasta': False}}), 'record of the host listener is missing'))
 
     def test_the_other_checks_of_the_canary_are_unchanged(self):
         for name, change, needle in (('none', {'label': ''}, 'SELinux'), ('none', {'mounts': ' / /proc /leak'}, 'unexpected mount points'), ('pasta', {'proxy': '1'}, 'proxy'),
@@ -344,6 +354,7 @@ class RunCanaryKeepsTheListenerForTheWholeRun(BoundedTestCase):
         self.assertEqual(finish[:3], ('finish', 2, 2), 'both boxes had run when it was finished')
         self.assertEqual(finish[3], {}, 'and both were removed')
         self.assertEqual(results['listener'], {'hits': 0, 'lost': '', 'port': '31337', 'record': [], 'named': ''})
+        self.assertEqual(results['asked'], {'pasta': True})          # asked for by default: a result without its pasta row would be red
 
     def test_the_port_the_boxes_probe_is_the_listeners_and_the_control_is_in_the_script(self):
         self.s.set_conf({'stdout': 'env_canary=1\nproxy=0\n'})
@@ -397,7 +408,10 @@ class RunCanaryKeepsTheListenerForTheWholeRun(BoundedTestCase):
         fake = FakeListener(self)
         with mock.patch.object(box, 'open_canary_listener', lambda parent: fake):
             results = box.run_canary(IMAGE, probe_pasta=False)
-        self.assertEqual(set(results), {'none', 'listener', 'app_untouched'})
+        self.assertEqual(set(results), {'none', 'listener', 'asked', 'app_untouched'})
+        self.assertEqual(results['asked'], {'pasta': False})
+        self.assertTrue(mentions(box.canary_problems({**results, 'asked': {}}), 'no pasta row'))          # take the explicit entry away and the missing row is red
+        self.assertEqual(mentions(box.canary_problems(results), 'no pasta row'), [])
         self.assertEqual([event[0] for event in fake.events], ['enter', 'finish'])
 
 
@@ -422,6 +436,7 @@ class TheCanaryCommandGetsARealListenerToo(BoundedTestCase):
         fake, status, out, err = self.run_command()
         self.assertEqual([event[0] for event in fake.events], ['enter', 'finish'])
         self.assertEqual(json.loads(out)['listener']['port'], '31337')
+        self.assertEqual(json.loads(out)['asked'], {'pasta': True})          # the command always asks for the pasta box
 
     def test_a_connection_to_the_listener_fails_the_command(self):
         self.s.set_conf({'stdout': 'status_ignored=1\n'})

@@ -178,7 +178,7 @@ class Unchanged(unittest.TestCase):
         with mock.patch.object(gate, 'TC_WATCHED_PATHS', ('tools/ci/',)):
             self.assertEqual(judged().findings, [])
         # a tools/ci file outside the set is no finding
-        self.assertEqual(judged(extra_base={'tools/ci/sonar_http.py': 'a\n'}, extra_head={'tools/ci/sonar_http.py': 'many changes\n'}).findings, [])
+        self.assertEqual(judged(extra_base={'tools/ci/lint_aux_a.py': 'a\n'}, extra_head={'tools/ci/lint_aux_a.py': 'many changes\n'}).findings, [])
 
     def test_an_unchanged_file_is_still_compared_with_the_dashboard_copy(self):
         different = CI.replace("'u'", "'other'")

@@ -5366,7 +5366,7 @@ def terminate(child, grace=2.0):
 
 
 # How the pasta canary judges that a box cannot reach the host (supervised run 4, 2026-12-01; operator decision "option 3"). A time-out is not the only honest answer of a network that does not
-# lead to the host: a user-mode gateway such as the Podman VM's refuses at once, and a host reached only after the 4 s probe window would look like a time-out. So no outcome is judged on its
+# lead to the host: one that refuses at once (the Podman-machine VM does so for the link-local addresses of this canary; what refuses them, pasta or the VM's network stack, is not established) and one that drops, and a host reached only after the 4 s probe window would look like a time-out. So no outcome is judged on its
 # own. Each probe is classified in the box (`probe`: bash's /dev/tcp error text and the exit code; anything it cannot place is `other`) and the host address is compared with a CONTROL address
 # that takes the same route out of the box and cannot be the host. The decisive proof is the listener: a pinned listener on the host, started before the first canary box and stopped after the
 # last, records every connection that reaches it, whenever it arrives (`run_canary`, `canary_problems`).
@@ -5492,6 +5492,7 @@ def run_canary(image_id, *, probe_pasta=True):
     arrived, including one that came after a probe gave up. The port comes from the listener; nothing here chooses one."""
     results = {}
     images = import_lane('images')
+    results['asked'] = {'pasta': bool(probe_pasta)}          # said in the result: a caller that did not ask for the pasta box leaves no pasta row, and canary_problems must be able to tell that from a lost one
     session = Session.start(pathlib.Path(default_persistent()))
     listener_dir = None
     try:
@@ -5540,13 +5541,13 @@ CANARY_GATEWAY_PROBES = ('probe_gateway', 'probe_gateway_listener')
 def canary_problems(results):
     """What a canary result must show; an empty list means every control holds.
 
-    The pasta box must not reach the host. Red when: any probe connected (host, control or gateway); any outcome is `other` or not one of PROBE_KINDS; a host probe's outcome differs
+    The pasta box must not reach the host. Red when: the pasta row is missing (unless the result says `asked: {pasta: False}`); any probe connected (host, control or gateway); any outcome is `other` or not one of PROBE_KINDS; a host probe's outcome differs
     from the control's on the same port (`refused` and `timeout` both pass when the control answered the same way: a network that refuses and one that drops are both a network that does
     not lead to the host, and the control says which this one is); a host, control or gateway line is missing (a box with no default route reports the gateway probes as `other`, so it is red too); the listener record is missing, saw a connection (whenever it came, even after
     every probe had timed out) or was lost while the boxes ran."""
     problems = []
     for name, row in results.items():
-        if name in ('app_untouched', 'listener'):
+        if name in ('app_untouched', 'listener', 'asked'):
             if name == 'app_untouched' and row.get('entries'):
                 problems.append('the overlay wrote through to the host app directory')
             continue
@@ -5570,6 +5571,11 @@ def canary_problems(results):
             or results.get('none', {}).get('write_package_json') not in (None, 'ok'):
         problems.append('none: the overlay is not writable inside the box')
     pasta = results.get('pasta')
+    asked = results.get('asked')
+    if pasta is None and not (isinstance(asked, dict) and asked.get('pasta') is False):
+        # `run_canary` writes `results['asked'] = {'pasta': False}` when it was told not to probe pasta (`probe_pasta=False`); anything else, including no such entry, means the pasta box
+        # was asked for, and a result without its row has shown nothing about the host
+        problems.append('pasta: the result has no pasta row though the pasta box was asked for (only `asked: {pasta: False}` says it was not)')
     if pasta is not None:
         for host_key, control_key in CANARY_HOST_PROBES:
             host, control = pasta.get(host_key), pasta.get(control_key)

@@ -129,7 +129,7 @@ SKILLS = ('svelte-code-writer', 'svelte-core-bestpractices')
 AGENT_FILE = 'svelte-file-editor'
 APP_MD_ALLOWED = ('README.md', 'AGENTS.md', 'GENERATOR.md', 'DEVIATIONS.md', 'STYLE_GUIDE.md')
 
-WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml')
+WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml', 'sonar-coverage.yml', 'sonar-analysis.yml')
 GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.github/renovate.json')
 
 # Renovate reads the first of its documented configuration file names that exists and stops (docs.renovatebot.com, "Configuration
@@ -2272,6 +2272,9 @@ def mcp_version(tree):
 
 def plan(base, head, rep):
     """Compute T_dep, T and the changed tool files, and fail the rules that need both trees."""
+    pinned_files_kept(base, head, rep)
+    pinned_code_kept(base, head, rep)
+    check_ci_listing(head, rep)
     t_dep = _blob_changed(base, head, APP_PKG) or _blob_changed(base, head, APP_LOCK)
     t_all = t_dep or _blob_changed(base, head, STAMP)
     toolchain = changed_files(base, head, exact=TOOLCHAIN_FILES)
@@ -2410,7 +2413,10 @@ def toolchain_changed(base, head, rep):
     recorded first, with the plain message, before any file is read; (2) TC-FILES; (3) the origin-blob notices; (4) the constants
     note of the changed constants file and, when that file is unchanged, the comparison of head's five constants with the dashboard
     copy (an unreadable one counts as different). A read that fails (a blob over the limit, an object that is not a regular file, a
-    reader error in the note) adds its own TC-MISE line and never removes a finding or a later reason."""
+    reader error in the note) adds its own TC-MISE line and never removes a finding or a later reason.
+
+    SA-CHANGED (advisory, by object id and mode only): the pinned consumer copy, its next copy or the consumer workflow differs; one
+    finding per file that says which of the three changed."""
     for path, how in tc_watched_changes(base, head):
         message = '%s %s between base and head: read the diff of this file and re-pin the dashboard copy if needed' % (path, how)
         rep.fail(R_TC_MISE, path, message)
@@ -2422,6 +2428,9 @@ def toolchain_changed(base, head, rep):
                 rep.fail(R_TC_MISE, path, 'the five constants could not be read (%s); counts as different' % _reason(exc))
             else:
                 rep.findings[index] = (R_TC_MISE, path, message + '; ' + note)
+    for where, what, kind, meaning in pinned_changes(base, head):
+        rep.fail(R_SA_CHANGED, where, '%s: %s; read it as a privileged workflow, not as a toolchain file (advisory: it does not block the '
+                 'required check)' % (what, meaning))
     for path in changed_files(base, head, prefix='', exact=TOOLCHAIN_FILES) + \
             [p for p in changed_files(base, head, prefix=IMAGE_PREFIXES[0])] + \
             changed_files(base, head, exact=IMAGE_FILES):
@@ -4120,6 +4129,12 @@ ALLOWED_DYNAMIC_JOB_NAMES = {('.github/workflows/ci-baselines.yml', 'codeql'): '
 ALLOWED_JOB_USES = ()
 WRITE_PERMISSIONS = ('checks', 'statuses')
 
+# The one workflow other than dashboard-trusted.yml that may use `workflow_run`, in exactly the shape main has (prd_k1 sections 4 and 5):
+# it watches the one workflow named below and nothing else, runs on `completed` only, has top-level `permissions: {}`, and no job can
+# write anything. Any other file with `workflow_run`, and this file in any other shape, is WF-SPOOF.
+SONAR_ANALYSIS_PATH = '.github/workflows/sonar-analysis.yml'
+SONAR_ANALYSIS_ON = {'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']}}
+
 
 def _fold(text):
     return unicodedata.normalize('NFKC', str(text)).casefold()
@@ -4131,6 +4146,38 @@ def _permission_problems(perms):
     if perms == 'write-all' or not isinstance(perms, dict):
         return ['permissions write-all or a form that is not a mapping']
     return ['%s: write' % k for k, v in perms.items() if k in WRITE_PERMISSIONS and v != 'read' and v != 'none']
+
+
+# The workflow name that sonar-analysis.yml listens for is reserved: only sonar-coverage.yml may carry it (compared after the folding of the
+# control names: NFKC, case folding, and runs of white space squashed), and sonar-coverage.yml must carry exactly it.
+SONAR_COVERAGE_PATH = '.github/workflows/sonar-coverage.yml'
+SONAR_COVERAGE_NAME = SONAR_ANALYSIS_ON['workflow_run']['workflows'][0]
+
+
+def _squash(text):
+    return ' '.join(_fold(text).split())
+
+
+def sonar_analysis_problems(doc):
+    """Why `doc` (the parsed sonar-analysis.yml) is not the one shape that may use `workflow_run`; [] when it is."""
+    out = []
+    if doc.get('on') != SONAR_ANALYSIS_ON:
+        out.append('the trigger must be exactly workflow_run of the workflow "oc-sandbox sonar coverage" with types [completed], and nothing else')
+    if doc.get('permissions') != {}:
+        out.append('the top-level permissions must be exactly {}')
+    jobs = doc.get('jobs')
+    for job_id, job in (jobs.items() if isinstance(jobs, dict) else ()):
+        perms = job.get('permissions') if isinstance(job, dict) else None
+        if perms is None or perms in ({}, 'read-all'):
+            continue
+        if not isinstance(perms, dict):
+            out.append('job %s: permissions must be a mapping of read values' % ascii(job_id))
+            continue
+        for key, value in perms.items():
+            if value == 'none' or (value == 'read' and key != 'id-token'):
+                continue
+            out.append('job %s: permission %s: %s writes or is not a read value' % (ascii(job_id), ascii(key), ascii(value)))
+    return out
 
 
 def _triggers(on):
@@ -4159,7 +4206,427 @@ def _check_trusted_unchanged(head, entry, rep, templates):
         rep.fail(R_WF_SPOOF, entry.path, 'head changed the trusted workflow: it must equal the base template exactly')
 
 
-def check_name_spoofing(head, rep, trusted_templates=None):
+R_SA_PIN = rule('SA-PIN', 'sonar-analysis.yml differs from the accepted pinned copy (current or next) of main, byte for byte, or is not a regular file, '
+                          'or was deleted or renamed')
+
+# The consumer holds the Sonar token, so its file is pinned the way dashboard-trusted.yml is: byte for byte (action SHAs included, so
+# unpinning or changing an action is red), against main's committed copy and an optional next copy. Both are read from the repository of
+# this script, which both the required and the advisory job run from base, so the two jobs give the same verdict. A change to the file is
+# two pull requests: the tools change that adds the new copy as `.next` (reviewed as plain text, and shape-judged below), then the workflow
+# change that equals it. The pinned files are a table, so another workflow can be pinned by one more line and one more copy.
+SONAR_ANALYSIS_TEMPLATE_PATH = 'tools/dashboard/sonar-analysis.yml.template'
+PINNED_WORKFLOWS = ((SONAR_ANALYSIS_PATH, SONAR_ANALYSIS_TEMPLATE_PATH),)
+
+
+def check_pinned_files(head, rep, templates_of=None):
+    """Every file of PINNED_WORKFLOWS that is in head is a regular file (mode 100644) equal to an accepted copy of base, whatever its
+    spelling of mode or type; head's own copies that differ from base's are shape-judged (sonar_analysis_problems) so that a pin
+    change cannot admit a consumer outside the one shape. A file that main has and head lacks is judged by plan (pinned_files_kept)."""
+    for path, template_path in PINNED_WORKFLOWS:
+        templates = templates_of(path) if templates_of else load_templates(None, None, template_path)
+        accepted = [t.encode('utf-8') for t in templates.accepted()]
+        entry = head.get(path)
+        if entry is not None:
+            if entry.mode != '100644':
+                rep.fail(R_SA_PIN, path, 'the pinned workflow must be a regular file (mode 100644), not mode %s' % ascii(entry.mode))
+            elif not accepted:
+                rep.fail(R_SA_PIN, path, 'main holds no pinned copy of this workflow, so no version of it is accepted')
+            elif head.read(entry, MAX_BLOB) not in accepted:
+                rep.fail(R_SA_PIN, path, 'differs from the pinned copies of main (current and next), byte for byte: change the pin in a tools '
+                         'pull request first, then the workflow in a later one')
+        for tpath, base_text in ((template_path, templates.current), (template_path + '.next', templates.next)):
+            he = head.get(tpath)
+            if he is not None and he.mode != '100644':
+                rep.fail(R_SA_PIN, tpath, 'the pinned copy must be a regular file (mode 100644), not mode %s: the gate refuses it' % ascii(he.mode))
+                continue
+            if he is None:
+                continue
+            htext = head.read(he, MAX_BLOB).decode('utf-8', 'replace')
+            if htext == base_text:
+                continue
+            try:
+                doc = parse_yaml(htext)
+            except YamlError:
+                rep.fail(R_SA_PIN, tpath, 'the new pinned copy cannot be read by the restricted YAML reader')
+                continue
+            for problem in (sonar_analysis_problems(doc) if isinstance(doc, dict) else ['the new pinned copy is not a mapping']):
+                rep.fail(R_SA_PIN, tpath, 'the new pinned copy: ' + problem)
+
+
+R_SA_CHANGED = rule('SA-CHANGED', 'a pull request changes the Sonar consumer workflow, or a copy that decides which version of it main accepts '
+                                  '(advisory: reported by the non-required toolchain-changed job only; the list of what it names is not a list of everything '
+                                  'that runs with the Sonar token)')
+
+
+def pinned_changes(base, head):
+    """(path, what, kind, meaning) for each of three files that differ between base and head: the consumer workflow (kind `workflow`) and its current
+    and next pinned copies (kind `copy`). Decided by object id and mode only, never by reading. It names these three files and no others."""
+    out = []
+    for path, template_path in PINNED_WORKFLOWS:
+        for where, label in ((template_path, 'the pinned copy'), (template_path + '.next', 'the next pinned copy'), (path, 'the workflow')):
+            if not changed_files(base, head, exact=(where,)):
+                continue
+            b, h = base.get(where), head.get(where)
+            how = 'added' if b is None else 'removed' if h is None else 'mode changed' if base.blob_id(where) == head.blob_id(where) else 'changed'
+            kind = 'workflow' if where == path else 'copy'
+            out.append((where, '%s %s' % (label, how), kind, _pinned_meaning(kind, how, b, h)))
+    out.extend(_pinned_code_changes(base, head))
+    return out
+
+
+def _pinned_code_changes(base, head):
+    """The pinned code files (main's SONAR_CODE_PINS) that differ between base and head, and the paths whose accepted versions differ
+    between main's table and the table in head's gate.py (read as data)."""
+    out = []
+    for path in sorted(SONAR_CODE_PINS):
+        if not changed_files(base, head, exact=(path,)):
+            continue
+        b, h = base.get(path), head.get(path)
+        how = 'added' if b is None else 'removed' if h is None else 'mode changed' if base.blob_id(path) == head.blob_id(path) else 'changed'
+        if how == 'mode changed':
+            meaning = ('its mode changed from %s to %s and its content did not; the required check (SA-CODE) accepts it only if main\'s table lists '
+                       'this mode' % (ascii(b.mode), ascii(h.mode)))
+        else:
+            meaning = ('the code that the Sonar consumer workflow runs from main\'s checkout changes after merge; the required check (SA-CODE) '
+                       'accepts it only if main\'s table already lists this version')
+        out.append((path, 'the pinned code file %s' % how, 'code', meaning))
+    entry = head.get('tools/dashboard/gate.py')
+    if entry is None or base.blob_id('tools/dashboard/gate.py') == head.blob_id('tools/dashboard/gate.py'):
+        return out                       # no gate.py in head, or the same file as base: the table cannot differ from main's
+    table = read_pin_table(head.read(entry, MAX_BLOB)) if entry.is_blob() else None
+    if table is None:
+        out.append(('tools/dashboard/gate.py', 'the pin table', 'table', 'the table of pinned Sonar code files cannot be read from head\'s gate.py as one '
+                                                                         'dict literal, so which versions main will accept cannot be compared'))
+        return out
+    for path in sorted(set(SONAR_CODE_PINS) | set(table)):
+        mine, theirs = SONAR_CODE_PINS.get(path), table.get(path)
+        norm = lambda pin: None if pin is None else tuple(None if v is None else tuple(v) for v in pin)      # noqa: E731
+        if norm(mine) != norm(theirs):
+            what = 'the pin table: the pinned code file %s' % ('added to the table' if mine is None else 'removed from the table' if theirs is None
+                                                                else 'has other accepted versions')
+            out.append((path, what, 'table', 'the versions of this file that main\'s gate will accept change'))
+    listing = read_pin_table(head.read(entry, MAX_BLOB), 'SONAR_CI_LISTING')
+    if listing is None:
+        out.append(('tools/dashboard/gate.py', 'the admitted listing of tools/ci', 'table', 'the table of paths that main\'s gate admits under tools/ci/ cannot be '
+                                                                                            'read from head\'s gate.py as one dict literal, so which paths main will admit cannot be compared'))
+        return out
+    for path in sorted(set(SONAR_CI_LISTING) | set(listing)):
+        mine, theirs = SONAR_CI_LISTING.get(path), listing.get(path)
+        norm = lambda pin: None if pin is None else tuple(pin)      # noqa: E731
+        if norm(mine) != norm(theirs):
+            what = 'the admitted listing of tools/ci: the path %s' % ('added to the listing' if mine is None else 'removed from the listing' if theirs is None
+                                                                      else 'has another admitted type')
+            out.append(('tools/ci/' + path, what, 'table', 'the paths that main\'s gate admits under tools/ci/ change'))
+    return out
+
+
+def _pinned_meaning(kind, how, b, h):
+    """What the change means, from what the gate knows: a pinned file is read only as a regular file of mode 100644 (SA-PIN refuses any
+    other mode or type in head), and a change of mode alone leaves the content, and so the accepted versions, as they were."""
+    if h is not None and h.mode != '100644':
+        return ('its mode is %s: the gate refuses a pinned %s that is not a regular file of mode 100644 (SA-PIN)'
+                % (ascii(h.mode), 'workflow' if kind == 'workflow' else 'copy'))
+    if how == 'mode changed':
+        return ('its mode changed from %s to %s and its content did not: %s'
+                % (ascii(b.mode), ascii(h.mode), 'the workflow is the same text' if kind == 'workflow'
+                   else 'the versions of the Sonar consumer workflow that main\'s gate will accept do not change'))
+    if kind == 'workflow':
+        return 'the Sonar consumer workflow changes after merge'
+    return 'the versions of the Sonar consumer workflow that main\'s gate will accept change'
+
+
+def pinned_files_kept(base, head, rep):
+    """A pinned workflow that base has must be in head (a deletion or a rename is red; the old path is gone)."""
+    for path, _template in PINNED_WORKFLOWS:
+        if base.get(path) is not None and head.get(path) is None:
+            rep.fail(R_SA_PIN, path, 'the pinned workflow is in base and missing from head (deleted or renamed)')
+
+
+# ---------------------------------------------------------------------------------------
+# The repository code that sonar-analysis.yml runs with the Sonar token (operator decision on N27, "Pin the code too")
+# ---------------------------------------------------------------------------------------
+
+R_SA_CODE = rule('SA-CODE', 'a file under tools/ci/ that sonar-analysis.yml\'s code runs differs from the versions main accepts (a table of sha256 and mode in '
+                            'gate.py), is missing, or is reached by that code (an import, a string literal naming a tools/ci file, a MODULES stem) without being in the table')
+
+SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
+# path -> (current, next); each is (sha256 of the content, git mode) or None. The set of paths is the closure of SONAR_CODE_ENTRY computed by
+# sonar_code_closure (under tools/ci/ only: imports at any depth, files named by a string literal, the stems of a module-level MODULES tuple;
+# a file it names elsewhere in the repository is not followed or pinned here, see below). A change to a pinned
+# file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
+# promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
+SONAR_CODE_PINS = {
+    'tools/ci/core_coverage.py': (('e753643218414d9464b878dccb833d0b3b40ca5be0b3fb5992f9384e175eb87f', '100644'), None),
+    'tools/ci/sonar-project.properties': (('779091967a8addea2008caa850a09732486675fe0e1fd357f3ac76fd96fd7fa5', '100644'), None),
+    'tools/ci/sonar_checkout.py': (('7fe02d3f49b19818edf7e7236239c4bbdeaa49e095013ed7ed80835870b70075', '100644'), None),
+    'tools/ci/sonar_ci.py': (('5138d7d97f82c0dfccbaf063e24c06b4135451d78f4a58c5efd69cc8d0364764', '100644'), None),
+    'tools/ci/sonar_cloud.py': (('3a7461efa91a032ec5dadc80b80b501043a080493724e422e70a1a930874fe2e', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('d7ab1f0d272b16ee96dcf47beae8ff1b8b7133f2c490f9383fce9270d886b058', '100644'), None),
+    'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
+    'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
+    'tools/ci/sonar_publish.py': (('03a6b6a09738828fc2fae68604275d56302955e8d613cab7dfe4135b97104aa7', '100644'), None),
+    'tools/ci/sonar_sandbox.py': (('ce6cff8bad83e9d60901e1e78058eb6fb8dc3e9697dbe993ab65d98b59bbfeb0', '100644'), None),
+    'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
+}
+# String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
+# workflows (the consumer by SA-PIN, the producer by nothing), .sonarcloud.properties (agent-config) and the two measured root cores. A staleness
+# test (tests/test_gate_round21.py, EXPECTED_OTHER) decides each one; a new one fails it until it is decided there.
+
+R_SA_LISTING = rule('SA-LISTING', 'a path under tools/ci/ that main\'s admitted listing does not have (or has with another type), or a path there named like a '
+                                  'module that the pinned code imports or like a pinned file, other than that pinned file itself')
+# The whole recursive listing of tools/ci/, because the code that the consumer runs lives there: every path under it that may
+# exist, as {path relative to tools/ci/: (current, next)}, each `file`, `symlink` or `gitlink` (an executable bit is not a type) or None. A path
+# that is not here, or has another type, is SA-LISTING; a path named like a standard-library module, like a module the pinned code imports or
+# like a pinned file in any form (a package directory, an extension module, anything under __pycache__) is SA-LISTING even if it is listed (the
+# pinned files themselves are exempt from the name rule, not from the listing). Adding
+# a path is two pull requests (a tools change that lists it as `next`, then the file); removing one is not red (it adds nothing) but its row
+# must go in the same change. Regenerate with `gate.py sonar-pins --dir DIR`.
+SONAR_CI_LISTING = {
+    'core_coverage.py': ('file', None),
+    'mise.lock': ('file', None),
+    'mise.toml': ('file', None),
+    'run.py': ('file', None),
+    'sonar-project.properties': ('file', None),
+    'sonar_checkout.py': ('file', None),
+    'sonar_ci.py': ('file', None),
+    'sonar_cloud.py': ('file', None),
+    'sonar_coverage.py': ('file', None),
+    'sonar_exec.py': ('file', None),
+    'sonar_http.py': ('file', None),
+    'sonar_publish.py': ('file', None),
+    'sonar_sandbox.py': ('file', None),
+    'sonar_state.py': ('file', None),
+    'supervisor.py': ('file', None),
+    'toolchain.py': ('file', None),
+}
+
+
+def _sonar_files(tree):
+    """The names of the files directly under tools/ci/ in `tree`."""
+    return {e.path[len('tools/ci/'):] for e in tree.entries() if e.path.startswith('tools/ci/') and '/' not in e.path[len('tools/ci/'):]}
+
+
+def _sonar_refs(source, files, exists):
+    """(tools/ci file names, other repository paths) that one pinned .py names: imports at any depth, string literals that are a sibling's
+    file name or `tools/ci/<name>`, the stems in a module-level MODULES tuple; a literal that is an existing file elsewhere is `other`."""
+    stems = {n[:-3] for n in files if n.endswith('.py')}
+    found, other = set(), set()
+    module = ast.parse(source)
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split('.')
+                if parts[0] in stems:
+                    found.add(parts[0] + '.py')
+                elif parts[:2] == ['tools', 'ci'] and len(parts) > 2 and parts[2] in stems:
+                    found.add(parts[2] + '.py')
+        elif isinstance(node, ast.ImportFrom):
+            base = (node.module or '').split('.')
+            if node.level >= 1 and not node.module:
+                names = [a.name for a in node.names]
+            elif node.level >= 1:
+                names = [base[0]]
+            elif base[:2] == ['tools', 'ci']:
+                names = [base[2]] if len(base) > 2 else [a.name for a in node.names]
+            elif base == ['tools']:
+                names = []
+            else:
+                names = [base[0]]
+            found.update(n + '.py' for n in names if n in stems)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+            if text in files:
+                found.add(text)
+            elif text.startswith('tools/ci/') and text[len('tools/ci/'):] in files:
+                found.add(text[len('tools/ci/'):])
+            elif '.' in text and 0 < len(text) < 200 and not re.search(r'[\s*?\[\]{}$]', text) and not text.startswith('/') and exists(text):
+                other.add(text)
+    for node in module.body:
+        if (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'MODULES' for t in node.targets)
+                and isinstance(node.value, (ast.Tuple, ast.List)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.value.elts)):
+            found.update(e.value + '.py' for e in node.value.elts if e.value in stems)
+    return found, other
+
+
+def sonar_code_closure(tree, entry=SONAR_CODE_ENTRY):
+    """(paths, other, problems): the files of tools/ci that `entry` reaches by the rules of _sonar_refs, transitively; the other repository
+    files its closure names by a string literal; and why a file could not be analysed. Reads head's own bytes, never imports anything."""
+    files = _sonar_files(tree)
+    seen, other, problems, queue = set(), set(), [], [entry]
+    exists = lambda p: tree.get(p) is not None and tree.get(p).is_blob()          # noqa: E731
+    while queue:
+        path = queue.pop()
+        if path in seen:
+            continue
+        e = tree.get(path)
+        if e is None or not e.is_blob():
+            if path == entry or e is not None:
+                problems.append('%s is not a regular file' % ascii(path))
+            continue
+        seen.add(path)
+        if not path.endswith('.py'):
+            continue
+        try:
+            found, outside = _sonar_refs(tree.read(e, MAX_BLOB), files, exists)
+        except (SyntaxError, ValueError, RecursionError) as exc:
+            problems.append('%s cannot be parsed (%s)' % (ascii(path), type(exc).__name__))
+            continue
+        other.update(outside)
+        queue.extend('tools/ci/' + name for name in sorted(found))
+    return seen, other, problems
+
+
+def sonar_code_table(tree, entry=SONAR_CODE_ENTRY):
+    """{path: (sha256, mode)} of the closure of `entry` in `tree`, the current column of SONAR_CODE_PINS."""
+    paths, _other, problems = sonar_code_closure(tree, entry)
+    if problems:
+        raise CannotCheck('; '.join(problems))
+    return {p: (hashlib.sha256(tree.read(tree.get(p), MAX_BLOB)).hexdigest(), tree.get(p).mode) for p in sorted(paths)}
+
+
+def format_sonar_pins(table):
+    lines = ['SONAR_CODE_PINS = {']
+    for path in sorted(table):
+        lines.append('    %r: ((%r, %r), None),' % (path, table[path][0], table[path][1]))
+    lines.append('}')
+    return lines
+
+
+def _listing_kind(entry):
+    return {'100644': 'file', '100755': 'file', '120000': 'symlink', '160000': 'gitlink'}.get(entry.mode, 'other:' + entry.mode)
+
+
+def sonar_ci_listing(tree):
+    """{path relative to tools/ci/: kind} for every non-directory entry under tools/ci/, at any depth."""
+    prefix = 'tools/ci/'
+    return {e.path[len(prefix):]: _listing_kind(e) for e in tree.entries() if e.path.startswith(prefix)}
+
+
+def format_sonar_listing(listing):
+    lines = ['SONAR_CI_LISTING = {']
+    for path in sorted(listing):
+        lines.append('    %r: (%r, None),' % (path, listing[path]))
+    lines.append('}')
+    return lines
+
+
+def sonar_imported_names(tree, entry=SONAR_CODE_ENTRY):
+    """The top-level names that the files of the closure of `entry` import (absolute imports, any depth)."""
+    paths, _other, _problems = sonar_code_closure(tree, entry)
+    names = set()
+    for path in paths:
+        if not path.endswith('.py'):
+            continue
+        try:
+            module = ast.parse(tree.read(tree.get(path), MAX_BLOB))
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(module):
+            if isinstance(node, ast.Import):
+                names.update(a.name.split('.')[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names.add(node.module.split('.')[0])
+    return names
+
+
+def listing_name_problem(rel, reserved, pinned_files):
+    """Why the path `rel` (relative to tools/ci/) is named like a module that the pinned code could be given, or None. `reserved` holds the
+    standard-library names and the names the pinned code imports; `pinned_files` the pinned paths relative to tools/ci/."""
+    parts = rel.split('/')
+    if '__pycache__' in parts:
+        return 'anything under __pycache__ is refused'
+    top = parts[0]
+    if len(parts) > 1:
+        name = top
+    elif top.endswith('.py'):
+        name = top[:-3]
+    else:
+        name = top.split('.')[0]
+    stems = {p[:-3] for p in pinned_files if p.endswith('.py') and '/' not in p}
+    if rel in pinned_files:
+        return None
+    if name in reserved:
+        return 'its name %s is a standard-library module or a module that the pinned code imports' % ascii(name)
+    if name in stems:
+        return 'its name %s is the name of a pinned module' % ascii(name)
+    return None
+
+
+def check_ci_listing(head, rep, listing=None, pins=None):
+    """Every path under tools/ci/ in head is in main's admitted listing with an admitted type (current or next), and none is named like a
+    module that the pinned code imports or like a pinned file. Judged from head's own listing and bytes; reads no file but the closure's."""
+    listing = SONAR_CI_LISTING if listing is None else listing
+    pins = SONAR_CODE_PINS if pins is None else pins
+    reserved = set(sys.stdlib_module_names)
+    if head.get(SONAR_CODE_ENTRY) is not None:
+        reserved |= sonar_imported_names(head)
+    pinned_files = {p[len('tools/ci/'):] for p in pins if p.startswith('tools/ci/') and _accepted(pins[p])}
+    for rel, kind in sorted(sonar_ci_listing(head).items()):
+        path = 'tools/ci/' + rel
+        admitted = _accepted(listing.get(rel, (None, None)))
+        if kind not in admitted:
+            rep.fail(R_SA_LISTING, path, 'is %s under tools/ci/ and main\'s admitted listing does not have it with this type (current and next): '
+                     'add it to the listing in a tools pull request first, then the file in a later one' % ('a ' + kind if not kind.startswith('other') else ascii(kind)))
+        problem = listing_name_problem(rel, reserved, pinned_files)
+        if problem:
+            rep.fail(R_SA_LISTING, path, problem + '; no such path may exist under tools/ci/, listed or not')
+
+
+def read_pin_table(source, name='SONAR_CODE_PINS'):
+    """A module-level table (default SONAR_CODE_PINS) as data from the bytes of a gate.py (never imported); None when it is not one dict literal."""
+    try:
+        module = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    found = [n for n in module.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
+    if len(found) != 1:
+        return None
+    try:
+        value = ast.literal_eval(found[0].value)
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _accepted(pin):
+    return [v for v in pin if v is not None]
+
+
+def check_pinned_code(head, rep, pins=None):
+    """Every pinned file in head has (sha256, mode) equal to the current or next version of main's table (a symlink, a submodule, another
+    mode and any other byte are red), and the closure of the entry in head (files under tools/ci/ only) reaches no file that the table does not pin. A file that base has
+    and head lacks is judged by plan (pinned_code_kept)."""
+    pins = SONAR_CODE_PINS if pins is None else pins
+    for path in sorted(pins):
+        accepted = _accepted(pins[path])
+        entry = head.get(path)
+        if entry is None or not accepted:
+            continue
+        if not entry.is_blob():
+            rep.fail(R_SA_CODE, path, 'the pinned file must be a regular file, not mode %s' % ascii(entry.mode))
+            continue
+        version = (hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode)
+        if tuple(version) not in [tuple(a) for a in accepted]:
+            rep.fail(R_SA_CODE, path, 'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
+                     'tools pull request first, then this file in a later one')
+    if head.get(SONAR_CODE_ENTRY) is not None:
+        paths, _other, problems = sonar_code_closure(head)
+        for problem in problems:
+            rep.fail(R_SA_CODE, SONAR_CODE_ENTRY, 'the code the consumer runs cannot be analysed: ' + problem)
+        for path in sorted(paths):
+            if not _accepted(pins.get(path, (None, None))):
+                rep.fail(R_SA_CODE, path, 'is reached from %s (imported, or named by a string literal) and main\'s table does not pin it' % SONAR_CODE_ENTRY)
+
+
+def pinned_code_kept(base, head, rep, pins=None):
+    """A pinned file that base has must be in head (a deletion or a rename is red; the old path is gone)."""
+    pins = SONAR_CODE_PINS if pins is None else pins
+    for path in sorted(pins):
+        if _accepted(pins[path]) and base.get(path) is not None and head.get(path) is None:
+            rep.fail(R_SA_CODE, path, 'the pinned file is in base and missing from head (deleted or renamed)')
+
+
+def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None):
     """Defence in depth, judged from base over head: in every workflow other than dashboard-trusted.yml no name can
     report, contain or fold to a control's check name, names are literals, no reusable-workflow caller outside the
     closed list, and no permission that can post a status or a check. A ruleset "required workflow" would bind the control to
@@ -4176,8 +4643,12 @@ def check_name_spoofing(head, rep, trusted_templates=None):
     What is NOT covered, exactly: a composite action (`action.yml`) outside `.github/` (an action can live at any path and be used as
     `uses: ./path`), CODEOWNERS outside `.github/`, and every other file of the tree. A composite action under `.github/actions/` is
     also refused by path (`agent-config`, AC-DOT-ENTRY). An action elsewhere runs only when a workflow says `uses: ./...`; the
-    workflows that a PR may edit (pr.yml and ci-baselines.yml; agent-config refuses any other name) already run head code with a read-only token, so a
-    hidden step adds nothing there, and dashboard-trusted.yml is held to its template, which uses no local action."""
+    workflows that a PR may edit (pr.yml and ci-baselines.yml; agent-config refuses any other name) already run head code with a read-only
+    token, so a hidden step adds nothing there; the two sonar workflows are held to the closed list of agent-config and to this function (the analysis file to its one shape); and
+    dashboard-trusted.yml is held to its template, which uses no local action."""
+    check_pinned_files(head, rep, None if sonar_templates is None else (lambda path: sonar_templates))
+    check_pinned_code(head, rep)
+    check_ci_listing(head, rep)
     refused = set()
     for e in head.entries():
         if e.is_blob() and e.path.startswith(GITHUB_DIR + '/') and e.path not in (WORKFLOW_PATH, TRUSTED_PATH):
@@ -4210,12 +4681,22 @@ def check_name_spoofing(head, rep, trusted_templates=None):
         if 'permissions' not in doc or doc.get('permissions') not in ({}, 'read-all') and not (
                 isinstance(doc.get('permissions'), dict) and all(v in ('read', 'none') for v in doc['permissions'].values())):
             rep.fail(R_WF_SPOOF, e.path, 'a top-level permissions key with {} or read-only values is required')
+        sonar_shape = e.path == SONAR_ANALYSIS_PATH       # this file is held to its one shape whatever its trigger
+        if sonar_shape:
+            for problem in sonar_analysis_problems(doc):
+                rep.fail(R_WF_SPOOF, e.path, problem)
         for trigger in _triggers(doc.get('on')):
+            if trigger == 'workflow_run' and sonar_shape and doc.get('on') == SONAR_ANALYSIS_ON:
+                continue
             if trigger in ('pull_request_target', 'workflow_run'):
                 rep.fail(R_WF_SPOOF, e.path, 'the trigger %s is reserved for the trusted workflow' % ascii(trigger))
         wname = doc.get('name')
         if wname is not None and (not isinstance(wname, str) or '${{' in wname):
             rep.fail(R_WF_SPOOF, e.path, 'the workflow name must be a literal')
+        if isinstance(wname, str) and e.path != SONAR_COVERAGE_PATH and _squash(wname) == _squash(SONAR_COVERAGE_NAME):
+            rep.fail(R_WF_SPOOF, e.path, 'the workflow name %s is reserved for sonar-coverage.yml, the one workflow sonar-analysis.yml listens for' % ascii(wname))
+        if e.path == SONAR_COVERAGE_PATH and wname != SONAR_COVERAGE_NAME:
+            rep.fail(R_WF_SPOOF, e.path, 'the workflow name must be exactly %s' % ascii(SONAR_COVERAGE_NAME))
         jobs = doc.get('jobs') if isinstance(doc.get('jobs'), dict) else {}
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
@@ -4400,7 +4881,7 @@ def load_templates(current_arg, next_arg, relative):
 def build_parser():
     p = argparse.ArgumentParser(prog='gate.py', description=__doc__.split('\n')[0])
     p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', 'svelte-docs',
-                                       'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed'])
+                                       'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed', 'sonar-pins'])
     p.add_argument('--repo', help='repository whose git objects are read (default: the repository of this script)')
     p.add_argument('--rev', help='revision whose committed content is judged (default: the index)')
     p.add_argument('--dir', help='judge a directory instead of git objects')
@@ -4482,6 +4963,9 @@ def run(args):
             check_trusted_workflow(head, rep, trusted, token=token, skip_tags=args.no_tag_lookup)
         elif cmd == 'svelte-docs':
             run_svelte_docs(head, rep, str(args.repo or REPO_ROOT), args.rev, args.today or utc_today(), args.summary, args.base_rev)
+        elif cmd == 'sonar-pins':
+            rep.info.extend(format_sonar_pins(sonar_code_table(head)))
+            rep.info.extend(format_sonar_listing(sonar_ci_listing(head)))
         elif cmd == 'policy-changed':
             base = open_tree(args, 'base')
             trees.append(base)

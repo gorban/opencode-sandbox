@@ -679,7 +679,8 @@ class PinnedConfiguration(StepCase):
         self.s.set_conf({'stdout': 'env_canary=1\nproxy=0\n'})
         with mock.patch.object(box, 'open_canary_listener', lambda parent: FakeListener(self)):
             results = box.run_canary(IMAGE)
-        self.assertEqual(set(results), {'none', 'pasta', 'listener', 'app_untouched'})
+        self.assertEqual(set(results), {'none', 'pasta', 'listener', 'asked', 'app_untouched'})
+        self.assertEqual(results['asked'], {'pasta': True})
         creates = self.s.runs()
         self.assertEqual([r['parsed']['network'] for r in creates], [['--network=none'], [box.NETWORK_PASTA]])
         self.assertEqual(sorted(creates[0]['mounts']), ['/app'])

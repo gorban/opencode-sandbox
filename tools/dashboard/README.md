@@ -23,10 +23,27 @@ guard against an easy mistake, not a control.
 | `lock_review.py`, `review-policy.json` | Pre-install review of `package-lock.json` and its stamp. |
 | `gate.py` | The seven judges of a pull request (`agent-config`, `exact-pins`, `workflow-pin`, `register`, `svelte-docs`, `plan`, `lock-review`) plus `tree-inventory`, `workflow-template` and `plan --toolchain-changed`. |
 | `dashboard.yml.template`, `dashboard-trusted.yml.template` | The two workflows with the action SHA and version comment masked (`gate.py workflow-template --source FILE --out FILE`). `gate.py workflow-pin` holds each workflow to its template; a change to a workflow lands as a tools change to the template first. |
+| `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. |
 | `tests/` | `unittest` suites, one file per module. `tests/run.py` runs them all. |
 
 The workflows are `.github/workflows/dashboard.yml` (on `pull_request`; jobs `gate`, `toolchain-changed`,
 `policy-changed`, `checks`, `required`) and `.github/workflows/dashboard-trusted.yml` (on `pull_request_target`, option D).
+
+`.github/workflows/sonar-analysis.yml` is held byte for byte to the copy `tools/dashboard/sonar-analysis.yml.template`, or while a change is in flight to
+`tools/dashboard/sonar-analysis.yml.template.next`, that main's gate carries. Any other content, a mode other than 100644, a symlink, a deletion or a rename is red, and so is any
+change to an action pin in it. A change to the file is therefore two pull requests: a tools change that adds the new content as `.template.next`, then the workflow change that equals
+it. `workflow_run` is admitted for that file only. The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`,
+and that file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply to both files as to any other
+workflow.
+
+The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way: `tools/ci/sonar_ci.py` and every file under `tools/ci/` that it imports or names (today `sonar_checkout.py`,
+`sonar_cloud.py`, `sonar_coverage.py`, `sonar_exec.py`, `sonar_http.py`, `sonar_publish.py`, `sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and `sonar-project.properties` under
+`tools/ci/`) is held to the table of sha256 and mode in `tools/dashboard/gate.py`. Any other content, mode, a symlink, a deletion or a rename of a pinned file is red, and so is a file under `tools/ci/` that the code reaches and the table does not list. The gate follows and pins only files under `tools/ci/`. The five other files that the code names are held elsewhere: the two Sonar workflows (`sonar-analysis.yml` is pinned byte for byte to its template; `sonar-coverage.yml` is not pinned), `.sonarcloud.properties` (held by the agent-config rule) and the two root cores that the harness measures (files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`). A change to a pinned file is two pull requests: a tools change that adds the new version to the table, then the change to the file.
+The advisory `toolchain-changed` job also names a pinned code file that changes and a change to the table in `gate.py`.
+The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist under `tools/ci/`, at any depth, with its
+type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a path there whose name is a standard-library module, a module the pinned code imports
+or the name of a pinned file in any form, even if it is listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `gate.py sonar-pins --dir .` prints both
+tables, the hashes and the listing, for the tree.
 
 ## Running the tests
 
@@ -200,9 +217,8 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   removed, so it records every connection that reaches it, whenever it arrives, even after a probe has given up. In the pasta box each probe is classified as connected, refused,
   unreachable (no route), timed out, or other; the host address (169.254.1.2, ports 9 and the listener's) is probed beside a control address of the same link-local range that cannot be
   the host (169.254.77.77, which pasta and Podman give no meaning), and the gateway is probed too; a pasta box with no usable gateway reports its two gateway probes as `other`, with the reason: no default route, more than one default route, an on-link default route (one without the gateway flag), a malformed route field, or a gateway that is not a usable unicast address (0.x.x.x, loopback, multicast or above), which is red like any other unplaced outcome; only a single default route with the gateway flag and a usable address is probed; and a gateway line that is missing from the pasta box's output is red too: the gateway probes cannot be skipped. The result is red when any probe connected (host, control or gateway); an outcome is
-  `other` or unknown; a host probe's outcome differs from its control's on the same port; a host, control or gateway probe line is missing; the listener's record is missing, shows a connection, or says the
-  listener was lost while the boxes ran. A refusal and a time-out are both accepted when the control answered the same way (a network that refuses, such as the Podman VM's gateway, and
-  one that drops are both a network that does not lead to the host); the gateway is judged only for a connection, because on a real host it is the real router and a link-local control is
+  `other` or unknown; a host probe's outcome differs from its control's on the same port; a host, control or gateway probe line is missing; the result has no pasta row though the pasta box was asked for (it is always asked for by `box.py canary`; a caller that passes `probe_pasta=False` says so in the result, `asked: {pasta: False}`, and only then is a missing pasta row not red); the listener's record is missing, shows a connection, or says the
+  listener was lost while the boxes ran. A refusal and a time-out are both accepted when the control answered the same way (a network that refuses, as the Podman-machine VM does for these link-local addresses, and one that drops are both a network that does not lead to the host; what refuses them is not established, and the gateway itself timed out in run 5); the gateway is judged only for a connection, because on a real host it is the real router and a link-local control is
   not like for like. The control is not a security boundary of its own: the listener's record is. Residual: a probe set that all time out says nothing alone; only the listener's silence
   over the whole span proves no box reached the host.
 - **Accepted limit.** A non-persistent Node root (CI `--github-path`) is verified against the manifest built from the tree a moment before: there is no
@@ -273,7 +289,7 @@ that a reviewer reading the diff or the meta-test would see:
 - **Supervised run 4 happened on 2026-12-01**, on the same virtual machine (Fedora CoreOS 45, rootless Podman 6.2.0, pasta, SELinux enforcing, on its own system outside any container,
   3 CPUs and 5 GB). The store was identical before and after, with nothing left behind, and nothing that existed before it was removed or untagged. Every dashboard module passed except
   the pasta canary, whose time-out rule reported the host as reachable: the connections the canary tried were refused, the source of the refusals is not established, and a time-out rule
-  cannot tell a refusal by the network from one by the host. Run 5's listener record shows the box did not reach the host; the rebuilt rule is described in "Podman safety" ("The pasta
+  cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener; the rebuilt rule is described in "Podman safety" ("The pasta
   canary judges what the box saw against a control").
 - **Supervised run 5 happened on 2026-12-01**, on the same virtual machine. `test_box_podman` ran 20 tests, all OK with no skips, including the pasta canary and its positive control. The
   canary's verdict: each host probe was refused exactly as its control was, the gateway probes timed out, and the host listener recorded 0 hits over the boxes' whole life; the positive
@@ -453,8 +469,8 @@ EOF
   the head to one of the five files `tools/ci/toolchain.py`, `tools/ci/run.py`, `tools/ci/supervisor.py`,
   `tools/ci/mise.toml` and `tools/ci/mise.lock` (added, removed, a changed byte or a mode change; the line names the
   file, and for `toolchain.py` which of its five mise constants differ, and says to re-pin this directory's copy if
-  needed), any file added under `tools/ci/` (any name, any depth, any kind of entry; the line names the path), or one of
-  those five constants that differs from this directory's copy. An edit to another existing file under `tools/ci/` or
+  needed), any file added under `tools/ci/` (any name, any depth, any kind of entry; the line names the path), a change between the base and the head to
+  `tools/dashboard/sonar-analysis.yml.template`, to its `.template.next` or to `.github/workflows/sonar-analysis.yml` (the line says which of the three changed: for the workflow, that the Sonar consumer workflow changes after merge, and for either copy, that the versions of the Sonar consumer workflow that main's gate will accept change), or one of those five constants that differs from this directory's copy. An edit to another existing file under `tools/ci/` or
   the removal of one is not a reason. A red mark means the `checks` job
   ran with the head's toolchain and its judgments are advisory. Merges are often done on "required checks green",
   so look at this mark yourself.

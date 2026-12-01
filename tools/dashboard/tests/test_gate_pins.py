@@ -624,7 +624,7 @@ class ToolchainChanged(unittest.TestCase):
     def test_changed_toolchain_py_and_unrelated_files(self):
         base, head = self.trees(head_extra={'tools/dashboard/toolchain.py': self.CI + "# x\nORIGIN_BLOBS = {'tools/ci/toolchain.py': 'c', 'tools/ci/supervisor.py': 'd'}\n"})
         self.assertIn('TC-FILES', self.run_tc(base, head).ids())
-        base, head = self.trees(head_extra={'tools/dashboard/gate.py': 'x'})
+        base, head = self.trees(head_extra={'tools/dashboard/gate.py': (ROOT / 'tools/dashboard/gate.py').read_text()})
         self.assertEqual(self.run_tc(base, head).findings, [])
 
     @neg('TC-MISE')
@@ -644,8 +644,8 @@ class ToolchainChanged(unittest.TestCase):
 
     def test_other_tools_ci_changes_raise_nothing(self):
         """A change to a tools/ci file outside gate.TC_WATCHED_PATHS is no finding; one inside it is a red TC-MISE (round 11)."""
-        base, head = self.trees(base_extra={'tools/ci/sonar_http.py': 'old\n', 'tools/ci/core_coverage.py': 'y\n', 'tools/ci/gone.py': 'z\n'},
-                                head_extra={'tools/ci/sonar_http.py': 'many changes\n', 'tools/ci/core_coverage.py': 'x\n'})
+        base, head = self.trees(base_extra={'tools/ci/lint_aux_a.py': 'old\n', 'tools/ci/lint_aux_b.py': 'y\n', 'tools/ci/gone.py': 'z\n'},
+                                head_extra={'tools/ci/lint_aux_a.py': 'many changes\n', 'tools/ci/lint_aux_b.py': 'x\n'})
         rep = self.run_tc(base, head)                        # an edit of an existing unwatched file, and a removal, stay green
         self.assertEqual(rep.findings, [])
         base, head = self.trees(head_extra={'tools/ci/supervisor.py': 'a fix\n'})

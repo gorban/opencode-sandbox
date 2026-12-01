@@ -701,7 +701,11 @@ class Dashboard(unittest.TestCase):
                 continue
             text = (WORKFLOWS / name).read_text()
             code = '\n'.join(l for l in text.split('\n') if not l.lstrip().startswith('#'))
+            if name == 'sonar-analysis.yml':       # the one admitted `workflow_run`, held to its exact shape by the gate (gate.SONAR_ANALYSIS_ON)
+                self.assertEqual(gate.parse_yaml(text)['on'], gate.SONAR_ANALYSIS_ON)
             for trigger in ('pull_request_target', 'workflow_run', 'issue_comment', 'pull_request_review'):
+                if trigger == 'workflow_run' and name == 'sonar-analysis.yml':
+                    continue
                 self.assertNotRegex(code, r'(?m)^\s*%s\s*:' % trigger, '%s in %s' % (trigger, name))
                 self.assertNotRegex(code, r'(?m)^on:.*\b%s\b' % trigger, '%s in %s' % (trigger, name))
 
@@ -1376,15 +1380,20 @@ class Readme(unittest.TestCase):
         self.assertEqual('- **Fork pull request workflows:' + item.rstrip(), self.FORK_ITEM)
         self.assertNotIn('has seen the workflow diff', flat)
 
-    def test_the_toolchain_changed_sentence_is_the_one_s4_sent_in_round_12(self):
-        """Round 9: S4's replacement sentence (requests.md, `S4 -> S7 (round 12 ...; SUPERSEDES the round 11 line)`), word for word (line breaks are
-        free); the sentences it replaces (the original, the round 10 and the round 11 texts) are gone; the next sentence stays."""
+    def test_the_toolchain_changed_sentence_is_the_one_s4_sent_in_round_19(self):
+        """Round 28 (and 27, 9): S4's sentence (requests.md, `S4 -> S7 (round 19, 2026-12-01, N29; SUPERSEDES the round 18 sentence)`), word for word (line breaks are
+        free): the round 12 reasons plus the change to the Sonar consumer workflow, its pinned template or its `.template.next`; the round 12 sentence without that
+        clause is gone; the next sentence stays."""
         flat = ' '.join(README.split())
         sentence = ('It prints one reason per line: a changed toolchain or image file, any change between the base and the head to one of the five files '
                     '`tools/ci/toolchain.py`, `tools/ci/run.py`, `tools/ci/supervisor.py`, `tools/ci/mise.toml` and `tools/ci/mise.lock` (added, removed, '
                     'a changed byte or a mode change; the line names the file, and for `toolchain.py` which of its five mise constants differ, and says to '
                     're-pin this directory\'s copy if needed), any file added under `tools/ci/` (any name, any depth, any kind of entry; the line names '
-                    'the path), or one of those five constants that differs from this directory\'s copy. An edit to another existing file under '
+                    'the path), a change between the base and the head to '
+                    '`tools/dashboard/sonar-analysis.yml.template`, to its `.template.next` or to `.github/workflows/sonar-analysis.yml` (the line says which of the '
+                    'three changed: for the workflow, that the Sonar consumer workflow changes after merge, and for either copy, that the versions of the Sonar consumer workflow '
+                    'that main\'s gate will accept change), or one of those five constants that differs from this '
+                    'directory\'s copy. An edit to another existing file under '
                     '`tools/ci/` or the removal of one is not a reason.')
         self.assertEqual(flat.count(sentence), 1)
         self.assertIn(sentence + ' A red mark means the `checks` job ran with the head\'s toolchain', flat)
@@ -1392,6 +1401,8 @@ class Readme(unittest.TestCase):
         self.assertNotIn('or one of the five mise constants of `tools/ci/toolchain.py` that differs from this directory\'s copy', flat)
         self.assertNotIn('any change to `tools/ci/toolchain.py` between the base and the head', flat)
         self.assertNotIn('differs from this directory\'s copy. A red mark', flat)
+        self.assertNotIn('the path), or one of those five constants', flat)
+        self.assertNotIn('changes what runs with the Sonar token', flat)
 
     def test_no_private_path_is_committed_in_any_file_s7_owns(self):
         """Round 9 (RR5-P3-2, widening RR4-P2-1): none of the files S7 owns (both workflows, both templates, `.sonarcloud.properties`, the README and this
@@ -1445,9 +1456,9 @@ class Readme(unittest.TestCase):
             "an on-link default route (one without the gateway flag), a malformed route field, or a gateway that is not a usable unicast address (0.x.x.x, "
             "loopback, multicast or above), which is red like any other unplaced outcome; only a single default route with the gateway flag and a usable address "
             "is probed; and a gateway line that is missing from the pasta box's output is red too: the gateway probes cannot be skipped. The result is red when any probe connected (host, control or gateway); an outcome is `other` or unknown; a host probe's outcome differs from "
-            "its control's on the same port; a host, control or gateway probe line is missing; the listener's record is missing, shows a connection, or says the listener was lost while the boxes ran. A refusal and a time-out are "
-            "both accepted when the control answered the same way (a network that refuses, such as the Podman VM's gateway, and one that drops are both a "
-            "network that does not lead to the host); the gateway is judged only for a connection, because on a real host it is the real router and a "
+            "its control's on the same port; a host, control or gateway probe line is missing; the result has no pasta row though the pasta box was asked for (it is always asked for by `box.py canary`; a caller that passes `probe_pasta=False` says so in the result, `asked: {pasta: False}`, and only then is a missing pasta row not red); the listener's record is missing, shows a connection, or says the listener was lost while the boxes ran. A refusal and a time-out are "
+            "both accepted when the control answered the same way (a network that refuses, as the Podman-machine VM does for these link-local addresses, and one that drops are both a "
+            "network that does not lead to the host; what refuses them is not established, and the gateway itself timed out in run 5); the gateway is judged only for a connection, because on a real host it is the real router and a "
             "link-local control is not like for like. The control is not a security boundary of its own: the listener's record is. Residual: a probe set that "
             "all time out says nothing alone; only the listener's silence over the whole span proves no box reached the host.",
         'networks (S2 run-1 fix round 1)':
@@ -1558,7 +1569,7 @@ class Readme(unittest.TestCase):
                      'enforcing, on its own system outside any container, 3 CPUs and 5 GB). The store was identical before and after, with nothing left behind, and '
                      'nothing that existed before it was removed or untagged. Every dashboard module passed except the pasta canary, whose time-out rule reported '
                      'the host as reachable: the connections the canary tried were refused, the source of the refusals is not established, and a time-out rule '
-                     'cannot tell a refusal by the network from one by the host. Run 5\'s listener record shows the box did not reach the host; the rebuilt rule is '
+                     'cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener; the rebuilt rule is '
                      'described in "Podman safety" ("The pasta canary judges what the box saw against a control").',
                      '- **Supervised run 5 happened on 2026-12-01**, on the same virtual machine. `test_box_podman` ran 20 tests, all OK with no skips, including '
                      'the pasta canary and its positive control. The canary\'s verdict: each host probe was refused exactly as its control was, the gateway probes '
@@ -1576,13 +1587,87 @@ class Readme(unittest.TestCase):
                      'observed in supervised run 3; a refusal prints every key with its value and the listed `Mode`.'):
             self.assertEqual(flat.count(text), 1, text)
         for gone in ('have never run against a real Podman', 'never run against', 'Do one supervised run first', 'directly on the host',
-                     'Supervised run 2 is pending', 'Run 3 is done this way', 'Supervised run 3 is pending', 'Two refusals remained', 'never reached the host listener', 'reachability rule is being rebuilt', 'must time out', 'the virtual machine\'s gateway refused', 'Until the canary has passed on a real run', 'and has run only with Podman stubbed. **Until', 'finds no default gateway', '(with a detail saying so)', 'a probe line is missing', 'instead of dropping them', 'unconfirmed until run 4', 'Podman\'s own netns directory for this user', 'Run 4 is done this way', '(run 4) is pending', 'are unconfirmed: a refusal prints', 'or not listed at all, with', 'were checked by supervised run 3', 'which were removed afterwards by exact ID;', 'Its refusals were Podman', 'Run 2 is done this way', 'supervised run 2 confirms it', 'Mac mini'):
+                     'Supervised run 2 is pending', 'Run 3 is done this way', 'Supervised run 3 is pending', 'Two refusals remained', 'never reached the host listener', 'reachability rule is being rebuilt', 'must time out', 'such as the Podman VM\'s gateway', 'Run 5\'s listener record shows the box did not reach the host', 'the virtual machine\'s gateway refused', 'Until the canary has passed on a real run', 'and has run only with Podman stubbed. **Until', 'finds no default gateway', '(with a detail saying so)', 'a probe line is missing', 'instead of dropping them', 'unconfirmed until run 4', 'Podman\'s own netns directory for this user', 'Run 4 is done this way', '(run 4) is pending', 'are unconfirmed: a refusal prints', 'or not listed at all, with', 'were checked by supervised run 3', 'which were removed afterwards by exact ID;', 'Its refusals were Podman', 'Run 2 is done this way', 'supervised run 2 confirms it', 'Mac mini'):
             self.assertNotIn(gone, flat, gone)
         # no machine, address or user: no home prefix (the private-path test), no IPv4 address, no `/var/home` path
         self.assertIsNone(re.search(r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', flat))
         self.assertNotIn('/var/' + 'home', flat)
         # round 16: no runtime directory with a real user ID, in this section or anywhere in the README
         self.assertIsNone(re.search(r'/run/user/\d', README))
+
+    def test_the_sonar_analysis_paragraph_of_the_readme_is_the_one_s4_sent_in_round_17(self):
+        """Round 26: S4's paragraph (requests.md, `S4 -> S7 (round 17, 2026-12-01; SUPERSEDES the round 15 README line ...)`), word for word (line breaks are
+        free), directly after the paragraph that names the two dashboard workflows. It states, as properties, that `sonar-analysis.yml` is held byte for byte to
+        the pinned template (two pull requests per change), that `workflow_run` is admitted for it only and that the name it listens for is reserved for
+        `sonar-coverage.yml`; the round 15 wording ("its exact shape", "only in the shape of main's file") is gone. The table of files lists the template.
+        S4's change to `test_no_other_workflow_has_a_privileged_trigger` is not touched by this test."""
+        flat = ' '.join(README.split())
+        paragraph = ("`.github/workflows/sonar-analysis.yml` is held byte for byte to the copy `tools/dashboard/sonar-analysis.yml.template`, or while a change is in "
+                     "flight to `tools/dashboard/sonar-analysis.yml.template.next`, that main's gate carries. Any other content, a mode other than 100644, a symlink, "
+                     "a deletion or a rename is red, and so is any change to an action pin in it. A change to the file is therefore two pull requests: a tools "
+                     "change that adds the new content as `.template.next`, then the workflow change that equals it. `workflow_run` is admitted for that file only. "
+                     "The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`, and that "
+                     "file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply "
+                     "to both files as to any other workflow.")
+        self.assertEqual(flat.count(paragraph), 1)
+        self.assertIn('(on `pull_request_target`, option D). ' + paragraph + " The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way", flat)
+        for gone in ('exact shape', 'in the shape of main\'s file', 'this file in any other shape', 'The gate\'s closed list of workflow files also holds'):
+            self.assertNotIn(gone, flat, gone)
+        self.assertIn('| `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. | '
+                      '| `tests/` |', flat)
+        # the properties it states are the ones the gate holds
+        self.assertEqual(gate.SONAR_ANALYSIS_ON, {'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']}})
+        for name in ('sonar-coverage.yml', 'sonar-analysis.yml'):
+            self.assertIn(name, gate.WORKFLOWS_ALLOWED)
+
+    def test_the_k1_prd_names_all_six_workflows_of_the_closed_list(self):
+        """Round 24: `docs/prds/prd_k1.md` (the bullet on the `dashboard-gates` lane) names all six workflow files of the gate's closed list, in the order of
+        `gate.WORKFLOWS_ALLOWED`, and says that `sonar-analysis.yml` is held byte for byte to the pinned template, with `workflow_run` admitted for it only."""
+        flat = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
+        names = ', '.join('`%s`' % name for name in gate.WORKFLOWS_ALLOWED)
+        self.assertIn('Its judges allow workflow files only from a closed list (%s). `sonar-analysis.yml` is held byte for byte to the pinned copy '
+                      '`tools/dashboard/sonar-analysis.yml.template`, so a change to it takes two pull requests (the template first, then the workflow). It alone is '
+                      'admitted with `workflow_run`, the name `oc-sandbox sonar coverage` is reserved for `sonar-coverage.yml`, and a `workflow_run` trigger in any '
+                      'other workflow is red.' % names, flat)
+        self.assertNotIn('exact shape', flat.split('The `dashboard-gates` lane, not yet on `main`.', 1)[1].split('Before the implementing PR', 1)[0])
+        self.assertNotIn('`dashboard-trusted.yml`). They also reject', flat)
+        # round 25 (RR13-P3-1): ordering item 1 names no commit of this branch (hashes change before review)
+        item = flat.split(' 1. Done on branch `dashboard-gates`.', 1)[1].split(' 2. The owner decides', 1)[0]
+        self.assertIn('So when `dashboard-gates` rebased onto current `main`, it added both workflow files to its closed list.', item)
+        self.assertIsNone(re.search(r'\b[0-9a-f]{7,40}\b', item), item)
+        self.assertNotIn('rebased (onto', flat)
+
+    def test_the_sonar_code_pin_paragraph_and_the_ci_listing_are_the_ones_s4_sent_in_rounds_21_and_22_and_the_prd_says_the_same(self):
+        """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01, N27)`), word for word (line breaks are free), directly after the
+        paragraph on `sonar-analysis.yml`, followed by S4's round 22 text on the pinned listing of `tools/ci/` with the combined regeneration sentence (it replaces
+        the round 21 regeneration sentence); the files it names today are the files of `gate.SONAR_CODE_PINS`. Round 20 asked for no README
+        change (a mode-only change is not described in the README). `docs/prds/prd_k1.md` says in one sentence that the code the consumer runs is pinned in the
+        same two-pull-request way."""
+        flat = ' '.join(README.split())
+        paragraph = ("The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way: `tools/ci/sonar_ci.py` and every file under `tools/ci/` that it imports "
+                     "or names (today `sonar_checkout.py`, `sonar_cloud.py`, `sonar_coverage.py`, `sonar_exec.py`, `sonar_http.py`, `sonar_publish.py`, "
+                     "`sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and `sonar-project.properties` under `tools/ci/`) is held to the table of sha256 and "
+                     "mode in `tools/dashboard/gate.py`. Any other content, mode, a symlink, a deletion or a rename of a pinned file is red, and so is a file under "
+                     "`tools/ci/` that the code reaches and the table does not list. The gate follows and pins only files under `tools/ci/`. The five other files "
+                     "that the code names are held elsewhere: the two Sonar workflows (`sonar-analysis.yml` is pinned byte for byte to its template; "
+                     "`sonar-coverage.yml` is not pinned), `.sonarcloud.properties` (held by the agent-config rule) and the two root cores that the harness measures "
+                     "(files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`). A change to a pinned file is two "
+                     "pull requests: a tools change that adds the new version to the table, then the change to the file. The advisory `toolchain-changed` job also "
+                     "names a pinned code file that changes and a change to the table in `gate.py`.")
+        listing = ("The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist "
+                   "under `tools/ci/`, at any depth, with its type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a "
+                   "path there whose name is a standard-library module, a module the pinned code imports or the name of a pinned file in any form, even if it is "
+                   "listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `gate.py sonar-pins --dir .` prints both tables, the "
+                   "hashes and the listing, for the tree.")
+        self.assertEqual(flat.count(paragraph + ' ' + listing), 1)
+        self.assertIn('as to any other workflow. ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
+        self.assertNotIn('prints the table of pinned code files for the tree', flat)
+        self.assertTrue(hasattr(gate, 'SONAR_CI_LISTING'))
+        named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
+        self.assertEqual(named, set(gate.SONAR_CODE_PINS))
+        prd = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
+        self.assertIn('red. The code the consumer runs is pinned in the same two-pull-request way, and so is the listing of `tools/ci/`: a new path there is a '
+                      'two-pull-request change too. They also reject', prd)
 
     def test_the_age_exception_line_is_the_one_s5_sent_last_and_the_first_one_is_gone(self):
         """Round 6: S5's replacement line (requests.md, `S5 -> S7: replacement README line for lapsed age exceptions (supersedes the earlier one)`),
