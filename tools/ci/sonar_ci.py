@@ -184,18 +184,28 @@ def scratch(name):
     return path
 
 
+def measured_files(tree):
+    """The files the trusted harness requires in a report of this tree."""
+    try:
+        return wheel.measured_files(tree)
+    except (OSError, RecursionError, SyntaxError, ValueError) as error:
+        fail(f'Could not list the measured files: {error}')
+
+
 def measure(repo):
     """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
 
     The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
-    hash-pinned Coverage.py wheel and the include list) comes from main, and the PR tree is mounted
-    read-only in a container with no network. A report in the producer's artifact is never read.
+    hash-pinned Coverage.py wheel, the suites and the include list) comes from main, and the PR
+    tree is mounted read-only in a container with no network. A report in the producer's artifact
+    is never read.
     """
+    measured = measured_files(repo)
     tooling = scratch('sonar-measure')
     sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
         raw = sandbox.measure(store, repo, tooling, wheel)
-    return coverage.canonical_report(raw, repo, wheel.CORES)
+    return coverage.canonical_report(raw, repo, measured)
 
 
 def validate(opts):
@@ -217,7 +227,7 @@ def validate(opts):
         'base': revision.base, 'pr': revision.number, 'branch': revision.branch,
         'repository': revision.repository, 'merge_base': merge_base,
         'report_sha256': sha256(report.xml).hexdigest(), 'counts': report.metrics,
-        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, wheel.CORES)),
+        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, report.metrics)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml),
     })
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
@@ -240,7 +250,7 @@ def receipt_revision(receipt):
 def identity(base):
     return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
             'wheel': wheel.WHEEL_HASH, 'properties': sha256(SETTINGS.read_bytes()).hexdigest(),
-            'cores': sorted(wheel.CORES)}
+            'cores': sorted(wheel.INCLUDE)}
 
 
 def current_policy():
@@ -304,7 +314,8 @@ def baseline(opts):
     record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
     base = receipt['base']
     if (record['main'] != base or record['identity'] != state['identity']
-            or record['policy'] != state['policy'] or set(record['measures']) != set(wheel.CORES)):
+            or record['policy'] != state['policy']
+            or set(record['measures']) != measured_files(opts.trusted)[0]):
         fail('The main baseline was not published by this trusted code and policy')
     if cloud.latest_main()[:2] != (record['analysis'], base):
         fail('Sonar latest main analysis is not the recorded K1-A baseline')

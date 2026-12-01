@@ -60,9 +60,12 @@ The `scan` job runs these phases of `sonar_ci.py`:
 Scanner settings come only from the trusted
 [`tools/ci/sonar-project.properties`](../tools/ci/sonar-project.properties). The analyzed tree
 must not have its own root `sonar-project.properties`.
-`sonar.coverage.exclusions` lists every Python file that is not measured. A contract test
-fails if a tracked Python file is neither measured nor excluded. When a module joins the
-measured list in `core_coverage.py`, remove its exclusion in the same PR.
+`sonar.coverage.exclusions` lists every directory that is not measured. A contract test
+fails if a tracked source file is neither measured nor excluded. Packages join one at a time,
+each at 100%: add the package and its suites to `PACKAGES` in `core_coverage.py`, remove its
+directory from the exclusions, and bring every file in it to full line and branch coverage, in
+one PR. The `Python coverage baseline` job ([baselines](ci-baselines.md#python-coverage)) proves
+on that PR that the consumer's container can measure it.
 
 On a PR, the consumer counts new coverable lines itself, from the PR's diff against its merge
 base and the canonical report. It requires Sonar's `new_lines_to_cover` to match.

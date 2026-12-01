@@ -474,6 +474,7 @@ PYTHON_FILES = (
     'tests/worktree_review_regressions.py',
     'tests/worktree_state_regressions.py',
     'tools/ci/core_coverage.py',
+    'tools/ci/coverage_check.py',
     'tools/ci/run.py',
     'tools/ci/sonar_checkout.py',
     'tools/ci/sonar_ci.py',

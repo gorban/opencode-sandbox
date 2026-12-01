@@ -7,14 +7,21 @@ Review jobs are advisory, and their failures stay visible for triage. CodeQL res
 
 ## Python coverage
 
-Run `python3 -IB tools/ci/core_coverage.py` from the repository with Python 3, venv support,
-and network access to the pinned Coverage.py wheel. The command runs both offline unittest
-suites and reports covered and total statements and branches for `oc_bridge_merge.py` and
-`oc_controller.py`. It verifies repository-relative paths in the XML before discarding
-the private scratch reports. The [CI Sonar consumer](sonar-ci.md) runs the same harness on
-the PR tree in a network-less container, from the trusted `main` checkout. Shell scripts,
-subprocesses, and separately launched
-interpreters are outside this measurement.
+The `Python coverage baseline` job runs `python3 -IB tools/ci/coverage_check.py` with no
+token. It measures the pull request in the [CI Sonar consumer's](sonar-ci.md) own container:
+the same pinned Debian Python image, harness, suites and report checks, run as an unprivileged
+user with no network and a read-only tree. It reports lines and branches for every measured file.
+It fails when a file in a measured package (`PACKAGES` in
+[`core_coverage.py`](../tools/ci/core_coverage.py)) is below 100%, when a module in a measured
+package is missing from the report, or when a measured suite fails in the container. The two
+root cores, `oc_bridge_merge.py` and `oc_controller.py`, are reported but not yet held to 100%.
+
+`python3 -IB tools/ci/core_coverage.py` runs the same suites on the host, with Python 3, venv
+support and network access to the pinned Coverage.py wheel, and applies the same rules. Host
+results can differ from the container's, because some suites take environment-specific paths;
+the container is what SonarQube Cloud imports. Subprocesses and separately launched interpreters
+are outside this measurement, so a measured package needs in-process tests for code that only a
+subprocess runs. Lines marked `pragma: no cover` are not allowed in measured files.
 Compare counts from the same Python version because the set of traced statements can vary.
 
 SonarQube Cloud automatic analysis continues to report the required zero-new-issues gate.

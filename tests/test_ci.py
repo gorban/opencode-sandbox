@@ -1,6 +1,6 @@
 """Contract checks for the portable CI runner using scratch fixtures and stubs."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -50,7 +50,158 @@ class CoverageTests(unittest.TestCase):
                     patch.object(core_coverage, 'install_coverage', return_value=str(python)), \
                     patch.object(core_coverage, 'report_coverage'):
                 core_coverage.main()
-            self.assertEqual((root / 'calls').read_text().splitlines(), ['run', 'run', 'json', 'xml'])
+            self.assertEqual((root / 'calls').read_text().splitlines(),
+                             ['run'] * len(core_coverage.SUITES) + ['json', 'xml'])
+
+
+    def package_tree(self, root):
+        (root / 'oc_bridge_merge.py').write_text('x = 1\n')
+        (root / 'oc_controller.py').write_text('x = 1\n')
+        package = root / 'pkg'
+        (package / 'sub').mkdir(parents=True)
+        (package / '__init__.py').write_text('"""Only a docstring."""\n')
+        (package / 'empty.py').write_text('')
+        (package / 'code.py').write_text('"""Doc."""\nVALUE = 1\n')
+        (package / 'sub/deep.py').write_text('def f():\n    return 1\n')
+        (package / 'notes.txt').write_text('not python\n')
+        return package
+
+    def test_measured_files_cover_every_package_module_and_name_the_statement_free_ones(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ('test_pkg.py',)}, clear=True):
+            root = Path(directory)
+            self.package_tree(root)
+            required, empty = core_coverage.measured_files(root)
+        self.assertEqual(required, {'oc_bridge_merge.py', 'oc_controller.py', 'pkg/code.py', 'pkg/sub/deep.py'})
+        self.assertEqual(empty, {'pkg/__init__.py', 'pkg/empty.py'})
+
+    def test_measured_files_refuse_a_link_and_unparsable_source(self):
+        for name, make, error in (
+            ('link', lambda package: (package / 'link.py').symlink_to(package / 'code.py'), ValueError),
+            ('syntax', lambda package: (package / 'bad.py').write_text('def (:\n'), SyntaxError),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True):
+                root = Path(directory)
+                make(self.package_tree(root))
+                with self.assertRaises(error):
+                    core_coverage.measured_files(root)
+
+    def test_suites_and_include_list_follow_the_cores_and_packages(self):
+        self.assertEqual(core_coverage.SUITES[:2], tuple(core_coverage.CORES.values()))
+        self.assertEqual(len(core_coverage.SUITES), len(set(core_coverage.SUITES)))
+        for suites in core_coverage.PACKAGES.values():
+            self.assertTrue(set(suites) <= set(core_coverage.SUITES))
+            for suite in suites:
+                # A measured suite is also an ordinary CI suite, so it fails visibly on its own.
+                self.assertIn(f'tests/{suite}', {item.path for item in ci.SUITES})
+        self.assertIn('oc_claude/*', core_coverage.INCLUDE)
+        self.assertTrue(core_coverage.within('oc_claude/text_turn.py'))
+        self.assertFalse(core_coverage.within('oc_google/registration.py'))
+
+    def report(self, root, files):
+        json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
+        summaries = {}
+        for name, (statements, missing, branches, missing_branches) in files.items():
+            summaries[name] = {'summary': {
+                'num_statements': statements, 'covered_lines': statements - missing, 'missing_lines': missing,
+                'num_branches': branches, 'covered_branches': branches - missing_branches,
+                'missing_branches': missing_branches}}
+        json_report.write_text(json.dumps({'files': summaries}))
+        xml_report.write_text('<coverage><packages><package><classes>'
+                              + ''.join(f'<class filename="{name}"/>' for name in files)
+                              + '</classes></package></packages></coverage>')
+        return json_report, xml_report
+
+    def test_report_requires_every_package_file_at_full_coverage(self):
+        full = {'oc_bridge_merge.py': (10, 1, 4, 1), 'oc_controller.py': (10, 0, 2, 0),
+                'pkg/code.py': (1, 0, 0, 0), 'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
+        cases = {
+            'complete, with partial cores': (full, None),
+            'missing package file': ({k: v for k, v in full.items() if k != 'pkg/sub/deep.py'}, 'pkg/sub/deep.py'),
+            'uncovered line': ({**full, 'pkg/code.py': (1, 1, 0, 0)}, 'fully covered: pkg/code.py'),
+            'uncovered branch': ({**full, 'pkg/sub/deep.py': (2, 0, 2, 1)}, 'fully covered: pkg/sub/deep.py'),
+            'file outside the measured set': ({**full, 'other.py': (1, 0, 0, 0)}, 'exactly the measured files'),
+            'statement-free outside the package': ({**full, 'other.py': (0, 0, 0, 0)}, 'exactly the measured files'),
+            'core without branches': ({**full, 'oc_controller.py': (10, 0, 0, 0)}, 'branches'),
+        }
+        for name, (files, error) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                    redirect_stdout(io.StringIO()):
+                root = Path(directory)
+                self.package_tree(root)
+                reports = self.report(root, files)
+                if error is None:
+                    core_coverage.report_coverage(*reports, root=root)
+                else:
+                    with self.assertRaisesRegex(ValueError, re.escape(error)):
+                        core_coverage.report_coverage(*reports, root=root)
+
+
+    def test_measured_files_carry_no_coverage_exclusion_pragma(self):
+        # Coverage.py drops lines marked `pragma: no cover` from the report, so a measured file
+        # could reach 100% by hiding code. Measured code is covered by tests or not merged.
+        required, empty = core_coverage.measured_files(ci.ROOT)
+        for name in sorted(required | empty):
+            with self.subTest(path=name):
+                self.assertNotRegex((ci.ROOT / name).read_text(), r'(?i)pragma:\s*no\s*(cover|branch)')
+
+    def test_coverage_check_requires_full_package_coverage_and_reports_failures(self):
+        from tools.ci import coverage_check as check
+
+        full = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 2, 'uncovered_conditions': 0}
+        metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1}, 'oc_claude/a.py': full,
+                   'oc_claude/b.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/c.py': {**full, 'uncovered_lines': 2}}
+        self.assertEqual(check.incomplete(metrics), ['oc_claude/b.py', 'oc_claude/c.py'])
+        report = check.coverage.Coverage(b'', {'oc_controller.py': {**full, 'uncovered_lines': 1},
+                                               'oc_claude/a.py': full})
+        for name, outcome, status, message in (
+            ('complete', report, 0, 'oc_claude/a.py: 2/2 lines, 2/2 branches'),
+            ('incomplete', check.coverage.Coverage(b'', metrics), 1, 'fully covered: oc_claude/b.py, oc_claude/c.py'),
+            ('unmeasurable', check.PublishError('Coverage measurement failed (container exit 1)'), 1,
+             '::error::Coverage measurement failed (container exit 1). A measured suite'),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'RUNNER_TEMP': directory}), \
+                    patch.object(check, 'measure', side_effect=[outcome]) as measure, \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(check.main(), status)
+                self.assertIn(message, out.getvalue())
+                root, scratch = measure.call_args.args
+                self.assertEqual((root, scratch), (ci.ROOT, Path(directory) / 'coverage-check'))
+                self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+
+    def test_coverage_check_measures_with_the_consumers_harness_and_checks(self):
+        from tools.ci import coverage_check as check
+
+        calls = {}
+
+        class Store:
+            pass
+
+        @contextmanager
+        def private_store(root):
+            calls['store'] = root
+            yield Store()
+
+        def measure(store, root, tooling, wheel):
+            calls['measure'] = (type(store), root, wheel)
+            return b'raw'
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(check.cloud, 'download', return_value=b'wheel') as download, \
+                patch.object(check.sandbox, 'measurement_inputs') as inputs, \
+                patch.object(check.sandbox, 'private_store', private_store), \
+                patch.object(check.sandbox, 'measure', side_effect=measure), \
+                patch.object(check.coverage, 'canonical_report', return_value='report') as canonical:
+            scratch = Path(directory)
+            self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
+        download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel')
+        self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
+        self.assertEqual(calls['store'], scratch / 'store')
+        self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
+        self.assertEqual(canonical.call_args.args, (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT)))
 
 
 def workflow_blocks(lines, indent):
@@ -95,6 +246,13 @@ class BaselineWorkflowTests(unittest.TestCase):
         for setting in ('language: [python, actions]', 'build-mode: none',
                         'category: /language:${{ matrix.language }}', 'wait-for-processing: true'):
             self.assertIn(setting, codeql)
+
+    def test_coverage_job_runs_the_consumers_measurement_without_a_token(self):
+        coverage = stripped(self.jobs['coverage'])
+        self.assertIn('name: Python coverage baseline', coverage)
+        self.assertIn('- run: python3 -IB tools/ci/coverage_check.py', coverage)
+        self.assertNotIn('core_coverage.py', ' '.join(coverage))
+        self.assertEqual([line for line in coverage if 'secrets.' in line or 'token' in line.lower()], [])
 
     def test_pull_request_jobs_skip_main_and_main_runs_are_never_cancelled(self):
         self.assertEqual(stripped(self.top['concurrency']), [
@@ -322,13 +480,17 @@ class SonarWorkflowTests(unittest.TestCase):
                 key, _, value = line.partition('=')
                 settings[key] = value
         patterns = [sonar_pattern(item) for item in settings['sonar.coverage.exclusions'].split(',')]
-        tracked = subprocess.run(['git', 'ls-files', '-z', '*.py'], cwd=ci.ROOT, check=True,
+        tracked = subprocess.run(['git', 'ls-files', '-z'], cwd=ci.ROOT, check=True,
                                  capture_output=True).stdout.decode().split('\0')[:-1]
         self.assertGreater(len(tracked), 100)
+        required, empty = core_coverage.measured_files(ci.ROOT)
+        self.assertIn('oc_claude/text_turn.py', required)
         for name in tracked:
+            if not name.endswith(('.py', '.c', '.ts', '.mjs', '.js', '.go', '.svelte')):
+                continue
             with self.subTest(path=name):
                 excluded = any(pattern.fullmatch(name) for pattern in patterns)
-                self.assertNotEqual(excluded, name in core_coverage.CORES)
+                self.assertNotEqual(excluded, name in required | empty)
         auto = (ci.ROOT / '.sonarcloud.properties').read_text()
         for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions',
                     'sonar.python.version'):

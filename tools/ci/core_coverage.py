@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Measure statement and branch coverage of the two offline Python cores."""
+"""Measure statement and branch coverage of the offline Python cores and the measured packages."""
 
+import ast
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,46 @@ CORES = {
     'oc_bridge_merge.py': 'bridge_merge_core.py',
     'oc_controller.py': 'test_controller_core.py',
 }
+# Packages measured in full, with the suites that exercise them. Every Python file under each
+# directory must be in the report, and each must reach 100% of its statements and branches.
+# Remove the package from `sonar.coverage.exclusions` (tools/ci/sonar-project.properties) in the
+# same change that adds it here.
+PACKAGES = {
+    'oc_claude': (
+        'test_claude_named_text_protocol.py',
+        'test_claude_text_turn.py',
+        'test_claude_named_text_launcher.py',
+        'test_claude_text_fixture.py',
+        'test_claude_native_holder.py',
+        'test_claude_offline_upstream.py',
+    ),
+}
+SUITES = tuple(dict.fromkeys([*CORES.values(), *(suite for suites in PACKAGES.values() for suite in suites)]))
+INCLUDE = (*CORES, *(f'{package}/*' for package in PACKAGES))
+
+
+def within(name):
+    """True for a repository-relative path that the include list measures."""
+    return any(fnmatchcase(name, pattern) for pattern in INCLUDE)
+
+
+def statement_free(path):
+    """True for a module that is empty or holds only a docstring, which Coverage.py reports with no lines."""
+    body = ast.parse(path.read_bytes(), filename=path.name).body
+    return not body or (len(body) == 1 and isinstance(body[0], ast.Expr)
+                        and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str))
+
+
+def measured_files(root):
+    """The files a report must hold: those with coverable lines, and the statement-free ones."""
+    required, empty = set(CORES), set()
+    for package in PACKAGES:
+        for path in sorted((root / package).rglob('*.py')):
+            name = path.relative_to(root).as_posix()
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f'Measured path {name} is not a regular file')
+            (empty if statement_free(path) else required).add(name)
+    return required, empty
 
 
 def install_coverage(scratch):
@@ -54,18 +96,28 @@ def install_coverage(scratch):
     return python
 
 
-def report_coverage(json_report, xml_report):
+def report_coverage(json_report, xml_report, root=ROOT):
     files = json.loads(json_report.read_text(encoding='utf-8'))['files']
     xml_files = [entry.attrib['filename'] for entry in ElementTree.parse(xml_report).iter('class')]
-    if files.keys() != CORES.keys() or sorted(xml_files) != sorted(CORES):
-        raise ValueError('coverage reports must contain both core modules with repository-relative paths')
-    for name, info in files.items():
-        summary = info['summary']
+    required, empty = measured_files(root)
+    measured = {name for name, info in files.items() if info['summary']['num_statements']}
+    if (measured != required or not set(files) - measured <= empty
+            or sorted(xml_files) != sorted(files)):
+        missing = ', '.join(sorted(required - measured)) or 'none'
+        raise ValueError('coverage reports must contain exactly the measured files with '
+                         f'repository-relative paths (missing or without statements: {missing})')
+    incomplete = []
+    for name in sorted(measured):
+        summary = files[name]['summary']
         statements, branches = summary['num_statements'], summary['num_branches']
-        if not statements or not branches:
+        if name in CORES and not branches:
             raise ValueError(f'expected both statements and branches in coverage data for {name}')
         print(f"{name}: {summary['covered_lines']}/{statements} statements, "
               f"{summary['covered_branches']}/{branches} branches")
+        if name not in CORES and (summary['missing_lines'] or summary['missing_branches']):
+            incomplete.append(name)
+    if incomplete:
+        raise ValueError('measured packages must be fully covered: ' + ', '.join(incomplete))
 
 
 def main():
@@ -74,7 +126,7 @@ def main():
         python = install_coverage(scratch)
         config = scratch / 'coverage.ini'
         config.write_text('[run]\nbranch = true\nrelative_files = true\ninclude =\n    '
-                          + '\n    '.join(CORES) + '\n', encoding='ascii')
+                          + '\n    '.join(INCLUDE) + '\n', encoding='ascii')
         env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
         env.update(COVERAGE_RCFILE=str(config), COVERAGE_FILE=str(scratch / '.coverage'))
 
@@ -82,7 +134,7 @@ def main():
             subprocess.run([python, '-IB', '-c', COVERAGE_ENTRY, *args],
                            cwd=ROOT, env=env, check=True, timeout=60)
 
-        for suite in CORES.values():
+        for suite in SUITES:
             coverage('run', '--append', '-m', 'unittest', 'discover', '-s', 'tests', '-p', suite)
         json_report = scratch / 'coverage.json'
         xml_report = scratch / 'coverage.xml'

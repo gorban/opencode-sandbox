@@ -1,6 +1,7 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from io import BytesIO, StringIO
 import shutil
 import os
@@ -269,7 +270,7 @@ class CoverageTest(unittest.TestCase):
         )
 
     def decode(self, xml):
-        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, [PATH])
+        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, ({PATH}, set()))
 
     def test_rewrites_untrusted_metadata_and_counts(self):
         got = self.decode(self.body.replace('<coverage>', '<coverage ignored="anything">'))
@@ -290,12 +291,53 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(xml=xml), self.assertRaises(PublishError):
                 self.decode(xml)
 
+    def entries(self, *names, lines=None):
+        body = ''.join(f'<class filename="{name}"><lines>{lines.get(name, "") if lines else ""}</lines></class>'
+                       for name in names)
+        return f'<coverage><packages><package><classes>{body}</classes></package></packages></coverage>'
+
+    def test_statement_free_files_may_be_listed_without_lines_and_are_dropped(self):
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        line = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        xml = self.entries(PATH, 'pkg/__init__.py', 'pkg/flat.py', lines={PATH: line, 'pkg/flat.py': flat})
+        measured = ({PATH, 'pkg/flat.py'}, {'pkg/__init__.py'})
+        got = coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured)
+        self.assertEqual(set(got.metrics), {PATH, 'pkg/flat.py'})
+        self.assertEqual(got.metrics['pkg/flat.py'], {'lines_to_cover': 1, 'uncovered_lines': 0,
+                                                      'conditions_to_cover': 0, 'uncovered_conditions': 0})
+        self.assertNotIn(b'pkg/__init__.py', got.xml)
+
+    def test_rejects_missing_extra_duplicate_and_branchless_reports(self):
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        line = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        measured = ({PATH, 'pkg/flat.py'}, {'pkg/__init__.py'})
+        cases = {
+            'required file missing': self.entries(PATH, lines={PATH: line}),
+            'required file without lines': self.entries(PATH, 'pkg/flat.py', lines={PATH: line}),
+            'unlisted file': self.entries(PATH, 'pkg/flat.py', 'pkg/other.py',
+                                          lines={PATH: line, 'pkg/flat.py': flat, 'pkg/other.py': flat}),
+            'unlisted file without lines': self.entries(PATH, 'pkg/flat.py', 'pkg/other.py',
+                                                        lines={PATH: line, 'pkg/flat.py': flat}),
+            'statement-free file with lines': self.entries(PATH, 'pkg/flat.py', 'pkg/__init__.py',
+                                                           lines={PATH: line, 'pkg/flat.py': flat,
+                                                                  'pkg/__init__.py': flat}),
+            'duplicate file': self.entries(PATH, PATH, 'pkg/flat.py', lines={PATH: line, 'pkg/flat.py': flat}),
+            'no branch data at all': self.entries(PATH, 'pkg/flat.py', lines={PATH: flat, 'pkg/flat.py': flat}),
+        }
+        for name, xml in cases.items():
+            with self.subTest(name), self.assertRaises(PublishError):
+                coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured)
+
     def test_requires_bounded_framing(self):
         with self.assertRaises(PublishError):
             self.decode('x' * coverage.REPORT_LIMIT)
         unframed = self.body.encode()
         with self.assertRaises(PublishError):
-            coverage.canonical_report(unframed, self.source, [PATH])
+            coverage.canonical_report(unframed, self.source, ({PATH}, set()))
 
 
 class CloudTest(unittest.TestCase):
@@ -479,12 +521,19 @@ class SandboxTest(unittest.TestCase):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
         suite = 'test core.py'
-        wheel = Mock(CORES={'core.py': suite})
+        wheel = Mock(SUITES=(suite,))
         sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
         args, options = store.run.call_args
         self.assertIn('--network=none', args[1])
-        self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=192m,mode=0700', args[1])
+        self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777', args[1])
         self.assertIn('--env=TMPDIR=/measure', args[1])
+        # The suites run unprivileged, as on the hosted runner, with private scratch only.
+        self.assertIn('--userns=keep-id:uid=1000,gid=1000', args[1])
+        self.assertEqual(options['user'], '1000:1000')
+        self.assertIn('--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777', args[1])
+        self.assertIn('--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777', args[1])
+        self.assertEqual([arg for arg in args[1] if arg.startswith('--network')], ['--network=none'])
+        self.assertEqual(options['timeout'], sandbox.MEASURE_TIMEOUT)
         self.assertIn('/source:/work:ro,Z', args[1])
         mounts = [arg for arg in args[1] if ':ro,Z' in arg]
         self.assertEqual(mounts, ['/source:/work:ro,Z', '/inputs:/inputs:ro,Z'])
@@ -492,6 +541,32 @@ class SandboxTest(unittest.TestCase):
         self.assertNotIn('SONAR_TOKEN', ' '.join(args[1] + args[2]))
         self.assertNotIn(suite, args[2][1])
         self.assertEqual(args[2][3:], [suite])
+
+    def test_measurement_runs_every_measured_suite_and_includes_every_package(self):
+        store = Mock()
+        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
+        self.assertEqual(store.run.call_args.args[2][3:], list(wheel.SUITES))
+        with TemporaryDirectory() as directory:
+            data = b'wheel'
+            with patch.object(wheel, 'WHEEL_HASH', sha256(data).hexdigest()):
+                sandbox.measurement_inputs(Path(directory), wheel, data)
+            config = (Path(directory) / 'coverage.ini').read_text()
+        self.assertEqual(config.split('include =\n')[1].split(), list(wheel.INCLUDE))
+
+    def test_store_runs_as_root_unless_told_otherwise(self):
+        store = Mock(flags=['podman'])
+        store.invoke.return_value = (0, b'', b'')
+        store.require.return_value = b''
+        for kwargs, expected in (({}, '--user=0'), ({'user': '1000:1000'}, '--user=1000:1000')):
+            with self.subTest(kwargs=kwargs):
+                sandbox.Store.run(store, 'image', [], ['-ec', 'true'], limit=8, timeout=1, **kwargs)
+                options = store.invoke.call_args.args
+                self.assertEqual([arg for arg in options if arg.startswith('--user=')], [expected])
+
+    def test_measurement_image_is_a_pinned_debian_python(self):
+        self.assertRegex(sandbox.PYTHON,
+                         r'^docker\.io/library/python:3\.12-bookworm@sha256:[0-9a-f]{64}$')
 
     def test_scanner_token_goes_only_to_stdin(self):
         store = Mock()
@@ -531,13 +606,34 @@ class BaselineTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     state.read_baseline(folder, fd)
 
+    def test_publisher_baseline_must_hold_the_cores_and_only_measured_paths(self):
+        identity = {'cores': ['oc_claude/*'], 'publisher': HEAD}
+        remote = Mock()
+        remote.latest_main.return_value = (ANALYSIS, BASE, SINCE)
+        cores = {name: COUNTS for name in wheel.CORES}
+        for name, measures, accepted in (
+            ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
+            ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'oc_google/registration.py': COUNTS}, False),
+        ):
+            old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
+                   'result': {'analysis': ANALYSIS, 'measures': measures}}
+            with self.subTest(name), patch.object(state, 'read_baseline', return_value=old):
+                if accepted:
+                    publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
+                else:
+                    with self.assertRaisesRegex(PublishError, 'measured files'):
+                        publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
+
     def test_published_baseline_is_required_to_match_policy_revision_and_tools(self):
         identity = {'cores': [PATH], 'publisher': HEAD}
         old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                'result': {'analysis': ANALYSIS, 'measures': {PATH: COUNTS}}}
         remote = Mock()
         remote.latest_main.return_value = (ANALYSIS, BASE, SINCE)
-        with patch.object(state, 'read_baseline', return_value=old):
+        with patch.object(state, 'read_baseline', return_value=old), \
+                patch.dict(wheel.CORES, {PATH: 'suite'}, clear=True), \
+                patch.object(wheel, 'INCLUDE', (PATH,)):
             publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
             with self.assertRaises(PublishError):
                 publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 2})
