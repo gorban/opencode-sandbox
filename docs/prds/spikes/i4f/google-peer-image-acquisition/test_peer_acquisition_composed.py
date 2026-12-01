@@ -4,7 +4,9 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
@@ -101,21 +103,24 @@ else:
     path.chmod(0o700)
 
 
+def _synthetic_paths(root, plan, archive, source):
+    for child in ("home", "runtime", "tmp", "stage"):
+        (root / child).mkdir(mode=0o700)
+    executable = root / "fake-podman"
+    _fake_podman(executable, plan, archive, source)
+    return GuestPaths(*map(str, (
+        executable, root / "home", root / "runtime", root / "tmp",
+        root / "empty-auth.json", root / "stage" / "image.tar",
+    )))
+
+
 class AcquisitionCompositionTests(unittest.TestCase):
     def test_real_executor_and_stage_consume_the_same_synthetic_transaction(self):
         plan = _load(_raw(_record()))
         archive, source = _fixture()
         with tempfile.TemporaryDirectory(prefix="oc-peer-composition-") as temporary:
-            root = Path(temporary)
-            for child in ("home", "runtime", "tmp", "stage"):
-                (root / child).mkdir(mode=0o700)
-            destination = root / "stage" / "image.tar"
-            executable = root / "fake-podman"
-            _fake_podman(executable, plan, archive, source)
-            paths = GuestPaths(*map(str, (
-                executable, root / "home", root / "runtime", root / "tmp",
-                root / "empty-auth.json", destination,
-            )))
+            paths = _synthetic_paths(Path(temporary), plan, archive, source)
+            destination = Path(paths.archive)
             guest = _SyntheticGuest()
             transaction = run_acquisition_transaction(plan, paths, guest,
                                                       deadline=time.monotonic() + 10)
@@ -128,3 +133,32 @@ class AcquisitionCompositionTests(unittest.TestCase):
                              transaction.export_receipt)
             self.assertEqual(transaction.export_receipt_sha256,
                              hashlib.sha256(transaction.export_receipt).hexdigest())
+
+    @unittest.skipIf(os.getuid() == 0 or os.getresuid() != (os.getuid(),) * 3,
+                     "The command shim requires an ordinary unprivileged UID")
+    def test_command_entrypoint_runs_all_roles_with_exact_private_stdio(self):
+        uid = os.getuid()
+        raw = _raw(_record(acquisition_uid=uid, proxy_uid=33003 if uid == 33002 else 33002))
+        plan = _load(raw)
+        archive, source = _fixture()
+        image = "sha256:" + source["image_id"]
+        entry = Path(__file__).with_name("peer_acquisition_job.py")
+        with tempfile.TemporaryDirectory(prefix="oc-peer-command-entry-") as temporary:
+            paths = _synthetic_paths(Path(temporary), plan, archive, source)
+            command_pins = (plan.sha256, paths.podman, paths.home, paths.runtime_dir,
+                            paths.temp_dir, paths.authfile, paths.archive)
+            outputs = {}
+            for role in ("pull", "inspect", "save"):
+                image_arg = () if role == "pull" else (image,)
+                result = subprocess.run(
+                    ("/usr/bin/python3", "-EBsS", str(entry), role, *command_pins, *image_arg),
+                    input=raw, capture_output=True, timeout=10, check=False, cwd="/",
+                    env={"PATH": "/usr/bin", "LC_ALL": "C"},
+                )
+                self.assertEqual(result.returncode, 0, role)
+                self.assertEqual(result.stderr, b"", role)
+                outputs[role] = result.stdout
+            self.assertEqual(outputs["pull"], image.encode("ascii") + b"\n")
+            self.assertEqual(json.loads(outputs["inspect"])[0]["Id"], image)
+            self.assertEqual(outputs["save"], b"")
+            self.assertEqual(Path(paths.archive).read_bytes(), archive)

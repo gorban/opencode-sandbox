@@ -245,12 +245,14 @@ def _check_supervisor():
 
 
 def serve_loopback(address, port, origins, *, max_workers=4,
-                   max_accepted=64, total_seconds=300):
+                   max_accepted=64, total_seconds=300, on_ready=None):
     """Bind the exact IPv4 endpoint and account for each accepted socket.
 
     All accepts count toward the cap even if a socket is rejected. On reaching
     the count cap, close the listener and let admitted workers drain within
     the same deadline. Shutdown adds at most two bounded reap windows.
+    The optional private readiness hook runs once after exact bind and listen.
+    An observed SIGINT raises after cleanup. SIGTERM requests a normal stop.
     """
     if type(address) is not str or address != LOOPBACK_ADDRESS:
         raise OriginServerError("CONNECT listener requires exact IPv4 loopback")
@@ -262,17 +264,22 @@ def serve_loopback(address, port, origins, *, max_workers=4,
         raise OriginServerError("Invalid CONNECT service bounds")
     if type(origins) is not ValidatedOrigins:
         raise OriginServerError("CONNECT listener requires validated origins")
+    if on_ready is not None and not callable(on_ready):
+        raise OriginServerError("Invalid CONNECT readiness hook")
     _check_supervisor()
     endpoint = (address, port)
     deadline = time.monotonic() + total_seconds
     stopped = False
+    interrupted = False
     workers = {}
     outcomes = Counter()
     previous = {}
 
-    def request_stop(_signum, _frame):
-        nonlocal stopped
+    def request_stop(signum, _frame):
+        nonlocal interrupted, stopped
         stopped = True
+        if signum == signal.SIGINT:
+            interrupted = True
 
     def stop_requested():
         return stopped
@@ -281,15 +288,21 @@ def serve_loopback(address, port, origins, *, max_workers=4,
         for signum in _STOP_SIGNALS:
             previous[signum] = signal.signal(signum, request_stop)
         try:
-            if stopped or time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or stopped:
                 return ServeOutcome(0)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(endpoint)
                 if listener.getsockname() != endpoint:
                     raise OriginServerError("CONNECT listener endpoint did not match")
-                if stopped or time.monotonic() >= deadline:
+                if time.monotonic() >= deadline or stopped:
                     return ServeOutcome(0)
                 listener.listen(max_workers)
+                # The stop observation after the clock sample commits readiness
+                # locally. A later stop goes through normal bounded retirement.
+                if time.monotonic() >= deadline or stopped:
+                    return ServeOutcome(0)
+                if on_ready is not None:
+                    on_ready()
                 accepted = _serve(listener, endpoint, origins, workers, outcomes, stop_requested,
                                   deadline, max_workers, max_accepted)
             _drain_workers(workers, outcomes, stop_requested, deadline)
@@ -299,5 +312,9 @@ def serve_loopback(address, port, origins, *, max_workers=4,
             raise OriginServerError("CONNECT service outcomes did not reconcile")
         return ServeOutcome(accepted, **outcomes)
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
+        try:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+        finally:
+            if interrupted:
+                raise KeyboardInterrupt from None

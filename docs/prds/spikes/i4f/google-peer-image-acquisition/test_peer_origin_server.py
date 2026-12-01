@@ -96,6 +96,92 @@ class OriginServerTests(unittest.TestCase):
             self.serve()
         self.listener.listen.assert_not_called()
 
+    def test_ready_runs_after_exact_listen_and_before_first_accept(self):
+        client = _client()
+        self.listener.accept.return_value = (client, _PEER)
+        self.fork.return_value = 100
+
+        def on_ready():
+            self.listener.bind.assert_called_once_with(_ENDPOINT)
+            self.listener.listen.assert_called_once_with(1)
+            self.listener.accept.assert_not_called()
+
+        hook = Mock(side_effect=on_ready)
+        self.assertEqual(self.serve(max_workers=1, max_accepted=1, on_ready=hook),
+                         server.ServeOutcome(1, authorized_clean=1))
+        hook.assert_called_once_with()
+
+    def test_readiness_failure_stops_accepting_and_closes_listener(self):
+        def on_ready():
+            raise RuntimeError("synthetic private pipe failure")
+
+        with self.assertRaisesRegex(RuntimeError, "pipe failure"):
+            self.serve(on_ready=on_ready)
+        self.listener.accept.assert_not_called()
+        self.listener.__exit__.assert_called_once()
+        self.fork.assert_not_called()
+
+    def test_stop_observed_during_ready_clock_sample_prevents_readiness(self):
+        readiness = Mock()
+        self.listener.accept.side_effect = TimeoutError
+
+        def monotonic():
+            if self.listener.listen.called:
+                self._request_stop(signal.SIGTERM)
+            return 0
+
+        self.patch("time.monotonic", side_effect=monotonic)
+        self.assertEqual(self.serve(on_ready=readiness), server.ServeOutcome(0))
+        readiness.assert_not_called()
+        self.listener.accept.assert_not_called()
+        self.listener.__exit__.assert_called_once()
+
+    def _request_stop(self, signum):
+        installed = next(call.args[1] for call in self.signal.call_args_list
+                         if call.args[0] == signum)
+        installed(signum, None)
+
+    def test_installed_sigint_stops_admission_and_interrupts_after_reap(self):
+        worker_exited = False
+        self.fork.return_value = 100
+
+        def accept():
+            if self.listener.accept.call_count == 1:
+                return _client(), _PEER
+            self._request_stop(signal.SIGINT)
+            raise TimeoutError
+
+        def kill(_pid, signum):
+            nonlocal worker_exited
+            self.listener.__exit__.assert_called_once()
+            self.assertEqual(signum, signal.SIGTERM)
+            worker_exited = True
+
+        self.listener.accept.side_effect = accept
+        self.waitpid.side_effect = (
+            lambda pid, _: (pid, signal.SIGTERM) if worker_exited else (0, 0)
+        )
+        self.kill.side_effect = kill
+        with self.assertRaises(KeyboardInterrupt):
+            self.serve(max_workers=2)
+        self.kill.assert_called_once_with(100, signal.SIGTERM)
+        self.assertTrue(worker_exited)
+        self.assertEqual(self.signal.call_count, 4)
+
+    def test_listener_teardown_cannot_replace_installed_sigint(self):
+        def accept():
+            self._request_stop(signal.SIGINT)
+            raise TimeoutError
+
+        self.listener.accept.side_effect = accept
+        self.listener.__exit__.side_effect = OSError("synthetic teardown failure")
+        stop_workers = self.patch("_stop_workers")
+        with self.assertRaises(KeyboardInterrupt):
+            self.serve()
+        self.listener.__exit__.assert_called_once()
+        stop_workers.assert_called_once()
+        self.assertEqual(self.signal.call_count, 4)
+
     def test_off_boundary_sockets_count_but_never_start_workers(self):
         bad_local, bad_peer, wrong_identity = _client(), _client(), _client()
         bad_local.getsockname.return_value = ("0.0.0.0", _ENDPOINT[1])

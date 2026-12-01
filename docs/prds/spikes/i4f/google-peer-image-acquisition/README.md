@@ -40,6 +40,13 @@ components for an isolated Fedora guest.
   after admission has closed. It brackets an empty process census with two
   recursive population checks. The supervisor owns the cgroup binding and
   prevents migration or reuse.
+- `peer_guest_held_role.py` places a supervisor-owned held child in its fresh
+  cgroup and confirms exact membership before the supervisor may release it.
+- `peer_acquisition_job.py` and `peer_proxy_entry.py` run as distinct guest UIDs.
+  Both read the exact plan from private stdin and check the Linux filesystem UID
+  and capability fields. The command job returns bounded stdout. The proxy
+  reports readiness and a terminal outcome that `peer_proxy_records.py` checks
+  against the exact plan and process generation.
 
 Run the offline tests from the repository root.
 
@@ -47,6 +54,11 @@ Run the offline tests from the repository root.
 python3 -B -Werror::ResourceWarning -m unittest discover \
   -s docs/prds/spikes/i4f/google-peer-image-acquisition -p 'test_*.py'
 ```
+
+The guest supervisor invokes the two process entrypoints with the pinned
+`/usr/bin/python3 -EBsS`, absolute script paths, a closed environment and `/` as
+working directory. Its root-owned source inventory covers all imported sibling
+modules and excludes unmanifested files, including bytecode caches.
 
 Before acquisition, the executable guest package must pin the Podman binary and effective
 registry configuration, enforce the reviewed firewall and account lifetime, confirm the
