@@ -106,3 +106,7 @@ The guest check also verifies rootless Podman helper lifetime. Podman can retain
 namespace pause process, including when namespace file handles are unavailable.
 The package has to demonstrate empty role cgroups on the pinned guest kernel and
 Podman build before using their output.
+
+The [data-only preflight](DATA_ONLY_PREFLIGHT.md) measures the isolated guest
+and hashes its tool files before any of those tools are invoked. Its mocked
+tests are included in the offline command above.
