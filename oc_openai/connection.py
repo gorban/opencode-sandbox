@@ -736,11 +736,15 @@ class Connection:
                 with write_fence():
                     if before_write is not None:
                         before_write()
-                    result = write()
-                    if catalog_capture is not None:
-                        catalog_capture.wrote(result)
-                    return result
+                    return self._write_with_catalog_capture(write, catalog_capture)
         return dispatch
+
+    @staticmethod
+    def _write_with_catalog_capture(write, catalog_capture):
+        result = write()
+        if catalog_capture is not None:
+            catalog_capture.wrote(result)
+        return result
 
     def _try_browser(self, target, cancellation):
         cancellation.check()

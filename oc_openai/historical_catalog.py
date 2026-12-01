@@ -10,9 +10,6 @@ import os
 import re
 import secrets
 
-from oc_providers.config import MAX_PROFILE_SET_MODELS_PER_MEMBER
-from oc_providers.contracts import is_valid_model_slug
-
 from .cli import MODEL
 from .connection_state import (
     CREATE_FLAGS,
@@ -54,6 +51,10 @@ def _identity(fd):
 
 
 def _project_models(models, observed_at):
+    # The source-only OpenAI proof does not include the provider catalog.
+    from oc_providers.config import MAX_PROFILE_SET_MODELS_PER_MEMBER
+    from oc_providers.contracts import is_valid_model_slug
+
     if (
         type(models) is not tuple
         or not 1 <= len(models) <= MAX_PROFILE_SET_MODELS_PER_MEMBER
