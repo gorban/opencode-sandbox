@@ -298,6 +298,13 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Ordinary GPT and Gemini launch
 
+- [ ] Review the inert Google provider-local relay construction staged by
+  `codex/google-local-relay-stage` under its
+  [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
+  [R8B amendment](spikes/i4f/google-local-relay/CONSTRUCTION_AMENDMENT_GATE1.md).
+  This slice pins and closes the three-file source manifest,
+  writes host-only one-shot state, and projects only an unprepared inert argv. It remains unwired
+  from the adapter and does not qualify runtime execution, credentials, text, or public launch.
 - [ ] Obtain Gate 1 security and general review of the
   [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
   One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
