@@ -220,7 +220,12 @@ def _socket_name(sock, operation):
         raise EvidenceError("Invalid local AF_UNIX endpoint form")
     if len(raw) > 108:
         raise EvidenceError("Unbounded local AF_UNIX endpoint form")
-    kind = "anonymous" if not raw else "abstract" if raw.startswith(b"\0") else "pathname"
+    if not raw:
+        kind = "anonymous"
+    elif raw.startswith(b"\0"):
+        kind = "abstract"
+    else:
+        kind = "pathname"
     return {"kind": kind, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 

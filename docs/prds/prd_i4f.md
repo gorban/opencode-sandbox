@@ -363,9 +363,10 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 - [x] Review the
   [credential-free peer identity fixture](spikes/i4f/google-local-relay/README.md) offline.
-  Both external reviewers cleared source at `b33a630`. The 32 offline checks cover the positive
-  control, Podman startup order, receipt validation and cleanup. The repository security suite
-  passed 528 checks with real Podman.
+  Both external reviewers cleared the initial source at `b33a630`. The offline checks cover the
+  positive control, Podman startup order, receipt validation and cleanup. The repository security
+  suite passed 528 checks with real Podman. [PR #212](https://github.com/gorban/opencode-sandbox/pull/212)
+  tracks the follow-up and CI results.
 - [ ] Pin and review the image acquisition and guest packages. Run two positive controls in an
   isolated guest and record receiver-local peer identity observations and verified cleanup.
 - [ ] Run the negative matrix before judging whether either endpoint needs separate custody.

@@ -1,10 +1,12 @@
 """Offline checks for the diagnostic scope and pidfd negative control."""
 
+from contextlib import nullcontext
 import hashlib
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
-import shutil
+from secrets import token_hex
 import socket
 import stat
 import subprocess
@@ -16,11 +18,12 @@ from unittest.mock import Mock, patch
 
 from peer_identity_calibrate import (
     EvidenceError as CalibrationEvidenceError, _BASE_DIGEST, _hash_regular_file,
-    _manifest, _source_receipt, _verify_imported_image,
+    _manifest, _private_directory, _regular_bytes, _source_receipt, _verify_imported_image,
 )
 from peer_identity_helper import one_exchange
 from peer_identity_guest import (
-    GuestPodman, PositiveControl, _bounded_run, _verify_created_relay,
+    GuestPodman, PositiveControl, _bounded_run, _open_private_source, _open_scratch_parent,
+    _read_pinned_helper, _verify_created_relay,
     _verify_infra_network, _verify_pod_network, _verify_process_placement,
     calibrate, distinct_task_selfcheck,
 )
@@ -29,6 +32,11 @@ from peer_identity_control import (
     observe_peer, parse_start_ticks, pidfs_identity,
     require_distinct_live_tasks,
 )
+
+
+# RFC 5737 TEST-NET-1 values used only in synthetic inspect output.
+_TEST_NET_ADDRESS = str(IPv4Address(bytes((192, 0, 2, 5))))
+_TEST_NET_GATEWAY = str(IPv4Address(bytes((192, 0, 2, 1))))
 
 
 class PidfdSelfCheckTests(unittest.TestCase):
@@ -100,8 +108,9 @@ class ProcessStatTests(unittest.TestCase):
         self.assertEqual(parse_start_ticks(b"42 (a ) tricky name) " + b" ".join(fields)), 12345)
         with self.assertRaises(EvidenceError):
             parse_start_ticks(b"42 (name) S 0")
+        invalid_ticks = b"42 (name) " + b" ".join(fields[:-1] + [b"-1"])
         with self.assertRaises(EvidenceError):
-            parse_start_ticks(b"42 (name) " + b" ".join(fields[:-1] + [b"-1"]))
+            parse_start_ticks(invalid_ticks)
 
     def test_live_namespace_link_drift_is_detected(self):
         with ProcessPin(os.getpid()) as pin:
@@ -120,6 +129,7 @@ class _Channel:
     def __init__(self, data):
         self.data = bytearray(data)
         self.sent = bytearray()
+        self.timeouts = []
 
     def recv(self, count):
         part = self.data[:count]
@@ -129,8 +139,8 @@ class _Channel:
     def sendall(self, data):
         self.sent.extend(data)
 
-    def settimeout(self, _seconds):
-        pass
+    def settimeout(self, seconds):
+        self.timeouts.append(seconds)
 
 
 class HelperFrameTests(unittest.TestCase):
@@ -144,6 +154,7 @@ class HelperFrameTests(unittest.TestCase):
                 patch("peer_identity_helper.time.monotonic", side_effect=(0.0, 0.5, 2.0)), \
                 self.assertRaises(EvidenceError):
             one_exchange(channel, deadline=1.0)
+        self.assertEqual(channel.timeouts, [1.0, 0.5])
 
     def test_one_bounded_nonce_after_local_observation(self):
         channel = _Channel(b"N" * 32)
@@ -158,13 +169,32 @@ class HelperFrameTests(unittest.TestCase):
 
     def test_truncated_or_extra_input_fails_closed(self):
         for data in (b"N" * 31, b"N" * 33):
+            channel = _Channel(data)
             with self.subTest(length=len(data)), \
                     patch("peer_identity_helper.observe_peer", return_value={}), \
                     self.assertRaises(EvidenceError):
-                one_exchange(_Channel(data))
+                one_exchange(channel)
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_scratch_parent_closes_child_when_intermediate_close_fails(self):
+        failure = OSError(5, "synthetic intermediate close")
+        with (patch("peer_identity_guest.os.open", side_effect=(41, 42)),
+              patch("peer_identity_guest.os.close", side_effect=(failure, None)) as close,
+              self.assertRaises(OSError) as caught):
+            _open_scratch_parent()
+        self.assertIs(caught.exception, failure)
+        self.assertEqual([args for args, _ in close.call_args_list], [(41,), (42,)])
+
+    def test_failed_directory_close_cannot_retry_the_previous_number(self):
+        control = PositiveControl.__new__(PositiveControl)
+        control.source_fd = 41
+        control.provider_fd = 42
+        with patch("peer_identity_guest.os.close", side_effect=(OSError(5, "synthetic"), None)) as close:
+            self.assertEqual(control._release_dirfds(), ["source_fd"])
+            self.assertEqual(control._release_dirfds(), [])
+        self.assertEqual([args for args, _ in close.call_args_list], [(41,), (42,)])
+
     def test_isolated_entrypoint_starts_without_unverified_sibling_imports(self):
         script = Path(__file__).with_name("peer_identity_calibrate.py")
         result = subprocess.run(("/usr/bin/python3", "-I", "-B", str(script), "--help"),
@@ -197,22 +227,34 @@ class CalibrationTests(unittest.TestCase):
 
     def test_bad_helper_hash_cleans_initial_owned_scratch(self):
         with tempfile.TemporaryDirectory(prefix="oc-peer-init-", dir="/var/tmp") as root:
-            source = Path(root) / "input"
+            parent = Path(root)
+            source = parent / "input"
             source.mkdir(mode=0o700)
-            for name in ("peer_identity_control.py", "peer_identity_helper.py"):
+            names = ("peer_identity_control.py", "peer_identity_helper.py")
+            for name in names:
                 (source / name).write_bytes(b"synthetic helper\n")
-            case = Path(tempfile.mkdtemp(prefix="oc-peer-init-case-", dir="/var/tmp"))
-            try:
-                with patch("peer_identity_guest.tempfile.mkdtemp", return_value=str(case)), \
-                        self.assertRaises(EvidenceError):
-                    PositiveControl(object(), image="a" * 64, source_dir=source,
-                                    source_hashes={name: "0" * 64 for name in
-                                                   ("peer_identity_control.py", "peer_identity_helper.py")},
-                                    mcs_level="s0:c1,c2")
-                self.assertFalse(case.exists())
-            finally:
-                if case.exists():
-                    shutil.rmtree(case)
+            suffix = token_hex(16)
+            case = parent / f"oc-google-peer-{suffix}"
+            self.assertFalse(os.path.lexists(case))
+            podman = object()
+            source_hashes = dict.fromkeys(names, "0" * 64)
+            real_fstat = os.fstat
+            parent_stat = parent.stat()
+
+            def scratch_parent_stat(descriptor):
+                info = real_fstat(descriptor)
+                if (info.st_dev, info.st_ino) == (parent_stat.st_dev, parent_stat.st_ino):
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o1777)
+                return info
+
+            with patch("peer_identity_guest._SCRATCH_PARENT", parent), \
+                    patch("peer_identity_guest.os.fstat", side_effect=scratch_parent_stat), \
+                    patch("peer_identity_guest.secrets.token_hex", return_value=suffix) as allocate, \
+                    self.assertRaisesRegex(EvidenceError, "Helper source bytes differ from pin"):
+                PositiveControl(podman, image="a" * 64, source_dir=source,
+                                source_hashes=source_hashes, mcs_level="s0:c1,c2")
+            allocate.assert_called_once_with(16)
+            self.assertFalse(os.path.lexists(case))
 
     def test_timed_out_create_uses_only_exact_private_idfile_for_cleanup(self):
         class Podman:
@@ -251,10 +293,12 @@ class CalibrationTests(unittest.TestCase):
         control.container_id = "a" * 64
         control.pod_id = "b" * 64
         control.podman = Podman()
-        with self.assertRaisesRegex(ValueError, "original") as caught:
-            with control:
-                raise ValueError("original")
-        self.assertTrue(any("cleanup also failed" in note for note in caught.exception.__notes__))
+        original = ValueError("original")
+
+        with self.assertRaises(ValueError) as caught, control:
+            raise original
+        self.assertIs(caught.exception, original)
+        self.assertTrue(any("cleanup also failed" in note for note in original.__notes__))
 
     def test_selfcheck_kills_unpinned_child_without_masking_pidfd_failure(self):
         child = SimpleNamespace(pid=123, kill=Mock(), wait=Mock())
@@ -440,6 +484,70 @@ class CalibrationTests(unittest.TestCase):
 
 
 class PackagePinTests(unittest.TestCase):
+    def test_private_directory_walks_close_new_descriptor_after_old_close_error(self):
+        def calibration_walk():
+            with _private_directory("/fixture"):
+                self.fail("Expected a synthetic close failure before directory use")
+
+        def guest_walk():
+            _open_private_source(Path("/fixture"))
+
+        for walk in (calibration_walk, guest_walk):
+            failure = OSError(5, "synthetic parent close")
+            with (self.subTest(walk=walk.__name__),
+                  patch.object(os, "open", side_effect=(41, 42)),
+                  patch.object(os, "close", side_effect=(failure, None)) as close,
+                  self.assertRaises(OSError) as caught):
+                walk()
+            self.assertIs(caught.exception, failure)
+            self.assertEqual([args for args, _ in close.call_args_list], [(41,), (42,)])
+
+    def test_guest_file_readers_refuse_nonregular_input_before_reading(self):
+        parent_fd, input_fd = 41, 42
+        filename = "synthetic-input"
+        control = PositiveControl.__new__(PositiveControl)
+        control.root_fd = parent_fd
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        for reader, arguments in (
+            (_read_pinned_helper, (parent_fd, filename, "a" * 64)),
+            (control._read_idfile, (filename,)),
+        ):
+            with (
+                self.subTest(reader=reader.__name__),
+                patch("peer_identity_guest.os.open", return_value=input_fd) as open_input,
+                patch("peer_identity_guest.os.fstat", return_value=SimpleNamespace(st_mode=stat.S_IFIFO)),
+                patch("peer_identity_guest.os.read", return_value=b"") as read_input,
+                patch("peer_identity_guest.os.close") as close_input,
+            ):
+                with self.assertRaises(EvidenceError):
+                    reader(*arguments)
+                open_input.assert_called_once_with(filename, flags, dir_fd=parent_fd)
+                read_input.assert_not_called()
+                close_input.assert_called_once_with(input_fd)
+
+    def test_file_readers_open_nonblocking_before_rejecting_nonregular_input(self):
+        parent_fd, input_fd = 41, 42
+        filename = "synthetic-archive"
+        fifo_info = SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        for reader, arguments in (
+            (_regular_bytes, (parent_fd, filename, 1024)),
+            (_hash_regular_file, (f"/fixture/{filename}", 1024)),
+        ):
+            with self.subTest(reader=reader.__name__):
+                with (
+                    patch("peer_identity_calibrate._private_directory", return_value=nullcontext(parent_fd)),
+                    patch("peer_identity_calibrate.os.open", return_value=input_fd) as open_input,
+                    patch("peer_identity_calibrate.os.fstat", return_value=fifo_info),
+                    patch("peer_identity_calibrate.os.read") as read_input,
+                    patch("peer_identity_calibrate.os.close") as close_input,
+                    self.assertRaises(CalibrationEvidenceError),
+                ):
+                    reader(*arguments)
+                open_input.assert_called_once_with(filename, flags, dir_fd=parent_fd)
+                read_input.assert_not_called()
+                close_input.assert_called_once_with(input_fd)
+
     def test_source_receipt_and_imported_layer_list_must_agree(self):
         receipt = {
             "schema": "google-peer-source-image-v1", "requested_digest": _BASE_DIGEST,
@@ -451,13 +559,15 @@ class PackagePinTests(unittest.TestCase):
             raw = json.dumps(receipt).encode()
             path.write_bytes(raw)
             path.chmod(0o600)
-            parsed = _source_receipt(str(path), hashlib.sha256(raw).hexdigest())
+            receipt_path = str(path)
+            digest = hashlib.sha256(raw).hexdigest()
+            parsed = _source_receipt(receipt_path, digest)
             self.assertEqual(parsed, receipt)
             with self.assertRaises(CalibrationEvidenceError):
-                _source_receipt(str(path), "0" * 64)
+                _source_receipt(receipt_path, "0" * 64)
             path.chmod(0o644)
             with self.assertRaises(CalibrationEvidenceError):
-                _source_receipt(str(path), hashlib.sha256(raw).hexdigest())
+                _source_receipt(receipt_path, digest)
         class Podman:
             def __init__(self, layers):
                 self.layers = layers
@@ -468,8 +578,9 @@ class PackagePinTests(unittest.TestCase):
                     "RootFS": {"Layers": self.layers},
                 }]).encode())
         _verify_imported_image(Podman(receipt["diff_ids"]), receipt)
+        wrong_layers = Podman(["sha256:" + "c" * 64])
         with self.assertRaises(CalibrationEvidenceError):
-            _verify_imported_image(Podman(["sha256:" + "c" * 64]), receipt)
+            _verify_imported_image(wrong_layers, receipt)
 
     def test_pod_network_and_membership_are_pinned(self):
         pod_id = "a" * 64
@@ -518,7 +629,7 @@ class PackagePinTests(unittest.TestCase):
             {"HostConfig": {**detail["HostConfig"], "PortBindings": {"80/tcp": [{}]}}},
             {"NetworkSettings": {**detail["NetworkSettings"], "Ports": {"80/tcp": [{}]}}},
             {"NetworkSettings": {"Ports": {}, "Networks": {
-                "none": {"IPAddress": "10.88.0.5", "Gateway": "10.88.0.1"}}}},
+                "none": {"IPAddress": _TEST_NET_ADDRESS, "Gateway": _TEST_NET_GATEWAY}}}},
         ):
             with self.subTest(changed=changed), self.assertRaises(EvidenceError):
                 _verify_infra_network({**detail, **changed}, pod_id, infra_id,
@@ -725,7 +836,7 @@ class PackagePinTests(unittest.TestCase):
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "ns:/run/netns/other"}},
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "container:" + "e" * 64}},
             {"NetworkSettings": {"Networks": {}, "Ports": {"80/tcp": [{}]}}},
-            {"NetworkSettings": {"Networks": {"none": {"IPAddress": "10.88.0.5"}}}},
+            {"NetworkSettings": {"Networks": {"none": {"IPAddress": _TEST_NET_ADDRESS}}}},
             {"HostConfig": {**detail["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
             {"HostConfig": {**detail["HostConfig"], "SecurityOpt": []}},
             {"HostConfig": {**detail["HostConfig"], "Memory": 0}},

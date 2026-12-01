@@ -26,6 +26,8 @@ _MAX_MANIFEST = 8192
 _MAX_RESULT = 65536
 _MAX_ARCHIVE = 512 * 1024 * 1024
 _BASE_DIGEST = "sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df"
+# Use nonblocking opens so a FIFO cannot stall the regular-file check.
+_INPUT_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def _closed_object(pairs):
@@ -47,8 +49,8 @@ def _private_directory(path):
         for part in path[1:].split("/"):
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                               dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
+            previous_fd, fd = fd, next_fd
+            os.close(previous_fd)
         info = os.fstat(fd)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o700):
@@ -61,7 +63,7 @@ def _private_directory(path):
 def _regular_bytes(parent_fd, name, limit, *, allowed_modes=(0o600, 0o644)):
     if type(name) is not str or name in ("", ".", "..") or "/" in name:
         raise EvidenceError("Invalid guest file name")
-    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd)
+    fd = os.open(name, _INPUT_FLAGS, dir_fd=parent_fd)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -86,8 +88,7 @@ def _regular_bytes(parent_fd, name, limit, *, allowed_modes=(0o600, 0o644)):
 
 def _hash_regular_file(path, limit):
     with _private_directory(str(Path(path).parent)) as parent_fd:
-        fd = os.open(Path(path).name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-                     dir_fd=parent_fd)
+        fd = os.open(Path(path).name, _INPUT_FLAGS, dir_fd=parent_fd)
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()

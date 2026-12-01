@@ -206,6 +206,13 @@ SUITES = (
          '-s', ORDINARY_DUAL_PROVIDER_SPIKE, '-p', 'test_attempt_closure.py'),
         unittest=True,
     ),
+    Suite(
+        'Offline Google peer identity calibration',
+        'docs/prds/spikes/i4f/google-local-relay/test_peer_identity_control.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/i4f/google-local-relay', '-p', 'test_peer_identity_control.py'),
+        unittest=True,
+    ),
     discover('Supply-chain pinning and image age invariants', 'test_supply_chain_pins.py'),
     discover('Workflow schema and plan compiler', 'test_oc_workflow_schema_plan.py'),
     discover('Workflow hardened SQLite store', 'test_oc_workflow_store.py'),

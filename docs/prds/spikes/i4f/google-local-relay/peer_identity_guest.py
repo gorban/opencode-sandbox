@@ -5,8 +5,8 @@ It has no command-line entry point. A later exact preboot package must pin its
 source/image/runtime and add the negative case matrix before execution.
 """
 
-import json
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +17,6 @@ import socket
 import stat
 import struct
 import subprocess
-import tempfile
 import time
 
 from peer_identity_control import (
@@ -30,7 +29,17 @@ _IMAGE = re.compile(r"[a-f0-9]{64}\Z")
 _LENGTH = struct.Struct("!I")
 _REPLY_LIMIT = 8192
 _NONCE_LENGTH = 32
-_MCS = re.compile(r"[^:]+:[^:]+:[^:]+:s0:c([0-9]{1,4}),c([0-9]{1,4})\Z")
+_MCS = re.compile(r"[^:]+:[^:]+:[^:]+:s0:c(\d{1,4}),c(\d{1,4})\Z", re.ASCII)
+_SOCKET_NAME = "provider.sock"
+_POD_IDFILE = "pod.id"
+_CONTAINER_IDFILE = "container.id"
+_RELAY_PYTHON = "/usr/local/bin/python3"
+_NO_NEW_PRIVILEGES = "no-new-privileges"
+_SCRATCH_PARENT = Path("/var/tmp")
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_REGULAR_INPUT_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_HELPER_LIMIT = 131072
+_COMMAND_OUTPUT_LIMIT = 65536
 _SO_COOKIE = getattr(socket, "SO_COOKIE", 57)
 _HELPER_FILES = ("peer_identity_control.py", "peer_identity_helper.py")
 _NETWORK_LEAK_FIELDS = (
@@ -87,8 +96,8 @@ def _open_private_source(path):
         for part in path.parts[1:]:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                               dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
+            previous_fd, fd = fd, next_fd
+            os.close(previous_fd)
         info = os.fstat(fd)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o700):
@@ -102,14 +111,14 @@ def _open_private_source(path):
 
 def _observed_socket(listener, pathname, provider_fd):
     fd_stat = os.fstat(listener.fileno())
-    name_stat = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
+    name_stat = os.stat(_SOCKET_NAME, dir_fd=provider_fd, follow_symlinks=False)
     if not stat.S_ISSOCK(fd_stat.st_mode) or not stat.S_ISSOCK(name_stat.st_mode):
         raise EvidenceError("Synthetic endpoint is not a socket")
     raw_cookie = listener.getsockopt(socket.SOL_SOCKET, _SO_COOKIE, 8)
     if len(raw_cookie) != 8:
         raise EvidenceError("Listener socket cookie is missing")
     label = os.getxattr(pathname, "security.selinux", follow_symlinks=False).rstrip(b"\0").decode("ascii")
-    after = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
+    after = os.stat(_SOCKET_NAME, dir_fd=provider_fd, follow_symlinks=False)
     if (name_stat.st_dev, name_stat.st_ino) != (after.st_dev, after.st_ino):
         raise EvidenceError("Socket pathname changed during SELinux observation")
     return {
@@ -142,9 +151,9 @@ def _verify_process_placement(expected, broker, infra, container_id, process_lab
             next_fd = os.open(unit.decode("ascii"),
                               os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                               dir_fd=directory_fd)
-            if directory_fd != root_fd:
-                os.close(directory_fd)
-            directory_fd = next_fd
+            previous_fd, directory_fd = directory_fd, next_fd
+            if previous_fd != root_fd:
+                os.close(previous_fd)
         def read_member(name):
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                          dir_fd=directory_fd)
@@ -155,9 +164,11 @@ def _verify_process_placement(expected, broker, infra, container_id, process_lab
         members = read_member("cgroup.procs")
         stats = read_member("cgroup.stat")
     finally:
-        if directory_fd != root_fd:
-            os.close(directory_fd)
-        os.close(root_fd)
+        try:
+            if directory_fd != root_fd:
+                os.close(directory_fd)
+        finally:
+            os.close(root_fd)
     if members != f"{expected.pid}\n".encode("ascii"):
         raise EvidenceError("Relay container cgroup has a different process census")
     stat_lines = stats.splitlines()
@@ -219,6 +230,18 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
     if (detail.get("Pod") != pod_id or detail.get("Image", "").removeprefix("sha256:") != image
             or detail.get("IsInfra") is not False):
         raise EvidenceError("Synthetic relay container identity changed")
+    _verify_relay_isolation_flags(detail, infra_id, mcs_level)
+    _verify_relay_mounts(detail, provider, source)
+    _verify_relay_command(detail)
+    mount_label = detail.get("MountLabel", "")
+    process_label = detail.get("ProcessLabel", "")
+    if (process_label != f"system_u:system_r:container_t:{mcs_level}"
+            or mount_label != f"system_u:object_r:container_file_t:{mcs_level}"):
+        raise EvidenceError("Synthetic relay labels have different MCS")
+    return process_label, mount_label
+
+
+def _verify_relay_isolation_flags(detail, infra_id, mcs_level):
     host = detail.get("HostConfig", {})
     network = detail.get("NetworkSettings") or {}
     drops = host.get("CapDrop")
@@ -233,9 +256,9 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
             or host.get("PidsLimit") != 64
             or normalized_drops not in ({"ALL"}, _PODMAN_DEFAULT_CAPS) or host.get("CapAdd")
             or host.get("SecurityOpt") not in (
-                ["no-new-privileges"],
-                ["no-new-privileges", f"label=level:{mcs_level}"],
-                [f"label=level:{mcs_level}", "no-new-privileges"],
+                [_NO_NEW_PRIVILEGES],
+                [_NO_NEW_PRIVILEGES, f"label=level:{mcs_level}"],
+                [f"label=level:{mcs_level}", _NO_NEW_PRIVILEGES],
             )
             or host.get("NetworkMode") != "container:" + infra_id
             or host.get("PortBindings") not in (None, {}, [])
@@ -244,6 +267,9 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
             or detail.get("EffectiveCaps") not in (None, [])
             or not _network_has_no_route(network)):
         raise EvidenceError("Synthetic relay isolation flags changed")
+
+
+def _verify_relay_mounts(detail, provider, source):
     mounts = detail.get("Mounts")
     expected = {"/provider": str(provider), "/source": str(source)}
     if type(mounts) is not list or len(mounts) != 2:
@@ -257,9 +283,12 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
                 or item.get("Propagation") != "rprivate"
                 or not {"nosuid", "nodev", "noexec"} <= set(item.get("Options") or ())):
             raise EvidenceError("Synthetic relay mount differs from pin")
+
+
+def _verify_relay_command(detail):
     config = detail.get("Config", {})
     entry = config.get("Entrypoint")
-    if entry not in ("/usr/local/bin/python3", ["/usr/local/bin/python3"]):
+    if entry not in (_RELAY_PYTHON, [_RELAY_PYTHON]):
         raise EvidenceError("Synthetic relay entrypoint changed")
     if config.get("Cmd") != ["-B", "/source/peer_identity_helper.py"] or config.get("User") != "0:0":
         raise EvidenceError("Synthetic relay command changed")
@@ -272,12 +301,6 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
                    and item.partition("=")[0] not in {"PYTHON_VERSION", "PYTHON_SHA256"}
                    for item in env)):
         raise EvidenceError("Unexpected provider or network environment")
-    mount_label = detail.get("MountLabel", "")
-    process_label = detail.get("ProcessLabel", "")
-    if (process_label != f"system_u:system_r:container_t:{mcs_level}"
-            or mount_label != f"system_u:object_r:container_file_t:{mcs_level}"):
-        raise EvidenceError("Synthetic relay labels have different MCS")
-    return process_label, mount_label
 
 
 class GuestPodman:
@@ -342,151 +365,249 @@ class GuestPodman:
         return snapshot
 
 
+def _command_time_left(argv, timeout, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return remaining
+
+
+def _read_command_stream(selector, stream, output):
+    data = os.read(stream.fileno(), min(_COMMAND_OUTPUT_LIMIT,
+                                        _COMMAND_OUTPUT_LIMIT + 1 - len(output)))
+    if not data:
+        selector.unregister(stream)
+        return
+    output.extend(data)
+    if len(output) > _COMMAND_OUTPUT_LIMIT:
+        raise EvidenceError("Unbounded Podman diagnostic")
+
+
+def _capture_command(process, argv, timeout, deadline):
+    outputs = {process.stdout: bytearray(), process.stderr: bytearray()}
+    with selectors.DefaultSelector() as selector:
+        for stream in outputs:
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = _command_time_left(argv, timeout, deadline)
+            for key, _ in selector.select(remaining):
+                _read_command_stream(selector, key.fileobj, outputs[key.fileobj])
+    remaining = _command_time_left(argv, timeout, deadline)
+    return subprocess.CompletedProcess(
+        argv, process.wait(timeout=remaining),
+        bytes(outputs[process.stdout]), bytes(outputs[process.stderr]),
+    )
+
+
+def _terminate_command(process, primary):
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            primary.add_note(f"Exact command kill failed: {error.errno}")
+    try:
+        process.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        primary.add_note(f"Exact command reap failed: {type(error).__name__}")
+
+
+def _close_command_pipes(process, primary):
+    failed = False
+    for stream in (process.stdout, process.stderr):
+        try:
+            stream.close()
+        except OSError:
+            failed = True
+    if failed:
+        detail = "Exact command pipe close failed"
+        if primary is None:
+            raise EvidenceError(detail)
+        primary.add_note(detail)
+
+
 def _bounded_run(argv, env, timeout):
     """Capture a fixed command without retaining more than 64 KiB per stream."""
     process = subprocess.Popen(
         argv, env=env, cwd="/", stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True,
     )
-    outputs = {process.stdout: bytearray(), process.stderr: bytearray()}
     deadline = time.monotonic() + timeout
     primary_error = None
     try:
-        with selectors.DefaultSelector() as selector:
-            for stream in outputs:
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                for key, _ in selector.select(remaining):
-                    stream = key.fileobj
-                    data = os.read(stream.fileno(), min(65536, 65537 - len(outputs[stream])))
-                    if not data:
-                        selector.unregister(stream)
-                    else:
-                        outputs[stream].extend(data)
-                        if len(outputs[stream]) > 65536:
-                            raise EvidenceError("Unbounded Podman diagnostic")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        result = subprocess.CompletedProcess(
-            argv, process.wait(timeout=remaining),
-            bytes(outputs[process.stdout]), bytes(outputs[process.stderr]),
-        )
+        return _capture_command(process, argv, timeout, deadline)
     except BaseException as primary:
         primary_error = primary
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError as error:
-                primary.add_note(f"Exact command kill failed: {error.errno}")
-        try:
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            primary.add_note(f"Exact command reap failed: {type(error).__name__}")
+        _terminate_command(process, primary)
         raise
     finally:
-        close_failures = []
-        for stream in (process.stdout, process.stderr):
-            try:
-                stream.close()
-            except OSError:
-                close_failures.append("pipe-close")
-        if close_failures:
-            if primary_error is not None:
-                primary_error.add_note("Exact command pipe close failed")
-            else:
-                raise EvidenceError("Exact command pipe close failed")
-    return result
+        _close_command_pipes(process, primary_error)
+
+
+def _validate_control_pins(image, source_dir, source_hashes, mcs_level):
+    if type(image) is not str or _IMAGE.fullmatch(image) is None:
+        raise EvidenceError("Unpinned relay image")
+    if type(mcs_level) is not str:
+        raise EvidenceError("Unpinned relay MCS level")
+    _mcs(f"system_u:system_r:container_t:{mcs_level}")
+    source_path = Path(source_dir)
+    if not source_path.is_absolute() or ".." in source_path.parts:
+        raise EvidenceError("Invalid helper source path")
+    if (type(source_hashes) is not dict or not set(_HELPER_FILES) <= source_hashes.keys()
+            or any(type(source_hashes[name]) is not str
+                   or _ID.fullmatch(source_hashes[name]) is None for name in _HELPER_FILES)):
+        raise EvidenceError("Missing pinned helper source hashes")
+    return source_path
+
+
+def _new_scratch_name(parent_fd):
+    parent = os.fstat(parent_fd)
+    if parent.st_uid != 0 or stat.S_IMODE(parent.st_mode) != 0o1777:
+        raise EvidenceError("Synthetic scratch parent is not protected")
+    for _ in range(8):
+        name = "oc-google-peer-" + secrets.token_hex(16)
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        return name
+    raise EvidenceError("Could not allocate exclusive synthetic scratch")
+
+
+def _verify_owned_directory(fd):
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise EvidenceError("Synthetic scratch directory is not private")
+
+
+def _open_scratch_parent():
+    # Open each component without following a symlink, then verify the held
+    # sticky directory before using it to allocate or remove any basename.
+    var_fd = os.open(_SCRATCH_PARENT.parent, _DIR_FLAGS)
+    try:
+        tmp_fd = os.open(_SCRATCH_PARENT.name, _DIR_FLAGS, dir_fd=var_fd)
+    except BaseException as primary:
+        _close_failed_scratch_fd(var_fd, primary)
+        raise
+    try:
+        os.close(var_fd)
+    except BaseException as primary:
+        _close_failed_scratch_fd(tmp_fd, primary)
+        raise
+    return tmp_fd
+
+
+def _close_failed_scratch_fd(fd, primary):
+    try:
+        os.close(fd)
+    except Exception as error:
+        primary.add_note(f"Scratch descriptor close also failed: {type(error).__name__}")
+    except BaseException as error:
+        controls = (KeyboardInterrupt, SystemExit)
+        if not isinstance(primary, controls) or not isinstance(error, controls):
+            raise
+        primary.add_note(f"Scratch descriptor close also raised {type(error).__name__}")
+
+
+def _remove_initial_directory(name, parent_fd, child_fd, failures, failure):
+    try:
+        entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if child_fd is None:
+            if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid():
+                raise EvidenceError("Initial scratch directory ownership changed")
+        else:
+            _verify_held_directory(entry, child_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+    except (OSError, EvidenceError):
+        failures.append(failure)
+
+
+def _verify_held_directory(entry, child_fd):
+    held = os.fstat(child_fd)
+    if (not stat.S_ISDIR(entry.st_mode)
+            or (entry.st_dev, entry.st_ino) != (held.st_dev, held.st_ino)):
+        raise EvidenceError("Owned scratch directory identity changed")
+
+
+def _remove_scratch_members(directory_fd, names, failures, failure, *, missing_ok=False):
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            if not missing_ok:
+                failures.append(failure)
+        except OSError:
+            failures.append(failure)
+
+
+def _read_pinned_helper(source_fd, name, expected_hash):
+    input_fd = os.open(name, _REGULAR_INPUT_FLAGS, dir_fd=source_fd)
+    try:
+        info = os.fstat(input_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or not 0 < info.st_size <= _HELPER_LIMIT):
+            raise EvidenceError("Unpinned helper source metadata")
+        body = bytearray()
+        while len(body) <= _HELPER_LIMIT:
+            piece = os.read(input_fd, min(8192, _HELPER_LIMIT + 1 - len(body)))
+            if not piece:
+                break
+            body.extend(piece)
+        if (len(body) != info.st_size or len(body) > _HELPER_LIMIT
+                or hashlib.sha256(body).hexdigest() != expected_hash):
+            raise EvidenceError("Helper source bytes differ from pin")
+        return body
+    finally:
+        os.close(input_fd)
+
+
+def _write_pinned_helper(target_fd, name, body):
+    output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                        0o400, dir_fd=target_fd)
+    try:
+        view = memoryview(body)
+        while view:
+            written = os.write(output_fd, view)
+            if written <= 0:
+                raise EvidenceError("Helper staging write made no progress")
+            view = view[written:]
+        # Normalize the held file independently of umask for the read-only
+        # relay mount. Its guest-owned source directory remains private.
+        os.fchmod(output_fd, 0o444)
+        os.fsync(output_fd)
+    finally:
+        os.close(output_fd)
 
 
 class PositiveControl:
     """Own one fresh pod, container, socket and private scratch directory."""
 
     def __init__(self, podman, *, image, source_dir, source_hashes, mcs_level):
-        if type(image) is not str or _IMAGE.fullmatch(image) is None:
-            raise EvidenceError("Unpinned relay image")
-        if type(mcs_level) is not str:
-            raise EvidenceError("Unpinned relay MCS level")
-        _mcs(f"system_u:system_r:container_t:{mcs_level}")
-        source_path = Path(source_dir)
-        if not source_path.is_absolute() or ".." in source_path.parts:
-            raise EvidenceError("Invalid helper source path")
-        if (type(source_hashes) is not dict or not set(_HELPER_FILES) <= source_hashes.keys()
-                or any(type(source_hashes[name]) is not str
-                       or _ID.fullmatch(source_hashes[name]) is None for name in _HELPER_FILES)):
-            raise EvidenceError("Missing pinned helper source hashes")
+        self.source_dir = _validate_control_pins(image, source_dir, source_hashes, mcs_level)
         self.podman = podman
         self.image = image
-        self.source_dir = source_path
         self.source_hashes = source_hashes
         self.mcs_level = mcs_level
-        var_tmp_info = os.stat("/var/tmp", follow_symlinks=False)
-        if (not stat.S_ISDIR(var_tmp_info.st_mode) or var_tmp_info.st_uid != 0
-                or stat.S_IMODE(var_tmp_info.st_mode) != 0o1777):
-            raise EvidenceError("Synthetic scratch parent is not protected")
-        self.root = Path(tempfile.mkdtemp(prefix="oc-google-peer-", dir="/var/tmp"))
-        self.provider = self.root / "provider"
-        self.source = self.root / "source"
         self.input_source_fd = None
         self.tmp_fd = None
         self.root_fd = None
         self.provider_fd = None
         self.source_fd = None
+        self.root = None
+        self._scratch_children = []
         try:
-            self.input_source_fd = _open_private_source(source_path)
-            self.provider.mkdir(mode=0o700)
-            self.source.mkdir(mode=0o700)
-            self.tmp_fd = os.open("/var/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            self.root_fd = os.open(self.root.name,
-                                   os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                   dir_fd=self.tmp_fd)
-            self.provider_fd = os.open("provider",
-                                       os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                       dir_fd=self.root_fd)
-            self.source_fd = os.open("source",
-                                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                     dir_fd=self.root_fd)
+            self._prepare_scratch()
             self._stage_helpers()
         except BaseException as primary:
-            failures = []
-            for name in _HELPER_FILES:
-                try:
-                    if self.source_fd is not None:
-                        os.unlink(name, dir_fd=self.source_fd)
-                    else:
-                        (self.source / name).unlink(missing_ok=True)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    failures.append("helper-unlink")
-            for name, path in (("source", self.source), ("provider", self.provider)):
-                try:
-                    if self.root_fd is not None:
-                        os.rmdir(name, dir_fd=self.root_fd)
-                    else:
-                        path.rmdir()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    failures.append("directory-remove")
-            try:
-                if self.tmp_fd is not None:
-                    os.rmdir(self.root.name, dir_fd=self.tmp_fd)
-                else:
-                    self.root.rmdir()
-            except OSError:
-                failures.append("root-remove")
-            failures.extend(self._release_dirfds())
+            failures = self._cleanup_initial_scratch()
             if failures:
                 primary.add_note("Initial synthetic scratch cleanup uncertain: "
                                  + ",".join(failures))
             raise
-        self.socket_path = self.provider / "provider.sock"
+        self.socket_path = self.provider / _SOCKET_NAME
         self.listener = None
         self.accepted = None
         self._socket_vfs = None
@@ -498,18 +619,52 @@ class PositiveControl:
         self.container_create_attempted = False
         self._closed = False
 
+    def _prepare_scratch(self):
+        self.input_source_fd = _open_private_source(self.source_dir)
+        self.tmp_fd = _open_scratch_parent()
+        # Pin the root's basename before opening it so partial setup can recover it.
+        self.root = _SCRATCH_PARENT / _new_scratch_name(self.tmp_fd)
+        self.source = self.root / "source"
+        self.provider = self.root / "provider"
+        self.root_fd = os.open(self.root.name, _DIR_FLAGS, dir_fd=self.tmp_fd)
+        _verify_owned_directory(self.root_fd)
+        self.provider_fd = self._open_scratch_child("provider")
+        _verify_owned_directory(self.provider_fd)
+        self.source_fd = self._open_scratch_child("source")
+        _verify_owned_directory(self.source_fd)
+
+    def _open_scratch_child(self, name):
+        os.mkdir(name, mode=0o700, dir_fd=self.root_fd)
+        self._scratch_children.append(name)
+        return os.open(name, _DIR_FLAGS, dir_fd=self.root_fd)
+
+    def _cleanup_initial_scratch(self):
+        failures = []
+        if self.source_fd is not None:
+            _remove_scratch_members(self.source_fd, _HELPER_FILES, failures,
+                                    "helper-unlink", missing_ok=True)
+        for name in reversed(self._scratch_children):
+            _remove_initial_directory(name, self.root_fd, getattr(self, f"{name}_fd"),
+                                      failures, "directory-remove")
+        if self.root is not None:
+            _remove_initial_directory(self.root.name, self.tmp_fd, self.root_fd,
+                                      failures, "root-remove")
+        failures.extend(self._release_dirfds())
+        return failures
+
     def _read_idfile(self, name):
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-                         dir_fd=self.root_fd)
+            fd = os.open(name, _REGULAR_INPUT_FLAGS, dir_fd=self.root_fd)
         except FileNotFoundError:
             return None
         try:
             info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1):
+                raise EvidenceError("Invalid exact Podman ID file")
             raw = os.read(fd, 66)
             identifier = raw.rstrip(b"\n")
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                    or info.st_nlink != 1 or info.st_size != len(raw)
+            if (info.st_size != len(raw)
                     or raw not in (identifier, identifier + b"\n")
                     or _ID.fullmatch(identifier.decode("ascii")) is None):
                 raise EvidenceError("Invalid exact Podman ID file")
@@ -522,12 +677,11 @@ class PositiveControl:
         for name in ("source_fd", "provider_fd", "root_fd", "tmp_fd", "input_source_fd"):
             fd = getattr(self, name, None)
             if fd is not None:
+                setattr(self, name, None)
                 try:
                     os.close(fd)
                 except OSError:
                     failures.append(name)
-                else:
-                    setattr(self, name, None)
         return failures
 
     def _stage_helpers(self):
@@ -536,37 +690,8 @@ class PositiveControl:
         if source_fd is None or target_fd is None:
             raise EvidenceError("Helper source or target descriptor is missing")
         for name in _HELPER_FILES:
-            input_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                               dir_fd=source_fd)
-            try:
-                info = os.fstat(input_fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or info.st_nlink != 1 or not 0 < info.st_size <= 131072):
-                    raise EvidenceError("Unpinned helper source metadata")
-                body = bytearray()
-                while len(body) <= 131072:
-                    piece = os.read(input_fd, min(8192, 131073 - len(body)))
-                    if not piece:
-                        break
-                    body.extend(piece)
-                if (len(body) != info.st_size or len(body) > 131072
-                        or hashlib.sha256(body).hexdigest() != self.source_hashes[name]):
-                    raise EvidenceError("Helper source bytes differ from pin")
-            finally:
-                os.close(input_fd)
-            output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-                                0o400, dir_fd=target_fd)
-            try:
-                view = memoryview(body)
-                while view:
-                    written = os.write(output_fd, view)
-                    if written <= 0:
-                        raise EvidenceError("Helper staging write made no progress")
-                    view = view[written:]
-                os.fchmod(output_fd, 0o444)
-                os.fsync(output_fd)
-            finally:
-                os.close(output_fd)
+            body = _read_pinned_helper(source_fd, name, self.source_hashes[name])
+            _write_pinned_helper(target_fd, name, body)
         listing_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                              dir_fd=target_fd)
         try:
@@ -581,9 +706,9 @@ class PositiveControl:
         self.pod_create_attempted = True
         self.pod_id = self.podman.identifier(
             "pod", "create", "--network=none", "--infra=true",
-            "--pod-id-file", str(self.root / "pod.id"),
+            "--pod-id-file", str(self.root / _POD_IDFILE),
         )
-        if self._read_idfile("pod.id") != self.pod_id:
+        if self._read_idfile(_POD_IDFILE) != self.pod_id:
             raise EvidenceError("Podman pod ID file differs from created pod")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.settimeout(10)
@@ -592,7 +717,7 @@ class PositiveControl:
             self.listener.bind(str(self.socket_path))
         finally:
             os.umask(previous_umask)
-        bound = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
+        bound = os.stat(_SOCKET_NAME, dir_fd=self.provider_fd, follow_symlinks=False)
         self._socket_vfs = (bound.st_dev, bound.st_ino)
         if not stat.S_ISSOCK(bound.st_mode) or stat.S_IMODE(bound.st_mode) & 0o077:
             raise EvidenceError("Synthetic socket pathname is not private")
@@ -601,7 +726,7 @@ class PositiveControl:
         self.container_create_attempted = True
         self.container_id = self.podman.identifier(
             "container", "create", "--pod", self.pod_id, "--pull=never",
-            "--cidfile", str(self.root / "container.id"),
+            "--cidfile", str(self.root / _CONTAINER_IDFILE),
             "--http-proxy=false", "--image-volume=ignore", "--log-driver=none",
             "--restart=no", "--read-only", "--user=0:0", "--pid=private",
             "--ipc=private", "--cgroupns=private", "--cap-drop=ALL",
@@ -611,10 +736,10 @@ class PositiveControl:
             "--env", "HOME=/nonexistent",
             "--volume", f"{self.provider}:/provider:ro,Z,nosuid,nodev,noexec",
             "--volume", f"{self.source}:/source:ro,Z,nosuid,nodev,noexec",
-            "--entrypoint", "/usr/local/bin/python3", self.image,
+            "--entrypoint", _RELAY_PYTHON, self.image,
             "-B", "/source/peer_identity_helper.py",
         )
-        if self._read_idfile("container.id") != self.container_id:
+        if self._read_idfile(_CONTAINER_IDFILE) != self.container_id:
             raise EvidenceError("Podman container ID file differs from created container")
         self.infra_id = _verify_pod_network(
             self.podman.inspect_pod(self.pod_id), self.pod_id, self.container_id,
@@ -722,79 +847,75 @@ class PositiveControl:
             return
         self._closed = True
         failures = []
-        remote_failures = []
         for endpoint in (self.accepted, self.listener):
             if endpoint is not None:
                 try:
                     endpoint.close()
                 except OSError:
                     failures.append("socket-close")
-        for kind, name in (("container", "container.id"), ("pod", "pod.id")):
-            if getattr(self, f"{kind}_id", None) is None and getattr(
-                    self, f"{kind}_create_attempted", False):
-                try:
-                    recovered = self._read_idfile(name)
-                except (OSError, EvidenceError, UnicodeDecodeError):
-                    remote_failures.append(f"{kind}-idfile")
-                else:
-                    if recovered is None:
-                        remote_failures.append(f"{kind}-create-unknown")
-                    else:
-                        setattr(self, f"{kind}_id", recovered)
-        if self.container_id is not None:
-            try:
-                result = self.podman.run("rm", "--force", self.container_id, check=False)
-                if result.returncode != 0:
-                    remote_failures.append("container")
-                elif self.podman.run("container", "exists", self.container_id, check=False).returncode != 1:
-                    remote_failures.append("container-readback")
-            except (OSError, EvidenceError, subprocess.TimeoutExpired):
-                remote_failures.append("container-operation")
-        if self.pod_id is not None:
-            try:
-                result = self.podman.run("pod", "rm", "--force", self.pod_id, check=False)
-                if result.returncode != 0:
-                    remote_failures.append("pod")
-                elif self.podman.run("pod", "exists", self.pod_id, check=False).returncode != 1:
-                    remote_failures.append("pod-readback")
-            except (OSError, EvidenceError, subprocess.TimeoutExpired):
-                remote_failures.append("pod-operation")
+        remote_failures = self._remove_podman_resources()
         if remote_failures:
             raise EvidenceError("Exact synthetic Podman cleanup uncertain: "
                                 + ",".join(failures + remote_failures))
+        self._remove_owned_scratch(failures)
+        if failures:
+            raise EvidenceError("Exact synthetic scratch cleanup uncertain: " + ",".join(failures))
+
+    def _recover_podman_id(self, kind, name, failures):
+        if getattr(self, f"{kind}_id", None) is not None or not getattr(
+                self, f"{kind}_create_attempted", False):
+            return
         try:
-            current = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
-            socket_stat_failed = False
+            recovered = self._read_idfile(name)
+        except (OSError, EvidenceError, UnicodeDecodeError):
+            failures.append(f"{kind}-idfile")
+            return
+        if recovered is None:
+            failures.append(f"{kind}-create-unknown")
+        else:
+            setattr(self, f"{kind}_id", recovered)
+
+    def _remove_podman_resources(self):
+        failures = []
+        for kind, name in (("container", _CONTAINER_IDFILE), ("pod", _POD_IDFILE)):
+            self._recover_podman_id(kind, name, failures)
+        self._remove_podman_resource("container", self.container_id, ("rm",), failures)
+        self._remove_podman_resource("pod", self.pod_id, ("pod", "rm"), failures)
+        return failures
+
+    def _remove_podman_resource(self, kind, identifier, remove_command, failures):
+        if identifier is None:
+            return
+        try:
+            result = self.podman.run(*remove_command, "--force", identifier, check=False)
+            if result.returncode != 0:
+                failures.append(kind)
+            elif self.podman.run(kind, "exists", identifier, check=False).returncode != 1:
+                failures.append(f"{kind}-readback")
+        except (OSError, EvidenceError, subprocess.TimeoutExpired):
+            failures.append(f"{kind}-operation")
+
+    def _cleanup_socket_state(self):
+        try:
+            current = os.stat(_SOCKET_NAME, dir_fd=self.provider_fd, follow_symlinks=False)
         except FileNotFoundError:
-            current = None
-            socket_stat_failed = False
+            return False, self._socket_vfs is not None
         except OSError:
-            current = None
-            socket_stat_failed = True
-        socket_changed = (socket_stat_failed
-                          or (current is not None and self._socket_vfs is None)
-                          or (self._socket_vfs is not None and
-                              (current is None or (current.st_dev, current.st_ino) != self._socket_vfs
-                               or not stat.S_ISSOCK(current.st_mode))))
+            return False, True
+        changed = ((current.st_dev, current.st_ino) != self._socket_vfs
+                   or not stat.S_ISSOCK(current.st_mode))
+        return True, changed
+
+    def _remove_owned_scratch(self, failures):
+        socket_exists, socket_changed = self._cleanup_socket_state()
         if socket_changed:
             failures.append("socket-path-change")
-        for name in _HELPER_FILES:
-            try:
-                os.unlink(name, dir_fd=self.source_fd)
-            except OSError:
-                failures.append("scratch-helper-unlink")
-        for name in ("container.id", "pod.id"):
-            try:
-                os.unlink(name, dir_fd=self.root_fd)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                failures.append("scratch-idfile-unlink")
-        if current is not None and not socket_changed:
-            try:
-                os.unlink("provider.sock", dir_fd=self.provider_fd)
-            except OSError:
-                failures.append("scratch-socket-unlink")
+        _remove_scratch_members(self.source_fd, _HELPER_FILES, failures, "scratch-helper-unlink")
+        _remove_scratch_members(self.root_fd, (_CONTAINER_IDFILE, _POD_IDFILE), failures,
+                                "scratch-idfile-unlink", missing_ok=True)
+        if socket_exists and not socket_changed:
+            _remove_scratch_members(self.provider_fd, (_SOCKET_NAME,), failures,
+                                    "scratch-socket-unlink")
         for name, parent_fd, child_fd in (
             ("source", self.root_fd, self.source_fd),
             ("provider", self.root_fd, self.provider_fd),
@@ -802,15 +923,10 @@ class PositiveControl:
         ):
             try:
                 entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                held = os.fstat(child_fd)
-                if (not stat.S_ISDIR(entry.st_mode)
-                        or (entry.st_dev, entry.st_ino) != (held.st_dev, held.st_ino)):
-                    raise EvidenceError("Owned scratch directory identity changed")
+                _verify_held_directory(entry, child_fd)
                 os.rmdir(name, dir_fd=parent_fd)
             except (OSError, EvidenceError):
                 failures.append("scratch-dir-remove")
-        if failures:
-            raise EvidenceError("Exact synthetic scratch cleanup uncertain: " + ",".join(failures))
 
     def __enter__(self):
         return self
@@ -823,6 +939,69 @@ class PositiveControl:
                 raise
             _value.add_note(f"Synthetic cleanup also failed: {cleanup}")
         return False
+
+
+def _stop_selfcheck_child(child, pidfd):
+    try:
+        if pidfd is None:
+            child.kill()
+        elif pidfd_live(pidfd):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _reap_selfcheck_child(child):
+    try:
+        child.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=2)
+
+
+class _SelfcheckCleanup:
+    """Retain the first control exception until every owned resource is handled."""
+
+    def __init__(self):
+        self.failures = []
+        self.interrupt = None
+
+    def attempt(self, label, ordinary_errors, operation, *args):
+        try:
+            operation(*args)
+        except ordinary_errors:
+            self.failures.append(label)
+        except BaseException as error:
+            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            if self.interrupt is None:
+                self.interrupt = error
+
+    def finish(self, primary):
+        if self.interrupt is not None:
+            if self.failures:
+                self.interrupt.add_note("Disposable self-check cleanup also failed: "
+                                        + ",".join(self.failures))
+            if primary is not None and self.interrupt is not primary:
+                raise self.interrupt from primary
+            raise self.interrupt
+        if self.failures:
+            detail = "Disposable self-check cleanup uncertain: " + ",".join(self.failures)
+            if primary is None:
+                raise EvidenceError(detail)
+            primary.add_note(detail)
+
+
+def _clean_selfcheck(children, held, primary):
+    cleanup = _SelfcheckCleanup()
+    for index, child in enumerate(children):
+        pidfd = held[index] if index < len(held) else None
+        cleanup.attempt("signal", (OSError,), _stop_selfcheck_child, child, pidfd)
+    for child in children:
+        cleanup.attempt("reap", (OSError, subprocess.TimeoutExpired), _reap_selfcheck_child, child)
+    for pidfd in held:
+        cleanup.attempt("pidfd-close", (OSError,), os.close, pidfd)
+    cleanup.finish(primary)
 
 
 def distinct_task_selfcheck():
@@ -845,61 +1024,16 @@ def distinct_task_selfcheck():
         primary_error = error
         raise
     finally:
-        failures = []
-        control_error = None
-        for index, child in enumerate(children):
-            try:
-                if index < len(held):
-                    if pidfd_live(held[index]):
-                        signal.pidfd_send_signal(held[index], signal.SIGKILL)
-                else:
-                    child.kill()
-            except ProcessLookupError:
-                pass
-            except OSError:
-                failures.append("signal")
-            except (KeyboardInterrupt, SystemExit) as error:
-                control_error = control_error or error
-        for child in children:
-            try:
-                child.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                try:
-                    child.kill()
-                    child.wait(timeout=2)
-                except (OSError, subprocess.TimeoutExpired):
-                    failures.append("reap")
-            except OSError:
-                failures.append("reap")
-            except (KeyboardInterrupt, SystemExit) as error:
-                control_error = control_error or error
-        for pidfd in held:
-            try:
-                os.close(pidfd)
-            except OSError:
-                failures.append("pidfd-close")
-            except (KeyboardInterrupt, SystemExit) as error:
-                control_error = control_error or error
-        if control_error is not None:
-            if failures:
-                control_error.add_note("Disposable self-check cleanup also failed: "
-                                       + ",".join(failures))
-            if primary_error is not None:
-                raise control_error from primary_error
-            raise control_error
-        if failures:
-            detail = "Disposable self-check cleanup uncertain: " + ",".join(failures)
-            if primary_error is not None:
-                primary_error.add_note(detail)
-            else:
-                raise EvidenceError(detail)
+        _clean_selfcheck(children, held, primary_error)
 
 
 def calibrate(podman, *, image, source_dir, source_hashes):
     """Two fresh positives only; no directional or production verdict."""
     selfcheck = distinct_task_selfcheck()
     cases = []
-    categories = secrets.SystemRandom().sample(range(1024), 4)
+    # Draw without replacement directly from the OS-backed secure generator.
+    available = list(range(1024))
+    categories = [available.pop(secrets.randbelow(len(available))) for _ in range(4)]
     levels = []
     for pair in (categories[:2], categories[2:]):
         low, high = sorted(pair)
