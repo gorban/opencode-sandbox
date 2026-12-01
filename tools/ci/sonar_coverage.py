@@ -19,13 +19,16 @@ class Coverage:
     metrics: dict
 
 
-def canonical_report(output, source, measured):
+def canonical_report(output, source, measured, branched):
     """The report rewritten from validated values only.
 
     `measured` is `(required, empty)` from the trusted harness: the files that must have coverable
     lines, and the statement-free files that Coverage.py may list with none. Nothing else is kept.
+    Each file in `branched`, the cores, must also have branch data. A package module may have none.
     """
     required, empty = measured
+    if not set(branched) <= set(required):
+        raise PublishError('A file that must have branch data is not measured')
     if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
         raise PublishError('Coverage output has missing framing or exceeds the report limit')
     raw = output[len(REPORT_HEADER):].decode('utf-8')
@@ -53,8 +56,8 @@ def canonical_report(output, source, measured):
         line_limit = len((source / filename).read_bytes().splitlines())
         lines = XML.SubElement(XML.SubElement(classes, 'class', filename=filename), 'lines')
         metrics[filename] = canonical_lines(entry, lines, line_limit)
-    if not sum(counts['conditions_to_cover'] for counts in metrics.values()):
-        raise PublishError('Coverage XML has no branch data')
+    if not all(metrics[name]['conditions_to_cover'] for name in branched):
+        raise PublishError('A measured core has no branch coverage data')
     return Coverage(XML.tostring(report, encoding='utf-8', xml_declaration=True), metrics)
 
 

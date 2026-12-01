@@ -53,6 +53,10 @@ PACKAGES = {
         'test_claude_offline_upstream.py',
     ),
 }
+# The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
+# checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.
+INVENTORY_ENTRY_LIMIT = 5_000
+INVENTORY_BYTE_LIMIT = 32_000_000
 SUITES = tuple(dict.fromkeys([*CORES.values(), *(suite for suites in PACKAGES.values() for suite in suites)]))
 INCLUDE = (*CORES, *(f'{package}/*' for package in PACKAGES))
 
@@ -62,22 +66,50 @@ def within(name):
     return any(fnmatchcase(name, pattern) for pattern in INCLUDE)
 
 
-def statement_free(path):
+def statement_free(source, name):
     """True for a module that is empty or holds only a docstring, which Coverage.py reports with no lines."""
-    body = ast.parse(path.read_bytes(), filename=path.name).body
+    body = ast.parse(source, filename=name).body
     return not body or (len(body) == 1 and isinstance(body[0], ast.Expr)
                         and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str))
 
 
 def measured_files(root):
-    """The files a report must hold: those with coverable lines, and the statement-free ones."""
+    """The files a report must hold: those with coverable lines, and the statement-free ones.
+
+    Refuses a link anywhere in a measured package, including the package itself, and an inventory
+    beyond the fixed entry and byte limits. A package that does not exist contributes no file.
+    """
     required, empty = set(CORES), set()
+    entries = size = 0
+
+    def refuse(error):
+        raise error
+
     for package in PACKAGES:
-        for path in sorted((root / package).rglob('*.py')):
-            name = path.relative_to(root).as_posix()
-            if path.is_symlink() or not path.is_file():
-                raise ValueError(f'Measured path {name} is not a regular file')
-            (empty if statement_free(path) else required).add(name)
+        top = root / package
+        if top.is_symlink() or (top.exists() and not top.is_dir()):
+            raise ValueError(f'Measured package {package} is not a directory')
+        if not top.exists():
+            continue
+        for directory, folders, files in os.walk(top, onerror=refuse, followlinks=False):
+            folders.sort()
+            entries += len(folders) + len(files)
+            if entries > INVENTORY_ENTRY_LIMIT:
+                raise ValueError('Measured packages exceed the inventory entry limit')
+            for item in (*folders, *files):
+                path = Path(directory, item)
+                if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                    raise ValueError(f'Measured path {path.relative_to(root).as_posix()} is not a regular file')
+            for item in sorted(files):
+                if not item.endswith('.py'):
+                    continue
+                path = Path(directory, item)
+                name = path.relative_to(root).as_posix()
+                source = path.read_bytes()
+                size += len(source)
+                if size > INVENTORY_BYTE_LIMIT:
+                    raise ValueError('Measured packages exceed the inventory byte limit')
+                (empty if statement_free(source, name) else required).add(name)
     return required, empty
 
 

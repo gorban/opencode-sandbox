@@ -205,7 +205,7 @@ def measure(repo):
     sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
         raw = sandbox.measure(store, repo, tooling, wheel)
-    return coverage.canonical_report(raw, repo, measured)
+    return coverage.canonical_report(raw, repo, measured, wheel.CORES)
 
 
 def validate(opts):

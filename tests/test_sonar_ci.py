@@ -451,7 +451,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     """The PR supplies code and suites; the coverage numbers come only from main's harness."""
 
     @contextmanager
-    def validating(self, files):
+    def validating(self, files, report=None):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main')) as root, \
                 TemporaryDirectory() as tree:
             repo = Path(tree)
@@ -469,6 +469,8 @@ class TrustedMeasurementTest(unittest.TestCase):
             def measured(store, source, tooling, module):
                 seen.update(source=source, entry=(tooling / 'measure.py').read_text(),
                             ini=(tooling / 'coverage.ini').read_text(), module=module)
+                if report is not None:
+                    return coverage.REPORT_HEADER + report
                 return coverage.REPORT_HEADER + (
                     b'<coverage><packages><package><classes>'
                     + b''.join(f'<class filename="{core}"><lines><line number="1" hits="0" branch="true" '
@@ -515,6 +517,24 @@ class TrustedMeasurementTest(unittest.TestCase):
         self.assertEqual(sorted(receipt['counts']), sorted(wheel.CORES))
         for counts in receipt['counts'].values():
             self.assertEqual((counts['lines_to_cover'], counts['uncovered_lines']), (1, 1))
+
+    def test_a_core_without_branch_data_is_refused_even_when_a_module_has_some(self):
+        # PR #229 review: the per-core branch requirement survives the package rollout.
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        package = next(iter(wheel.PACKAGES))
+        first, second = sorted(wheel.CORES)
+        branch = b'<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = b'<line number="1" hits="1"/>'
+        report = (b'<coverage><packages><package><classes>'
+                  + b''.join(f'<class filename="{name}"><lines>'.encode() + lines + b'</lines></class>'
+                             for name, lines in ((first, flat), (second, branch), (f'{package}/m.py', branch)))
+                  + b'</classes></package></packages></coverage>')
+        with self.validating({'meta.json': meta}, report) as (opts, _seen, repo):
+            (repo / package).mkdir()
+            (repo / package / 'm.py').write_text('if a:\n    b()\n')
+            with self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+                ci.validate(opts)
+            self.assertFalse((opts.output / 'receipt.json').exists())
 
     def test_a_package_module_missing_from_the_report_fails_closed(self):
         # A PR that adds a module no suite imports: Coverage.py leaves it out of the report, so

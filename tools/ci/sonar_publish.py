@@ -212,7 +212,7 @@ def publish(opts, root, state, config):
     print(f'Measuring coverage for {revision.head} without credentials.', flush=True)
     with sandbox.private_store(root / 'measure-store') as store:
         raw = sandbox.measure(store, source, measurement, wheel)
-    report = coverage.canonical_report(raw, source, measured)
+    report = coverage.canonical_report(raw, source, measured, wheel.CORES)
     required = checkout.changed_cores(source, git_env, merge_base, revision, report.metrics)
     receipt = {'identity': identity, 'head': revision.head, 'base': revision.base, 'pr': revision.number,
                'head_repository': revision.repository, 'merge_base': merge_base,

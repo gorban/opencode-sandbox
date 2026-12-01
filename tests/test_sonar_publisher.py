@@ -1,5 +1,6 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -270,7 +271,7 @@ class CoverageTest(unittest.TestCase):
         )
 
     def decode(self, xml):
-        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, ({PATH}, set()))
+        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, ({PATH}, set()), {PATH})
 
     def test_rewrites_untrusted_metadata_and_counts(self):
         got = self.decode(self.body.replace('<coverage>', '<coverage ignored="anything">'))
@@ -303,7 +304,7 @@ class CoverageTest(unittest.TestCase):
         flat = '<line number="1" hits="1"/>'
         xml = self.entries(PATH, 'pkg/__init__.py', 'pkg/flat.py', lines={PATH: line, 'pkg/flat.py': flat})
         measured = ({PATH, 'pkg/flat.py'}, {'pkg/__init__.py'})
-        got = coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured)
+        got = coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured, {PATH})
         self.assertEqual(set(got.metrics), {PATH, 'pkg/flat.py'})
         self.assertEqual(got.metrics['pkg/flat.py'], {'lines_to_cover': 1, 'uncovered_lines': 0,
                                                       'conditions_to_cover': 0, 'uncovered_conditions': 0})
@@ -330,14 +331,64 @@ class CoverageTest(unittest.TestCase):
         }
         for name, xml in cases.items():
             with self.subTest(name), self.assertRaises(PublishError):
-                coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured)
+                coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured, {PATH})
+
+    def test_each_core_needs_its_own_branch_data(self):
+        # PR #229 review: branches in one file must not stand in for a core that has none.
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        branch = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        measured = ({PATH, 'pkg/flat.py'}, set())
+        branchless_core = self.entries(PATH, 'pkg/flat.py', lines={PATH: flat, 'pkg/flat.py': branch})
+        with self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+            coverage.canonical_report(coverage.REPORT_HEADER + branchless_core.encode(), self.source,
+                                      measured, {PATH})
+        branchless_module = self.entries(PATH, 'pkg/flat.py', lines={PATH: branch, 'pkg/flat.py': flat})
+        got = coverage.canonical_report(coverage.REPORT_HEADER + branchless_module.encode(), self.source,
+                                        measured, {PATH})
+        self.assertEqual(got.metrics['pkg/flat.py']['conditions_to_cover'], 0)
+        with self.assertRaisesRegex(PublishError, 'must have branch data is not measured'):
+            coverage.canonical_report(coverage.REPORT_HEADER + branchless_module.encode(), self.source,
+                                      measured, {PATH, 'other.py'})
+
+    def test_publisher_requires_branch_data_for_each_core(self):
+        # PR #229 review: the publisher path applies the same per-core rule as the consumer.
+        branch = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / 'tree'
+            (tree / 'oc_claude').mkdir(parents=True)
+            for core in wheel.CORES:
+                (tree / core).write_text('if a:\n    b()\n', encoding='ascii')
+            (tree / 'oc_claude/m.py').write_text('if a:\n    b()\n', encoding='ascii')
+            first, second = sorted(wheel.CORES)
+            raw = coverage.REPORT_HEADER + self.entries(
+                first, second, 'oc_claude/m.py', lines={first: flat, second: branch, 'oc_claude/m.py': branch},
+            ).encode()
+
+            @contextmanager
+            def store(_root):
+                yield Mock()
+
+            opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
+            with patch.object(checkout, 'resolve', return_value=REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(tree, {}, BASE)), \
+                    patch.object(cloud, 'download', return_value=b'wheel'), \
+                    patch.object(sandbox, 'measurement_inputs'), \
+                    patch.object(sandbox, 'private_store', store), \
+                    patch.object(sandbox, 'measure', return_value=raw), \
+                    redirect_stdout(StringIO()), \
+                    self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+                publish.publish(opts, root, (None, None), b'config')
 
     def test_requires_bounded_framing(self):
         with self.assertRaises(PublishError):
             self.decode('x' * coverage.REPORT_LIMIT)
         unframed = self.body.encode()
         with self.assertRaises(PublishError):
-            coverage.canonical_report(unframed, self.source, ({PATH}, set()))
+            coverage.canonical_report(unframed, self.source, ({PATH}, set()), {PATH})
 
 
 class CloudTest(unittest.TestCase):

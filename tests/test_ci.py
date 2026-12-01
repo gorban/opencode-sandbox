@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -86,6 +87,44 @@ class CoverageTests(unittest.TestCase):
                 make(self.package_tree(root))
                 with self.assertRaises(error):
                     core_coverage.measured_files(root)
+
+    def test_measured_inventory_refuses_links_special_files_and_oversized_trees(self):
+        # PR #229 review: coverage_check.py reads an ordinary checkout, so the inventory itself
+        # refuses links (including a linked package root) and is bounded.
+        def linked_root(root, package):
+            real = root / 'elsewhere'
+            package.rename(real)
+            package.symlink_to(real, target_is_directory=True)
+
+        cases = (
+            ('linked package root', linked_root, 'Measured package pkg is not a directory'),
+            ('package is a file', lambda root, package: (shutil.rmtree(package), package.write_text('')),
+             'Measured package pkg is not a directory'),
+            ('linked directory inside', lambda root, package: (package / 'loop').symlink_to(package),
+             'pkg/loop is not a regular file'),
+            ('linked non-Python file', lambda root, package: (package / 'data').symlink_to(package / 'notes.txt'),
+             'pkg/data is not a regular file'),
+            ('named pipe', lambda root, package: os.mkfifo(package / 'pipe'), 'pkg/pipe is not a regular file'),
+        )
+        for name, make, error in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True):
+                root = Path(directory)
+                make(root, self.package_tree(root))
+                with self.assertRaisesRegex(ValueError, re.escape(error)):
+                    core_coverage.measured_files(root)
+        for limit, value, error in (('INVENTORY_ENTRY_LIMIT', 5, 'entry limit'),
+                                    ('INVENTORY_BYTE_LIMIT', 40, 'byte limit')):
+            with self.subTest(limit), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                    patch.object(core_coverage, limit, value):
+                root = Path(directory)
+                self.package_tree(root)
+                with self.assertRaisesRegex(ValueError, error):
+                    core_coverage.measured_files(root)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True):
+            self.assertEqual(core_coverage.measured_files(Path(directory)), (set(core_coverage.CORES), set()))
 
     def test_suites_and_include_list_follow_the_cores_and_packages(self):
         self.assertEqual(core_coverage.SUITES[:2], tuple(core_coverage.CORES.values()))
@@ -201,7 +240,8 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
         self.assertEqual(calls['store'], scratch / 'store')
         self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
-        self.assertEqual(canonical.call_args.args, (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT)))
+        self.assertEqual(canonical.call_args.args,
+                         (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
 
 
 def workflow_blocks(lines, indent):

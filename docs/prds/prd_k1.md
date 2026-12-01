@@ -437,7 +437,12 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     on the runner's own Podman. The job stays advisory unless the owner makes it required.
   - The report must hold every module of a measured package. A module that no measured suite
     imports is missing, and the run fails. A module that holds no statements, such as a
-    docstring-only `__init__.py`, is accepted without lines and left out of the counters.
+    docstring-only `__init__.py`, is accepted without lines and left out of the counters. Each
+    root core must still have its own branch data (PR #229 review, P2).
+  - The inventory of measured files refuses a link anywhere in a measured package, including a
+    linked package directory, and anything but regular files and directories. It stops at 5,000
+    entries or 32 MB. The consumer's checkout is already a bounded regular-file tree, but
+    `coverage_check.py` reads an ordinary checkout (PR #229 review, P3).
   - Two lines of unreachable code were restructured, not excluded: the trailing `raise` in
     `fixture_protocol.read_answer` and the `parent is None` check in
     `PinnedProfile.verify_directory`. A contract test rejects `pragma: no cover` in measured files.
