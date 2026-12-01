@@ -1088,6 +1088,12 @@ def _narrow_discovery(
     return {key: instances[key]}
 
 
+def _validate_discovery_placement(placement: DiscoveryPlacement) -> None:
+    _require_discovery(type(placement) is DiscoveryPlacement and type(placement.ui_mode) is DiscoveryUiMode
+                       and type(placement.topology) is str
+                       and _DISCOVERY_TOPOLOGY.fullmatch(placement.topology) is not None)
+
+
 def _discovery_rules(
     policy: DiscoveryPolicy,
     context: DiscoveryContext,
@@ -1097,9 +1103,7 @@ def _discovery_rules(
                        and type(context.policy_head) is Control and _valid_discovery_digest(context.policy_store)
                        and _valid_discovery_digest(context.observation))
     placement = context.placement
-    _require_discovery(type(placement) is DiscoveryPlacement and type(placement.ui_mode) is DiscoveryUiMode
-                       and type(placement.topology) is str
-                       and _DISCOVERY_TOPOLOGY.fullmatch(placement.topology) is not None)
+    _validate_discovery_placement(placement)
     rule_placement = f"sandbox/{placement.ui_mode.value}/{placement.topology}"
     _require_discovery(type(policy) is DiscoveryPolicy and type(policy.head) is Control
                        and _valid_discovery_digest(policy.store) and policy.store == context.policy_store
@@ -1306,9 +1310,23 @@ def resolve_ordinary_observation_targets(
     Each scope identifies required evidence only. Eligibility is evaluated by
     the projector using the same inputs and the corresponding observations.
     """
-    instances, defaults, _ = _validated_discovery_inputs(config, context, policy)
+    plan = _resolve_ordinary_observation_plan(
+        config=config, context=context, policy=policy, provider_filter=provider_filter, selection=selection,
+    )
+    return tuple(target for target, _ in plan)
+
+
+def _resolve_ordinary_observation_plan(
+    *,
+    config: DiscoveryConfig,
+    context: DiscoveryContext,
+    policy: DiscoveryPolicy,
+    provider_filter: str = "",
+    selection: PersistedSelection | None = None,
+) -> tuple[tuple[DiscoveryTarget, RouteRule | None], ...]:
+    instances, defaults, rules = _validated_discovery_inputs(config, context, policy)
     narrowed = _narrow_discovery(instances, defaults, provider_filter, selection)
-    return tuple(DiscoveryTarget(instance.kind, instance.label) for instance in narrowed.values())
+    return tuple((DiscoveryTarget(*key), rules.get(key)) for key in narrowed)
 
 
 def project_ordinary_discovery(
