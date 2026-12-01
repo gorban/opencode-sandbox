@@ -97,6 +97,10 @@ class MergeCoreTest(unittest.TestCase):
         prompt = self.session.offer_export(self.owner, self.exporter.destination(leaf))
         return self.session.begin_export(self.owner, prompt, self.inputs.agent, output)
 
+    def test_merge_session_requires_an_owner(self):
+        with self.assertRaisesRegex(MergeError, "^Session owner is required$"):
+            MergeSession(None, "projects/example.txt", self.inputs)
+
     def test_typed_stub_and_preference_sources(self):
         settings = merge_preferences()
         self.assertIs(settings.mode, MergeMode.THREE_WAY)
