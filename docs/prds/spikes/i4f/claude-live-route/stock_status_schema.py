@@ -232,14 +232,14 @@ def _finite_float(value):
 def validate_status(stdout, stderr, expected, observed):
     """Refuse invalid capture/JSON integrity and classify valid schema discrepancies.
 
-    Bounded nonempty stdout must be a single JSON object even if the exit or
-    stderr makes the result inconclusive. Empty stdout has no shape to classify.
+    Stdout must contain a single bounded JSON object even if the exit or
+    stderr makes the result inconclusive.
     Incorrect outer receipt types are integrity failures. Well-formed JSON
     with incorrect candidate field types is inconclusive.
     No part of the input is included in the result or in the refusal message.
     """
     _check_capture(stdout, stderr, expected, observed)
-    fields = _decode(stdout) if stdout else {}
+    fields = _decode(stdout)
     if (
         observed.exit_status == 1
         and not stderr

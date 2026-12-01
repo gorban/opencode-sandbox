@@ -181,6 +181,7 @@ class StockStatusSchemaTests(unittest.TestCase):
 
     def test_integrity_refuses_malformed_or_unbounded_json(self):
         bad = (
+            b"",
             b"\xff",
             b" ",
             b"[]",
@@ -231,7 +232,6 @@ class StockStatusSchemaTests(unittest.TestCase):
 
     def test_verified_output_and_exit_discrepancies_are_inconclusive(self):
         for stdout, stderr, status in (
-            (b"", b"", 1),
             (capture(), MARKER.encode(), 1),
             (capture(), b"", 0),
             (capture(), b"", 2),
