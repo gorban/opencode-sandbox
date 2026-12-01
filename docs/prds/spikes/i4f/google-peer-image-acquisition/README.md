@@ -69,6 +69,10 @@ components for an isolated Fedora guest.
 - `peer_guest_listener.py` ties the listening socket to the exact proxy
   child through held guest procfs, cgroup and network-namespace evidence.
   Its readback establishes a bounded observation of the current listener.
+- `peer_deny_entry.py` observes a direct connection denial and an off-list
+  CONNECT using two guest loopback endpoints. The supervisor correlates these
+  observations with a reachable control listener, the installed firewall and
+  the exact proxy worker's denial receipt.
 
 Run the offline tests from the repository root.
 
