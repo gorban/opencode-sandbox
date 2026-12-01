@@ -1229,10 +1229,11 @@ class _HistoricalPins(ExitStack):
             if primary is not None:
                 raise selected from primary
             raise selected
-        if self._close_error is not None:
-            if primary is None:
-                raise self._close_error
-            primary.add_note("Google historical catalog descriptor cleanup is unavailable")
+        if self._close_error is None:
+            return False
+        if primary is None:
+            raise self._close_error
+        primary.add_note("Google historical catalog descriptor cleanup is unavailable")
         return False
 
 
