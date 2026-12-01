@@ -114,14 +114,18 @@ def _mounts(raw):
     return mounts
 
 
-def _capacity(tmp, mounts):
+def _capacity(mounts):
+    tmp = "/var/tmp"
     covers = [path for path in mounts if path == "/" or tmp == path or tmp.startswith(path + "/")]
     if not covers:
         raise PreflightError("Missing guest disk mount")
     fstype = mounts[max(covers, key=len)]
     if fstype not in _DISK:
         raise PreflightError("Guest temporary filesystem is not disk-backed")
-    with _opened(tmp, _DIR) as disk:
+    # Hold each component so a symlink cannot redirect the capacity probe.
+    with (_opened("/", _DIR) as root,
+          _opened("var", _DIR, parent=root) as var,
+          _opened("tmp", _DIR, parent=var) as disk):
         info = os.fstatvfs(disk)
     free_bytes = info.f_frsize * info.f_bavail
     dynamic_inodes = fstype == "btrfs" and info.f_files == info.f_favail == 0
@@ -191,7 +195,7 @@ def _observe(proc, expected_boot, deadline):
     mounts = _mounts(mountinfo)
     if _read_leaf("/sys/fs/selinux/enforce", 2, deadline) not in (b"1", b"1\n"):
         raise PreflightError("Guest SELinux is not enforcing")
-    tmp = _capacity("/var/tmp", mounts)
+    tmp = _capacity(mounts)
     # Pinned procfs magic link, opened read-only for identity.
     with (_opened("self/ns/net", _READ, parent=proc) as net,
           _opened("/sys/fs/cgroup", _DIR) as cgroup):

@@ -4,8 +4,10 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
+from pathlib import Path
 import stat
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -46,11 +48,12 @@ class ProbeTests(unittest.TestCase):
             sysname="Linux", release="6.16.4-100.fc42.x86_64", machine="x86_64",
         )))
         self.leaf = stack.enter_context(patch.object(preflight, "_read_leaf", side_effect=self.read_leaf))
+        self.open_directory = preflight._opened
         self.opened = stack.enter_context(patch.object(preflight, "_opened", side_effect=self.open_resource))
         stack.enter_context(patch.object(preflight, "_identity", side_effect=lambda fd: {"dev": 7, "ino": fd}))
         stack.enter_context(patch.object(preflight, "_python_pin",
                                          return_value=("/usr/bin/python3.14", ("stable alias",))))
-        stack.enter_context(patch.object(preflight.os, "fstatvfs", return_value=SimpleNamespace(
+        self.capacity = stack.enter_context(patch.object(preflight.os, "fstatvfs", return_value=SimpleNamespace(
             f_frsize=4096, f_bavail=1024, f_favail=1000, f_files=1111,
         )))
         self.binaries = stack.enter_context(patch.object(preflight, "_binary_pin", side_effect=self.binary_pin))
@@ -61,9 +64,15 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(parent, 31)
             self.net_opens += 1
             yield 39 if self.drift_net and self.net_opens > 1 else 33
+        elif path == "var":
+            self.assertEqual((parent, _flags), (34, preflight._DIR))
+            yield 35
+        elif path == "tmp":
+            self.assertEqual((parent, _flags), (35, preflight._DIR))
+            yield 36
         else:
             self.assertIsNone(parent)
-            yield {"/proc": 31, "/sys/fs/cgroup": 32, "/var/tmp": 34}[path]
+            yield {"/proc": 31, "/sys/fs/cgroup": 32, "/": 34}[path]
 
     def read_leaf(self, path, cap, deadline, *, parent=None):
         self.observations.append(path)
@@ -105,6 +114,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(report["network_namespace"], {"dev": 7, "ino": 33})
         self.assertEqual(report["var_tmp"], {"fstype": "xfs", "bytes_available": 4194304,
                                             "inodes_available": 1000})
+        self.capacity.assert_called_once_with(36)
         self.assertEqual(set(report["tools"]), {"python", "podman", "nft"})
         for name, pin in report["tools"].items():
             expected = {"path", "dev", "ino", "size", "sha256"}
@@ -183,6 +193,26 @@ class ProbeTests(unittest.TestCase):
                 self.markers = [_BOOT]
                 with self.assertRaises(preflight.PreflightError):
                     preflight.capture(_BOOT, _UID, _GID)
+        self.binaries.assert_not_called()
+
+    def test_capacity_rejects_symlinked_var_ancestor(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            other = root / "other"
+            (other / "tmp").mkdir(parents=True)
+            (root / "var").symlink_to(other, target_is_directory=True)
+
+            def open_resource(path, flags, *, parent=None):
+                if path in {"/", "/var/tmp"}:
+                    return self.open_directory(root / path.lstrip("/"), flags)
+                if path in {"var", "tmp"}:
+                    return self.open_directory(path, flags, parent=parent)
+                return self.open_resource(path, flags, parent=parent)
+
+            self.opened.side_effect = open_resource
+            with self.assertRaises(NotADirectoryError):
+                preflight.capture(_BOOT, _UID, _GID)
+        self.capacity.assert_not_called()
         self.binaries.assert_not_called()
 
     def test_non_enforcing_or_cross_mount_topology_refuses_binary_pins(self):
