@@ -346,6 +346,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   evidence. It binds the ordered stock TCP request bytes and the three local control records on a
   preconnected owner/relay pair to the same transferred descriptor. Physical producer qualification,
   relay accepted-FD census or reap, stock execution, and Human review remain open.
+- [x] Reconcile the fixture's dynamic local control connection in the versioned offline
+  attempt closure (`codex/full-dynamic-control-closure`). Its synthetic receipt retains both
+  stock TCP attempts and the one relay UNIX connect, validates the original descriptor transfer,
+  and leaves only the two TCP flows in the stock ledger. The independent physical observer
+  and stock-free calibration remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
