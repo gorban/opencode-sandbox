@@ -1,0 +1,167 @@
+# Shared UI contract: wave 1 implementation notes
+
+- Parent: [Gap M3.6](../../../prd_m3.md#concrete-gaps-and-checkboxes). Design:
+  [WALKTHROUGH.md](WALKTHROUGH.md) (Gate 1 reviewed, merged in PR #163) and [fixtures.md](fixtures.md).
+- Branch: `ui-contract`, a draft branch from `main` at `5de8cf9`. It merges into
+  `apps/dashboard/` only after the foundation lane seeds the base
+  ([prd_m3a3 order of work](../../../prd_m3a3.md#order-of-work)).
+- State: **draft, not for merge.** Gate 2 (review of the actual diff) is pending, and so are the
+  design questions below.
+
+Line numbers below are lines of WALKTHROUGH.md unless another file is named.
+
+## What wave 1 contains
+
+All under `apps/dashboard/src/lib/`. Every TypeScript module has a `*.spec.ts` beside it, and the
+lane's modules are at 100% line, branch, function and statement coverage.
+
+| Area | Files | Design |
+|---|---|---|
+| Schema core | `contract/schema/common.schema.json`, `envelope.schema.json`, `queries.schema.json`, `events.schema.json`, `surface.schema.json`, `index.json`, `DIGEST`; `contract/schema-index.ts` and its CLI | 1.1, 1.2, 1.4 to 1.6, 2.1, 2.2, 4.1 |
+| Commands | `contract/schema/commands.schema.json` | 1.3, 4.3 |
+| Parsing and text | `contract/parse.ts`, `contract/unicode.ts`, `contract/schema/unicode-policy.json` | 2.2, 2.5, 4.1 |
+| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema | 3, DP-35 to DP-40 |
+
+Not in wave 1: the lint (`contract/lint.ts`, L1 to L12), the generated TypeScript validators and
+types (`contract/generated/`), the conformance corpus (`fixtures/conformance/`), `contract/arming.ts`,
+the semantic-rule layer, and the approval-material oracle. The oracle is a guard file and lands in
+its own PR (DP-48).
+
+The draft harness in [harness/](harness/README.md) runs the specs until the foundation lane owns
+`package.json`. Run everything with:
+
+```bash
+docs/prds/spikes/m/ui-contract/harness/run.sh cover
+```
+
+## Review record (wave 1)
+
+Each stream had a Sonnet implementor and its own adversarial Opus reviewer. Reviewers reproduced
+every finding before reporting it.
+
+| Stream | Rounds | Outcome |
+|---|---|---|
+| Schema core | 5 | Round 1 HOLD (9 P2); round 4 HOLD (1 P2, a dropped `revoked` sandbox status); round 5 CLEAR |
+| Commands | 2 | Round 1 HOLD (1 P2: local copies of shared defs); round 2 CLEAR |
+| Parsing and Unicode | 2 | Round 1 HOLD (3 P2: number-token reasons, multi-defect ordering, missing `reject` list); round 2 CLEAR. 58,849 number tokens agree with a Python `json.loads` reference |
+| Fixtures | 3 | Round 1 HOLD (7 P2, `snapshot_seq` the main one); round 2 HOLD (1 P2: a fixture workflow renamed to `builtin/`); round 3 CLEAR. Digests agree with `oc_controller.Payload.digest()` on 56 adversarial cases |
+
+## Deviations from the walkthrough
+
+1. `index.json` carries `minor`, and `dispatch` is `{requests, responses, events, errors}`. 2.1
+   (1446-1449) lists neither.
+2. The Tier A kind-specific object is `kind_body`, not `body`, because lint L4 reserves `body` for
+   authored text.
+3. `inbox.get` selects its leaf on `source_kind` first and `gate_kind` second. Line 1530 names
+   `gate_kind` as the tag. Host-gate leaves have `source_kind` `host_workflow_engine` and
+   `lane_paused` true as constants, and normal leaves have status `pending`.
+4. Advisory (`-o`) inbox posts have their own working leaf (`kind: advisory`, no digest, actions
+   `snooze`, `navigate`, `dismiss` only). Design item `hi-2` loses its three `choose_option` buttons
+   and carries the option text as evidence lines (PENDING `design-advisory-leaf`, against DP-36).
+5. Overlay status cards and lane states are orchestrator-sourced `Authored`, not host status enums
+   (prd_n3 §2, "`-o` can never spoof host telemetry").
+6. Lint L9 prices a single-class pattern string at 1 byte per character, with a test that no class
+   holds `"`, `\` or a control character. That is the only reading under which the design's own
+   17,655-byte `workflow.start` figure holds. DP-03 says 6 bytes per code point.
+7. The `inbox.get` action union is tagged by `kind`: `ordinal` (1 to 8) is required on
+   `choose_option`, and `minutes` exists only on `snooze` and is optional (line 659).
+8. Self-chosen bounds where the design is silent: tree 3 projects × 6 sandboxes × 4 threads,
+   `approvals.list` 16 rows, `allowed_models` 4, `security_delta` 4, `target_scope` 4, `held_apart` 8,
+   thread events and mailbox 16, and others. Each is a `$comment` in the schema.
+9. `*` marks "any array index" in must-display and omission paths, registered as `path_notation`.
+   RFC 6901 has no wildcard.
+10. Fixtures keep the design's `fixture/choose-review-order` workflow with `origin: fixture`, which
+    is not in the release schema. The conformance spec maps it to `builtin` only to validate the
+    rest of the frame, and fails if `fixture` ever enters the schema enum.
+
+## Open questions
+
+### For the design owner
+
+1. Where `replayed: true` goes on a replayed command result (788, 937, 1361; fixtures.md 85). The
+   response schemas are closed, so today a replayed success would be `FRAME_INVALID`. This is the
+   `replayed-flag` gap.
+2. `Authored | Withheld` has no `const` tag, against L12 (144 against 2524-2527). Proposal: a named
+   L12 exception that selects on the presence of `placeholder`.
+3. Nullable values use `type: [T, "null"]`, which 2.2 does not describe. Today only the action label
+   uses it, and that label has no `Withheld` branch.
+4. The `*` element notation for per-element omissions (DP-12, 757-759).
+5. Templated inbox titles (code plus parameters, 2428-2433) have no wire shape: the `text-template`
+   gap. The `workflow-entry-body-source` gap (the `[Workflow:]` badge text) waits on the same shape.
+6. A host escalation that pauses no lane (design `hi-3`) has no leaf: the
+   `supervision-escalation-leaf` gap.
+7. Terminal pipeline stages (2031-2033) have no `stage_kind`: the `stage-kind-terminal` gap.
+8. Surfaces without a title (`surface-title-required` gap): prd_n3 §2 gives every surface row a
+   title column.
+9. The fixture workflow id: line 1995 (`(builtin|user)/<slug>`) against line 2041
+   (`fixture/...`), and which origin and provenance a fixture-only workflow carries.
+10. A TAB-only `task_title`: V16(c) (2957) says `blank`, but fixtures.md 240 and the stated check
+    order give `forbidden_char`. The implementation returns `forbidden_char`.
+11. `action_id`: 1.3 (210) puts it in `params`, and 4.3 (2569) lists it in the binding tuple. The
+    implementation follows 1.3.
+12. The depth pre-scan's treatment of stray closing brackets is unspecified. Some invisible
+    characters outside the 2.2 list (U+2065, U+206A to U+206F, U+E0000, U+E0080, U+E0100 to
+    U+E01EF) pass through.
+13. Which `Authored` positions are single-line and which multi-line. The proposal: multi-line
+    exactly where `x-oc-format` is `md_inert`.
+14. Line 1758 says "any U+0000" is `parse.string`. A raw NUL byte is `parse.syntax`, and only a
+    `\u0000` escape is `parse.string`.
+15. A code-review gate whose evidence is not spooled: `expected_artifact_digest` still binds a diff
+    the operator has no pager for (708-713).
+16. Whether `sandbox.mailbox` rows carry a badge (4.1's mailbox-message row at 2472).
+17. The shape of a closed decision row, and a resolve binding for advisory actions. Today advisory
+    actions cannot be sent, which fails closed.
+
+### For the host owners (PRD M coordination, PRD N)
+
+1. The host must serialise with compact separators (`separators=(",", ":")`,
+   `ensure_ascii=False`). The 17,655-byte figure and the 990-byte spare on the largest inbox view
+   both assume it.
+2. Projected fields that no digest covers: Tier A `status` and `requester_role`, and Tier B `kind`,
+   `status`, `lane_paused`, `source_kind`, `owner_role` and the tags. That conflicts with DP-30's
+   self-check, so either extend the digests or accept the `item_revision` bump as their cover.
+3. The `approval.decide` and `inbox.resolve` result shapes. `approval.decide` returns a status from
+   `oc_controller.State` (`approved | rejected | stale | expired`) and `receipt_id`, and
+   `inbox.resolve` returns `receipt_id`. Neither is confirmed.
+4. Working vocabularies, marked `working` in the schema: sandbox status, grant kind, badge, health
+   codes, lane state, event and outcome codes, operation, capability, channel, mailbox status, and
+   `advisory`.
+5. A format-version-1 approval has no `approvals.list` row. `requested_by` is typed as a role, not a
+   principal.
+6. `needs_reconcile` is a held-apart reason, and the run view has no field for a paused run's
+   reasons.
+7. Lists without paging: threads are capped at 4 per sandbox with no truncation flag, and
+   `targets.list` and `workflows.list` have no cursor. Tree paging is needed beyond 6 sandboxes in
+   one project.
+8. Rules the schema cannot express, which the semantic layer must enforce: distinct `choose_option`
+   ordinals, each action kind at most once, `Addr` and `HostUrl` grammar, the `workflow.start`
+   invalidate key equal to `request_id`, the `repo_id` first-character rule on `expected_repo_id`,
+   and refusing `-0` (Ajv accepts it).
+
+### For the Tauri lane
+
+1. Confirm `serde_json`'s error class for the number tokens `-01` and `1.5e`. The TypeScript and
+   Python profiles agree on them, and no Rust toolchain was available here.
+2. Compare `fixtures/host/hello-vectors.json` with an independent computation.
+
+### For the foundation lane
+
+1. Dev dependencies: `ajv` 8.20.0, `vitest` and `@vitest/coverage-v8`, `typescript`, `tsx` and
+   `@types/node`, pinned as in the harness lockfile and reviewed under prd_f.
+2. The fixture import lint rule (3.6), and `resolveJsonModule` in the project tsconfig.
+3. The fixture server stamps only the response `id` and the event `session.read_session_id`.
+
+## Wave 2
+
+- `contract/lint.ts` (L1 to L12), with the exceptions recorded during wave 1: L1 and L4 for `note`,
+  L3 for `error_code` and `enabled_op`, and L4 for `grant.name`.
+- Generated validators (Ajv standalone, the vendored `ucs2length`) and the types generator, with
+  `--check` modes.
+- The conformance corpus (`fixtures/conformance/`), including a depth-17 parse case.
+- The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
+- `contract/arming.ts` (DP-45).
+- Fixture follow-ups:
+  - each gap declares the paths and operations it may touch;
+  - a separate PENDING pair for `resolve.shape.decision-frame`;
+  - the `run-pl-03` restart scenario;
+  - the approval-twin anchors, once the oracle PR lands.
