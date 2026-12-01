@@ -367,7 +367,7 @@ def _valid_pos_int(value: object) -> bool:
     return type(value) is int and 0 < value <= _MAX_TICKS
 
 
-def _validate_json_value(value: object) -> None:
+def _validate_json_value(value: Any) -> None:
     if value is None or type(value) in (bool, int, str):
         return
     if type(value) is list:
@@ -383,7 +383,7 @@ def _validate_json_value(value: object) -> None:
     raise InvalidRequest()
 
 
-def _canonical_json_bytes(obj: object) -> bytes:
+def _canonical_json_bytes(obj: Any) -> bytes:
     _validate_json_value(obj)
     return json.dumps(
         obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -397,7 +397,7 @@ def compute_controller_body_digest(kind: str, body: dict[str, Any]) -> str:
     return sha256(_BODY_DIGEST_DOMAIN + _canonical_json_bytes({"body": body, "kind": kind})).hexdigest()
 
 
-def _valid_sorted_str_list(value: object, *, max_len: int | None = None) -> bool:
+def _valid_sorted_str_list(value: Any, *, max_len: int | None = None) -> bool:
     if type(value) is not list:
         return False
     if max_len is not None and len(value) > max_len:
@@ -407,7 +407,7 @@ def _valid_sorted_str_list(value: object, *, max_len: int | None = None) -> bool
     return value == sorted(set(value))
 
 
-def _validate_target_scope(scope: object) -> None:
+def _validate_target_scope(scope: Any) -> None:
     if type(scope) is not dict or set(scope.keys()) != _TARGET_SCOPE_KEYS:
         raise InvalidRequest()
     if type(scope["allow_remote_workers"]) is not bool:
@@ -420,7 +420,7 @@ def _validate_target_scope(scope: object) -> None:
         raise InvalidRequest()
 
 
-def _validate_run_inputs(inputs: object) -> None:
+def _validate_run_inputs(inputs: Any) -> None:
     if type(inputs) is not dict or set(inputs.keys()) != _RUN_INPUTS_KEYS:
         raise InvalidRequest()
     if (
@@ -490,7 +490,7 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
-def _validate_resume_entry(entry: object) -> None:
+def _validate_resume_entry(entry: Any) -> None:
     if type(entry) is not dict or set(entry.keys()) != _RESUME_ENTRY_KEYS:
         raise InvalidRequest()
     if (
@@ -517,7 +517,7 @@ def _validate_resume_entry(entry: object) -> None:
         raise InvalidRequest()
 
 
-def _validate_excluded_run(item: object) -> None:
+def _validate_excluded_run(item: Any) -> None:
     if type(item) is not dict or set(item.keys()) != _EXCLUDED_RUN_KEYS:
         raise InvalidRequest()
     reasons = item["exclusion_reasons"]

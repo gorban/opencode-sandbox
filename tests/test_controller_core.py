@@ -10,8 +10,11 @@ import unittest
 
 from oc_controller import (
     Attempt, Capability, CapacityExceeded, Conflict, Controller, Decision, Denied,
-    Intent, InvalidRequest, Job, Operation, Outcome, Principal, ProbeResult,
-    Proposal, Reason, Reference, Role, State, Subject, Worker,
+    Intent, InvalidRequest, Job, Operation, Outcome, Payload, Principal, ProbeResult,
+    Proposal, Reason, Reference, Role, State, Subject, TYPED_KIND_RESUME_BATCH,
+    TYPED_KIND_RUN_LEASE, TypedPayload, Unavailable, Worker,
+    compute_controller_body_digest, default_boottime_wall_bracket_clock,
+    default_boottime_wall_clock,
 )
 
 
@@ -657,6 +660,306 @@ class ControllerTest(unittest.TestCase):
             self.assertIs(self.adapter.dispatch(Attempt(request_id, 2), unsupported),
                           Outcome.DEFINITE_FAILURE)
         self.assertEqual(self.adapter.effects(), set())
+
+
+class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
+    """Cover Wave 1D TypedPayload, closed body validators, and bracketed CLOCK_BOOTTIME."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.adapter = Adapter()
+        self.core = Controller(
+            incarnation="01" * 16,
+            clock=self.clock,
+            lifetime=10,
+            workers=(Worker("worker-one", OPERATOR),),
+            jobs=(Job(SUBJECT, ORCHESTRATOR, proposal_budget=8),),
+            capabilities=(
+                Capability("probe-cap", Operation.PROBE, "target-one"),
+                Capability("apply-cap", Operation.APPLY, "target-one"),
+            ),
+            references=(
+                Reference("probe-ref", "probe-cap"),
+                Reference("apply-ref", "apply-cap"),
+            ),
+            adapter=self.adapter,
+        )
+        self.core._set_alias("alias-one", "target-one")
+
+    def _make_run_lease_body(self):
+        return {
+            "allowed_orchestrator_signals": [],
+            "autonomy": "nudge_bounded",
+            "blind_check_caps": {"max_spend_microusd": 0},
+            "decisions_caps": {"max_spend_microusd": 0},
+            "expires_at_ms": 1_750_000_060_000,
+            "inputs": {
+                "base_commit_sha": "a" * 40,
+                "instance_name": "lane-one",
+                "repo_id": "oc-sandbox",
+                "task_brief_md": "Run Wave 1D checks.",
+                "task_title": "Wave 1D task",
+            },
+            "is_resume_batch": False,
+            "lane_caps": {"max_review_rounds": 2, "max_spawns": 4, "max_turns": 12},
+            "nudge_caps": {"max_total": 0},
+            "owner_role": "operator",
+            "reachable_effects": ["acquire_lane_lease", "spawn_lane"],
+            "requested_by": "operator-session",
+            "resume_from_run_id": None,
+            "route_kind": "synthetic",
+            "run_id": "run_core_1",
+            "semantics_version": "wave1-statechart-v1",
+            "spec_digest": "b" * 64,
+            "target_scope": {
+                "allow_remote_workers": False,
+                "bound_targets": ["lane-one"],
+                "target_selector": "bound_targets",
+            },
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "workflow_plan_digest": "c" * 64,
+        }
+
+    def _make_resume_batch_body(self):
+        return {
+            "card_digest": "d" * 64,
+            "card_expires_at_us": 1_750_000_060_000_000,
+            "card_id": "card_core_1",
+            "daemon_incarnation": "e" * 64,
+            "eligible_entries": [
+                {
+                    "allowed_orchestrator_signals": [],
+                    "autonomy": "nudge_bounded",
+                    "fresh_lease_expires_at_us": 1_750_000_120_000_000,
+                    "head_hash": "f" * 64,
+                    "instance_name": "lane-one",
+                    "last_event_seq": 3,
+                    "reachable_effects": ["spawn_lane"],
+                    "remaining_limits_json": "{}",
+                    "reserved_grant_generation": 2,
+                    "route_kind": "synthetic",
+                    "run_id": "run_core_1",
+                    "spec_digest": "b" * 64,
+                    "started_by_role": "operator",
+                    "state_version": 2,
+                    "target_scope": {
+                        "allow_remote_workers": False,
+                        "bound_targets": ["lane-one"],
+                        "target_selector": "bound_targets",
+                    },
+                    "workflow_id": "builtin/prd-delivery-pipeline",
+                    "workflow_plan_digest": "c" * 64,
+                }
+            ],
+            "excluded_runs_with_reasons": [
+                {
+                    "exclusion_reasons": ["needs_reconcile"],
+                    "run_id": "run_ex_1",
+                    "state_version": 1,
+                    "workflow_id": "builtin/prd-delivery-pipeline",
+                }
+            ],
+            "operator_session_id": "sess_core_1",
+        }
+
+    def _make_paired_controller(self, sample_box, *, lifetime=100):
+        adapter = Adapter()
+        core = Controller(
+            incarnation="ab" * 16,
+            clock=lambda: sample_box[0],
+            lifetime=lifetime,
+            workers=(Worker("worker-one", OPERATOR),),
+            jobs=(Job(SUBJECT, ORCHESTRATOR, proposal_budget=32),),
+            capabilities=(
+                Capability("probe-cap", Operation.PROBE, "target-one"),
+                Capability("apply-cap", Operation.APPLY, "target-one"),
+            ),
+            references=(
+                Reference("probe-ref", "probe-cap"),
+                Reference("apply-ref", "apply-cap"),
+            ),
+            adapter=adapter,
+        )
+        core._set_alias("alias-one", "target-one")
+        return core, adapter
+
+    def test_boottime_clocks_and_payload_digest_validation(self):
+        b1, w1, b2 = default_boottime_wall_bracket_clock()
+        self.assertLessEqual(b1, b2)
+        self.assertGreater(w1, 0)
+        tb, wb = default_boottime_wall_clock()
+        self.assertGreaterEqual(tb, b1)
+        self.assertGreater(wb, 0)
+
+        req_id = self.core.propose(JOB, APPLY).request_id
+        v1 = self.core.view(OPERATOR, req_id).payload
+        with self.assertRaises(ValueError):
+            replace(v1, format_version=2).digest()
+
+        class _UnknownSub(Payload):
+            pass
+
+        sub = _UnknownSub(**asdict(v1))
+        with self.assertRaises(ValueError):
+            sub.digest()
+
+        valid_v2 = TypedPayload(
+            format_version=2,
+            incarnation=v1.incarnation,
+            request_id=v1.request_id,
+            revision=1,
+            subject=v1.subject,
+            operator_session=v1.operator_session,
+            intent=v1.intent,
+            operation=v1.operation,
+            alias=v1.alias,
+            pin=v1.pin,
+            scope="workflow_run_lease:run_core_1",
+            reference=v1.reference,
+            capability=v1.capability,
+            expires_at=v1.expires_at,
+            kind=TYPED_KIND_RUN_LEASE,
+            expires_at_ms=1_750_000_000_100,
+            body_digest="a" * 64,
+        )
+        self.assertEqual(len(valid_v2.digest()), 64)
+        for bad in (
+            replace(valid_v2, format_version=1),
+            replace(valid_v2, kind="other"),
+            replace(valid_v2, expires_at_ms=0),
+            replace(valid_v2, body_digest="bad"),
+        ):
+            with self.assertRaises(ValueError):
+                bad.digest()
+
+    def test_propose_typed_lifecycle_clocks_and_body_digest_guards(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        run_body = self._make_run_lease_body()
+        resume_body = self._make_resume_batch_body()
+
+        st_run = core.propose_typed(
+            JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=1_000
+        )
+        view_run = core.view(OPERATOR, st_run.request_id)
+        self.assertEqual(view_run.body, run_body)
+        view_run.body["inputs"]["task_title"] = "mutated"
+        self.assertEqual(core.view(OPERATOR, st_run.request_id).body["inputs"]["task_title"], "Wave 1D task")
+
+        st_res = core.propose_typed(
+            JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=resume_body, ttl_ms=1_000
+        )
+        self.assertEqual(core.view(OPERATOR, st_res.request_id).body, resume_body)
+
+        # Dual-clock _live: 2-tuple valid, trailing boot_after expired, wall expired, wall missing
+        sample_box[0] = (1_500, 1_750_000_000_500)
+        self.assertEqual(core.status(JOB, st_run.request_id).reason, Reason.APPROVAL_NEEDED)
+        sample_box[0] = (1_999, 1_750_000_000_500, 2_000)
+        self.assertEqual(core.status(JOB, st_run.request_id).reason, Reason.EXPIRED)
+        sample_box[0] = (1_500, 1_750_000_001_000, 1_500)
+        self.assertEqual(core.status(JOB, st_run.request_id).reason, Reason.EXPIRED)
+        sample_box[0] = 1_500  # wall_ms is None -> EXPIRED for TypedPayload
+        self.assertEqual(core.status(JOB, st_run.request_id).reason, Reason.EXPIRED)
+
+        # propose_typed error paths: non-APPLY_ONCE, bad ttl, missing wall, overflow, bad clock samples
+        sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(JOB, PROBE, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=100)
+        for bad_ttl in (0, 5_001, True, "100"):
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=bad_ttl)
+        for bad_sample in (
+            1_000,
+            (2_000, 1_750_000_000_000, 1_999),
+            ("bad", 1),
+            (1, "bad"),
+            ((1 << 63) - 1, 1_750_000_000_000, (1 << 63) - 1),
+            (1_000, (1 << 63) - 1, 1_000),
+        ):
+            sample_box[0] = bad_sample
+            with self.assertRaises(Unavailable):
+                core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=100)
+
+        # propose overflow & _mint_request_id collision guard
+        sample_box[0] = (1 << 63) - 1
+        with self.assertRaises(Unavailable):
+            core.propose(JOB, APPLY)
+        sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+        next_ordinal = core._admitted[SUBJECT] + 1
+        colliding_id = sha256(f"{core._incarnation}:{SUBJECT.channel}:{next_ordinal}".encode("ascii")).hexdigest()
+        core._requests[colliding_id] = object()
+        with self.assertRaises(RuntimeError):
+            core.propose(JOB, APPLY)
+        del core._requests[colliding_id]
+
+        # compute_controller_body_digest guard errors & non-JSON rejection
+        for args in (
+            ("bad_kind", run_body),
+            (TYPED_KIND_RUN_LEASE, ["not-a-dict"]),
+            (TYPED_KIND_RUN_LEASE, {1: "non-str-key"}),
+            (TYPED_KIND_RUN_LEASE, {"f": 1.5}),
+        ):
+            with self.assertRaises(InvalidRequest):
+                compute_controller_body_digest(*args)
+
+    def test_typed_body_validator_rejections(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_run = self._make_run_lease_body()
+        base_res = self._make_resume_batch_body()
+
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(JOB, APPLY, kind="unknown", body=base_run, ttl_ms=100)
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body="not-dict", ttl_ms=100)
+
+        run_bad_patches = [
+            {"extra_key": 1},
+            {"semantics_version": "bad"},
+            {"is_resume_batch": True},
+            {"resume_from_run_id": "run_0"},
+            {"route_kind": "invalid"},
+            {"inputs": "not-dict"},
+            {"inputs": {**base_run["inputs"], "task_title": ""}},
+            {"target_scope": "not-dict"},
+            {"target_scope": {**base_run["target_scope"], "allow_remote_workers": "no"}},
+            {"target_scope": {**base_run["target_scope"], "target_selector": "bad"}},
+            {"target_scope": {**base_run["target_scope"], "bound_targets": [""]}},
+            {"lane_caps": "not-dict"},
+            {"lane_caps": {**base_run["lane_caps"], "max_turns": -1}},
+            {"nudge_caps": {}},
+            {"nudge_caps": {"max_total": 0, "unknown": 1}},
+            {"nudge_caps": {"max_total": -1}},
+            {"decisions_caps": {}},
+            {"blind_check_caps": {"max_spend_microusd": -1}},
+            {"allowed_orchestrator_signals": "not-list"},
+            {"allowed_orchestrator_signals": [""]},
+            {"allowed_orchestrator_signals": ["b", "a"]},
+            {"reachable_effects": [f"eff_{i:02d}" for i in range(17)]},
+        ]
+        for patch_dict in run_bad_patches:
+            cand = {**base_run, **patch_dict}
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=cand, ttl_ms=100)
+
+        base_entry = base_res["eligible_entries"][0]
+        base_excl = base_res["excluded_runs_with_reasons"][0]
+        res_bad_patches = [
+            {"extra_key": 1},
+            {"card_digest": "bad"},
+            {"eligible_entries": "not-list"},
+            {"eligible_entries": [base_entry] * 17},
+            {"eligible_entries": ["not-dict"]},
+            {"eligible_entries": [{**base_entry, "route_kind": "bad"}]},
+            {"eligible_entries": [{**base_entry, "allowed_orchestrator_signals": ["b", "a"]}]},
+            {"eligible_entries": [{**base_entry, "reachable_effects": [f"e{i:02d}" for i in range(17)]}]},
+            {"excluded_runs_with_reasons": ["not-dict"]},
+            {"excluded_runs_with_reasons": [{**base_excl, "exclusion_reasons": [""]}]},
+        ]
+        for patch_dict in res_bad_patches:
+            cand = {**base_res, **patch_dict}
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=cand, ttl_ms=100)
 
 
 if __name__ == "__main__":

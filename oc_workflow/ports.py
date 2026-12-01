@@ -888,6 +888,27 @@ class InMemoryWorkflowLeasePort:
         self._grants[run_id] = grant
         return grant
 
+    def _verify_dual_clock_grant(
+        self,
+        grant: WorkflowRunLeaseGrant,
+        *,
+        run_id: str,
+        boottime_us: int | None,
+        boot_id: str | None,
+    ) -> None:
+        if grant.boottime_expires_at_us is None and grant.boot_id is None:
+            return
+        if boottime_us is None or boot_id is None:
+            raise LeaseCheckUnavailableError(
+                "BOOTTIME_SAMPLE_REQUIRED",
+                f"Dual-clock lease for {run_id} requires boottime_us and boot_id",
+            )
+        require_strict_int(boottime_us, label="boottime_us", min_value=0)
+        if grant.boot_id is None or not _digest_matches(grant.boot_id, boot_id):
+            raise WorkflowLeaseError("BOOT_ID_MISMATCH", f"Boot identity mismatch for {run_id}")
+        if grant.boottime_expires_at_us is None or grant.boottime_expires_at_us <= boottime_us:
+            raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease boottime expired for {run_id}")
+
     def verify_active_lease(
         self,
         txn: sqlite3.Connection,
@@ -910,17 +931,9 @@ class InMemoryWorkflowLeasePort:
             raise WorkflowLeaseError("LEASE_REVOKED_OR_MISSING", f"No active lease for {run_id}")
         if grant.expires_at_us <= now_us:
             raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease expired for {run_id}")
-        if grant.boottime_expires_at_us is not None or grant.boot_id is not None:
-            if boottime_us is None or boot_id is None:
-                raise LeaseCheckUnavailableError(
-                    "BOOTTIME_SAMPLE_REQUIRED",
-                    f"Dual-clock lease for {run_id} requires boottime_us and boot_id",
-                )
-            require_strict_int(boottime_us, label="boottime_us", min_value=0)
-            if grant.boot_id is None or not _digest_matches(grant.boot_id, boot_id):
-                raise WorkflowLeaseError("BOOT_ID_MISMATCH", f"Boot identity mismatch for {run_id}")
-            if grant.boottime_expires_at_us is None or grant.boottime_expires_at_us <= boottime_us:
-                raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease boottime expired for {run_id}")
+        self._verify_dual_clock_grant(
+            grant, run_id=run_id, boottime_us=boottime_us, boot_id=boot_id
+        )
         if grant.grant_generation != grant_generation:
             raise WorkflowLeaseError("GRANT_GENERATION_MISMATCH", f"Stale generation for {run_id}")
         if not _digest_matches(grant.daemon_incarnation, self._daemon_incarnation):

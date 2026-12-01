@@ -1569,13 +1569,12 @@ class WorkflowRestartController:
             require_boottime=self.require_clean_shutdown_guard,
         )
         if exp_reason is not None:
-            boot_revoke_reason = (
-                "lease_expired_before_boot"
-                if exp_reason == "lease_expired"
-                else f"{exp_reason}_before_boot"
-                if exp_reason == "lease_boottime_expired"
-                else exp_reason
-            )
+            if exp_reason == "lease_expired":
+                boot_revoke_reason = "lease_expired_before_boot"
+            elif exp_reason == "lease_boottime_expired":
+                boot_revoke_reason = "lease_boottime_expired_before_boot"
+            else:
+                boot_revoke_reason = exp_reason
             _revoke_run_in_tx(
                 conn,
                 run,
@@ -2589,6 +2588,31 @@ class WorkflowRestartController:
                 f"Lease durably or locally revoked for run {run_id!r}",
             )
 
+    def _compute_clamped_resume_boottime(
+        self,
+        *,
+        run_id: str,
+        fresh_lease_expires_at_us: int,
+        decision_now_us: int,
+        resume_boot_before_us: int,
+        resume_boot_after_us: int,
+        pinned_entry_boottime_exp: int | None,
+    ) -> int:
+        if fresh_lease_expires_at_us <= decision_now_us:
+            raise WorkflowStaleError(
+                "FRESH_LEASE_ALREADY_EXPIRED",
+                f"Proposed lease already expired for {run_id!r}",
+            )
+        remaining_wall_us = fresh_lease_expires_at_us - decision_now_us
+        if pinned_entry_boottime_exp is None:
+            return resume_boot_before_us + remaining_wall_us
+        if pinned_entry_boottime_exp <= resume_boot_after_us:
+            raise WorkflowStaleError(
+                "FRESH_LEASE_ALREADY_EXPIRED",
+                f"Pinned boottime lease expired for {run_id!r}",
+            )
+        return min(pinned_entry_boottime_exp, resume_boot_before_us + remaining_wall_us)
+
     def _validate_batch_entry_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -2639,23 +2663,14 @@ class WorkflowRestartController:
                 ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
                 f"Effective target scope drifted for {entry.run_id!r}",
             )
-        if entry.fresh_lease_expires_at_us <= decision_now_us:
-            raise WorkflowStaleError(
-                "FRESH_LEASE_ALREADY_EXPIRED",
-                f"Proposed lease already expired for {entry.run_id!r}",
-            )
-        remaining_wall_us = entry.fresh_lease_expires_at_us - decision_now_us
-        if pinned_entry_boottime_exp is not None:
-            if pinned_entry_boottime_exp <= resume_boot_after_us:
-                raise WorkflowStaleError(
-                    "FRESH_LEASE_ALREADY_EXPIRED",
-                    f"Pinned boottime lease expired for {entry.run_id!r}",
-                )
-            clamped_boot_exp = min(
-                pinned_entry_boottime_exp, resume_boot_before_us + remaining_wall_us
-            )
-        else:
-            clamped_boot_exp = resume_boot_before_us + remaining_wall_us
+        clamped_boot_exp = self._compute_clamped_resume_boottime(
+            run_id=entry.run_id,
+            fresh_lease_expires_at_us=entry.fresh_lease_expires_at_us,
+            decision_now_us=decision_now_us,
+            resume_boot_before_us=resume_boot_before_us,
+            resume_boot_after_us=resume_boot_after_us,
+            pinned_entry_boottime_exp=pinned_entry_boottime_exp,
+        )
         expected_rem = compute_remaining_limits_json(
             str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
         )

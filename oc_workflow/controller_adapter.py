@@ -386,7 +386,7 @@ def _run_bounded_io(
     def _worker() -> None:
         try:
             fn()
-        except BaseException as exc:
+        except Exception as exc:
             outcome[0] = exc
         finally:
             done.set()
