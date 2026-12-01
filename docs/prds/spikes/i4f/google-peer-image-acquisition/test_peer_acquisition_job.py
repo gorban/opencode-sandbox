@@ -71,11 +71,12 @@ class AcquisitionJobTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_identity_refusal_prevents_command_launch(self):
+        args = _argv("pull", self.raw)
         with (patch.object(job, "run_command") as run,
               patch.object(job, "require_unprivileged_uid", side_effect=GuestIdentityError("identity refused")),
               patch.object(job.os, "fdopen", return_value=io.BytesIO(self.raw)),
               self.assertRaises(GuestIdentityError)):
-            job.run_job(_argv("pull", self.raw), custody=self.custody)
+            job.run_job(args, custody=self.custody)
         run.assert_not_called()
 
     def test_plan_byte_limit_and_mandatory_eof_preserve_original_hash_binding(self):
@@ -86,21 +87,23 @@ class AcquisitionJobTests(unittest.TestCase):
                 self.assertEqual(job.run_job(_argv("pull", at_limit), custody=self.custody), b"")
             for raw, hashed in ((at_limit + b" ", at_limit + b" "), (self.raw + b"\n", self.raw)):
                 stream = _FragmentedPlan(raw)
+                args = _argv("pull", hashed)
                 with (self.subTest(size=len(raw)), patch.object(job.os, "fdopen", return_value=stream),
                       self.assertRaises((ValueError, job.AcquisitionJobError))):
-                    job.run_job(_argv("pull", hashed), custody=self.custody)
+                    job.run_job(args, custody=self.custody)
                 self.assertTrue(stream.closed)
         run.assert_called_once()
 
     def test_non_eof_stream_and_unsettled_or_oversized_stdout_are_refusals(self):
         stream = _FragmentedPlan(self.raw)
+        args = _argv("pull", self.raw)
         with (
             patch.object(stream, "read", return_value=None),
             patch.object(job.os, "fdopen", return_value=stream),
             patch.object(job, "run_command") as run,
             self.assertRaisesRegex(job.AcquisitionJobError, "EOF"),
         ):
-            job.run_job(_argv("pull", self.raw), custody=self.custody)
+            job.run_job(args, custody=self.custody)
         run.assert_not_called()
 
         for result, pending in ((b"x" * 73, False), ("text", False), (b"stdout", True)):
@@ -109,7 +112,7 @@ class AcquisitionJobTests(unittest.TestCase):
                   patch.object(CommandCustody, "pending", pending),
                   patch.object(job, "run_command", return_value=result),
                   self.assertRaisesRegex(job.AcquisitionJobError, "output or custody")):
-                job.run_job(_argv("pull", self.raw), custody=self.custody)
+                job.run_job(args, custody=self.custody)
 
     def test_main_emits_only_exact_stdout_with_short_writes(self):
         chunks = []

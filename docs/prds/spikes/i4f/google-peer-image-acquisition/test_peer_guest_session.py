@@ -103,7 +103,8 @@ class _SessionFixture(_Offline):
                 self.after_cleanup_readback()
             return NftResult(self.namespace, 0, _raw_readback(*policy), b"")
         if args == _DELETE:
-            assert self.table_live and deadline == self.cleanup_deadline
+            assert self.table_live
+            assert deadline == self.cleanup_deadline
             self.events.append(("nft", "delete-handle"))
             self.table_live = False
             return NftResult(self.namespace, 0, b"", b"")
@@ -136,7 +137,8 @@ class _SessionFixture(_Offline):
                       source_uid, source_gid, deadline):
         assert self.closed == set(self.groups)
         assert self.censused == list(self.groups)
-        assert self.table_live and deadline == self.deadline
+        assert self.table_live
+        assert deadline == self.deadline
         assert (stage_fd, stage_dev, stage_ino) == (self.stage_pin.fd, self.stage_pin.dev, self.stage_pin.ino)
         assert (source_uid, source_gid) == (self.plan.acquisition_uid, self.pins.acquisition_gid)
         assert hashlib.sha256(source).hexdigest() == source_sha

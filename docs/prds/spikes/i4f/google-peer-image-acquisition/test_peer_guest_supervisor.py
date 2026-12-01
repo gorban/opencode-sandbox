@@ -146,7 +146,8 @@ class _Offline:
         self.launches[slot] = launch
         self.custodies[slot] = custody
         self.events.append((slot, "spawn"))
-        assert deadline == self.deadline and stop_requested() is False
+        assert deadline == self.deadline
+        assert stop_requested() is False
         custody.slot = slot
         io = self.ios[-1]
         io.custody = custody
@@ -206,11 +207,13 @@ class _Offline:
             self.events.append(("deny", "direct-close"))
 
     def check_direct(self, witness, deadline):
-        assert deadline == self.deadline and witness.port == self.direct_port
+        assert deadline == self.deadline
+        assert witness.port == self.direct_port
         self.events.append(("deny", "direct-clear"))
 
     def verify_export(self, paths, source, source_sha, deadline):
-        assert paths == self.paths and deadline == self.deadline
+        assert paths == self.paths
+        assert deadline == self.deadline
         assert hashlib.sha256(source).hexdigest() == source_sha
         self.events.append(("export", "verify"))
         return finalize_stage(paths.archive, source)
@@ -402,12 +405,13 @@ class GuestSupervisorTests(unittest.TestCase):
         self.deny()
         deadline = self.local.deadline
         pull = build_pull(self.local.plan, self.local.paths)
-        with (
-            self.assertRaisesRegex(RuntimeError, "changed listener"),
-            self.guest.pull_proxy(self.local.plan, deadline) as proxy,
-        ):
+        with ExitStack() as stack:
+            proxy = stack.enter_context(self.guest.pull_proxy(self.local.plan, deadline))
             self.assertEqual(proofs, [])
-            self.guest.execute(pull, deadline, stdout_limit=72)
+            # Forward the dispatch failure into the active proxy so it takes the exceptional exit.
+            active_proxy = stack.pop_all()
+            with self.assertRaisesRegex(RuntimeError, "changed listener"), active_proxy:
+                self.guest.execute(pull, deadline, stdout_limit=72)
         self.assertEqual(len(proofs), 1)
         self.assertEqual(proofs[0].generation, proxy.generation)
         self.assertNotIn(("pull", "spawn"), self.local.events)
@@ -539,17 +543,17 @@ class GuestSupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
             self.guest.execute(pull, deadline, stdout_limit=72)
         self.deny()
-        with (
-            self.assertRaisesRegex(supervisor.SupervisorError, "without|operation order"),
-            self.guest.pull_proxy(self.local.plan, deadline),
-        ):
-            wrong = (replace(pull, env={}), replace(pull, argv=pull.argv + ("changed",)))
+        wrong = (replace(pull, env={}), replace(pull, argv=pull.argv + ("changed",)))
+        offline = build_save(self.local.paths, self.local.source["image_id"])
+        with ExitStack() as stack:
+            stack.enter_context(self.guest.pull_proxy(self.local.plan, deadline))
             for command in wrong:
                 with self.assertRaisesRegex(supervisor.SupervisorError, "did not match"):
                     self.guest.execute(command, deadline, stdout_limit=72)
-            offline = build_save(self.local.paths, self.local.source["image_id"])
             with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
                 self.guest.execute(offline, deadline, stdout_limit=4096)
+            with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
+                stack.close()
         self.assertNotIn("pull", self.local.launches)
 
     def test_on_spawn_failure_retirement_retains_custody_and_closes_owned_ends_once(self):

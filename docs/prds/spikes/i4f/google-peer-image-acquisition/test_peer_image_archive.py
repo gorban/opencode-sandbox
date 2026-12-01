@@ -171,9 +171,9 @@ class OCIArchiveTests(unittest.TestCase):
             path.write_bytes(raw)
             path.chmod(0o600)
             source_bytes = _json(source)
+            source_pin = hashlib.sha256(source_bytes).hexdigest()
             with self.assertRaisesRegex(ArchiveError, "receipt SHA-256 mismatch"):
-                self._verify_path(path, raw, source_bytes + b"\n",
-                                  source_sha=hashlib.sha256(source_bytes).hexdigest())
+                self._verify_path(path, raw, source_bytes + b"\n", source_sha=source_pin)
         for changed in (
             source | {"requested_digest": "sha256:" + "0" * 64},
             source | {"image_id": "sha256:" + source["image_id"]},
@@ -204,14 +204,17 @@ class OCIArchiveTests(unittest.TestCase):
              {"change_index": lambda index: index.update(schemaVersion=2.0)}),
             ("additional edge", {"change_manifest": add_subject}),
         ):
+            fixture = _fixture(**change)
             with self.subTest(label=label), self.assertRaises(ArchiveError):
-                self._verify(*_fixture(**change))
+                self._verify(*fixture)
 
     def test_duplicate_tar_members_and_nonzero_padding_are_refused(self):
+        linked_member = _fixture(symlink=True)
         with self.assertRaisesRegex(ArchiveError, "outer OCI header"):
-            self._verify(*_fixture(symlink=True))
+            self._verify(*linked_member)
+        duplicate_member = _fixture(extra_members=[("oci-layout", b"duplicate")])
         with self.assertRaisesRegex(ArchiveError, "Unexpected OCI file"):
-            self._verify(*_fixture(extra_members=[("oci-layout", b"duplicate")]))
+            self._verify(*duplicate_member)
         raw, source = _fixture()
         changed = bytearray(raw)
         changed[1023] = 1
@@ -240,8 +243,9 @@ class OCIArchiveTests(unittest.TestCase):
         plain = b"synthetic layer bytes"
         packed = gzip.compress(plain)
         for damaged in (packed[:-1], packed + b"trailing", packed[:-8] + bytes(8)):
+            fixture = _fixture(plain=plain, packed=damaged)
             with self.subTest(damaged=damaged), self.assertRaises(ArchiveError):
-                self._verify(*_fixture(plain=plain, packed=damaged))
+                self._verify(*fixture)
 
     def test_custody_rejects_symlink_ancestors_nonprivate_parents_and_special_files(self):
         raw, source = _fixture()

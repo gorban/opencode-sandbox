@@ -58,11 +58,11 @@ class QuiescenceTests(unittest.TestCase):
                              (info.st_dev, info.st_ino + 1), (False, info.st_ino)):
                 with self.subTest(dev=dev, ino=ino), self.assertRaises(quiescence.QuiescenceError):
                     quiescence.require_empty_cgroup(fd, dev, ino)
-            with (
-                (group / "cgroup.events").open("rb") as stream,
-                self.assertRaisesRegex(quiescence.QuiescenceError, "directory identity"),
-            ):
-                _require_empty(stream.fileno(), os.fstat(stream.fileno()))
+            with (group / "cgroup.events").open("rb") as stream:
+                fd = stream.fileno()
+                info = os.fstat(fd)
+                with self.assertRaisesRegex(quiescence.QuiescenceError, "directory identity"):
+                    _require_empty(fd, info)
 
     def test_rejects_nonempty_and_malformed_event_schema(self):
         invalid = (

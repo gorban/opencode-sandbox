@@ -82,12 +82,14 @@ class ProxyRecordTests(unittest.TestCase):
                           {"proxy_uid": self.deny.proxy_uid + 1}, {"proxy_uid": True},
                           {"port": str(self.deny.port)})
         for update in wrong_endpoint:
+            raw = _line(record | update)
             with self.subTest(update=update), self.assertRaisesRegex(ProxyRecordError, "endpoint or UID"):
-                parse_ready(_line(record | update), self.deny)
+                parse_ready(raw, self.deny)
         for malformed in (record | {"extra": 1}, record | {"schema": "wrong"},
                           {key: value for key, value in record.items() if key != "address"}):
+            raw = _line(malformed)
             with self.subTest(malformed=malformed), self.assertRaisesRegex(ProxyRecordError, "schema"):
-                parse_ready(_line(malformed), self.deny)
+                parse_ready(raw, self.deny)
 
     def test_frames_require_single_canonical_ascii_line_and_size_bound(self):
         raw, _ = self.emitted(self.deny, ServeOutcome(1, policy_denied=1))
@@ -114,8 +116,9 @@ class ProxyRecordTests(unittest.TestCase):
             counts | {"accepted": 2, "policy_denied": 2}, [],
         )
         for invalid in malformed:
+            raw = _line(record | {"outcome": invalid})
             with self.subTest(invalid=invalid), self.assertRaises(ProxyRecordError):
-                parse_outcome(_line(record | {"outcome": invalid}), self.deny)
+                parse_outcome(raw, self.deny)
         duplicate = terminal.replace(b'"accepted":1', b'"accepted":1,"accepted":1')
         with self.assertRaisesRegex(ProxyRecordError, "Duplicate"):
             parse_outcome(duplicate, self.deny)
@@ -123,8 +126,9 @@ class ProxyRecordTests(unittest.TestCase):
         _, pull_terminal = self.emitted(self.pull, ServeOutcome(64, authorized_clean=64))
         pull_record = json.loads(pull_terminal)
         excessive = pull_record["outcome"] | {"accepted": 65, "authorized_clean": 65}
+        raw = _line(pull_record | {"outcome": excessive})
         with self.assertRaisesRegex(ProxyRecordError, "counts did not reconcile"):
-            parse_outcome(_line(pull_record | {"outcome": excessive}), self.pull)
+            parse_outcome(raw, self.pull)
 
 
 if __name__ == "__main__":

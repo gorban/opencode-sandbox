@@ -78,8 +78,9 @@ class SourceReceiptTests(unittest.TestCase):
                              ["docker.io/library/python:3.12-alpine@" + _REQUESTED_DIGEST],
                              [_REQUESTED_REF, "example.invalid/python@" + _REQUESTED_DIGEST],
                              [_REQUESTED_REF, None], _REQUESTED_REF):
+            raw = _inspect_bytes(RepoDigests=repo_digests)
             with self.subTest(repo_digests=repo_digests), self.assertRaises(ReceiptError):
-                build_source_receipt(_inspect_bytes(RepoDigests=repo_digests), _PULL)
+                build_source_receipt(raw, _PULL)
 
     def test_rejects_wrong_platform_rootfs_type_and_diff_id_shape(self):
         for change in ({"Os": "windows"}, {"Architecture": "arm64"},
@@ -89,8 +90,9 @@ class SourceReceiptTests(unittest.TestCase):
                        {"RootFS": {"Type": "layers", "Layers": _DIFF_IDS * 33}},
                        {"RootFS": {"Type": "layers", "Layers": ["sha256:" + "F" * 64]}},
                        {"RootFS": {"Type": "layers", "Layers": [True]}}):
+            raw = _inspect_bytes(**change)
             with self.subTest(change=change), self.assertRaises(ReceiptError):
-                build_source_receipt(_inspect_bytes(**change), _PULL)
+                build_source_receipt(raw, _PULL)
 
     def test_rejects_ambiguous_or_invalid_inspect_document(self):
         duplicate_id = _inspect_bytes().replace(b'[{', b'[{"Id":"duplicate",', 1)

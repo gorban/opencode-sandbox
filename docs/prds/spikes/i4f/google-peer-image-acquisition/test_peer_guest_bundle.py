@@ -93,7 +93,7 @@ class BundleVerificationTests(unittest.TestCase):
         self.assertEqual(checked.source_tree, record["source_tree"])
 
     def test_exact_eighteen_member_bundle_requires_the_deny_entry_only(self):
-        files, raw, record = _fixture()
+        files, _, record = _fixture()
         self.assertEqual(len(files), 18)
         self.assertIn("peer_deny_entry.py", files)
         for name, include in (("peer_deny_entry.py", False), ("peer_deny_helper.py", True)):
@@ -112,16 +112,18 @@ class BundleVerificationTests(unittest.TestCase):
         files, _, record = _fixture()
         files.pop("peer_deny_entry.py")
         absence = _tar(files)
+        changed_record = _pin_archive(record, absence)
         with self.assertRaisesRegex(bundles.BundleError, "corresponding regular canonical USTAR"):
-            _verify(_pin_archive(record, absence), absence)
+            _verify(changed_record, absence)
 
     def test_requires_exact_manifest_pin_canonical_bytes_and_unique_fields(self):
         _, raw, record = _fixture()
         good = _manifest(record)
         wrong = b'{"schema":null,' + good[1:]
         for noncanonical in (good[:-1], b" " + good, wrong, good + b"\n", b"\xff"):
+            pin = _sha(noncanonical)
             with self.subTest(length=len(noncanonical)), self.assertRaises(bundles.BundleError):
-                bundles.verify_bundle(noncanonical, raw, _sha(noncanonical))
+                bundles.verify_bundle(noncanonical, raw, pin)
         with self.assertRaisesRegex(bundles.BundleError, "manifest pin or size"):
             bundles.verify_bundle(good, raw, "a" * 64)
 
@@ -147,8 +149,9 @@ class BundleVerificationTests(unittest.TestCase):
         wrong = bytes(changed)
         with self.assertRaisesRegex(bundles.BundleError, "archive pin"):
             _verify(record, wrong)
+        changed_record = _pin_archive(record, wrong)
         with self.assertRaisesRegex(bundles.BundleError, "member content"):
-            _verify(_pin_archive(record, wrong), wrong)
+            _verify(changed_record, wrong)
 
         members = dict(record["members"])
         members[first] = members[first] | {"size": bundles._MAX_SOURCE + 1}
@@ -167,8 +170,9 @@ class BundleVerificationTests(unittest.TestCase):
             _tar({**files, "peer_extra.py": b"redundant\n"}),
             bytes(bad_padding), raw[:-1], raw + bytes(512), raw[:-1] + b"x",
         ):
+            changed_record = _pin_archive(record, malformed)
             with self.subTest(length=len(malformed)), self.assertRaises(bundles.BundleError):
-                _verify(_pin_archive(record, malformed), malformed)
+                _verify(changed_record, malformed)
 
 
 class BundleMaterializationTests(unittest.TestCase):
@@ -200,8 +204,9 @@ class BundleMaterializationTests(unittest.TestCase):
         _, archive, record = _fixture()
         with _private_destination() as (stage, fd, info):
             manifest = _manifest(record)
+            pin = _sha(manifest)
             with self.assertRaisesRegex(bundles.BundleError, "root-owned private"):
-                bundles.materialize_bundle(fd, info.st_dev, info.st_ino + 1, manifest, archive, _sha(manifest))
+                bundles.materialize_bundle(fd, info.st_dev, info.st_ino + 1, manifest, archive, pin)
             with (
                 patch.object(bundles, "_trusted_uid", return_value=False),
                 self.assertRaisesRegex(bundles.BundleError, "root-owned private"),

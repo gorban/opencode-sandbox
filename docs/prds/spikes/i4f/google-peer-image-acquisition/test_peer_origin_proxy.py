@@ -132,12 +132,14 @@ class OriginPolicyTests(unittest.TestCase):
     def test_multi_address_connect_has_one_total_deadline(self):
         class FailedSocket:
             def settimeout(self, _seconds):
+                # The fake raises on connect and does not wait.
                 pass
 
             def connect(self, _address):
                 raise OSError(111, "synthetic refusal")
 
             def close(self):
+                # This fake owns no socket descriptor.
                 pass
 
         origins = validate_origins({"registry-1.docker.io": ["8.8.8.8", "1.1.1.1"]})

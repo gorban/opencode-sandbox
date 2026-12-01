@@ -147,8 +147,8 @@ class GuestSpawnTests(unittest.TestCase):
             for request in bad:
                 with self.subTest(role=request.role), self.assertRaises((ValueError, RuntimeError)):
                     self.launch(scene, request)
+            wrong = spawn.ChildStdio(scene.stdio.stdout, scene.stdio.stdin, scene.stdio.stderr)
             with self.assertRaisesRegex(spawn.HeldSpawnError, "child pipes"):
-                wrong = spawn.ChildStdio(scene.stdio.stdout, scene.stdio.stdin, scene.stdio.stderr)
                 self.launch(scene, stdio=wrong)
             for fd in scene.stdio._descriptors():
                 os.fstat(fd)

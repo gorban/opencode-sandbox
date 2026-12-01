@@ -108,15 +108,17 @@ class GuestListenerTests(unittest.TestCase):
         alternatives = ((_row(uid=_UID + 1),), (_row(addr="0200007F"),), (_row(addr="00000000"),),
                         (_row(), _row()), (_row(inode=0),), (_row(state="01"),))
         for rows in alternatives:
-            with self.subTest(rows=rows), self.assertRaises(listener.GuestListenerError):
+            with self.subTest(rows=rows):
                 self.write_table("tcp", *rows)
-                self.verify()
+                with self.assertRaises(listener.GuestListenerError):
+                    self.verify()
 
     def test_refuses_ipv6_wildcard_and_mapped_ipv4_at_same_port(self):
         for address in ("0" * 32, "0000000000000000FFFF00000100007F"):
-            with self.subTest(address=address), self.assertRaisesRegex(listener.GuestListenerError, "competing"):
+            with self.subTest(address=address):
                 self.write_table("tcp6", _row(addr=address))
-                self.verify()
+                with self.assertRaisesRegex(listener.GuestListenerError, "competing"):
+                    self.verify()
 
     def test_owned_pid_status_namespace_cgroup_and_socket_fd_are_required(self):
         self.status.write_bytes(_STATUS.replace(b"33002\n", b"33003\n"))
@@ -181,9 +183,10 @@ class GuestListenerTests(unittest.TestCase):
         malformed = (_HEADER["tcp"] + b"short\n", _HEADER["tcp"] + _row().rstrip(),
                      _HEADER["tcp"] + b" " * (512 * 1024), b"wrong header\n" + _row())
         for raw in malformed:
-            with self.subTest(size=len(raw)), self.assertRaises(listener.GuestListenerError):
+            with self.subTest(size=len(raw)):
                 (self.child / "net" / "tcp").write_bytes(raw)
-                self.verify()
+                with self.assertRaises(listener.GuestListenerError):
+                    self.verify()
 
     def test_refuses_kernel_uid_and_matching_socket_inode_overflow(self):
         link = self.child / "fd" / "3"

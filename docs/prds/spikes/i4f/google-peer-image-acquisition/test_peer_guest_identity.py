@@ -38,8 +38,9 @@ class GuestIdentityTests(unittest.TestCase):
                     identity.require_unprivileged_uid(_UID)
         status.assert_not_called()
         for uid_row in (_UID_ROW.replace(b"33001\n", b"33002\n"), _UID_ROW[:-1] + b"\t33001\n"):
+            status = _STATUS.replace(_UID_ROW, uid_row)
             with self.subTest(uid_row=uid_row), self.assertRaises(identity.GuestIdentityError):
-                self.check_synthetic_status(_STATUS.replace(_UID_ROW, uid_row))
+                self.check_synthetic_status(status)
 
     def test_required_rows_are_complete_exact_and_unique(self):
         cases = (

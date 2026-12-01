@@ -68,8 +68,9 @@ class InspectProjectionTests(unittest.TestCase):
             [_inspect(RootFS={"Type": "layers", "Layers": [False]})],
         )
         for case in cases:
+            raw = _encode(case)
             with self.subTest(case=case), self.assertRaises(InspectError):
-                project_image_inspect(_encode(case))
+                project_image_inspect(raw)
 
     def test_rejects_overlarge_projection_and_invalid_selected_unicode(self):
         oversized_field = _encode([_inspect(Id="a" * (64 * 1024))])

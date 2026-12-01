@@ -300,8 +300,9 @@ class GuestFirewallTests(unittest.TestCase):
 
     def test_refuses_expired_deadline_without_running_nft(self):
         adapter = self.mk_adapter()
+        expired_deadline = time.monotonic() - 1
         with self.assertRaisesRegex(GuestFirewallError, "deadline"):
-            adapter.install(time.monotonic() - 1)
+            adapter.install(expired_deadline)
         self.run.assert_not_called()
 
 

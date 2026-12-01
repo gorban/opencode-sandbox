@@ -126,15 +126,17 @@ class RoleIOTests(unittest.TestCase):
         with _pipes() as ends:
             duplicate = os.dup(ends.parent_stdout)
             try:
+                deadline = time.monotonic() + 1
                 with self.assertRaisesRegex(RoleIOError, "Aliased"):
                     RoleIO(stdin_fd=ends.parent_stdin, stdout_fd=ends.parent_stdout,
-                           stderr_fd=duplicate, deadline=time.monotonic() + 1)
+                           stderr_fd=duplicate, deadline=deadline)
                 os.fstat(duplicate)
             finally:
                 os.close(duplicate)
+            deadline = time.monotonic() + 1
             with self.assertRaisesRegex(RoleIOError, "direction"):
                 RoleIO(stdin_fd=ends.child_stdin, stdout_fd=ends.parent_stdout,
-                       stderr_fd=ends.parent_stderr, deadline=time.monotonic() + 1)
+                       stderr_fd=ends.parent_stderr, deadline=deadline)
             os.fstat(ends.child_stdin)
 
     def test_coalesced_proxy_frames_bind_expected_generation_and_eof(self):

@@ -115,9 +115,10 @@ class GuestStageHandoffTests(unittest.TestCase):
                              {"deadline": 10}):
                 with self.subTest(pins=override), self.assertRaises(stage.StageError):
                     _guest_finalize(archive, receipt, custody, **override)
+            paths = _paths(archive)
             with self.assertRaisesRegex(stage.StageError, "source receipt pin"):
                 stage.finalize_guest_stage(
-                    _paths(archive), receipt, "0" * 64, stage_fd=custody.fd, stage_dev=custody.pin.st_dev,
+                    paths, receipt, "0" * 64, stage_fd=custody.fd, stage_dev=custody.pin.st_dev,
                     stage_ino=custody.pin.st_ino, source_uid=_SOURCE[0], source_gid=_SOURCE[1], deadline=20,
                 )
             extra = archive.with_name("unexpected")

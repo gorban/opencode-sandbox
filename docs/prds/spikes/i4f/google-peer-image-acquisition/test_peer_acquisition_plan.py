@@ -135,8 +135,9 @@ class AcquisitionPlanTests(unittest.TestCase):
                  _record(proxy_address="::1"), _record(proxy_port=True), _record(acquisition_uid="33001"),
                  _record(origins={"registry.example": ["10.0.0.1"]}))
         for record in cases:
+            raw = _raw(record)
             with self.subTest(record=record), self.assertRaises(AcquisitionPlanError):
-                _load(_raw(record))
+                _load(raw)
 
     def test_rejects_repeated_json_keys_at_root_and_inside_origin_map(self):
         raw = _raw(_record())
