@@ -43,6 +43,8 @@ Sonar rejects scanner runs while automatic analysis is on.
      the `ubuntu-24.04` runner on 2026-11-30. It verified its private store, pulled the
      scanner, and reached sonarcloud.io.
 3. After a `main` analysis is confirmed, `scan` uploads `sonar-baseline-<sha>`, kept for 90 days.
+   It does so even when `main`'s own quality gate fails: the run succeeds with a warning, and
+   Sonar's check on that commit shows the failure. Otherwise one red `main` would block every PR.
    A PR run accepts only the newest such receipt from a successful `main` consumer run at the
    PR's exact base. It also requires that the receipt's analysis is Sonar's latest `main`
    analysis and that Sonar's imported counters match the receipt.

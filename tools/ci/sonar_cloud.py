@@ -99,7 +99,8 @@ def task_snapshot(revision, task, since):
         raise PublishError('The exact Sonar task did not complete successfully')
     branch, pr = current.get('branch'), current.get('pullRequest')
     if revision.number is None:
-        valid = branch == 'main' and pr is None
+        # SonarQube Cloud leaves `branch` empty on a task for the main branch (seen 2026-12-01).
+        valid = branch in (None, 'main') and pr is None
     else:
         valid = str(pr) == str(revision.number)
     if not valid or not ANALYSIS_ID.fullmatch(current.get('analysisId', '')):

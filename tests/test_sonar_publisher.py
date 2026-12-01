@@ -289,6 +289,22 @@ class CloudTest(unittest.TestCase):
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
                 cloud.task_snapshot(REVISION, TASK, SINCE)
 
+    def test_main_task_as_sonarqube_cloud_reports_it(self):
+        # The task from the first main scan on 2026-12-01: Sonar leaves `branch` empty for main,
+        # and the consumer refused it, so no baseline was kept.
+        main = checkout.Revision(HEAD, HEAD)
+        current = dict(ce_task(), pullRequest=None, branch=None)
+        with patch.object(cloud, 'sonar', return_value={'queue': [], 'current': current}):
+            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+            for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
+                               ('analysisId', '')]:
+                with self.subTest(key=key, value=value), patch.dict(current, {key: value}):
+                    if (key, value) == ('branch', 'main'):
+                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+                    else:
+                        with self.assertRaises(PublishError):
+                            cloud.task_snapshot(main, TASK, SINCE)
+
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
         with patch.object(cloud, 'sonar', side_effect=absent):
