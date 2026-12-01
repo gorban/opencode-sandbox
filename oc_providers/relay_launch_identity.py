@@ -6,7 +6,7 @@ import re
 _REFUSAL = "relay invocation readback refused"
 _MAX_WORD_LENGTH = 1024
 _PATH_COMPONENT = re.compile(r"[A-Za-z0-9._-]+")
-_INTERPRETER_BASENAME = re.compile(r"python3\.(?:0|[1-9][0-9]?)")
+_INTERPRETER_BASENAME = re.compile(r"python3\.(?:0|[1-9]\d?)", re.ASCII)
 _MANIFEST_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ARG_WORD = re.compile(r"[!-~]+")
 _RELAY_ARGS = ("-E", "-S", "-B", "/source/google_relay_entry.py")
