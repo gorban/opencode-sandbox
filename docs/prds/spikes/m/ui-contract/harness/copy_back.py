@@ -38,6 +38,7 @@ FIXTURE_ROOT_FILES = {"auth-file.schema.json", "clock.json", "fixture-file.schem
 # Tool configuration names that must never land in the repository, in any directory.
 TOOL_CONFIG = re.compile(r"(package|package-lock|tsconfig|jsconfig|biome|deno|vite|vitest|eslint|prettier|babel|turbo|lerna|nx|renovate)([._-].*)?\.json\Z")
 MANIFEST_FILE = "manifest.json"
+NOT_A_STAGE = "run from a run.sh stage's out/ directory"
 MAX_FILE_BYTES = 4 << 20
 MAX_TOTAL_BYTES = 64 << 20
 MAX_ENTRIES = 4096
@@ -230,16 +231,16 @@ def require_stage_output():
     here = os.getcwd()
     stage = os.path.dirname(here)
     if os.path.basename(here) != "out" or not os.path.basename(stage).startswith("stage."):
-        fail("run from a run.sh stage's out/ directory")
+        fail(NOT_A_STAGE)
     lock = os.path.join(stage, ".lock")
     try:
         fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        fail("run from a run.sh stage's out/ directory")
+        fail(NOT_A_STAGE)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            fail("run from a run.sh stage's out/ directory")
+            fail(NOT_A_STAGE)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

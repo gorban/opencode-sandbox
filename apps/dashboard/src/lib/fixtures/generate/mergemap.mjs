@@ -21,6 +21,9 @@ export const HEALTH_TEMPLATES = {
   on_track: 'on track', possible_stall: 'possible stall \u00b7 {minutes} min without progress', unknown_telemetry_stale: 'unknown \u00b7 telemetry stale', idle: 'idle', exited: 'exited with code {exit_code}', offline: 'offline'
 };
 
+/** The author of each design thread message by index: the operator wrote the first, the orchestrator the fourth, a sandbox the rest. */
+const THREAD_SOURCE = { 0: 'operator', 3: 'orchestrator' };
+
 export function buildMergeMap(wsSnapshot) {
   const rows = [];
   const R = (source_file, source, transform, to, extra = {}) => rows.push({ source_file, source, transform, ...(to ? { to } : {}), ...extra });
@@ -100,7 +103,7 @@ export function buildMergeMap(wsSnapshot) {
     D(`${b}.id`, 'keep', TH('entries', i, 'msg_id'));
     D(`${b}.badge`, 'code', TH('entries', i), m.badge.startsWith('Peer: ') ? { fixed: m.badge, when: { badge: 'peer' }, template: 'Peer: {sender}' } : { template_by: 'badge', templates: LABELS.badge });
     D(`${b}.time`, 'num', TH('entries', i, 'time'), { as: 'clock_hhmm' });
-    for (const k of ['text', 'tool', 'summary']) if (k in m) D(`${b}.${k}`, 'wrap', TH('entries', i, k === 'text' ? 'body' : k), { wrap_source: i === 0 ? 'operator' : i === 3 ? 'orchestrator' : 'sandbox' });
+    for (const k of ['text', 'tool', 'summary']) if (k in m) D(`${b}.${k}`, 'wrap', TH('entries', i, k === 'text' ? 'body' : k), { wrap_source: THREAD_SOURCE[i] ?? 'sandbox' });
     if ('collapsed' in m) D(`${b}.collapsed`, 'keep', TH('entries', i, 'collapsed'));
   });
   src.thread_example.composer_targets.forEach((c, i) => D(`thread_example.composer_targets[${i}]`, 'code', F('design/composer-targets.json', 'query.targets.list', 'data', 'targets', i), c === '-o' ? { fixed: '-o', when: { kind: 'orchestrator' } } : { template: '{addr}' }));

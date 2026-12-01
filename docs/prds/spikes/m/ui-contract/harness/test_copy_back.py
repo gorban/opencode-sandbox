@@ -83,22 +83,17 @@ class CopyBackTest(unittest.TestCase):
     def manifest(root, files):
         (root / "manifest.json").write_text(json.dumps({"files": {rel: {} for rel in files}}) + "\n")
 
-    def run_copy_back(self, mode="fixtures"):
-        """Return (exit status, stderr) of copy_back() on the scratch directories."""
-        stderr = io.StringIO()
-        status = 0
-        with contextlib.redirect_stderr(stderr):
-            try:
-                copy_back.copy_back(mode == "fixtures", str(self.out), str(self.repo))
-            except SystemExit as exc:
-                status = exc.code
-        return status, stderr.getvalue()
+    def copy(self, mode="fixtures"):
+        """Run copy_back() on the scratch directories; a refusal fails the calling test."""
+        copy_back.copy_back(mode == "fixtures", str(self.out), str(self.repo))
 
     def assert_refused(self, message, mode="fixtures"):
         repo_before, outside_before = snapshot(self.repo), snapshot(self.outside)
-        status, stderr = self.run_copy_back(mode)
-        self.assertNotEqual(status, 0, stderr)
-        self.assertIn(message, stderr)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as refusal:
+            self.copy(mode)
+        self.assertNotEqual(refusal.exception.code, 0, stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
         self.assertEqual(snapshot(self.repo), repo_before)
         self.assertEqual(snapshot(self.outside), outside_before)
 
@@ -183,8 +178,7 @@ class CopyBackTest(unittest.TestCase):
         self.assertEqual(snapshot(fixtures), before)
 
     def test_copies_listed_files_and_deletes_unlisted_ones(self):
-        status, stderr = self.run_copy_back()
-        self.assertEqual(status, 0, stderr)
+        self.copy()
         self.assertEqual((self.repo / "crew" / "a.json").read_text(), '{"ok": 1}\n')
         self.assertFalse((self.repo / "crew" / "old.json").exists())
         self.assertEqual((self.repo / "conformance" / "c.json").read_text(), '{"hand": 1}\n')
@@ -195,8 +189,7 @@ class CopyBackTest(unittest.TestCase):
         (self.out / "events").mkdir()
         (self.out / "events" / "e.json").write_text("{}\n")
         self.manifest(self.out, ["crew/a.json", "events/e.json"])
-        status, stderr = self.run_copy_back()
-        self.assertEqual(status, 0, stderr)
+        self.copy()
         self.assertEqual(stat.S_IMODE((self.repo / "events").stat().st_mode), 0o777 & ~current_umask())
 
     def test_refuses_a_symlinked_directory(self):
@@ -304,8 +297,7 @@ class CopyBackTest(unittest.TestCase):
     def test_schema_mode_copies_only_the_index_and_digest(self):
         for name in ("index.json", "DIGEST", "common.schema.json"):
             (self.out / name).write_text(f"{name}\n")
-        status, stderr = self.run_copy_back("schema")
-        self.assertEqual(status, 0, stderr)
+        self.copy("schema")
         self.assertEqual((self.repo / "DIGEST").read_text(), "DIGEST\n")
         self.assertEqual((self.repo / "index.json").read_text(), "index.json\n")
         self.assertFalse((self.repo / "common.schema.json").exists())

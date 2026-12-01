@@ -57,38 +57,50 @@ const define = (slot: Slot, key: string, value: Json): void => {
   Object.defineProperty(slot, key, { value, enumerable: true, writable: true, configurable: true });
 };
 
+/** `set` adds an absent member and `relabel` overwrites a present one; either is an error on the other's ground. */
+function write(step: PatchOp & { op: 'set' | 'relabel' }, slot: Slot, key: string): true {
+  const has = Object.hasOwn(slot, key);
+  if (step.op === 'set' && has) {
+    throw new Error(`set at ${step.path} would overwrite a present member; use relabel when the gap declares the field`);
+  }
+  if (step.op === 'relabel' && !has) {
+    throw new Error(`relabel at ${step.path} targets an absent member; use set`);
+  }
+  define(slot, key, step.value);
+  return true;
+}
+
+function mapMember(step: PatchOp & { op: 'map' }, slot: Slot, key: string): boolean {
+  const current = Object.hasOwn(slot, key) ? slot[key] : undefined;
+  const mapped = typeof current === 'string' && Object.hasOwn(step.table, current);
+  if (mapped) define(slot, key, step.table[current]!);
+  return mapped;
+}
+
+function truncateMember(step: PatchOp & { op: 'truncate' }, slot: Slot, key: string): boolean {
+  const list = Object.hasOwn(slot, key) ? slot[key] : undefined;
+  const long = Array.isArray(list) && list.length > step.max;
+  if (long) list.length = step.max;
+  return long;
+}
+
 /** One operation on one member; true when it altered the member. */
 function applyStep(step: PatchOp, slot: Slot, key: string): boolean {
   const has = Object.hasOwn(slot, key);
   switch (step.op) {
     case 'set':
     case 'relabel':
-      if (step.op === 'set' && has) {
-        throw new Error(`set at ${step.path} would overwrite a present member; use relabel when the gap declares the field`);
-      }
-      if (step.op === 'relabel' && !has) {
-        throw new Error(`relabel at ${step.path} targets an absent member; use set`);
-      }
-      define(slot, key, step.value);
-      return true;
+      return write(step, slot, key);
     case 'default':
       if (!has) define(slot, key, step.value);
       return !has;
     case 'delete':
       if (has) delete slot[key];
       return has;
-    case 'map': {
-      const current = has ? slot[key] : undefined;
-      const mapped = typeof current === 'string' && Object.hasOwn(step.table, current);
-      if (mapped) define(slot, key, step.table[current]!);
-      return mapped;
-    }
-    default: {
-      const list = has ? slot[key] : undefined;
-      const long = Array.isArray(list) && list.length > step.max;
-      if (long) list.length = step.max;
-      return long;
-    }
+    case 'map':
+      return mapMember(step, slot, key);
+    default:
+      return truncateMember(step, slot, key);
   }
 }
 
