@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 import json
 import re
-from typing import TypeGuard
+from typing import TypeGuard, cast
 
 from oc_providers.relay_launch_identity import ContainerInvocationObservation
 
@@ -98,11 +98,12 @@ def _word(value: object, maximum: int) -> TypeGuard[str]:
 def _word_list(
     value: object, minimum: int, maximum: int, word_limit: int
 ) -> tuple[str, ...] | None:
-    if type(value) is not list or not minimum <= len(value) <= maximum:
+    if type(value) is not list:
         return None
-    if not all(_word(word, word_limit) for word in value):
+    words = cast(list[object], value)
+    if not minimum <= len(words) <= maximum or not all(_word(word, word_limit) for word in words):
         return None
-    return tuple(value)
+    return tuple(cast(list[str], words))
 
 
 def _project_invocation(
@@ -130,10 +131,14 @@ def _decode_invocation(
         return None
     if not _full_hex_id(expected_container_id) or not _full_hex_id(observed_source_manifest_sha256):
         return None
-    records = _decode_json(inspect_json)
-    if type(records) is not list or len(records) != 1 or type(records[0]) is not dict:
+    decoded = _decode_json(inspect_json)
+    if type(decoded) is not list:
         return None
-    return _project_invocation(records[0], expected_container_id, observed_source_manifest_sha256)
+    records = cast(list[object], decoded)
+    if len(records) != 1 or type(records[0]) is not dict:
+        return None
+    record = cast(dict[str, object], records[0])
+    return _project_invocation(record, expected_container_id, observed_source_manifest_sha256)
 
 
 def decode_relay_container_invocation(
