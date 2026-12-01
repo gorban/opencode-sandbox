@@ -217,6 +217,11 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the consistency of pretrusted synthetic two-hop tool receipts
   (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
   joins the observed prefix, call, durable handoff, continuation, and request counts.
+- [x] Check the initial patch pilot's full per-hop worker declaration inventories
+  (`codex/stock-tool-pilot-ingress`). The versioned offline checker binds each
+  synthetic observation to a pinned manifest and keeps the model-facing projection
+  to one patch followed by a tool-free continuation. Stock capture and effect
+  observation remain open.
 - [x] Check pretrusted synthetic workspace and visibility receipts for one in-process Add File call
   with the [workspace receipt checker](spikes/i4f/stock-tool-coverage/check_workspace_receipts.py).
   The 58 focused tests cover both transfer windows, exact workspace readback, and matched role and
