@@ -96,11 +96,11 @@ class NftRunTests(unittest.TestCase):
         self.addCleanup(self.scopes.close)
         self.plan = _load(_raw(_record()))
         self.stopped = False
-        self.run = nft.GuestNft(
+        self.nft = nft.GuestNft(
             _BINARY, self.plan, _NS_FD, _NS, deadline=_DEADLINE, cleanup_deadline=_CLEANUP_DEADLINE,
             stop_requested=lambda: self.stopped,
         )
-        self.batch = self.run._batch
+        self.batch = self.nft._batch
         self.flow = []
         self.scopes.enter_context(patch.object(nft.os, "getresuid", return_value=(0, 0, 0)))
         self.scopes.enter_context(patch.object(nft.threading, "active_count", return_value=1))
@@ -143,7 +143,7 @@ class NftRunTests(unittest.TestCase):
 
     def test_closed_nft_invocation_and_checks_bracket_child_reap(self):
         process = self.process(b'{"nftables":[]}')
-        result = self.run(_LIST_TABLES, None, _DEADLINE)
+        result = self.nft.run(_LIST_TABLES, None, _DEADLINE)
         self.assertEqual(result, NftResult(_NS, 0, b'{"nftables":[]}', b""))
         self.assertEqual(self.flow, ["binary", "ns", "launch", "reap", "binary", "ns"])
         self.launch.assert_called_once_with(
@@ -153,7 +153,7 @@ class NftRunTests(unittest.TestCase):
         )
         self.kill.assert_called_once_with(_PID, signal.SIGKILL)
         self.assertTrue(process.stdout.closed and process.stderr.closed)
-        self.assertFalse(self.run.pending)
+        self.assertFalse(self.nft.pending)
 
     def test_only_exact_closed_invocation_patterns_are_allowed(self):
         for args, payload in (
@@ -163,7 +163,7 @@ class NftRunTests(unittest.TestCase):
             (("delete", "table", "inet", "oc_peer_acquisition"), None),
         ):
             with self.subTest(args=args), self.assertRaisesRegex(nft.GuestNftError, "command"):
-                self.run(args, payload, _DEADLINE)
+                self.nft.run(args, payload, _DEADLINE)
         self.launch.assert_not_called()
 
     def test_install_hands_off_exact_sealed_batch(self):
@@ -177,7 +177,7 @@ class NftRunTests(unittest.TestCase):
             patch.object(nft.fcntl, "fcntl", side_effect=(0, seals)) as seal,
             patch.object(nft, "_close_fd") as close,
         ):
-            self.assertEqual(self.run(nft._INSTALL, self.batch, _DEADLINE), NftResult(_NS, 0, b"", b""))
+            self.assertEqual(self.nft.run(nft._INSTALL, self.batch, _DEADLINE), NftResult(_NS, 0, b"", b""))
         write.assert_called_once_with(fd, self.batch)
         seek.assert_called_once_with(fd, 0, os.SEEK_SET)
         self.assertEqual([call.args for call in seal.call_args_list],
@@ -190,7 +190,7 @@ class NftRunTests(unittest.TestCase):
                                       (nft._DELETE + ("18446744073709551615",), b"", _CLEANUP_DEADLINE)):
             with self.subTest(args=args):
                 self.process(stdout)
-                self.assertEqual(self.run(args, None, deadline).stdout, stdout)
+                self.assertEqual(self.nft.run(args, None, deadline).stdout, stdout)
                 self.assertEqual(self.launch.call_args.args[0], (_BINARY.path, *args))
 
     def test_bounded_output_refuses_mutation_stdout_or_command_diagnostics(self):
@@ -198,7 +198,7 @@ class NftRunTests(unittest.TestCase):
             with self.subTest(stdout=bool(stdout)):
                 process = self.process(stdout, stderr)
                 with self.assertRaisesRegex(nft.GuestNftError, "cap|diagnostics"):
-                    self.run(nft._DELETE + ("1",), None, _CLEANUP_DEADLINE)
+                    self.nft.run(nft._DELETE + ("1",), None, _CLEANUP_DEADLINE)
                 process.wait.assert_called_once()
                 self.assertTrue(process.stdout.closed and process.stderr.closed)
 
@@ -210,26 +210,26 @@ class NftRunTests(unittest.TestCase):
                 prev = pin.side_effect
                 pin.side_effect = [None, nft.GuestNftError("identity changed")]
                 with self.assertRaisesRegex(nft.GuestNftError, "identity changed"):
-                    self.run(_LIST_TABLES, None, _DEADLINE)
+                    self.nft.run(_LIST_TABLES, None, _DEADLINE)
                 pin.side_effect = prev
-                self.assertFalse(self.run.pending)
+                self.assertFalse(self.nft.pending)
 
     def test_invalid_wait_identity_withholds_signal_reap_and_output(self):
         process = self.process()
         self.waitid.return_value.si_pid = _PID + 1
         with self.assertRaisesRegex(nft.GuestNftError, "could not be confirmed"):
-            self.run(_LIST_TABLES, None, _DEADLINE)
+            self.nft.run(_LIST_TABLES, None, _DEADLINE)
         self.kill.assert_not_called()
         process.wait.assert_not_called()
         self.assertTrue(process.stdout.closed and process.stderr.closed)
-        self.assertTrue(self.run.pending)
+        self.assertTrue(self.nft.pending)
 
     def test_deadline_and_nonroot_prevents_exec(self):
         with self.assertRaisesRegex(nft.GuestNftError, "deadline"):
-            self.run(_LIST_TABLES, None, 1)
+            self.nft.run(_LIST_TABLES, None, 1)
         with (patch.object(nft.os, "getresuid", return_value=(0, 0, 1)),
               self.assertRaisesRegex(nft.GuestNftError, "sole-parent root")):
-            self.run(_LIST_TABLES, None, _DEADLINE)
+            self.nft.run(_LIST_TABLES, None, _DEADLINE)
         self.launch.assert_not_called()
 
     def test_first_control_survives_retirement_and_postcheck_failures(self):
@@ -239,10 +239,10 @@ class NftRunTests(unittest.TestCase):
         self.kill.side_effect = PermissionError()
         with (patch.object(nft, "_capture", side_effect=original),
               self.assertRaises(KeyboardInterrupt) as observed):
-            self.run(_LIST_TABLES, None, _DEADLINE)
+            self.nft.run(_LIST_TABLES, None, _DEADLINE)
         self.assertIs(observed.exception, original)
         self.assertTrue(process.stdout.closed and process.stderr.closed)
-        self.assertTrue(self.run.pending)
+        self.assertTrue(self.nft.pending)
 
     def test_operation_stop_before_or_late_in_preflight_withholds_launch(self):
         for stopped_at in ("before", "preflight", "mask"):
@@ -261,9 +261,9 @@ class NftRunTests(unittest.TestCase):
                     patch.object(nft.signal, "sigpending", return_value=pending),
                     self.assertRaisesRegex(nft.GuestNftError, "stop"),
                 ):
-                    self.run(_LIST_POLICY, None, _DEADLINE)
+                    self.nft.run(_LIST_POLICY, None, _DEADLINE)
                 self.launch.assert_not_called()
-                self.assertFalse(self.run.pending)
+                self.assertFalse(self.nft.pending)
 
     def test_latched_stop_during_bounded_drain_refuses_output_but_retires_child(self):
         process = self.process(b"synthetic stdout")
@@ -279,11 +279,11 @@ class NftRunTests(unittest.TestCase):
             patch.object(selectors.PollSelector, "select", during_poll),
             self.assertRaisesRegex(nft.GuestNftError, "stop"),
         ):
-            self.run(_LIST_POLICY, None, _DEADLINE)
+            self.nft.run(_LIST_POLICY, None, _DEADLINE)
         self.kill.assert_called_once_with(_PID, signal.SIGKILL)
         process.wait.assert_called_once()
         self.assertTrue(process.stdout.closed and process.stderr.closed)
-        self.assertFalse(self.run.pending)
+        self.assertFalse(self.nft.pending)
 
     def test_active_stop_after_child_reap_withholds_receipt(self):
         process = self.process(b"synthetic stdout")
@@ -296,9 +296,9 @@ class NftRunTests(unittest.TestCase):
 
         process.wait.side_effect = retire
         with self.assertRaisesRegex(nft.GuestNftError, "stop"):
-            self.run(_LIST_POLICY, None, _DEADLINE)
+            self.nft.run(_LIST_POLICY, None, _DEADLINE)
         self.assertTrue(process.stdout.closed and process.stderr.closed)
-        self.assertFalse(self.run.pending)
+        self.assertFalse(self.nft.pending)
 
     def test_deadline_pins_separate_active_from_cleanup_commands(self):
         for args, payload, deadline in (
@@ -311,7 +311,7 @@ class NftRunTests(unittest.TestCase):
                 self.process()
                 with (patch.object(nft, "_batch_input", return_value=nullcontext(subprocess.DEVNULL)),
                       self.assertRaisesRegex(nft.GuestNftError, "command|deadline")):
-                    self.run(args, payload, deadline)
+                    self.nft.run(args, payload, deadline)
                 self.launch.assert_not_called()
 
     def test_cleanup_readback_and_exact_handle_delete_continue_despite_latched_stop(self):
@@ -323,7 +323,7 @@ class NftRunTests(unittest.TestCase):
         ):
             with self.subTest(args=args):
                 process = self.process(stdout)
-                self.assertEqual(self.run(args, None, _CLEANUP_DEADLINE).stdout, stdout)
+                self.assertEqual(self.nft.run(args, None, _CLEANUP_DEADLINE).stdout, stdout)
                 self.assertTrue(process.stdout.closed and process.stderr.closed)
 
 

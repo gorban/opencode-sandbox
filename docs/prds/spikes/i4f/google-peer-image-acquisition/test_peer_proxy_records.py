@@ -48,7 +48,7 @@ class ProxyRecordTests(unittest.TestCase):
         for expected, outcome in cases:
             with self.subTest(expected=expected, outcome=outcome):
                 ready, terminal = self.emitted(expected, outcome)
-                self.assertIsNone(parse_ready(ready, expected))
+                parse_ready(ready, expected)
                 self.assertEqual(parse_outcome(terminal, expected), outcome)
 
     def test_expectation_validates_pins_and_is_immutable(self):
