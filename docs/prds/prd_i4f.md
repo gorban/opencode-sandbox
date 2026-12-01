@@ -151,6 +151,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   refusal-counter, and retirement evidence against synthetic fixtures without capture or process
   actions. Physical record provenance, executable custody, guest execution, sealed stock capture,
   and product qualification remain open.
+- [x] Exercise the [offline held-child `/proc` evidence parser](spikes/i4f/stock-text-envelope/PROC_EVIDENCE.md)
+  (`codex/held-proc-evidence`). Strict literal C tests parse independently supplied pidfd-info,
+  stat, status and label byte spans into bounded identity and stopped-child snapshots without
+  performing file, process, socket or guest operations. Physical guest acquisition, procfs and
+  pidfd provenance, exact-kernel formatting, SELinux enforcement evidence, and sealed stock
+  qualification remain open.
 
 ## Offline Google delivery core
 
