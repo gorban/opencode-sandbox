@@ -363,74 +363,89 @@ Every field of both covered bodies is closed (unknown/missing keys fail closed w
   | `propose_run_lease` | `OPERATOR` on `dashboard_http` or `local_cli_attended` | Validates closed body + `inputs` + controller ID, pins `propose_boot_id` + `covered_lease_boottime_expires_at_us`, enforces `_InFlightProposal` dedup, calls `controller.propose_typed(proposer_job, ..., kind="workflow_run_lease")`. Zero `workflow_runs` row. |
   | `mint_operator_lease` | `OPERATOR` on `local_cli_attended` only | Validates `OperatorDisplayConfirmation` digests, allocates durable `grant_generation` in `txn`, samples bracketed clock + `boot_id`, mints dual-clock `WorkflowRunLeaseGrant` (refuses `dashboard_http` with `WorkflowAuthError`). |
   | `mint_auto_observer_lease` | `OPERATOR` or `ORCHESTRATOR` with `autonomy == "observe_only"` and `reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS` | Allocates durable `grant_generation` in `txn`, mints dual-clock `WorkflowRunLeaseGrant` (fails closed on any mutating effect). |
-  | `verify_active_lease` | Host engine / probe / restart (`engine.py`, `probe.py`, `restart.py`) | Checks local `_grants[run_id]` under `adapter._lock`: present, not revoked, not in `_revoked_run_ids`, unconditionally non-`None` `boottime_expires_at_us` & `boot_id`, `now_us < expires_at_us`, `boottime_us < boottime_expires_at_us`, `boot_id == grant.boot_id`, `grant_generation`, `daemon_incarnation`, and all 6 pins. |
-  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Bounded tombstone-first durable ordering (`<= 250ms` deadline), zero lock-held DB/FS/controller I/O:** (1) under `adapter._lock`, authorize against active `_grants[run_id]` or pending proposal for `run_id` (`LEASE_NOT_FOUND` if neither) and **release `adapter._lock`**; (2) outside `adapter._lock`, execute `write_file_atomic_nofollow` into `<store_dir>/.revocations/<run_id>.json` (`0o600`) under an enforceable `REVOCATION_PERSIST_DEADLINE_MS = 250` bound (strictly `< 1s`); (3) re-acquire `adapter._lock`, add `run_id` to `_revoked_run_ids`, re-read and mark `_grants[run_id]` `revoked=True` if present, and on Step 2 failure/timeout ALSO latch `_unproved_revocation_latched = True` (blocking clean shutdown), append `WorkflowLeaseRevocation`, and release `adapter._lock` (if Step 2 failed/timed out, attempt bounded `.coord_degraded` outside lock and raise `WorkflowDegradedError`); (4) on Step 2 success, best-effort short-timeout SQLite sync outside `adapter._lock`. |
-  | `revoke_pending_proposal` | `OPERATOR` | Explicit pre-invoke controller revocation path: persists durable tombstone + local fence first if `run_id` known, calls `controller.revoke(ctrl_operator, request_id)` outside `adapter._lock`, and settles pending `instance_name`. |
+  | `verify_active_lease` | Host engine / probe / restart (`engine.py`, `probe.py`, `restart.py`) | Checks `_shutdown_state == "running"` (failing closed with `DAEMON_SHUTTING_DOWN` as soon as shutdown starts) and local `_grants[run_id]` under `adapter._lock`: present, not revoked, not in `_revoked_run_ids`, unconditionally non-`None` `boottime_expires_at_us` & `boot_id`, `now_us < expires_at_us`, `boottime_us < boottime_expires_at_us`, `boot_id == grant.boot_id`, `grant_generation`, `daemon_incarnation`, and all 6 pins. |
+  | `revoke_lease` | `OPERATOR` (any run) or `ORCHESTRATOR` (own run only) | **Bounded tombstone-first durable ordering (`<= 250ms` deadline), serialized against shutdown via monotonic `_shutdown_state`, zero lock-held DB/FS/controller I/O:** (1) under `adapter._lock`, if `_shutdown_state != "running"`, refuse immediately with `WorkflowLeaseError("DAEMON_SHUTTING_DOWN")` (local execution is already halted; zero race with `'clean_shutdown'`); otherwise authorize against active `_grants[run_id]` or pending proposal (`LEASE_NOT_FOUND` if neither), increment `_in_flight_revocations += 1`, and **release `adapter._lock`**; (2) outside `adapter._lock`, run `write_file_atomic_nofollow` into `<store_dir>/.revocations/<run_id>.json` (`0o600`) under an enforceable `REVOCATION_PERSIST_DEADLINE_MS = 250` bound (strictly `< 1s`); (3) re-acquire `adapter._lock`, add `run_id` to `_revoked_run_ids`, re-read and mark `_grants[run_id]` `revoked=True` if present, on Step 2 failure/timeout ALSO latch `_unproved_revocation_latched = True`, append `WorkflowLeaseRevocation`, and in `finally` decrement `_in_flight_revocations -= 1` + notify `_quiesce_cv` (if Step 2 failed/timed out, attempt bounded `.coord_degraded` outside lock and raise `WorkflowDegradedError`); (4) on Step 2 success, best-effort short-timeout SQLite sync outside `adapter._lock`. |
+  | `revoke_pending_proposal` | `OPERATOR` | Explicit pre-invoke controller revocation path participating in the exact same `_shutdown_state == "running"` / `_in_flight_revocations` accounting: refuses `DAEMON_SHUTTING_DOWN` once shutdown begins, otherwise persists durable tombstone + local fence first if `run_id` known, calls `controller.revoke(ctrl_operator, request_id)` outside `adapter._lock`, and settles pending `instance_name`. |
   | `release_run_lease_in_tx` | Host-internal terminal cleanup | Releases matching `(run_id, grant_generation)` directly under `adapter._lock` without calling `Controller.revoke`. |
   | `has_active_human_input_lease` | Host probe / dispatch | Delegates to injected checker; fails closed (`True`) if checker raises or is unavailable. |
   | `propose_resume_batch` / `decide_and_invoke_resume_batch` | `OPERATOR` (`dashboard_http` / `local_cli_attended`) | Enforces one-request-per-card dedup (`_pending_resume_by_card_id`) via `_InFlightProposal`, proposes `workflow_resume_batch` via `propose_typed`; on `APPROVE`, invokes single-tx `WorkflowRestartController.approve_resume_batch(..., consuming_request_id=attempt.request_id)` and registers dual-clock resumed grants. |
-- **Pre-activation durable session guard, quiesced clean-shutdown serialization, bounded `<1s` tombstone-first revocation & fail-closed restart (zero DB/FS I/O inside `adapter._lock`):**
+- **Pre-activation durable session guard, monotonic 4-state quiesced clean-shutdown serialization, bounded `<1s` tombstone-first revocation & fail-closed restart (zero DB/FS I/O inside `adapter._lock`):**
   - **Independent durable recovery guard BEFORE any grant can become active (`workflow_daemon_sessions`) & quiesced `shutdown_cleanly()`:**
     - Before a `ControllerWorkflowLeasePort`-backed daemon incarnation can auto-resume or activate
       any grant, `boot_workflow_engine` / `_run_boot_transaction` durably records the active
       incarnation in SQLite table `workflow_daemon_sessions(daemon_incarnation TEXT PRIMARY KEY,
       status TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')), started_at_us INTEGER NOT NULL,
       shutdown_at_us INTEGER)` with `status = 'active'` (added via idempotent Wave 1D migration).
-    - **In-flight accounting & admission gate (`_shutting_down`, `_in_flight_admissions`,
-      `_in_flight_revocations`, `_quiesce_cv` on `adapter._lock`):**
-      - Every admission/mint/dispatch path (`propose_*`, `mint_*`, `dispatch()` admission/resume)
-        checks `not self._shutting_down` under `adapter._lock` and increments
-        `_in_flight_admissions += 1` before entering SQLite, decrementing and notifying
-        `_quiesce_cv` in `finally` only after post-commit bookkeeping completes. Once
-        `_shutting_down` is `True`, all new admissions and `dispatch()` calls fail closed
-        (`DAEMON_SHUTTING_DOWN` / `Outcome.DEFINITE_FAILURE`, zero SQLite writes).
-      - As defense-in-depth inside the SQLite `BEGIN IMMEDIATE` transaction of `admit_fn`,
-        `mint_*`, and `approve_resume_batch`, the host verifies
-        `SELECT status FROM workflow_daemon_sessions WHERE daemon_incarnation = ?` equals
-        `'active'` (rolling back with `DAEMON_SHUTTING_DOWN` if `'clean_shutdown'` was already
-        committed), so no dispatch can ever commit after the clean marker.
-      - Every `revoke_lease()` call increments `_in_flight_revocations += 1` inside Step 1 under
-        `adapter._lock` **before** releasing `adapter._lock` for Step 2, and decrements
-        `_in_flight_revocations -= 1` + `_quiesce_cv.notify_all()` in `finally` **only after**
-        Step 3 completes (having either persisted the durable tombstone + local fence, or latched
-        `_unproved_revocation_latched = True` under `adapter._lock`). If a new `revoke_lease()`
-        arrives after `_shutting_down` is `True`, it immediately latches
-        `_unproved_revocation_latched = True` (preventing `'clean_shutdown'` if not yet committed)
-        and, if `_clean_shutdown_committed` is already `True`, still fences locally and writes a
-        durable tombstone (or `.coord_degraded` on failure).
-    - **Serialized `shutdown_cleanly(drain_timeout_ms=...)` phases:**
-      1. **Close gate:** Under `adapter._lock`, set `self._shutting_down = True` (no new
-         admissions may start).
+    - **Monotonic 4-state shutdown gate (`_shutdown_state` in `{"running", "draining", "committing",
+      "committed", "aborted"}`, `_in_flight_admissions`, `_in_flight_revocations`, `_quiesce_cv` on
+      `adapter._lock`):**
+      - `_shutdown_state` starts at `"running"` and transitions strictly monotonically:
+        `"running"` -> `"draining"` -> `"committing"` -> `"committed"` (or `"aborted"` on timeout,
+        unproved revocation, or SQLite commit failure; never returns to `"running"`).
+      - As soon as `_shutdown_state != "running"` (entering `"draining"`):
+        - **`verify_active_lease()` immediately fails closed** with
+          `WorkflowLeaseError("DAEMON_SHUTTING_DOWN")` for EVERY run (zero local work can execute).
+        - **All new admissions/mints/dispatches fail closed** (`DAEMON_SHUTTING_DOWN` /
+          `Outcome.DEFINITE_FAILURE`, zero SQLite writes). Every admission/mint/`dispatch()` that
+          entered while `"running"` holds `_in_flight_admissions += 1` until `finally` notifies
+          `_quiesce_cv`. As defense-in-depth inside SQLite `BEGIN IMMEDIATE`, `admit_fn`, `mint_*`,
+          and `approve_resume_batch` verify `workflow_daemon_sessions.status == 'active'` (rolling
+          back on `'clean_shutdown'`).
+        - **All new `revoke_lease()` and `revoke_pending_proposal()` entries fail closed
+          immediately** (`<1ms`, zero I/O) with `WorkflowLeaseError("DAEMON_SHUTTING_DOWN", ...)`,
+          so NO late revocation can enter after `"draining"` begins, leave an unbacked memory
+          latch, or race the final check-to-commit interval!
+      - Every `revoke_lease()` or `revoke_pending_proposal()` that entered while `_shutdown_state ==
+        "running"` holds `_in_flight_revocations += 1` inside Step 1 under `adapter._lock`
+        **before** releasing `adapter._lock` for Step 2, and decrements `_in_flight_revocations -= 1`
+        + `_quiesce_cv.notify_all()` in `finally` **only after** Step 3 completes (having either
+        persisted the durable tombstone + local fence, or latched `_unproved_revocation_latched = True`).
+    - **Serialized `shutdown_cleanly(drain_timeout_ms=...)` phases (zero race in check-to-commit interval):**
+      1. **Close gate (`"running"` -> `"draining"`):** Under `adapter._lock`, transition
+         `_shutdown_state = "draining"` (halts `verify_active_lease`, closes all new admissions,
+         dispatches, and revocations immediately).
       2. **Drain in-flight work:** Wait on `_quiesce_cv` (releasing `adapter._lock` while waiting)
          until `_in_flight_admissions == 0 and _in_flight_revocations == 0` (up to
-         `drain_timeout_ms`). If drain times out, abort clean shutdown (leave
-         `workflow_daemon_sessions.status = 'active'` and return `False`).
-      3. **Final serialized transition:** Re-check under `adapter._lock` that
-         `self._unproved_revocation_latched is False` and both in-flight counters are `0` (if
-         `_unproved_revocation_latched` is `True`, refuse `'clean_shutdown'` and leave `'active'`).
-         Then, in ONE SQLite `BEGIN IMMEDIATE` transaction outside `adapter._lock`, flush every
-         durable tombstone in `<store_dir>/.revocations/` into `workflow_runs` (`status = 'revoked'`)
-         + `workflow_lease_revocations` (failing closed / leaving `'active'` if any `.revocations/`
-         entry is corrupt, unexpected, or unreadable), and ONLY as the final statement of that
-         transaction execute
+         `drain_timeout_ms`). If drain times out, set `_shutdown_state = "aborted"` under
+         `adapter._lock`, leave `workflow_daemon_sessions.status = 'active'`, and return `False`.
+      3. **Freeze & verify (`"draining"` -> `"committing"`):** Under `adapter._lock`, check
+         `self._unproved_revocation_latched is False and self._in_flight_admissions == 0 and
+         self._in_flight_revocations == 0`. If false, set `_shutdown_state = "aborted"`, leave
+         `workflow_daemon_sessions.status = 'active'`, and return `False`. Otherwise transition
+         `_shutdown_state = "committing"` and release `adapter._lock`. From this point on, ZERO
+         admissions and ZERO revocations are in flight or can enter, making the interval between
+         Step 3 and Step 4 `conn.commit()` completely race-free with zero lock-held I/O.
+      4. **Final serialized SQLite transition & post-commit failure behavior:** Outside
+         `adapter._lock`, snapshot and validate the exact list of `.revocations/*.json` files via
+         `O_NOFOLLOW` primitives, and in ONE SQLite `BEGIN IMMEDIATE` transaction flush every
+         snapshotted tombstone into `workflow_runs` (`status = 'revoked'`) +
+         `workflow_lease_revocations` (failing closed / aborting if any `.revocations/` entry is
+         corrupt, unexpected temp file, symlink, or unreadable), then as the final statement execute
          `UPDATE workflow_daemon_sessions SET status = 'clean_shutdown', shutdown_at_us = ?
-         WHERE daemon_incarnation = ? AND status = 'active'`. Unlink flushed tombstones
-         (`unlink_nofollow`) only after SQLite commits, and set `_clean_shutdown_committed = True`
-         under `adapter._lock`.
-    - **Why concurrent shutdown + failed/stalled revocation (without `.coord_degraded`) can NEVER
-      lose a revocation across restart:** Because `revoke_lease()` holds `_in_flight_revocations >= 1`
-      across Step 2 before releasing `adapter._lock`, `shutdown_cleanly()` cannot persist
-      `'clean_shutdown'` until `revoke_lease()` either writes the durable tombstone or latches
-      `_unproved_revocation_latched = True`. If Step 2 fails or times out (even when `.coord_degraded`
-      also fails to write), `shutdown_cleanly()` refuses to write `'clean_shutdown'`, leaving
-      `workflow_daemon_sessions.status = 'active'`. On the next boot when storage is writable
-      again, `_run_boot_transaction` sees the unclean prior session and **fails closed**: ZERO runs
-      are treated as active — even `observe_only` runs do NOT auto-resume; every surviving
-      non-terminal run boots `paused` and held apart (`ExcludedPausedRun` with reason
-      `needs_reconcile`), requiring an explicit fail-closed attended-CLI operator recovery action
-      (inspect + stop/revoke revoked runs, or explicitly clear unproved-revocation hold after
-      operator verification). (Existing `InMemoryWorkflowLeasePort` Wave 1A/1B/1C fixture tests
-      keep `require_clean_shutdown_guard=False` by default; `ControllerWorkflowLeasePort` enables
+         WHERE daemon_incarnation = ? AND status = 'active'` and commit.
+         - **If Step 4 SQLite commit fails / rolls back:** transition `_shutdown_state = "aborted"`
+           under `adapter._lock` (never returning to `"running"`), leave
+           `workflow_daemon_sessions.status = 'active'` on disk, and return `False` -> next boot
+           fails closed with ZERO active runs.
+         - **If Step 4 commits cleanly:** set `_shutdown_state = "committed"` under `adapter._lock`
+           and unlink ONLY the exact snapshotted tombstone filenames that were flushed in that
+           transaction (`unlink_nofollow`). If post-commit unlink fails, leave `_shutdown_state =
+           "committed"` (re-applying an already-committed `{run_id}.json` tombstone on next boot is
+           idempotent and strictly safe). Any post-commit `revoke_lease()`, `dispatch()`, or
+           `verify_active_lease()` fails closed immediately with `DAEMON_SHUTTING_DOWN`.
+    - **Why concurrent shutdown + failed/stalled/late revocation (without `.coord_degraded`) can
+      NEVER lose a revocation across restart:** Any revocation that entered before `"draining"`
+      holds `_in_flight_revocations >= 1` until Step 3 persists its tombstone or latches
+      `_unproved_revocation_latched = True` (forcing Step 3 to abort `'clean_shutdown'` and leave
+      `workflow_daemon_sessions.status = 'active'`). Any revocation arriving during `"draining"`,
+      `"committing"`, or `"committed"` is refused immediately with `DAEMON_SHUTTING_DOWN` (never
+      acknowledged, never leaving an unbacked memory latch, while `verify_active_lease` already
+      blocks all local run execution). On unclean restart (`status == 'active'`),
+      `_run_boot_transaction` fails closed: ZERO runs are treated as active — even `observe_only`
+      runs do NOT auto-resume; every surviving non-terminal run boots `paused` and held apart
+      (`ExcludedPausedRun` with reason `needs_reconcile`), requiring explicit attended-CLI operator
+      recovery. (Existing `InMemoryWorkflowLeasePort` Wave 1A/1B/1C fixture tests keep
+      `require_clean_shutdown_guard=False` by default; `ControllerWorkflowLeasePort` enables
       `require_clean_shutdown_guard=True` unconditionally.)
   - **Zero I/O under `adapter._lock` & enforceable `<1s` local revocation deadline (`REVOCATION_PERSIST_DEADLINE_MS = 250`):**
     - Neither `revoke_lease()` nor `dispatch()` EVER performs SQLite I/O, filesystem I/O, or
@@ -660,7 +675,7 @@ decide_and_invoke_run_lease(operator, request_id, revision, digest, decision, *,
        - NEVER read payload.expires_at, payload.incarnation, payload.pin.alias_generation,
          or payload.pin.revision (V12 fence rule). Look up pending record by attempt.request_id.
        - Shutdown & pre-admit revocation gate under adapter._lock:
-         if self._shutting_down or pending.run_id in _revoked_run_ids:
+         if self._shutdown_state != "running" or pending.run_id in _revoked_run_ids:
            record DEFINITE_FAILURE receipt, settle pending instance_name, return Outcome.DEFINITE_FAILURE
            (ZERO SQLite writes).
          else: self._in_flight_admissions += 1  # decremented + notify_all() in finally!
@@ -703,11 +718,12 @@ decide_and_invoke_run_lease(operator, request_id, revision, digest, decision, *,
 
 revoke_lease(actor, run_id, reason):
   1. Validate validate_opaque_id(run_id). Acquire ONLY adapter._lock (ZERO DB/FS/Controller I/O):
+     - If self._shutdown_state != "running":
+       raise WorkflowLeaseError("DAEMON_SHUTTING_DOWN", ...)  # zero race with clean_shutdown commit
      - Look up grant = _grants.get(run_id) and pending = _pending_by_run_id.get(run_id).
      - If both are None: raise WorkflowLeaseError("LEASE_NOT_FOUND", ...).
      - Authorize actor (OPERATOR any run; ORCHESTRATOR only if owner_role == "orchestrator" and
        owner_principal == actor.identifier on whichever record exists; else WorkflowAuthError).
-     - If self._shutting_down: self._unproved_revocation_latched = True
      - Increment self._in_flight_revocations += 1  # blocks shutdown_cleanly() until Step 3 finishes!
      RELEASE adapter._lock.   # Do NOT expose local fence before bounded durable ordering point.
   2. try (OUTSIDE adapter._lock — BOUNDED DURABLE ORDERING POINT <= 250ms):
@@ -737,16 +753,25 @@ revoke_lease(actor, run_id, reason):
        immediately if SQLite write lock is held by a stalled writer, leaving tombstone on disk).
 
 shutdown_cleanly(drain_timeout_ms=1000):
-  1. Under adapter._lock: self._shutting_down = True (closes all new admissions/dispatches).
+  1. Under adapter._lock:
+     if self._shutdown_state != "running": return self._shutdown_state == "committed"
+     self._shutdown_state = "draining"   # halts verify_active_lease; closes admissions & revocations
   2. Wait on _quiesce_cv (lock released during wait) until _in_flight_admissions == 0 and
-     _in_flight_revocations == 0, or drain_timeout_ms expires -> if timeout, return False ('active').
-  3. Under adapter._lock: if _unproved_revocation_latched or _in_flight_admissions > 0 or
-     _in_flight_revocations > 0: return False (leave workflow_daemon_sessions='active').
-  4. OUTSIDE adapter._lock: in ONE SQLite BEGIN IMMEDIATE tx, flush all .revocations/*.json into
-     workflow_runs ('revoked') + workflow_lease_revocations (failing closed on corrupt/temp files),
-     then UPDATE workflow_daemon_sessions SET status='clean_shutdown', shutdown_at_us=? WHERE
-     daemon_incarnation=? AND status='active'. After commit, unlink flushed tombstones and set
-     _clean_shutdown_committed = True under adapter._lock. Return True.
+     _in_flight_revocations == 0, or drain_timeout_ms expires -> on timeout, set
+     _shutdown_state = "aborted" under adapter._lock and return False ('active').
+  3. Under adapter._lock:
+     if _unproved_revocation_latched or _in_flight_admissions > 0 or _in_flight_revocations > 0:
+       self._shutdown_state = "aborted"; return False (leave workflow_daemon_sessions='active').
+     self._shutdown_state = "committing"  # ZERO in-flight or new revocations/admissions can enter!
+  4. OUTSIDE adapter._lock:
+     - Snapshot exact .revocations/*.json filenames via O_NOFOLLOW (aborting on temp/symlink/corrupt).
+     - In ONE SQLite BEGIN IMMEDIATE tx, flush every snapshotted tombstone into workflow_runs
+       ('revoked') + workflow_lease_revocations, then UPDATE workflow_daemon_sessions SET
+       status='clean_shutdown', shutdown_at_us=? WHERE daemon_incarnation=? AND status='active'.
+     - If SQLite tx fails/rolls back: set _shutdown_state = "aborted" under adapter._lock; return False.
+     - After commit: set _shutdown_state = "committed" under adapter._lock, then unlink_nofollow ONLY
+       the exact snapshotted tombstone filenames flushed above (post-commit unlink failure is safe
+       and idempotent on restart). Return True.
 ```
 
 ---
@@ -867,16 +892,30 @@ shutdown_cleanly(drain_timeout_ms=1000):
        runs for run A and run B; both return locally in `<100ms` (zero DB I/O under `adapter._lock`),
        write durable tombstones under `<store_dir>/.revocations/`, and fail `verify_active_lease`
        immediately.
-     - **Concurrent shutdown vs paused tombstone publication & late-dispatch exclusion test:**
-       pause `revoke_lease()` inside Step 2 (holding `_in_flight_revocations == 1`) while a
-       concurrent thread calls `shutdown_cleanly()`; assert `shutdown_cleanly()` closes new
-       admissions and blocks without writing `'clean_shutdown'` while revocation is in flight;
-       then fail the paused tombstone write with zero `.coord_degraded` written, assert
-       `shutdown_cleanly()` observes `_unproved_revocation_latched == True` and refuses to mark
-       `'clean_shutdown'` (leaving `workflow_daemon_sessions.status == 'active'`), and assert
-       restart without `.coord_degraded` fails closed with ZERO active runs. Also assert a
-       `dispatch()` attempting to commit after `'clean_shutdown'` is refused fail-closed inside
-       both `adapter._lock` and the SQLite `BEGIN IMMEDIATE` transaction (zero rows committed).
+     - **Concurrent shutdown vs paused tombstone publication, final-check-to-commit barrier & post-commit failure tests:**
+       - Pause `revoke_lease()` inside Step 2 (holding `_in_flight_revocations == 1`) while a
+         concurrent thread calls `shutdown_cleanly()`; assert `shutdown_cleanly()` enters
+         `"draining"` (immediately failing `verify_active_lease()` with `DAEMON_SHUTTING_DOWN`)
+         and blocks without writing `'clean_shutdown'` while revocation is in flight; then fail
+         the paused tombstone write with zero `.coord_degraded` written, assert
+         `shutdown_cleanly()` observes `_unproved_revocation_latched == True`, transitions to
+         `"aborted"` (leaving `workflow_daemon_sessions.status == 'active'`), and assert restart
+         without `.coord_degraded` fails closed with ZERO active runs.
+       - **Final-check-to-commit interval barrier test:** pause `shutdown_cleanly()` on a barrier
+         strictly *after* Step 3 releases `adapter._lock` in `_shutdown_state == "committing"` and
+         *before* Step 4 commits `'clean_shutdown'` in SQLite; while paused at that exact barrier,
+         call `revoke_lease()`, `revoke_pending_proposal()`, and `dispatch()` on concurrent
+         threads and assert each fails closed immediately (`WorkflowLeaseError("DAEMON_SHUTTING_DOWN")`
+         / `Outcome.DEFINITE_FAILURE`, zero unbacked memory latch, zero SQLite writes) while
+         `verify_active_lease()` already returns `DAEMON_SHUTTING_DOWN`; release the barrier,
+         verify `'clean_shutdown'` commits cleanly and post-commit calls also fail closed.
+       - **Step 4 commit failure & post-commit unlink failure tests:** inject a SQLite failure
+         inside Step 4 -> assert `_shutdown_state == "aborted"`, `shutdown_cleanly()` returns
+         `False`, `workflow_daemon_sessions` remains `'active'`, and restart fails closed with
+         ZERO active runs; separately inject post-commit `unlink_nofollow` failure -> assert
+         restart idempotently re-applies and cleans up the already-committed tombstone safely.
+       - Assert a `dispatch()` attempting to commit after `'clean_shutdown'` is refused fail-closed
+         inside both `adapter._lock` and the SQLite `BEGIN IMMEDIATE` transaction (zero rows).
      - **Stalled tombstone filesystem write test (enforceable `<1s` bound):** inject a stalled
        tombstone writer (blocked on a barrier longer than `REVOCATION_PERSIST_DEADLINE_MS = 250`);
        assert `revoke_lease()` trips the deadline in `<500ms` (`<1s`), latches `_revoked_run_ids`
