@@ -57,6 +57,11 @@ components for an isolated Fedora guest.
 - `peer_guest_role_io.py` sends the hash-pinned plan over private stdin and
   collects bounded output. Proxy frames, command stdout, and pipe EOF are
   checked independently of exact child exit and cgroup closure.
+- `peer_guest_supervisor.py` requires the actual listener to be independently
+  observed before each dependent probe or pull. It waits for exact child exit
+  and cgroup quiescence and hands every launched role to terminal retirement.
+  A failed plan send can still reach the role as complete bytes followed by
+  EOF. The supervisor force-retires its custody and refuses a retry.
 
 Run the offline tests from the repository root.
 
