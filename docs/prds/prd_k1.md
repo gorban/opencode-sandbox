@@ -379,7 +379,10 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     base is no longer the current upstream main", or waited ten minutes for a baseline that a
     superseded `main` never published, and a pushed PR failed instead of skipping. Now:
     - Runs for `main` queue in one concurrency group and each publishes its own commit, even after
-      later merges. Upstream `main` must still contain it; a rewritten `main` fails.
+      later merges. Upstream `main` must still contain it; a rewritten `main` fails. GitHub does
+      not order queued runs by commit, so before the scanner a `main` run checks Sonar's latest
+      `main` analysis: a newer one makes this run skip, and one outside its history fails
+      (PR #233 review, P2).
     - A PR binds to the newest `main` in `prepare`, not the one `validate` saw. Its coverage does
       not depend on `main`, and its new lines are counted from its merge base, which must be
       unchanged. That `main`'s own run must have published a baseline with the same harness.
@@ -389,7 +392,13 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       changed the harness, its baseline never appeared, or a newer `main` analysis was published
       during the run), the run skips and the `retry` job dispatches the workflow again for the same
       producer run, up to twice (three tries in all). `retry` holds `actions: write`, checks
-      out nothing and reads no artifact.
+      out nothing and reads no artifact, and does not dispatch once the PR's head has moved.
+    - A published `main` analysis counts as newer only if its revision descends from the bound
+      commit and upstream `main` still contains it. Another analysis at the bound commit, or an
+      older or unrelated revision, fails at every check. A harness change is retried only after
+      the baseline's `main`, policy and measured files match (PR #233 review).
+    - The scan job holds a concurrency group per PR (or `main`), so a dispatched retry and a
+      producer run never scan the same PR at once (PR #233 review, P3).
   - Fourth attempt, 2026-12-01 (#219 merged as `9a53a0b`): **succeeded, and left on.** The owner
     turned off automatic analysis and paused merges, and the variable was set at 14:19 UTC.
     - `main` at `9a53a0b`: consumer run 46666058018, task `AaIx_BD4KruWrccPC2FP`, analysis

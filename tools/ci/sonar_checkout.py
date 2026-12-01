@@ -38,14 +38,31 @@ class Moved(PublishError):
     """The pull request was pushed to or closed: a newer run, or none, replaces this one."""
 
 
+SHA = re.compile(r'[0-9a-f]{40}')
+
+
+def comparison(read_github, base, other):
+    """How commit `other` relates to `base`: identical, ahead (it descends), behind or diverged."""
+    if other == base:
+        return 'identical'
+    if not (SHA.fullmatch(base) and SHA.fullmatch(other or '')):
+        raise PublishError('A commit to compare is not a full SHA')
+    # Page 2 of one commit per page carries the comparison without the changed-file list.
+    result = read_github(f'compare/{base}...{other}?per_page=1&page=2')
+    status = result.get('status')
+    if status not in ('ahead', 'behind', 'diverged', 'identical'):
+        raise PublishError('GitHub returned an unknown commit comparison')
+    # Two different SHAs are never identical, and a descendant is never also behind.
+    if status == 'identical' or (status == 'ahead' and result.get('behind_by') != 0):
+        return 'diverged'
+    return status
+
+
 def main_at_or_after(read_github, base):
     """The current upstream main, which must be `base` or a commit that descends from it."""
     tip = read_github('git/ref/heads/main')['object']['sha']
-    if tip != base:
-        # Page 2 of one commit per page carries the comparison without the changed-file list.
-        compare = read_github(f'compare/{base}...{tip}?per_page=1&page=2')
-        if compare.get('status') != 'ahead' or compare.get('behind_by') != 0:
-            raise PublishError('Upstream main no longer contains the approved base')
+    if comparison(read_github, base, tip) not in ('identical', 'ahead'):
+        raise PublishError('Upstream main no longer contains the approved base')
     return tip
 
 

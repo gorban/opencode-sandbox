@@ -59,6 +59,8 @@ jobs:
     outputs:
       skip: ${{ steps.validate.outputs.skip }}
       retry: ${{ steps.validate.outputs.retry }}
+      target: ${{ steps.validate.outputs.target }}
+      head: ${{ steps.validate.outputs.head }}
     steps:
       # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
       # then requires that commit to be the current main tip.
@@ -95,6 +97,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: sonar-analysis
+    # One scan at a time per pull request (or for main), whether a run came from the producer or
+    # from a dispatched retry. `target` is the PR number GitHub resolved in validate, or 'main'.
+    concurrency:
+      group: sonar-analysis-scan-${{ needs.validate.outputs.target }}
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: read
@@ -164,14 +171,25 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      pull-requests: read
     steps:
       - name: Dispatch a retry
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCER: ${{ inputs.producer_run || github.event.workflow_run.id }}
           ATTEMPT: ${{ inputs.attempt || '1' }}
+          PR: ${{ needs.validate.outputs.target }}
+          HEAD: ${{ needs.validate.outputs.head }}
         run: |
-          [[ "$PRODUCER" =~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$ ]] || { echo '::error::Invalid retry inputs'; exit 1; }
+          [[ "$PRODUCER" =~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$ && "$PR" =~ ^[1-9][0-9]{0,9}$ \
+            && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid retry inputs'; exit 1; }
+          # A push to the pull request has its own run, and a retry of the old head would only
+          # queue ahead of it.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.state + " " + .head.sha')
+          if [[ "$current" != "open $HEAD" ]]; then
+            echo "::notice::Pull request $PR was updated or closed; its newer run publishes."
+            exit 0
+          fi
           if (( ATTEMPT >= 3 )); then
             echo "::warning::Three tries ended without a usable main. Re-run producer run $PRODUCER when main is quiet."
             exit 0

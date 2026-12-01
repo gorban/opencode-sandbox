@@ -469,7 +469,30 @@ class LateBindingTest(unittest.TestCase):
             self.prepare(merge_base='e' * 40)
         self.assertTrue(skipped.exception.retry)
 
-    def verify(self, record, latest, tip=NEWER):
+    UNRELATED = 'f' * 40
+    NEWEST = 'e' * 40
+
+    @staticmethod
+    def relation(base, other):
+        """How `other` relates to `base` in a history OLD < MAIN < NEWER < NEWEST."""
+        order = [OLD, MAIN, NEWER, LateBindingTest.NEWEST]
+        if other == base:
+            return 'identical'
+        if base not in order or other not in order:
+            return 'diverged'
+        return 'ahead' if order.index(other) > order.index(base) else 'behind'
+
+    def published(self, *latest_reads, tip=NEWEST):
+        """Patches for Sonar's latest main (one answer per read) and GitHub's commit history."""
+        reads = iter(latest_reads)
+        return (patch.object(cloud, 'latest_main', side_effect=lambda **_: (*next(reads), None)),
+                patch.object(checkout, 'comparison', side_effect=lambda _read, base, other: self.relation(base, other)),
+                patch.object(checkout, 'main_at_or_after',
+                             side_effect=lambda _read, base: tip if self.relation(base, tip) in ('identical', 'ahead')
+                             else (_ for _ in ()).throw(PublishError('rewritten'))))
+
+    def verify(self, record, *latest_reads):
+        latest_reads = latest_reads or (('A' * 12, NEWER), ('A' * 12, NEWER))
         with actions_env() as root:
             directory = validated(root)
             work = root / 'work'
@@ -482,54 +505,104 @@ class LateBindingTest(unittest.TestCase):
                 'schema': 1, 'main': NEWER, 'identity': {'trusted': NEWER}, 'policy': {'gate': 1},
                 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-12-01T00:00:00+00:00',
                 'measures': {core: CORE_COUNTS for core in wheel.CORES}, **record})
-            with patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
-                    patch.object(checkout, 'main_at_or_after', return_value=tip), \
-                    patch.object(cloud, 'verify_metrics'):
+            latest, compare, tip = self.published(*latest_reads)
+            with latest, compare, tip, patch.object(cloud, 'verify_metrics'):
                 ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
             return json.loads((work / 'state.json').read_text())
 
     def test_late_bound_baseline_is_verified_like_any_other(self):
-        self.assertEqual(self.verify({}, ('A' * 12, NEWER))['baseline'], 'A' * 12)
+        self.assertEqual(self.verify({})['baseline'], 'A' * 12)
 
-    def test_a_newer_harness_or_a_newer_published_main_asks_for_a_retry(self):
-        for name, record, latest, tip in (
-            ('harness changed', {'identity': {'trusted': NEWER, 'scanner': 'newer'}}, ('A' * 12, NEWER), NEWER),
-            ('newer main published', {}, ('B' * 12, 'e' * 40), 'e' * 40),
+    def test_a_newer_harness_or_a_proven_newer_main_asks_for_a_retry(self):
+        for name, record, reads in (
+            ('harness changed', {'identity': {'trusted': NEWER, 'scanner': 'newer'}}, ()),
+            ('newer main before verification', {}, (('B' * 12, self.NEWEST),)),
+            # PR #233 review: a newer main published between the two reads is churn, not an error.
+            ('newer main after verification', {}, (('A' * 12, NEWER), ('B' * 12, self.NEWEST))),
         ):
             with self.subTest(name), self.assertRaises(ci.Skip) as skipped:
-                self.verify(record, latest, tip)
+                self.verify(record, *reads)
             self.assertTrue(skipped.exception.retry)
 
-    def test_other_baseline_mismatches_still_fail(self):
-        for name, record, latest in (
-            ('analysis at the same main', {}, ('Z' * 12, NEWER)),
-            ('record for another main', {'main': OLD}, ('A' * 12, NEWER)),
-            ('other policy', {'policy': {'gate': 2}}, ('A' * 12, NEWER)),
-            ('claims another trusted main', {'identity': {'trusted': OLD}}, ('A' * 12, NEWER)),
+    def test_other_published_revisions_and_baseline_mismatches_fail(self):
+        # PR #233 review: retry only for a proven descendant; an older, unrelated or same-SHA
+        # analysis is an error, even with GitHub's main ahead.
+        for name, record, reads in (
+            ('another analysis at the same main', {}, (('Z' * 12, NEWER),)),
+            ('older revision published', {}, (('B' * 12, MAIN),)),
+            ('unrelated revision published', {}, (('B' * 12, self.UNRELATED),)),
+            ('record for another main', {'main': OLD}, ()),
+            ('other policy', {'policy': {'gate': 2}}, ()),
+            ('claims another trusted main', {'identity': {'trusted': OLD}}, ()),
+            # PR #233 review: harness drift must not hide an independent mismatch.
+            ('drift and another main', {'main': OLD, 'identity': {'trusted': NEWER, 'scanner': 'x'}}, ()),
+            ('drift and another policy', {'policy': {'gate': 2}, 'identity': {'trusted': NEWER, 'scanner': 'x'}}, ()),
+            ('drift and other measures', {'measures': {}, 'identity': {'trusted': NEWER, 'scanner': 'x'}}, ()),
         ):
             with self.subTest(name), self.assertRaises(PublishError):
-                self.verify(record, latest)
+                self.verify(record, *reads)
 
-    def admit(self, latest, tip=NEWER, resolved=None):
-        state = {'base': NEWER, 'policy': {'gate': 1}, 'baseline': 'A' * 12}
-        with patch.object(ci, 'revision_for', return_value=resolved or self.LATE) as revision_for, \
-                patch.object(ci, 'current_policy', return_value={'gate': 1}), \
-                patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
-                patch.object(checkout, 'main_at_or_after', return_value=tip):
-            ci.admitted(producer_run(), receipt(), state, self.LATE)
-        revision_for.assert_called_once_with(producer_run(), NEWER, 7)
+    def admit(self, latest, resolved=None, revision=None, baseline='A' * 12):
+        revision = revision or self.LATE
+        state = {'base': revision.base, 'policy': {'gate': 1}, 'baseline': baseline}
+        read, compare, tip = self.published(latest)
+        with patch.object(ci, 'revision_for', return_value=resolved or revision) as revision_for, \
+                patch.object(ci, 'current_policy', return_value={'gate': 1}), read, compare, tip:
+            ci.admitted(producer_run(), receipt(pr=revision.number), state, revision)
+        revision_for.assert_called_once_with(producer_run(), revision.base, revision.number)
 
     def test_merges_during_the_scan_alone_do_not_stop_it(self):
-        self.admit(('A' * 12, NEWER), tip='e' * 40)
+        self.admit(('A' * 12, NEWER))
 
-    def test_scan_admission_retries_after_a_newer_main_analysis_and_fails_otherwise(self):
+    def test_scan_admission_retries_only_after_a_proven_newer_main_analysis(self):
         with self.assertRaises(ci.Skip) as skipped:
-            self.admit(('B' * 12, 'e' * 40), tip='e' * 40)
+            self.admit(('B' * 12, self.NEWEST))
         self.assertTrue(skipped.exception.retry)
-        with self.assertRaisesRegex(PublishError, 'latest main analysis changed'):
-            self.admit(('Z' * 12, NEWER))
+        for latest in (('Z' * 12, NEWER), ('B' * 12, MAIN), ('B' * 12, self.UNRELATED)):
+            with self.subTest(latest=latest), self.assertRaisesRegex(PublishError, 'latest main analysis'):
+                self.admit(latest)
         with self.assertRaisesRegex(PublishError, 'no longer matches'):
             self.admit(('A' * 12, NEWER), resolved=PR_REVISION)
+
+    def test_a_delayed_older_main_run_never_scans_over_a_newer_analysis(self):
+        # PR #233 review: GitHub does not order queued runs by commit.
+        main = checkout.Revision(NEWER, NEWER)
+        self.admit(('B' * 12, MAIN), revision=main)            # an older main is published: go ahead
+        self.admit(('B' * 12, NEWER), revision=main)           # this main again, as on a re-run
+        with self.assertRaises(ci.Skip) as skipped:
+            self.admit(('B' * 12, self.NEWEST), revision=main)
+        self.assertFalse(skipped.exception.retry)
+        with self.assertRaisesRegex(PublishError, 'not in the history'):
+            self.admit(('B' * 12, self.UNRELATED), revision=main)
+        with patch.object(cloud, 'sonar', return_value={'analyses': []}), \
+                patch.object(ci, 'revision_for', return_value=main), \
+                patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                patch.object(checkout, 'comparison', side_effect=AssertionError('compared')):
+            ci.admitted(producer_run(), receipt(pr=None), {'base': NEWER, 'policy': {'gate': 1}}, main)
+
+    def test_a_skipped_older_main_run_does_not_reach_the_scanner(self):
+        with actions_env(producer_run(event='push', head_sha=NEWER, head_branch='main',
+                                      head_repository={'full_name': checkout.REPOSITORY})) as root:
+            os.environ['SONAR_TOKEN'] = 'secret-value'
+            directory = validated(root, event='push', head=NEWER, base=NEWER, pr=None, branch='main',
+                                  repository=checkout.REPOSITORY, merge_base=NEWER, new_coverable=None)
+            work = root / 'work'
+            work.mkdir()
+            (work / 'source').mkdir()
+            ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': NEWER, 'identity': {},
+                                                'policy': {'gate': 1}, 'baseline_run': None, 'baseline': None})
+
+            @contextmanager
+            def store(*_args):
+                yield Mock()
+
+            read, compare, tip = self.published(('B' * 12, self.NEWEST))
+            with patch.object(ci.sandbox, 'private_store', store), read, compare, tip, \
+                    patch.object(ci, 'revision_for', return_value=checkout.Revision(NEWER, NEWER)), \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci.sandbox, 'scanner', side_effect=AssertionError('scanned')), \
+                    self.assertRaises(ci.Skip):
+                ci.scan(SimpleNamespace(input=directory, work=work, output=root / 'out'))
 
 
 class RetryDispatchTest(unittest.TestCase):
@@ -721,6 +794,8 @@ class TrustedMeasurementTest(unittest.TestCase):
         with self.validating({'meta.json': meta}) as (opts, seen, repo):
             ci.validate(opts)
             receipt = json.loads((opts.output / 'receipt.json').read_text())
+            # The scan job's concurrency group and the retry job use these, not the artifact.
+            self.assertEqual(outputs(opts.output.parent), {'target': 'main', 'head': MAIN})
         self.assertEqual(seen['source'], repo)
         self.assertIs(seen['module'], wheel)
         self.assertEqual(seen['entry'], wheel.COVERAGE_ENTRY)

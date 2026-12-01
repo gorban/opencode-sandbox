@@ -246,6 +246,8 @@ def validate(opts):
         'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, wheel.CORES)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml),
     })
+    output('target', revision.number or 'main')
+    output('head', revision.head)
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
 
 
@@ -349,23 +351,19 @@ def baseline(opts):
     exact_files(opts.baseline, (BASELINE,))
     record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
     base = state['base']
-    claimed = record['identity'] if isinstance(record['identity'], dict) else {}
-    if (base != receipt['base'] and claimed.get('trusted') == base == state['identity']['trusted']
-            and record['identity'] != state['identity']):
-        # Bound late to a newer main whose harness differs from this run's trusted code. A retry
-        # dispatched now runs that main's code.
-        raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
-    if (record['main'] != base or record['identity'] != state['identity']
-            or record['policy'] != state['policy'] or set(record['measures']) != set(wheel.CORES)):
+    if (record['main'] != base or record['policy'] != state['policy']
+            or set(record['measures']) != set(wheel.CORES)):
         fail('The main baseline was not published by this trusted code and policy')
-    latest = cloud.latest_main()[:2]
-    if latest[1] != base and checkout.main_at_or_after(cloud.github, base) != base:
-        raise Skip('A newer main was published while this run waited; a retry binds to it', retry=True)
-    if latest != (record['analysis'], base):
-        fail('Sonar latest main analysis is not the recorded K1-A baseline')
+    if record['identity'] != state['identity']:
+        claimed = record['identity'] if isinstance(record['identity'], dict) else {}
+        if base != receipt['base'] and claimed.get('trusted') == base:
+            # Bound late to a newer main whose harness differs from this run's trusted code. A
+            # retry dispatched now runs that main's code.
+            raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
+        fail('The main baseline was not published by this trusted code and policy')
+    published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
-    if cloud.latest_main()[:2] != (record['analysis'], base):
-        fail('The main analysis changed during verification')
+    published_is_bound(base, record['analysis'])
     state['baseline'] = record['analysis']
     write_json(opts.work / STATE, state)
 
@@ -376,22 +374,54 @@ def scanner_properties(revision):
     return properties(revision, cloud)
 
 
+def published_is_bound(base, analysis):
+    """Require Sonar's latest main analysis to be `analysis` at the bound `base`.
+
+    A newer main, one that descends from `base` and that upstream main still contains, means
+    merges moved on during the run: skip, and a retry binds to it. Anything else fails: another
+    analysis at `base`, or an older, unrelated or rewritten revision.
+    """
+    latest_analysis, revision = cloud.latest_main()[:2]
+    if revision == base:
+        if latest_analysis != analysis:
+            fail('Sonar latest main analysis is not the recorded K1-A baseline')
+        return
+    if checkout.comparison(cloud.github, base, revision) == 'ahead':
+        checkout.main_at_or_after(cloud.github, revision)
+        raise Skip('A newer main was published during this run; a retry binds to it', retry=True)
+    fail('Sonar latest main analysis is neither the bound main nor a newer one')
+
+
+def main_not_superseded(base):
+    """A main run publishes only a main newer than Sonar's latest, or the same one again.
+
+    The main concurrency group queues runs, but GitHub does not order them by commit, so a delayed
+    older run must not publish after a newer analysis.
+    """
+    published = cloud.latest_main(allow_none=True)
+    if published is None or published[1] == base:
+        return
+    relation = checkout.comparison(cloud.github, published[1], base)
+    if relation == 'behind':
+        raise Skip('Sonar already has a newer main analysis; this older main is superseded')
+    if relation != 'ahead':
+        fail('Sonar latest main analysis is not in the history of this main')
+
+
 def admitted(run, receipt, state, revision):
     """Everything the scan depends on is still what was validated and bound.
 
-    Main moving on by merges does not matter by itself. A newer main analysis in Sonar does, for a
-    PR compared with the bound one: a retry binds to the newer main.
+    Main moving on by merges does not matter by itself. For a PR, a newer main analysis in Sonar
+    does: a retry binds to it. A main run never publishes over a newer main analysis.
     """
     if revision_for(run, state['base'], receipt['pr']) != revision:
         fail('GitHub no longer matches the validated revision')
     if current_policy() != state['policy']:
         fail('The Sonar gate policy changed during this run')
     if revision.number:
-        latest = cloud.latest_main()[:2]
-        if latest[1] != revision.base and checkout.main_at_or_after(cloud.github, revision.base) != revision.base:
-            raise Skip('A newer main was published during this run; a retry binds to it', retry=True)
-        if latest != (state['baseline'], revision.base):
-            fail('Sonar latest main analysis changed during this run')
+        published_is_bound(revision.base, state['baseline'])
+    else:
+        main_not_superseded(revision.base)
 
 
 def scan(opts):

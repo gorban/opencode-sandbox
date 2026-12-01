@@ -285,7 +285,7 @@ class SonarWorkflowTests(unittest.TestCase):
         # nothing, so no PR byte reaches it, and it stops after three tries.
         retry = self.job('retry')
         body = '\n'.join(self.consumer_jobs['retry'])
-        self.assertEqual(stripped(retry['permissions']), ['actions: write'])
+        self.assertEqual(stripped(retry['permissions']), ['actions: write', 'pull-requests: read'])
         self.assertEqual(stripped(retry['needs']), ['[validate, scan]'])
         self.assertNotIn('environment', retry)
         for forbidden in ('actions/checkout', 'download-artifact', 'upload-artifact', 'secrets.', 'trusted/',
@@ -294,7 +294,11 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('GH_TOKEN: ${{ github.token }}', body)
         self.assertIn('exec gh workflow run sonar-analysis.yml --repo "$GITHUB_REPOSITORY" --ref main', body)
         self.assertIn('(( ATTEMPT >= 3 ))', body)
-        self.assertIn('=~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$', body)
+        self.assertIn('=~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$ && "$PR" =~ ^[1-9][0-9]{0,9}$', body)
+        self.assertIn('&& "$HEAD" =~ ^[0-9a-f]{40}$ ]]', body)
+        # PR #233 review: no retry of a head that a push has replaced.
+        self.assertIn('if [[ "$current" != "open $HEAD" ]]; then', body)
+        self.assertLess(body.index('"open $HEAD"'), body.index('exec gh workflow run'))
         self.assertEqual(self.consumer_text.count('actions: write'), 1)
         self.assertIn("needs.scan.outputs.retry == 'true'", ' '.join(stripped(retry['if'])))
 
@@ -306,6 +310,10 @@ class SonarWorkflowTests(unittest.TestCase):
                       '\n'.join(self.consumer_jobs['validate']))
         scan = '\n'.join(self.consumer_jobs['scan'])
         self.assertIn("if: ${{ steps.prepare.outputs.skip != 'true' && steps.verify.outputs.skip != 'true' }}", scan)
+        # PR #233 review: a dispatched retry and a producer run never scan the same PR at once.
+        self.assertEqual(stripped(self.job('scan')['concurrency']), [
+            'group: sonar-analysis-scan-${{ needs.validate.outputs.target }}', 'cancel-in-progress: false'])
+        self.assertIn('target: ${{ steps.validate.outputs.target }}', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
         uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
