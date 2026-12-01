@@ -78,9 +78,10 @@ every finding before reporting it.
 
 ### For the design owner
 
-1. Where `replayed: true` goes on a replayed command result (788, 937, 1361; fixtures.md 85). The
-   response schemas are closed, so today a replayed success would be `FRAME_INVALID`. This is the
-   `replayed-flag` gap.
+1. **Resolved:** where `replayed: true` goes on a replayed command result (788, 937, 1361;
+   fixtures.md 85). The three command success `data` objects now carry an optional
+   `replayed` whose only value is `true`, and a first answer omits it. The host-side
+   reciprocal review confirmed this, and the `replayed-flag` gap is closed.
 2. `Authored | Withheld` has no `const` tag, against L12 (144 against 2524-2527). Proposal: a named
    L12 exception that selects on the presence of `placeholder`.
 3. Nullable values use `type: [T, "null"]`, which 2.2 does not describe. Today only the action label
@@ -114,8 +115,11 @@ every finding before reporting it.
 16. Whether `sandbox.mailbox` rows carry a badge (4.1's mailbox-message row at 2472).
 17. The shape of a closed decision row, and a resolve binding for advisory actions. Today advisory
     actions cannot be sent, which fails closed.
-18. The `inbox.resolve` `note` (`commands.schema.json`, up to 2,048 characters) has no stated
-    rule. Is it rejected like the start inputs, or sanitised at intake?
+18. **Answered by the design:** the `inbox.resolve` `note` is operator text, sanitised at intake
+    like stored `Authored` text. It is at most 2 KiB measured on the sanitised UTF-8 bytes (1.3,
+    line 210; recorded on `inbox_resolve_note` in `common.schema.json`). The byte limit after
+    sanitising is a check for the host semantic layer, because the schema's `maxLength` counts
+    code points before sanitising.
 19. May a Wave 1 `code_review` gate offer Snooze? Its actions are now closed to the three
     fixed pairs (`approve`/`mark_reviewed`, `request_changes`, `reject`, 1.3 line 689). The
     locked design item `hi-1` offers Snooze, which the fixtures carry as a gap.
@@ -128,8 +132,9 @@ every finding before reporting it.
 2. Projected fields that no digest covers:
    - Tier A: `status` and `requester_role`.
    - Tier B: `kind`, `status`, `lane_paused`, `source_kind`, `owner_role` and the tags.
-   - On a `decision` leaf, also `target_addr`, `target_incarnation_id`, `workflow_run_id` and
-     `snooze_until`, none of which is in that leaf's binding.
+   - On a `decision` leaf, `snooze_until`. **Decided 2026-12-01:** the decision leaf's
+     `content_digest` now covers `target_addr`, `target_incarnation_id` and `workflow_run_id`
+     (WALKTHROUGH 1.3), so the host's `content_digest` for a decision gate must include them.
    - On a code-review leaf, `review_ready`.
 
    That conflicts with DP-30's self-check, so either extend the digests or accept the
@@ -171,8 +176,8 @@ applied.
      self-check.
    - Tier A `requester_role`: either carry it in the v2 `Payload` body or record it as an
      `indirection`.
-3. **Result shapes:** confirmed as implemented. For `replayed-flag`, add an optional
-   `replayed: boolean` to the three command success `data` schemas.
+3. **Result shapes:** confirmed as implemented. Applied: an optional `replayed` (only `true`) on
+   the three command success `data` schemas.
 4. **Working vocabularies diverge from the host spikes on `main`:**
    - `stage_kind` lacks `observe`.
    - `effect_code` has the design's 8 Wave 1 codes, while `oc_workflow_schema.py` `ALLOWED_EFFECTS`
@@ -217,6 +222,9 @@ applied.
    `@types/node`, pinned as in the harness lockfile and reviewed under prd_f.
 2. The fixture import lint rule (3.6), and `resolveJsonModule` in the project tsconfig.
 3. The fixture server stamps only the response `id` and the event `session.read_session_id`.
+4. The client treats `replayed: true` as display only, such as showing the stored result once.
+   It never bases an authority or refresh decision on it: it still applies the invalidates, and
+   it never suppresses or re-arms a control because of it. A client test should check this.
 
 ## Validation is not complete without the semantic layer
 
@@ -236,7 +244,10 @@ complete until the semantic layer enforces the rules listed under host question 
 - Fixture follow-ups:
   - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
     or `map` patch could hide a second defect);
-  - `clean.ts` must never delete files under `conformance/`, which are written by hand;
+  - done: `clean.ts` refuses any path under `conformance/`, which is written by hand,
+    including through symlinks; its regression tests stay;
+  - `copy_back.py` proves that some live `run.sh` holds the stage, not that the caller is that
+    run; checking that inherited fd 9 is the stage's `.lock` would bind it to its own run;
   - `patch.ts` should refuse a `set` at an array index past the end (today it leaves `null` holes,
     which fail validation, so nothing is hidden);
   - a separate PENDING pair for `resolve.shape.decision-frame`;
