@@ -488,7 +488,7 @@ _DYNAMIC_MODE = "dynamic-prepared"
 _RELAY_PATH = b"/run/oc-fixture.sock\x00"
 _RELAY_ADDRLEN = 23
 _SELINUX_CONTEXT = re.compile(
-    rb"[a-z0-9_]+:[a-z0-9_]+:[a-z0-9_]+:s0:c(0|[1-9][0-9]{0,3}),c(0|[1-9][0-9]{0,3})"
+    rb"[a-z0-9_]+:[a-z0-9_]+:[a-z0-9_]+:s0:c(0|[1-9]\d{0,3}),c(0|[1-9]\d{0,3})"
 )
 
 
@@ -1007,15 +1007,7 @@ def _control_policy(capture, roles, dynamic):
                  and descriptor.local is None and descriptor.remote is None
                  and _inside(pin.window, role.lifetime), "policy")
         is_relay = actor == capture.relay
-        if dynamic is None:
-            expected_start = (descriptor,)
-            expected_rules = {LifecycleRule("close", _CONTROL)}
-        elif is_relay:
-            expected_start = ()
-            expected_rules = {LifecycleRule(action, _CONTROL) for action in ("create", "assign", "close")}
-        else:
-            expected_start = (dynamic.listener,)
-            expected_rules = {LifecycleRule("accept", _CONTROL, actor), LifecycleRule("close", _CONTROL)}
+        expected_start, expected_rules = _control_socket_lifecycle(actor, descriptor, dynamic, is_relay)
         _require(local == expected_start and set(lifecycle) == expected_rules, "policy")
         allowed = _SEND if not is_relay else _SEND | {"sendmsg"}
         if dynamic is not None and is_relay:
@@ -1024,6 +1016,15 @@ def _control_policy(capture, roles, dynamic):
         operations = {cap.operation for cap in enabled}
         _require(all(cap.category == _CONTROL for cap in enabled) and operations <= allowed
                  and bool(operations & _SEND) and ("sendmsg" in operations) == (actor == capture.relay), "policy")
+
+
+def _control_socket_lifecycle(actor, descriptor, dynamic, is_relay):
+    close = LifecycleRule("close", _CONTROL)
+    if dynamic is None:
+        return (descriptor,), {close}
+    if is_relay:
+        return (), {close, LifecycleRule("create", _CONTROL), LifecycleRule("assign", _CONTROL)}
+    return (dynamic.listener,), {close, LifecycleRule("accept", _CONTROL, actor)}
 
 
 def _coverage(policy, coverage, producer, events, operations=frozenset()):
