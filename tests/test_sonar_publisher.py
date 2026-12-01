@@ -175,11 +175,36 @@ class CheckoutTest(unittest.TestCase):
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
             ('100644', 'blob', 'a/.git/config'), ('100644', 'blob', 'a/../b'),
             ('100644', 'blob', 'control\nfile'), ('100644', 'blob', 'a' * 121),
+            ('100644', 'blob', 'a/./b'), ('100644', 'blob', 'a/.GIT/b'), ('100644', 'blob', 'back\\slash'),
+            ('100644', 'blob', 'star*'), ('100644', 'blob', 'question?'), ('100644', 'blob', 'a/' * 16 + 'b'),
         ]:
             with self.subTest(path=path, mode=mode), self.assertRaises(PublishError):
                 list(checkout.parse_tree(f'{mode} {kind} {HEAD} 1\t{path}\0'.encode()))
         with self.assertRaises(PublishError):
             list(checkout.parse_tree(f'100644 blob {HEAD} 2000001\ttoo-large\0'.encode()))
+
+    def test_tree_accepts_web_route_paths(self):
+        # Main gained SvelteKit route folders, and the first K1-A switch-on failed on them.
+        paths = [
+            'docs/prds/spikes/m/web-ui/src/routes/dashboard/[section]/+page.svelte',
+            'docs/prds/spikes/m/web-ui/src/routes/dashboard/[section]/+page.ts',
+            'web/src/routes/[...rest]/+page.ts', 'web/src/routes/[[lang]]/+layout.ts',
+            'web/src/routes/item/[id=integer]/+page.ts', 'web/src/routes/(group)/@slot/page.tsx',
+        ]
+        data = ''.join(f'100644 blob {HEAD} 1\t{path}\0' for path in paths).encode()
+        self.assertEqual([str(entry[0]) for entry in checkout.parse_tree(data)], paths)
+
+    def test_tree_limits_leave_room_for_main_to_grow(self):
+        # Main was 718 files and 16.6 MB, over the old 16 MB total, when the switch-on was tried.
+        def tree(count, size):
+            return ''.join(f'100644 blob {HEAD} {size}\tf/{index}\0' for index in range(count)).encode()
+
+        self.assertEqual(len(list(checkout.parse_tree(tree(3_000, 15_000)))), 3_000)  # 45 MB
+        self.assertEqual(len(list(checkout.parse_tree(tree(checkout.FILE_COUNT_LIMIT, 1)))),
+                         checkout.FILE_COUNT_LIMIT)
+        for count, size in ((checkout.FILE_COUNT_LIMIT + 1, 1), (40, 1_700_000)):
+            with self.subTest(count=count, size=size), self.assertRaises(PublishError):
+                list(checkout.parse_tree(tree(count, size)))
 
     def test_materialization_uses_blob_bytes_even_with_git_eol_attributes(self):
         with TemporaryDirectory() as directory:

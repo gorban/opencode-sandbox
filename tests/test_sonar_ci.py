@@ -363,6 +363,18 @@ class CoverageRuleTest(unittest.TestCase):
             cloud.gate_for(PR_REVISION, 'A' * 12, 'OK')
 
 
+class RepositoryTreeTest(unittest.TestCase):
+    def test_this_repository_passes_the_consumers_tree_checks(self):
+        # The consumer refuses a tree with an unsupported path or over its limits. Running its check
+        # here makes the PR that would break it fail its own tests, not the next Sonar analysis.
+        root = Path(__file__).resolve().parents[1]
+        listing = subprocess.run(['git', 'ls-tree', '-rlz', 'HEAD'], cwd=root, check=True,
+                                 capture_output=True, timeout=60).stdout
+        self.assertLess(len(listing), checkout.LISTING_LIMIT)
+        entries = list(checkout.parse_tree(listing))
+        self.assertGreater(len(entries), 100)
+
+
 class TokenBoundaryTest(unittest.TestCase):
     def test_phases_without_the_token_refuse_to_start_with_it(self):
         for phase in ('validate', 'prepare', 'baseline'):
