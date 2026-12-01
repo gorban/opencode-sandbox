@@ -128,9 +128,10 @@ def _validate_held(held, deadline):
     _require(type(held) is HeldCase and type(held.pin) is CasePin, "calibration-held-case")
     pin = held.pin
     placement = pin.placement
-    _require(pin.generation is not None and pin.reservation is not None and pin.deadline == deadline
+    _require(pin.generation is not None and pin.reservation is not None
+             and type(pin.deadline) in (int, float) and pin.deadline == deadline
              and _identity(pin.scratch_identity) and _digest(pin.mount_sha256), "calibration-held-pin")
-    _require(type(placement) is Placement and placement.role == "worker"
+    _require(type(placement) is Placement and type(placement.role) is str and placement.role == "worker"
              and type(held.process) is ObservedProcess and type(placement.pid) is int
              and type(held.process.pid) is int and held.process.pid == placement.pid and placement.pid > 0
              and type(placement.start) is int and placement.start > 0
@@ -273,11 +274,16 @@ class CommandFence:
         """Bind the original immutable observation to this exact case once."""
 
         with self._lock:
-            if not (self._staged is None and not self._closed and self._forwarded == COMMANDS
-                    and self._live() and _same_binding(current(), self._held) and self._live()):
+            if not (self._staged is None and not self._closed and self._forwarded == COMMANDS and self._live()):
                 self._cancel()
                 return False
-            if not (type(result) is CalibrationResult and result.mount_sha256 == self._held.pin.mount_sha256
+            try:
+                matches = _same_binding(current(), self._held)
+            except BaseException:
+                self._cancel()
+                raise
+            if not (matches and self._live() and type(result) is CalibrationResult
+                    and result.mount_sha256 == self._held.pin.mount_sha256
                     and result.marker_sha256 == MARKER_SHA256 and _digest(result.effect_binding_sha256)):
                 self._cancel()
                 return False

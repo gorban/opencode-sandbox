@@ -44,7 +44,8 @@ class FakeOwner:
 
     @contextmanager
     def open_held_case(self, deadline):
-        assert not self.opened and deadline == DEADLINE
+        assert not self.opened
+        assert deadline == DEADLINE
         self.opened = True
         self.events.append("opened")
         try:
@@ -303,6 +304,22 @@ class CalibrationTest(unittest.TestCase):
                 self.assert_no_result(owner)
                 self.assertEqual(owner.forwarded, [])
 
+    def test_pin_rejects_non_exact_deadline_and_role_types(self):
+        class Role(str):
+            pass
+
+        held = FakeOwner().held
+        pin = replace(held.pin, deadline=1)
+        calibration._validate_held(replace(held, pin=pin), 1)
+        for changed_pin, reason in (
+            (replace(pin, deadline=True), "calibration-held-pin"),
+            (replace(pin, placement=replace(pin.placement, role=Role("worker"))), "calibration-held-worker"),
+        ):
+            with self.subTest(reason=reason):
+                malformed = replace(held, pin=changed_pin)
+                with self.assertRaisesRegex(calibration.Refusal, f"^{reason}$"):
+                    calibration._validate_held(malformed, 1)
+
     def test_observer_result_is_closed_fixed_and_cannot_replace_retirement(self):
         for changes in (
             {"marker_sha256": "e" * 64}, {"effect_binding_sha256": "C" * 64}, {"job_positive": 1},
@@ -427,6 +444,25 @@ class CalibrationTest(unittest.TestCase):
 
 
 class CommandFenceTest(unittest.TestCase):
+    def test_direct_staging_readback_failure_seals_writer_without_retry(self):
+        for error in (OSError("readback lost"), KeyboardInterrupt()):
+            with self.subTest(error=type(error)):
+                owner = FakeOwner()
+                owner.complete_commands()
+                result = calibration.CalibrationResult("b" * 64, calibration.MARKER_SHA256, "c" * 64)
+
+                def fail_readback():
+                    raise error
+
+                with self.assertRaises(type(error)) as captured:
+                    owner.fence.stage(result, current=fail_readback)
+                self.assertIs(captured.exception, error)
+                self.assertEqual(owner.events.count("writer-closed"), 1)
+                self.assertFalse(owner.stage(owner.held, result))
+                owner.fence.close_admission()
+                self.assertEqual(owner.events.count("writer-closed"), 1)
+
+
     def test_invalid_multi_byte_premature_duplicate_and_trailing_frames_close_writer(self):
         for prefix, ready, request in (
             ((), b"D", b""), ((), b"D", b"DO"), ((), b"D", bytearray(b"D")), ((), b"D", b"O"),
