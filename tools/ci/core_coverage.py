@@ -86,6 +86,34 @@ def read_bounded(path, name, budget):
     return source
 
 
+def _raise(error):
+    raise error
+
+
+def package_sources(root, package):
+    """Every `.py` file under one measured package, in a stable order, after the link checks.
+
+    Yields nothing for a package that does not exist. Refuses a linked or non-directory package,
+    any link or special file inside it, and more than INVENTORY_ENTRY_LIMIT entries.
+    """
+    top = root / package
+    if top.is_symlink() or (top.exists() and not top.is_dir()):
+        raise ValueError(f'Measured package {package} is not a directory')
+    if not top.exists():
+        return
+    entries = 0
+    for directory, folders, files in os.walk(top, onerror=_raise, followlinks=False):
+        folders.sort()
+        entries += len(folders) + len(files)
+        if entries > INVENTORY_ENTRY_LIMIT:
+            raise ValueError('Measured packages exceed the inventory entry limit')
+        paths = [Path(directory, item) for item in (*folders, *files)]
+        unsafe = [path for path in paths if path.is_symlink() or not (path.is_dir() or path.is_file())]
+        if unsafe:
+            raise ValueError(f'Measured path {unsafe[0].relative_to(root).as_posix()} is not a regular file')
+        yield from (Path(directory, item) for item in sorted(files) if item.endswith('.py'))
+
+
 def measured_files(root):
     """The files a report must hold: those with coverable lines, and the statement-free ones.
 
@@ -93,34 +121,13 @@ def measured_files(root):
     beyond the fixed entry and byte limits. A package that does not exist contributes no file.
     """
     required, empty = set(CORES), set()
-    entries = size = 0
-
-    def refuse(error):
-        raise error
-
+    size = 0
     for package in PACKAGES:
-        top = root / package
-        if top.is_symlink() or (top.exists() and not top.is_dir()):
-            raise ValueError(f'Measured package {package} is not a directory')
-        if not top.exists():
-            continue
-        for directory, folders, files in os.walk(top, onerror=refuse, followlinks=False):
-            folders.sort()
-            entries += len(folders) + len(files)
-            if entries > INVENTORY_ENTRY_LIMIT:
-                raise ValueError('Measured packages exceed the inventory entry limit')
-            for item in (*folders, *files):
-                path = Path(directory, item)
-                if path.is_symlink() or not (path.is_dir() or path.is_file()):
-                    raise ValueError(f'Measured path {path.relative_to(root).as_posix()} is not a regular file')
-            for item in sorted(files):
-                if not item.endswith('.py'):
-                    continue
-                path = Path(directory, item)
-                name = path.relative_to(root).as_posix()
-                source = read_bounded(path, name, INVENTORY_BYTE_LIMIT - size)
-                size += len(source)
-                (empty if statement_free(source, name) else required).add(name)
+        for path in package_sources(root, package):
+            name = path.relative_to(root).as_posix()
+            source = read_bounded(path, name, INVENTORY_BYTE_LIMIT - size)
+            size += len(source)
+            (empty if statement_free(source, name) else required).add(name)
     return required, empty
 
 
