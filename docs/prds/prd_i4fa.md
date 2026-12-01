@@ -133,7 +133,13 @@ configuration and policy. One provider can reach this milestone while the others
     cleared for R1
     (`a290938297b0327ff2281fefa7a728a3a21ab782e96533edd49e5ed03ab19715`).
     The offline implementation validates the complete config and terminal policy before
-    narrowing. Exact implementation review, protected reader and public wiring remain open.
+    narrowing. Protected evidence deployment and public wiring remain open.
+  - [x] Implement the [read-only ordinary discovery reader](../../oc_providers/ordinary_discovery_reader.py)
+    on `codex/ordinary-protected-discovery-reader`. Bind the protected config and terminal
+    policy samples, attest each target's canonical scopes before reading billing or exposure,
+    and require continuity through the final readbacks. Temporary protected stores and synthetic
+    authorities cover successful reads and refusals. Deployment of the independent evidence
+    sources, launcher wiring, and live qualification remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
