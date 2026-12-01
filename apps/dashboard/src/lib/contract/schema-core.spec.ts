@@ -976,7 +976,7 @@ describe('bound-view annotations (L10 shape)', () => {
   const TIER_A_UNCOVERED = ['/requester_role', '/status'];
   const UNCOVERED: Record<string, string[]> = {
     approval_head_v1: ['/status'],
-    inbox_get_decision: ['/expected_lane_seq', '/gate_kind', '/kind', '/lane_paused', '/owner_role', '/snooze_until', '/source_kind', '/status', '/target_addr', '/target_incarnation_id', '/workflow_run_id'],
+    inbox_get_decision: ['/expected_lane_seq', '/gate_kind', '/kind', '/lane_paused', '/owner_role', '/snooze_until', '/source_kind', '/status'],
     inbox_get_code_review_normal: ['/anomaly_reason', '/gate_kind', '/kind', '/lane_paused', '/owner_role', '/pin_anomaly', '/pin_state', '/pin_verified', '/review_ready', '/source_kind', '/status'],
     inbox_get_code_review_anomaly: ['/gate_kind', '/pin_anomaly', '/pin_verified', '/review_ready', '/source_kind']
   };
@@ -1045,7 +1045,12 @@ describe('bound-view annotations (L10 shape)', () => {
     expect(c['/content_digest']).not.toContain('/target_addr');
     const dec = qdefs['inbox_get_decision']!['x-oc-digest-covers'] as Record<string, string[]>;
     expect(dec['/content_digest']).not.toContain('/owner_role');
-    expect(dec['/content_digest']).not.toContain('/target_addr');
+    // Maintainer ruling (PR #218 review P2-1): a decision gate's content_digest covers what the gate applies to.
+    for (const p of ['/workflow_run_id', '/target_addr', '/target_incarnation_id']) {
+      expect(dec['/content_digest'], p).toContain(p);
+      expect(qdefs['inbox_get_decision']!['x-oc-must-display'], p).toContain(p);
+    }
+    for (const p of ['/status', '/snooze_until', '/kind', '/lane_paused', '/source_kind', '/gate_kind', '/expected_lane_seq']) expect(dec['/content_digest'], p).not.toContain(p);
   });
   it('lists the Tier A omissions of 1.3 and the per-element resume fences (DP-12)', () => {
     const cns = (n: string) => Object.fromEntries((qdefs[n]!['x-oc-covered-not-shown'] as Json[]).map((e) => [e.path, e.reason]));

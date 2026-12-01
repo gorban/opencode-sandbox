@@ -160,7 +160,11 @@ const startRes = (): Json => ({
 // ---- one table row per def: values that must pass and values that must fail ---------------
 type Row = { ok: Json[]; bad: Json[] };
 const long = (n: number, c = 'a'): string => c.repeat(n);
+// replayed is optional and, when present, only true (1.3, 788 and 937): never false, never another type.
+const replayedBad = (data: Json): Json[] =>
+  [false, 'true', 'false', 1, 0, null, [], {}, [true]].map((x) => ({ ...data, replayed: x }));
 const defCases: Record<string, Row> = {
+  replayed_flag: { ok: [true], bad: [false, 'true', 1, 0, null, [], {}, 'yes'] },
   invalidate_list: {
     ok: [[], [{ topic: 'tree' }], Array.from({ length: 8 }, () => ({ topic: 'tree' }))],
     bad: [Array.from({ length: 9 }, () => ({ topic: 'tree' })), [{}], [null], {}, null]
@@ -195,7 +199,8 @@ const defCases: Record<string, Row> = {
     bad: [{}, { decision: 'dismiss' }, { decision: 'approve', note: 'x' }, { decision: null }, 'approve', null]
   },
   approval_decide_data: {
-    ok: [decideRes().data, { ...decideRes().data, invalidates: [] }, { ...decideRes().data, status: 'expired' }],
+    ok: [decideRes().data, { ...decideRes().data, invalidates: [] }, { ...decideRes().data, status: 'expired' },
+      { ...decideRes().data, replayed: true }],
     bad: [
       {},
       mut(decideRes().data, ['status'], DROP),
@@ -203,7 +208,7 @@ const defCases: Record<string, Row> = {
       mut(decideRes().data, ['invalidates'], DROP),
       mut(decideRes().data, ['status'], 'pending'),
       mut(decideRes().data, ['receipt_id'], ''),
-      { ...decideRes().data, replayed: true }
+      ...replayedBad(decideRes().data)
     ]
   },
   command_approval_decide_request: {
@@ -322,14 +327,14 @@ const defCases: Record<string, Row> = {
     ]
   },
   inbox_resolve_data: {
-    ok: [resolveRes().data, { ...resolveRes().data, invalidates: [] }],
+    ok: [resolveRes().data, { ...resolveRes().data, invalidates: [] }, { ...resolveRes().data, replayed: true }],
     bad: [
       {},
       mut(resolveRes().data, ['receipt_id'], DROP),
       mut(resolveRes().data, ['invalidates'], DROP),
       mut(resolveRes().data, ['receipt_id'], ''),
       { ...resolveRes().data, status: 'approved' },
-      { ...resolveRes().data, replayed: true }
+      ...replayedBad(resolveRes().data)
     ]
   },
   command_inbox_resolve_request: {
@@ -431,7 +436,7 @@ const defCases: Record<string, Row> = {
     ]
   },
   workflow_start_data: {
-    ok: [startRes().data],
+    ok: [startRes().data, { ...startRes().data, replayed: true }],
     bad: [
       {},
       mut(startRes().data, ['request_id'], DROP),
@@ -444,7 +449,7 @@ const defCases: Record<string, Row> = {
       ]),
       mut(startRes().data, ['workflow_plan_digest'], H('A')),
       { ...startRes().data, run_id: 'run-pl-01' },
-      { ...startRes().data, replayed: true }
+      ...replayedBad(startRes().data)
     ]
   },
   command_workflow_start_request: {
@@ -767,9 +772,11 @@ describe('workflow.start (DP-55)', () => {
   });
 
   it('answers with request_id, workflow_plan_digest and one approvals invalidate, nothing else', () => {
+    // DP-55: {request_id, workflow_plan_digest, invalidates[]}, plus the optional replayed flag
     expect(Object.keys(defs.workflow_start_data.properties).sort()).toEqual(
-      ['invalidates', 'request_id', 'workflow_plan_digest']
+      ['invalidates', 'replayed', 'request_id', 'workflow_plan_digest']
     );
+    expect(defs.workflow_start_data.required.sort()).toEqual(['invalidates', 'request_id', 'workflow_plan_digest']);
     expect(defs.workflow_start_data.properties.invalidates.minItems).toBe(1);
     expect(defs.workflow_start_data.properties.invalidates.maxItems).toBe(1);
   });
@@ -799,9 +806,30 @@ describe('approval.decide and inbox.resolve answers', () => {
     expect(defs.invalidate_list.maxItems).toBe(8);
   });
 
-  it('has no replayed field yet (open question: where the wire carries it)', () => {
+  it('lets a replayed answer say so, in the data of all three responses and nowhere else (1.3, 788 and 937)', () => {
+    expect(defs.replayed_flag).toMatchObject({ type: 'boolean', const: true });
+    const frames: [string, Json][] = [
+      ['command_approval_decide_response', decideRes()],
+      ['command_inbox_resolve_response', resolveRes()],
+      ['command_workflow_start_response', startRes()]
+    ];
+    for (const [name, res] of frames) {
+      const data = Object.keys(res.data);
+      expect(valid(name, res), `${name} plain`).toBe(true);
+      expect(valid(name, mut(res, ['data', 'replayed'], true)), `${name} replayed`).toBe(true);
+      for (const x of [false, 'true', 1, 0, null]) {
+        expect(valid(name, mut(res, ['data', 'replayed'], x)), `${name} ${String(x)}`).toBe(false);
+      }
+      expect(data).not.toContain('replayed');
+      // not a frame-level field, not on a request, and still not required
+      expect(valid(name, { ...res, replayed: true }), `${name} frame level`).toBe(false);
+    }
     for (const n of ['approval_decide_data', 'inbox_resolve_data', 'workflow_start_data']) {
-      expect(defs[n].properties.replayed, n).toBeUndefined();
+      expect(defs[n].properties.replayed, n).toEqual({ $ref: '#/$defs/replayed_flag' });
+      expect(defs[n].required, n).not.toContain('replayed');
+    }
+    for (const [req, field] of [[decideReq(), 'params'], [startReq(), 'params'], [resolveReq(decisionBinding()), 'params']] as [Json, string][]) {
+      expect(valid(DISPATCH[req.op as string]!.request, mut(req, [field, 'replayed'], true))).toBe(false);
     }
   });
 });

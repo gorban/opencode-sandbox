@@ -1,6 +1,6 @@
 // World `crew` (origin m3.6-new): cards and leaves. Every value is hand-chosen and deterministic (3.3).
 import { createHash } from 'node:crypto';
-import { placeholder, gitId, authored, t, sha256Hex } from './lib.mjs';
+import { placeholder, gitId, authored, t } from './lib.mjs';
 
 export const WF = 'builtin/prd-delivery-pipeline';
 // 3.4 L2038-2042 and fixtures.md L19 name it fixture/choose-review-order; 3.3 L1995 says ids are (builtin|user)/<slug>. The two conflict for
@@ -143,11 +143,20 @@ export function advisoryLeaf() {
 }
 
 // ---- synthetic evidence ---------------------------------------------------------------------
-const LINE = (n) => `${`synthetic evidence line ${String(n).padStart(5, '0')}: verification probe output ok`.slice(0, 63).padEnd(63, '.')}\n`;
+const LINE = (n) => {
+  const text = `synthetic evidence line ${String(n).padStart(5, '0')}: verification probe output ok`;
+  return `${text.slice(0, 63).padEnd(63, '.')}\n`;
+};
 export function asciiBlob(size) {
   const parts = [];
   let len = 0;
-  for (let n = 1; len < size; n += 1) { const line = LINE(n); parts.push(line); len += line.length; }
+  let n = 1;
+  while (len < size) {
+    const line = LINE(n);
+    n += 1;
+    parts.push(line);
+    len += line.length;
+  }
   return parts.join('').slice(0, size);
 }
 /** Page cut on code point boundaries, at most 16384 bytes each (1.3 Evidence). */
@@ -175,4 +184,3 @@ export function artifact(kind) {
     descriptor: { blob_sha256: createHash('sha256').update(bytes).digest('hex'), size_bytes: bytes.length, media_type: 'text_plain', page_bytes: 16384, total_pages: pages.length, content_too_large: bytes.length > 262144 || pages.length > 16 }
   };
 }
-export { sha256Hex };

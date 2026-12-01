@@ -1,6 +1,8 @@
 // manifest.json, clock.json, schemas, placeholders.
-import { createHash } from 'node:crypto';
-import { files, putFile, MARKER, CONTRACT, placeholders, canaryFor, T0_MS, iso } from './lib.mjs';
+import { files, MARKER, CONTRACT, placeholders, canaryFor, T0_MS, iso } from './lib.mjs';
+
+/** The order Array#sort uses without a comparator (UTF-16 code units), written out so the order is explicit. */
+const codeUnitOrder = (a, b) => (a < b ? -1 : Number(a > b));
 
 export function buildClock() {
   files.set('clock.json', { _fixture_marker: MARKER, _origin: 'neutral', now: '2026-11-25T15:30:00-06:00', now_ms: T0_MS, tz: 'America/Chicago', note: 'Tests install one controlled clock that the re-arm dwell also reads; Playwright and Storybook pin timezoneId America/Chicago and a locale.' });
@@ -52,7 +54,7 @@ export function annotatePlaceholders() {
     (function walk(v, path) {
       if (typeof v === 'string') { const p = byValue.get(v); if (p) found.push({ path, label: p.label }); }
       else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${path}/${i}`));
-      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, `${path}/${k.replace(/~/g, '~0').replace(/\//g, '~1')}`);
+      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, `${path}/${k.replaceAll('~', '~0').replaceAll('/', '~1')}`);
     })(obj, '');
     if (found.length && !rel.startsWith('host/')) obj._placeholders = found;
   }
@@ -64,9 +66,7 @@ export function annotatePlaceholders() {
 }
 
 export function buildManifest(scenarios, { designSha, wsSha, designPath, wsPath }) {
-  const sha = (s) => createHash('sha256').update(s).digest('hex');
-  void sha;
-  const neutral = [...files.entries()].filter(([, o]) => o._origin === 'neutral').map(([r]) => r).concat(['clock.json', 'manifest.json']).sort();
+  const neutral = [...files.entries()].filter(([, o]) => o._origin === 'neutral').map(([r]) => r).concat(['clock.json', 'manifest.json']).sort(codeUnitOrder);
   const index = {};
   for (const [rel, o] of [...files.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (rel === 'manifest.json') continue;
@@ -92,10 +92,9 @@ const GAP_INFO = {
   'surface-title-required': ['Design surfaces kv_table, lane_health_matrix, timeline_log, sparkline_series, action_chips and metric_kpi have no title (merge-map workflow_surfaces row).', 'surface.schema.json: every surface requires title.'],
   'text-template': ['Design hi-1 and hi-3 are filled templates: a code with typed parameters, never one builtin string (4.1 L2428-2433, merge-map hi-1 and hi-3 rows).', 'queries.schema.json inbox leaves carry title and summary_md as Authored only; there is no code-plus-parameters member.'],
   'supervision-escalation-leaf': ['Design hi-3 is a host supervision escalation (source_kind supervision_escalation) that does not pause a lane (merge-map hi-3 row).', 'queries.schema.json $defs/inbox_get_decision requires source_kind host_workflow_engine, lane_paused true and the run fields; no leaf carries a host escalation. The patch relabels source_kind and lane_paused (the gap subject) and adds fabricated run fields only to prove the rest valid.'],
-  'replayed-flag': ['A replay returns the stored result with replayed true (1.3 L788, L937; 1.10 L1361).', 'commands.schema.json response data is closed and has no replayed member.']
 };
 export function buildGaps(gapUses) {
-  const ids = [...new Set(gapUses.map((u) => u.gap))].sort();
+  const ids = [...new Set(gapUses.map((u) => u.gap))].sort(codeUnitOrder);
   for (const id of ids) if (!GAP_INFO[id]) throw new Error(`gap ${id} has no description`);
   files.set('schema-gaps.json', { _fixture_marker: MARKER, contract: CONTRACT, scenario: 'schema-gaps', _origin: 'neutral',
     note: 'Each use is a frame that follows the design where the schema cannot hold it. The patch is the smallest change that makes the frame valid; contract-conformance.spec.ts proves the frame is invalid without it and valid with it, and that every gap is still needed. Delete a use when the schema or the design changes.',

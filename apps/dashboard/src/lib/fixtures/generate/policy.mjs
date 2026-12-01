@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ROOT } from './lib.mjs';
 
 const policy = JSON.parse(readFileSync(join(ROOT, '..', 'contract', 'schema', 'unicode-policy.json'), 'utf8'));
-const cp = (s) => parseInt(s.slice(2), 16);
+const cp = (s) => Number.parseInt(s.slice(2), 16);
 const ranges = (list) => list.map((r) => [cp(r.from), cp(r.to)]);
 const inAny = (list, c) => list.some(([a, b]) => c >= a && c <= b);
 const SANITISE = ranges(policy.sanitise);
@@ -16,7 +16,7 @@ export function isMember(c) { return inAny(SANITISE, c) && !inAny(JOINERS, c); }
 export function sanitise(text, mode) {
   const rules = policy.line_modes[mode];
   const keep = new Set(rules.keep.map(cp));
-  const src = rules.crlf_to_lf ? text.replace(/\r\n/g, '\n') : text;
+  const src = rules.crlf_to_lf ? text.replaceAll('\r\n', '\n') : text;
   let out = '';
   for (const ch of src) {
     const c = ch.codePointAt(0);

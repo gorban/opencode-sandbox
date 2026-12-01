@@ -1,6 +1,6 @@
 // Command pairs (request + response) for resolve, decision, decide, start and resume (fixtures.md).
 import { createHash } from 'node:crypto';
-import { CANARY_TOKEN, CONTRACT, MINOR, SESSION, ok, err, putFile, t, G } from './lib.mjs';
+import { CANARY_TOKEN, CONTRACT, MINOR, SESSION, ok, err, putFile, t } from './lib.mjs';
 import { defs } from './crew.mjs';
 import * as P from './crew-parts.mjs';
 
@@ -28,12 +28,17 @@ const bindNormal = (it, o = {}) => ({
 const bindAnomaly = (it) => ({ gate_kind: 'code_review', pin_state: 'anomaly', item_id: it.item_id, displayed_item_revision: it.item_revision, displayed_content_digest: it.content_digest });
 const bindDecision = (it) => ({ gate_kind: 'decision', item_id: it.item_id, displayed_item_revision: it.item_revision, displayed_content_digest: it.content_digest, expected_lane_seq: it.expected_lane_seq });
 let receipts = 0;
+const nextReceipt = () => {
+  receipts += 1;
+  return `rcpt-pl-${String(receipts).padStart(2, '0')}`;
+};
 // The schema's inbox_resolve_data is {receipt_id, invalidates}: the design's verified revision, digest and sha are not on the wire (listed in the report).
 const resolveOk = (scenario, it) => okAt(scenario, {
-  receipt_id: `rcpt-pl-${String((receipts += 1)).padStart(2, '0')}`,
+  receipt_id: nextReceipt(),
   invalidates: [{ topic: 'human_inbox', key: it.item_id }, ...(it.workflow_run_id ? [{ topic: 'workflow_run', key: it.workflow_run_id }] : []), { topic: 'header' }]
 });
-const replayed = (f) => G('replayed-flag', { ...f, data: { ...f.data, replayed: true } }, [{ op: 'delete', path: '/data/replayed' }]);
+// a replay returns the stored result with replayed true in data (S2: optional, const true, absent on a first answer)
+const replayed = (f) => ({ ...f, data: { ...f.data, replayed: true } });
 
 export function resolvePairs() {
   const open = leaf('pl-gate-open'), spooled = leaf('pl-gate-evidence-spooled'), big = leaf('pl-gate-too-large'), big17 = leaf('pl-gate-too-large-17');
@@ -135,13 +140,13 @@ export function startPairs() {
   const NOTHING = ['nothing stored', 'no dashboard_ops row', 'no workflow_runs row'];
   const ADM = { pending: false, expect: NOTHING };
   add('start.ok', 'pl-idle', inputsOf(), okStart('apr-pl-01', 'pl-idle'), { note: 'yields pl-lease-pending' });
-  add('start.replay-same-key', 'pl-lease-pending', inputsOf(), replayed(okStart('apr-pl-01', 'pl-lease-pending')), { note: 'same key, same body: the stored result with replayed true in data (the schema has no replayed member)' });
+  add('start.replay-same-key', 'pl-lease-pending', inputsOf(), replayed(okStart('apr-pl-01', 'pl-lease-pending')), { note: 'same key, same body: the stored result with replayed true in data' });
   add('start.start-again', 'pl-lease-pending', inputsOf(), err('START_ALREADY_PENDING'), { note: 'same fields, new key' });
   add('start.other-name', 'pl-lease-pending', inputsOf({ instance_name: 'crew-ship-02' }), okStart('apr-pl-07', 'pl-lease-pending'), { note: 'a second card with another digest' });
   add('start.same-name-other-brief', 'pl-lease-pending', inputsOf({ task_brief_md: `${P.TASK_BRIEF}!` }), err('START_ALREADY_PENDING'), { note: 'one byte different brief, same instance_name' });
   add('start.same-name-after-decided', 'pl-ship-running', inputsOf({ task_brief_md: `${P.TASK_BRIEF}!` }), okStart('apr-pl-08', 'pl-ship-running'), { note: 'after apr-pl-01 is decided or expired' });
   const v = inputsOf();
-  const { task_title: _t, ...missing } = v; void _t;
+  const missing = Object.fromEntries(Object.entries(v).filter(([key]) => key !== 'task_title'));
   add('start.sixth-field', 'pl-idle', { ...v, extra_field: 'x' }, err('FRAME_INVALID'), { ...ADM, invalid: { error: 'FRAME_INVALID', path: '/params/inputs/extra_field', keyword: 'additionalProperties' } });
   add('start.missing-field', 'pl-idle', missing, err('FRAME_INVALID'), { ...ADM, invalid: { error: 'FRAME_INVALID', path: '/params/inputs/task_title', keyword: 'required' } });
   add('start.over-maxlength', 'pl-idle', inputsOf({ instance_name: 'a'.repeat(64) }), err('FRAME_INVALID'), { ...ADM, note: 'a value over maxLength (63): a broken form', invalid: { error: 'FRAME_INVALID', path: '/params/inputs/instance_name', keyword: 'maxLength' } });
@@ -170,7 +175,7 @@ export function resumePairs() {
   const okRes = (scenario) => okAt(scenario, { status: 'approved', receipt_id: 'rcpt-rs-01', invalidates: [{ topic: 'approvals', key: 'apr-pl-02' }, { topic: 'workflow_run', key: 'run-pl-01' }, { topic: 'workflow_run', key: 'run-pl-05' }, { topic: 'header' }] });
   return [
     mk('resume.approve.ok', 'pl-restart-recovered', c2, okRes('pl-restart-recovered'), { note: 'resumes exactly the displayed set; one-use' }),
-    mk('resume.replay-same-key', 'pl-resumed', c2, replayed(okRes('pl-resumed')), { note: 'the stored result with replayed true in data (the schema has no replayed member)' }),
+    mk('resume.replay-same-key', 'pl-resumed', c2, replayed(okRes('pl-resumed')), { note: 'the stored result with replayed true in data' }),
     mk('resume.unsettled', 'pl-restart-recovered', c2, err('OPERATION_UNSETTLED', { retry_after_ms: 1000 }), { faults: 'first reply OPERATION_UNSETTLED with retry_after_ms; a same-key retry is the replayed success', note: 'one success shown once; no second key' }),
     mk('resume.second-key', 'pl-resumed', c2, err('APPROVAL_NOT_PENDING'), { note: 'same binding, new idempotency key' }),
     mk('resume.stale-incarnation', 'pl-restart-twice', c2, err('CARD_SUPERSEDED'), { note: 'the apr-pl-02 binding in pl-restart-twice; generations 7 and 8 stay unused; checks the daemon_incarnation fence' }),

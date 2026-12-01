@@ -96,7 +96,7 @@ export function surfaceStatusCard(r, text) {
   return { surface_id: `srf-${r.run_id}-status`, owner_kind: 'workflow_default', priority: 1, title: B('PRD delivery pipeline'), kind: 'status_card', status: r.status, detail: B(text) };
 }
 export function surfaceTimeline(r) {
-  return { surface_id: `srf-${r.run_id}-timeline`, owner_kind: 'workflow_default', priority: 2, title: B('Run timeline'), kind: 'timeline_log', events: (r.log ?? []).slice(-4).map((e) => ({ at: e.at, text: B(e.event_code.replace(/_/g, ' ')) })) };
+  return { surface_id: `srf-${r.run_id}-timeline`, owner_kind: 'workflow_default', priority: 2, title: B('Run timeline'), kind: 'timeline_log', events: (r.log ?? []).slice(-4).map((e) => ({ at: e.at, text: B(e.event_code.replaceAll('_', ' ')) })) };
 }
 export function surfaceOverlay() {
   return { surface_id: 'srf-pl-overlay-checklist', owner_kind: 'orchestrator_overlay', priority: 3, title: authored('Orchestrator checklist', 'orchestrator'), kind: 'checklist_progress', items: [{ text: authored('Read the review summary', 'orchestrator'), done: true }, { text: authored('Skip review', 'orchestrator'), done: false }] };

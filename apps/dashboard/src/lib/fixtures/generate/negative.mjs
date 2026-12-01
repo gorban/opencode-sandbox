@@ -6,7 +6,6 @@ import { hostileFrames } from './hostile.mjs';
 import { miniTree } from './mini.mjs';
 import { designTree, designThread, designApprovals, designSurfaces } from './design.mjs';
 import { describeFrame, E1, streamCursor } from './common.mjs';
-import * as P from './crew-parts.mjs';
 
 const clone = (v) => structuredClone(v);
 const DEL = Symbol('delete');
@@ -14,7 +13,7 @@ const DEL = Symbol('delete');
 const valid = (frame) => applyPatch(frame, gapPatches(frame)).value;
 const frameOf = (scenario, name) => valid(defs.find((d) => d.id === scenario).frames[name]);
 
-function pointerParts(path) { return path.split('/').slice(1).map((x) => x.replace(/~1/g, '/').replace(/~0/g, '~')); }
+function pointerParts(path) { return path.split('/').slice(1).map((x) => x.replaceAll('~1', '/').replaceAll('~0', '~')); }
 function walk(frame, path) {
   const parts = pointerParts(path);
   let o = frame;
@@ -23,6 +22,12 @@ function walk(frame, path) {
 }
 
 const out = [];
+/** The one op that puts the original back: delete what was added, set what was deleted, relabel what was changed. */
+function repairFor({ had, deleted, path, original }) {
+  if (!had) return [{ op: 'delete', path }];
+  return [{ op: deleted ? 'set' : 'relabel', path, value: original }];
+}
+
 /**
  * `mutation` is one change at `path`: DEL deletes the member, any other value sets it. The recorded repair puts the
  * original back, so the repaired frame is the valid base.
@@ -34,7 +39,7 @@ function neg(name, op, base, path, mutation, spec, repairOverride) {
   const original = parent[key];
   if (mutation === DEL) delete parent[key];
   else Object.defineProperty(parent, key, { value: mutation, enumerable: true, writable: true, configurable: true });
-  const repair = repairOverride ?? (!had ? [{ op: 'delete', path }] : mutation === DEL ? [{ op: 'set', path, value: original }] : [{ op: 'relabel', path, value: original }]);
+  const repair = repairOverride ?? repairFor({ had, deleted: mutation === DEL, path, original });
   out.push({ name, op, frame, repair, ...spec });
 }
 const schema = (error, path, why, extra = {}) => ({ error, path, why, stage: 'schema', ...extra });
@@ -152,7 +157,6 @@ export function buildNegatives() {
   neg('lease-base-commit-short', 'query.approval.get:apr-pl-01', lease, `${K}/inputs/base_commit_sha`, '0123456', schema('FRAME_INVALID', `${K}/inputs/base_commit_sha`, 'git_sha1 is 40 hex'));
   neg('digest-upper-case', 'query.approval.get:apr-pl-01', lease, '/data/digest', 'ABCDEF'.repeat(10) + 'ABCD', schema('FRAME_INVALID', '/data/digest', 'HostDigest is lower-case 64 hex'));
   neg('page-cursor-oversize', 'query.workspace.tree', mini, '/data/next_cursor', `v1.${'a'.repeat(600)}`, schema('FRAME_INVALID', '/data/next_cursor', 'a cursor is at most 512 bytes'));
-  void T0_MS; void P;
   // exact (path, keyword) of the schema error each negative is about; a path here overrides the one the neg() call stated
   const KEYWORD = {
     'approval-kind-unknown': 'const', 'approval-scope-unknown-key': 'additionalProperties', 'artifact-page-bytes-not-const': 'const', 'authored-source-peer': 'enum',

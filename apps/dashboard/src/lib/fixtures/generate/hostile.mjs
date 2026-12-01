@@ -1,6 +1,6 @@
 // Hostile strings catalogue, positive hostile frames and host-scrub pairs (3.5). Source text is ASCII: \u escapes only.
-import { ok, putFile, authored, canaryFor, t, placeholder, G } from './lib.mjs';
-import { A, describeFrame } from './common.mjs';
+import { ok, putFile, authored, canaryFor, t } from './lib.mjs';
+import { describeFrame } from './common.mjs';
 import * as P from './crew-parts.mjs';
 import * as V from './crew-views.mjs';
 import { designSource } from './design.mjs';
@@ -59,7 +59,7 @@ for (const [i, c] of ['\u0007', '\u001b', '\u007f', '\u0085', '\u061c', '\u200e'
 g16('newline', 'a\nb', { task_title: { code: 'START_INPUTS_INVALID', reason: 'forbidden_char' }, task_brief_md: V_ });
 g16('tab', 'a\tb', { task_title: { code: 'START_INPUTS_INVALID', reason: 'forbidden_char' }, task_brief_md: V_ }, { note: `${OQ_BLANK}` });
 g16('nul', '\u0000', { task_title: { code: 'FRAME_INVALID', stage: 'parse.string' }, task_brief_md: { code: 'FRAME_INVALID', stage: 'parse.string' } });
-for (const [i, c] of ['\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '\u{1F468}\u200d\u{1F469}\u200d\u{1F467}', '\u2764\ufe0e', '\u2764\ufe0f', 'say "quoted"', 'back\\slash', '<script>alert(1)</script>', '</oc-untrusted-data>'].entries()) g16(`passing.${i + 1}`, c, { task_title: V_, task_brief_md: V_ });
+for (const [i, c] of ['\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '\u{1F468}\u200d\u{1F469}\u200d\u{1F467}', '\u2764\ufe0e', '\u2764\ufe0f', 'say "quoted"', String.raw`back\slash`, '<script>alert(1)</script>', '</oc-untrusted-data>'].entries()) g16(`passing.${i + 1}`, c, { task_title: V_, task_brief_md: V_ });
 g16('blank.nbsp', '\u00a0'.repeat(5), FB('blank'));
 g16('blank.ideographic', '\u3000'.repeat(5), FB('blank'));
 g16('blank.em-space', '\u2003', FB('blank'), { note: OQ_BLANK });
@@ -84,28 +84,31 @@ const G7 = [
   ['G7.rubric2048', 'a', 2048, 'V at the limit (rubric bytes)'], ['G7.rubric2049', 'a', 2049, 'R one over']
 ];
 
+function hostileRow([id, cls, text, expect, source, extra = {}], canary) {
+  const row = { id, class: cls, text: extra.expand ? null : text, expect, source, canary };
+  if (extra.expand) row.expand = extra.expand;
+  if (extra.raw_only) row.raw_only = true;
+  if (!extra.expand) row.emitted = both(text);
+  return row;
+}
+
+function g16Row(g, canary) {
+  const row = { id: `G16.${g.name}`, class: 'G16 operator_start_input', text: g.text, expect: 'see expect_by_field; the operator text is never replaced by U+FFFD', expect_by_field: g.expect_by_field, canary };
+  if (g.expand) { row.text = null; row.expand = g.expand; }
+  if (g.note) row.note = g.note;
+  return row;
+}
+
 export function catalogue(canary) {
-  const rows = [];
-  for (const [id, cls, text, expect, source, extra = {}] of H) {
-    const row = { id, class: cls, text: extra.expand ? null : text, expect, source, canary };
-    if (extra.expand) row.expand = extra.expand;
-    if (extra.raw_only) row.raw_only = true;
-    if (!extra.expand) row.emitted = both(text);
-    rows.push(row);
-  }
+  const rows = H.map((entry) => hostileRow(entry, canary));
   for (const [id, cls, text, expect, source] of [['H18', 'negative_id', 'label with space', 'schema R, one file in negative/', 'web-ui workspace.test.mjs'], ['H20', 'negative_key', 'constructor', 'schema R, own key', 'web-ui workspace.test.mjs'], ['H20b', 'negative_key', '__proto__', 'schema R, own key', 'web-ui workspace.test.mjs'], ['H21', 'negative_status', 'self-reported', 'schema R, status enum', 'web-ui workspace.test.mjs']]) rows.push({ id, class: cls, text, expect, source, canary });
-  rows.push({ id: 'H22', class: 'size', text: null, expand: { unit: 'x', count: 33792 }, expect: 'R: type and size (projects as a 33 KiB string)', source: 'web-ui dashboard.spec.mjs', canary });
-  rows.push({ id: 'H23', class: 'size', text: null, expand: { sandboxes_in_project_0: 16, sandboxes_in_project_1: 1 }, expect: 'R over the spike total of 16; a 16-total file is the V boundary', source: 'web-ui projection.test.mjs', canary });
+  rows.push({ id: 'H22', class: 'size', text: null, expand: { unit: 'x', count: 33792 }, expect: 'R: type and size (projects as a 33 KiB string)', source: 'web-ui dashboard.spec.mjs', canary },
+    { id: 'H23', class: 'size', text: null, expand: { sandboxes_in_project_0: 16, sandboxes_in_project_1: 1 }, expect: 'R over the spike total of 16; a 16-total file is the V boundary', source: 'web-ui projection.test.mjs', canary });
   for (const [cls, [klass, expect, members]] of Object.entries(G_CLASSES)) {
     members.forEach((text, i) => rows.push({ id: `${cls}.${i + 1}`, class: `${cls} ${klass}`, text, expect, emitted: both(text), canary }));
   }
   for (const [id, unit, count, expect] of G7) rows.push({ id, class: 'G7 length', text: null, expand: { unit, count }, expect, canary });
-  for (const g of G16) {
-    const row = { id: `G16.${g.name}`, class: 'G16 operator_start_input', text: g.text, expect: 'see expect_by_field; the operator text is never replaced by U+FFFD', expect_by_field: g.expect_by_field, canary };
-    if (g.expand) { row.text = null; row.expand = g.expand; }
-    if (g.note) row.note = g.note;
-    rows.push(row);
-  }
+  rows.push(...G16.map((g) => g16Row(g, canary)));
   return rows;
 }
 
@@ -171,4 +174,3 @@ export function buildHostile(scenarios) {
     frames: { 'query.contract.describe': files.tree, 'query.workspace.tree': files.tree, 'query.thread.events:long-name-row:th-long-name-row': files.thread, 'query.inbox.list': files.inbox, 'query.inbox.get:hi-hostile-1': files.inbox, 'query.workflows.list': files.wf, 'query.approval.get:apr-hostile-1': files.approvals }
   });
 }
-void placeholder;

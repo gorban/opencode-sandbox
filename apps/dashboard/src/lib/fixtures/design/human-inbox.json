@@ -89,15 +89,15 @@
         "spec_digest": "00000000000000003fc0e445a43233f1a64ac32f0a40b370b1f3469efa1bf97d",
         "workflow_plan_digest": "0000000000000000cdd94c0c3c04fc386e5221305dbef6d333f497c388afa737",
         "expected_repo_id": "oc-sandbox",
-        "expected_base_commit_sha": "a1af0366a6829c2e2b36369689cc73d4b3600c65",
-        "expected_commit_sha": "4be19c2c4a43083f4254124edbcf3206c94e45a6",
-        "expected_tree_oid": "e4ce71603b051d98aa1cdbdba519dac8fa4ed9fc",
+        "expected_base_commit_sha": "c626985d5c7955ffe65d23c822d960682546a68f",
+        "expected_commit_sha": "4be19c22917564a22776b28c278bc3989c3ac8e4",
+        "expected_tree_oid": "9eab4d7dd5fd77068d4acf9326cce8841bc2405e",
         "expected_artifact_digest": "0000000000000000c8a27280af96641cf153755e703f989bf0bddb33bbc40787",
         "review_pin_v2_sha256": "00000000000000008379eb708af9ac266466d7a5880a3db474891d92785827a1",
         "text_template": {
           "code": "prd_ready_for_review",
           "prd_id": "prd_m3a1",
-          "commit": "4be19c2c4a43083f4254124edbcf3206c94e45a6"
+          "commit": "4be19c22917564a22776b28c278bc3989c3ac8e4"
         },
         "evidence": [],
         "actions": [

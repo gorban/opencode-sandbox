@@ -6,7 +6,7 @@
 // valid. The spec proves each use is still needed (the frame is invalid without it, op by op) and sufficient (valid with it), that a
 // set only adds a member and a relabel is declared by its gap, and that a gap outlives no schema fix (a gapped frame that turns valid
 // fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
-// member the patch deletes or replaces (text_template, replayed, the relabelled escalation fields) is not seen until the schema holds
+// member the patch deletes or replaces (text_template, the relabelled escalation fields) is not seen until the schema holds
 // that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
 import { readdirSync, readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -182,7 +182,17 @@ describe('command pairs', () => {
   it('holds the oversize request as a request that is valid in shape and only too large', () => {
     const big = pairs.find(({ p }) => p['name'] === 'start.frame-too-large')!.p;
     expect(valid(index.dispatch.requests['command.workflow.start'], big['request'])).toBe(true);
-    expect(big['expand'].frame_bytes).toBeGreaterThan(index.limits.request_bytes);
+    // expand the frame the way its metadata says: the compact frame, then whitespace outside every string, to frame_bytes
+    expect(big['expand'].pad).toBe('whitespace outside strings');
+    const compact = JSON.stringify(big['request']);
+    const compactBytes = Buffer.byteLength(compact, 'utf8');
+    expect(compactBytes, 'the unpadded request is inside the cap, so the padding is the only reason it is too large').toBeLessThanOrEqual(index.limits.request_bytes);
+    const expanded = compact + ' '.repeat(big['expand'].frame_bytes - compactBytes);
+    const measured = Buffer.byteLength(expanded, 'utf8');
+    expect(measured).toBe(big['expand'].frame_bytes);
+    expect(measured).toBe(index.limits.request_bytes + 1);
+    expect(measured).toBeGreaterThan(index.limits.request_bytes);
+    expect(JSON.parse(expanded)).toEqual(big['request']);
   });
 
   it('keeps every response frame inside the response cap', () => {

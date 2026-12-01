@@ -61,7 +61,7 @@ export function frameOf(scenario: Scenario, frameName: string): JsonObject {
 export function pointer(root: Json, ptr: string): Json | undefined {
   let node: Json | undefined = root;
   for (const raw of ptr.split('/').slice(1)) {
-    const key = raw.replace(/~1/g, '/').replace(/~0/g, '~');
+    const key = raw.replaceAll('~1', '/').replaceAll('~0', '~');
     if (Array.isArray(node)) {
       node = Object.hasOwn(node, key) ? node[Number(key)] : undefined;
     } else if (node !== null && typeof node === 'object' && Object.hasOwn(node, key)) {

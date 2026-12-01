@@ -295,7 +295,9 @@ all covered and displayed. On a `normal` or `decision` leaf it also shows `item_
 of the review pin (`lane_key`, `step_id`, `spec_digest`, `workflow_plan_digest`). The frame echoes
 only the bound fields in the table above; the host takes target and incarnation from the live row
 ([4.3](#43-command-binding-to-what-the-operator-saw)), and every row update bumps `item_revision`,
-which fences them. `expected_lane_seq` is a `fence`: it moves only when the lane has moved, and the
+which fences them. On a `decision` leaf, whose binding has no pins, `content_digest` also covers
+`workflow_run_id`, `target_addr` and `target_incarnation_id`, so a click binds what the card named
+by digest as well as by revision (decided 2026-12-01 in the PR #218 review). `expected_lane_seq` is a `fence`: it moves only when the lane has moved, and the
 host reads the frame's value only in an equality comparison. `content_digest` and
 `review_pin_v2_sha256` are the digests a Tier B leaf's `x-oc-digest-covers` names (both on `normal`,
 `content_digest` alone on `anomaly`); like Tier A's `digest` they are echoed, not displayed, and L10

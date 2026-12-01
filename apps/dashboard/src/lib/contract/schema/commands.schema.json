@@ -11,6 +11,11 @@
       },
       "maxItems": 8
     },
+    "replayed_flag": {
+      "description": "Present, and true, only when the host answers an applied same-key retry from the stored result (1.3, 788 and 937). A first answer omits it.",
+      "type": "boolean",
+      "const": true
+    },
     "approval_decide_decision": {
       "type": "string",
       "enum": [
@@ -72,6 +77,9 @@
         },
         "invalidates": {
           "$ref": "#/$defs/invalidate_list"
+        },
+        "replayed": {
+          "$ref": "#/$defs/replayed_flag"
         }
       },
       "required": [
@@ -323,6 +331,9 @@
         },
         "invalidates": {
           "$ref": "#/$defs/invalidate_list"
+        },
+        "replayed": {
+          "$ref": "#/$defs/replayed_flag"
         }
       },
       "required": [
@@ -503,6 +514,9 @@
           },
           "minItems": 1,
           "maxItems": 1
+        },
+        "replayed": {
+          "$ref": "#/$defs/replayed_flag"
         }
       },
       "required": [

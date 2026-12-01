@@ -71,9 +71,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Orders strings by UTF-16 code unit, which is what `sort()` does with no comparator. */
+function compareText(a: string, b: string): number {
+  return Number(a > b) - Number(a < b);
+}
+
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], where: string): void {
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
+  const actual = Object.keys(value).sort(compareText);
+  const expected = [...keys].sort(compareText);
   if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) {
     fail(`${where} must have exactly the keys ${expected.join(', ')}`);
   }
@@ -113,7 +118,7 @@ function parseRanges(value: unknown, where: string): CodePointRange[] {
     if (to < from) {
       return fail(`${at} ends before it starts`);
     }
-    const previous = ranges[ranges.length - 1];
+    const previous = ranges.at(-1);
     if (previous !== undefined && from <= previous.to) {
       return fail(`${at} must start after the previous range ends (ascending, no overlap)`);
     }
@@ -242,7 +247,7 @@ export function sanitise(text: string, mode: LineModeName): string {
   let index = 0;
   while (index < text.length) {
     const codePoint = text.codePointAt(index)!;
-    if (codePoint === CR && rules.crlfToLf && text.charCodeAt(index + 1) === LF) {
+    if (codePoint === CR && rules.crlfToLf && text.codePointAt(index + 1) === LF) {
       out += `${text.slice(run, index)}\n`;
       index += 2;
       run = index;
@@ -302,8 +307,10 @@ export function isBlank(text: string): boolean {
  */
 export function codePointLength(text: string): number {
   let count = 0;
-  for (let index = 0; index < text.length; count += 1) {
+  let index = 0;
+  while (index < text.length) {
     index += width(text.codePointAt(index)!);
+    count += 1;
   }
   return count;
 }

@@ -68,7 +68,7 @@
         "dp-47-payload-change",
         "dp-50-controller-decide"
       ],
-      "note": "same key, same body: the stored result with replayed true in data (the schema has no replayed member)",
+      "note": "same key, same body: the stored result with replayed true in data",
       "request": {
         "kind": "request",
         "contract": "oc.dashboard@1",

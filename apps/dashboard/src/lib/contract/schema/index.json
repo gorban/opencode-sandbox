@@ -6,7 +6,7 @@
     {
       "path": "commands.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/commands.schema.json",
-      "sha256": "df9d2418eeb54a644f2c19d345ab608418ad415a60f80a3280fd4465154bf810"
+      "sha256": "2258647bbf05b3e5a9c229ea0592ed1f3b622e5e4f09ecf53a70dc97e6307de8"
     },
     {
       "path": "common.schema.json",
@@ -26,7 +26,7 @@
     {
       "path": "queries.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
-      "sha256": "2766ede76e1cb948f62408c32ba6dab3c528ce506cd4a19cb7bbaebc400b3c20"
+      "sha256": "cc2558ee31d372ce201c78ee90584783de9a03c7a9686a5079e51b201a4178de"
     },
     {
       "path": "surface.schema.json",

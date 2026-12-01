@@ -107,14 +107,14 @@ describe('parse.size (2.5, 1.1)', () => {
 
   it('accepts a frame of exactly the cap and rejects cap + 1', () => {
     const body = '{"k":"'.concat('x'.repeat(14), '"}');
-    expect(body.length).toBe(22);
+    expect(body).toHaveLength(22);
     expect(parse(body, 22).ok).toBe(true);
     expectFailure(parse(body, 21), 'parse.size');
   });
 
   it('measures bytes, not characters', () => {
     const body = '{"k":"\u00e9"}'; // 9 characters, 10 bytes
-    expect(body.length).toBe(9);
+    expect(body).toHaveLength(9);
     expect(parse(body, 10).ok).toBe(true);
     expectFailure(parse(body, 9), 'parse.size');
   });

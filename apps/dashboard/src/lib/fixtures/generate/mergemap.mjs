@@ -1,8 +1,8 @@
 // merge-map.json: every source leaf of the design fixture and the web-ui spike workspace, with a typed transform (3.2).
-import { MARKER, putFile } from './lib.mjs';
+import { putFile } from './lib.mjs';
 import { designSource, DESIGN_SRC, WEBUI_SRC } from './design.mjs';
 
-const esc = (s) => s.replace(/~/g, '~0').replace(/\//g, '~1');
+const esc = (s) => s.replaceAll('~', '~0').replaceAll('/', '~1');
 const ptr = (...parts) => parts.map((p) => `/${esc(String(p))}`).join('');
 const F = (file, frame, ...path) => ({ file, path: ptr('frames', frame, ...path) });
 
@@ -114,11 +114,10 @@ export function buildMergeMap(wsSnapshot) {
     D(`${b}.requested_by`, 'code', A(id), { template_by: 'requester_role', templates: LABELS.role });
     D(`${b}.target`, 'keep', A(id, 'pin', 'target'));
     D(`${b}.operation`, 'wrap', A(id, 'intent'), { wrap_source: 'orchestrator', reason: 'the schema carries the operation sentence as the Authored intent, not as a code with parameters (listed contradiction)' });
-    for (const [k, v] of Object.entries(a.scope)) {
+    for (const k of Object.keys(a.scope)) {
       if (k === 'max_spend_usd') D(`${b}.scope.${k}`, 'num', A(id, 'scope', 'max_spend_microusd'), { scale: 1000000, reason: 'R6: money is micro-USD' });
       else if (k === 'model') D(`${b}.scope.${k}`, 'code', A(id, 'scope', 'model'), { template: '{alias} \u00b7 {variant}' });
       else D(`${b}.scope.${k}`, 'keep', A(id, 'scope', k));
-      void v;
     }
     D(`${b}.expires_at`, 'num', A(id, 'expires_at_ms'), { as: 'epoch_ms' });
     a.security_delta.forEach((d, k) => D(`${b}.security_delta[${k}]`, 'code', A(id, 'kind_body', 'security_delta', k), { template_by: 'code', templates: { new_paid_route: 'new paid route', spend_cap: 'spend up to ${max_spend_microusd|usd}', new_sandbox: 'new sandbox', browser_capability: 'browser capability' } }));
@@ -143,8 +142,6 @@ export function buildMergeMap(wsSnapshot) {
       D(`${b}.summary`, 'code', I(id, 'text_template'), { template: 'Last meaningful change {minutes} min ago. Suggested check: {suggested_check:suggested_check}.' });
     }
     h.actions.forEach((a, k) => {
-      const kind = i === 1 ? 'choose_option' : ['mark_reviewed', 'request_changes', 'snooze'][k];
-      void kind;
       if (i === 1) D(`${b}.actions[${k}]`, 'wrap', I(id, 'evidence', k), { wrap_source: 'orchestrator', pending: 'design-advisory-leaf', reason: 'PENDING(design-advisory-leaf): the advisory leaf has no choose_option, so the option text is an evidence line' });
       else D(`${b}.actions[${k}]`, 'code', I(id, 'actions', k), { template_by: 'kind', templates: { ...LABELS.action, snooze: i === 2 ? 'Snooze {minutes} min' : 'Snooze' } });
     });

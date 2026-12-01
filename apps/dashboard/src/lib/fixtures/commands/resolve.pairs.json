@@ -34,8 +34,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -102,8 +102,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -156,8 +156,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -210,8 +210,8 @@
           "expected_lane_seq": 2,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -264,8 +264,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -318,8 +318,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -372,8 +372,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -426,8 +426,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -474,8 +474,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -543,8 +543,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -596,8 +596,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -647,8 +647,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -695,8 +695,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -756,8 +756,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -998,8 +998,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -1542,8 +1542,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -1597,8 +1597,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -1653,8 +1653,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -1710,8 +1710,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2007,8 +2007,8 @@
           "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2064,8 +2064,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2121,8 +2121,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2178,8 +2178,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2235,8 +2235,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2546,8 +2546,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }
@@ -2600,8 +2600,8 @@
           "expected_lane_seq": 3,
           "expected_repo_id": "oc-sandbox",
           "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+          "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
           "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
           "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
         }

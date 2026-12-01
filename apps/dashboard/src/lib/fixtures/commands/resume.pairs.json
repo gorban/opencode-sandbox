@@ -78,7 +78,7 @@
         "prdn-resume-reachable-effects",
         "prdn-resume-fence-walk"
       ],
-      "note": "the stored result with replayed true in data (the schema has no replayed member)",
+      "note": "the stored result with replayed true in data",
       "request": {
         "kind": "request",
         "contract": "oc.dashboard@1",

@@ -1,5 +1,5 @@
 // host/ data (digest vectors, payloads, inbox rows), session/ files, crew/generation-log.json.
-import { putFile, MARKER, canaryFor, t, T0_MS, files, ok } from './lib.mjs';
+import { putFile, MARKER, canaryFor, t, files } from './lib.mjs';
 import { payloadDigest, canonicalJson, pyDumps, runParametersCanonical, runParametersDigest, sha256Hex } from '../digests.ts';
 import { LEASE_INPUTS_RAW } from './crew-parts.mjs';
 import { clientProof, daemonProof, deriveProofKey } from '../hello.ts';
@@ -58,7 +58,10 @@ export function buildHost() {
 }
 
 // ---- generation log (fixtures.md "Restart runs, scenarios and pairs") --------------------------
-const G = (n, branch, kind, run_id, generation, at, approved_at = null, extra = {}) => ({ n, branch, kind, run_id, generation, at: t(at), approved_at: approved_at ? t(approved_at) : null, ...extra });
+const G = (n, branch, kind, run_id, generation, at, ...rest) => {
+  const [approved_at = null, extra = {}] = rest;
+  return { n, branch, kind, run_id, generation, at: t(at), approved_at: approved_at ? t(approved_at) : null, ...extra };
+};
 export const GEN_LOG = {
   branches: [
     { id: 'main', parent: null, fork_at: null, scenarios: ['pl-idle', 'pl-lease-pending', 'pl-lease-withheld', 'pl-ship-running', 'pl-verify-running', 'pl-verify-failed', 'pl-gate-open', 'pl-gate-evidence-spooled', 'pl-gate-too-large', 'pl-gate-too-large-17', 'pl-gate-pin-anomaly', 'pl-gate-pin-anomaly-badid', 'pl-gate-pin-anomaly-norun', 'pl-gate-pin-anomaly-noplan', 'pl-gate-revised', 'pl-gate-target-changed', 'pl-gate-superseded', 'pl-gate-expired', 'pl-completed'] },

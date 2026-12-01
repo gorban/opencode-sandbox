@@ -95,45 +95,64 @@ export interface Rebuilt {
   readonly digest: string;
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
+
+/** The name checks: null when the name is acceptable, else the one problem. */
+function nameProblem(path: string): string | null {
+  if (CONTROL_CHARACTER.test(path)) return `${JSON.stringify(path)}: control character in the file name`;
+  if (!ALLOWED_FILES.includes(path)) return `${JSON.stringify(path)}: not a file the layout allows`;
+  return null;
+}
+
+/** The byte checks that apply to every file, DIGEST included. */
+function byteProblems(f: SchemaFile): string[] {
+  const out: string[] = [];
+  if (f.bytes[0] === 0xef && f.bytes[1] === 0xbb && f.bytes[2] === 0xbf) out.push(`${f.path}: starts with a byte order mark`);
+  if (f.bytes.includes(0x0d)) out.push(`${f.path}: contains a CR byte (LF only, -text)`);
+  return out;
+}
+
+/** unicode-policy.json is a data file: no $id and no $schema, and its contents are the policy (not only its key names). */
+function policyProblems(f: SchemaFile, doc: JsonObject): string[] {
+  const out: string[] = [];
+  if ('$id' in doc || '$schema' in doc) out.push(`${f.path}: a data file has no $id or $schema`);
+  // compilePolicy (unicode.ts) refuses a wrong key set, an emptied or overlapping range list, a bad code point and an inconsistent
+  // line mode, which is what every host loader would refuse too.
+  try {
+    compilePolicy(doc);
+  } catch (e) {
+    out.push((e as Error).message);
+  }
+  return out;
+}
+
+/** The `$id` of a schema file must be the 2.1 scheme plus its file name. */
+function schemaIdProblems(f: SchemaFile, doc: JsonObject): string[] {
+  const id = doc['$id'];
+  if (id === SCHEMA_BASE + f.path) return [];
+  return [`${f.path}: $id is ${typeof id === 'string' ? JSON.stringify(id) : 'missing'}, want ${SCHEMA_BASE}${f.path}`];
+}
+
+/** Every problem of one file, in the order the checks run: name, bytes, strict parse, then the file's own form. */
+function fileProblems(f: SchemaFile): string[] {
+  const named = nameProblem(f.path);
+  if (named !== null) return [named];
+  const out = byteProblems(f);
+  if (f.path === DIGEST_FILE) return out;
+  let doc: JsonObject;
+  try {
+    doc = parseStrict(f);
+  } catch (e) {
+    return [...out, (e as Error).message];
+  }
+  if (f.path === INDEX_FILE) return out;
+  return [...out, ...(f.path === 'unicode-policy.json' ? policyProblems(f, doc) : schemaIdProblems(f, doc))];
+}
+
 /** Why this directory is not a canonical schema/: names, bytes, parsing and `$id` forms. Empty when it is canonical. */
 export function validateFiles(files: readonly SchemaFile[]): string[] {
-  const out: string[] = [];
-  for (const f of files) {
-    // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u001f\u007f]/.test(f.path)) {
-      out.push(`${JSON.stringify(f.path)}: control character in the file name`);
-      continue;
-    }
-    if (!ALLOWED_FILES.includes(f.path)) {
-      out.push(`${JSON.stringify(f.path)}: not a file the layout allows`);
-      continue;
-    }
-    if (f.bytes[0] === 0xef && f.bytes[1] === 0xbb && f.bytes[2] === 0xbf) out.push(`${f.path}: starts with a byte order mark`);
-    if (f.bytes.includes(0x0d)) out.push(`${f.path}: contains a CR byte (LF only, -text)`);
-    if (f.path === DIGEST_FILE) continue;
-    let doc: JsonObject;
-    try {
-      doc = parseStrict(f);
-    } catch (e) {
-      out.push((e as Error).message);
-      continue;
-    }
-    if (f.path === INDEX_FILE) continue;
-    if (f.path === 'unicode-policy.json') {
-      // A data file: no $id, and no $schema either (it is not a schema).
-      if ('$id' in doc || '$schema' in doc) out.push(`${f.path}: a data file has no $id or $schema`);
-      // The contents, not just the key names: compilePolicy (unicode.ts) refuses a wrong key set, an emptied or overlapping range
-      // list, a bad code point and an inconsistent line mode, which is what every host loader would refuse too.
-      try {
-        compilePolicy(doc);
-      } catch (e) {
-        out.push((e as Error).message);
-      }
-      continue;
-    }
-    const id = doc['$id'];
-    if (id !== SCHEMA_BASE + f.path) out.push(`${f.path}: $id is ${typeof id === 'string' ? JSON.stringify(id) : 'missing'}, want ${SCHEMA_BASE}${f.path}`);
-  }
+  const out = files.flatMap(fileProblems);
   // Every file of the layout must be there; DIGEST is the one the writer creates, so check mode reports it separately.
   for (const n of ALLOWED_FILES) if (n !== DIGEST_FILE && !files.some((f) => f.path === n)) out.push(`${n}: missing`);
   return out;
@@ -162,35 +181,50 @@ function describeEntry(e: IndexEntry): string {
   return `${e.path} (${e.id ?? 'no $id'}, ${e.sha256})`;
 }
 
-/** Drift of the recorded index.json and DIGEST from what the files give; empty when there is none. */
-export function drift(files: readonly SchemaFile[]): string[] {
-  const out: string[] = validateFiles(files);
-  if (out.length > 0) return out;
-  const want = rebuild(files);
-  const index = files.find((f) => f.path === INDEX_FILE)!;
-  const recorded = parseIndex(files)['files'];
-  if (!Array.isArray(recorded)) out.push('index.json files: not an array');
-  const rows: unknown[] = Array.isArray(recorded) ? recorded : [];
+/** The recorded `files` rows by path; a row without a string path is ignored (it then shows as a missing entry). */
+function recordedRows(recorded: unknown): Map<string, unknown> {
   const have = new Map<string, unknown>();
-  for (const row of rows) {
+  for (const row of Array.isArray(recorded) ? (recorded as unknown[]) : []) {
     const p = typeof row === 'object' && row !== null ? (row as Record<string, unknown>)['path'] : undefined;
     if (typeof p === 'string') have.set(p, row);
   }
-  for (const e of want.entries) {
+  return have;
+}
+
+/** Drift of the recorded `files` list from the entries the files give. */
+function entryDrift(want: readonly IndexEntry[], have: Map<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const e of want) {
     const row = have.get(e.path);
     if (row === undefined) out.push(`index.json files: missing ${describeEntry(e)}`);
     else if (JSON.stringify(row) !== JSON.stringify({ path: e.path, id: e.id, sha256: e.sha256 }))
       out.push(`index.json files: stale entry for ${describeEntry(e)}`);
   }
-  const wanted = new Set(want.entries.map((e) => e.path));
+  const wanted = new Set(want.map((e) => e.path));
   for (const p of have.keys()) if (!wanted.has(p)) out.push(`index.json files: ${p} is listed but not in the directory`);
+  return out;
+}
+
+/** Drift of DIGEST: missing, or a value other than the one the files give. */
+function digestDrift(files: readonly SchemaFile[], digest: string): string[] {
+  const recorded = files.find((f) => f.path === DIGEST_FILE);
+  if (recorded === undefined) return ['DIGEST: missing'];
+  return sameBytes(recorded.bytes, renderDigest(digest)) ? [] : [`DIGEST: recorded value differs from ${digest}`];
+}
+
+/** Drift of the recorded index.json and DIGEST from what the files give; empty when there is none. */
+export function drift(files: readonly SchemaFile[]): string[] {
+  const bad = validateFiles(files);
+  if (bad.length > 0) return bad;
+  const want = rebuild(files);
+  const index = files.find((f) => f.path === INDEX_FILE)!;
+  const recorded = parseIndex(files)['files'];
+  const out: string[] = Array.isArray(recorded) ? [] : ['index.json files: not an array'];
+  out.push(...entryDrift(want.entries, recordedRows(recorded)));
   if (!sameBytes(index.bytes, want.index)) {
     out.push('index.json bytes differ from the canonical rendering (order, indentation or a non-files change)');
   }
-  const recordedDigest = files.find((f) => f.path === DIGEST_FILE);
-  if (recordedDigest === undefined) out.push('DIGEST: missing');
-  else if (!sameBytes(recordedDigest.bytes, renderDigest(want.digest))) out.push(`DIGEST: recorded value differs from ${want.digest}`);
-  return out;
+  return [...out, ...digestDrift(files, want.digest)];
 }
 
 /** Read schema/: only regular files are allowed (the directory may hold nothing else). */

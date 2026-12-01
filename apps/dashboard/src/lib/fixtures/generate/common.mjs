@@ -1,6 +1,6 @@
 // Pieces shared by the worlds: epochs, describe, cursors, host classes.
 import { createHash } from 'node:crypto';
-import { ok, err, placeholder, authored, T0_MS, t } from './lib.mjs';
+import { ok, placeholder, authored } from './lib.mjs';
 
 // Fixture epochs are the lower-case sha256 of the labels dmn-pl-01..03 (fixtures.md, restart runs).
 const h = (s) => createHash('sha256').update(s).digest('hex');
@@ -32,4 +32,4 @@ export function streamCursor(epoch, seq) {
 export const A = (text, source) => authored(text, source);
 export const model = (alias, variant) => ({ alias, variant });
 export const msOf = (iso) => Date.parse(iso);
-export { T0_MS, t, ok, err };
+export { T0_MS, t, ok, err } from './lib.mjs';

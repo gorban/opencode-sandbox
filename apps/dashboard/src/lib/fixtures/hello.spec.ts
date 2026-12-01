@@ -95,11 +95,11 @@ describe('bridge hello proofs (1.8), vectors also reproduced by an independent P
       return forms;
     };
     for (const secret of [Buffer.from(v['proof_key_hex'], 'hex'), Buffer.from(v['credential_hex'], 'hex')]) {
-      for (const form of encodings(secret)) expect(text.includes(form), 'a secret form appears in a hello frame').toBe(false);
+      for (const form of encodings(secret)) expect(text, 'a secret form appears in a hello frame').not.toContain(form);
     }
     // the search is not vacuous: it finds a planted secret in each form
     const planted = Buffer.from(v['proof_key_hex'], 'hex');
     for (const form of encodings(planted)) expect(`xx${form}yy`.includes(form)).toBe(true);
-    expect(text.includes(v['proof_key_hex'])).toBe(false);
+    expect(text).not.toContain(v['proof_key_hex']);
   });
 });

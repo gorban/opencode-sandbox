@@ -1,6 +1,6 @@
 // World `crew` (origin m3.6-new): scenario states, projection to frames (one file per scenario), gap marks.
 import { ok, err, putFile, placeholder, authored, t, G, pick, schemaKeys } from './lib.mjs';
-import { A, model, E1, E2, E3, pageCursor, describeFrame } from './common.mjs';
+import { model, E1, E2, E3, pageCursor, describeFrame } from './common.mjs';
 import * as P from './crew-parts.mjs';
 import * as V from './crew-views.mjs';
 
@@ -20,7 +20,7 @@ const seg = {
   pass: () => [L(10, t('15:53:10'), 1, 'stage_completed', 'ok', [numP(0)]), L(11, t('15:53:12'), 2, 'gate_posted', 'ok')],
   fail: () => [L(10, t('15:53:10'), 1, 'stage_completed', 'error', [numP(1)]), L(11, t('15:53:11'), 5, 'run_failed', 'error')]
 };
-const logTo = (...names) => { const out = []; for (const n of names) out.push(...seg[n]()); return out; };
+const logTo = (...names) => names.flatMap((n) => seg[n]());
 
 const RUN1 = { run_id: 'run-pl-01', instance: 'crew-ship-01' };
 const lane = (state) => [{ lane_key: 'ship', state, target_addr: 'crew-impl' }];
@@ -42,7 +42,10 @@ const SBX = {
 
 // ---- scenario definitions ---------------------------------------------------------------------
 export const defs = [];
-const def = (id, parent, seq, now, wave, feeds, state, extra = {}) => defs.push({ id, parent, seq, now, wave, feeds, state, ...extra });
+const def = (id, parent, seq, now, wave, feeds, ...rest) => {
+  const [state, extra = {}] = rest;
+  defs.push({ id, parent, seq, now, wave, feeds, state, ...extra });
+};
 const leaseApr = (o = {}) => P.leaseCard(o);
 const apprOk = () => [leaseApr({ status: 'approved' })];
 
@@ -178,18 +181,14 @@ const changeCard = () => P.cardOf({
 def('pl-change-review', null, 520, t('16:20'), 2, 'change review', { sandboxes: [], approvals: [changeCard()], inbox: [], runs: [], w2list: true, noDefinition: true });
 
 // ---- projection -------------------------------------------------------------------------------
-const rowDefOf = (leaf) => (leaf.gate_kind === undefined ? 'inbox_row_advisory' : leaf.gate_kind === 'decision' ? 'inbox_row_decision' : leaf.pin_state === 'normal' ? 'inbox_row_normal' : leaf.pin_state === 'anomaly' ? 'inbox_row_anomaly' : 'inbox_row_closed');
+function rowDefOf(leaf) {
+  if (leaf.gate_kind === undefined) return 'inbox_row_advisory';
+  if (leaf.gate_kind === 'decision') return 'inbox_row_decision';
+  return { normal: 'inbox_row_normal', anomaly: 'inbox_row_anomaly' }[leaf.pin_state] ?? 'inbox_row_closed';
+}
 
-function frames(S) {
-  const st = S.state, F = {};
-  const okS = (data) => ok(data, { seq: S.seq });
-  const approvals = st.approvals ?? [], inbox = st.inbox ?? [], runs = st.runs ?? [];
-  F['query.contract.describe'] = describeFrame({ seq: S.seq, epoch: st.epoch ?? E1 });
-  if (st.denied) {
-    for (const name of ['query.workspace.header', 'query.workspace.tree', 'query.workflows.list', 'query.approvals.list', 'query.inbox.list']) F[name] = err('UNAUTHORIZED');
-    return F;
-  }
-  const sb = st.sandboxes ?? [];
+function addWorkspace(F, st, okS) {
+  const approvals = st.approvals ?? [], inbox = st.inbox ?? [], sb = st.sandboxes ?? [];
   F['query.workspace.header'] = okS({
     approval_inbox_pending: approvals.filter((a) => a.status === 'pending').length, human_inbox_open: inbox.filter((i) => i.status === 'pending').length,
     health_ribbon: [], quota: [], paid_fallback: { locked: true }, orchestrator: st.orchestrator ?? ORCH_OFF
@@ -197,53 +196,93 @@ function frames(S) {
   F['query.workspace.tree'] = okS(st.noProject ? { projects: [] } : V.treeData(sb));
   F['query.targets.list'] = okS(V.targetsData(sb, Boolean(st.orchestrator)));
   if (st.thread) F['query.thread.events:crew-impl:pl-th-impl'] = G('workflow-entry-body-source', okS(V.crewThreadData()), V.entryGap);
+}
+
+function addApprovals(F, st, okS) {
+  const approvals = st.approvals ?? [];
   const head = schemaKeys('queries', 'approval_head');
   F['query.approvals.list'] = okS({ approvals: approvals.map((a) => pick(a, head)) });
-  for (const a of approvals) {
-    F[`query.approval.get:${a.request_id}`] = okS(a);
-  }
-  const rows = inbox.map((i) => pick(i, schemaKeys('queries', rowDefOf(i))));
-  F['query.inbox.list'] = okS({ items: rows });
-  for (const i of inbox) {
-    F[`query.inbox.get:${i.item_id}`] = okS(i);
-  }
+  for (const a of approvals) F[`query.approval.get:${a.request_id}`] = okS(a);
+}
+
+function addInbox(F, st, okS) {
+  const inbox = st.inbox ?? [];
+  F['query.inbox.list'] = okS({ items: inbox.map((i) => pick(i, schemaKeys('queries', rowDefOf(i)))) });
+  for (const i of inbox) F[`query.inbox.get:${i.item_id}`] = okS(i);
   for (const [item, a] of Object.entries(st.artifacts ?? {})) {
     a.pages.forEach((page, n) => {
       F[`query.inbox.artifact:${item}:${n + 1}`] = okS({ item_id: item, item_revision: 1, blob_sha256: a.descriptor.blob_sha256, page_number: n + 1, total_pages: a.descriptor.total_pages, page: authored(page, 'sandbox') });
     });
   }
-  const pipeline = V.defPipeline();
-  if (!st.noWorkflows) {
-    const wfDefs = [pipeline];
-    if (st.decision) wfDefs.push(V.defDecision());
-    if (st.w2list) wfDefs.push(V.defDocs(3));
-    F['query.workflows.list'] = V.listFrame(wfDefs, runs, okS);
-    if (!st.noDefinition) F[`query.workflow.definition:${WF}`] = V.defFrame(pipeline, okS);
-    if (st.decision) F[`query.workflow.definition:${WF_DECISION}`] = V.defFrame(V.defDecision(), okS);
-    if (st.w2list) F[`query.workflow.definition:${WF_DOCS}`] = V.defFrame(V.defDocs(3), okS);
-  } else F['query.workflows.list'] = V.listFrame([], [], okS);
-  for (const id of st.missingRuns ?? []) F[`query.workflow.run:${id}`] = err('UNAUTHORIZED');
-  for (const r of runs) {
-    F[`query.workflow.run:${r.run_id}`] = V.runFrame(r, okS);
-    const text = r.status === 'running' ? 'Lane ship in progress' : `Run ${r.status.replace(/_/g, ' ')}`;
-    const count = r.surface_count ?? 2;
-    F[`query.run.surfaces:${r.run_id}:1`] = okS({ run_id: r.run_id, surface_count: count, surface: V.surfaceStatusCard(r, text), ...(count > 1 ? { next_cursor: pageCursor('surfaces', 2) } : {}) });
-    if (count > 1) F[`query.run.surfaces:${r.run_id}:2`] = okS({ run_id: r.run_id, surface_count: count, surface: V.surfaceTimeline(r), ...(st.overlay ? { next_cursor: pageCursor('surfaces', 3) } : {}) });
-    if (st.overlay) F[`query.run.surfaces:${r.run_id}:3`] = okS({ run_id: r.run_id, surface_count: count, surface: V.surfaceOverlay() });
+}
+
+function addWorkflows(F, st, okS) {
+  const runs = st.runs ?? [];
+  if (st.noWorkflows) {
+    F['query.workflows.list'] = V.listFrame([], [], okS);
+    return;
   }
+  const pipeline = V.defPipeline();
+  const wfDefs = [pipeline];
+  if (st.decision) wfDefs.push(V.defDecision());
+  if (st.w2list) wfDefs.push(V.defDocs(3));
+  F['query.workflows.list'] = V.listFrame(wfDefs, runs, okS);
+  if (!st.noDefinition) F[`query.workflow.definition:${WF}`] = V.defFrame(pipeline, okS);
+  if (st.decision) F[`query.workflow.definition:${WF_DECISION}`] = V.defFrame(V.defDecision(), okS);
+  if (st.w2list) F[`query.workflow.definition:${WF_DOCS}`] = V.defFrame(V.defDocs(3), okS);
+}
+
+function addRuns(F, st, okS) {
+  for (const id of st.missingRuns ?? []) F[`query.workflow.run:${id}`] = err('UNAUTHORIZED');
+  for (const r of st.runs ?? []) {
+    F[`query.workflow.run:${r.run_id}`] = V.runFrame(r, okS);
+    const text = r.status === 'running' ? 'Lane ship in progress' : `Run ${r.status.replaceAll('_', ' ')}`;
+    const count = r.surface_count ?? 2;
+    const page = (surface, next) => okS({ run_id: r.run_id, surface_count: count, surface, ...(next ? { next_cursor: pageCursor('surfaces', next) } : {}) });
+    F[`query.run.surfaces:${r.run_id}:1`] = page(V.surfaceStatusCard(r, text), count > 1 ? 2 : 0);
+    if (count > 1) F[`query.run.surfaces:${r.run_id}:2`] = page(V.surfaceTimeline(r), st.overlay ? 3 : 0);
+    if (st.overlay) F[`query.run.surfaces:${r.run_id}:3`] = page(V.surfaceOverlay(), 0);
+  }
+}
+
+function frames(S) {
+  const st = S.state;
+  const okS = (data) => ok(data, { seq: S.seq });
+  const F = { 'query.contract.describe': describeFrame({ seq: S.seq, epoch: st.epoch ?? E1 }) };
+  if (st.denied) {
+    for (const name of ['query.workspace.header', 'query.workspace.tree', 'query.workflows.list', 'query.approvals.list', 'query.inbox.list']) F[name] = err('UNAUTHORIZED');
+    return F;
+  }
+  addWorkspace(F, st, okS);
+  addApprovals(F, st, okS);
+  addInbox(F, st, okS);
+  addWorkflows(F, st, okS);
+  addRuns(F, st, okS);
   return F;
 }
 
 const ALIASES = { 'query.inbox.list|pl-gate-too-large': 'crew/inbox.too-large.json', 'query.approval.get:apr-pl-01|pl-lease-withheld': 'crew/approvals.withheld-field.json' };
 
+/** Split a scenario's frames into the frames that get a file of their own (aliases) and the rest. */
+function splitAliases(d) {
+  const own = {}, aliased = {};
+  for (const [name, frame] of Object.entries(d.frames)) {
+    const alias = ALIASES[`${name}|${d.id}`];
+    if (alias) aliased[alias] = { [name]: frame };
+    else own[name] = frame;
+  }
+  return { own, aliased };
+}
+
 /** One file per scenario (frames are not shared, so each snapshot_seq is the scenario's own point in the sequence). */
 export function buildCrew(scenarios) {
   for (const d of defs) d.frames = frames(d);
   for (const d of defs) {
-    const own = {}, map = {};
-    for (const [name, frame] of Object.entries(d.frames)) {
-      const alias = ALIASES[`${name}|${d.id}`];
-      if (alias) { putFile(alias, { scenario: d.id, origin: 'm3.6-new', now: d.now, frames: { [name]: frame } }); map[name] = alias; } else own[name] = frame;
+    const { own, aliased } = splitAliases(d);
+    const map = {};
+    for (const [alias, one] of Object.entries(aliased)) {
+      putFile(alias, { scenario: d.id, origin: 'm3.6-new', now: d.now, frames: one });
+      for (const name of Object.keys(one)) map[name] = alias;
     }
     const rel = `crew/${d.id}.json`;
     putFile(rel, { scenario: d.id, origin: 'm3.6-new', now: d.now, frames: own });

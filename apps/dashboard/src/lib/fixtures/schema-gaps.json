@@ -11,11 +11,6 @@
       "schema": "queries.schema.json $defs/code_review_action allows exactly approve/mark_reviewed, request_changes and reject, each with label null."
     },
     {
-      "id": "replayed-flag",
-      "design": "A replay returns the stored result with replayed true (1.3 L788, L937; 1.10 L1361).",
-      "schema": "commands.schema.json response data is closed and has no replayed member."
-    },
-    {
       "id": "stage-kind-terminal",
       "design": "The pipeline has terminal stages completed, rejected and failed (3.4 (a) L2031-2033).",
       "schema": "queries.schema.json $defs/stage_kind has no terminal kind (deterministic, ship_lane, scout_lane, parallel_lanes, wait_signal, human_gate_async, human_gate_blocking)."
@@ -47,28 +42,6 @@
     }
   ],
   "uses": [
-    {
-      "gap": "replayed-flag",
-      "file": "commands/resume.pairs.json",
-      "frame": "pair:1:response",
-      "patch": [
-        {
-          "op": "delete",
-          "path": "/data/replayed"
-        }
-      ]
-    },
-    {
-      "gap": "replayed-flag",
-      "file": "commands/start.pairs.json",
-      "frame": "pair:1:response",
-      "patch": [
-        {
-          "op": "delete",
-          "path": "/data/replayed"
-        }
-      ]
-    },
     {
       "gap": "stage-kind-terminal",
       "file": "crew/pl-change-review.json",

@@ -1,7 +1,7 @@
 // World `design` (origin design-locked): the locked dashboard-design fixture, merged to oc.dashboard@1.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, ok, putFile, placeholder, gitId, t, authored, G, pick, schemaKeys } from './lib.mjs';
+import { ROOT, ok, putFile, placeholder, gitId, t, G, pick, schemaKeys } from './lib.mjs';
 import { A, model, msOf, describeFrame, pageCursor } from './common.mjs';
 
 export const REPO = join(ROOT, '..', '..', '..', '..', '..');
@@ -30,7 +30,11 @@ const HEALTH = {
   'exited with code 137': { code: 'exited', exit_code: 137 },
   offline: { code: 'offline' }
 };
-const modelOf = (text) => { if (text === '\u2014') return undefined; const [alias, variant] = text.split(' \u00b7 '); return model(alias, variant); };
+const modelOf = (text) => {
+  if (text === '\u2014') return undefined;
+  const [alias, variant] = text.split(' \u00b7 ');
+  return model(alias, variant);
+};
 const grantOf = (g) => { const [kind, name] = g.split(':'); return { kind, name }; };
 
 function threadNodes(threads, parent) {
@@ -38,7 +42,10 @@ function threadNodes(threads, parent) {
   for (const th of threads) {
     const side = th.label === '#review';
     const main = th.label === '#main';
-    const node = { thread_id: th.id, kind: main ? 'main' : side ? 'side' : 'task', unread: th.unread ?? 0 };
+    let kind = 'task';
+    if (main) kind = 'main';
+    else if (side) kind = 'side';
+    const node = { thread_id: th.id, kind, unread: th.unread ?? 0 };
     if (parent) node.parent_id = parent;
     if (!main) node.title = A(th.label, side ? 'orchestrator' : 'sandbox');
     out.push(node, ...threadNodes(th.children ?? [], th.id));
@@ -98,9 +105,9 @@ export function designThread() {
   const ex = src.thread_example;
   const entries = ex.messages.map((m, i) => {
     const peer = m.badge.startsWith('Peer: ');
-    const source = m.id === 'm1' ? 'operator' : m.id === 'm4' ? 'orchestrator' : 'sandbox';
+    const source = { m1: 'operator', m4: 'orchestrator' }[m.id] ?? 'sandbox';
     const e = {
-      msg_id: m.id, seq: i + 1, badge: peer ? 'peer' : BADGE[m.badge], authority_rank: source === 'operator' ? 2 : source === 'orchestrator' ? 1 : 0,
+      msg_id: m.id, seq: i + 1, badge: peer ? 'peer' : BADGE[m.badge], authority_rank: { operator: 2, orchestrator: 1 }[source] ?? 0,
       provenance_anomaly: false, untrusted_content: source === 'sandbox', time: t(m.time)
     };
     if (peer) e.sender = m.badge.slice('Peer: '.length);
@@ -224,7 +231,7 @@ export function designSurfaces() {
   src.workflow_surfaces.forEach((s, i) => {
     const owner = own(s.provenance);
     const a = owner === 'workflow_default' ? 'builtin' : 'orchestrator';
-    const base = { surface_id: `srf-${s.kind.replace(/_/g, '-')}`, owner_kind: owner, priority: i + 1, kind: s.kind };
+    const base = { surface_id: `srf-${s.kind.replaceAll('_', '-')}`, owner_kind: owner, priority: i + 1, kind: s.kind };
     let body, needsTitle = true;
     switch (s.kind) {
       case 'status_card': body = { title: A(s.title, a), status: s.status, detail: A(s.detail, a) }; needsTitle = false; break;
@@ -262,6 +269,8 @@ export function buildDesign(scenarios) {
   putFile('design/diff.json', { scenario: 'design-follow', origin: ORIGIN, now: Date.parse('2026-11-25T15:30:00-06:00'), extra: { diff: designDiff('@@canary@@') } });
   const map = (rel, frames) => Object.fromEntries(Object.keys(frames).map((k) => [k, rel]));
   const common = { ...map(F.header, hdrFrames), ...map(F.tree, { 'query.workspace.tree': 1 }), ...map(F.targets, { 'query.targets.list': 1 }) };
-  scenarios.push({ id: 'design-triage', world: 'design', origin: ORIGIN, wave: 1, now: 'clock', seq: DESIGN_SEQ, feeds: 'triage: counts, approvals, inbox, tree', frames: { ...common, ...map(F.approvals, appr), ...map(F.inbox, inbox) } });
-  scenarios.push({ id: 'design-follow', world: 'design', origin: ORIGIN, wave: 1, now: 'clock', seq: DESIGN_SEQ, feeds: 'follow work: thread, composer, surfaces, diff', frames: { ...common, ...map(F.thread, thread), ...map(F.surfaces, surf) }, catalogues: { diff: 'design/diff.json' } });
+  scenarios.push(
+    { id: 'design-triage', world: 'design', origin: ORIGIN, wave: 1, now: 'clock', seq: DESIGN_SEQ, feeds: 'triage: counts, approvals, inbox, tree', frames: { ...common, ...map(F.approvals, appr), ...map(F.inbox, inbox) } },
+    { id: 'design-follow', world: 'design', origin: ORIGIN, wave: 1, now: 'clock', seq: DESIGN_SEQ, feeds: 'follow work: thread, composer, surfaces, diff', frames: { ...common, ...map(F.thread, thread), ...map(F.surfaces, surf) }, catalogues: { diff: 'design/diff.json' } }
+  );
 }

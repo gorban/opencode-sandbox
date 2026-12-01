@@ -461,8 +461,8 @@
         "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
         "expected_repo_id": "oc-sandbox",
         "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
-        "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+        "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+        "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
         "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
         "review_pin_v2_sha256": "0000000000000000cf8bce37fe2d3a80cbc942a07f025258d04a0b37ed2ce14d",
         "evidence": [

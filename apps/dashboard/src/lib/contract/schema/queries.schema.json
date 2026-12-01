@@ -317,7 +317,7 @@
         "malformed_metadata"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_calibration_replay_grant": {
       "$comment": "1.3 (prd_n T12): the exact outbound rubric and choices are Authored.",
@@ -664,7 +664,7 @@
         "workflow_resume"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_channel": {
       "type": "string",
@@ -674,7 +674,7 @@
         "agent"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_config_propose_revision": {
       "$comment": "1.3 (prd_n3 section 4). Before and after diagrams are drawn from workflow.definition, not carried here.",
@@ -1449,7 +1449,7 @@
         "resume_workflows"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_paid_fallback_grant": {
       "$comment": "1.3 (prd_m1): the credential's id, never the secret. security_delta: the design card prints new paid route and spend up to $15.00 (merge-map approval_inbox row: new_paid_route, spend_cap).",
@@ -2913,7 +2913,7 @@
         "workflow"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). Design badge set plus the [Workflow: <workflow_id>] badge (DP-39)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Design badge set plus the [Workflow: <workflow_id>] badge (DP-39)."
     },
     "change_op": {
       "type": "string",
@@ -3079,7 +3079,7 @@
         "workflow"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "credential_mode": {
       "type": "string",
@@ -3088,7 +3088,7 @@
         "proxied"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). prd_l1 raw-container-mount."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). prd_l1 raw-container-mount."
     },
     "data_approval_get": {
       "$ref": "#/$defs/approval_view"
@@ -3662,7 +3662,7 @@
         "excerpt"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "edge": {
       "type": "object",
@@ -3687,7 +3687,7 @@
         "closed"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "effect": {
       "type": "object",
@@ -3744,7 +3744,7 @@
         "run_failed"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "gate_kind": {
       "type": "string",
@@ -3779,7 +3779,7 @@
         "mcp"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). Design fixture grants 'llm:claude-max', 'fs:worktree'."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Design fixture grants 'llm:claude-max', 'fs:worktree'."
     },
     "grant_state": {
       "type": "string",
@@ -3789,7 +3789,7 @@
         "expired"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "health": {
       "$comment": "Per-code typed parameters (38 minutes, exit code 137 in the fixtures).",
@@ -4532,7 +4532,7 @@
       ]
     },
     "inbox_get_decision": {
-      "$comment": "A decision gate binds the common three (displayed_item_revision, displayed_content_digest, expected_lane_seq), has no pins and no evidence_artifact (1.3). It carries no pin_state. Host gate: source_kind and lane_paused are consts (lines 510-512). Projected but in no digest input (covered by the item_revision bump, 2.4): kind, status, lane_paused, source_kind, workflow_run_id, target_addr, target_incarnation_id, owner_role, expected_lane_seq, gate_kind, snooze_until.",
+      "$comment": "A decision gate binds the common three (displayed_item_revision, displayed_content_digest, expected_lane_seq), has no pins and no evidence_artifact (1.3). It carries no pin_state. Host gate: source_kind and lane_paused are consts (lines 510-512). content_digest covers the presentation and action fields and, by the maintainer's ruling on PR #218 (P2-1), workflow_run_id, target_addr and target_incarnation_id. Projected but in no digest input (covered by the item_revision bump, 2.4): kind, status, lane_paused, source_kind, owner_role, expected_lane_seq, gate_kind, snooze_until.",
       "type": "object",
       "properties": {
         "item_id": {
@@ -4637,7 +4637,10 @@
           "/actions/*/kind",
           "/actions/*/minutes",
           "/actions/*/ordinal",
-          "/actions/*/label"
+          "/actions/*/label",
+          "/workflow_run_id",
+          "/target_addr",
+          "/target_incarnation_id"
         ]
       },
       "x-oc-must-display": [
@@ -5051,7 +5054,7 @@
         "waiting"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). Fixture workflow_surfaces lane_health_matrix."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Fixture workflow_surfaces lane_health_matrix."
     },
     "lease_state": {
       "type": "string",
@@ -5076,7 +5079,7 @@
         "max_blind_checks"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). One per cap the lease body names."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). One per cap the lease body names."
     },
     "limits": {
       "type": "object",
@@ -5119,7 +5122,7 @@
         "approval"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "mailbox_row": {
       "type": "object",
@@ -5166,7 +5169,7 @@
         "cancelled"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "media_type": {
       "type": "string",
@@ -5216,7 +5219,7 @@
         "offline"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "orch_summary_code": {
       "type": "string",
@@ -5225,7 +5228,7 @@
         "idle"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). merge-map: summary becomes code coordinating {7, 3}."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). merge-map: summary becomes code coordinating {7, 3}."
     },
     "orchestrator_summary": {
       "type": "object",
@@ -5272,7 +5275,7 @@
         "skipped"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "params_approval_get": {
       "type": "object",
@@ -7022,7 +7025,7 @@
         "warning"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). Design fixture levels."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Design fixture levels."
     },
     "ribbon_pill": {
       "$comment": "4.1 and merge-map: a oneOf tagged by code with typed parameters.",
@@ -7183,7 +7186,7 @@
         "revoked"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4). prd_n1 workflow_runs.status; 'cancelled' per the reject path in 1.3; 'revoked' per prd_n1 lines 371, 543 and 565 and fixtures.md pl-gate-superseded (run revoked). needs_reconcile is a pause reason (prd_n1 line 241), not a status."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). prd_n1 workflow_runs.status; 'cancelled' per the reject path in 1.3; 'revoked' per prd_n1 lines 371, 543 and 565 and fixtures.md pl-gate-superseded (run revoked). needs_reconcile is a pause reason (prd_n1 line 241), not a status."
     },
     "run_summary": {
       "type": "object",
@@ -7236,7 +7239,7 @@
         "step"
       ],
       "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "sandbox_status": {
       "type": "string",
@@ -7662,7 +7665,7 @@
         "browser"
       ],
       "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (IMPLEMENTATION_NOTES.md, host question 4)."
+      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "target_row": {
       "type": "object",

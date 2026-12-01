@@ -83,7 +83,7 @@ const BYTE_ORDER_MARK = 0xfeff;
 
 const NON_FINITE = ['NaN', 'Infinity', '-Infinity'];
 /** The longest valid RFC 8259 number at a position (a sticky match). Group 1 is the fraction, 2 the exponent. */
-const NUMBER_PREFIX = /-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/y;
+const NUMBER_PREFIX = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
 const HEX4 = /^[0-9a-fA-F]{4}$/;
 
 const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
@@ -98,6 +98,26 @@ const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The character code at `index`, or NaN past the end (what `charCodeAt` gives), for comparison with an
+ * ASCII value or a BMP constant. For a high surrogate that is followed by its low surrogate this is
+ * the whole code point, not the unit; no comparison below can tell the difference, because none uses
+ * a surrogate value and the scanners step one unit at a time.
+ */
+function unitAt(text: string, index: number): number {
+  return text.codePointAt(index) ?? Number.NaN;
+}
+
+const UNICODE_ESCAPE = String.raw`\u`;
+
+function isHighSurrogate(unit: number): boolean {
+  return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+/**
  * Step 3. Count `{` and `[` (+1) and `}` and `]` (-1, never below 0) outside strings. A string starts
  * at `"` and ends at the next `"` that is not skipped by a backslash. The count is a pre-scan, so it
  * does not care whether the text is valid JSON: a document over the limit is `parse.depth` even if it
@@ -107,7 +127,7 @@ function exceedsDepth(text: string): boolean {
   let depth = 0;
   let inString = false;
   for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
+    const unit = unitAt(text, index);
     if (inString) {
       if (unit === BACKSLASH) {
         index += 1;
@@ -145,7 +165,7 @@ function scan(text: string): void {
 
   function skipWhitespace(): void {
     for (;;) {
-      const unit = text.charCodeAt(index);
+      const unit = unitAt(text, index);
       if (unit === 0x20 || unit === 0x09 || unit === 0x0a || unit === 0x0d) {
         index += 1;
       } else {
@@ -157,6 +177,42 @@ function scan(text: string): void {
   function hex4(at: number): number {
     const digits = text.slice(at, at + 4);
     return HEX4.test(digits) ? Number.parseInt(digits, 16) : -1;
+  }
+
+  /**
+   * Reads a `\\u` escape at `index` and returns its text, or null for a lone surrogate or an escaped
+   * U+0000 (`parse.string`, reported when the string ends). A malformed escape is a syntax error. A high
+   * surrogate is paired only with a `\\u` escape of a low surrogate right after it, which is consumed
+   * here; anything else leaves it lone and the next escape is read as usual.
+   */
+  function scanUnicodeEscape(): string | null {
+    const first = hex4(index + 2);
+    if (first < 0) {
+      return fault('parse.syntax');
+    }
+    index += 6;
+    const second = isHighSurrogate(first) && text.startsWith(UNICODE_ESCAPE, index) ? hex4(index + 2) : -1;
+    if (isLowSurrogate(second)) {
+      index += 6;
+      return String.fromCodePoint(first, second);
+    }
+    if (first === 0 || isHighSurrogate(first) || isLowSurrogate(first)) {
+      return null;
+    }
+    return String.fromCodePoint(first);
+  }
+
+  /** Reads the escape that starts at the backslash at `index`; null as for `scanUnicodeEscape`. */
+  function scanEscape(): string | null {
+    const letter = text.charAt(index + 1);
+    if (letter === 'u') {
+      return scanUnicodeEscape();
+    }
+    if (!Object.hasOwn(SIMPLE_ESCAPES, letter)) {
+      return fault('parse.syntax');
+    }
+    index += 2;
+    return SIMPLE_ESCAPES[letter] as string;
   }
 
   /**
@@ -174,14 +230,11 @@ function scan(text: string): void {
       if (index >= text.length) {
         return fault('parse.syntax');
       }
-      const unit = text.charCodeAt(index);
+      const unit = unitAt(text, index);
       if (unit === QUOTE) {
         decoded += text.slice(run, index);
         index += 1;
-        if (badEscape) {
-          fault('parse.string');
-        }
-        return decoded;
+        return badEscape ? fault('parse.string') : decoded;
       }
       if (unit < 0x20) {
         return fault('parse.syntax');
@@ -191,30 +244,9 @@ function scan(text: string): void {
         continue;
       }
       decoded += text.slice(run, index);
-      const letter = text.charAt(index + 1);
-      if (letter === 'u') {
-        const first = hex4(index + 2);
-        if (first < 0) {
-          return fault('parse.syntax');
-        }
-        index += 6;
-        // A high surrogate is paired only with a `\u` escape of a low surrogate right after it, which
-        // is read and consumed here; anything else leaves it lone and the next escape is read as usual.
-        const second = first >= 0xd800 && first <= 0xdbff && text.startsWith('\\u', index) ? hex4(index + 2) : -1;
-        if (second >= 0xdc00 && second <= 0xdfff) {
-          decoded += String.fromCharCode(first, second);
-          index += 6;
-        } else if (first === 0 || (first >= 0xd800 && first <= 0xdfff)) {
-          badEscape = true;
-        } else {
-          decoded += String.fromCharCode(first);
-        }
-      } else if (Object.hasOwn(SIMPLE_ESCAPES, letter)) {
-        decoded += SIMPLE_ESCAPES[letter];
-        index += 2;
-      } else {
-        return fault('parse.syntax');
-      }
+      const piece = scanEscape();
+      badEscape ||= piece === null;
+      decoded += piece ?? '';
       run = index;
     }
   }
@@ -245,13 +277,13 @@ function scan(text: string): void {
   function scanObject(): void {
     index += 1;
     skipWhitespace();
-    if (text.charCodeAt(index) === CLOSE_BRACE) {
+    if (unitAt(text, index) === CLOSE_BRACE) {
       index += 1;
       return;
     }
     const keys = new Set<string>();
     for (;;) {
-      if (text.charCodeAt(index) !== QUOTE) {
+      if (unitAt(text, index) !== QUOTE) {
         fault('parse.syntax');
       }
       const key = scanString();
@@ -266,7 +298,7 @@ function scan(text: string): void {
       index += 1;
       scanValue();
       skipWhitespace();
-      const unit = text.charCodeAt(index);
+      const unit = unitAt(text, index);
       index += 1;
       if (unit === CLOSE_BRACE) {
         return;
@@ -281,14 +313,14 @@ function scan(text: string): void {
   function scanArray(): void {
     index += 1;
     skipWhitespace();
-    if (text.charCodeAt(index) === CLOSE_BRACKET) {
+    if (unitAt(text, index) === CLOSE_BRACKET) {
       index += 1;
       return;
     }
     for (;;) {
       scanValue();
       skipWhitespace();
-      const unit = text.charCodeAt(index);
+      const unit = unitAt(text, index);
       index += 1;
       if (unit === CLOSE_BRACKET) {
         return;
@@ -334,7 +366,7 @@ function scan(text: string): void {
   }
 
   skipWhitespace();
-  if (text.charCodeAt(index) !== OPEN_BRACE) {
+  if (unitAt(text, index) !== OPEN_BRACE) {
     fault('parse.syntax');
   }
   scanValue();
@@ -363,7 +395,7 @@ export function parseFrame(bytes: Uint8Array, maxBytes: number): ParseResult {
   } catch {
     return failure('parse.encoding');
   }
-  if (text.charCodeAt(0) === BYTE_ORDER_MARK) {
+  if (unitAt(text, 0) === BYTE_ORDER_MARK) {
     return failure('parse.encoding');
   }
   if (exceedsDepth(text)) {

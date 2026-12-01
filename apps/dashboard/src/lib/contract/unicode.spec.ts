@@ -453,7 +453,7 @@ describe('code-point and UTF-8 byte lengths (2.2, 1.1)', () => {
     expect(codePointLength('abc')).toBe(3);
     expect(codePointLength('\u00e9'.repeat(129))).toBe(129);
     expect(codePointLength('\u{1f332}'.repeat(121))).toBe(121);
-    expect('\u{1f332}'.repeat(121).length).toBe(242);
+    expect('\u{1f332}'.repeat(121)).toHaveLength(242);
     expect(codePointLength('a\u0301'.repeat(60))).toBe(120);
     expect(codePointLength('\ud800')).toBe(1);
     expect(codePointLength('\ud83d\u{1f600}')).toBe(2);

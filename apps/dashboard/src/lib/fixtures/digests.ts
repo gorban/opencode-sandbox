@@ -11,36 +11,39 @@ function hex4(unit: number): string {
   return unit.toString(16).padStart(4, '0');
 }
 
+/** The two-character escapes of Python's JSON encoder, by code point. */
+const SHORT_ESCAPES = new Map<number, string>([
+  [0x22, String.raw`\"`],
+  [0x5c, String.raw`\\`],
+  [0x0a, String.raw`\n`],
+  [0x0d, String.raw`\r`],
+  [0x09, String.raw`\t`],
+  [0x08, String.raw`\b`],
+  [0x0c, String.raw`\f`]
+]);
+
+/** `\uXXXX` for a BMP code point, a surrogate pair of two escapes for an astral one (Python's `ensure_ascii`). */
+function escapeCodePoint(codePoint: number): string {
+  if (codePoint <= 0xffff) {
+    return String.raw`\u` + hex4(codePoint);
+  }
+  const offset = codePoint - 0x10000;
+  return String.raw`\u` + hex4(0xd800 + (offset >> 10)) + String.raw`\u` + hex4(0xdc00 + (offset & 0x3ff));
+}
+
 function dumpString(text: string, ensureAscii: boolean): string {
   let out = '"';
-  for (let i = 0; i < text.length; i += 1) {
-    const unit = text.charCodeAt(i);
-    if (unit === 0x22) {
-      out += '\\"';
-    } else if (unit === 0x5c) {
-      out += '\\\\';
-    } else if (unit === 0x0a) {
-      out += '\\n';
-    } else if (unit === 0x0d) {
-      out += '\\r';
-    } else if (unit === 0x09) {
-      out += '\\t';
-    } else if (unit === 0x08) {
-      out += '\\b';
-    } else if (unit === 0x0c) {
-      out += '\\f';
-    } else if (unit < 0x20 || (ensureAscii && unit > 0x7e)) {
-      out += `\\u${hex4(unit)}`;
-    } else if (!ensureAscii && unit >= 0xd800 && unit <= 0xdfff) {
-      const next = text.charCodeAt(i + 1);
-      const paired = unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
-      if (!paired) {
-        throw new Error('lone surrogate cannot be written as UTF-8');
-      }
-      out += text[i]! + text[i + 1]!;
-      i += 1;
+  for (const char of text) {
+    const codePoint = char.codePointAt(0)!;
+    const short = SHORT_ESCAPES.get(codePoint);
+    if (short !== undefined) {
+      out += short;
+    } else if (codePoint < 0x20 || (ensureAscii && codePoint > 0x7e)) {
+      out += escapeCodePoint(codePoint);
+    } else if (!ensureAscii && codePoint >= 0xd800 && codePoint <= 0xdfff) {
+      throw new Error('lone surrogate cannot be written as UTF-8'); // iterating by code point yields only unpaired surrogates here
     } else {
-      out += text[i]!;
+      out += char;
     }
   }
   return `${out}"`;
@@ -72,7 +75,7 @@ export function pyDumps(value: Json, options: DumpOptions): string {
   }
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) {
-      throw new Error('only safe integers are allowed');
+      throw new TypeError('only safe integers are allowed');
     }
     return String(value);
   }
