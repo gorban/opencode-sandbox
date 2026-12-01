@@ -138,8 +138,6 @@ def _seal(epoch: ConfigObservation, evidence: ConfigEvidence) -> ConfigSeal:
 
 def _discovery_config(sample: ConfigSample, seal: ConfigSeal, protected_config: ProtectedConfig) -> DiscoveryConfig:
     config, sets = _parse_managed_provider_config_bytes(sample.raw.data, sandbox=protected_config.sandbox)
-    if sets.selected is not None:
-        raise LaunchRefusedError("named_profile_set_unavailable", _REFUSAL_MESSAGES["named_profile_set_unavailable"])
     provider = config.launch.default_provider
     configured_default = DiscoveryTarget(*provider, config.launch.default_model) if provider else None
     return DiscoveryConfig(
@@ -147,6 +145,7 @@ def _discovery_config(sample: ConfigSample, seal: ConfigSeal, protected_config: 
         tuple(DiscoveryInstance(item.kind, item.label, item.enabled, item.auth_mode) for item in config.instances),
         tuple(DiscoveryTarget(kind, label) for kind, label in config.provider_defaults.items()),
         configured_default,
+        selected_set=sets.selected.name if sets.selected is not None else None,
     )
 
 
@@ -323,17 +322,16 @@ class OrdinaryDiscoveryReader:
         _check_deadline(request.deadline)
         sample = self._config.read()
         seal = _seal(epoch, sample.evidence)
-        try:
-            config = _discovery_config(sample, seal, self._config)
-        except LaunchRefusedError as error:
-            return _known_refusal(error)
+        config = _discovery_config(sample, seal, self._config)
         _check_deadline(request.deadline)
         snapshot = self._policy.snapshot(expected_binding=binding)
         head = snapshot.head.control
         context = DiscoveryContext(seal, store, head, observation_id, request.placement)
         policy = DiscoveryPolicy(store, head, DiscoveryPolicyState.TERMINAL, snapshot.rules)
         _check_deadline(request.deadline)
-        selection = self._read_selection(session, request.selection_kind)
+        # The catalog refuses selected sets before narrowing. Keep that outcome
+        # provisional until the same final readbacks as an ordinary catalog.
+        selection = self._read_selection(session, request.selection_kind) if config.selected_set is None else None
         result = self._project(session, request, config, context, policy, selection)
         _check_deadline(request.deadline)
         _require_discovery(self._policy.snapshot(expected_binding=binding) == snapshot)

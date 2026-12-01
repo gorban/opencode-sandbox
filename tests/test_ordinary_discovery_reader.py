@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from typing import cast
 import unittest
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from oc_providers.config import (
 )
 from oc_providers.contracts import PersistedSelection, ProviderIntegrityError, SelectionState
 from oc_providers.ordinary_discovery_reader import (
-    CanonicalScopeBinding, OrdinaryDiscoveryReader, ProfileReadback,
+    CanonicalScopeBinding, DiscoveryReadAuthority, OrdinaryDiscoveryReader, ProfileReadback,
 )
 from oc_providers.standing_approval import _LOCK
 from oc_providers.standing_policy import Proposal, StandingPolicyStore, _control
@@ -74,6 +75,8 @@ default_model = "model-common"
 [profile_sets.daily.members]
 "openai/personal" = ["model-common"]
 """
+
+SELECTED_SET = b'\n[launch]\nprofile_set = "daily"\n' + DORMANT
 
 
 class LocalReadback:
@@ -368,7 +371,7 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
         self.assert_no_scope_calls()
 
     def test_dormant_named_rule_never_becomes_an_applicable_ordinary_rule(self):
-        self.configure(CONFIG + b'\n[launch]\nprofile_set = "daily"\n' + DORMANT)
+        self.configure(CONFIG + SELECTED_SET)
         _, sets = _parse_standing_policy_config(self.config.read().raw.data, sandbox=self.sandbox)
         self.approve(replace(
             self.make_rule(PERSONAL), set_name=sets.selected.name, declaration_digest=sets.selected.declaration_digest,
@@ -536,21 +539,113 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
         self.assert_refusal(provider_filter=PERSONAL_FILTER)
         self.assertEqual(self.local.values("verify"), [])
 
-    def test_invalid_sibling_selected_set_and_missing_config_never_observe_profiles(self):
-        invalid_sibling = b'\n[providers.openai.broken]\nenabled = "yes"\nauth_mode = "subscription"\n'
-        selected_set = b'\n[launch]\nprofile_set = "daily"\n' + DORMANT
-        self.configure(CONFIG + invalid_sibling)
-        self.assert_refusal(provider_filter=PERSONAL_FILTER)
+    def assert_no_provider_reads(self):
+        for name in ("selection", "profile", "mapping"):
+            self.assertEqual(self.local.values(name), [])
+        self.assert_no_scope_calls()
 
-        self.configure(CONFIG + selected_set)
-        self.assert_refusal("named_profile_set_unavailable", provider_filter=PERSONAL_FILTER)
+    def test_invalid_sibling_and_missing_config_refuse_before_provider_reads(self):
+        invalid_sibling = b'\n[providers.openai.broken]\nenabled = "yes"\nauth_mode = "subscription"\n'
+        for selected in (b"", SELECTED_SET):
+            with self.subTest(selected=bool(selected)):
+                self.configure(CONFIG + selected + invalid_sibling)
+                self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.config_file.unlink()
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assert_no_provider_reads()
+
+    def test_selected_set_refusal_verifies_policy_config_and_session_without_provider_reads(self):
+        self.configure(CONFIG + SELECTED_SET)
+        events = []
+        self.continuity.hook = events.append
+        with patch.object(self.config, "recheck", wraps=self.config.recheck) as recheck:
+            self.assert_refusal("named_profile_set_unavailable", provider_filter=PERSONAL.kind)
+        self.assertEqual(events.count("before_entry"), 2)
+        self.assertEqual(recheck.call_count, 2)
+        self.assertEqual(self.local.calls, [
+            ("open", PLACEMENT), ("epoch", None), ("epoch", None), ("verify", None), ("exit", None),
+        ])
         with self.assertRaises(ProviderConfigError) as caught:
             load_managed_provider_config_with_digest(config_dir=self.config_dir, sandbox_dir=self.sandbox)
         self.assertEqual(caught.exception.code, "named_profile_set_unavailable")
-        self.config_file.unlink()
-        self.assert_refusal(provider_filter=PERSONAL_FILTER)
-        self.assertEqual(self.local.values("profile"), [])
-        self.assert_no_scope_calls()
+
+    def test_selected_set_refusal_rejects_wrong_policy_store(self):
+        self.configure(CONFIG + SELECTED_SET)
+        _other_dir, other, _standing, wrong_store = self.provision("other")
+        events = []
+        other.hook = events.append
+        self.reader = OrdinaryDiscoveryReader(config=self.config, policy=wrong_store, authority=self.local)
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assertEqual(events, [])
+        self.assert_no_provider_reads()
+
+    def test_selected_set_refusal_rejects_pending_policy_reset(self):
+        self.configure(CONFIG + SELECTED_SET)
+        self.store.begin_reset(self.continuity.binding, self.continuity.owner)
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assert_no_provider_reads()
+
+    def test_selected_set_refusal_rejects_same_byte_replacement(self):
+        original = CONFIG + SELECTED_SET
+        self.configure(original)
+        swaps = []
+
+        def swap_after_initial_config(name):
+            if name == "before_entry" and not swaps:
+                replacement = self.config_file.with_suffix(".next")
+                replacement.write_bytes(original)
+                replacement.replace(self.config_file)
+                swaps.append(name)
+
+        self.continuity.hook = swap_after_initial_config
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assertEqual(swaps, ["before_entry"])
+        self.assertEqual(self.config_file.read_bytes(), original)
+        self.assertEqual(self.local.values("verify"), [])
+        self.assert_no_provider_reads()
+
+    def test_selected_set_refusal_rejects_changed_config_epoch(self):
+        self.configure(CONFIG + SELECTED_SET)
+
+        def change_epoch(name, _value):
+            if name == "epoch" and len(self.local.values("epoch")) == 2:
+                self.local.expected_epoch = replace(self.local.expected_epoch, epoch=self.local.expected_epoch.epoch + 1)
+
+        self.local.hook = change_epoch
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assertEqual(len(self.local.values("epoch")), 2)
+        self.assertEqual(self.local.values("verify"), [])
+        self.assert_no_provider_reads()
+
+    def test_selected_set_refusal_rejects_config_restored_after_readbacks(self):
+        original = CONFIG + SELECTED_SET
+        self.configure(original)
+
+        def restore_after_readbacks(name, _value):
+            if name == "verify":
+                self.config_file.write_bytes(original + b"\n# temporary change\n")
+                self.config_file.write_bytes(original)
+                self.local.config_transitions += 2
+
+        self.local.hook = restore_after_readbacks
+        self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assertEqual(self.local.config_transitions, 2)
+        self.assertEqual(self.config_file.read_bytes(), original)
+        self.assert_no_provider_reads()
+
+    def test_invalid_construction_or_missing_authority_refuses(self):
+        bad_config = cast(ProtectedConfig, object())
+        bad_policy = cast(StandingPolicyStore, object())
+        with self.assertRaises(ProviderIntegrityError):
+            OrdinaryDiscoveryReader(config=bad_config, policy=self.store, authority=self.local)
+        with self.assertRaises(ProviderIntegrityError):
+            OrdinaryDiscoveryReader(config=self.config, policy=bad_policy, authority=self.local)
+        missing_authority = cast(DiscoveryReadAuthority, None)
+        self.reader = OrdinaryDiscoveryReader(config=self.config, policy=self.store, authority=missing_authority)
+        refusal = self.assert_refusal(provider_filter=PERSONAL.kind)
+        self.assertIsNone(refusal.__context__)
+        self.assertIsNone(refusal.__cause__)
+        self.assertEqual(self.local.calls, [])
 
     def test_invalid_request_never_opens_authority(self):
         for options in (
