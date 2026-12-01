@@ -1,0 +1,57 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dbmqpszooqnwmox3jqwrorkyfay",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 171,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "source_kind": "host_workflow_engine",
+        "gate_kind": "code_review",
+        "title": {
+          "text": "PRD human review: Ship Wave 1 gate",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "The ship lane finished and verification passed. Review the commit and the staged artifact, then mark the lane reviewed, ask for changes or reject it.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "pin_state": "closed",
+        "status": "auto_resolved",
+        "pin_anomaly": false,
+        "pin_verified": false,
+        "review_ready": false,
+        "actions": []
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/status",
+    "stage": "schema",
+    "keyword": "enum"
+  },
+  "defect": "auto_resolved is projected as resolved (DP-38)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/status",
+      "value": "resolved"
+    }
+  ]
+}

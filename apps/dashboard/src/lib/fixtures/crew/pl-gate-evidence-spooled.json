@@ -1,0 +1,1185 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "pl-gate-evidence-spooled",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:58:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "approval_inbox_pending": 0,
+        "human_inbox_open": 1,
+        "health_ribbon": [],
+        "quota": [],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "offline",
+          "summary_code": "idle",
+          "summary_params": [],
+          "last_activity": 1795642200000
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "projects": [
+          {
+            "id": "pl-proj-1",
+            "label": {
+              "text": "crew-demo",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "pl-sb-impl",
+                "addr": "crew-impl",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-impl-01",
+                "status": "running",
+                "attention": 1,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-impl",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "idle"
+                },
+                "last_meaningful_change": 1795643592000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-impl",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-impl",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "pl-sb-rev",
+                "addr": "crew-review",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-rev-01",
+                "status": "running",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-rev",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "idle"
+                },
+                "last_meaningful_change": 1795642420000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-review",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-rev",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "query.targets.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "targets": [
+          {
+            "id": "tgt-crew-impl",
+            "kind": "local",
+            "addr": "crew-impl"
+          },
+          {
+            "id": "tgt-crew-review",
+            "kind": "local",
+            "addr": "crew-review"
+          }
+        ]
+      }
+    },
+    "query.thread.events:crew-impl:pl-th-impl": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "sandbox_addr": "crew-impl",
+        "thread_id": "pl-th-impl",
+        "incarnation_id": "inc-pl-impl-01",
+        "entries": [
+          {
+            "msg_id": "pl-m-01",
+            "seq": 1,
+            "msg_kind": "prompt",
+            "badge": "workflow",
+            "authority_rank": 0,
+            "provenance_anomaly": false,
+            "untrusted_content": false,
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "time": 1795642420000,
+            "body": {
+              "text": "Lane ship started for Ship Wave 1 gate.",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "msg_id": "pl-m-02",
+            "seq": 2,
+            "msg_kind": "status_report",
+            "badge": "agent",
+            "authority_rank": 0,
+            "provenance_anomaly": false,
+            "untrusted_content": true,
+            "time": 1795642725000,
+            "body": {
+              "text": "Gate card and tests are in place; running the probe next.",
+              "source": "sandbox",
+              "truncated": false
+            }
+          }
+        ]
+      }
+    },
+    "query.approvals.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "approvals": [
+          {
+            "request_id": "apr-pl-01",
+            "revision": 1,
+            "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+            "kind": "workflow_run_lease",
+            "status": "approved",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-pl-dashboard",
+              "channel": "operator"
+            },
+            "intent": {
+              "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
+              "source": "operator",
+              "truncated": false
+            },
+            "operation": "start_workflow",
+            "alias": "run-pl-01",
+            "pin": {
+              "target": "run-pl-01",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {},
+            "capability": "workflow_run",
+            "reference": "ref-apr-pl-01",
+            "expires_at_ms": 1795644000000,
+            "expires_at": 1,
+            "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+            "operator_session": "op-session-pl-01",
+            "requester_role": "operator"
+          }
+        ]
+      }
+    },
+    "query.approval.get:apr-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "request_id": "apr-pl-01",
+        "revision": 1,
+        "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+        "kind": "workflow_run_lease",
+        "status": "approved",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "start_workflow",
+        "alias": "run-pl-01",
+        "pin": {
+          "target": "run-pl-01",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_run",
+        "reference": "ref-apr-pl-01",
+        "expires_at_ms": 1795644000000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "requested_by": "operator",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": {
+              "text": "Ship Wave 1 gate",
+              "source": "operator",
+              "truncated": false
+            },
+            "task_brief_md": {
+              "text": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n",
+              "source": "operator",
+              "truncated": false
+            }
+          },
+          "run_id": "run-pl-01",
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "route_kind": "synthetic",
+          "owner_role": "operator",
+          "autonomy": "nudge_bounded",
+          "target_scope": [],
+          "allowed_orchestrator_signals": [],
+          "reachable_effects": [
+            "acquire_lane_lease",
+            "post_human_gate",
+            "run_safe_verify",
+            "spawn_lane",
+            "terminal_complete",
+            "terminal_fail",
+            "terminal_reject"
+          ],
+          "lane_caps": {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4
+          },
+          "max_nudges": 0,
+          "max_decisions": 0,
+          "max_blind_checks": 0,
+          "lease_expires_at_ms": 1795649400000,
+          "semantics_version": "wave1-statechart-v1",
+          "is_resume_batch": false,
+          "resume_from_run_id": null
+        }
+      }
+    },
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "items": [
+          {
+            "item_id": "hi-pl-01",
+            "item_revision": 1,
+            "title": {
+              "text": "PRD human review: Ship Wave 1 gate",
+              "source": "builtin",
+              "truncated": false
+            },
+            "gate_kind": "code_review",
+            "pin_state": "normal",
+            "kind": "prd_human_review",
+            "severity": "normal",
+            "status": "pending",
+            "source_kind": "host_workflow_engine",
+            "lane_paused": true,
+            "workflow_run_id": "run-pl-01",
+            "pin_anomaly": false,
+            "pin_verified": true,
+            "review_ready": true
+          }
+        ]
+      }
+    },
+    "query.inbox.get:hi-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "source_kind": "host_workflow_engine",
+        "gate_kind": "code_review",
+        "title": {
+          "text": "PRD human review: Ship Wave 1 gate",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "The ship lane finished and verification passed. Review the commit and the staged artifact, then mark the lane reviewed, ask for changes or reject it.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "kind": "prd_human_review",
+        "severity": "normal",
+        "status": "pending",
+        "lane_paused": true,
+        "workflow_run_id": "run-pl-01",
+        "target_addr": "crew-impl",
+        "target_incarnation_id": "inc-pl-impl-01",
+        "owner_role": "operator",
+        "expected_lane_seq": 3,
+        "lane_key": "ship",
+        "step_id": "ship.s3",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "expected_repo_id": "oc-sandbox",
+        "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+        "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+        "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+        "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226",
+        "evidence": [
+          {
+            "text": "safe_run exit code 0 for the verification probe.",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "Diff touches 3 files; no change outside the lane worktree.",
+            "source": "sandbox",
+            "truncated": false
+          }
+        ],
+        "actions": [
+          {
+            "kind": "mark_reviewed",
+            "action_id": "approve",
+            "label": null
+          },
+          {
+            "kind": "request_changes",
+            "action_id": "request_changes",
+            "label": null
+          },
+          {
+            "kind": "reject",
+            "action_id": "reject",
+            "label": null
+          }
+        ],
+        "pin_state": "normal",
+        "pin_anomaly": false,
+        "pin_verified": true,
+        "review_ready": true,
+        "anomaly_reason": null,
+        "content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+        "evidence_artifact": {
+          "blob_sha256": "c05a8ce72ce59248bc8b7c3474d249d6de2b3c27802f264479650344c1af1230",
+          "size_bytes": 40960,
+          "media_type": "text_plain",
+          "page_bytes": 16384,
+          "total_pages": 3,
+          "content_too_large": false
+        }
+      }
+    },
+    "query.inbox.artifact:hi-pl-01:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "blob_sha256": "c05a8ce72ce59248bc8b7c3474d249d6de2b3c27802f264479650344c1af1230",
+        "page_number": 1,
+        "total_pages": 3,
+        "page": {
+          "text": "synthetic evidence line 00001: verification probe output ok....\nsynthetic evidence line 00002: verification probe output ok....\nsynthetic evidence line 00003: verification probe output ok....\nsynthetic evidence line 00004: verification probe output ok....\nsynthetic evidence line 00005: verification probe output ok....\nsynthetic evidence line 00006: verification probe output ok....\nsynthetic evidence line 00007: verification probe output ok....\nsynthetic evidence line 00008: verification probe output ok....\nsynthetic evidence line 00009: verification probe output ok....\nsynthetic evidence line 00010: verification probe output ok....\nsynthetic evidence line 00011: verification probe output ok....\nsynthetic evidence line 00012: verification probe output ok....\nsynthetic evidence line 00013: verification probe output ok....\nsynthetic evidence line 00014: verification probe output ok....\nsynthetic evidence line 00015: verification probe output ok....\nsynthetic evidence line 00016: verification probe output ok....\nsynthetic evidence line 00017: verification probe output ok....\nsynthetic evidence line 00018: verification probe output ok....\nsynthetic evidence line 00019: verification probe output ok....\nsynthetic evidence line 00020: verification probe output ok....\nsynthetic evidence line 00021: verification probe output ok....\nsynthetic evidence line 00022: verification probe output ok....\nsynthetic evidence line 00023: verification probe output ok....\nsynthetic evidence line 00024: verification probe output ok....\nsynthetic evidence line 00025: verification probe output ok....\nsynthetic evidence line 00026: verification probe output ok....\nsynthetic evidence line 00027: verification probe output ok....\nsynthetic evidence line 00028: verification probe output ok....\nsynthetic evidence line 00029: verification probe output ok....\nsynthetic evidence line 00030: verification probe output ok....\nsynthetic evidence line 00031: verification probe output ok....\nsynthetic evidence line 00032: verification probe output ok....\nsynthetic evidence line 00033: verification probe output ok....\nsynthetic evidence line 00034: verification probe output ok....\nsynthetic evidence line 00035: verification probe output ok....\nsynthetic evidence line 00036: verification probe output ok....\nsynthetic evidence line 00037: verification probe output ok....\nsynthetic evidence line 00038: verification probe output ok....\nsynthetic evidence line 00039: verification probe output ok....\nsynthetic evidence line 00040: verification probe output ok....\nsynthetic evidence line 00041: verification probe output ok....\nsynthetic evidence line 00042: verification probe output ok....\nsynthetic evidence line 00043: verification probe output ok....\nsynthetic evidence line 00044: verification probe output ok....\nsynthetic evidence line 00045: verification probe output ok....\nsynthetic evidence line 00046: verification probe output ok....\nsynthetic evidence line 00047: verification probe output ok....\nsynthetic evidence line 00048: verification probe output ok....\nsynthetic evidence line 00049: verification probe output ok....\nsynthetic evidence line 00050: verification probe output ok....\nsynthetic evidence line 00051: verification probe output ok....\nsynthetic evidence line 00052: verification probe output ok....\nsynthetic evidence line 00053: verification probe output ok....\nsynthetic evidence line 00054: verification probe output ok....\nsynthetic evidence line 00055: verification probe output ok....\nsynthetic evidence line 00056: verification probe output ok....\nsynthetic evidence line 00057: verification probe output ok....\nsynthetic evidence line 00058: verification probe output ok....\nsynthetic evidence line 00059: verification probe output ok....\nsynthetic evidence line 00060: verification probe output ok....\nsynthetic evidence line 00061: verification probe output ok....\nsynthetic evidence line 00062: verification probe output ok....\nsynthetic evidence line 00063: verification probe output ok....\nsynthetic evidence line 00064: verification probe output ok....\nsynthetic evidence line 00065: verification probe output ok....\nsynthetic evidence line 00066: verification probe output ok....\nsynthetic evidence line 00067: verification probe output ok....\nsynthetic evidence line 00068: verification probe output ok....\nsynthetic evidence line 00069: verification probe output ok....\nsynthetic evidence line 00070: verification probe output ok....\nsynthetic evidence line 00071: verification probe output ok....\nsynthetic evidence line 00072: verification probe output ok....\nsynthetic evidence line 00073: verification probe output ok....\nsynthetic evidence line 00074: verification probe output ok....\nsynthetic evidence line 00075: verification probe output ok....\nsynthetic evidence line 00076: verification probe output ok....\nsynthetic evidence line 00077: verification probe output ok....\nsynthetic evidence line 00078: verification probe output ok....\nsynthetic evidence line 00079: verification probe output ok....\nsynthetic evidence line 00080: verification probe output ok....\nsynthetic evidence line 00081: verification probe output ok....\nsynthetic evidence line 00082: verification probe output ok....\nsynthetic evidence line 00083: verification probe output ok....\nsynthetic evidence line 00084: verification probe output ok....\nsynthetic evidence line 00085: verification probe output ok....\nsynthetic evidence line 00086: verification probe output ok....\nsynthetic evidence line 00087: verification probe output ok....\nsynthetic evidence line 00088: verification probe output ok....\nsynthetic evidence line 00089: verification probe output ok....\nsynthetic evidence line 00090: verification probe output ok....\nsynthetic evidence line 00091: verification probe output ok....\nsynthetic evidence line 00092: verification probe output ok....\nsynthetic evidence line 00093: verification probe output ok....\nsynthetic evidence line 00094: verification probe output ok....\nsynthetic evidence line 00095: verification probe output ok....\nsynthetic evidence line 00096: verification probe output ok....\nsynthetic evidence line 00097: verification probe output ok....\nsynthetic evidence line 00098: verification probe output ok....\nsynthetic evidence line 00099: verification probe output ok....\nsynthetic evidence line 00100: verification probe output ok....\nsynthetic evidence line 00101: verification probe output ok....\nsynthetic evidence line 00102: verification probe output ok....\nsynthetic evidence line 00103: verification probe output ok....\nsynthetic evidence line 00104: verification probe output ok....\nsynthetic evidence line 00105: verification probe output ok....\nsynthetic evidence line 00106: verification probe output ok....\nsynthetic evidence line 00107: verification probe output ok....\nsynthetic evidence line 00108: verification probe output ok....\nsynthetic evidence line 00109: verification probe output ok....\nsynthetic evidence line 00110: verification probe output ok....\nsynthetic evidence line 00111: verification probe output ok....\nsynthetic evidence line 00112: verification probe output ok....\nsynthetic evidence line 00113: verification probe output ok....\nsynthetic evidence line 00114: verification probe output ok....\nsynthetic evidence line 00115: verification probe output ok....\nsynthetic evidence line 00116: verification probe output ok....\nsynthetic evidence line 00117: verification probe output ok....\nsynthetic evidence line 00118: verification probe output ok....\nsynthetic evidence line 00119: verification probe output ok....\nsynthetic evidence line 00120: verification probe output ok....\nsynthetic evidence line 00121: verification probe output ok....\nsynthetic evidence line 00122: verification probe output ok....\nsynthetic evidence line 00123: verification probe output ok....\nsynthetic evidence line 00124: verification probe output ok....\nsynthetic evidence line 00125: verification probe output ok....\nsynthetic evidence line 00126: verification probe output ok....\nsynthetic evidence line 00127: verification probe output ok....\nsynthetic evidence line 00128: verification probe output ok....\nsynthetic evidence line 00129: verification probe output ok....\nsynthetic evidence line 00130: verification probe output ok....\nsynthetic evidence line 00131: verification probe output ok....\nsynthetic evidence line 00132: verification probe output ok....\nsynthetic evidence line 00133: verification probe output ok....\nsynthetic evidence line 00134: verification probe output ok....\nsynthetic evidence line 00135: verification probe output ok....\nsynthetic evidence line 00136: verification probe output ok....\nsynthetic evidence line 00137: verification probe output ok....\nsynthetic evidence line 00138: verification probe output ok....\nsynthetic evidence line 00139: verification probe output ok....\nsynthetic evidence line 00140: verification probe output ok....\nsynthetic evidence line 00141: verification probe output ok....\nsynthetic evidence line 00142: verification probe output ok....\nsynthetic evidence line 00143: verification probe output ok....\nsynthetic evidence line 00144: verification probe output ok....\nsynthetic evidence line 00145: verification probe output ok....\nsynthetic evidence line 00146: verification probe output ok....\nsynthetic evidence line 00147: verification probe output ok....\nsynthetic evidence line 00148: verification probe output ok....\nsynthetic evidence line 00149: verification probe output ok....\nsynthetic evidence line 00150: verification probe output ok....\nsynthetic evidence line 00151: verification probe output ok....\nsynthetic evidence line 00152: verification probe output ok....\nsynthetic evidence line 00153: verification probe output ok....\nsynthetic evidence line 00154: verification probe output ok....\nsynthetic evidence line 00155: verification probe output ok....\nsynthetic evidence line 00156: verification probe output ok....\nsynthetic evidence line 00157: verification probe output ok....\nsynthetic evidence line 00158: verification probe output ok....\nsynthetic evidence line 00159: verification probe output ok....\nsynthetic evidence line 00160: verification probe output ok....\nsynthetic evidence line 00161: verification probe output ok....\nsynthetic evidence line 00162: verification probe output ok....\nsynthetic evidence line 00163: verification probe output ok....\nsynthetic evidence line 00164: verification probe output ok....\nsynthetic evidence line 00165: verification probe output ok....\nsynthetic evidence line 00166: verification probe output ok....\nsynthetic evidence line 00167: verification probe output ok....\nsynthetic evidence line 00168: verification probe output ok....\nsynthetic evidence line 00169: verification probe output ok....\nsynthetic evidence line 00170: verification probe output ok....\nsynthetic evidence line 00171: verification probe output ok....\nsynthetic evidence line 00172: verification probe output ok....\nsynthetic evidence line 00173: verification probe output ok....\nsynthetic evidence line 00174: verification probe output ok....\nsynthetic evidence line 00175: verification probe output ok....\nsynthetic evidence line 00176: verification probe output ok....\nsynthetic evidence line 00177: verification probe output ok....\nsynthetic evidence line 00178: verification probe output ok....\nsynthetic evidence line 00179: verification probe output ok....\nsynthetic evidence line 00180: verification probe output ok....\nsynthetic evidence line 00181: verification probe output ok....\nsynthetic evidence line 00182: verification probe output ok....\nsynthetic evidence line 00183: verification probe output ok....\nsynthetic evidence line 00184: verification probe output ok....\nsynthetic evidence line 00185: verification probe output ok....\nsynthetic evidence line 00186: verification probe output ok....\nsynthetic evidence line 00187: verification probe output ok....\nsynthetic evidence line 00188: verification probe output ok....\nsynthetic evidence line 00189: verification probe output ok....\nsynthetic evidence line 00190: verification probe output ok....\nsynthetic evidence line 00191: verification probe output ok....\nsynthetic evidence line 00192: verification probe output ok....\nsynthetic evidence line 00193: verification probe output ok....\nsynthetic evidence line 00194: verification probe output ok....\nsynthetic evidence line 00195: verification probe output ok....\nsynthetic evidence line 00196: verification probe output ok....\nsynthetic evidence line 00197: verification probe output ok....\nsynthetic evidence line 00198: verification probe output ok....\nsynthetic evidence line 00199: verification probe output ok....\nsynthetic evidence line 00200: verification probe output ok....\nsynthetic evidence line 00201: verification probe output ok....\nsynthetic evidence line 00202: verification probe output ok....\nsynthetic evidence line 00203: verification probe output ok....\nsynthetic evidence line 00204: verification probe output ok....\nsynthetic evidence line 00205: verification probe output ok....\nsynthetic evidence line 00206: verification probe output ok....\nsynthetic evidence line 00207: verification probe output ok....\nsynthetic evidence line 00208: verification probe output ok....\nsynthetic evidence line 00209: verification probe output ok....\nsynthetic evidence line 00210: verification probe output ok....\nsynthetic evidence line 00211: verification probe output ok....\nsynthetic evidence line 00212: verification probe output ok....\nsynthetic evidence line 00213: verification probe output ok....\nsynthetic evidence line 00214: verification probe output ok....\nsynthetic evidence line 00215: verification probe output ok....\nsynthetic evidence line 00216: verification probe output ok....\nsynthetic evidence line 00217: verification probe output ok....\nsynthetic evidence line 00218: verification probe output ok....\nsynthetic evidence line 00219: verification probe output ok....\nsynthetic evidence line 00220: verification probe output ok....\nsynthetic evidence line 00221: verification probe output ok....\nsynthetic evidence line 00222: verification probe output ok....\nsynthetic evidence line 00223: verification probe output ok....\nsynthetic evidence line 00224: verification probe output ok....\nsynthetic evidence line 00225: verification probe output ok....\nsynthetic evidence line 00226: verification probe output ok....\nsynthetic evidence line 00227: verification probe output ok....\nsynthetic evidence line 00228: verification probe output ok....\nsynthetic evidence line 00229: verification probe output ok....\nsynthetic evidence line 00230: verification probe output ok....\nsynthetic evidence line 00231: verification probe output ok....\nsynthetic evidence line 00232: verification probe output ok....\nsynthetic evidence line 00233: verification probe output ok....\nsynthetic evidence line 00234: verification probe output ok....\nsynthetic evidence line 00235: verification probe output ok....\nsynthetic evidence line 00236: verification probe output ok....\nsynthetic evidence line 00237: verification probe output ok....\nsynthetic evidence line 00238: verification probe output ok....\nsynthetic evidence line 00239: verification probe output ok....\nsynthetic evidence line 00240: verification probe output ok....\nsynthetic evidence line 00241: verification probe output ok....\nsynthetic evidence line 00242: verification probe output ok....\nsynthetic evidence line 00243: verification probe output ok....\nsynthetic evidence line 00244: verification probe output ok....\nsynthetic evidence line 00245: verification probe output ok....\nsynthetic evidence line 00246: verification probe output ok....\nsynthetic evidence line 00247: verification probe output ok....\nsynthetic evidence line 00248: verification probe output ok....\nsynthetic evidence line 00249: verification probe output ok....\nsynthetic evidence line 00250: verification probe output ok....\nsynthetic evidence line 00251: verification probe output ok....\nsynthetic evidence line 00252: verification probe output ok....\nsynthetic evidence line 00253: verification probe output ok....\nsynthetic evidence line 00254: verification probe output ok....\nsynthetic evidence line 00255: verification probe output ok....\nsynthetic evidence line 00256: verification probe output ok....\n",
+          "source": "sandbox",
+          "truncated": false
+        }
+      }
+    },
+    "query.inbox.artifact:hi-pl-01:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "blob_sha256": "c05a8ce72ce59248bc8b7c3474d249d6de2b3c27802f264479650344c1af1230",
+        "page_number": 2,
+        "total_pages": 3,
+        "page": {
+          "text": "synthetic evidence line 00257: verification probe output ok....\nsynthetic evidence line 00258: verification probe output ok....\nsynthetic evidence line 00259: verification probe output ok....\nsynthetic evidence line 00260: verification probe output ok....\nsynthetic evidence line 00261: verification probe output ok....\nsynthetic evidence line 00262: verification probe output ok....\nsynthetic evidence line 00263: verification probe output ok....\nsynthetic evidence line 00264: verification probe output ok....\nsynthetic evidence line 00265: verification probe output ok....\nsynthetic evidence line 00266: verification probe output ok....\nsynthetic evidence line 00267: verification probe output ok....\nsynthetic evidence line 00268: verification probe output ok....\nsynthetic evidence line 00269: verification probe output ok....\nsynthetic evidence line 00270: verification probe output ok....\nsynthetic evidence line 00271: verification probe output ok....\nsynthetic evidence line 00272: verification probe output ok....\nsynthetic evidence line 00273: verification probe output ok....\nsynthetic evidence line 00274: verification probe output ok....\nsynthetic evidence line 00275: verification probe output ok....\nsynthetic evidence line 00276: verification probe output ok....\nsynthetic evidence line 00277: verification probe output ok....\nsynthetic evidence line 00278: verification probe output ok....\nsynthetic evidence line 00279: verification probe output ok....\nsynthetic evidence line 00280: verification probe output ok....\nsynthetic evidence line 00281: verification probe output ok....\nsynthetic evidence line 00282: verification probe output ok....\nsynthetic evidence line 00283: verification probe output ok....\nsynthetic evidence line 00284: verification probe output ok....\nsynthetic evidence line 00285: verification probe output ok....\nsynthetic evidence line 00286: verification probe output ok....\nsynthetic evidence line 00287: verification probe output ok....\nsynthetic evidence line 00288: verification probe output ok....\nsynthetic evidence line 00289: verification probe output ok....\nsynthetic evidence line 00290: verification probe output ok....\nsynthetic evidence line 00291: verification probe output ok....\nsynthetic evidence line 00292: verification probe output ok....\nsynthetic evidence line 00293: verification probe output ok....\nsynthetic evidence line 00294: verification probe output ok....\nsynthetic evidence line 00295: verification probe output ok....\nsynthetic evidence line 00296: verification probe output ok....\nsynthetic evidence line 00297: verification probe output ok....\nsynthetic evidence line 00298: verification probe output ok....\nsynthetic evidence line 00299: verification probe output ok....\nsynthetic evidence line 00300: verification probe output ok....\nsynthetic evidence line 00301: verification probe output ok....\nsynthetic evidence line 00302: verification probe output ok....\nsynthetic evidence line 00303: verification probe output ok....\nsynthetic evidence line 00304: verification probe output ok....\nsynthetic evidence line 00305: verification probe output ok....\nsynthetic evidence line 00306: verification probe output ok....\nsynthetic evidence line 00307: verification probe output ok....\nsynthetic evidence line 00308: verification probe output ok....\nsynthetic evidence line 00309: verification probe output ok....\nsynthetic evidence line 00310: verification probe output ok....\nsynthetic evidence line 00311: verification probe output ok....\nsynthetic evidence line 00312: verification probe output ok....\nsynthetic evidence line 00313: verification probe output ok....\nsynthetic evidence line 00314: verification probe output ok....\nsynthetic evidence line 00315: verification probe output ok....\nsynthetic evidence line 00316: verification probe output ok....\nsynthetic evidence line 00317: verification probe output ok....\nsynthetic evidence line 00318: verification probe output ok....\nsynthetic evidence line 00319: verification probe output ok....\nsynthetic evidence line 00320: verification probe output ok....\nsynthetic evidence line 00321: verification probe output ok....\nsynthetic evidence line 00322: verification probe output ok....\nsynthetic evidence line 00323: verification probe output ok....\nsynthetic evidence line 00324: verification probe output ok....\nsynthetic evidence line 00325: verification probe output ok....\nsynthetic evidence line 00326: verification probe output ok....\nsynthetic evidence line 00327: verification probe output ok....\nsynthetic evidence line 00328: verification probe output ok....\nsynthetic evidence line 00329: verification probe output ok....\nsynthetic evidence line 00330: verification probe output ok....\nsynthetic evidence line 00331: verification probe output ok....\nsynthetic evidence line 00332: verification probe output ok....\nsynthetic evidence line 00333: verification probe output ok....\nsynthetic evidence line 00334: verification probe output ok....\nsynthetic evidence line 00335: verification probe output ok....\nsynthetic evidence line 00336: verification probe output ok....\nsynthetic evidence line 00337: verification probe output ok....\nsynthetic evidence line 00338: verification probe output ok....\nsynthetic evidence line 00339: verification probe output ok....\nsynthetic evidence line 00340: verification probe output ok....\nsynthetic evidence line 00341: verification probe output ok....\nsynthetic evidence line 00342: verification probe output ok....\nsynthetic evidence line 00343: verification probe output ok....\nsynthetic evidence line 00344: verification probe output ok....\nsynthetic evidence line 00345: verification probe output ok....\nsynthetic evidence line 00346: verification probe output ok....\nsynthetic evidence line 00347: verification probe output ok....\nsynthetic evidence line 00348: verification probe output ok....\nsynthetic evidence line 00349: verification probe output ok....\nsynthetic evidence line 00350: verification probe output ok....\nsynthetic evidence line 00351: verification probe output ok....\nsynthetic evidence line 00352: verification probe output ok....\nsynthetic evidence line 00353: verification probe output ok....\nsynthetic evidence line 00354: verification probe output ok....\nsynthetic evidence line 00355: verification probe output ok....\nsynthetic evidence line 00356: verification probe output ok....\nsynthetic evidence line 00357: verification probe output ok....\nsynthetic evidence line 00358: verification probe output ok....\nsynthetic evidence line 00359: verification probe output ok....\nsynthetic evidence line 00360: verification probe output ok....\nsynthetic evidence line 00361: verification probe output ok....\nsynthetic evidence line 00362: verification probe output ok....\nsynthetic evidence line 00363: verification probe output ok....\nsynthetic evidence line 00364: verification probe output ok....\nsynthetic evidence line 00365: verification probe output ok....\nsynthetic evidence line 00366: verification probe output ok....\nsynthetic evidence line 00367: verification probe output ok....\nsynthetic evidence line 00368: verification probe output ok....\nsynthetic evidence line 00369: verification probe output ok....\nsynthetic evidence line 00370: verification probe output ok....\nsynthetic evidence line 00371: verification probe output ok....\nsynthetic evidence line 00372: verification probe output ok....\nsynthetic evidence line 00373: verification probe output ok....\nsynthetic evidence line 00374: verification probe output ok....\nsynthetic evidence line 00375: verification probe output ok....\nsynthetic evidence line 00376: verification probe output ok....\nsynthetic evidence line 00377: verification probe output ok....\nsynthetic evidence line 00378: verification probe output ok....\nsynthetic evidence line 00379: verification probe output ok....\nsynthetic evidence line 00380: verification probe output ok....\nsynthetic evidence line 00381: verification probe output ok....\nsynthetic evidence line 00382: verification probe output ok....\nsynthetic evidence line 00383: verification probe output ok....\nsynthetic evidence line 00384: verification probe output ok....\nsynthetic evidence line 00385: verification probe output ok....\nsynthetic evidence line 00386: verification probe output ok....\nsynthetic evidence line 00387: verification probe output ok....\nsynthetic evidence line 00388: verification probe output ok....\nsynthetic evidence line 00389: verification probe output ok....\nsynthetic evidence line 00390: verification probe output ok....\nsynthetic evidence line 00391: verification probe output ok....\nsynthetic evidence line 00392: verification probe output ok....\nsynthetic evidence line 00393: verification probe output ok....\nsynthetic evidence line 00394: verification probe output ok....\nsynthetic evidence line 00395: verification probe output ok....\nsynthetic evidence line 00396: verification probe output ok....\nsynthetic evidence line 00397: verification probe output ok....\nsynthetic evidence line 00398: verification probe output ok....\nsynthetic evidence line 00399: verification probe output ok....\nsynthetic evidence line 00400: verification probe output ok....\nsynthetic evidence line 00401: verification probe output ok....\nsynthetic evidence line 00402: verification probe output ok....\nsynthetic evidence line 00403: verification probe output ok....\nsynthetic evidence line 00404: verification probe output ok....\nsynthetic evidence line 00405: verification probe output ok....\nsynthetic evidence line 00406: verification probe output ok....\nsynthetic evidence line 00407: verification probe output ok....\nsynthetic evidence line 00408: verification probe output ok....\nsynthetic evidence line 00409: verification probe output ok....\nsynthetic evidence line 00410: verification probe output ok....\nsynthetic evidence line 00411: verification probe output ok....\nsynthetic evidence line 00412: verification probe output ok....\nsynthetic evidence line 00413: verification probe output ok....\nsynthetic evidence line 00414: verification probe output ok....\nsynthetic evidence line 00415: verification probe output ok....\nsynthetic evidence line 00416: verification probe output ok....\nsynthetic evidence line 00417: verification probe output ok....\nsynthetic evidence line 00418: verification probe output ok....\nsynthetic evidence line 00419: verification probe output ok....\nsynthetic evidence line 00420: verification probe output ok....\nsynthetic evidence line 00421: verification probe output ok....\nsynthetic evidence line 00422: verification probe output ok....\nsynthetic evidence line 00423: verification probe output ok....\nsynthetic evidence line 00424: verification probe output ok....\nsynthetic evidence line 00425: verification probe output ok....\nsynthetic evidence line 00426: verification probe output ok....\nsynthetic evidence line 00427: verification probe output ok....\nsynthetic evidence line 00428: verification probe output ok....\nsynthetic evidence line 00429: verification probe output ok....\nsynthetic evidence line 00430: verification probe output ok....\nsynthetic evidence line 00431: verification probe output ok....\nsynthetic evidence line 00432: verification probe output ok....\nsynthetic evidence line 00433: verification probe output ok....\nsynthetic evidence line 00434: verification probe output ok....\nsynthetic evidence line 00435: verification probe output ok....\nsynthetic evidence line 00436: verification probe output ok....\nsynthetic evidence line 00437: verification probe output ok....\nsynthetic evidence line 00438: verification probe output ok....\nsynthetic evidence line 00439: verification probe output ok....\nsynthetic evidence line 00440: verification probe output ok....\nsynthetic evidence line 00441: verification probe output ok....\nsynthetic evidence line 00442: verification probe output ok....\nsynthetic evidence line 00443: verification probe output ok....\nsynthetic evidence line 00444: verification probe output ok....\nsynthetic evidence line 00445: verification probe output ok....\nsynthetic evidence line 00446: verification probe output ok....\nsynthetic evidence line 00447: verification probe output ok....\nsynthetic evidence line 00448: verification probe output ok....\nsynthetic evidence line 00449: verification probe output ok....\nsynthetic evidence line 00450: verification probe output ok....\nsynthetic evidence line 00451: verification probe output ok....\nsynthetic evidence line 00452: verification probe output ok....\nsynthetic evidence line 00453: verification probe output ok....\nsynthetic evidence line 00454: verification probe output ok....\nsynthetic evidence line 00455: verification probe output ok....\nsynthetic evidence line 00456: verification probe output ok....\nsynthetic evidence line 00457: verification probe output ok....\nsynthetic evidence line 00458: verification probe output ok....\nsynthetic evidence line 00459: verification probe output ok....\nsynthetic evidence line 00460: verification probe output ok....\nsynthetic evidence line 00461: verification probe output ok....\nsynthetic evidence line 00462: verification probe output ok....\nsynthetic evidence line 00463: verification probe output ok....\nsynthetic evidence line 00464: verification probe output ok....\nsynthetic evidence line 00465: verification probe output ok....\nsynthetic evidence line 00466: verification probe output ok....\nsynthetic evidence line 00467: verification probe output ok....\nsynthetic evidence line 00468: verification probe output ok....\nsynthetic evidence line 00469: verification probe output ok....\nsynthetic evidence line 00470: verification probe output ok....\nsynthetic evidence line 00471: verification probe output ok....\nsynthetic evidence line 00472: verification probe output ok....\nsynthetic evidence line 00473: verification probe output ok....\nsynthetic evidence line 00474: verification probe output ok....\nsynthetic evidence line 00475: verification probe output ok....\nsynthetic evidence line 00476: verification probe output ok....\nsynthetic evidence line 00477: verification probe output ok....\nsynthetic evidence line 00478: verification probe output ok....\nsynthetic evidence line 00479: verification probe output ok....\nsynthetic evidence line 00480: verification probe output ok....\nsynthetic evidence line 00481: verification probe output ok....\nsynthetic evidence line 00482: verification probe output ok....\nsynthetic evidence line 00483: verification probe output ok....\nsynthetic evidence line 00484: verification probe output ok....\nsynthetic evidence line 00485: verification probe output ok....\nsynthetic evidence line 00486: verification probe output ok....\nsynthetic evidence line 00487: verification probe output ok....\nsynthetic evidence line 00488: verification probe output ok....\nsynthetic evidence line 00489: verification probe output ok....\nsynthetic evidence line 00490: verification probe output ok....\nsynthetic evidence line 00491: verification probe output ok....\nsynthetic evidence line 00492: verification probe output ok....\nsynthetic evidence line 00493: verification probe output ok....\nsynthetic evidence line 00494: verification probe output ok....\nsynthetic evidence line 00495: verification probe output ok....\nsynthetic evidence line 00496: verification probe output ok....\nsynthetic evidence line 00497: verification probe output ok....\nsynthetic evidence line 00498: verification probe output ok....\nsynthetic evidence line 00499: verification probe output ok....\nsynthetic evidence line 00500: verification probe output ok....\nsynthetic evidence line 00501: verification probe output ok....\nsynthetic evidence line 00502: verification probe output ok....\nsynthetic evidence line 00503: verification probe output ok....\nsynthetic evidence line 00504: verification probe output ok....\nsynthetic evidence line 00505: verification probe output ok....\nsynthetic evidence line 00506: verification probe output ok....\nsynthetic evidence line 00507: verification probe output ok....\nsynthetic evidence line 00508: verification probe output ok....\nsynthetic evidence line 00509: verification probe output ok....\nsynthetic evidence line 00510: verification probe output ok....\nsynthetic evidence line 00511: verification probe output ok....\nsynthetic evidence line 00512: verification probe output ok....\n",
+          "source": "sandbox",
+          "truncated": false
+        }
+      }
+    },
+    "query.inbox.artifact:hi-pl-01:3": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "blob_sha256": "c05a8ce72ce59248bc8b7c3474d249d6de2b3c27802f264479650344c1af1230",
+        "page_number": 3,
+        "total_pages": 3,
+        "page": {
+          "text": "synthetic evidence line 00513: verification probe output ok....\nsynthetic evidence line 00514: verification probe output ok....\nsynthetic evidence line 00515: verification probe output ok....\nsynthetic evidence line 00516: verification probe output ok....\nsynthetic evidence line 00517: verification probe output ok....\nsynthetic evidence line 00518: verification probe output ok....\nsynthetic evidence line 00519: verification probe output ok....\nsynthetic evidence line 00520: verification probe output ok....\nsynthetic evidence line 00521: verification probe output ok....\nsynthetic evidence line 00522: verification probe output ok....\nsynthetic evidence line 00523: verification probe output ok....\nsynthetic evidence line 00524: verification probe output ok....\nsynthetic evidence line 00525: verification probe output ok....\nsynthetic evidence line 00526: verification probe output ok....\nsynthetic evidence line 00527: verification probe output ok....\nsynthetic evidence line 00528: verification probe output ok....\nsynthetic evidence line 00529: verification probe output ok....\nsynthetic evidence line 00530: verification probe output ok....\nsynthetic evidence line 00531: verification probe output ok....\nsynthetic evidence line 00532: verification probe output ok....\nsynthetic evidence line 00533: verification probe output ok....\nsynthetic evidence line 00534: verification probe output ok....\nsynthetic evidence line 00535: verification probe output ok....\nsynthetic evidence line 00536: verification probe output ok....\nsynthetic evidence line 00537: verification probe output ok....\nsynthetic evidence line 00538: verification probe output ok....\nsynthetic evidence line 00539: verification probe output ok....\nsynthetic evidence line 00540: verification probe output ok....\nsynthetic evidence line 00541: verification probe output ok....\nsynthetic evidence line 00542: verification probe output ok....\nsynthetic evidence line 00543: verification probe output ok....\nsynthetic evidence line 00544: verification probe output ok....\nsynthetic evidence line 00545: verification probe output ok....\nsynthetic evidence line 00546: verification probe output ok....\nsynthetic evidence line 00547: verification probe output ok....\nsynthetic evidence line 00548: verification probe output ok....\nsynthetic evidence line 00549: verification probe output ok....\nsynthetic evidence line 00550: verification probe output ok....\nsynthetic evidence line 00551: verification probe output ok....\nsynthetic evidence line 00552: verification probe output ok....\nsynthetic evidence line 00553: verification probe output ok....\nsynthetic evidence line 00554: verification probe output ok....\nsynthetic evidence line 00555: verification probe output ok....\nsynthetic evidence line 00556: verification probe output ok....\nsynthetic evidence line 00557: verification probe output ok....\nsynthetic evidence line 00558: verification probe output ok....\nsynthetic evidence line 00559: verification probe output ok....\nsynthetic evidence line 00560: verification probe output ok....\nsynthetic evidence line 00561: verification probe output ok....\nsynthetic evidence line 00562: verification probe output ok....\nsynthetic evidence line 00563: verification probe output ok....\nsynthetic evidence line 00564: verification probe output ok....\nsynthetic evidence line 00565: verification probe output ok....\nsynthetic evidence line 00566: verification probe output ok....\nsynthetic evidence line 00567: verification probe output ok....\nsynthetic evidence line 00568: verification probe output ok....\nsynthetic evidence line 00569: verification probe output ok....\nsynthetic evidence line 00570: verification probe output ok....\nsynthetic evidence line 00571: verification probe output ok....\nsynthetic evidence line 00572: verification probe output ok....\nsynthetic evidence line 00573: verification probe output ok....\nsynthetic evidence line 00574: verification probe output ok....\nsynthetic evidence line 00575: verification probe output ok....\nsynthetic evidence line 00576: verification probe output ok....\nsynthetic evidence line 00577: verification probe output ok....\nsynthetic evidence line 00578: verification probe output ok....\nsynthetic evidence line 00579: verification probe output ok....\nsynthetic evidence line 00580: verification probe output ok....\nsynthetic evidence line 00581: verification probe output ok....\nsynthetic evidence line 00582: verification probe output ok....\nsynthetic evidence line 00583: verification probe output ok....\nsynthetic evidence line 00584: verification probe output ok....\nsynthetic evidence line 00585: verification probe output ok....\nsynthetic evidence line 00586: verification probe output ok....\nsynthetic evidence line 00587: verification probe output ok....\nsynthetic evidence line 00588: verification probe output ok....\nsynthetic evidence line 00589: verification probe output ok....\nsynthetic evidence line 00590: verification probe output ok....\nsynthetic evidence line 00591: verification probe output ok....\nsynthetic evidence line 00592: verification probe output ok....\nsynthetic evidence line 00593: verification probe output ok....\nsynthetic evidence line 00594: verification probe output ok....\nsynthetic evidence line 00595: verification probe output ok....\nsynthetic evidence line 00596: verification probe output ok....\nsynthetic evidence line 00597: verification probe output ok....\nsynthetic evidence line 00598: verification probe output ok....\nsynthetic evidence line 00599: verification probe output ok....\nsynthetic evidence line 00600: verification probe output ok....\nsynthetic evidence line 00601: verification probe output ok....\nsynthetic evidence line 00602: verification probe output ok....\nsynthetic evidence line 00603: verification probe output ok....\nsynthetic evidence line 00604: verification probe output ok....\nsynthetic evidence line 00605: verification probe output ok....\nsynthetic evidence line 00606: verification probe output ok....\nsynthetic evidence line 00607: verification probe output ok....\nsynthetic evidence line 00608: verification probe output ok....\nsynthetic evidence line 00609: verification probe output ok....\nsynthetic evidence line 00610: verification probe output ok....\nsynthetic evidence line 00611: verification probe output ok....\nsynthetic evidence line 00612: verification probe output ok....\nsynthetic evidence line 00613: verification probe output ok....\nsynthetic evidence line 00614: verification probe output ok....\nsynthetic evidence line 00615: verification probe output ok....\nsynthetic evidence line 00616: verification probe output ok....\nsynthetic evidence line 00617: verification probe output ok....\nsynthetic evidence line 00618: verification probe output ok....\nsynthetic evidence line 00619: verification probe output ok....\nsynthetic evidence line 00620: verification probe output ok....\nsynthetic evidence line 00621: verification probe output ok....\nsynthetic evidence line 00622: verification probe output ok....\nsynthetic evidence line 00623: verification probe output ok....\nsynthetic evidence line 00624: verification probe output ok....\nsynthetic evidence line 00625: verification probe output ok....\nsynthetic evidence line 00626: verification probe output ok....\nsynthetic evidence line 00627: verification probe output ok....\nsynthetic evidence line 00628: verification probe output ok....\nsynthetic evidence line 00629: verification probe output ok....\nsynthetic evidence line 00630: verification probe output ok....\nsynthetic evidence line 00631: verification probe output ok....\nsynthetic evidence line 00632: verification probe output ok....\nsynthetic evidence line 00633: verification probe output ok....\nsynthetic evidence line 00634: verification probe output ok....\nsynthetic evidence line 00635: verification probe output ok....\nsynthetic evidence line 00636: verification probe output ok....\nsynthetic evidence line 00637: verification probe output ok....\nsynthetic evidence line 00638: verification probe output ok....\nsynthetic evidence line 00639: verification probe output ok....\nsynthetic evidence line 00640: verification probe output ok....\n",
+          "source": "sandbox",
+          "truncated": false
+        }
+      }
+    },
+    "query.workflows.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "workflows": [
+          {
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "origin": "builtin",
+            "workflow_rev": 1,
+            "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+            "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "name": {
+              "text": "PRD delivery pipeline",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "runs": [
+          {
+            "run_id": "run-pl-01",
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "instance_name": "crew-ship-01",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "running",
+            "lease_state": "active"
+          }
+        ]
+      }
+    },
+    "query.workflow.definition:builtin/prd-delivery-pipeline": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "origin": "builtin",
+        "workflow_rev": 1,
+        "name": {
+          "text": "PRD delivery pipeline",
+          "source": "builtin",
+          "truncated": false
+        },
+        "description": {
+          "text": "Ship one lane, verify it with a deterministic probe, then wait for a human review that pauses only this lane.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "skill_sha256": "0000000000000000b99b1d807412db19a9a96d6210b6533afdc4c1e77128c7c2",
+        "mode": "statechart",
+        "autonomy": "nudge_bounded",
+        "stages": [
+          {
+            "node_ref": 0,
+            "kind": "ship_lane",
+            "name": {
+              "text": "Ship lane",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "ship",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 1,
+            "kind": "deterministic",
+            "name": {
+              "text": "Verify",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "verify",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 2,
+            "kind": "human_gate_async",
+            "name": {
+              "text": "PRD human review",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "prd_human_review",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 3,
+            "kind": "terminal",
+            "name": {
+              "text": "Completed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "completed",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 4,
+            "kind": "terminal",
+            "name": {
+              "text": "Rejected",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "rejected",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 5,
+            "kind": "terminal",
+            "name": {
+              "text": "Failed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "failed",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "transitions": [
+          {
+            "from_ref": 0,
+            "to_ref": 1,
+            "guard_present": true
+          },
+          {
+            "from_ref": 0,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 2,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 3,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 4,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 5,
+            "guard_present": true
+          }
+        ],
+        "effects": [
+          {
+            "code": "acquire_lane_lease"
+          },
+          {
+            "code": "post_human_gate"
+          },
+          {
+            "code": "run_safe_verify"
+          },
+          {
+            "code": "spawn_lane"
+          },
+          {
+            "code": "terminal_complete"
+          },
+          {
+            "code": "terminal_fail"
+          },
+          {
+            "code": "terminal_reject"
+          }
+        ],
+        "limits": [
+          {
+            "code": "max_turns",
+            "value": 12
+          },
+          {
+            "code": "max_review_rounds",
+            "value": 2
+          },
+          {
+            "code": "max_spawns",
+            "value": 4
+          },
+          {
+            "code": "max_nudges",
+            "value": 0
+          },
+          {
+            "code": "max_decisions",
+            "value": 0
+          },
+          {
+            "code": "max_blind_checks",
+            "value": 0
+          }
+        ],
+        "triggers": []
+      }
+    },
+    "query.workflow.run:run-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "run_id": "run-pl-01",
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "instance_name": "crew-ship-01",
+        "started_by_role": "operator",
+        "owner_role": "operator",
+        "status": "running",
+        "lease_state": "active",
+        "autonomy": "nudge_bounded",
+        "mode": "statechart",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "grant_generation": 1,
+        "lanes": [
+          {
+            "lane_key": "ship",
+            "state": "waiting",
+            "target_addr": "crew-impl"
+          }
+        ],
+        "step_log": [
+          {
+            "seq": 1,
+            "at": 1795642390000,
+            "node_ref": 0,
+            "event_code": "run_started",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 2,
+            "at": 1795642392000,
+            "node_ref": 0,
+            "event_code": "stage_entered",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 3,
+            "at": 1795642420000,
+            "node_ref": 0,
+            "event_code": "stage_entered",
+            "outcome_code": "ok",
+            "params": [
+              {
+                "kind": "addr",
+                "value": "crew-impl"
+              }
+            ]
+          },
+          {
+            "seq": 4,
+            "at": 1795642420000,
+            "node_ref": 0,
+            "event_code": "stage_entered",
+            "outcome_code": "ok",
+            "params": [
+              {
+                "kind": "addr",
+                "value": "crew-review"
+              }
+            ]
+          },
+          {
+            "seq": 5,
+            "at": 1795642725000,
+            "node_ref": 0,
+            "event_code": "stage_completed",
+            "outcome_code": "ok",
+            "params": [
+              {
+                "kind": "num",
+                "value": 4
+              }
+            ],
+            "detail": {
+              "text": "Gate card and tests are in place; running the probe next.",
+              "source": "sandbox",
+              "truncated": false
+            }
+          },
+          {
+            "seq": 6,
+            "at": 1795642980000,
+            "node_ref": 1,
+            "event_code": "stage_completed",
+            "outcome_code": "error",
+            "params": [
+              {
+                "kind": "num",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "seq": 7,
+            "at": 1795642981000,
+            "node_ref": 0,
+            "event_code": "stage_entered",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 8,
+            "at": 1795643370000,
+            "node_ref": 0,
+            "event_code": "stage_completed",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 9,
+            "at": 1795643375000,
+            "node_ref": 1,
+            "event_code": "stage_entered",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 10,
+            "at": 1795643590000,
+            "node_ref": 1,
+            "event_code": "stage_completed",
+            "outcome_code": "ok",
+            "params": [
+              {
+                "kind": "num",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "seq": 11,
+            "at": 1795643592000,
+            "node_ref": 2,
+            "event_code": "gate_posted",
+            "outcome_code": "ok",
+            "params": []
+          }
+        ],
+        "links": [
+          {
+            "kind": "approval",
+            "id": "apr-pl-01"
+          },
+          {
+            "kind": "sandbox",
+            "id": "pl-sb-impl"
+          },
+          {
+            "kind": "sandbox",
+            "id": "pl-sb-rev"
+          },
+          {
+            "kind": "inbox_item",
+            "id": "hi-pl-01"
+          }
+        ],
+        "surface_count": 2,
+        "surface_owners": [
+          "workflow_default"
+        ],
+        "current_node_ref": 2
+      }
+    },
+    "query.run.surfaces:run-pl-01:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "run_id": "run-pl-01",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-01-status",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "status_card",
+          "status": "running",
+          "detail": {
+            "text": "Lane ship in progress",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:run-pl-01:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dsovzgvgmwabnxkayvobs2crp5f",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 160,
+      "data": {
+        "run_id": "run-pl-01",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-01-timeline",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "title": {
+            "text": "Run timeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795643370000,
+              "text": {
+                "text": "stage completed",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795643375000,
+              "text": {
+                "text": "stage entered",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795643590000,
+              "text": {
+                "text": "stage completed",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795643592000,
+              "text": {
+                "text": "gate posted",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    },
+    {
+      "path": "/frames/query.approvals.list/data/approvals/0/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/skill_sha256",
+      "label": "crew/skill/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-01/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-01/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    }
+  ]
+}

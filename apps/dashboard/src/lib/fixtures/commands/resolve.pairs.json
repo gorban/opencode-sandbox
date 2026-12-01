@@ -1,0 +1,3240 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "command-pairs",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "pairs": [
+    {
+      "name": "resolve.ok",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "receipt with verified revision, digest and commit sha (host-side; not on the wire)"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "XEJEyAw3ga296ZxuEzJdgGNAaOPvsIfYb0TLo_ExnZI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 151,
+        "data": {
+          "receipt_id": "rcpt-pl-01",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "resolve.STALE_ITEM_REVISION",
+      "scenario": "pl-gate-revised",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "displayed revision 1 against the revised item (live revision 2)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "0NnAPAR8LSZUollUv6GJOJqyzpIDWONfDqSElIPSRBA",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STALE_ITEM_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.INVALID_ACTION_FOR_REVISION",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "action_id not in the displayed revision",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "snooze_30m"
+        },
+        "idempotency_key": "1FaoVVXaRoPl4hwtdvsMBO4X4wkhA57ucaZnGFI-yw8",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.STEP_SUPERSEDED",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "expected_lane_seq behind the lane",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "A9_MZHNmn3I35Q35l1hPAwjuiOOJqQ3vsyGOKOx7lCE",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 2,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STEP_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resolve.AWAKEABLE_EXPIRED",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "awakeable past expires_at (host-side setup)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "JZD11EBShMdDOSA0r05NgAfitRy8V3eFYiJqy1gpcRM",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "AWAKEABLE_EXPIRED"
+        }
+      }
+    },
+    {
+      "name": "resolve.TARGET_CHANGED",
+      "scenario": "pl-gate-target-changed",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "C1 pins against live C2",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "HN7YWOESa1_Rgingpx68JGj85k88ZeI7W-NHU_nRTLY",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.TARGET_CHANGED.spool",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a staged spool with one byte changed after step 3 (host-side setup)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "xFRYWi-hcNm_kyAThc6H_Xz636BI8IVOEOtqM_B9-wo",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.EVIDENCE_NOT_VIEWED",
+      "scenario": "pl-gate-evidence-spooled",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "approve before every page was fetched",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "SniA7K3KMBN0qPRSY8Hk-LEf6y6M-_GJcSMcZmh3GPM",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "EVIDENCE_NOT_VIEWED"
+        }
+      }
+    },
+    {
+      "name": "resolve.evidence-viewed.ok",
+      "scenario": "pl-gate-evidence-spooled",
+      "note": "after pages 1 to 3 were fetched by this session",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "rY_s7igFO3gyixNQ_bw5Okj5MJVu-8t37pjSbku9bBI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 161,
+        "data": {
+          "receipt_id": "rcpt-pl-02",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "resolve.CONTENT_TOO_LARGE_NO_APPROVE",
+      "scenario": "pl-gate-too-large",
+      "host_expect": [
+        "no ledger write",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "the approving action id the item does not offer",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "WvKq32eRKGUyRkiGG_mQyfl1YtJOfcGAD4v2NSncQ9A",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CONTENT_TOO_LARGE_NO_APPROVE"
+        }
+      }
+    },
+    {
+      "name": "resolve.CONTENT_TOO_LARGE_NO_APPROVE.17",
+      "scenario": "pl-gate-too-large-17",
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "sp5DvQGdd1Rcprhq-6tG1Gr0FfzsmovpAPbLb2KlptU",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CONTENT_TOO_LARGE_NO_APPROVE"
+        }
+      }
+    },
+    {
+      "name": "resolve.RUN_PAUSED",
+      "scenario": "pl-gate-run-paused",
+      "host_expect": [
+        "awakeable unconsumed",
+        "zero receipt"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "cv3ooIV70zzrhnP-7d5AO08rpBCPwjRsGRLTRMXlYSo",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "RUN_PAUSED"
+        }
+      }
+    },
+    {
+      "name": "reject.ok",
+      "scenario": "pl-gate-open",
+      "note": "no page fetched; reject needs no evidence coverage",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "1nq1-Ik7SkqZssZ_hAXnMVv_Uu0t1Py3pZOPwb943Uk",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 151,
+        "data": {
+          "receipt_id": "rcpt-pl-03",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reject.too-large.ok",
+      "scenario": "pl-gate-too-large",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "45TsU-hMm7dtKs-v-Kd_oS4Vu1hpWdrZYGQzalvIOPc",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 162,
+        "data": {
+          "receipt_id": "rcpt-pl-04",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reject.pin-anomaly.ok",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "receipt carries the live row pin values as observed_* and pin_anomaly true (host-side)",
+        "settled atomically via consume_gate_in_tx",
+        "run status cancelled"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "-a8-zT38JKbZrXXBvIFXn0JmTW_JArx23bNj7zr3cSc",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 165,
+        "data": {
+          "receipt_id": "rcpt-pl-05",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reject.pin-anomaly-badid.ok",
+      "scenario": "pl-gate-pin-anomaly-badid",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "the bad repo_id appears only as an observed_* row value, in no frame"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "NtEUjqKUCf0Ai7QgAnIHPB27JIIvadmX8zjkG1pFbTc",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 166,
+        "data": {
+          "receipt_id": "rcpt-pl-06",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reject.actions-tampered.ok",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "no action displayed from actions_json"
+      ],
+      "note": "actions_json-only tamper of pl-gate-open; reject from the pinned plan snapshot",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "BmTj9w6GE4z20YwNuHkjMfdWS-pl_mx7Udm474zzMjg",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 165,
+        "data": {
+          "receipt_id": "rcpt-pl-07",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "resolve.actions-tampered.normal-tag",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "normal-tagged click after an actions_json-only tamper; an anomaly-tagged mark_reviewed or request_changes is INVALID_ACTION_FOR_REVISION",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "EzNVwF1wcQNeJ6wSKCEaObn5YzC_d-quIDCrSabwmI8",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.approve",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "no workflow_runs column read outside pin_state",
+        "zero actions_json reads after pin_state",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "tFPyOdb5Zvcs8hYx8azDLvlNWsJSBVIv4mvf0Qq50RI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.choose-option",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "opt-1"
+        },
+        "idempotency_key": "s9jx-YdHfjE03mPinLodKSMI7UazjwJpY9YLl3XkchE",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.request-changes",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "request_changes"
+        },
+        "idempotency_key": "VnUP6azkO0XGu0mV4f_A6MY6JXdO7bFvyOS2ROMzoBM",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.approve.norun",
+      "scenario": "pl-gate-pin-anomaly-norun",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "no workflow_runs column read outside pin_state",
+        "zero actions_json reads after pin_state",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "Z1FYp-LZp8tP0nQMJS32PhcOZQ0lamBZW6OCWGHa3RA",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.choose-option.norun",
+      "scenario": "pl-gate-pin-anomaly-norun",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "opt-1"
+        },
+        "idempotency_key": "5r-pXpKNaZPmiXwMrrKunFHrYZkU1Qx7SXZ9hBksxGM",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.request-changes.norun",
+      "scenario": "pl-gate-pin-anomaly-norun",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "request_changes"
+        },
+        "idempotency_key": "ciyj5eExLAtCylxNaFFkvUQoMPz8UQjVNlZzvZaCJSE",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.lane-moved.UNAUTHORIZED",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero mutation",
+        "nothing consumed"
+      ],
+      "note": "awakeable missing (6.7 row 1)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "v00poDFryY9aAPFcusJC2067P5T6Mz53LonJiHZ9fcA",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.lane-moved.STEP_SUPERSEDED",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero mutation",
+        "nothing consumed"
+      ],
+      "note": "awakeable consumed or invalidated (row 2)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "dPuFP6a3aK8MEWfj6nX8w0eo8jgBBgwox3WMqaxZlMw",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STEP_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.lane-moved.AWAKEABLE_EXPIRED",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero mutation",
+        "nothing consumed"
+      ],
+      "note": "awakeable expired (row 3)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "J_kGIuhLHgNvEaciLK2yqI5f2NXluOPzkeMqM4cxiYI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "AWAKEABLE_EXPIRED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.origin-mismatch",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "both items, both awakeables and both runs byte-identical"
+      ],
+      "note": "awakeable_ref swapped to another run live awakeable",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "M1LRHfSCFSh7KggrdA-aTq3K6EPsoFkxKC85GP4J_pI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.awakeable.host-internal",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero step 3",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "allowed_resolver_role HOST_INTERNAL; also reject",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "jQHXrkU_BBJiGu0r0vkEsgSMPRTOONGxM-NTgdcpxEI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.awakeable.missing",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero step 3",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "no matching awakeable row; also reject",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "LMNqAmUTiktNEWdb9yrds4phMTn8zyV9-NwlepP9nkY",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.normal.order-before-paused",
+      "scenario": "pl-gate-run-paused",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero spool hash",
+        "zero safe_run",
+        "zero row mutation"
+      ],
+      "note": "an earlier ruling 6.7 refusal wins over RUN_PAUSED (UNAUTHORIZED, STEP_SUPERSEDED or AWAKEABLE_EXPIRED)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "KrcuQrM0MuoxY_6lP8oKNEShBoFDFlntxShxz0o_kU8",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.audience-role.mismatch",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero step 3",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "0-Z5tsFeYEw5-2HCLVMmDQG3RPHG7YK2o_GstrRdd2Y",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.gate-kind.downgrade.a",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "(a) gate_kind rewritten to decision while pin columns stay non-NULL: unprojectable, UNAUTHORIZED at shape match",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "G29kv4d4sGtVud9cIy9ENln9w6hoKZPsnGa-sVQh4ko",
+        "binding": {
+          "gate_kind": "decision",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.gate-kind.downgrade.b",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "(b) all seven pin columns cleared: TARGET_CHANGED at apply by the 6.8 plan-derived gate_kind check",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "approve"
+        },
+        "idempotency_key": "w4OIcO7JX_A2m1j3H1dZDWHRhkDVWvnL_VOYQlrOjSE",
+        "binding": {
+          "gate_kind": "decision",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.norun",
+      "scenario": "pl-gate-pin-anomaly-norun",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "atomic rollback",
+        "zero row mutation"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "cLDkY4jl2dJjKuC609Q2w_roBVub16OQyTmSfkaRCK8",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STEP_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.noplan.a",
+      "scenario": "pl-gate-pin-anomaly-noplan",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "atomic rollback",
+        "zero row mutation"
+      ],
+      "note": "(a) snapshot fails require_snapshot_integrity",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "SN6p-5xOp8tmq7RT4MtMSpb2jSyoaMU-DAWHsi8O5ZM",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INTERNAL"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.noplan.b",
+      "scenario": "pl-gate-pin-anomaly-noplan",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "atomic rollback",
+        "zero row mutation"
+      ],
+      "note": "(b) a pre-6.6 plan loads without declaring reject",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "coc03ha2HUB1YYaNf6od3at7NK7FI4Xdiac10oGTaJo",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "INVALID_ACTION_FOR_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.nine-pin-frame",
+      "scenario": "pl-gate-pin-anomaly",
+      "host_expect": [
+        "zero receipt"
+      ],
+      "request_invalid": {
+        "error": "FRAME_INVALID",
+        "path": "/binding/expected_repo_id",
+        "keyword": "additionalProperties"
+      },
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "tjxdbljDq2HLMKrqCwX8Mfczi-KrSTwep2BRrp1QG5Y",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "FRAME_INVALID"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.tag-mismatch",
+      "scenario": "pl-gate-pin-anomaly",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a frame tagged normal with the six pins against an anomaly row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "jRuwu-3V9pAb0OvJjTXFQ_UJQ7xcRs5dv6bfMNER1do",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.tag-mismatch.norun",
+      "scenario": "pl-gate-pin-anomaly-norun",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a frame tagged normal with the six pins against an anomaly row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "nsfomhYdn4k1vl-P2nXvhnN-VQJo0nF9EX7BxSuNqsA",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.tag-mismatch.badid",
+      "scenario": "pl-gate-pin-anomaly-badid",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a frame tagged normal with the six pins against an anomaly row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "Q9uHGVtJe_4EKJoxdvv5FVzqeGnw5U5gzpeRll2HhNg",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.pin-anomaly.tag-mismatch.noplan",
+      "scenario": "pl-gate-pin-anomaly-noplan",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a frame tagged normal with the six pins against an anomaly row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "OO08A3CMSGo3OeP47IYjCDT6euHdd5V4_Ri3GRl1UWg",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.decision-frame",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "no pause test",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a decision-shaped frame against code_review rows (also pl-gate-pin-anomaly, -norun, pl-gate-run-paused); and a code_review normal frame against pl-decision-open",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "pFF9aay8ag9zXa_zKCQTppohQ3fa0lR8-1jCCR2nYbg",
+        "binding": {
+          "gate_kind": "decision",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.anomaly-tag-on-decision",
+      "scenario": "pl-decision-open",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "an anomaly-tagged frame against a decision row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "XgY2N2K_hdqZUEu-gy364QiwPGo9epanNWfxAeEJB6A",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.anomaly-tag-on-decision.mark-reviewed",
+      "scenario": "pl-decision-open",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "an anomaly-tagged frame against a decision row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "mark_reviewed"
+        },
+        "idempotency_key": "rxsF3TgkEh-6l37ixcKt3DSu0QaT_l_5nz3lxaXBfZ4",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.anomaly-tag-on-decision.revised",
+      "scenario": "pl-decision-revised",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "an anomaly-tagged frame against a decision row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "HkdkeCj_QLB6GllqVc3D9F70tfqCW13DCz_zSlQHxuE",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 2,
+          "displayed_content_digest": "0000000000000000b3696fc13e983e83a5ccd46d3a4ee53091dad65da4d90a54"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.anomaly-tag-on-decision.reject-variant",
+      "scenario": "pl-decision-open-reject",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "an anomaly-tagged frame against a decision row",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "VBKpGPhLQsZjGR6NUiNbHB_X4OoFrXhi2zq_VNF3Il4",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.missing-item",
+      "scenario": "pl-gate-open",
+      "host_expect": [
+        "zero workflow_runs reads",
+        "zero actions_json reads",
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "the same code whether or not the item exists (also a decision-shaped frame, an anomaly-tagged frame, and a deleted item)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "dBtEtTKOT-WdoDhRWjNREM7euBbDbXP9qDQNWUDBPRI",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-99",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.o-operator-only",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "principal-level refusal before any review_items read"
+      ],
+      "note": "sent by the -o principal (a transport fact, not a frame field)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "aoTVrzLFT-3YcKJaqv7WKpvKs-6DsO_Z0dfx_dGDCHk",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "normal",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+          "expected_lane_seq": 3,
+          "expected_repo_id": "oc-sandbox",
+          "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "expected_commit_sha": "254b555ce066a144c59d3b42611a50a210a5ac21",
+          "expected_tree_oid": "0ae98d0c5f382eff150e1670e6783f0fd86af69f",
+          "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+          "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "UNAUTHORIZED"
+        }
+      }
+    },
+    {
+      "name": "resolve.shape.tag-forged",
+      "scenario": "pl-gate-open",
+      "pending": [
+        "prdn-item-authority-columns"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "a normal row, reject then mark_reviewed, each tagged anomaly with the revision and digest",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "reject"
+        },
+        "idempotency_key": "PeZiqxbk99qws1iWuLqigDI8ONUlTGq3BtUR69p_z-0",
+        "binding": {
+          "gate_kind": "code_review",
+          "pin_state": "anomaly",
+          "item_id": "hi-pl-01",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "TARGET_CHANGED"
+        }
+      }
+    },
+    {
+      "name": "decision.ok",
+      "scenario": "pl-decision-open",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "opt-2"
+        },
+        "idempotency_key": "QXW8WycaW-QanquvM2HexzyMsi7kUL3zdn_AuVwq5V0",
+        "binding": {
+          "gate_kind": "decision",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412",
+          "expected_lane_seq": 1
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 201,
+        "data": {
+          "receipt_id": "rcpt-pl-08",
+          "invalidates": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-03"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-06"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "decision.STALE_ITEM_REVISION",
+      "scenario": "pl-decision-revised",
+      "pending": [
+        "prdn-item-authority-columns",
+        "design-fixture-workflow-id"
+      ],
+      "host_expect": [
+        "zero receipt",
+        "zero awakeable consumed",
+        "zero projection event",
+        "no row mutated"
+      ],
+      "note": "revision 1 displayed against revised hi-pl-03",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "command.inbox.resolve",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "action_id": "opt-2"
+        },
+        "idempotency_key": "9vK2gk7GtMW24P6ePxattFnYOmRqvr-9FH-79DoIHKY",
+        "binding": {
+          "gate_kind": "decision",
+          "item_id": "hi-pl-03",
+          "displayed_item_revision": 1,
+          "displayed_content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412",
+          "expected_lane_seq": 1
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STALE_ITEM_REVISION"
+        }
+      }
+    },
+    {
+      "name": "resolve.CONTENT_TOO_LARGE_NO_APPROVE.artifact",
+      "scenario": "pl-gate-too-large",
+      "note": "inbox.artifact on the same item",
+      "host_expect": [
+        "no ledger write"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "op": "query.inbox.artifact",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "item_id": "hi-pl-01",
+          "item_revision": 1,
+          "blob_sha256": "2668df1e21c8236c6012d4a5f73f3b689567a95c51aa53df1876ca46ce6af7a6"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1d33h6tmosxpwt635t3khsz74wov",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CONTENT_TOO_LARGE_NO_APPROVE"
+        }
+      }
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/pairs/0/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/0/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/0/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/1/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/1/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/1/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/2/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/2/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/2/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/3/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/3/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/3/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/4/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/4/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/4/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/5/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/5/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/5/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/6/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/6/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/6/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/7/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/7/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/7/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/8/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/8/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/8/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/9/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/9/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/9/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/10/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/10/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/10/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/11/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/11/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/11/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/12/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/12/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/12/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/13/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/13/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/13/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/14/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/15/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/16/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/17/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/17/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/17/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/18/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/19/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/20/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/21/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/22/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/23/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/24/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/25/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/26/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/27/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/28/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/28/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/28/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/29/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/29/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/29/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/30/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/30/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/30/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/31/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/31/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/31/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/32/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/33/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/34/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/35/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/36/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/37/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/37/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/37/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/38/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/38/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/38/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/39/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/39/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/39/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/40/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/40/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/40/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/41/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/41/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/41/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/42/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/43/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    },
+    {
+      "path": "/pairs/44/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    },
+    {
+      "path": "/pairs/45/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r2/content_digest"
+    },
+    {
+      "path": "/pairs/46/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    },
+    {
+      "path": "/pairs/47/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/47/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/47/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/48/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/48/request/binding/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/pairs/48/request/binding/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/pairs/49/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    },
+    {
+      "path": "/pairs/50/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    },
+    {
+      "path": "/pairs/51/request/binding/displayed_content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    }
+  ]
+}

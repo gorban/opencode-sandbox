@@ -1,0 +1,109 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "events": {
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "kind": "event",
+      "event": "invalidate",
+      "delivery": "invalidate",
+      "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+      "seq": 5,
+      "session": {
+        "read_session_id": "fx6c1dypdmku25s26iyu5z4chgkm7rwm",
+        "session_generation": 1
+      },
+      "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjV9",
+      "data": {
+        "topics": [
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-01"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-02"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-03"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-04"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-05"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-06"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-07"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-08"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-09"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-10"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-11"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-12"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-13"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-14"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-15"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-16"
+          },
+          {
+            "topic": "workflow_run",
+            "key": "run-pl-17"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/topics",
+    "stage": "schema",
+    "keyword": "maxItems"
+  },
+  "defect": "at most 16 invalidate entries",
+  "repair": [
+    {
+      "op": "truncate",
+      "path": "/data/topics",
+      "max": 16
+    }
+  ]
+}

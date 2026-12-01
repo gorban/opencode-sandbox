@@ -1,0 +1,1178 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "schema-gaps",
+  "_origin": "neutral",
+  "note": "Each use is a frame that follows the design where the schema cannot hold it. The patch is the smallest change that makes the frame valid; contract-conformance.spec.ts proves the frame is invalid without it and valid with it, and that every gap is still needed. Delete a use when the schema or the design changes.",
+  "gaps": [
+    {
+      "id": "replayed-flag",
+      "design": "A replay returns the stored result with replayed true (1.3 L788, L937; 1.10 L1361).",
+      "schema": "commands.schema.json response data is closed and has no replayed member."
+    },
+    {
+      "id": "stage-kind-terminal",
+      "design": "The pipeline has terminal stages completed, rejected and failed (3.4 (a) L2031-2033).",
+      "schema": "queries.schema.json $defs/stage_kind has no terminal kind (deterministic, ship_lane, scout_lane, parallel_lanes, wait_signal, human_gate_async, human_gate_blocking)."
+    },
+    {
+      "id": "supervision-escalation-leaf",
+      "design": "Design hi-3 is a host supervision escalation (source_kind supervision_escalation) that does not pause a lane (merge-map hi-3 row).",
+      "schema": "queries.schema.json $defs/inbox_get_decision requires source_kind host_workflow_engine, lane_paused true and the run fields; no leaf carries a host escalation. The patch relabels source_kind and lane_paused (the gap subject) and adds fabricated run fields only to prove the rest valid."
+    },
+    {
+      "id": "surface-title-required",
+      "design": "Design surfaces kv_table, lane_health_matrix, timeline_log, sparkline_series, action_chips and metric_kpi have no title (merge-map workflow_surfaces row).",
+      "schema": "surface.schema.json: every surface requires title."
+    },
+    {
+      "id": "text-template",
+      "design": "Design hi-1 and hi-3 are filled templates: a code with typed parameters, never one builtin string (4.1 L2428-2433, merge-map hi-1 and hi-3 rows).",
+      "schema": "queries.schema.json inbox leaves carry title and summary_md as Authored only; there is no code-plus-parameters member."
+    },
+    {
+      "id": "workflow-entry-body-source",
+      "design": "The crew thread carries the [Workflow: id] badge, a host-voice builtin line (3.4 L2182).",
+      "schema": "queries.schema.json $defs/thread_entry (workflow leaf): body sources are operator, orchestrator and sandbox, never builtin."
+    },
+    {
+      "id": "workflow-origin-fixture",
+      "design": "The decision gate runs in the fixture-server-only workflow fixture/choose-review-order (3.4 (a) L2038-2042; fixtures.md L19). Whether 3.3 L1995 ((builtin|user)/<slug>) applies to it, and which origin it carries, is an open question: the fixtures keep the design name and origin fixture.",
+      "schema": "queries.schema.json $defs/workflow_origin holds builtin, operator and orchestrator. A fixture value must never enter the release schema, so the patch (fixture to builtin) exists only to prove the rest of the frame valid."
+    }
+  ],
+  "uses": [
+    {
+      "gap": "replayed-flag",
+      "file": "commands/resume.pairs.json",
+      "frame": "pair:1:response",
+      "patch": [
+        {
+          "op": "delete",
+          "path": "/data/replayed"
+        }
+      ]
+    },
+    {
+      "gap": "replayed-flag",
+      "file": "commands/start.pairs.json",
+      "frame": "pair:1:response",
+      "patch": [
+        {
+          "op": "delete",
+          "path": "/data/replayed"
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-change-review.json",
+      "frame": "query.workflow.definition:user/docs-lint",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-completed.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-completed.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-open-reject.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-open-reject.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-open-reject.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-open-reject.json",
+      "frame": "query.workflows.list",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/workflows/*/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-open.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-open.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-open.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-open.json",
+      "frame": "query.workflows.list",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/workflows/*/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-revised.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-decision-revised.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-revised.json",
+      "frame": "query.workflow.definition:fixture/choose-review-order",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-origin-fixture",
+      "file": "crew/pl-decision-revised.json",
+      "frame": "query.workflows.list",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/workflows/*/origin",
+          "table": {
+            "fixture": "builtin"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-evidence-spooled.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-evidence-spooled.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-expired.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-expired.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-open-advisory.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-open-advisory.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-open-advisory.json",
+      "frame": "query.workflow.definition:user/docs-lint",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-open.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-open.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-pin-anomaly-badid.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-pin-anomaly-badid.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-pin-anomaly-noplan.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-pin-anomaly-noplan.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-pin-anomaly-norun.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-pin-anomaly-norun.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-pin-anomaly.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-pin-anomaly.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-revised.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-revised.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-run-paused.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-run-paused.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-superseded.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-superseded.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-target-changed.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-target-changed.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-too-large-17.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-too-large-17.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-gate-too-large.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-gate-too-large.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-idle.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-lease-pending-o.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-lease-pending-o.json",
+      "frame": "query.workflow.definition:user/docs-lint",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-lease-pending.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-lease-withheld.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-changed.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-degraded.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-paused.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-recovered.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-reissued.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-restart-twice.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-resumed.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-ship-running.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-ship-running.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-verify-failed.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-verify-failed.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "crew/pl-verify-running.json",
+      "frame": "query.thread.events:crew-impl:pl-th-impl",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "stage-kind-terminal",
+      "file": "crew/pl-verify-running.json",
+      "frame": "query.workflow.definition:builtin/prd-delivery-pipeline",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/stages/*/kind",
+          "table": {
+            "terminal": "deterministic"
+          }
+        }
+      ]
+    },
+    {
+      "gap": "text-template",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.get:hi-1",
+      "patch": [
+        {
+          "op": "delete",
+          "path": "/data/text_template"
+        },
+        {
+          "op": "set",
+          "path": "/data/title",
+          "value": {
+            "text": "prd_m3a1 ready for human review",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        {
+          "op": "set",
+          "path": "/data/summary_md",
+          "value": {
+            "text": "All checkboxes complete except Human review. Commit 4be19c2.",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "supervision-escalation-leaf",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.get:hi-3",
+      "patch": [
+        {
+          "op": "relabel",
+          "path": "/data/source_kind",
+          "value": "host_workflow_engine"
+        },
+        {
+          "op": "relabel",
+          "path": "/data/lane_paused",
+          "value": true
+        },
+        {
+          "op": "set",
+          "path": "/data/workflow_run_id",
+          "value": "wf-0192"
+        },
+        {
+          "op": "set",
+          "path": "/data/expected_lane_seq",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "gap": "text-template",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.get:hi-3",
+      "patch": [
+        {
+          "op": "delete",
+          "path": "/data/text_template"
+        },
+        {
+          "op": "set",
+          "path": "/data/title",
+          "value": {
+            "text": "review-auth: no progress after 2 nudges",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        {
+          "op": "set",
+          "path": "/data/summary_md",
+          "value": {
+            "text": "Last meaningful change 38 min ago. Suggested check: inspect test runner output.",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "supervision-escalation-leaf",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.list",
+      "patch": [
+        {
+          "op": "relabel",
+          "path": "/data/items/2/source_kind",
+          "value": "host_workflow_engine"
+        },
+        {
+          "op": "relabel",
+          "path": "/data/items/2/lane_paused",
+          "value": true
+        },
+        {
+          "op": "set",
+          "path": "/data/items/2/workflow_run_id",
+          "value": "wf-0192"
+        }
+      ]
+    },
+    {
+      "gap": "text-template",
+      "file": "design/human-inbox.json",
+      "frame": "query.inbox.list",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/items/0/title",
+          "value": {
+            "text": "prd_m3a1 ready for human review",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        {
+          "op": "set",
+          "path": "/data/items/2/title",
+          "value": {
+            "text": "review-auth: no progress after 2 nudges",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:2",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:3",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:4",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:5",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:7",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "builtin",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "surface-title-required",
+      "file": "design/surfaces.catalog.json",
+      "frame": "query.run.surfaces:wf-0192:8",
+      "patch": [
+        {
+          "op": "set",
+          "path": "/data/surface/title",
+          "value": {
+            "text": "title",
+            "source": "orchestrator",
+            "truncated": false
+          }
+        }
+      ]
+    },
+    {
+      "gap": "workflow-entry-body-source",
+      "file": "events/pl-happy-path.json",
+      "frame": "script:5",
+      "patch": [
+        {
+          "op": "map",
+          "path": "/data/entries/0/body/source",
+          "table": {
+            "builtin": "orchestrator"
+          }
+        }
+      ]
+    }
+  ]
+}

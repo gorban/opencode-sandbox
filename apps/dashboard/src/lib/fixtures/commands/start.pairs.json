@@ -1,0 +1,1186 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "command-pairs",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "pairs": [
+    {
+      "name": "start.ok",
+      "scenario": "pl-idle",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "yields pl-lease-pending",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "Uz5R81B4opOidbwMrOi5E-IeNJ2CGQFNUKoXTXb6t8Q",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 101,
+        "data": {
+          "request_id": "apr-pl-01",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "start.replay-same-key",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "same key, same body: the stored result with replayed true in data (the schema has no replayed member)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "zZWoowDmSZCAF4aUcFUJm68Sa-9b_oilaxMiEzq-MGs",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 111,
+        "data": {
+          "request_id": "apr-pl-01",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            }
+          ],
+          "replayed": true
+        }
+      }
+    },
+    {
+      "name": "start.start-again",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "same fields, new key",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "_ty_o5Z2Z1w8rVd5Zo-Qdg2ysfyOF5tAxPCD75238To",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_ALREADY_PENDING"
+        }
+      }
+    },
+    {
+      "name": "start.other-name",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "a second card with another digest",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-02",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "8FFTTRY1TE-QhGlJMLc4iFCMHriJWlVdLpddE9WdwC0",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 111,
+        "data": {
+          "request_id": "apr-pl-07",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-07"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "start.same-name-other-brief",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "one byte different brief, same instance_name",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n!"
+          }
+        },
+        "idempotency_key": "fowo8mzNzDcvOjKY7S0TbCeXTZCRmlO8v0IlSvZTdA8",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_ALREADY_PENDING"
+        }
+      }
+    },
+    {
+      "name": "start.same-name-after-decided",
+      "scenario": "pl-ship-running",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "after apr-pl-01 is decided or expired",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n!"
+          }
+        },
+        "idempotency_key": "BsgGaReEph1_cg8xG3_7dnE6xhYdl0oFOSMVK5C7FxM",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 121,
+        "data": {
+          "request_id": "apr-pl-08",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-08"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "start.sixth-field",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request_invalid": {
+        "error": "FRAME_INVALID",
+        "path": "/params/inputs/extra_field",
+        "keyword": "additionalProperties"
+      },
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n",
+            "extra_field": "x"
+          }
+        },
+        "idempotency_key": "BSqV-xcFo8CM9m3iix698jbDOnt4JISTrbLqLKaNYAI",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "FRAME_INVALID"
+        }
+      }
+    },
+    {
+      "name": "start.missing-field",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request_invalid": {
+        "error": "FRAME_INVALID",
+        "path": "/params/inputs/task_title",
+        "keyword": "required"
+      },
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "ShJHrGZAk6s3DYGSw3R0938g5ywK_OI5JzswZqB4-R0",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "FRAME_INVALID"
+        }
+      }
+    },
+    {
+      "name": "start.over-maxlength",
+      "scenario": "pl-idle",
+      "note": "a value over maxLength (63): a broken form",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request_invalid": {
+        "error": "FRAME_INVALID",
+        "path": "/params/inputs/instance_name",
+        "keyword": "maxLength"
+      },
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "T0SPwzBHooehiOze4wRpYjytsJ8_yyQypehaR85ZR8o",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "FRAME_INVALID"
+        }
+      }
+    },
+    {
+      "name": "start.bidi-title",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship \u202egate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "23wPVn9vSo7BSaRBPlKPIdr_ugfgYTPYCRxyXsBxOvY",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "task_title",
+          "reason": "forbidden_char"
+        }
+      }
+    },
+    {
+      "name": "start.cr-brief",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "line one\rline two"
+          }
+        },
+        "idempotency_key": "HBVdaeSdb1RBR6XnqU98YFNV_CEz83CLpzJzmHOxsI8",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "task_brief_md",
+          "reason": "forbidden_char"
+        }
+      }
+    },
+    {
+      "name": "start.nbsp-title",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "\u00a0\u00a0\u00a0\u00a0\u00a0",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "trAGkkzslcPvckrPDfWDnCitasQzyTNomBRiScyce0M",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "task_title",
+          "reason": "blank"
+        }
+      }
+    },
+    {
+      "name": "start.brief-too-long",
+      "scenario": "pl-idle",
+      "note": "8,193 bytes in 2,731 three-byte characters (under maxLength in code points)",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac"
+          }
+        },
+        "idempotency_key": "AOv5sSfB-sbuoqyJbo1BmjeLZG2iQmVQobqfztIcyIk",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "task_brief_md",
+          "reason": "too_long"
+        }
+      }
+    },
+    {
+      "name": "start.title-too-long",
+      "scenario": "pl-idle",
+      "note": "202 bytes in 101 two-byte characters",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "sRqr-0pzzsewxSnGGL9hMhXq7AdGMw3GmHS8RBpaKXw",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "task_title",
+          "reason": "too_long"
+        }
+      }
+    },
+    {
+      "name": "start.bad-name",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "a_b",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "kFaXYLBpIw2PxB4rxrYZ5ExSR6W2ixCMNdX9vXZD0yY",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "instance_name",
+          "reason": "pattern"
+        }
+      }
+    },
+    {
+      "name": "start.bad-repo",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "a/b",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "DW92R-nbg3CedudHXok8dM_eDaf-LRZ8BId-xDNI4h4",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "repo_id",
+          "reason": "pattern"
+        }
+      }
+    },
+    {
+      "name": "start.bad-commit",
+      "scenario": "pl-idle",
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "P7rW8jLqdruiu0ePAEkG7j6mutUYqQivIQnh3fF3KvI",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_INPUTS_INVALID",
+          "field": "base_commit_sha",
+          "reason": "pattern"
+        }
+      }
+    },
+    {
+      "name": "start.frame-too-large",
+      "scenario": "pl-idle",
+      "expand": {
+        "frame_bytes": 20481,
+        "pad": "whitespace outside strings"
+      },
+      "host_expect": [
+        "nothing stored",
+        "no dashboard_ops row",
+        "no workflow_runs row"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "XYsu466YtuXFxt1RRj00GkjBw2DXK7DgpvaCOzpQC_s",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "FRAME_TOO_LARGE"
+        }
+      }
+    },
+    {
+      "name": "start.name-in-use",
+      "scenario": "pl-ship-running",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "an active run holds the name",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Another title",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "J1S_IfQeJEZG4Sms6namTVQgCymUqsd2zZOKj_SkJI0",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "START_ALREADY_PENDING"
+        }
+      }
+    },
+    {
+      "name": "start.stale-plan",
+      "scenario": "pl-idle",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "other workflow_plan_digest (an intentionally wrong digest)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "eQz8s65OSBFXXic3HkhGlE4WtLAxCK98LYYe_qNOmQQ",
+        "binding": {
+          "workflow_plan_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "DIGEST_MISMATCH"
+        }
+      }
+    },
+    {
+      "name": "start.at-capacity",
+      "scenario": "pl-idle",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "16 active runs (host-side setup)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "op": "command.workflow.start",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": "Ship Wave 1 gate",
+            "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+          }
+        },
+        "idempotency_key": "Ac34GGRt4IPdEbIo4G1ohBkk9us0YPkI6JfWx4qv2jo",
+        "binding": {
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CAPACITY_EXCEEDED"
+        }
+      }
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/pairs/0/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/0/response/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/1/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/1/response/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/2/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/3/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/3/response/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/4/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/5/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/5/response/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/6/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/7/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/8/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/9/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/10/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/11/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/12/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/13/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/14/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/15/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/16/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/17/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/18/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/pairs/20/request/binding/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    }
+  ]
+}

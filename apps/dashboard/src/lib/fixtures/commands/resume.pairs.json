@@ -1,0 +1,445 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "command-pairs",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "pairs": [
+    {
+      "name": "resume.approve.ok",
+      "scenario": "pl-restart-recovered",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "resumes exactly the displayed set; one-use",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "xli2TbujQdE1_u5YWGsXsjTBCEWZq5wyBbFtOERmm_4",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 303,
+        "data": {
+          "status": "approved",
+          "receipt_id": "rcpt-rs-01",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-02"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-05"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "resume.replay-same-key",
+      "scenario": "pl-resumed",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "the stored result with replayed true in data (the schema has no replayed member)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "ZBxRu14q7UTWv8P2tkaP36OJKAijQBk_6q6lp7AXq74",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 306,
+        "data": {
+          "status": "approved",
+          "receipt_id": "rcpt-rs-01",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-02"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-05"
+            },
+            {
+              "topic": "header"
+            }
+          ],
+          "replayed": true
+        }
+      }
+    },
+    {
+      "name": "resume.unsettled",
+      "scenario": "pl-restart-recovered",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "one success shown once; no second key",
+      "fault_transport": "first reply OPERATION_UNSETTLED with retry_after_ms; a same-key retry is the replayed success",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "KcrzhDowXvLIGGsN0DeYLf4sCrz6L6EzRdtM00GYdGk",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "OPERATION_UNSETTLED",
+          "retry_after_ms": 1000
+        }
+      }
+    },
+    {
+      "name": "resume.second-key",
+      "scenario": "pl-resumed",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "same binding, new idempotency key",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "GQxDS5tmzv_IPLxPLuylgInB8zG2YlQf7AOCnopXE_Y",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "APPROVAL_NOT_PENDING"
+        }
+      }
+    },
+    {
+      "name": "resume.stale-incarnation",
+      "scenario": "pl-restart-twice",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "the apr-pl-02 binding in pl-restart-twice; generations 7 and 8 stay unused; checks the daemon_incarnation fence",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "dju1qDOgtazFeTL5dok-i6cbvDuUpZ7hgiNg1jU4xr4",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CARD_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resume.changed",
+      "scenario": "pl-restart-changed",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": "run-pl-05 paused by the operator after display; nothing resumed",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "xYSUCmT26zeDRtclc0aTbZLO4PEIf-kixdfETI7OzKg",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CARD_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resume.held-apart-changed",
+      "scenario": "pl-restart-paused",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk",
+        "prdn-held-apart-reread"
+      ],
+      "note": "a held-apart run state_version moves after display; skipped until PRD N re-read lands",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "hsluaQ-kOQH414p--aBzEhDgvEtfG2NBIzWRsinLpkM",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "CARD_SUPERSEDED"
+        }
+      }
+    },
+    {
+      "name": "resume.degraded",
+      "scenario": "pl-restart-degraded",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide",
+        "prdn-resume-reachable-effects",
+        "prdn-resume-fence-walk"
+      ],
+      "note": ".coord_degraded is set: every command is refused before a row is written",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "2wOlOB4B3pktt8i3XWgWhVU_796klG1isc6IkN3w_rE",
+        "binding": {
+          "request_id": "apr-pl-02",
+          "revision": 1,
+          "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dh6c4q6pirrjy4djjjby3wmighp",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STORE_DEGRADED"
+        }
+      }
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/pairs/0/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/1/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/2/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/3/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/4/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/5/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/6/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/pairs/7/request/binding/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    }
+  ]
+}
