@@ -1,6 +1,7 @@
 """Pure synthetic body observations for the stock patch pilot."""
 
 from dataclasses import FrozenInstanceError, asdict
+import sys
 import unittest
 
 from check_receipts import MAX_BYTES, PHASES, Refusal, check_pilot
@@ -166,22 +167,26 @@ class WorkerIngressTests(unittest.TestCase):
             (b'{"private-marker":', "JSON"),
             (b'{"input":"private-marker","tools":null}', "INVENTORY"),
         ):
-            with self.subTest(reason=reason):
-                try:
-                    observe_worker_ingress(raw, phase="initial", capture_id="capture-a")
-                except Refusal as exc:
-                    self.assertEqual(str(exc), reason)
-                    self.assertIsNone(exc.__cause__)
-                    self.assertIsNone(exc.__context__)
-                    frame = exc.__traceback__
-                    producer_locals = []
-                    while frame is not None:
-                        if frame.tb_frame.f_globals is vars(observe_pilot_ingress):
-                            producer_locals.append(dict(frame.tb_frame.f_locals))
-                        frame = frame.tb_next
-                    self.assertEqual(producer_locals, [{"reason": reason}])
-                else:
-                    self.fail("Expected a fixed refusal")
+            with self.subTest(reason=reason), self.assertRaises(Refusal):
+                self.observe_and_check_refusal_traceback(raw, reason)
+
+    def observe_and_check_refusal_traceback(self, raw, reason):
+        try:
+            observe_worker_ingress(raw, phase="initial", capture_id="capture-a")
+        finally:
+            # Inspect the active refusal before assertRaises clears its traceback.
+            refusal = sys.exception()
+            if isinstance(refusal, Refusal):
+                self.assertEqual(str(refusal), reason)
+                self.assertIsNone(refusal.__cause__)
+                self.assertIsNone(refusal.__context__)
+                frame = refusal.__traceback__
+                producer_locals = []
+                while frame is not None:
+                    if frame.tb_frame.f_globals is vars(observe_pilot_ingress):
+                        producer_locals.append(dict(frame.tb_frame.f_locals))
+                    frame = frame.tb_next
+                self.assertEqual(producer_locals, [{"reason": reason}])
 
     def test_refuses_synthetic_declaration_digests_given_matching_body_and_capture_pins(self):
         receipts, manifest = pilot_fixture()

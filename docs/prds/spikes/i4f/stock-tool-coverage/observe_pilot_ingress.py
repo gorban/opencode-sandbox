@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Literal
+from typing import Literal, cast
 
 from check_receipts import (
     MAX_BYTES, PHASES, PILOT_DECLARATIONS, Refusal, digest, enum, identity, integer,
@@ -61,7 +61,7 @@ def _observe_declarations(tools: object) -> tuple[ObservedDeclaration, ...]:
     require(type(tools) is list and len(tools) <= len(PILOT_DECLARATIONS), "INVENTORY")
     names = set()
     declarations = []
-    for tool in tools:
+    for tool in cast(list, tools):
         require(type(tool) is dict and type(tool.get("parameters")) is dict, "DECLARATION")
         name = tool.get("name")
         enum(tool.get("type"), "function")
