@@ -171,6 +171,15 @@ class CopyBackTest(unittest.TestCase):
         (self.out / "manifest.json").write_text("{not json\n")
         self.assert_refused("not valid JSON")
 
+    def test_refuses_a_deeply_nested_manifest_cleanly(self):
+        (self.out / "manifest.json").write_text("[" * 200_000 + "]" * 200_000)
+        self.assert_refused("nested too deeply")
+
+    def test_refuses_a_listed_name_below_a_regular_file_cleanly(self):
+        (self.out / "crew" / "keep.json").write_text("{}\n")
+        self.manifest(self.out, ["crew/keep.json/b.json"])
+        self.assert_refused("output file is missing")
+
     def test_checks_every_repository_target_before_writing(self):
         (self.out / "crew" / "b.json").write_text("{}\n")
         self.manifest(self.out, ["crew/a.json", "crew/b.json"])

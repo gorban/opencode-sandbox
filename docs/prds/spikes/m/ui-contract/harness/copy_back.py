@@ -15,7 +15,8 @@ then are the expected outputs read, each opened with O_NOFOLLOW:
 - schema: index.json and DIGEST.
 
 Sizes and entry counts are capped, every target is checked before the first
-write, and files are written through random temporary names.
+write, and files are written through random temporary names. File and
+directory modes follow the caller's umask; run.sh sets 022.
 """
 
 import json
@@ -103,15 +104,15 @@ def check_name(rel):
 def read_output(out_dir, rel):
     try:
         return read_regular(os.path.join(out_dir, rel))
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         fail(f"output file is missing: {rel!r}")
 
 
 def listed(manifest_bytes):
     try:
         manifest = json.loads(manifest_bytes)
-    except ValueError:
-        fail("manifest.json is not valid JSON")
+    except (ValueError, RecursionError):
+        fail("manifest.json is not valid JSON or is nested too deeply")
     files = manifest.get("files") if isinstance(manifest, dict) else None
     if not isinstance(files, dict):
         fail("manifest.json has no files object")
