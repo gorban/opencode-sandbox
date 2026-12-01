@@ -143,6 +143,15 @@ static int setup_stdio(const int *pipes)
 int fixture_clone(int cgroup, int *pidfd, const char *root, const int *fds,
                   const char *binary, const char *profile, const char *scenario)
 {
+    /* Keep a bounded, writable argv entry without modifying the caller's input. */
+    char scenario_arg[32];
+    size_t scenario_len = strnlen(scenario, sizeof(scenario_arg));
+    if (scenario_len == sizeof(scenario_arg)) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(scenario_arg, scenario, scenario_len + 1);
+
     struct clone_args args = {
         .flags = CLONE_INTO_CGROUP | CLONE_PIDFD | CLONE_NEWUSER | CLONE_NEWNS |
                  CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP,
@@ -157,13 +166,13 @@ int fixture_clone(int cgroup, int *pidfd, const char *root, const int *fds,
         _exit(125);
     if (private_root(root, binary, profile) || setup_stdio(fds) ||
         dup3(fds[4], 3, O_CLOEXEC) < 0 || syscall(SYS_close_range, 4, ~0U, 0) ||
-        drop_caps() || restrict_holder(strcmp(scenario, "detached") == 0) ||
+        drop_caps() || restrict_holder(strcmp(scenario_arg, "detached") == 0) ||
         setrlimit(RLIMIT_CORE, &(const struct rlimit){0, 0}) ||
         prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
         _exit(125);
     if (!release(3) || close(3))
         _exit(125);
-    char *const argv[] = { "native", (char *)scenario, NULL };
+    char *const argv[] = { "native", scenario_arg, NULL };
     char *const env[] = {
         "HOME=/state", "XDG_CONFIG_HOME=/state", "XDG_CACHE_HOME=/state",
         "XDG_DATA_HOME=/state", "XDG_STATE_HOME=/state", "TMPDIR=/tmp",
