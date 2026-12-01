@@ -21,6 +21,7 @@ from oc_workflow.errors import (
     ERR_BATCH_CARD_EXPIRED,
     ERR_CARD_NOT_FOUND_OR_PRIOR_INCARNATION,
     ERR_CARD_SELECTION_MISMATCH,
+    ERR_CARD_SUPERSEDED,
     ERR_DAEMON_INCARNATION_MISMATCH,
     ERR_DEGRADED_HALT_RECOVERY_REQUIRED,
     ERR_LEASE_EXPIRED_REVOKE_REQUIRED,
@@ -62,6 +63,7 @@ from oc_workflow.ports import (
     WorkflowResumeBatchEntry,
     compute_resume_batch_card_digest,
 )
+from oc_workflow.spool import OrphanSpoolCleanupReport, cleanup_orphan_gate_spools
 from oc_workflow.staging import (
     StagingCleanupReport,
     WorkflowStagingManager,
@@ -147,6 +149,7 @@ class BootResult:
     revoked_run_ids: tuple[str, ...] = ()
     fenced_step_keys: tuple[tuple[str, str], ...] = ()
     staging_cleanup_reports: tuple[StagingCleanupReport, ...] = ()
+    spool_cleanup_report: OrphanSpoolCleanupReport = OrphanSpoolCleanupReport()
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +206,8 @@ class _BootTxSummary:
     revoked_run_ids: list[str]
     fenced_step_keys: list[tuple[str, str]]
     staging_cleanup_targets: list[tuple[str, int]]
+    live_run_ids: frozenset[str]
+    open_gate_item_ids: frozenset[str]
 
 
 def _ascii_digest_equal(left: object, right: object) -> bool:
@@ -1182,6 +1187,12 @@ class WorkflowRestartController:
             )
             cleanup_reports.append(report)
 
+        spool_cleanup = cleanup_orphan_gate_spools(
+            self.store.state_dir,
+            live_run_ids=summary.live_run_ids,
+            open_gate_item_ids=summary.open_gate_item_ids,
+        )
+
         setter = getattr(self.lease_port, "set_daemon_incarnation", None)
         if callable(setter):
             setter(new_incarnation)
@@ -1210,6 +1221,7 @@ class WorkflowRestartController:
             revoked_run_ids=tuple(summary.revoked_run_ids),
             fenced_step_keys=tuple(summary.fenced_step_keys),
             staging_cleanup_reports=tuple(cleanup_reports),
+            spool_cleanup_report=spool_cleanup,
         )
 
     def _run_boot_transaction(self) -> _BootTxSummary:
@@ -1255,6 +1267,18 @@ class WorkflowRestartController:
                 boot_now_us=boot_now_us,
             )
             staging_targets = self._compute_staging_refcounts_in_tx(conn, failed_digests)
+            live_run_ids = frozenset(
+                str(r["run_id"])
+                for r in conn.execute(
+                    "SELECT run_id FROM workflow_runs WHERE status IN ('admitted_staging', 'running', 'paused')"
+                ).fetchall()
+            )
+            open_gate_item_ids = frozenset(
+                str(r["item_id"])
+                for r in conn.execute(
+                    "SELECT item_id FROM human_inbox_items WHERE status = 'open'"
+                ).fetchall()
+            )
             append_audit_log_in_tx(
                 conn,
                 actor=_SYSTEM_ACTOR,
@@ -1279,6 +1303,8 @@ class WorkflowRestartController:
             revoked_run_ids=revoked_ids,
             fenced_step_keys=fenced_step_keys,
             staging_cleanup_targets=staging_targets,
+            live_run_ids=live_run_ids,
+            open_gate_item_ids=open_gate_item_ids,
         )
 
     def _fail_staging_runs_in_tx(
@@ -1866,6 +1892,8 @@ class WorkflowRestartController:
                 remaining_limits_json=rem_json,
                 reserved_grant_generation=gen,
                 fresh_lease_expires_at_us=fresh_exp,
+                instance_name=str(run["instance_name"]),
+                reachable_effects=self._extract_reachable_effects_in_tx(conn, run),
             )
             for (run, head_hash, rem_json, fresh_exp), gen in zip(
                 eligible_specs, generations, strict=True
@@ -1907,6 +1935,53 @@ class WorkflowRestartController:
             card_digest=card_digest,
         )
 
+    def _extract_reachable_effects_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        run: Mapping[str, Any],
+    ) -> tuple[str, ...]:
+        plan_body = _verify_run_snapshot_in_tx(conn, run)
+        if plan_body is None:
+            return ()
+        raw_effects = plan_body.get("reachable_effects", ())
+        if not isinstance(raw_effects, (list, tuple)):
+            return ()
+        return tuple(sorted(str(e) for e in raw_effects if type(e) is str))
+
+    def _verify_held_apart_runs_unchanged_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        excluded: tuple[ExcludedPausedRun, ...],
+        *,
+        decision_now_us: int,
+    ) -> None:
+        """Re-read every held-apart run in tx; refuse CARD_SUPERSEDED on any drift (prdn-held-apart-reread)."""
+        for item in excluded:
+            row = conn.execute(
+                "SELECT * FROM workflow_runs WHERE run_id = ?",
+                (item.run_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["status"]) != "paused"
+                or int(row["state_version"]) != item.state_version
+            ):
+                raise WorkflowStaleError(
+                    ERR_CARD_SUPERSEDED,
+                    f"Held-apart run {item.run_id} changed state_version or status after card display",
+                )
+            live_reasons = self._paused_run_exclusion_reasons_in_tx(
+                conn, row, mint_now_us=decision_now_us
+            )
+            recorded_non_subset = tuple(
+                r for r in item.exclusion_reasons if r != "operator_unchecked"
+            )
+            if live_reasons != recorded_non_subset:
+                raise WorkflowStaleError(
+                    ERR_CARD_SUPERSEDED,
+                    f"Held-apart run {item.run_id} pause/exclusion reasons changed after card display",
+                )
+
     def approve_resume_batch(
         self,
         operator_session: OperatorSession,
@@ -1933,6 +2008,9 @@ class WorkflowRestartController:
             decision_now_us = self.clock.wall_us()
             if card.card_expires_at_us <= decision_now_us:
                 raise WorkflowStaleError(ERR_BATCH_CARD_EXPIRED, "Batch card expired before commit")
+            self._verify_held_apart_runs_unchanged_in_tx(
+                conn, card.excluded_runs_with_reasons, decision_now_us=decision_now_us
+            )
             expired_run_ids = self._find_expired_batch_runs_in_tx(
                 conn, card.eligible_entries, decision_now_us=decision_now_us
             )

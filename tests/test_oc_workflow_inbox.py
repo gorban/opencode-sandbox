@@ -29,6 +29,7 @@ from oc_workflow.errors import (
     WorkspaceProbeError,
 )
 from oc_workflow.inbox import (
+    AnomalyPinAssertion,
     CodeReviewPinAssertion,
     ERR_CURSOR_SNAPSHOT_CHANGED,
     ERR_INVALID_ACTION_FOR_REVISION,
@@ -41,8 +42,6 @@ from oc_workflow.inbox import (
     InboxSession,
     REDACTED_MARKER,
     _RejectedAuditLimiter,
-    _ResolveReject,
-    _resolve_target_lane_seq,
     compute_content_digest,
     compute_gate_dedupe_and_item_id,
     compute_review_pin_v2_sha256,
@@ -1174,7 +1173,7 @@ class TestHumanInboxService(unittest.TestCase):
                 (run_id,),
             )
 
-        # V3: SQL tamper of title without updating content_digest -> STALE_ITEM_REVISION
+        # V3: SQL tamper of title without updating content_digest -> anomaly -> normal tag fails TARGET_CHANGED (ruling 6.3)
         with self.h.store.write_tx() as conn:
             conn.execute(
                 "UPDATE human_inbox_items SET title = 'Tampered title' WHERE item_id = ?",
@@ -1182,7 +1181,7 @@ class TestHumanInboxService(unittest.TestCase):
             )
         with self.assertRaises(InboxResolveError) as ctx_v3:
             self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
-        self.assertEqual(ctx_v3.exception.code, ERR_STALE_ITEM_REVISION)
+        self.assertEqual(ctx_v3.exception.code, ERR_TARGET_CHANGED)
         with self.h.store.write_tx() as conn:
             conn.execute(
                 "UPDATE human_inbox_items SET title = 'Review PR changes' WHERE item_id = ?",
@@ -1304,21 +1303,21 @@ class TestHumanInboxService(unittest.TestCase):
         os.chmod(gate_dir, 0o700)
         os.chmod(diff_path, 0o400)
         os.chmod(gate_dir, 0o500)
-        orig_precheck = self.h.inbox._precheck_spool_outside_tx
+        orig_precheck = self.h.inbox._hash_spool_outside_mutex
 
-        def _toctou_precheck(cmd: InboxResolveCommand):
-            pre = orig_precheck(cmd)
+        def _toctou_precheck(run_id_arg: str | None, item_id_arg: str):
+            pre = orig_precheck(run_id_arg, item_id_arg)
             os.chmod(gate_dir, 0o700)
             os.chmod(diff_path, 0o600)
             os.chmod(diff_path, 0o400)
             os.chmod(gate_dir, 0o500)
             return pre
 
-        self.h.inbox._precheck_spool_outside_tx = _toctou_precheck  # type: ignore[method-assign]
+        self.h.inbox._hash_spool_outside_mutex = _toctou_precheck  # type: ignore[method-assign]
         with self.assertRaises(InboxResolveError) as ctx_toctou:
             self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rej_cmd)
         self.assertEqual(ctx_toctou.exception.code, ERR_TARGET_CHANGED)
-        self.h.inbox._precheck_spool_outside_tx = orig_precheck  # type: ignore[method-assign]
+        self.h.inbox._hash_spool_outside_mutex = orig_precheck  # type: ignore[method-assign]
 
         # 6. P1-2: FD-leak regression tests on open_gate_spool_fds & compute_spool_artifact_digest errors
         fd_before = _open_fd_count()
@@ -1327,14 +1326,14 @@ class TestHumanInboxService(unittest.TestCase):
             side_effect=OSError("injected_stat_error"),
         ):
             with self.assertRaises(OSError):
-                self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+                self.h.inbox._hash_spool_outside_mutex(run_id, posted.item_id)
         self.assertEqual(_open_fd_count(), fd_before)
 
         with mock.patch(
             "oc_workflow.inbox.compute_spool_artifact_digest",
             side_effect=WorkspaceProbeError("SPOOL_TAMPER", "injected"),
         ):
-            pre = self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+            pre = self.h.inbox._hash_spool_outside_mutex(run_id, posted.item_id)
         self.assertIsNotNone(pre)
         self.assertEqual(pre.error_code, "SPOOL_TAMPER")
         self.assertEqual(_open_fd_count(), fd_before)
@@ -1343,7 +1342,7 @@ class TestHumanInboxService(unittest.TestCase):
             "oc_workflow.inbox.open_gate_spool_fds",
             side_effect=WorkspaceProbeError("SPOOL_OPEN_FAIL", "injected"),
         ):
-            pre2 = self.h.inbox._precheck_spool_outside_tx(rej_cmd)
+            pre2 = self.h.inbox._hash_spool_outside_mutex(run_id, posted.item_id)
         self.assertIsNotNone(pre2)
         self.assertEqual(pre2.error_code, "SPOOL_OPEN_FAIL")
         self.assertEqual(_open_fd_count(), fd_before)
@@ -1370,16 +1369,21 @@ class TestHumanInboxService(unittest.TestCase):
         )
         self.assertTrue(item_view["pin_anomaly"])
         self.assertFalse(item_view["review_ready"])
+        self.assertEqual(item_view["pin_state"], "anomaly")
+        # Wave 1C (ruling 6.3): anomaly leaf omits all pins and pin inputs
+        self.assertNotIn("expected_repo_id", item_view)
+        self.assertNotIn("review_pin_v2_sha256", item_view)
 
+        # Normal-tagged frame on an anomaly row fails at tag match with TARGET_CHANGED
         approve_pins = CodeReviewPinAssertion(
             displayed_item_revision=1,
             displayed_content_digest=str(item_view["content_digest"]),
-            expected_lane_seq=int(item_view["expected_lane_seq"]),
-            expected_repo_id=str(item_view["expected_repo_id"]),
-            expected_base_commit_sha=str(item_view["expected_base_commit_sha"]),
-            expected_commit_sha=str(item_view["expected_commit_sha"]),
-            expected_tree_oid=str(item_view["expected_tree_oid"]),
-            expected_artifact_digest=str(item_view["expected_artifact_digest"]),
+            expected_lane_seq=int(posted.item_revision),
+            expected_repo_id=_REPO_ID,
+            expected_base_commit_sha=BASE_SHA,
+            expected_commit_sha=COMMIT_SHA,
+            expected_tree_oid=TREE_OID,
+            expected_artifact_digest=spool.artifact_digest,
             review_pin_v2_sha256=corrupt_pin,
         )
         approve_cmd = InboxResolveCommand(
@@ -1392,23 +1396,31 @@ class TestHumanInboxService(unittest.TestCase):
             self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, approve_cmd)
         self.assertEqual(ctx_app.exception.code, ERR_TARGET_CHANGED)
 
-        # Poisoned non-hex cmd.pins must NEVER be trusted; recovery succeeds & verified_review_pin_v2_sha256 is None!
-        poisoned_pins = CodeReviewPinAssertion(
+        # Anomaly-tagged non-reject actions are refused INVALID_ACTION_FOR_REVISION (ruling 6.4)
+        anom_pins = AnomalyPinAssertion(
             displayed_item_revision=1,
             displayed_content_digest=str(item_view["content_digest"]),
-            expected_lane_seq=999,
-            expected_repo_id="attacker-repo",
-            expected_base_commit_sha=bad_hex,
-            expected_commit_sha=bad_hex,
-            expected_tree_oid=bad_hex,
-            expected_artifact_digest=bad_hex,
-            review_pin_v2_sha256=bad_hex,
         )
+        for bad_act in ("approve", "mark_reviewed", "request_changes"):
+            with self.assertRaises(InboxResolveError) as ctx_bad_act:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=posted.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id=bad_act,
+                        pins=anom_pins,
+                    ),
+                )
+            self.assertEqual(ctx_bad_act.exception.code, ERR_INVALID_ACTION_FOR_REVISION)
+
+        # Anomaly-tagged reject succeeds, recording live row observed_* pins & settling 'cancelled'
         rec_cmd = InboxResolveCommand(
             item_id=posted.item_id,
             owner_scope=f"run:{run_id}",
-            action_id="request_changes",
-            pins=poisoned_pins,
+            action_id="reject",
+            pins=anom_pins,
             note="Recovering pin_anomaly gate",
         )
         res = self.h.inbox.resolve_item(self.h.operator_dash, self.h.session, rec_cmd)
@@ -1423,7 +1435,7 @@ class TestHumanInboxService(unittest.TestCase):
         self.assertEqual(
             res.receipt.observed_pins["observed_review_pin_v2_sha256"], corrupt_pin
         )
-        self.assertEqual(res.transition.next_state_name, "implement_and_review")
+        self.assertEqual(res.transition.run_status, "cancelled")
 
     def test_v12_note_bounds_surrogate_bidi_nul_and_channel_role_denial(self) -> None:
         run_id, _, _, posted = self.h.start_run_at_human_gate()
@@ -2010,24 +2022,6 @@ class TestHumanInboxService(unittest.TestCase):
                 rej_cmd,
             )
         self.assertEqual(ctx_bad_sess.exception.code, ERR_SESSION_FENCED)
-
-        # 3. pin_anomaly recovery rejects non-int / invalid expected_lane_seq cleanly
-        for bad_seq in (None, "corrupt", True, 0, -1):
-            with self.assertRaises(_ResolveReject) as ctx_bad_seq:
-                _resolve_target_lane_seq(
-                    {"expected_lane_seq": bad_seq},
-                    rej_cmd,
-                    anomaly_non_approving=True,
-                )
-            self.assertEqual(ctx_bad_seq.exception.reason_code, ERR_STEP_SUPERSEDED)
-        self.assertEqual(
-            _resolve_target_lane_seq(
-                {"expected_lane_seq": 3},
-                rej_cmd,
-                anomaly_non_approving=True,
-            ),
-            3,
-        )
 
 
 if __name__ == "__main__":

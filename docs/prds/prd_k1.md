@@ -330,6 +330,53 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     runs `parse_tree` over the repository's own tree, so a PR that would break the consumer
     fails its own tests. A dry run of the real checkout passed for `main` at `370d940`
     (718 files) and for PR #211.
+  - Second attempt, 2026-12-01 (#213 merged as `d60b800`): `validate` measured `main`, and
+    the scanner ran in the rootless sandbox and published analysis `1645c21a…` (task
+    `AaIwLy5g…`). Sonar imported coverage for the first time: 862 lines to cover with 17
+    uncovered, and 230 conditions with 16 uncovered, equal to the trusted measurement. Then
+    `confirm` refused the task: for the main branch SonarQube Cloud leaves the task's `branch`
+    empty, and `task_snapshot` required `'main'`. So no baseline receipt was kept, PR runs had
+    nothing to compare against, and the owner rolled back after about 13 minutes. PRs pushed in
+    that window (#185, #212, #215, #216) were left without a Sonar check until a new push.
+  - The fix (`sonar-ci-main-task`) accepts an empty `branch` on a `main` task, still with no
+    `pullRequest`. The exact task ID and its analysis ID remain the binding. A replay of the
+    whole `main` `confirm` against the published analysis, with Sonar's token-free reads,
+    passed with this change: task, analysis identity, gate (`ERROR`) and imported counters.
+  - Observed during that replay: `api/ce/component` ignores `branch` and `pullRequest` and
+    returns the project's latest task and the whole queue. So `task_snapshot` fails closed if
+    any other analysis is queued, or finishes first, while a run confirms. With automatic
+    analysis off, only K1-A scans compete. Under heavy PR traffic, watch how often runs fail
+    this way and need a re-run.
+  - `main`'s gate is `ERROR` under both methods. Automatic analysis already counted 1 new
+    issue (a C const cast). The scanner adds 3 S3415 issues in spike scripts, and 97.2%
+    coverage on new code, because the new-code definition is "previous version" and no
+    version was ever set. PR gates use only the PR's own changes.
+  - The PR #217 review found that a red `main` gate still blocked every PR. `scan` exited 1 for
+    any gate other than `OK`, so the receipt upload (GitHub's default `success()` condition)
+    was skipped, and PR runs accept only successful `main` runs. Now a verified `main` analysis
+    exits 0 and keeps its receipt whatever its gate says, with a warning naming the gate. The
+    receipt proves which analysis is `main`'s latest and what it imported, not that it passed.
+    Sonar's own check on the `main` commit still shows the failing gate. A PR's gate still
+    decides its run.
+  - Third attempt, 2026-12-01 (#217 merged as `8c059b8`): the `main` run succeeded end to end.
+    It confirmed analysis `6d645d1c…`, warned that `main`'s gate is `ERROR`, and kept
+    `sonar-baseline-8c059b8…`. The first PR, #211, failed in `validate` with "The open pull
+    request does not match the approved head and base". `resolve` required GitHub's
+    `base.sha` to equal the current `main`, but that field is `main` as of the PR's last push.
+    So every PR not pushed since the latest merge was refused, which was stricter than
+    "Require branches to be up to date", the rule the owner had deferred. Rolled back after
+    about 8 minutes.
+  - The fix (`sonar-ci-pr-base`), as the owner asked: a PR runs against the **latest** `main`,
+    without being updated to it. The consumer still binds each run to the current `main` tip,
+    whose analysis is the verified baseline that Sonar compares the PR with. It no longer
+    requires the PR's own `base.sha` to be that tip. The PR's changes are computed from the
+    merge base of the PR head and the current `main`, which is how Sonar's scanner finds the
+    PR's new lines, so the two counts still agree. The PR head is measured and checked,
+    because GitHub and Sonar attach the check to the head commit. The maintainer publisher
+    keeps the stricter rule.
+  - Still open: if `main` moves while a PR run is in progress (about five minutes), the run
+    stops without publishing. Nothing re-runs it, so that PR has no Sonar check until its next
+    push or a re-run of its producer. Watch how often this happens under real traffic.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
@@ -491,6 +538,12 @@ Revision 3 (`sonar-ci-coverage`) answers the PR #209 implementation review:
 - Switching on needs "Require branches to be up to date", or a revised Gate 1 verdict that
   accepts the owner's deferral.
 
+Revision 5 (`sonar-ci-pr-base`, after the third switch-on attempt):
+
+- A PR run compares the PR with the current `main` through their merge base, and no longer
+  requires the PR's `base.sha` to be the current `main`. Every other binding is unchanged: the
+  trusted code and the baseline are the current `main` tip, and the PR head is what is measured.
+
 Revision 4 answers the PR #209 re-review of `92e4c75` (security CLEAR, two P3s):
 
 - The trust claim is narrowed. PR tests and measured source can affect the in-process coverage
@@ -593,8 +646,9 @@ if run.event == 'push':
 else:
     n = meta.pr (a claim: run.pull_requests is empty for fork PRs)
     revision = sonar_checkout.resolve(github, head=run.head_sha, base=M, number=n)
-        # existing check: PR n is open, targets main of this repository, base.sha == M,
-        # head.sha == run.head_sha, branch name matches a strict pattern
+        # PR n is open, targets main of this repository, head.sha == run.head_sha, and its
+        # branch name matches a strict pattern. Its base.sha need not be M: the PR is compared
+        # with M through their merge base (pr_base_current=False; the publisher keeps base.sha == M)
     require revision.repository == run.head_repository.full_name
 source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
         # fetches main and the PR head into a private repo with object and size limits,
@@ -680,13 +734,15 @@ scanner in its container, as with the publisher.
 | Artifact missing, extra, oversized or malformed, or holding a report | `validate` fails. `scan`, the only job with the Environment, never starts | Re-run the producer |
 | The PR's core suites fail, or are missing, in the measurement container | `validate` fails | Fix the tests |
 | PR claim mismatch (number, head, base, repository) | `validate` fails | Investigate; possible spoofing |
-| PR's `base.sha` is not the current `main` (the existing `resolve` check) | Fails | Update the branch; required anyway under (b) |
-| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | A PR updates, which (b) requires anyway, or re-runs the producer. On `main`, the newer run publishes |
-| PR head or `main` moved before the scan | Skips with a notice | The newer run publishes |
+| PR's `base.sha` is older than the current `main` | Accepted. The PR is compared with the current `main` through their merge base | None needed |
+| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | On `main`, the newer run publishes. A PR's producer does not run again when only `main` moves: re-run it, or wait for the PR's next push. The branch need not be updated |
+| PR head moved before the scan | Skips with a notice | The push started a newer producer run, which publishes |
+| `main` moved before the scan | Skips with a notice | On `main`, the newer run publishes. For a PR, re-run its producer or wait for its next push |
 | No verified baseline for `M`: no receipt, a receipt from another workflow, event or commit, Sonar's latest `main` analysis is not the receipt's, or its imported counters differ | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` producer, so its consumer publishes a baseline, then re-run this one |
 | Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
 | Automatic analysis on, or the gate policy changed | Fails before the scanner | The owner restores the reviewed settings |
 | Small-change ignoring on (`ignoredConditions`) | Fails after the scan, so the check is not accepted | The owner turns the setting off |
+| `main`'s own gate is `ERROR` | The `main` run succeeds, keeps its baseline and warns. Sonar's check on the `main` commit shows the failure | Fix `main`'s issues or coverage. PRs are not blocked |
 | No newer App 12526 check after the scan, or one that disagrees with the gate | Fails | Re-run |
 | Documentation-only PR, or no new coverable lines | Published. The coverage condition is accepted without a value only if both counts are 0 | None needed |
 | Scanner, network or Sonar error | Fails. A partial task is not confirmed | Re-run |

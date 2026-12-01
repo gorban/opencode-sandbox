@@ -153,7 +153,9 @@ def revision_for(run, base, number):
         return checkout.resolve(cloud.github, base, base)
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         fail('A pull request run must name a pull request')
-    revision = checkout.resolve(cloud.github, run['head_sha'], base, number)
+    # The PR is analyzed against the current main, the one Sonar compares it with, through their
+    # merge base. It need not be updated to that main first.
+    revision = checkout.resolve(cloud.github, run['head_sha'], base, number, pr_base_current=False)
     if revision.repository != run['head_repository']['full_name']:
         fail('The pull request head repository differs from the producer run')
     return revision
@@ -365,6 +367,13 @@ def scan(opts):
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})
         output('baseline', 'written')
+        # The baseline proves which analysis is main's latest and what it imported, not that
+        # main's gate passed. A failing main gate must not stop every PR from publishing; Sonar's
+        # own check on the main commit still shows it.
+        if outcome['gate'] != 'OK':
+            print(f"::warning::Main quality gate is {outcome['gate']}. Coverage was published and the "
+                  'baseline kept. See the Sonar check on this commit.')
+        return 0
     return int(outcome['gate'] != 'OK')
 
 

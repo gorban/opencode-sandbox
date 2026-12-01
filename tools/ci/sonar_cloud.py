@@ -97,10 +97,10 @@ def task_snapshot(revision, task, since):
         raise PublishError('A different Sonar task is current')
     if current['status'] != 'SUCCESS' or current['componentKey'] != PROJECT:
         raise PublishError('The exact Sonar task did not complete successfully')
-    pr = current.get('pullRequest')
+    branch, pr = current.get('branch'), current.get('pullRequest')
     if revision.number is None:
-        # The main-scoped response can omit the branch field. The published revision is verified separately.
-        valid = current.get('branch', 'main') == 'main' and pr is None
+        # SonarQube Cloud leaves `branch` empty on a task for the main branch (seen 2026-12-01).
+        valid = branch in (None, 'main') and pr is None
     else:
         valid = str(pr) == str(revision.number)
     if not valid or not ANALYSIS_ID.fullmatch(current.get('analysisId', '')):

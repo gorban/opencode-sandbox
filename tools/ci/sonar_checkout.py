@@ -34,7 +34,13 @@ class Revision:
     repository: str = REPOSITORY
 
 
-def resolve(read_github, head, base, number=None):
+def resolve(read_github, head, base, number=None, *, pr_base_current=True):
+    """The revision to analyze. `base` must be the current upstream main.
+
+    With `pr_base_current=False` (the K1-A consumer), a PR need not be updated to that main: it is
+    compared with it through their merge base, as Sonar compares a PR with its latest main analysis.
+    The maintainer publisher keeps the stricter rule, where the PR's own base must be `base`.
+    """
     remote_main = read_github('git/ref/heads/main')['object']['sha']
     if base != remote_main:
         raise PublishError('The approved base is no longer the current upstream main')
@@ -46,7 +52,7 @@ def resolve(read_github, head, base, number=None):
     source, target = pr['head'], pr['base']
     if (pr['number'] != number or pr['state'] != 'open'
             or target['repo']['full_name'] != REPOSITORY or target['ref'] != 'main'
-            or target['sha'] != base or source['sha'] != head or not source.get('repo')):
+            or (pr_base_current and target['sha'] != base) or source['sha'] != head or not source.get('repo')):
         raise PublishError('The open pull request does not match the approved head and base')
     branch = source['ref']
     if not re.fullmatch(r'[A-Za-z0-9_./+-]{1,240}', branch):

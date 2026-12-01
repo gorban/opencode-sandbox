@@ -60,6 +60,7 @@ from oc_workflow.errors import (
     ERR_WAVE1_N2_LIMIT_FORBIDDEN,
     ERR_WAVE1_SUPERVISION_UNSUPPORTED,
     ERR_WAVE1_SURFACE_UNSUPPORTED,
+    InboxResolveError,
     MaterializationError,
     WorkflowAuthError,
     WorkflowLeaseError,
@@ -69,6 +70,7 @@ from oc_workflow.errors import (
     WorkflowStoreError,
 )
 from oc_workflow.inbox import (
+    AnomalyPinAssertion,
     CodeReviewPinAssertion,
     GatePostRequest,
     HumanInboxService,
@@ -99,6 +101,7 @@ from oc_workflow.spool import (
     MAX_VERIFY_OUTPUT_BYTES,
     ProbeSnapshotResult,
     VerifyEvidence,
+    prepare_gate_spool,
     publish_gate_spool,
 )
 from oc_workflow.staging import WorkflowStagingManager
@@ -1536,6 +1539,8 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
                 action_id=action_id,
                 now_us=now_us,
                 receipt_digest="f" * 64,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=(action_id in ("approve", "mark_reviewed")),
             )
 
     def test_t2_12a_supervision_n2_metrics_and_limits_rejected(self) -> None:
@@ -2249,78 +2254,160 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
         assert tr_verify.next_step_id is not None
         gate_step_id = tr_verify.next_step_id
 
-        # Resolve request_changes through the real pin_anomaly non-approving recovery path
+        # Wave 1C (ruling 6.3/6.4/6.6): anomaly gate refuses request_changes and resolves via
+        # AnomalyPinAssertion + reject settling 'cancelled' with observed_pins only.
         commit_sha = "5" * 40
         tree_oid = "6" * 40
-        anomaly_note = "Row pin anomaly observed; rework from clean base"
-        _, posted, spool_pin, resolved = self._post_and_resolve_inbox_gate(
+        anomaly_note = "Row pin anomaly observed; cancel run"
+        inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=self.engine.daemon_incarnation,
+        )
+        with self.store.read_conn() as conn:
+            lane_row = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+            assert lane_row is not None
+            gate_lane_seq = int(lane_row["lane_seq"])
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(run_id, "main", gate_step_id, gate_lane_seq)
+        spool_pin = publish_gate_spool(
+            state_root=self.state_dir,
             run_id=run_id,
-            params=params,
-            gate_step_id=gate_step_id,
-            action_id="request_changes",
-            note=anomaly_note,
-            commit_sha=commit_sha,
-            tree_oid=tree_oid,
-            corrupt_row_for_anomaly=True,
+            item_id=item_id,
+            repo_id=params["repo_id"],
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha=params["base_commit_sha"],
+                commit_sha=commit_sha,
+                tree_oid=tree_oid,
+                diff_bytes=b"diff --git a/a.py b/a.py\n+anom\n",
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha=params["base_commit_sha"],
+                candidate_commit_sha=commit_sha,
+                candidate_tree_oid=tree_oid,
+                output_excerpt="42 passed",
+            ),
+        )
+        posted = inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=gate_lane_seq,
+                item_id=item_id,
+                title="Gate review",
+                summary_md="Review summary",
+                evidence={"profile_id": "unit"},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool_pin,
+                gate_ttl_us=3_600 * 1_000_000,
+                owner_scope=self.operator.identifier,
+                dedupe_key=dedupe_key,
+            )
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, posted.item_id),
+            )
+        view = inbox.get_item(
+            self.operator, owner_scope=self.operator.identifier, item_id=posted.item_id
+        )
+        self.assertEqual(view["pin_state"], "anomaly")
+        session = InboxSession(
+            session_id=self.operator.session_id,
+            principal_id=self.operator.identifier,
+            daemon_incarnation=self.engine.daemon_incarnation,
+            session_generation=1,
+            session_audit_id="audit-sess-1",
+        )
+        anom_pins = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(view["content_digest"]),
+        )
+        with self.assertRaises(InboxResolveError) as ctx_rc:
+            inbox.resolve_item(
+                self.operator,
+                session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=self.operator.identifier,
+                    action_id="request_changes",
+                    note=anomaly_note,
+                    pins=anom_pins,
+                ),
+            )
+        self.assertEqual(ctx_rc.exception.code, "INVALID_ACTION_FOR_REVISION")
+        resolved = inbox.resolve_item(
+            self.operator,
+            session,
+            InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=self.operator.identifier,
+                action_id="reject",
+                note=anomaly_note,
+                pins=anom_pins,
+            ),
         )
         self.assertTrue(resolved.receipt.pin_anomaly_recovery)
         self.assertIsNone(resolved.receipt.verified_pins)
         self.assertIsNotNone(resolved.receipt.observed_pins)
-        assert resolved.transition.next_step_id is not None
-        succ_step_id = resolved.transition.next_step_id
-
-        # Reopen store fresh (simulated restart) and stage successor from committed state only
-        self.store.close()
-        self.store = open_workflow_store(self.state_dir)
-        self.engine = WorkflowEngine(
-            self.store,
-            self.staging,
-            self.lease_port,
-            self.clock,
-            daemon_incarnation=INCARNATION_B,
-            boot_barrier_completed=True,
-        )
-        staged_anom = stage_successor_step_inputs_from_store(
-            store=self.store,
-            state_root=self.state_dir,
-            run_id=run_id,
-            lane_key="main",
-            successor_step_id=succ_step_id,
-        )
-        self.assertIsNotNone(staged_anom.feedback_path)
-        assert staged_anom.feedback_path is not None
-        fb = json.loads(staged_anom.feedback_path.read_text(encoding="utf-8"))
-        self.assertEqual(fb["provenance"], PROVENANCE_OPERATOR_DIRECTIVE)
-        self.assertTrue(fb["pin_anomaly_recovery"])
-        self.assertEqual(fb["source_gate_item_id"], posted.item_id)
-        self.assertEqual(fb["source_resolution_decision"], "request_changes")
-        self.assertEqual(fb["source_receipt_digest"], resolved.receipt.receipt_digest)
-        self.assertIn(anomaly_note, fb["feedback_note"])
-        # Observed pins MUST remain under observed_pins and NEVER promoted to authenticated source_* pins!
-        for forbidden_auth_key in (
-            "source_artifact_digest",
-            "source_commit_sha",
-            "source_tree_oid",
-            "source_base_commit_sha",
-            "source_repo_id",
-        ):
-            self.assertNotIn(forbidden_auth_key, fb)
-        self.assertEqual(fb["observed_pins"]["observed_commit_sha"], commit_sha)
-        self.assertEqual(fb["observed_pins"]["observed_tree_oid"], tree_oid)
+        assert resolved.receipt.observed_pins is not None
+        self.assertEqual(resolved.receipt.observed_pins["observed_commit_sha"], commit_sha)
+        self.assertEqual(resolved.receipt.observed_pins["observed_tree_oid"], tree_oid)
         self.assertEqual(
-            fb["observed_pins"]["observed_artifact_digest"], spool_pin.artifact_digest
+            resolved.receipt.observed_pins["observed_artifact_digest"], spool_pin.artifact_digest
         )
+        self.assertEqual(resolved.transition.run_status, "cancelled")
 
-        # Normal dispatch succeeds with verified anomaly handoff
-        d_succ = self.engine.schedule_next_step(run_id=run_id)
-        self.assertIsNotNone(d_succ)
-        assert d_succ is not None
-        self.assertEqual(d_succ.step_id, succ_step_id)
-        self.assertEqual(d_succ.feedback_sha256, staged_anom.feedback_sha256)
+        # Also verify missing-gate-receipt fail-closed path on a second run
+        run_id_2, params_2 = self._admit_pipeline_run("inst-missing-gate-receipt")
+        d_l2 = self.engine.schedule_next_step(run_id=run_id_2)
+        assert d_l2 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id_2,
+            step_id=d_l2.step_id,
+            lease_epoch=d_l2.lease_epoch,
+            grant_generation=d_l2.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d_v2 = self.engine.schedule_next_step(run_id=run_id_2)
+        assert d_v2 is not None
+        tr_v2 = self.engine.apply_step_or_tool_result(
+            run_id=run_id_2,
+            step_id=d_v2.step_id,
+            lease_epoch=d_v2.lease_epoch,
+            grant_generation=d_v2.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr_v2.next_step_id is not None
+        _, _, _, res_rc2 = self._post_and_resolve_inbox_gate(
+            run_id=run_id_2,
+            params=params_2,
+            gate_step_id=tr_v2.next_step_id,
+            action_id="request_changes",
+            note="Normal rework",
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            corrupt_row_for_anomaly=False,
+        )
+        assert res_rc2.transition.next_step_id is not None
+        succ_step_id = res_rc2.transition.next_step_id
+        run_id = run_id_2
 
         # Optional P3 nit: missing resolved inbox row for a completed gate_request_changes step fails closed
-        with self.store.write_tx() as conn:
-            conn.execute("DELETE FROM human_inbox_items WHERE item_id = ?", (posted.item_id,))
+        self.store.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.store.write_tx() as conn:
+                conn.execute("DELETE FROM human_inbox_items WHERE item_id = ?", (res_rc2.item_id,))
+        finally:
+            self.store.conn.execute("PRAGMA foreign_keys = ON")
         with self.assertRaises(WorkflowStoreError) as ctx_missing:
             stage_successor_step_inputs_from_store(
                 store=self.store,

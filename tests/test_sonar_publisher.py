@@ -170,6 +170,28 @@ class CheckoutTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             checkout.resolve(read, HEAD, BASE, 36)
 
+    def test_consumer_pr_need_not_be_updated_to_the_current_main(self):
+        # The third K1-A switch-on: GitHub's base.sha is main as of the PR's last push, so every PR
+        # not pushed since the latest merge failed. The consumer compares the PR with current main.
+        pr = github_pr()
+        pr['base']['sha'] = 'c' * 40
+
+        def read(endpoint):
+            return {'object': {'sha': BASE}} if endpoint == 'git/ref/heads/main' else pr
+
+        self.assertEqual(checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False), REVISION)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, BASE, 36)  # the maintainer publisher keeps its rule
+        for change in ({'state': 'closed'}, {'number': 35}):
+            with self.subTest(change=change), patch.dict(pr, change), self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        for side, key, value in (('base', 'ref', 'release'), ('head', 'sha', 'd' * 40)):
+            with self.subTest(side=side, key=key), patch.dict(pr[side], {key: value}), \
+                    self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, 'e' * 40, 36, pr_base_current=False)
+
     def test_tree_rejects_links_submodules_and_unsafe_paths(self):
         for mode, kind, path in [
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
@@ -289,17 +311,21 @@ class CloudTest(unittest.TestCase):
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
                 cloud.task_snapshot(REVISION, TASK, SINCE)
 
-    def test_main_task_without_branch_field_is_read_in_main_context(self):
-        main = checkout.Revision(BASE, BASE)
-        current = ce_task()
-        del current['branch'], current['pullRequest']
-        response = {'queue': [], 'current': current}
-        with patch.object(cloud, 'sonar', return_value=response) as sonar:
+    def test_main_task_as_sonarqube_cloud_reports_it(self):
+        # The task from the first main scan on 2026-12-01: Sonar leaves `branch` empty for main,
+        # and the consumer refused it, so no baseline was kept.
+        main = checkout.Revision(HEAD, HEAD)
+        current = dict(ce_task(), pullRequest=None, branch=None)
+        with patch.object(cloud, 'sonar', return_value={'queue': [], 'current': current}):
             self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
-            sonar.assert_called_once_with('ce/component', component=cloud.PROJECT, branch='main')
-            for key, value in [('branch', 'topic'), ('branch', None), ('pullRequest', '36')]:
-                with self.subTest(key=key, value=value), patch.dict(current, {key: value}), self.assertRaises(PublishError):
-                    cloud.task_snapshot(main, TASK, SINCE)
+            for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
+                               ('analysisId', '')]:
+                with self.subTest(key=key, value=value), patch.dict(current, {key: value}):
+                    if (key, value) == ('branch', 'main'):
+                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+                    else:
+                        with self.assertRaises(PublishError):
+                            cloud.task_snapshot(main, TASK, SINCE)
 
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
