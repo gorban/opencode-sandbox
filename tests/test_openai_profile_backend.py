@@ -1,25 +1,29 @@
 """Exercise registry and connection publication through the workstation facade."""
 
 from contextlib import contextmanager
+import fcntl
+from io import BytesIO
 import json
 from pathlib import Path
 import os
 import pwd
 import select
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_openai.acceptance import run_attended
-from oc_openai import cli
-from oc_openai.connection import Connection, ConnectionError
-from oc_openai.connection_state import Store
+from oc_openai import cli, historical_catalog
+from oc_openai.connection import Connection, ConnectionError, REFRESH_SECONDS
+from oc_openai.connection_state import MAX_STATE, Store
 from oc_openai.profile_backend import ProfileBackend
 from oc_openai.profiles import ProfileError
+from oc_openai.responses import API_HOST, AUTH_HOST, MODELS, OpenAITransport, TOKEN
 from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 from test_openai_live import Terminal, proposal_events
 from test_openai_worker import fixture_events
@@ -414,3 +418,418 @@ print(backend.disconnect())
         proof_requests = [call for call in self.transports[selected.directory].calls if call[0] == "synthetic"]
         self.assertEqual(len(proof_requests), 3)
         self.assertTrue(backend.disconnect())
+
+
+class MetadataTransport:
+    def __init__(self):
+        self.paths = []
+        self.models = [cli.MODEL, "other-model"]
+        self.sends = (None,)
+        self.on_send = lambda: None
+        self.on_complete = lambda: None
+        self.status = 200
+        self.cancel_after_response = False
+
+    def json(self, host, path, *, cancellation, dispatch, body=None, bearer=None):
+        self.paths.append((host, path))
+        if (host, path) == (AUTH_HOST, TOKEN):
+            dispatch(lambda: 1)
+            return 200, {
+                "access_token": "fixture-access",
+                "refresh_token": "fixture-replacement",
+                "scope": "chatgpt.tokens.use.direct",
+                "token_type": "bearer",
+                "expires_in": 3600,
+            }
+        if (host, path) != (API_HOST, MODELS):
+            raise AssertionError("unexpected transport destination")
+        for written in self.sends:
+            def send():
+                self.on_send()
+                return written
+            dispatch(send)
+        self.on_complete()
+        if self.cancel_after_response:
+            cancellation.cancel()
+        return self.status, {"models": [{"visibility": "list", "slug": slug} for slug in self.models]}
+
+
+class HistoricalCatalogTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-history-", dir=home)))
+        self.transport = MetadataTransport()
+        self.clock = lambda: 100
+        self.backend = ProfileBackend(self.root, connection=self.connection)
+        self.profile = self.seed("personal")
+        self.store = Store(self.profile.directory)
+        self.state = self.profile.directory / "state.json"
+        self.receipt = self.profile.directory / "historical-catalog.json"
+
+    def connection(self, path):
+        return Connection(path, transport=self.transport, clock=self.clock)
+
+    def seed(self, label):
+        candidate = self.backend.profiles.begin(label)
+        client = f"oaiapp_fixture-{label}"
+        store = Store(candidate.profile.directory)
+        with self.backend.profiles.publish(candidate, client):
+            with store.locked(create=True) as directory:
+                store.write(directory, {
+                    "client": client,
+                    "host_id": candidate.profile.host_id,
+                    "profile": f"private-fixture-profile-{label}",
+                    "subject": "private-fixture-subject",
+                    "generation": f"private-fixture-generation-{label}",
+                    "tokens": {"access": "fixture-access", "refresh": "fixture-refresh", "expiry": 1500},
+                })
+        return self.backend.profiles.selected()
+
+    def update_state(self, **updates):
+        with self.store.locked() as directory:
+            record = self.store.read(directory)
+            record.update(updates)
+            self.store.write(directory, record)
+
+    def read(self, *, backend=None):
+        return (backend or self.backend).read_historical_catalog("personal")
+
+    def assert_refused(self):
+        with self.assertRaisesRegex(ConnectionError, "^historical_catalog_unavailable$"):
+            self.read()
+
+    def test_only_explicit_verify_retains_allowlisted_history_and_keeps_original_result(self):
+        self.assertIsNone(self.read())
+        connection = self.connection(self.profile.directory)
+        self.assertEqual(connection.models(connection.binding()), tuple(self.transport.models))
+        self.backend.status()
+        self.assertFalse(self.receipt.exists())
+        self.transport.paths.clear()
+        original = self.state.read_bytes()
+        state_inode = self.state.stat().st_ino
+        terminal = Terminal([])
+        self.assertEqual(cli._run_verify(terminal, self.backend), 0)
+        self.assertEqual(self.transport.paths, [(API_HOST, MODELS)])
+        self.assertIn("gpt-6.2-sol, other-model", terminal.output[-1])
+        self.assertEqual(self.state.read_bytes(), original)
+        self.assertEqual(self.state.stat().st_ino, state_inode)
+
+        self.seed("work")
+        disallowed_transport = Mock(side_effect=AssertionError("historical read called transport"))
+        reopened = ProfileBackend(self.root, connection=lambda path: Connection(path, transport=disallowed_transport))
+        self.assertEqual(self.read(backend=reopened), historical_catalog.HistoricalCatalog(100, (cli.MODEL,)))
+        self.assertIsNone(reopened.read_historical_catalog("work"))
+        disallowed_transport.assert_not_called()
+        self.assertEqual(stat.S_IMODE(self.receipt.stat().st_mode), 0o600)
+        sidecar = self.receipt.read_text()
+        for marker in ("private-fixture", "fixture-access", "fixture-refresh", "oaiapp_fixture", "other-model"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, sidecar)
+
+    def test_projection_can_be_empty_but_refuses_duplicate_invalid_or_oversize_input(self):
+        self.transport.models = ["other-model"]
+        self.backend.verify()
+        previous = self.receipt.read_bytes()
+        self.assertEqual(self.read(), historical_catalog.HistoricalCatalog(100, ()))
+        self.clock = lambda: 110
+        for models in ([cli.MODEL, cli.MODEL], ["odd@model"], [f"model-{n}" for n in range(65)]):
+            with self.subTest(models=models):
+                self.transport.models = models
+                self.assertEqual(self.backend.verify().models, tuple(models))
+                self.assertEqual(self.receipt.read_bytes(), previous)
+
+    def test_missing_repeated_and_zero_dispatch_do_not_publish(self):
+        for sends in ((), (0,), (False,), (1, 1)):
+            with self.subTest(sends=sends):
+                self.transport.sends = sends
+                self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+                self.assertIsNone(self.read())
+
+    def test_positive_partial_send_can_finish_and_incomplete_transport_leaves_receipt_unchanged(self):
+        self.transport.sends = (1,)
+        self.backend.verify()
+        previous = self.receipt.read_bytes()
+        self.clock = lambda: 110
+        self.transport.on_complete = Mock(side_effect=ConnectionError("provider_network_error"))
+        with self.assertRaises(cli.RouteUnavailable):
+            self.backend.verify()
+        self.assertEqual(self.receipt.read_bytes(), previous)
+
+    def test_cancelled_response_adds_no_receipt_without_changing_verify_result(self):
+        self.transport.cancel_after_response = True
+        self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertIsNone(self.read())
+
+    def test_native_partial_write_must_finish_the_same_request(self):
+        body = json.dumps({"models": [{"visibility": "list", "slug": cli.MODEL}]}).encode()
+        reply = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+        )
+        local = Mock()
+        local.__enter__ = Mock(return_value=local)
+        local.__exit__ = Mock(return_value=False)
+        local.send.side_effect = [OSError("failed before a write"), 1, 1]
+        local.sendall.side_effect = [OSError("failed after a partial write"), None]
+        local.makefile.return_value = BytesIO(reply)
+        self.transport = OpenAITransport()
+        with patch("oc_openai.responses._connect", return_value=local):
+            for _ in range(2):
+                with self.assertRaises(cli.RouteUnavailable):
+                    self.backend.verify()
+                self.assertIsNone(self.read())
+            self.assertEqual(self.backend.verify().models, (cli.MODEL,))
+        self.assertEqual(local.send.call_count, 3)
+        self.assertEqual(local.sendall.call_count, 2)
+        self.assertEqual(self.read().models, (cli.MODEL,))
+
+    def test_provider_refusal_preserves_error_and_interrupt_closes_dispatch_fd(self):
+        self.transport.status = 503
+        with self.assertRaises(cli.RouteUnavailable):
+            self.backend.verify()
+        self.assertIsNone(self.read())
+
+        duplicates = []
+        real_fcntl = fcntl.fcntl
+
+        def observe_duplicate(fd, action, value=0):
+            duplicate = real_fcntl(fd, action, value)
+            if action == fcntl.F_DUPFD_CLOEXEC:
+                self.assertFalse(os.get_inheritable(duplicate))
+                duplicates.append(duplicate)
+            return duplicate
+
+        self.transport.status = 200
+        for interruption in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interruption=interruption):
+                self.transport.on_complete = Mock(side_effect=interruption)
+                with patch.object(fcntl, "fcntl", side_effect=observe_duplicate):
+                    with self.assertRaises(interruption):
+                        self.backend.verify()
+                duplicate = duplicates.pop()
+                with self.assertRaises(OSError):
+                    os.fstat(duplicate)
+                self.assertIsNone(self.read())
+
+    def test_capture_duplication_failure_retains_original_verify(self):
+        with patch.object(fcntl, "fcntl", side_effect=OSError("synthetic duplicate failure")):
+            self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertIsNone(self.read())
+
+    def test_same_byte_inode_replacement_after_send_cannot_publish(self):
+        initial = self.state.read_bytes()
+        original_inode = self.state.stat().st_ino
+
+        def replace_state():
+            temporary = self.state.with_name("synthetic-replacement")
+            temporary.write_bytes(initial)
+            temporary.chmod(0o600)
+            temporary.replace(self.state)
+            self.assertNotEqual(self.state.stat().st_ino, original_inode)
+
+        self.transport.on_complete = replace_state
+        self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertIsNone(self.read())
+
+    def test_same_bearer_refresh_then_old_token_restoration_cannot_publish(self):
+        initial_tokens = json.loads(self.state.read_bytes())["tokens"]
+
+        def replace_and_restore():
+            self.update_state(tokens={**initial_tokens, "refresh": "rotated-with-same-bearer"})
+            self.update_state(tokens=initial_tokens)
+
+        self.transport.on_complete = replace_and_restore
+        self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertIsNone(self.read())
+
+    def test_normal_refresh_keeps_same_grant_history(self):
+        self.backend.verify()
+        self.clock = lambda: 1485
+        connection = self.connection(self.profile.directory)
+        connection.models(connection.binding())
+        self.assertIn((AUTH_HOST, TOKEN), self.transport.paths)
+        self.assertEqual(json.loads(self.state.read_bytes())["tokens"]["refresh"], "fixture-replacement")
+        self.assertEqual(self.read(), historical_catalog.HistoricalCatalog(100, (cli.MODEL,)))
+
+    def test_disconnect_after_existing_success_check_prevents_publication(self):
+        connection = self.connection(self.profile.directory)
+        real_require_active = connection.require_active
+
+        def retire_after_check(binding):
+            real_require_active(binding)
+            separate = self.connection(self.profile.directory)
+            separate.begin_disconnect()
+
+        with (
+            patch.object(self.backend, "_connection", return_value=connection),
+            patch.object(connection, "require_active", side_effect=retire_after_check),
+        ):
+            self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertFalse(self.receipt.exists())
+        self.assert_refused()
+
+    def test_pending_registry_entry_disallows_publication_and_named_readback(self):
+        self.transport.on_complete = lambda: self.backend.profiles.begin("personal")
+        self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertFalse(self.receipt.exists())
+        self.assert_refused()
+
+    def test_lineage_replacement_and_cross_profile_copy_are_inert(self):
+        self.backend.verify()
+        saved = self.receipt.read_bytes()
+        other = self.seed("work")
+        other_receipt = other.directory / self.receipt.name
+        other_receipt.write_bytes(saved)
+        other_receipt.chmod(0o600)
+        self.assertIsNone(self.backend.read_historical_catalog("work"))
+        self.update_state(subject="new-subject")
+        self.assertIsNone(self.read())
+        self.update_state(subject="private-fixture-subject", generation="new-generation")
+        self.assertIsNone(self.read())
+        self.update_state(host_id=other.host_id + "-different")
+        self.assert_refused()
+        self.assertEqual(self.receipt.read_bytes(), saved)
+
+    def test_nonempty_or_unreadable_hold_census_disallows_history_without_recovery(self):
+        self.backend.verify()
+        marker = self.profile.directory / ".lease-hold-fixture"
+        marker.write_bytes(b"synthetic")
+        before = set(self.profile.directory.iterdir())
+        self.assert_refused()
+        self.assertEqual(set(self.profile.directory.iterdir()), before)
+        marker.unlink()
+        with patch.object(Store, "lease_hold_names", return_value=None):
+            self.assert_refused()
+
+    def test_unsettled_connection_states_are_refused(self):
+        self.backend.verify()
+        initial = json.loads(self.state.read_bytes())
+        cases = (
+            {"retiring": 105},
+            {"worker_retiring": True},
+            {"pending": {"expires": 105}},
+            {"refresh_pending": {"ticket": "fixture", "until": 105}},
+            {"scope_missing": True},
+            {"revocation_unconfirmed": True},
+            {"client": "different-client"},
+        )
+        for updates in cases:
+            with self.subTest(updates=updates):
+                with self.store.locked() as directory:
+                    self.store.write(directory, {**initial, **updates})
+                self.assert_refused()
+
+    def test_bounded_closed_schema_is_validated_before_lineage_comparison(self):
+        self.backend.verify()
+        raw = self.receipt.read_bytes()
+        payload = {**json.loads(raw), "lineage": "0" * 64}
+        malformed = (
+            json.dumps({**payload, "version": True}).encode(),
+            json.dumps({**payload, "version": 2}).encode(),
+            json.dumps({**payload, "observed_at": False}).encode(),
+            json.dumps({**payload, "observed_at": float("inf")}).encode(),
+            json.dumps({**payload, "models": [cli.MODEL, cli.MODEL]}).encode(),
+            json.dumps({**payload, "extra": True}).encode(),
+            b'{"version":1,"version":1}',
+            b" " * 257,
+        )
+        for data in malformed:
+            with self.subTest(data=data):
+                self.receipt.write_bytes(data)
+                self.assert_refused()
+        self.receipt.write_text(json.dumps(payload))
+        self.assertIsNone(self.read())
+
+    def test_unsafe_sidecar_does_not_change_state_or_verify(self):
+        self.backend.verify()
+        previous_state = self.state.read_bytes()
+        raw = self.receipt.read_bytes()
+        self.receipt.unlink()
+        other = self.profile.directory / "unrelated"
+        other.write_bytes(raw)
+        other.chmod(0o600)
+        for link in (self.receipt.symlink_to, lambda path: os.link(path, self.receipt)):
+            with self.subTest(link=link):
+                link(other)
+                self.assert_refused()
+                self.backend.verify()
+                self.assertEqual(other.read_bytes(), raw)
+                self.receipt.unlink()
+        self.receipt.write_bytes(raw)
+        self.receipt.chmod(0o640)
+        self.assert_refused()
+        self.assertEqual(self.state.read_bytes(), previous_state)
+
+    def test_pre_replace_failure_and_uncertain_directory_sync_leave_verify_result_intact(self):
+        self.backend.verify()
+        self.clock = lambda: 110
+        before = set(self.profile.directory.iterdir())
+        state = self.state.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("synthetic replace failure")):
+            self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertEqual(self.read().observed_at, 100)
+
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("synthetic directory sync failure")
+            real_fsync(fd)
+
+        with patch.object(os, "fsync", side_effect=fsync):
+            self.assertEqual(self.backend.verify().models, tuple(self.transport.models))
+        self.assertEqual(self.read().observed_at, 110)
+        self.assertEqual(set(self.profile.directory.iterdir()), before)
+        self.assertEqual(self.state.read_bytes(), state)
+
+    def test_receipt_mode_is_owner_read_write_even_with_restrictive_umask(self):
+        previous_mask = os.umask(0o777)
+        try:
+            result = self.backend.verify()
+        finally:
+            os.umask(previous_mask)
+        self.assertEqual(result.models, tuple(self.transport.models))
+        self.assertEqual(stat.S_IMODE(self.receipt.stat().st_mode), 0o600)
+        self.assertEqual(self.read().models, (cli.MODEL,))
+
+    def test_mode_setting_failure_leaves_prior_receipt_and_verify_result(self):
+        self.backend.verify()
+        self.clock = lambda: 110
+        previous = self.receipt.read_bytes()
+        entries = set(self.profile.directory.iterdir())
+        with patch.object(os, "fchmod", side_effect=OSError("synthetic mode-setting failure")) as set_mode:
+            result = self.backend.verify()
+        set_mode.assert_called_once()
+        self.assertEqual(result.models, tuple(self.transport.models))
+        self.assertEqual(self.receipt.read_bytes(), previous)
+        self.assertEqual(set(self.profile.directory.iterdir()), entries)
+        self.assertEqual(self.read().observed_at, 100)
+
+    def test_malformed_sidecar_is_ignored_by_near_limit_mandatory_state_operations(self):
+        connection = self.connection(self.profile.directory)
+        now, ticket = 100, "fixture-refresh-ticket"
+        with self.store.locked() as directory:
+            initial = self.store.read(directory)
+        tokens = {**initial["tokens"], "expiry": now + 10}
+        initial.update(tokens=tokens, padding="")
+        expected_growth = {"ticket": ticket, "until": now + REFRESH_SECONDS}
+        grown = {**initial, "refresh_pending": expected_growth}
+        initial["padding"] = "x" * (MAX_STATE - len(json.dumps(grown, allow_nan=False).encode()))
+
+        def refresh_intent():
+            with self.store.locked() as directory:
+                self.store.write(directory, initial)
+                before = self.state.read_bytes()
+                record = self.store.read(directory)
+                connection._decide_refresh_action(directory, record, tokens, ticket, now)
+            after = self.state.read_bytes()
+            self.assertLess(len(before), len(after))
+            self.assertEqual(len(after), MAX_STATE)
+            self.assertEqual(json.loads(after)["refresh_pending"], expected_growth)
+            return before, after
+
+        original = refresh_intent()
+        self.receipt.write_bytes(b"{" * MAX_STATE)
+        self.receipt.chmod(0o600)
+        self.assertEqual(refresh_intent(), original)
+        self.assertEqual(self.receipt.stat().st_size, MAX_STATE)
