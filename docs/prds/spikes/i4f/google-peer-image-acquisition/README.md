@@ -66,6 +66,9 @@ components for an isolated Fedora guest.
   before and after reap. Forced retirement is restricted to that child's
   pidfd and the exclusive role cgroup. Any unresolved custody prevents
   successful retirement.
+- `peer_guest_listener.py` ties the listening socket to the exact proxy
+  child through held guest procfs, cgroup and network-namespace evidence.
+  Its readback establishes a bounded observation of the current listener.
 
 Run the offline tests from the repository root.
 
