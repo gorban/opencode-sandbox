@@ -3,6 +3,10 @@
 Parent: [I4](prd_i4.md) · related: [I3a worker credential isolation](prd_i3a.md),
 [I4d provider settings](prd_i4d.md), [M1 provider-side tools and fallback](prd_m1.md)
 
+Acceptance children: [I4fc multi-profile inference and tools](prd_i4fc.md)
+is the primary user outcome, with [I4fa ordinary launch](prd_i4fa.md) and
+[I4fb physical proxy evidence](prd_i4fb.md) as its qualification lanes.
+
 The first outcome is a maintainer selecting a model from a connected subscription and getting a
 real text response, first in the orchestrator and then in a managed OpenCode sandbox. Keep the
 provider login on the workstation. Apply the same boundary when OpenCode has full file and shell
@@ -142,6 +146,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   role and mount census, complete supplied observation accounting, per-probe timing, and a
   separate otherwise-valid loss case. Physical collector coverage, exact package approval,
   guest readback, independently verified guest stop, and sealed stock capture remain open.
+- [x] Reconcile the [offline LOSS evidence](spikes/i4f/stock-text-envelope/LOSS_EVIDENCE.md)
+  (`codex/held-loss-evidence`). The source-only spike validates bounded packet, clock, actor,
+  refusal-counter, and retirement evidence against synthetic fixtures without capture or process
+  actions. Physical record provenance, executable custody, guest execution, sealed stock capture,
+  and product qualification remain open.
 
 ## Offline Google delivery core
 
@@ -302,6 +311,13 @@ routing, exposure or revocation goes through both reviews before use by another 
   before implementing held start, identity binding, strict readiness, and one-turn activation.
   This design covers synthetic prepared turns only; physical custody, public launch and live
   subscription inference remain open.
+- [ ] Review the inert Google provider-local relay construction staged by
+  PR #210 under its
+  [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
+  [R8D amendment](spikes/i4f/google-local-relay/CONSTRUCTION_AMENDMENT_GATE1.md).
+  This slice pins and closes the three-file source manifest,
+  writes host-only one-shot state, and projects only an unprepared inert argv. It remains unwired
+  from the adapter and does not qualify runtime execution, credentials, text, or public launch.
 - [ ] Obtain Gate 1 security and general review of the
   [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
   One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.

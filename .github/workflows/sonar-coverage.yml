@@ -1,0 +1,48 @@
+name: oc-sandbox sonar coverage
+
+# Trigger for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md). It runs on every PR and main
+# commit, checks out nothing and has no secret. It only records which PR or commit to analyze.
+# The trusted consumer, sonar-analysis.yml, measures coverage itself with code from main, so a PR
+# cannot supply its own coverage numbers. Every field here is a claim the consumer checks.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions: {}
+
+# A newer run replaces an older one for the same pull request. Every main commit keeps its run.
+concurrency:
+  group: sonar-coverage-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    name: Sonar analysis request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record the revision to analyze
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/sonar-request"
+          exec python3 -IB -c '
+          import json, os, sys
+          pr = os.environ["PR_NUMBER"]
+          meta = {"schema": 1, "event": os.environ["EVENT"], "head_sha": os.environ["HEAD_SHA"],
+                  "pr": int(pr) if pr else None}
+          with open(sys.argv[1], "x", encoding="ascii") as stream:
+              json.dump(meta, stream, sort_keys=True)
+          ' "$RUNNER_TEMP/sonar-request/meta.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-request
+          path: ${{ runner.temp }}/sonar-request/
+          retention-days: 1
+          if-no-files-found: error
