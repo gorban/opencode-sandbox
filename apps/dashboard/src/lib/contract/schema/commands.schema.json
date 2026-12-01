@@ -1,0 +1,603 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/commands.schema.json",
+  "title": "oc.dashboard@1 commands",
+  "description": "Request and success-response frames of the three Wave 1 commands. Error responses are the envelope's.",
+  "$defs": {
+    "invalidate_list": {
+      "type": "array",
+      "items": {
+        "$ref": "envelope.schema.json#/$defs/invalidate_entry"
+      },
+      "maxItems": 8
+    },
+    "approval_decide_decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "reject"
+      ],
+      "x-oc-authority": true
+    },
+    "approval_decide_status": {
+      "type": "string",
+      "enum": [
+        "approved",
+        "rejected",
+        "stale",
+        "expired"
+      ],
+      "x-oc-authority": true
+    },
+    "approval_decide_binding": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest"
+      ],
+      "additionalProperties": false
+    },
+    "approval_decide_params": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/approval_decide_decision"
+        }
+      },
+      "required": [
+        "decision"
+      ],
+      "additionalProperties": false
+    },
+    "approval_decide_data": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/approval_decide_status"
+        },
+        "receipt_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "invalidates": {
+          "$ref": "#/$defs/invalidate_list"
+        }
+      },
+      "required": [
+        "status",
+        "receipt_id",
+        "invalidates"
+      ],
+      "additionalProperties": false
+    },
+    "command_approval_decide_request": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "request"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "op": {
+          "const": "command.approval.decide"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "idempotency_key": {
+          "$ref": "envelope.schema.json#/$defs/idempotency_key"
+        },
+        "binding": {
+          "$ref": "#/$defs/approval_decide_binding"
+        },
+        "params": {
+          "$ref": "#/$defs/approval_decide_params"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "op",
+        "session",
+        "idempotency_key",
+        "binding",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "command_approval_decide_response": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "response"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "ok": {
+          "const": true
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "snapshot_seq": {
+          "$ref": "envelope.schema.json#/$defs/snapshot_seq"
+        },
+        "data": {
+          "$ref": "#/$defs/approval_decide_data"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "ok",
+        "session",
+        "snapshot_seq",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "inbox_resolve_binding_decision": {
+      "type": "object",
+      "properties": {
+        "gate_kind": {
+          "const": "decision"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "displayed_item_revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "displayed_content_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "expected_lane_seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "gate_kind",
+        "item_id",
+        "displayed_item_revision",
+        "displayed_content_digest",
+        "expected_lane_seq"
+      ],
+      "additionalProperties": false
+    },
+    "inbox_resolve_binding_code_review_normal": {
+      "type": "object",
+      "properties": {
+        "gate_kind": {
+          "const": "code_review"
+        },
+        "pin_state": {
+          "const": "normal"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "displayed_item_revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "displayed_content_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "expected_lane_seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "expected_repo_id": {
+          "$ref": "common.schema.json#/$defs/ident_repo_id"
+        },
+        "expected_base_commit_sha": {
+          "$ref": "common.schema.json#/$defs/GitOid"
+        },
+        "expected_commit_sha": {
+          "$ref": "common.schema.json#/$defs/GitOid"
+        },
+        "expected_tree_oid": {
+          "$ref": "common.schema.json#/$defs/GitOid"
+        },
+        "expected_artifact_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "review_pin_v2_sha256": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "gate_kind",
+        "pin_state",
+        "item_id",
+        "displayed_item_revision",
+        "displayed_content_digest",
+        "expected_lane_seq",
+        "expected_repo_id",
+        "expected_base_commit_sha",
+        "expected_commit_sha",
+        "expected_tree_oid",
+        "expected_artifact_digest",
+        "review_pin_v2_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "inbox_resolve_binding_code_review_anomaly": {
+      "type": "object",
+      "properties": {
+        "gate_kind": {
+          "const": "code_review"
+        },
+        "pin_state": {
+          "const": "anomaly"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "displayed_item_revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "displayed_content_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "gate_kind",
+        "pin_state",
+        "item_id",
+        "displayed_item_revision",
+        "displayed_content_digest"
+      ],
+      "additionalProperties": false
+    },
+    "inbox_resolve_binding_code_review": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/inbox_resolve_binding_code_review_normal"
+        },
+        {
+          "$ref": "#/$defs/inbox_resolve_binding_code_review_anomaly"
+        }
+      ]
+    },
+    "inbox_resolve_binding": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/inbox_resolve_binding_decision"
+        },
+        {
+          "$ref": "#/$defs/inbox_resolve_binding_code_review"
+        }
+      ]
+    },
+    "inbox_resolve_note": {
+      "description": "Operator text, sanitised at intake; at most 2 KiB measured on the sanitised text.",
+      "type": "string",
+      "maxLength": 2048,
+      "x-oc-max-bytes": 2048
+    },
+    "inbox_resolve_params": {
+      "type": "object",
+      "properties": {
+        "action_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "note": {
+          "$ref": "#/$defs/inbox_resolve_note"
+        }
+      },
+      "required": [
+        "action_id"
+      ],
+      "additionalProperties": false
+    },
+    "inbox_resolve_data": {
+      "type": "object",
+      "properties": {
+        "receipt_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "invalidates": {
+          "$ref": "#/$defs/invalidate_list"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "invalidates"
+      ],
+      "additionalProperties": false
+    },
+    "command_inbox_resolve_request": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "request"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "op": {
+          "const": "command.inbox.resolve"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "idempotency_key": {
+          "$ref": "envelope.schema.json#/$defs/idempotency_key"
+        },
+        "binding": {
+          "$ref": "#/$defs/inbox_resolve_binding"
+        },
+        "params": {
+          "$ref": "#/$defs/inbox_resolve_params"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "op",
+        "session",
+        "idempotency_key",
+        "binding",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "command_inbox_resolve_response": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "response"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "ok": {
+          "const": true
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "snapshot_seq": {
+          "$ref": "envelope.schema.json#/$defs/snapshot_seq"
+        },
+        "data": {
+          "$ref": "#/$defs/inbox_resolve_data"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "ok",
+        "session",
+        "snapshot_seq",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_start_inputs": {
+      "type": "object",
+      "properties": {
+        "instance_name": {
+          "$ref": "common.schema.json#/$defs/start_instance_name"
+        },
+        "repo_id": {
+          "$ref": "common.schema.json#/$defs/start_repo_id"
+        },
+        "base_commit_sha": {
+          "$ref": "common.schema.json#/$defs/start_commit_sha"
+        },
+        "task_title": {
+          "$ref": "common.schema.json#/$defs/start_task_title"
+        },
+        "task_brief_md": {
+          "$ref": "common.schema.json#/$defs/start_task_brief"
+        }
+      },
+      "required": [
+        "instance_name",
+        "repo_id",
+        "base_commit_sha",
+        "task_title",
+        "task_brief_md"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_start_binding": {
+      "type": "object",
+      "properties": {
+        "workflow_plan_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "workflow_plan_digest"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_start_params": {
+      "type": "object",
+      "properties": {
+        "workflow_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "inputs": {
+          "$ref": "#/$defs/workflow_start_inputs"
+        }
+      },
+      "required": [
+        "workflow_id",
+        "inputs"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_start_invalidate_item": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "const": "approvals"
+        },
+        "key": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        }
+      },
+      "required": [
+        "topic",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_start_data": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "workflow_plan_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "invalidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflow_start_invalidate_item"
+          },
+          "minItems": 1,
+          "maxItems": 1
+        }
+      },
+      "required": [
+        "request_id",
+        "workflow_plan_digest",
+        "invalidates"
+      ],
+      "additionalProperties": false
+    },
+    "command_workflow_start_request": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "request"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "op": {
+          "const": "command.workflow.start"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "idempotency_key": {
+          "$ref": "envelope.schema.json#/$defs/idempotency_key"
+        },
+        "binding": {
+          "$ref": "#/$defs/workflow_start_binding"
+        },
+        "params": {
+          "$ref": "#/$defs/workflow_start_params"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "op",
+        "session",
+        "idempotency_key",
+        "binding",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "command_workflow_start_response": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "response"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "ok": {
+          "const": true
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "snapshot_seq": {
+          "$ref": "envelope.schema.json#/$defs/snapshot_seq"
+        },
+        "data": {
+          "$ref": "#/$defs/workflow_start_data"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "ok",
+        "session",
+        "snapshot_seq",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
