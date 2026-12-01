@@ -153,7 +153,9 @@ def revision_for(run, base, number):
         return checkout.resolve(cloud.github, base, base)
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         fail('A pull request run must name a pull request')
-    revision = checkout.resolve(cloud.github, run['head_sha'], base, number)
+    # The PR is analyzed against the current main, the one Sonar compares it with, through their
+    # merge base. It need not be updated to that main first.
+    revision = checkout.resolve(cloud.github, run['head_sha'], base, number, pr_base_current=False)
     if revision.repository != run['head_repository']['full_name']:
         fail('The pull request head repository differs from the producer run')
     return revision

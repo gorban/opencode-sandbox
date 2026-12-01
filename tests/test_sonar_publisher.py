@@ -170,6 +170,28 @@ class CheckoutTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             checkout.resolve(read, HEAD, BASE, 36)
 
+    def test_consumer_pr_need_not_be_updated_to_the_current_main(self):
+        # The third K1-A switch-on: GitHub's base.sha is main as of the PR's last push, so every PR
+        # not pushed since the latest merge failed. The consumer compares the PR with current main.
+        pr = github_pr()
+        pr['base']['sha'] = 'c' * 40
+
+        def read(endpoint):
+            return {'object': {'sha': BASE}} if endpoint == 'git/ref/heads/main' else pr
+
+        self.assertEqual(checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False), REVISION)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, BASE, 36)  # the maintainer publisher keeps its rule
+        for change in ({'state': 'closed'}, {'number': 35}):
+            with self.subTest(change=change), patch.dict(pr, change), self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        for side, key, value in (('base', 'ref', 'release'), ('head', 'sha', 'd' * 40)):
+            with self.subTest(side=side, key=key), patch.dict(pr[side], {key: value}), \
+                    self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, 'e' * 40, 36, pr_base_current=False)
+
     def test_tree_rejects_links_submodules_and_unsafe_paths(self):
         for mode, kind, path in [
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
