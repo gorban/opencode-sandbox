@@ -275,3 +275,23 @@ changes, as required by [AGENTS.md](../../../../../AGENTS.md). Both design revie
 clear this walkthrough before coding. Both implementation reviewers must clear the exact
 candidate and evidence before merge. Live provider grants require separate approval and keep
 their own text-first placement gates. Human review remains open.
+
+## Stock-free held marker calibration
+
+The [synthetic adapter](held_marker_calibration.py) and its [focused tests](test_held_marker_calibration.py)
+compose the unchanged #191 observer with independent fixture-owner evidence. The observer
+receives a private request writer. A single owner fence models forwarding one byte at a time
+in the fixed D, O, W, C, E sequence and closing admission on stop. The independent owner
+joins the original descriptor's observed scratch device and inode to the expected scratch
+identity before forwarding, when staging the observation and in the retirement readback.
+The fence accepts only the original immutable staged object, once after exact retirement
+and clean request EOF. The source tests check both orders
+of stop and owner loss at every phase and run the actual observer with synthetic operations.
+They provide a bounded calibration result for the fixed marker subject only.
+
+The later physical package must prove exclusive actual-writer custody, bounded reads that
+detect multi-byte requests, and independent scope and mount retirement even after controller
+loss. It must fit the unchanged subject's five-second window and corroborate any IPC, UTS
+and cgroup namespace placement in the independent owner's proof. Real fixture execution
+requires a separately reviewed package and coordinated disposable scope. The exact stock
+Add File preflight and Human review remain open.
