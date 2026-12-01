@@ -12,6 +12,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from typing import Any, Literal, Self
 from urllib.parse import quote
@@ -61,6 +62,8 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "workflow_observer_subscriptions",
         "workflow_timers",
         "workflow_resume_batch_cards",
+        "workflow_lease_revocations",
+        "workflow_daemon_sessions",
         "human_inbox_seq",
         "human_inbox_items",
     }
@@ -473,6 +476,8 @@ _DDL_PREFIX_STATEMENTS: tuple[str, ...] = (
         lease_request_id            TEXT,
         grant_generation            INTEGER NOT NULL CHECK (grant_generation >= 1),
         lease_expires_at_us         INTEGER NOT NULL CHECK (lease_expires_at_us >= 0),
+        lease_boot_id               TEXT,
+        lease_boottime_expires_at_us INTEGER CHECK (lease_boottime_expires_at_us IS NULL OR lease_boottime_expires_at_us >= 0),
         effective_target_scope_json TEXT NOT NULL,
         lease_caps_json             TEXT NOT NULL,
         cumulative_usage_json       TEXT NOT NULL DEFAULT '{}',
@@ -664,13 +669,35 @@ _DDL_POST_AWAKEABLES_STATEMENTS: tuple[str, ...] = (
     # 13. Option A single-use Tier-A resume batch cards
     """
     CREATE TABLE IF NOT EXISTS workflow_resume_batch_cards (
-        card_id             TEXT PRIMARY KEY,
-        daemon_incarnation  TEXT NOT NULL CHECK (length(daemon_incarnation) = 64),
-        card_digest         TEXT NOT NULL CHECK (length(card_digest) = 64),
-        operator_session_id TEXT NOT NULL,
-        expires_at_us       INTEGER NOT NULL CHECK (expires_at_us >= 0),
-        consumed_at_us      INTEGER,
-        created_at_us       INTEGER NOT NULL CHECK (created_at_us >= 0)
+        card_id                     TEXT PRIMARY KEY,
+        daemon_incarnation          TEXT NOT NULL CHECK (length(daemon_incarnation) = 64),
+        card_digest                 TEXT NOT NULL CHECK (length(card_digest) = 64),
+        operator_session_id         TEXT NOT NULL,
+        expires_at_us               INTEGER NOT NULL CHECK (expires_at_us >= 0),
+        card_boot_id                TEXT,
+        card_boottime_expires_at_us INTEGER CHECK (card_boottime_expires_at_us IS NULL OR card_boottime_expires_at_us >= 0),
+        entries_boottime_json       TEXT,
+        consuming_request_id        TEXT,
+        consumed_at_us              INTEGER,
+        created_at_us               INTEGER NOT NULL CHECK (created_at_us >= 0)
+    ) STRICT
+    """,
+    # 13b. Durable lease revocation records (Wave 1D)
+    """
+    CREATE TABLE IF NOT EXISTS workflow_lease_revocations (
+        run_id        TEXT PRIMARY KEY,
+        revoked_by    TEXT NOT NULL,
+        reason        TEXT NOT NULL,
+        revoked_at_us INTEGER NOT NULL CHECK (revoked_at_us >= 0)
+    ) STRICT
+    """,
+    # 13c. Pre-activation durable daemon session guard (Wave 1D)
+    """
+    CREATE TABLE IF NOT EXISTS workflow_daemon_sessions (
+        daemon_incarnation TEXT PRIMARY KEY CHECK (length(daemon_incarnation) = 64),
+        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')),
+        started_at_us      INTEGER NOT NULL CHECK (started_at_us >= 0),
+        shutdown_at_us     INTEGER CHECK (shutdown_at_us IS NULL OR shutdown_at_us >= 0)
     ) STRICT
     """,
     # 14. Dedicated monotonic inbox sequence counter
@@ -1355,6 +1382,90 @@ def _ensure_supervisor_meta_tx(conn: sqlite3.Connection, *, now_us: int) -> None
         raise
 
 
+_WAVE1D_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("workflow_runs", "lease_boot_id", "ALTER TABLE workflow_runs ADD COLUMN lease_boot_id TEXT"),
+    (
+        "workflow_runs",
+        "lease_boottime_expires_at_us",
+        "ALTER TABLE workflow_runs ADD COLUMN lease_boottime_expires_at_us INTEGER",
+    ),
+    (
+        "workflow_resume_batch_cards",
+        "card_boot_id",
+        "ALTER TABLE workflow_resume_batch_cards ADD COLUMN card_boot_id TEXT",
+    ),
+    (
+        "workflow_resume_batch_cards",
+        "card_boottime_expires_at_us",
+        "ALTER TABLE workflow_resume_batch_cards ADD COLUMN card_boottime_expires_at_us INTEGER",
+    ),
+    (
+        "workflow_resume_batch_cards",
+        "entries_boottime_json",
+        "ALTER TABLE workflow_resume_batch_cards ADD COLUMN entries_boottime_json TEXT",
+    ),
+    (
+        "workflow_resume_batch_cards",
+        "consuming_request_id",
+        "ALTER TABLE workflow_resume_batch_cards ADD COLUMN consuming_request_id TEXT",
+    ),
+)
+
+_WAVE1D_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_lease_revocations (
+        run_id        TEXT PRIMARY KEY,
+        revoked_by    TEXT NOT NULL,
+        reason        TEXT NOT NULL,
+        revoked_at_us INTEGER NOT NULL CHECK (revoked_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_daemon_sessions (
+        daemon_incarnation TEXT PRIMARY KEY CHECK (length(daemon_incarnation) = 64),
+        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')),
+        started_at_us      INTEGER NOT NULL CHECK (started_at_us >= 0),
+        shutdown_at_us     INTEGER CHECK (shutdown_at_us IS NULL OR shutdown_at_us >= 0)
+    ) STRICT
+    """,
+)
+
+
+def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
+    """Idempotently add Wave 1D columns and STRICT tables to existing Wave 1B/1C stores."""
+    missing_stmts: list[str] = []
+    cols_cache: dict[str, set[str]] = {}
+    for table, col, alter_sql in _WAVE1D_MIGRATION_COLUMNS:
+        if table not in cols_cache:
+            cols_cache[table] = {
+                str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+        if col not in cols_cache[table]:
+            missing_stmts.append(alter_sql)
+    existing_tables = {
+        str(row["name"])
+        for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
+    }
+    for tbl_name, create_sql in zip(
+        ("workflow_lease_revocations", "workflow_daemon_sessions"),
+        _WAVE1D_NEW_TABLES,
+        strict=True,
+    ):
+        if tbl_name not in existing_tables:
+            missing_stmts.append(create_sql)
+    if not missing_stmts:
+        return
+    conn.execute(_SQL_BEGIN_IMMEDIATE)
+    try:
+        for stmt in missing_stmts:
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def _initialize_schema(
     conn: sqlite3.Connection,
     *,
@@ -1376,6 +1487,7 @@ def _initialize_schema(
             )
         if detected == "wave1b" and auto_migrate:
             migrate_wave1b_to_wave1c(conn)
+        _ensure_wave1d_schema_additions(conn)
         if init_supervisor_meta:
             _ensure_supervisor_meta_tx(conn, now_us=now_us)
         return
@@ -1407,6 +1519,7 @@ class WorkflowStore:
         self._db_path = db_path
         self._conn = conn
         self._closed = False
+        self._conn_lock = threading.RLock()
 
     @property
     def state_dir(self) -> Path:
@@ -1423,9 +1536,10 @@ class WorkflowStore:
         return self._conn
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._conn.close()
+        with self._conn_lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
 
     def __enter__(self) -> Self:
         return self
@@ -1436,32 +1550,34 @@ class WorkflowStore:
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
         """Run an explicit BEGIN IMMEDIATE transaction with automatic COMMIT/ROLLBACK."""
-        conn = self.conn
-        if conn.in_transaction:
-            raise WorkflowStoreError("NESTED_TRANSACTION", "write_tx cannot be nested")
-        conn.execute(_SQL_BEGIN_IMMEDIATE)
-        try:
-            yield conn
+        with self._conn_lock:
+            conn = self.conn
             if conn.in_transaction:
-                conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+                raise WorkflowStoreError("NESTED_TRANSACTION", "write_tx cannot be nested")
+            conn.execute(_SQL_BEGIN_IMMEDIATE)
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
         """Provide a consistent read-only snapshot connection."""
-        conn = self.conn
-        if conn.in_transaction:
-            yield conn
-            return
-        conn.execute("BEGIN DEFERRED")
-        try:
-            yield conn
-        finally:
+        with self._conn_lock:
+            conn = self.conn
             if conn.in_transaction:
-                conn.execute("ROLLBACK")
+                yield conn
+                return
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
 
 
 def open_workflow_store(
@@ -1495,7 +1611,9 @@ def open_workflow_store(
         expected_dev_ino = _ensure_private_db_file(dir_fd, db_filename)
 
         db_uri = f"file:{quote(str(db_path), safe='/')}?mode=rw"
-        conn = sqlite3.connect(db_uri, uri=True, isolation_level=None)
+        conn = sqlite3.connect(
+            db_uri, uri=True, isolation_level=None, check_same_thread=False
+        )
         conn.row_factory = _dict_row_factory
         try:
             _verify_connected_db_identity(conn, trusted_dir, dir_fd, expected_dev_ino)

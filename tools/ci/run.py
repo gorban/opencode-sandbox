@@ -219,6 +219,7 @@ SUITES = (
     discover('Workflow hardened workspace probe and spool', 'test_oc_workflow_probe.py'),
     discover('Workflow Tier-B Human Inbox resolve and coverage', 'test_oc_workflow_inbox.py'),
     discover('Workflow Wave 1C rulings, migration, GC, and wire adapter', 'test_oc_workflow_wave1c.py'),
+    discover('Workflow Wave 1D controller adapter and DP-47 boottime expiry', 'test_oc_workflow_controller_adapter.py'),
 )
 
 SHELL_FILES = (
@@ -345,6 +346,7 @@ PYTHON_FILES = (
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/canonical.py',
+    'oc_workflow/controller_adapter.py',
     'oc_workflow/dashboard_adapter.py',
     'oc_workflow/engine.py',
     'oc_workflow/errors.py',
@@ -412,6 +414,7 @@ PYTHON_FILES = (
     'tests/test_google_picker_fixture.py',
     'tests/test_mixed_provider_launch.py',
     'tests/test_oc_workflow_builtin_pipeline.py',
+    'tests/test_oc_workflow_controller_adapter.py',
     'tests/test_oc_workflow_engine.py',
     'tests/test_oc_workflow_inbox.py',
     'tests/test_oc_workflow_probe.py',

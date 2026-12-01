@@ -1,5 +1,6 @@
 """Host-trusted $STATE/staging atomic O_NOFOLLOW materializer, verifier, and cleanup helpers."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -14,9 +15,11 @@ from typing import Any
 
 from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
+    canonical_json_bytes,
     domain_sha256,
     require_strict_int,
     validate_hex_sha256,
+    validate_opaque_id,
 )
 from oc_workflow.errors import (
     ERR_PLAN_DIGEST_MISMATCH,
@@ -1019,3 +1022,173 @@ class WorkflowStagingManager:
             removed_shared_files=tuple(removed_shared),
             removed_skill_dir=removed_skill_dir,
         )
+
+
+REVOCATIONS_DIR_NAME = ".revocations"
+_MAX_TOMBSTONE_BYTES = 16 * 1024
+_TOMBSTONE_KEYS = frozenset({"run_id", "revoked_by", "reason", "revoked_at_us"})
+_ERR_REVOCATION_TOMBSTONE_UNPROVED = "REVOCATION_TOMBSTONE_UNPROVED"
+
+
+def _parse_tombstone_bytes(filename: str, raw: bytes) -> dict[str, Any]:
+    if not filename.endswith(".json") or filename.startswith("."):
+        raise WorkflowStoreError(
+            _ERR_REVOCATION_TOMBSTONE_UNPROVED,
+            f"Unexpected entry in {REVOCATIONS_DIR_NAME}: {filename!r}",
+        )
+    stem = filename[:-5]
+    try:
+        validate_opaque_id(stem, label="run_id")
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except Exception as exc:
+        raise WorkflowStoreError(
+            _ERR_REVOCATION_TOMBSTONE_UNPROVED,
+            f"Malformed revocation tombstone {filename!r}: {exc}",
+        ) from exc
+    if not isinstance(parsed, dict) or set(parsed.keys()) != _TOMBSTONE_KEYS:
+        raise WorkflowStoreError(
+            _ERR_REVOCATION_TOMBSTONE_UNPROVED,
+            f"Invalid tombstone schema in {filename!r}",
+        )
+    if (
+        parsed["run_id"] != stem
+        or type(parsed["revoked_by"]) is not str
+        or not parsed["revoked_by"]
+        or type(parsed["reason"]) is not str
+        or not parsed["reason"]
+        or type(parsed["revoked_at_us"]) is not int
+        or parsed["revoked_at_us"] < 0
+    ):
+        raise WorkflowStoreError(
+            _ERR_REVOCATION_TOMBSTONE_UNPROVED,
+            f"Invalid tombstone fields in {filename!r}",
+        )
+    return parsed
+
+
+def write_revocation_tombstone(
+    state_dir: Path,
+    *,
+    run_id: str,
+    revoked_by: str,
+    reason: str,
+    revoked_at_us: int,
+) -> Path:
+    """Atomically persist a durable O_NOFOLLOW revocation tombstone under state_dir/.revocations."""
+    validate_opaque_id(run_id, label="run_id")
+    require_strict_int(revoked_at_us, label="revoked_at_us", min_value=0)
+    if type(revoked_by) is not str or not revoked_by or type(reason) is not str or not reason:
+        raise WorkflowStoreError("INVALID_TOMBSTONE", "revoked_by and reason must be non-empty str")
+    state_fd = open_trusted_dir_nofollow(state_dir, max_mode_mask=0o077)
+    try:
+        rev_fd = _ensure_subdir_nofollow(state_fd, REVOCATIONS_DIR_NAME, mode=0o700)
+        os.close(rev_fd)
+    finally:
+        os.close(state_fd)
+    payload = canonical_json_bytes(
+        {
+            "reason": reason,
+            "revoked_at_us": revoked_at_us,
+            "revoked_by": revoked_by,
+            "run_id": run_id,
+        }
+    )
+    return write_file_atomic_nofollow(
+        Path(state_dir) / REVOCATIONS_DIR_NAME,
+        f"{run_id}.json",
+        payload,
+        mode=0o600,
+    )
+
+
+def has_revocation_tombstone(state_dir: Path, run_id: str) -> bool:
+    """Return True if a durable tombstone exists for run_id, failing closed on unsafe FS state."""
+    validate_opaque_id(run_id, label="run_id")
+    try:
+        state_fd = open_trusted_dir_nofollow(state_dir, max_mode_mask=0o077)
+    except (WorkflowStoreError, OSError):
+        return True
+    try:
+        rev_fd = _open_subdir_nofollow(state_fd, REVOCATIONS_DIR_NAME, max_mode_mask=0o077)
+        if rev_fd is None:
+            return False
+        try:
+            fd = os.open(
+                f"{run_id}.json",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=rev_fd,
+            )
+            try:
+                _validate_regular_file_stat(
+                    os.fstat(fd),
+                    f"{run_id}.json",
+                    max_bytes=_MAX_TOMBSTONE_BYTES,
+                    require_mode=None,
+                )
+            finally:
+                os.close(fd)
+            return True
+        except FileNotFoundError:
+            return False
+        except (WorkflowStoreError, OSError):
+            return True
+        finally:
+            os.close(rev_fd)
+    except (WorkflowStoreError, OSError):
+        return True
+    finally:
+        os.close(state_fd)
+
+
+def scan_revocation_tombstones(state_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Read and validate all tombstones in state_dir/.revocations; fail closed on any anomaly."""
+    state_fd = open_trusted_dir_nofollow(state_dir, max_mode_mask=0o077)
+    try:
+        rev_fd = _open_subdir_nofollow(state_fd, REVOCATIONS_DIR_NAME, max_mode_mask=0o077)
+        if rev_fd is None:
+            return []
+        try:
+            names = sorted(os.listdir(rev_fd))
+            results: list[tuple[str, dict[str, Any]]] = []
+            for name in names:
+                raw = _read_regular_dirfd(rev_fd, name, max_bytes=_MAX_TOMBSTONE_BYTES)
+                results.append((name, _parse_tombstone_bytes(name, raw)))
+            return results
+        except WorkflowStoreError:
+            raise
+        except OSError as exc:
+            raise WorkflowStoreError(
+                _ERR_REVOCATION_TOMBSTONE_UNPROVED,
+                f"Failed scanning {REVOCATIONS_DIR_NAME}: {exc}",
+            ) from exc
+        finally:
+            os.close(rev_fd)
+    finally:
+        os.close(state_fd)
+
+
+def unlink_revocation_tombstones(state_dir: Path, filenames: Sequence[str]) -> None:
+    """Unlink only the exact snapshotted tombstone filenames under state_dir/.revocations."""
+    if not filenames:
+        return
+    rev_dir = Path(state_dir) / REVOCATIONS_DIR_NAME
+    for name in filenames:
+        unlink_nofollow(rev_dir, name)
+
+
+def mark_store_degraded_best_effort(state_dir: Path, *, reason: str) -> bool:
+    """Attempt to write .coord_degraded atomically via O_NOFOLLOW; return False on I/O failure."""
+    try:
+        write_file_atomic_nofollow(
+            state_dir,
+            ".coord_degraded",
+            f"{reason}\n".encode("utf-8"),
+            mode=0o600,
+        )
+        return True
+    except (WorkflowStoreError, OSError):
+        return False

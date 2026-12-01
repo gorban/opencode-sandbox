@@ -1,12 +1,14 @@
-"""Offline approval policy for PRD I. Identity and adapter inputs are trusted fixtures."""
+"""Offline approval policy for PRD I and Wave 1D typed workflow approvals."""
 from collections.abc import Callable, Iterable
+import copy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
 import json
 import re
 from threading import Lock
-from typing import Protocol
+import time
+from typing import Any, Protocol
 
 
 class Role(StrEnum):
@@ -161,8 +163,29 @@ class Payload:
     expires_at: int
 
     def digest(self) -> str:
+        if type(self) is Payload:
+            if self.format_version != 1:
+                raise ValueError("v1 Payload requires format_version == 1")
+        elif type(self) is TypedPayload:
+            if (
+                self.format_version != 2
+                or self.kind not in _TYPED_KINDS
+                or type(self.expires_at_ms) is not int
+                or not 0 < self.expires_at_ms <= _MAX_TICKS
+                or not _matches(self.body_digest, _DIGEST, 64)
+            ):
+                raise ValueError("invalid v2 TypedPayload")
+        else:
+            raise ValueError("unsupported Payload subclass")
         encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
         return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TypedPayload(Payload):
+    kind: str
+    expires_at_ms: int
+    body_digest: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +219,7 @@ class View:
     payload: Payload
     digest: str
     status: Status
+    body: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +253,7 @@ class _Request:
     consumed: bool = False
     decision: _DecisionRecord | None = None
     revocation: _Revocation | None = None
+    body: dict[str, Any] | None = None
 
     def effect_key(self) -> tuple[Operation, str, str]:
         return self.payload.operation, self.payload.pin.target, self.payload.scope
@@ -258,6 +283,11 @@ class FixtureAdapter(Protocol):
 
 
 _ID = re.compile(r"[a-zA-Z0-9_-]{1,64}", re.ASCII)
+_OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
+_WORKFLOW_ID = re.compile(r"(?:builtin|user)/[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
+_INSTANCE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
+_REPO_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
+_SHA40 = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _INCARNATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _REQUEST_ID = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
@@ -273,6 +303,265 @@ _INTENTS = {
 }
 _DISPATCHABLE = (State.APPROVED, State.ELIGIBLE_RETRY)
 _REVOCABLE = (State.PENDING, *_DISPATCHABLE, State.UNCERTAIN)
+
+TYPED_KIND_RUN_LEASE = "workflow_run_lease"
+TYPED_KIND_RESUME_BATCH = "workflow_resume_batch"
+_TYPED_KINDS = frozenset({TYPED_KIND_RUN_LEASE, TYPED_KIND_RESUME_BATCH})
+_BODY_DIGEST_DOMAIN = b"oc-ctrl-body-v1:"
+_SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+_VALID_ROUTE_KINDS = frozenset({"synthetic", "live"})
+_VALID_OWNER_ROLES = frozenset({"operator", "orchestrator"})
+_VALID_AUTONOMY = frozenset({"observe_only", "nudge_bounded", "orchestrator_signal"})
+_VALID_TARGET_SELECTORS = frozenset({"launched_targets", "bound_targets"})
+_MAX_REACHABLE_EFFECTS = 16
+_MAX_BATCH_ENTRIES = 16
+_RUN_LEASE_KEYS = frozenset({
+    "semantics_version", "is_resume_batch", "resume_from_run_id",
+    "requested_by", "owner_role", "inputs", "run_id", "workflow_id",
+    "spec_digest", "workflow_plan_digest", "route_kind", "autonomy",
+    "target_scope", "allowed_orchestrator_signals", "reachable_effects",
+    "lane_caps", "nudge_caps", "decisions_caps", "blind_check_caps",
+    "expires_at_ms",
+})
+_RUN_INPUTS_KEYS = frozenset({
+    "instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md",
+})
+_TARGET_SCOPE_KEYS = frozenset({"allow_remote_workers", "bound_targets", "target_selector"})
+_LANE_CAPS_KEYS = frozenset({"max_turns", "max_review_rounds", "max_spawns"})
+_SPEND_CAP_KEYS = frozenset({"max_spend_microusd"})
+_NUDGE_CAPS_ALLOWED_KEYS = frozenset({"max_total", "max_per_target_per_hour"})
+_RESUME_BATCH_KEYS = frozenset({
+    "card_id", "card_digest", "daemon_incarnation", "operator_session_id",
+    "card_expires_at_us", "eligible_entries", "excluded_runs_with_reasons",
+})
+_RESUME_ENTRY_KEYS = frozenset({
+    "run_id", "workflow_id", "instance_name", "spec_digest",
+    "workflow_plan_digest", "route_kind", "reachable_effects",
+    "started_by_role", "autonomy", "remaining_limits_json",
+    "reserved_grant_generation", "fresh_lease_expires_at_us",
+    "target_scope", "allowed_orchestrator_signals",
+    "state_version", "last_event_seq", "head_hash",
+})
+_EXCLUDED_RUN_KEYS = frozenset({"run_id", "workflow_id", "exclusion_reasons", "state_version"})
+
+
+def default_boottime_wall_bracket_clock() -> tuple[int, int, int]:
+    """Sample CLOCK_BOOTTIME before and after wall time (milliseconds)."""
+    boot_before_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+    wall_ms = time.time_ns() // 1_000_000
+    boot_after_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+    return boot_before_ms, wall_ms, boot_after_ms
+
+
+def default_boottime_wall_clock() -> tuple[int, int]:
+    """Return (boottime_after_ms, wall_ms) with CLOCK_BOOTTIME sampled after wall time."""
+    _, wall_ms, boot_after_ms = default_boottime_wall_bracket_clock()
+    return boot_after_ms, wall_ms
+
+
+def _valid_tick(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_TICKS
+
+
+def _valid_pos_int(value: object) -> bool:
+    return type(value) is int and 0 < value <= _MAX_TICKS
+
+
+def _validate_json_value(value: object) -> None:
+    if value is None or type(value) in (bool, int, str):
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_json_value(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise InvalidRequest()
+            _validate_json_value(item)
+        return
+    raise InvalidRequest()
+
+
+def _canonical_json_bytes(obj: object) -> bytes:
+    _validate_json_value(obj)
+    return json.dumps(
+        obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def compute_controller_body_digest(kind: str, body: dict[str, Any]) -> str:
+    """Compute domain-separated SHA-256 over a typed controller approval body."""
+    if type(kind) is not str or kind not in _TYPED_KINDS or type(body) is not dict:
+        raise InvalidRequest()
+    return sha256(_BODY_DIGEST_DOMAIN + _canonical_json_bytes({"body": body, "kind": kind})).hexdigest()
+
+
+def _valid_sorted_str_list(value: object, *, max_len: int | None = None) -> bool:
+    if type(value) is not list:
+        return False
+    if max_len is not None and len(value) > max_len:
+        return False
+    if not all(type(item) is str and bool(item) for item in value):
+        return False
+    return value == sorted(set(value))
+
+
+def _validate_target_scope(scope: object) -> None:
+    if type(scope) is not dict or set(scope.keys()) != _TARGET_SCOPE_KEYS:
+        raise InvalidRequest()
+    if type(scope["allow_remote_workers"]) is not bool:
+        raise InvalidRequest()
+    selector = scope["target_selector"]
+    bound = scope["bound_targets"]
+    if type(selector) is not str or selector not in _VALID_TARGET_SELECTORS:
+        raise InvalidRequest()
+    if type(bound) is not list or not all(type(t) is str and bool(t) for t in bound):
+        raise InvalidRequest()
+
+
+def _validate_run_inputs(inputs: object) -> None:
+    if type(inputs) is not dict or set(inputs.keys()) != _RUN_INPUTS_KEYS:
+        raise InvalidRequest()
+    if (
+        not _matches(inputs["instance_name"], _INSTANCE_NAME, 63)
+        or not _matches(inputs["repo_id"], _REPO_ID, 64)
+        or not _matches(inputs["base_commit_sha"], _SHA40, 40)
+        or type(inputs["task_title"]) is not str
+        or not inputs["task_title"]
+        or type(inputs["task_brief_md"]) is not str
+        or not inputs["task_brief_md"]
+    ):
+        raise InvalidRequest()
+
+
+def _validate_caps_dicts(body: dict[str, Any]) -> None:
+    lane_caps = body["lane_caps"]
+    if type(lane_caps) is not dict or set(lane_caps.keys()) != _LANE_CAPS_KEYS:
+        raise InvalidRequest()
+    if not all(_valid_tick(lane_caps[k]) for k in _LANE_CAPS_KEYS):
+        raise InvalidRequest()
+    nudge_caps = body["nudge_caps"]
+    if (
+        type(nudge_caps) is not dict
+        or "max_total" not in nudge_caps
+        or not set(nudge_caps.keys()).issubset(_NUDGE_CAPS_ALLOWED_KEYS)
+        or not all(_valid_tick(v) for v in nudge_caps.values())
+    ):
+        raise InvalidRequest()
+    for cap_key in ("decisions_caps", "blind_check_caps"):
+        cap = body[cap_key]
+        if (
+            type(cap) is not dict
+            or set(cap.keys()) != _SPEND_CAP_KEYS
+            or not _valid_tick(cap["max_spend_microusd"])
+        ):
+            raise InvalidRequest()
+
+
+def _validate_run_lease_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _RUN_LEASE_KEYS:
+        raise InvalidRequest()
+    if (
+        body["semantics_version"] != _SEMANTICS_VERSION_WAVE1
+        or body["is_resume_batch"] is not False
+        or body["resume_from_run_id"] is not None
+    ):
+        raise InvalidRequest()
+    if (
+        not _matches(body["requested_by"], _ID, 64)
+        or body["owner_role"] not in _VALID_OWNER_ROLES
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["spec_digest"], _DIGEST, 64)
+        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
+        or body["route_kind"] not in _VALID_ROUTE_KINDS
+        or body["autonomy"] not in _VALID_AUTONOMY
+        or not _valid_pos_int(body["expires_at_ms"])
+    ):
+        raise InvalidRequest()
+    _validate_run_inputs(body["inputs"])
+    _validate_target_scope(body["target_scope"])
+    if not _valid_sorted_str_list(body["allowed_orchestrator_signals"]):
+        raise InvalidRequest()
+    if not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS):
+        raise InvalidRequest()
+    _validate_caps_dicts(body)
+    return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
+
+
+def _validate_resume_entry(entry: object) -> None:
+    if type(entry) is not dict or set(entry.keys()) != _RESUME_ENTRY_KEYS:
+        raise InvalidRequest()
+    if (
+        not _matches(entry["run_id"], _OPAQUE_ID, 128)
+        or not _matches(entry["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(entry["instance_name"], _INSTANCE_NAME, 63)
+        or not _matches(entry["spec_digest"], _DIGEST, 64)
+        or not _matches(entry["workflow_plan_digest"], _DIGEST, 64)
+        or entry["route_kind"] not in _VALID_ROUTE_KINDS
+        or entry["started_by_role"] not in _VALID_OWNER_ROLES
+        or entry["autonomy"] not in _VALID_AUTONOMY
+        or type(entry["remaining_limits_json"]) is not str
+        or not _valid_pos_int(entry["reserved_grant_generation"])
+        or not _valid_pos_int(entry["fresh_lease_expires_at_us"])
+        or not _valid_tick(entry["state_version"])
+        or not _valid_tick(entry["last_event_seq"])
+        or not _matches(entry["head_hash"], _DIGEST, 64)
+    ):
+        raise InvalidRequest()
+    _validate_target_scope(entry["target_scope"])
+    if not _valid_sorted_str_list(entry["allowed_orchestrator_signals"]):
+        raise InvalidRequest()
+    if not _valid_sorted_str_list(entry["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS):
+        raise InvalidRequest()
+
+
+def _validate_excluded_run(item: object) -> None:
+    if type(item) is not dict or set(item.keys()) != _EXCLUDED_RUN_KEYS:
+        raise InvalidRequest()
+    reasons = item["exclusion_reasons"]
+    if (
+        not _matches(item["run_id"], _OPAQUE_ID, 128)
+        or not _matches(item["workflow_id"], _WORKFLOW_ID, 72)
+        or type(reasons) is not list
+        or not all(type(r) is str and bool(r) for r in reasons)
+        or not _valid_tick(item["state_version"])
+    ):
+        raise InvalidRequest()
+
+
+def _validate_resume_batch_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _RESUME_BATCH_KEYS:
+        raise InvalidRequest()
+    if (
+        not _matches(body["card_id"], _OPAQUE_ID, 128)
+        or not _matches(body["card_digest"], _DIGEST, 64)
+        or not _matches(body["daemon_incarnation"], _DIGEST, 64)
+        or not _matches(body["operator_session_id"], _OPAQUE_ID, 128)
+        or not _valid_pos_int(body["card_expires_at_us"])
+    ):
+        raise InvalidRequest()
+    entries = body["eligible_entries"]
+    excluded = body["excluded_runs_with_reasons"]
+    if type(entries) is not list or len(entries) > _MAX_BATCH_ENTRIES or type(excluded) is not list:
+        raise InvalidRequest()
+    for entry in entries:
+        _validate_resume_entry(entry)
+    for item in excluded:
+        _validate_excluded_run(item)
+    return f"{TYPED_KIND_RESUME_BATCH}:{body['card_id']}"
+
+
+def _validate_and_copy_typed_body(kind: str, body: object) -> tuple[dict[str, Any], str]:
+    if type(kind) is not str or kind not in _TYPED_KINDS or type(body) is not dict:
+        raise InvalidRequest()
+    _validate_json_value(body)
+    if kind == TYPED_KIND_RUN_LEASE:
+        scope = _validate_run_lease_body(body)
+    else:
+        scope = _validate_resume_batch_body(body)
+    return copy.deepcopy(body), scope
 
 
 def _matches(value: object, pattern: re.Pattern, length: int) -> bool:
@@ -303,14 +592,15 @@ class Controller:
     """Authorize modeled identities and mediate a fixed, trusted fixture adapter.
 
     The trusted caller supplies a fresh incarnation ID and fixture adapter for
-    each start. A clock returns monotonic integer ticks for that incarnation.
+    each start. A clock returns non-decreasing integer ticks, or a paired/bracketed
+    CLOCK_BOOTTIME and wall-time sample for that incarnation.
     """
 
     def __init__(
         self,
         *,
         incarnation: str,
-        clock: Callable[[], int],
+        clock: Callable[[], int | tuple[int, int] | tuple[int, int, int]],
         lifetime: int,
         workers: Iterable[Worker],
         jobs: Iterable[Job],
@@ -419,14 +709,30 @@ class Controller:
         with self._lock:
             self._withdrawn.add(identifier)
 
-    def _now(self):
+    def _now_sample(self) -> tuple[int, int | None, int]:
         try:
-            ticks = self._clock()
+            sample = self._clock()
         except Exception:
             raise Unavailable() from None
-        if type(ticks) is not int or not 0 <= ticks <= _MAX_TICKS:
-            raise Unavailable()
-        return ticks
+        if _valid_tick(sample):
+            return sample, None, sample
+        if type(sample) is tuple and len(sample) == 2:
+            ticks, wall_ms = sample
+            if _valid_tick(ticks) and _valid_tick(wall_ms):
+                return ticks, wall_ms, ticks
+        if type(sample) is tuple and len(sample) == 3:
+            boot_before, wall_ms, boot_after = sample
+            if (
+                _valid_tick(boot_before)
+                and _valid_tick(wall_ms)
+                and _valid_tick(boot_after)
+                and boot_before <= boot_after
+            ):
+                return boot_before, wall_ms, boot_after
+        raise Unavailable()
+
+    def _now(self) -> int:
+        return self._now_sample()[0]
 
     def _revocation_ticks(self):
         try:
@@ -485,10 +791,14 @@ class Controller:
                 payload.capability not in self._withdrawn
                 and self._resolve(payload.alias) == payload.pin
             )
-            now = self._now()
+            _, now_ms, now_boot_after = self._now_sample()
         except Unavailable:
             return Reason.UNAVAILABLE
-        if now >= payload.expires_at:
+        if now_boot_after >= payload.expires_at:
+            return Reason.EXPIRED
+        if isinstance(payload, TypedPayload) and (
+            now_ms is None or now_ms >= payload.expires_at_ms
+        ):
             return Reason.EXPIRED
         if not pin_matches:
             return Reason.STALE
@@ -544,38 +854,48 @@ class Controller:
         request.reason = reason
         return self._emit(request, reason, eligibility)
 
+    def _admit_proposal_common(self, actor: Principal, proposal: Proposal):
+        job = self._job(actor)
+        if (
+            type(proposal) is not Proposal
+            or type(proposal.intent) is not Intent
+            or not _valid_id(proposal.alias)
+            or not _valid_id(proposal.reference)
+        ):
+            raise InvalidRequest()
+        if (
+            self._admitted[job.subject] >= job.proposal_budget
+            or self._reserved_events + _EVENTS_PER_REQUEST > self._event_limit
+        ):
+            raise CapacityExceeded()
+        reference = self._references.get(proposal.reference)
+        if reference is None or reference.capability in self._withdrawn:
+            raise InvalidRequest()
+        binding = self._capabilities[reference.capability]
+        operation, scope, _ = _INTENTS[proposal.intent]
+        pin = self._resolve(proposal.alias)
+        if pin is None or binding.operation is not operation or binding.target != pin.target:
+            raise InvalidRequest()
+        return job, reference, binding, operation, scope, pin
+
+    def _mint_request_id(self, job: Job) -> str:
+        ordinal = self._admitted[job.subject] + 1
+        # A subject's IDs do not expose the order of other subjects' requests.
+        seed = f"{self._incarnation}:{job.subject.channel}:{ordinal}"
+        request_id = sha256(seed.encode("ascii")).hexdigest()
+        if request_id in self._requests:
+            raise RuntimeError("fixture request ID collision")
+        return request_id
+
     def propose(self, actor: Principal, proposal: Proposal) -> Status:
         with self._lock:
-            job = self._job(actor)
-            if (
-                type(proposal) is not Proposal
-                or type(proposal.intent) is not Intent
-                or not _valid_id(proposal.alias)
-                or not _valid_id(proposal.reference)
-            ):
-                raise InvalidRequest()
-            if (
-                self._admitted[job.subject] >= job.proposal_budget
-                or self._reserved_events + _EVENTS_PER_REQUEST > self._event_limit
-            ):
-                raise CapacityExceeded()
-            reference = self._references.get(proposal.reference)
-            if reference is None or reference.capability in self._withdrawn:
-                raise InvalidRequest()
-            binding = self._capabilities[reference.capability]
-            operation, scope, _ = _INTENTS[proposal.intent]
-            pin = self._resolve(proposal.alias)
-            if pin is None or binding.operation is not operation or binding.target != pin.target:
-                raise InvalidRequest()
+            job, reference, binding, operation, scope, pin = self._admit_proposal_common(
+                actor, proposal
+            )
             expires_at = self._now() + self._lifetime
             if expires_at > _MAX_TICKS:
                 raise Unavailable()
-            ordinal = self._admitted[job.subject] + 1
-            # A subject's IDs do not expose the order of other subjects' requests.
-            seed = f"{self._incarnation}:{job.subject.channel}:{ordinal}"
-            request_id = sha256(seed.encode("ascii")).hexdigest()
-            if request_id in self._requests:
-                raise RuntimeError("fixture request ID collision")
+            request_id = self._mint_request_id(job)
             payload = Payload(
                 1, self._incarnation, request_id, 1, job.subject,
                 self._operators[job.subject.worker_enrollment].identifier, proposal.intent,
@@ -588,13 +908,60 @@ class Controller:
             self._requests[request_id] = request
             return self._emit(request, Reason.APPROVAL_NEEDED)
 
+    def propose_typed(
+        self,
+        actor: Principal,
+        proposal: Proposal,
+        *,
+        kind: str,
+        body: dict[str, Any],
+        ttl_ms: int,
+    ) -> Status:
+        with self._lock:
+            job, reference, binding, operation, _, pin = self._admit_proposal_common(
+                actor, proposal
+            )
+            if (
+                proposal.intent is not Intent.APPLY_ONCE
+                or type(ttl_ms) is not int
+                or not 0 < ttl_ms <= self._lifetime
+            ):
+                raise InvalidRequest()
+            canonical_body, derived_scope = _validate_and_copy_typed_body(kind, body)
+            body_digest = compute_controller_body_digest(kind, canonical_body)
+            boot_before_ms, wall_ms, _ = self._now_sample()
+            if wall_ms is None:
+                raise Unavailable()
+            expires_at = boot_before_ms + ttl_ms
+            expires_at_ms = wall_ms + ttl_ms
+            if expires_at > _MAX_TICKS or expires_at_ms > _MAX_TICKS:
+                raise Unavailable()
+            request_id = self._mint_request_id(job)
+            payload = TypedPayload(
+                2, self._incarnation, request_id, 1, job.subject,
+                self._operators[job.subject.worker_enrollment].identifier, proposal.intent,
+                operation, proposal.alias, pin, derived_scope, reference.identifier,
+                binding.identifier, expires_at, kind, expires_at_ms, body_digest,
+            )
+            request = _Request(payload, payload.digest(), body=canonical_body)
+            self._admitted[job.subject] += 1
+            self._reserved_events += _EVENTS_PER_REQUEST
+            self._requests[request_id] = request
+            return self._emit(request, Reason.APPROVAL_NEEDED)
+
     def view(self, actor: Principal, request_id: str) -> View:
         with self._lock:
             request = self._request(request_id)
             payload = request.payload
             self._operator(actor, payload.subject.worker_enrollment)
             copied = replace(payload, subject=replace(payload.subject), pin=replace(payload.pin))
-            return View(copied, request.digest, self._status(request, self._eligibility(request)))
+            copied_body = copy.deepcopy(request.body) if request.body is not None else None
+            return View(
+                copied,
+                request.digest,
+                self._status(request, self._eligibility(request)),
+                copied_body,
+            )
 
     def status(self, actor: Principal, request_id: str) -> Status:
         with self._lock:
