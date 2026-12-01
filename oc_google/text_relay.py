@@ -61,10 +61,9 @@ class _Pin:
     identity: _Identity
 
     def close(self):
-        try:
-            os.close(self.root_fd)
-        finally:
-            os.close(self.parent_fd)
+        descriptors = (self.root_fd, self.parent_fd)
+        self.root_fd = self.parent_fd = None
+        _close_all(descriptors)
 
     def verify(self, *, private=False):
         if _Identity.from_stat(os.fstat(self.parent_fd)) != self.parent_identity:
@@ -114,16 +113,49 @@ class _Custody:
         _close_all(descriptors)
 
 
-def _close_all(descriptors):
-    failure = None
-    for descriptor in descriptors:
+def _cleanup_failure(closers):
+    first_oserror = first_interrupt = None
+    for closer in closers:
         try:
-            os.close(descriptor)
-        except BaseException as exc:
-            if failure is None:
-                failure = exc
-    if failure is not None:
-        raise failure
+            closer()
+        except (KeyboardInterrupt, SystemExit) as exc:
+            if first_interrupt is None:
+                first_interrupt = exc
+        except OSError as exc:
+            if first_oserror is None:
+                first_oserror = exc
+    return first_interrupt if first_interrupt is not None else first_oserror
+
+
+def _finish_cleanup(closers, *, primary=None):
+    failure = _cleanup_failure(closers)
+    if failure is None:
+        return
+    if primary is not None:
+        primary.add_note(f"cleanup also failed: {failure!r}")
+        return
+    raise failure
+
+
+def _run_diagnostic(action, *, primary):
+    try:
+        action()
+    except (OSError, RuntimeError, KeyboardInterrupt, SystemExit) as failure:
+        primary.add_note(f"diagnostic also failed: {failure!r}")
+
+
+def _close_all(descriptors, *, primary=None):
+    _finish_cleanup(
+        (lambda descriptor=descriptor: os.close(descriptor) for descriptor in descriptors),
+        primary=primary,
+    )
+
+
+def _close_owners(owners, *, primary=None):
+    _finish_cleanup(
+        (owner.close for owner in owners if owner is not None),
+        primary=primary,
+    )
 
 
 @dataclass(frozen=True)
@@ -173,19 +205,17 @@ def _pin(path, *, private):
             raise GoogleRelayConstructionError("pin identity changed")
         result.verify(private=private)
         return result
-    except BaseException:
+    except BaseException as exc:
         if result is None:
-            try:
-                os.close(root_fd)
-            finally:
-                os.close(parent_fd)
+            _close_all((root_fd, parent_fd), primary=exc)
         else:
-            result.close()
+            _close_owners((result,), primary=exc)
         raise
 
 
 def _read_file(parent_fd, name, *, mode=None, expected=None, custody=None, max_size=_MAX_SOURCE):
     fd = os.open(name, _OPEN_FILE, dir_fd=parent_fd)
+    primary = None
     try:
         before = os.fstat(fd)
         entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -215,13 +245,18 @@ def _read_file(parent_fd, name, *, mode=None, expected=None, custody=None, max_s
             custody.hold(fd, identity)
             fd = None
         return result
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         if fd is not None:
-            os.close(fd)
+            descriptor, fd = fd, None
+            _close_all((descriptor,), primary=primary)
 
 
 def _write_once(parent_fd, name, data, mode):
     fd = os.open(name, _CREATE, 0o400, dir_fd=parent_fd)
+    primary = None
     try:
         os.fchmod(fd, mode)
         view = memoryview(data)
@@ -231,19 +266,25 @@ def _write_once(parent_fd, name, data, mode):
                 raise GoogleRelayConstructionError("short write")
             view = view[written:]
         os.fsync(fd)
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        os.close(fd)
+        descriptor, fd = fd, None
+        _close_all((descriptor,), primary=primary)
     os.fsync(parent_fd)
 
 
 def _source_path(checkout, relative, *, custody=None):
     current = os.dup(checkout.root_fd)
     parents = []
+    primary = None
     try:
         parts = relative.split("/")
         walked = []
         for part in parts[:-1]:
             following, identity = _open_dir(current, part, mode=None)
+            following_primary = None
             try:
                 info = os.fstat(following)
                 if info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -254,20 +295,28 @@ def _source_path(checkout, relative, *, custody=None):
                     duplicate = os.dup(following)
                     try:
                         custody.hold(duplicate, identity)
-                    except BaseException:
-                        os.close(duplicate)
+                    except BaseException as exc:
+                        _close_all((duplicate,), primary=exc)
                         raise
-                os.close(current)
-                current, following = following, None
+                previous, current, following = current, following, None
+                _close_all((previous,))
+            except BaseException as exc:
+                following_primary = exc
+                raise
             finally:
                 if following is not None:
-                    os.close(following)
+                    descriptor, following = following, None
+                    _close_all((descriptor,), primary=following_primary)
         source = _read_file(current, parts[-1], custody=custody)
         if _Identity.from_stat(os.fstat(current)) != parents[-1][1]:
             raise GoogleRelayConstructionError("source parent changed")
         return _File(source.name, source.data, source.identity, source.size, source.digest, tuple(parents))
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        os.close(current)
+        descriptor, current = current, None
+        _close_all((descriptor,), primary=primary)
 
 
 def _open_dir(parent_fd, name, *, mode=0o700, nlink=None):
@@ -281,8 +330,9 @@ def _open_dir(parent_fd, name, *, mode=0o700, nlink=None):
                 or (nlink is not None and info.st_nlink != nlink)):
             raise GoogleRelayConstructionError(f"invalid directory: {name}")
         return fd, _Identity.from_stat(info)
-    except BaseException:
-        os.close(fd)
+    except BaseException as exc:
+        descriptor, fd = fd, None
+        _close_all((descriptor,), primary=exc)
         raise
 
 
@@ -422,8 +472,8 @@ def _open_job_layout(job_pin):
             opened.append(descriptor)
             result.append((descriptor, identity))
         return result
-    except BaseException:
-        _close_all(reversed(opened))
+    except BaseException as exc:
+        _close_all(reversed(opened), primary=exc)
         raise
 
 
@@ -489,13 +539,14 @@ def _open_control_directory(job_pin, path_identity):
                 or (info.st_dev, info.st_ino) != (entry.st_dev, entry.st_ino)):
             raise GoogleRelayConstructionError("invalid directory: google-relay-control")
         return control_fd, control_id
-    except BaseException:
+    except BaseException as exc:
         if control_fd is not None:
-            os.close(control_fd)
+            descriptor, control_fd = control_fd, None
+            _close_all((descriptor,), primary=exc)
         raise
 
 
-def _recover_control_failure(job_pin, path_fd, path_object, control_fd):
+def _recover_control_failure(job_pin, path_fd, path_object, control_fd, primary):
     if control_fd is not None:
         _record_failed_marker(control_fd)
         return
@@ -512,12 +563,14 @@ def _recover_control_failure(job_pin, path_fd, path_object, control_fd):
         pass
     finally:
         if recovery_fd is not None:
-            os.close(recovery_fd)
+            descriptor, recovery_fd = recovery_fd, None
+            _close_all((descriptor,), primary=primary)
 
 
 def _create_control_directory(job_pin, root_path, before_root):
     path_fd = control_fd = None
     path_object = None
+    primary = None
     try:
         try:
             os.mkdir("google-relay-control", 0o700, dir_fd=job_pin.root_fd)
@@ -540,18 +593,24 @@ def _create_control_directory(job_pin, root_path, before_root):
         _verify_absolute_child(root_path, "google-relay-control", control_id)
         if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL or os.listdir(control_fd):
             raise GoogleRelayConstructionError("control directory is not empty")
-        os.close(path_fd)
-        path_fd = None
+        descriptor, path_fd = path_fd, None
+        _close_all((descriptor,))
         result_fd, control_fd = control_fd, None
         return result_fd, control_id
-    except Exception:
-        _recover_control_failure(job_pin, path_fd, path_object, control_fd)
+    except Exception as exc:
+        primary = exc
+        _run_diagnostic(
+            lambda: _recover_control_failure(job_pin, path_fd, path_object, control_fd, exc),
+            primary=exc,
+        )
+        raise
+    except BaseException as exc:
+        primary = exc
         raise
     finally:
-        if control_fd is not None:
-            os.close(control_fd)
-        if path_fd is not None:
-            os.close(path_fd)
+        descriptors = tuple(item for item in (control_fd, path_fd) if item is not None)
+        control_fd = path_fd = None
+        _close_all(descriptors, primary=primary)
 
 
 def _verify_existing_staged_sources(source_fd, trusted, custody):
@@ -644,18 +703,19 @@ def _pin_checkout(checkout_root, custody):
                     (loaded_info.st_dev, loaded_info.st_ino)):
                 raise GoogleRelayConstructionError("loaded module identity changed")
         return checkout
-    except BaseException:
-        checkout.close()
+    except BaseException as exc:
+        _close_owners((checkout,), primary=exc)
         raise
 
 
-def _close_layout(layout):
-    _close_all(descriptor for descriptor, _identity in layout)
+def _close_layout(layout, *, primary=None):
+    _close_all((descriptor for descriptor, _identity in layout), primary=primary)
 
 
 def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, layout, custody,
                            slot_index, port, provider_label):
     control_fd = None
+    primary = None
     (source_fd, source_id), (provider_fd, provider_id), (grant_fd, grant_id), (proof_fd, proof_id) = layout
     identities = (source_id, provider_id, grant_id, proof_id)
     directories = {
@@ -663,6 +723,7 @@ def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, 
         "grant": (grant_fd, grant_id), "proof": (proof_fd, proof_id),
     }
     try:
+        layout_primary = None
         try:
             if len({(item.dev, item.ino) for item in identities}) != len(identities):
                 raise GoogleRelayConstructionError("aliased job layout")
@@ -688,15 +749,23 @@ def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, 
             _verify_construction(job_pin, checkout, root_path, directories, source_fd, control_fd,
                                  trusted, staged, marker, custody)
             return result
+        except BaseException as exc:
+            layout_primary = exc
+            raise
         finally:
-            _close_layout(layout)
-    except Exception:
+            _close_layout(layout, primary=layout_primary)
+    except Exception as exc:
+        primary = exc
         if control_fd is not None:
-            _record_failed_marker(control_fd)
+            _run_diagnostic(lambda: _record_failed_marker(control_fd), primary=exc)
+        raise
+    except BaseException as exc:
+        primary = exc
         raise
     finally:
         if control_fd is not None:
-            os.close(control_fd)
+            descriptor, control_fd = control_fd, None
+            _close_all((descriptor,), primary=primary)
 
 
 def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, checkout_root=None):
@@ -713,6 +782,7 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
     _validate_authority(job, slot_index, port, provider_label)
     job_pin = checkout = None
     custody = _Custody()
+    primary = None
     try:
         job_pin = _pin(root_path, private=True)
         if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES:
@@ -721,8 +791,8 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
         # The socket pathname and proof bytes are deliberately never opened or read.
         try:
             checkout = _pin_checkout(checkout_root, custody)
-        except BaseException:
-            _close_layout(layout)
+        except BaseException as exc:
+            _close_layout(layout, primary=exc)
             raise
         return _construct_from_layout(
             spec, normalized, job, root_path, job_pin, checkout, layout, custody,
@@ -730,11 +800,14 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
         )
     except Exception as exc:
         if isinstance(exc, GoogleRelayConstructionError):
+            primary = exc
             raise
-        raise GoogleRelayConstructionError("Google relay construction failed") from exc
+        primary = GoogleRelayConstructionError("Google relay construction failed")
+        raise primary from exc
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        custody.close()
-        if checkout is not None:
-            checkout.close()
-        if job_pin is not None:
-            job_pin.close()
+        owners = (custody, checkout, job_pin)
+        custody = checkout = job_pin = None
+        _close_owners(owners, primary=primary)

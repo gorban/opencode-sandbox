@@ -372,6 +372,274 @@ class ConstructionTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
 
+    def test_cleanup_failure_attempts_all_and_prioritizes_interrupts(self):
+        first_oserror = OSError("first close failure")
+        second_oserror = OSError("second close failure")
+        for errors, expected in (
+                ((first_oserror, KeyboardInterrupt()), KeyboardInterrupt),
+                ((KeyboardInterrupt(), first_oserror), KeyboardInterrupt),
+                ((first_oserror, SystemExit()), SystemExit),
+                ((first_oserror, second_oserror), OSError)):
+            with self.subTest(errors=tuple(type(error).__name__ for error in errors)):
+                calls = []
+
+                def closer(error):
+                    calls.append(error)
+                    raise error
+
+                failure = text_relay._cleanup_failure(
+                    (lambda error=error: closer(error) for error in errors)
+                )
+                self.assertIsInstance(failure, expected)
+                if expected is OSError:
+                    self.assertIs(failure, first_oserror)
+                self.assertEqual(calls, list(errors))
+
+    def test_active_primary_survives_every_cleanup_failure_class(self):
+        for cleanup_error in (OSError("close"), KeyboardInterrupt(), SystemExit()):
+            with self.subTest(cleanup=type(cleanup_error).__name__):
+                primary = RuntimeError("active construction failure")
+                calls = []
+
+                def fail_cleanup():
+                    calls.append("failed")
+                    raise cleanup_error
+
+                def finish_cleanup():
+                    calls.append("finished")
+
+                text_relay._finish_cleanup(
+                    (fail_cleanup, finish_cleanup), primary=primary,
+                )
+                self.assertEqual(calls, ["failed", "finished"])
+                self.assertIn(type(cleanup_error).__name__, primary.__notes__[0])
+
+    def test_outer_cleanup_failure_closes_checkout_and_job_pins(self):
+        primary = OSError("injected custody cleanup failure")
+        real_close = text_relay._Custody.close
+        before = set(os.listdir("/proc/self/fd"))
+
+        def close_then_fail(custody):
+            real_close(custody)
+            raise primary
+
+        with patch.object(text_relay._Custody, "close", new=close_then_fail), \
+                self.assertRaises(OSError) as raised:
+            self._construct()
+        self.assertIs(raised.exception, primary)
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_unrelated_caller_exception_does_not_suppress_local_cleanup_failure(self):
+        directory = tempfile.TemporaryDirectory(prefix="oc-google-unrelated-primary-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "source").write_bytes(b"source")
+        parent_fd = os.open(root, text_relay._OPEN_DIR)
+        real_close = text_relay.os.close
+        close_failure = OSError("local close failure")
+        unrelated = RuntimeError("unrelated caller failure")
+        injected = False
+        before = set(os.listdir("/proc/self/fd"))
+
+        def close_then_fail(descriptor):
+            nonlocal injected
+            real_close(descriptor)
+            if not injected:
+                injected = True
+                raise close_failure
+
+        try:
+            try:
+                raise unrelated
+            except RuntimeError:
+                with patch.object(text_relay.os, "close", side_effect=close_then_fail), \
+                        self.assertRaises(OSError) as raised:
+                    text_relay._read_file(parent_fd, "source")
+            self.assertIs(raised.exception, close_failure)
+            self.assertTrue(injected)
+            self.assertEqual(getattr(unrelated, "__notes__", []), [])
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        finally:
+            real_close(parent_fd)
+
+    def test_unrelated_caller_exception_does_not_suppress_constructor_cleanup_failure(self):
+        real_close = text_relay._Custody.close
+        close_failure = OSError("local owner close failure")
+        unrelated = RuntimeError("unrelated caller failure")
+        before = set(os.listdir("/proc/self/fd"))
+
+        def close_then_fail(custody):
+            real_close(custody)
+            raise close_failure
+
+        try:
+            raise unrelated
+        except RuntimeError:
+            with patch.object(text_relay._Custody, "close", new=close_then_fail), \
+                    self.assertRaises(OSError) as raised:
+                self._construct()
+        self.assertIs(raised.exception, close_failure)
+        self.assertEqual(getattr(unrelated, "__notes__", []), [])
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_source_path_close_interrupt_transfers_descriptor_ownership(self):
+        for interrupt in (KeyboardInterrupt(), SystemExit()):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                checkout = text_relay._pin(self.checkout, private=False)
+                real_close = text_relay.os.close
+                before = set(os.listdir("/proc/self/fd"))
+                injected = False
+
+                def close_then_interrupt(descriptor):
+                    nonlocal injected
+                    real_close(descriptor)
+                    if not injected:
+                        injected = True
+                        raise interrupt
+
+                try:
+                    with patch.object(text_relay.os, "close", side_effect=close_then_interrupt), \
+                            self.assertRaises(type(interrupt)) as raised:
+                        text_relay._source_path(checkout, "oc_openai/managed/relay.py")
+                    self.assertIs(raised.exception, interrupt)
+                    self.assertTrue(injected)
+                    self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+                finally:
+                    checkout.close()
+
+    def test_control_cleanup_failure_preserves_primary_and_closes_path_pin(self):
+        primary = OSError("injected root sync failure")
+        cleanup = OSError("injected control close failure")
+        real_fsync = text_relay.os.fsync
+        real_open_control = text_relay._open_control_directory
+        real_close = text_relay.os.close
+        control_descriptor = None
+        injected_sync = injected_close = False
+        root_identity = self.root.stat()
+        before = set(os.listdir("/proc/self/fd"))
+
+        def capture_control(*args, **kwargs):
+            nonlocal control_descriptor
+            result = real_open_control(*args, **kwargs)
+            control_descriptor = result[0]
+            return result
+
+        def fail_root_sync(descriptor):
+            nonlocal injected_sync
+            current = os.fstat(descriptor)
+            if ((current.st_dev, current.st_ino) == (root_identity.st_dev, root_identity.st_ino)
+                    and not injected_sync):
+                injected_sync = True
+                raise primary
+            return real_fsync(descriptor)
+
+        def close_control_then_fail(descriptor):
+            nonlocal injected_close
+            real_close(descriptor)
+            if descriptor == control_descriptor and not injected_close:
+                injected_close = True
+                raise cleanup
+
+        with patch.object(text_relay, "_open_control_directory", side_effect=capture_control), \
+                patch.object(text_relay.os, "fsync", side_effect=fail_root_sync), \
+                patch.object(text_relay.os, "close", side_effect=close_control_then_fail), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError) as raised:
+            self._construct()
+        self.assertIs(raised.exception.__cause__, primary)
+        self.assertTrue(injected_sync)
+        self.assertTrue(injected_close)
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_failed_marker_interrupt_does_not_replace_builder_primary(self):
+        real_write = text_relay._write_once
+        for interrupt in (KeyboardInterrupt(), SystemExit()):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                temporary = tempfile.TemporaryDirectory(
+                    prefix="oc-google-marker-primary-", dir="/tmp",
+                )
+                self.addCleanup(temporary.cleanup)
+                job = _SessionJob(Path(temporary.name), "inc_" + "a" * 32)
+                job.prepare()
+                primary = RuntimeError("builder-primary")
+
+                def interrupt_marker(parent_fd, name, data, mode):
+                    if name == "google-relay.failed":
+                        raise interrupt
+                    return real_write(parent_fd, name, data, mode)
+
+                with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=primary), \
+                        patch.object(text_relay, "_write_once", side_effect=interrupt_marker), \
+                        self.assertRaises(text_relay.GoogleRelayConstructionError) as raised:
+                    text_relay.construct_unprepared_relay(
+                        _spec(), job, slot_index=1, port=8401,
+                        provider_label="google/personal", checkout_root=self.checkout,
+                    )
+                self.assertIs(raised.exception.__cause__, primary)
+                self.assertIn(type(interrupt).__name__, primary.__notes__[0])
+
+    def test_recovery_interrupt_does_not_replace_configuration_primary(self):
+        for interrupt in (KeyboardInterrupt(), SystemExit()):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                temporary = tempfile.TemporaryDirectory(
+                    prefix="oc-google-recovery-primary-", dir="/tmp",
+                )
+                self.addCleanup(temporary.cleanup)
+                job = _SessionJob(Path(temporary.name), "inc_" + "b" * 32)
+                job.prepare()
+                primary = RuntimeError("configuration-primary")
+                before = set(os.listdir("/proc/self/fd"))
+
+                with patch.object(text_relay, "_configure_control_path", side_effect=primary), \
+                        patch.object(text_relay.os, "chmod", side_effect=interrupt), \
+                        self.assertRaises(text_relay.GoogleRelayConstructionError) as raised:
+                    text_relay.construct_unprepared_relay(
+                        _spec(), job, slot_index=1, port=8401,
+                        provider_label="google/personal", checkout_root=self.checkout,
+                    )
+                self.assertIs(raised.exception.__cause__, primary)
+                self.assertIn(type(interrupt).__name__, primary.__notes__[0])
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_file_finalizers_preserve_body_primary_over_close_interrupt(self):
+        for operation in ("read", "write"):
+            for interrupt in (KeyboardInterrupt(), SystemExit()):
+                with self.subTest(operation=operation, interrupt=type(interrupt).__name__):
+                    directory = tempfile.TemporaryDirectory(
+                        prefix="oc-google-file-primary-", dir="/tmp",
+                    )
+                    self.addCleanup(directory.cleanup)
+                    root = Path(directory.name)
+                    (root / "source").write_bytes(b"source")
+                    parent_fd = os.open(root, text_relay._OPEN_DIR)
+                    real_close = text_relay.os.close
+                    primary = RuntimeError(f"{operation}-primary")
+                    before = set(os.listdir("/proc/self/fd"))
+                    injected = False
+
+                    def close_then_interrupt(descriptor):
+                        nonlocal injected
+                        real_close(descriptor)
+                        if not injected:
+                            injected = True
+                            raise interrupt
+
+                    try:
+                        with patch.object(text_relay.os, "close", side_effect=close_then_interrupt):
+                            if operation == "read":
+                                with patch.object(text_relay.os, "fstat", side_effect=primary), \
+                                        self.assertRaises(RuntimeError) as raised:
+                                    text_relay._read_file(parent_fd, "source")
+                            else:
+                                with patch.object(text_relay.os, "fchmod", side_effect=primary), \
+                                        self.assertRaises(RuntimeError) as raised:
+                                    text_relay._write_once(parent_fd, "output", b"data", 0o400)
+                        self.assertIs(raised.exception, primary)
+                        self.assertIn(type(interrupt).__name__, primary.__notes__[0])
+                        self.assertTrue(injected)
+                        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+                    finally:
+                        real_close(parent_fd)
+
     def test_source_parent_duplicate_failure_closes_every_descriptor(self):
         checkout = text_relay._pin(self.checkout, private=False)
         custody = text_relay._Custody()
@@ -429,9 +697,10 @@ class ConstructionTests(unittest.TestCase):
                         )
                         self.addCleanup(holder.cleanup)
                         os.link(target, Path(holder.name) / name)
+                    spec = _spec()
                     with self.assertRaises(text_relay.GoogleRelayConstructionError):
                         text_relay.construct_unprepared_relay(
-                            _spec(), job, slot_index=1, port=8401,
+                            spec, job, slot_index=1, port=8401,
                             provider_label="google/personal", checkout_root=self.checkout,
                         )
                     self.assertFalse((root / "google-relay-control").exists())
