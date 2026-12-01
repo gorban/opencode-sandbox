@@ -26,14 +26,16 @@ import time
 from peer_acquisition_commands import _check_path
 from peer_acquisition_job import _request as job_request
 from peer_acquisition_plan import load_plan
+from peer_deny_entry import _OFF_LIST_HOST, _PORT as _DENY_PORT
 from peer_guest_held_role import _WAIT_FLAGS, place_held_child
 from peer_guest_identity import require_unprivileged_uid
 from peer_image_archive import _close_on_exit
+from peer_origin_server import LOOPBACK_ADDRESS
 from peer_proxy_entry import _GENERATION, _PURPOSE_LIMITS
 
 
 _PYTHON = "/usr/bin/python3"
-_SCRIPTS = {"job": "peer_acquisition_job.py", "proxy": "peer_proxy_entry.py"}
+_SCRIPTS = {"job": "peer_acquisition_job.py", "proxy": "peer_proxy_entry.py", "deny": "peer_deny_entry.py"}
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 _RELEASE = b"R"
 _CHILD_FAILURE = 125
@@ -129,7 +131,7 @@ class RoleCustody:
 def _validated_launch(spec: RoleLaunch) -> tuple[int, int, tuple[str, ...]]:
     if (type(spec) is not RoleLaunch or type(spec.role) is not str or spec.role not in _SCRIPTS
             or type(spec.gid) is not int or not 1 <= spec.gid <= 2**32 - 2
-            or type(spec.arguments) is not tuple or not 3 <= len(spec.arguments) <= 9
+            or type(spec.arguments) is not tuple or not 2 <= len(spec.arguments) <= 9
             or any(type(value) is not str for value in spec.arguments)):
         raise HeldSpawnError("Invalid fixed guest role request")
     _check_path(spec.package_root)
@@ -137,13 +139,22 @@ def _validated_launch(spec: RoleLaunch) -> tuple[int, int, tuple[str, ...]]:
     _check_path(script)
     if spec.role == "job":
         _, plan_hash, _, _ = job_request(spec.arguments)
-    else:
+    elif spec.role == "proxy":
         if (len(spec.arguments) != 3 or not _GENERATION.fullmatch(spec.arguments[1])
                 or spec.arguments[2] not in _PURPOSE_LIMITS):
             raise HeldSpawnError("Invalid fixed proxy role arguments")
         plan_hash = spec.arguments[0]
+    else:
+        if len(spec.arguments) != 2 or not _DENY_PORT.fullmatch(spec.arguments[1]):
+            raise HeldSpawnError("Invalid fixed denial role arguments")
+        plan_hash = spec.arguments[0]
     plan = load_plan(spec.plan_bytes, plan_hash)
-    uid = plan.acquisition_uid if spec.role == "job" else plan.proxy_uid
+    if spec.role == "deny":
+        direct_port = int(spec.arguments[1])
+        if (not 1024 <= direct_port <= 65535 or direct_port == plan.proxy_port
+                or plan.proxy_address != LOOPBACK_ADDRESS or _OFF_LIST_HOST in plan.origins):
+            raise HeldSpawnError("Denial role requires a separate local port and off-list host")
+    uid = plan.proxy_uid if spec.role == "proxy" else plan.acquisition_uid
     return uid, spec.gid, (_PYTHON, "-EBsS", script, *spec.arguments)
 
 

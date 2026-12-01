@@ -44,6 +44,7 @@ class GuestSpawnTests(unittest.TestCase):
             "pull", digest, "/usr/bin/podman", "/var/tmp/acq/home", "/var/tmp/acq/run",
             "/var/tmp/acq/tmp", "/var/tmp/acq/auth.json", "/var/tmp/acq/image.tar",
         ))
+        self.deny = spawn.RoleLaunch("deny", _PACKAGE, self.job.gid, plan, (digest, "32182"))
         self.custody = spawn.RoleCustody()
 
     @contextmanager
@@ -79,12 +80,39 @@ class GuestSpawnTests(unittest.TestCase):
         )
 
     def test_exact_role_and_original_plan_derive_fixed_exec_argv(self):
-        cases = ((self.proxy, 33002, "peer_proxy_entry.py"), (self.job, 33001, "peer_acquisition_job.py"))
+        cases = ((self.proxy, 33002, "peer_proxy_entry.py"), (self.job, 33001, "peer_acquisition_job.py"),
+                 (self.deny, 33001, "peer_deny_entry.py"))
         for spec, uid, name in cases:
             with self.subTest(role=spec.role):
                 self.assertEqual(spawn._validated_launch(spec), (
                     uid, spec.gid, ("/usr/bin/python3", "-EBsS", f"{_PACKAGE}/{name}", *spec.arguments),
                 ))
+
+    def test_deny_roles_use_only_exact_closed_arguments_and_plan(self):
+        digest, port = self.deny.arguments
+        off_list_plan = _raw(_record(origins={"example.invalid": ["1.1.1.1"]}))
+        with self.parent_scene() as scene:
+            bad = (
+                replace(self.deny, arguments=(digest,)), replace(self.deny, arguments=(digest, port, "extra")),
+                replace(self.deny, arguments=(digest.upper(), port)), replace(self.deny, arguments=(digest, "/32182")),
+                replace(self.deny, arguments=(digest, "032182")), replace(self.deny, arguments=(digest, "1023")),
+                replace(self.deny, arguments=(digest, "65536")), replace(self.deny, arguments=(digest, "32181")),
+                replace(self.deny, plan_bytes=off_list_plan, arguments=(_sha(off_list_plan), port)),
+            )
+            for request in bad:
+                with self.subTest(arguments=request.arguments), self.assertRaises((ValueError, spawn.HeldSpawnError)):
+                    self.launch(scene, request)
+            self.assertFalse(self.custody.child_stdio_consumed)
+        scene.fork.assert_not_called()
+
+    def test_held_deny_releases_without_proxy_stop_authority(self):
+        with self.parent_scene() as scene:
+            self.launch(scene, self.deny)
+            self.assertEqual(os.read(scene.witness, 2), b"R")
+            self.assertTrue(self.custody.child_stdio_consumed)
+            with self.assertRaisesRegex(spawn.HeldSpawnError, "No released proxy"):
+                self.custody.request_graceful_stop()
+        scene.place.assert_called_once()
 
     def test_release_follows_cgroup_placement_and_owned_stdio_close(self):
         with self.parent_scene() as scene:

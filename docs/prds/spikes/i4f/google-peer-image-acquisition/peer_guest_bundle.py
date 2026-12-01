@@ -27,6 +27,7 @@ ROLE_SOURCE_NAMES = (
     "peer_acquisition_quiescence.py",
     "peer_acquisition_stage.py",
     "peer_acquisition_transaction.py",
+    "peer_deny_entry.py",
     "peer_guest_held_role.py",
     "peer_guest_identity.py",
     "peer_image_archive.py",

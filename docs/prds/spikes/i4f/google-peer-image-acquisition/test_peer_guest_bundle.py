@@ -92,6 +92,29 @@ class BundleVerificationTests(unittest.TestCase):
         self.assertEqual(checked.source_commit, record["source_commit"])
         self.assertEqual(checked.source_tree, record["source_tree"])
 
+    def test_exact_eighteen_member_bundle_requires_the_deny_entry_only(self):
+        files, raw, record = _fixture()
+        self.assertEqual(len(files), 18)
+        self.assertIn("peer_deny_entry.py", files)
+        for name, include in (("peer_deny_entry.py", False), ("peer_deny_helper.py", True)):
+            with self.subTest(name=name):
+                members = files | {name: b"# unexpected support\n"} if include else {
+                    key: data for key, data in files.items() if key != name
+                }
+                changed_archive = _tar(members)
+                changed_record = _pin_archive(record, changed_archive) | {
+                    "members": {key: {"sha256": _sha(data), "size": len(data)} for key, data in members.items()},
+                }
+                with self.assertRaisesRegex(bundles.BundleError, "member inventory"):
+                    _verify(changed_record, changed_archive)
+
+    def test_restating_manifest_pin_cannot_hide_missing_deny_archive_member(self):
+        files, _, record = _fixture()
+        files.pop("peer_deny_entry.py")
+        absence = _tar(files)
+        with self.assertRaisesRegex(bundles.BundleError, "corresponding regular canonical USTAR"):
+            _verify(_pin_archive(record, absence), absence)
+
     def test_requires_exact_manifest_pin_canonical_bytes_and_unique_fields(self):
         _, raw, record = _fixture()
         good = _manifest(record)
