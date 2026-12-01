@@ -19,11 +19,13 @@ import subprocess
 import time
 from types import MappingProxyType
 
-from peer_acquisition_commands import AcquisitionCommand, AcquisitionCommandError, _check_path
+from peer_acquisition_commands import (
+    AcquisitionCommand, AcquisitionCommandError, _PODMAN_NO_PAUSE_PROCESS, _check_path,
+)
 
 
 _PATH_KEYS = ("HOME", "XDG_RUNTIME_DIR", "TMPDIR")
-_BASE_KEYS = frozenset((*_PATH_KEYS, "PATH", "LC_ALL"))
+_BASE_KEYS = frozenset((*_PATH_KEYS, "PATH", "LC_ALL", _PODMAN_NO_PAUSE_PROCESS))
 _PROXY = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})")
 _OUTPUT_CEILING = 128 * 1024
 _CHUNK = 16 * 1024
@@ -113,7 +115,8 @@ def _validated_launch(command: AcquisitionCommand) -> tuple[tuple[str, ...], dic
             _check_path(env[key])
     except AcquisitionCommandError:
         raise AcquisitionExecError("Invalid acquisition command path") from None
-    if env["PATH"] != "/usr/bin" or env["LC_ALL"] != "C":
+    if (env["PATH"] != "/usr/bin" or env["LC_ALL"] != "C"
+            or env[_PODMAN_NO_PAUSE_PROCESS] != "1"):
         raise AcquisitionExecError("Invalid acquisition command environment values")
     if "HTTPS_PROXY" in env:
         proxy = _PROXY.fullmatch(env["HTTPS_PROXY"])

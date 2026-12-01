@@ -81,6 +81,7 @@ import os
 import sys
 
 arguments = sys.argv[1:]
+assert os.environ["PODMAN_NO_PAUSE_PROCESS"] == "1"
 if arguments[:2] == ["image", "pull"]:
     assert arguments[-1] == {plan.pull_reference!r}
     assert os.environ["HTTPS_PROXY"] == {plan.proxy_environment["HTTPS_PROXY"]!r}

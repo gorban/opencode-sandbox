@@ -19,6 +19,7 @@ _ENV = {
     "TMPDIR": "/var/tmp/acquisition/tmp",
     "PATH": "/usr/bin",
     "LC_ALL": "C",
+    "PODMAN_NO_PAUSE_PROCESS": "1",
 }
 
 
@@ -58,11 +59,22 @@ class AcquisitionExecTests(unittest.TestCase):
         command = _command(
             "import os; "
             "print(os.getcwd(), os.environ['HOME'], os.environ.get('UNPINNED'), "
-            "os.read(0, 1), oct(os.umask(0o077)))"
+            "os.environ['PODMAN_NO_PAUSE_PROCESS'], os.read(0, 1), oct(os.umask(0o077)))"
         )
-        with patch.dict("os.environ", {"UNPINNED": "ambient", "HOME": "/ambient"}, clear=True):
+        ambient = {"UNPINNED": "ambient", "HOME": "/ambient", "PODMAN_NO_PAUSE_PROCESS": "0"}
+        with patch.dict("os.environ", ambient, clear=True):
             stdout = self.run_command(command, stdout_limit=80, timeout=3)
-        self.assertEqual(stdout, b"/ /var/tmp/acquisition/home None b'' 0o77\n")
+        self.assertEqual(stdout, b"/ /var/tmp/acquisition/home None 1 b'' 0o77\n")
+
+    def test_no_pause_environment_pin_is_required_before_spawn(self):
+        command = _command("pass")
+        missing = {key: value for key, value in _ENV.items() if key != "PODMAN_NO_PAUSE_PROCESS"}
+        with patch.object(execution.subprocess, "Popen", side_effect=AssertionError("spawn reached")):
+            for env in (missing, {**_ENV, "PODMAN_NO_PAUSE_PROCESS": "0"}):
+                candidate = AcquisitionCommand(command.argv, MappingProxyType(env))
+                with self.subTest(value=env.get("PODMAN_NO_PAUSE_PROCESS")):
+                    with self.assertRaisesRegex(execution.AcquisitionExecError, "environment"):
+                        self.run_command(candidate, stdout_limit=0, timeout=3)
 
     def test_output_limits_for_either_stream_and_explicit_zero_stdout(self):
         cases = ((1, 2, 1), (2, 128 * 1024 + 1, 0))

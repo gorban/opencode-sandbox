@@ -75,10 +75,12 @@ class AcquisitionCommandTests(unittest.TestCase):
             "HOME": "/other/home", "HTTPS_PROXY": "ambient", "http_proxy": "ambient",
             "NO_PROXY": "ambient", "ALL_PROXY": "ambient", "REGISTRY_AUTH_FILE": "ambient",
             "CONTAINER_HOST": "ambient", "XDG_CONFIG_HOME": "ambient",
+            "PODMAN_NO_PAUSE_PROCESS": "0",
         }
         expected = {
             "HOME": paths.home, "XDG_RUNTIME_DIR": paths.runtime_dir, "TMPDIR": paths.temp_dir,
             "PATH": "/usr/bin", "LC_ALL": "C",
+            "PODMAN_NO_PAUSE_PROCESS": "1",
         }
         with patch.dict("os.environ", ambient, clear=True):
             pull = build_pull(plan, paths)

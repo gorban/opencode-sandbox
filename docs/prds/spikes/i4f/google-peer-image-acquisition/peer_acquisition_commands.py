@@ -7,6 +7,11 @@ must verify the owned filesystem identities, exact private authfile bytes,
 empty guest HOME, disk-backed runtime and temp directories, and exclusive OCI
 archive creation with mode 0600 under umask 0077. This module only validates
 the syntax of guest path pins.
+
+PODMAN_NO_PAUSE_PROCESS=1 requests that rootless Podman avoid a persistent
+pause process. Podman can fall back when nsfs handles are unavailable. Test
+this with the exact Fedora Podman build and kernel and require independent
+acquisition cgroup emptiness for every command.
 """
 
 from collections.abc import Mapping
@@ -18,6 +23,7 @@ from peer_acquisition_plan import AcquisitionPlan, _IMAGE, _IMAGE_DIGEST, _PLATF
 
 
 EMPTY_AUTHFILE_BYTES = b'{"auths":{}}\n'
+_PODMAN_NO_PAUSE_PROCESS = "PODMAN_NO_PAUSE_PROCESS"
 _PATH_COMPONENT = re.compile(r"[a-zA-Z0-9_.-]{1,255}")
 _IMAGE_ID = re.compile(r"(?:sha256:)?([0-9a-f]{64})")
 _PATH_MAX = 4095
@@ -70,6 +76,7 @@ def _local_environment(paths: GuestPaths) -> dict[str, str]:
         "TMPDIR": paths.temp_dir,
         "PATH": "/usr/bin",
         "LC_ALL": "C",
+        _PODMAN_NO_PAUSE_PROCESS: "1",
     }
 
 
