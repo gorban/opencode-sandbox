@@ -1,5 +1,6 @@
 """Inert, provider-local construction of the unqualified Google relay artifact."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -61,7 +62,9 @@ class _Pin:
     identity: _Identity
 
     def close(self):
-        descriptors = (self.root_fd, self.parent_fd)
+        descriptors = tuple(
+            descriptor for descriptor in (self.root_fd, self.parent_fd) if descriptor is not None
+        )
         self.root_fd = self.parent_fd = None
         _close_all(descriptors)
 
@@ -113,35 +116,50 @@ class _Custody:
         _close_all(descriptors)
 
 
-def _cleanup_failure(closers):
-    first_oserror = first_interrupt = None
-    for closer in closers:
-        try:
-            closer()
-        except (KeyboardInterrupt, SystemExit) as exc:
-            if first_interrupt is None:
-                first_interrupt = exc
-        except OSError as exc:
-            if first_oserror is None:
-                first_oserror = exc
-    return first_interrupt if first_interrupt is not None else first_oserror
+@dataclass
+class _ControlOwner:
+    descriptor: int | None = None
 
 
 def _finish_cleanup(closers, *, primary=None):
-    failure = _cleanup_failure(closers)
-    if failure is None:
-        return
-    if primary is not None:
-        primary.add_note(f"cleanup also failed: {failure!r}")
-        return
-    raise failure
+    first_oserror = None
+
+    def run_closer(closer):
+        nonlocal first_oserror
+        try:
+            closer()
+        except OSError as exc:
+            if primary is not None:
+                primary.add_note(f"cleanup also failed: {exc!r}")
+            elif first_oserror is None:
+                first_oserror = exc
+
+    try:
+        with ExitStack() as stack:
+            for closer in reversed(tuple(closers)):
+                stack.callback(run_closer, closer)
+    except BaseException as control:
+        if first_oserror is not None:
+            control.add_note(f"cleanup also failed: {first_oserror!r}")
+        if primary is not None and control is not primary and control.__context__ is None:
+            control.__context__ = primary
+        raise
+    if first_oserror is not None:
+        raise first_oserror
 
 
 def _run_diagnostic(action, *, primary):
-    try:
-        action()
-    except (OSError, RuntimeError, KeyboardInterrupt, SystemExit) as failure:
-        primary.add_note(f"diagnostic also failed: {failure!r}")
+    def retain_primary(_exc_type, exception, _traceback):
+        if exception is not None and exception is not primary and exception.__context__ is None:
+            exception.__context__ = primary
+        return False
+
+    with ExitStack() as stack:
+        stack.push(retain_primary)
+        try:
+            action()
+        except (OSError, RuntimeError) as failure:
+            primary.add_note(f"diagnostic also failed: {failure!r}")
 
 
 def _close_all(descriptors, *, primary=None):
@@ -156,6 +174,35 @@ def _close_owners(owners, *, primary=None):
         (owner.close for owner in owners if owner is not None),
         primary=primary,
     )
+
+
+def _finalize_constructor(owners, control, primary):
+    def retain_primary(_exc_type, exception, _traceback):
+        if exception is not None and primary is not None and exception.__context__ is None:
+            exception.__context__ = primary
+        return False
+
+    def record_failure(_exc_type, exception, _traceback):
+        selected = exception if exception is not None else primary
+        if (control.descriptor is not None and selected is not None
+                and not isinstance(selected, (KeyboardInterrupt, SystemExit))):
+            _run_diagnostic(
+                lambda: _record_failed_marker(control.descriptor), primary=selected,
+            )
+        return False
+
+    def close_control(_exc_type, exception, _traceback):
+        selected = exception if exception is not None else primary
+        descriptor, control.descriptor = control.descriptor, None
+        if descriptor is not None:
+            _close_all((descriptor,), primary=selected)
+        return False
+
+    with ExitStack() as stack:
+        stack.push(retain_primary)
+        stack.push(close_control)
+        stack.push(record_failure)
+        stack.callback(_close_owners, owners, primary=primary)
 
 
 @dataclass(frozen=True)
@@ -567,7 +614,7 @@ def _recover_control_failure(job_pin, path_fd, path_object, control_fd, primary)
             _close_all((descriptor,), primary=primary)
 
 
-def _create_control_directory(job_pin, root_path, before_root):
+def _create_control_directory(job_pin, root_path, before_root, control):
     path_fd = control_fd = None
     path_object = None
     primary = None
@@ -595,8 +642,8 @@ def _create_control_directory(job_pin, root_path, before_root):
             raise GoogleRelayConstructionError("control directory is not empty")
         descriptor, path_fd = path_fd, None
         _close_all((descriptor,))
-        result_fd, control_fd = control_fd, None
-        return result_fd, control_id
+        control.descriptor, control_fd = control_fd, None
+        return control_id
     except Exception as exc:
         primary = exc
         _run_diagnostic(
@@ -713,59 +760,44 @@ def _close_layout(layout, *, primary=None):
 
 
 def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, layout, custody,
-                           slot_index, port, provider_label):
-    control_fd = None
-    primary = None
+                           control, slot_index, port, provider_label):
     (source_fd, source_id), (provider_fd, provider_id), (grant_fd, grant_id), (proof_fd, proof_id) = layout
     identities = (source_id, provider_id, grant_id, proof_id)
     directories = {
         "source": (source_fd, source_id), "provider": (provider_fd, provider_id),
         "grant": (grant_fd, grant_id), "proof": (proof_fd, proof_id),
     }
+    layout_primary = None
     try:
-        layout_primary = None
-        try:
-            if len({(item.dev, item.ino) for item in identities}) != len(identities):
-                raise GoogleRelayConstructionError("aliased job layout")
-            _verify_job_directories(job_pin, root_path, directories)
-            trusted = _load_trusted_sources(checkout, custody)
-            existing = _verify_existing_staged_sources(source_fd, trusted, custody)
-            control_fd, control_id = _create_control_directory(job_pin, root_path, job_pin.identity)
-            directories["google-relay-control"] = (control_fd, control_id)
-            members = _stage_google_entry(source_fd, trusted, existing, custody)
-            ready = _ready_payload(job_pin, checkout, identities, control_id, members)
-            _write_once(control_fd, _READY_RECORD, ready, 0o400)
-            marker = _read_file(
-                control_fd, _READY_RECORD, mode=0o400, custody=custody, max_size=_MAX_RECORD,
-            )
-            if marker.data != ready or set(os.listdir(control_fd)) != {_READY_RECORD}:
-                raise GoogleRelayConstructionError("ready record changed")
-            staged = {item.name: item for item in members}
-            _verify_construction(job_pin, checkout, root_path, directories, source_fd, control_fd,
-                                 trusted, staged, marker, custody)
-            result = _project_relay_args(
-                spec, normalized, job, root_path, slot_index, port, provider_label,
-            )
-            _verify_construction(job_pin, checkout, root_path, directories, source_fd, control_fd,
-                                 trusted, staged, marker, custody)
-            return result
-        except BaseException as exc:
-            layout_primary = exc
-            raise
-        finally:
-            _close_layout(layout, primary=layout_primary)
-    except Exception as exc:
-        primary = exc
-        if control_fd is not None:
-            _run_diagnostic(lambda: _record_failed_marker(control_fd), primary=exc)
-        raise
+        if len({(item.dev, item.ino) for item in identities}) != len(identities):
+            raise GoogleRelayConstructionError("aliased job layout")
+        _verify_job_directories(job_pin, root_path, directories)
+        trusted = _load_trusted_sources(checkout, custody)
+        existing = _verify_existing_staged_sources(source_fd, trusted, custody)
+        control_id = _create_control_directory(job_pin, root_path, job_pin.identity, control)
+        directories["google-relay-control"] = (control.descriptor, control_id)
+        members = _stage_google_entry(source_fd, trusted, existing, custody)
+        ready = _ready_payload(job_pin, checkout, identities, control_id, members)
+        _write_once(control.descriptor, _READY_RECORD, ready, 0o400)
+        marker = _read_file(
+            control.descriptor, _READY_RECORD, mode=0o400, custody=custody, max_size=_MAX_RECORD,
+        )
+        if marker.data != ready or set(os.listdir(control.descriptor)) != {_READY_RECORD}:
+            raise GoogleRelayConstructionError("ready record changed")
+        staged = {item.name: item for item in members}
+        _verify_construction(job_pin, checkout, root_path, directories, source_fd, control.descriptor,
+                             trusted, staged, marker, custody)
+        result = _project_relay_args(
+            spec, normalized, job, root_path, slot_index, port, provider_label,
+        )
+        _verify_construction(job_pin, checkout, root_path, directories, source_fd, control.descriptor,
+                             trusted, staged, marker, custody)
+        return result
     except BaseException as exc:
-        primary = exc
+        layout_primary = exc
         raise
     finally:
-        if control_fd is not None:
-            descriptor, control_fd = control_fd, None
-            _close_all((descriptor,), primary=primary)
+        _close_layout(layout, primary=layout_primary)
 
 
 def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, checkout_root=None):
@@ -782,6 +814,7 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
     _validate_authority(job, slot_index, port, provider_label)
     job_pin = checkout = None
     custody = _Custody()
+    control = _ControlOwner()
     primary = None
     try:
         job_pin = _pin(root_path, private=True)
@@ -794,10 +827,11 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
         except BaseException as exc:
             _close_layout(layout, primary=exc)
             raise
-        return _construct_from_layout(
+        result = _construct_from_layout(
             spec, normalized, job, root_path, job_pin, checkout, layout, custody,
-            slot_index, port, provider_label,
+            control, slot_index, port, provider_label,
         )
+        return result
     except Exception as exc:
         if isinstance(exc, GoogleRelayConstructionError):
             primary = exc
@@ -810,4 +844,4 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
     finally:
         owners = (custody, checkout, job_pin)
         custody = checkout = job_pin = None
-        _close_owners(owners, primary=primary)
+        _finalize_constructor(owners, control, primary)
