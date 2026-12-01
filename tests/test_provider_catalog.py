@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from oc_providers import catalog as provider_catalog
 from oc_providers.catalog import (
     DiscoveryBilling,
     DiscoveryConfig,
@@ -626,6 +627,137 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
         return str(caught.exception)
 
+    def observation_targets(self, inputs):
+        request = {key: value for key, value in inputs.items() if key != "observations"}
+        return provider_catalog.resolve_ordinary_observation_targets(**request)
+
+    def target_refusal(self, inputs, code="invalid_discovery_evidence"):
+        expected = ProviderIntegrityError if code == "invalid_discovery_evidence" else LaunchRefusedError
+        with self.assertRaises(expected) as caught:
+            self.observation_targets(inputs)
+        self.assertEqual(caught.exception.code, code)
+        return str(caught.exception)
+
+    def test_observation_targets_round_trip_for_literal_and_persisted_narrowing(self):
+        personal = DiscoveryTarget("openai", "personal")
+        work = DiscoveryTarget("openai", "work")
+        google = DiscoveryTarget("google", "personal")
+        inputs = self.inputs(self.rule(), self.rule("openai", "work"), self.rule("google"))
+        config = inputs["config"]
+        inputs["config"] = replace(config, provider_defaults=(work,))
+        by_scope = {DiscoveryTarget(obs.kind, obs.label): obs for obs in inputs["observations"]}
+        self.assertEqual(self.observation_targets(inputs), (google, work, personal))
+        for provider_filter, selection, expected in (
+            ("openai/personal", None, personal),
+            ("openai", PersistedSelection(SelectionState.SELECTED, "personal"), personal),
+            ("openai", PersistedSelection(SelectionState.UNSET), work),
+        ):
+            with self.subTest(provider_filter=provider_filter, selection=selection):
+                narrow = {**inputs, "provider_filter": provider_filter, "selection": selection}
+                targets = self.observation_targets(narrow)
+                self.assertEqual(targets, (expected,))
+                selected = tuple(by_scope[target] for target in targets)
+                result = project_ordinary_discovery(**{**narrow, "observations": selected})
+                self.assertEqual(tuple(row.target for row in result.rows), (replace(expected, model=self.shared),))
+                self.refusal({**narrow, "observations": (*selected, by_scope[google])})
+                self.refusal({**narrow, "observations": (by_scope[google],)})
+
+    def test_observation_targets_include_configured_exclusions_in_configured_order(self):
+        disabled = DiscoveryTarget("claude", "disabled")
+        api_key = DiscoveryTarget("google", "api")
+        personal = DiscoveryTarget("openai", "personal")
+        inputs = self.inputs(self.rule())
+        for target, enabled, auth_mode in ((disabled, False, "subscription"), (api_key, True, "api_key")):
+            self.add_instance(inputs, DiscoveryInstance(target.kind, target.label, enabled, auth_mode),
+                              DiscoveryObservation(inputs["context"], target.kind, target.label,
+                                                   DiscoveryReadiness.UNQUALIFIED))
+        configured = inputs["config"].instances
+        inputs["config"] = replace(inputs["config"], instances=tuple(reversed(configured)))
+        by_scope = {DiscoveryTarget(obs.kind, obs.label): obs for obs in inputs["observations"]}
+        targets = self.observation_targets(inputs)
+        self.assertEqual(targets, (api_key, disabled, personal))
+        result = project_ordinary_discovery(**{**inputs, "observations": tuple(by_scope[target] for target in targets)})
+        self.assertEqual({(item.kind, item.label): item.reason for item in result.exclusions}, {
+            ("claude", "disabled"): DiscoveryExclusionReason.DISABLED,
+            ("google", "api"): DiscoveryExclusionReason.API_KEY,
+        })
+        for target in (disabled, api_key):
+            with self.subTest(target=target):
+                narrow = {**inputs, "provider_filter": f"{target.kind}/{target.label}"}
+                self.assertEqual(self.observation_targets(narrow), (target,))
+                self.refusal({**narrow, "observations": (by_scope[target],)}, "discovery_target_unavailable")
+
+    def test_observation_targets_allow_empty_unfiltered_configuration(self):
+        inputs = self.inputs()
+        self.assertEqual(self.observation_targets(inputs), ())
+        self.refusal(inputs, "no_discovery_rows")
+        narrow = {**inputs, "provider_filter": "openai/personal"}
+        self.target_refusal(narrow, "discovery_target_unavailable")
+        self.refusal(narrow, "discovery_target_unavailable")
+
+    def test_observation_targets_refuse_invalid_or_unavailable_narrowing(self):
+        inputs = self.inputs(self.rule())
+        unset = PersistedSelection(SelectionState.UNSET)
+        selected = PersistedSelection(SelectionState.SELECTED, "personal")
+        for provider_filter, selection, code in (
+            ("", selected, "invalid_discovery_evidence"),
+            ("openai/personal", selected, "invalid_discovery_evidence"),
+            ("openai", None, "invalid_discovery_evidence"),
+            ("openai", PersistedSelection(SelectionState.SELECTED), "invalid_discovery_evidence"),
+            ("openai", replace(unset, label="personal"), "invalid_discovery_evidence"),
+            ("openai", unset, "discovery_target_unavailable"),
+            ("openai", PersistedSelection(SelectionState.DISCONNECTED), "discovery_target_unavailable"),
+            ("openai", replace(selected, label="missing"), "discovery_target_unavailable"),
+            ("openai/missing", None, "discovery_target_unavailable"),
+            ("openai/personal/extra", None, "invalid_provider_filter"),
+            ("unknown", None, "invalid_provider_filter"),
+        ):
+            with self.subTest(provider_filter=provider_filter, selection=selection):
+                narrow = {**inputs, "provider_filter": provider_filter, "selection": selection}
+                self.target_refusal(narrow, code)
+                self.refusal(narrow, code)
+        active_default = replace(inputs["config"], provider_defaults=(DiscoveryTarget("openai", "personal"),))
+        for selection in (PersistedSelection(SelectionState.DISCONNECTED), replace(selected, label="missing")):
+            with self.subTest(selection=selection):
+                narrow = {**inputs, "config": active_default, "provider_filter": "openai", "selection": selection}
+                self.target_refusal(narrow, "discovery_target_unavailable")
+
+    def test_observation_targets_validate_sibling_config_and_policy_before_narrowing(self):
+        inputs = self.inputs(self.rule(), self.rule("google"))
+        config, policy = inputs["config"], inputs["policy"]
+        sibling, chosen = config.instances
+        self.assertEqual((sibling.kind, chosen.kind), ("google", "openai"))
+        narrow = {**inputs, "provider_filter": "openai/personal", "observations": inputs["observations"][1:]}
+        self.assertEqual(self.observation_targets(narrow), (DiscoveryTarget("openai", "personal"),))
+        for invalid_config in (
+            replace(config, instances=(replace(sibling, label="invalid/label"), chosen)),
+            replace(config, provider_defaults=(DiscoveryTarget("google", "missing"),)),
+            replace(config, instances=(replace(sibling, enabled=False), chosen)),
+        ):
+            with self.subTest(config=invalid_config):
+                invalid = {**narrow, "config": invalid_config}
+                self.target_refusal(invalid)
+                self.refusal(invalid)
+        for invalid_policy in (
+            replace(policy, state=DiscoveryPolicyState.PENDING),
+            replace(policy, state=DiscoveryPolicyState.UNCERTAIN),
+            replace(policy, rules=policy.rules[1:]),
+        ):
+            with self.subTest(state=invalid_policy.state, rules=len(invalid_policy.rules)):
+                invalid = {**narrow, "policy": invalid_policy}
+                self.target_refusal(invalid)
+                self.refusal(invalid)
+        named = {**narrow, "config": replace(config, selected_set="work")}
+        self.target_refusal(named, "named_profile_set_unavailable")
+        self.refusal(named, "named_profile_set_unavailable")
+
+    def test_projector_validates_saved_row_after_shared_inputs_and_before_filter(self):
+        inputs = self.inputs(self.rule())
+        request = {**inputs, "provider_filter": "unknown", "saved_row": DiscoveryTarget("openai", "bad/label")}
+        self.refusal({**request, "config": replace(inputs["config"], selected_set="work")},
+                     "named_profile_set_unavailable")
+        self.refusal(request)
+
     def test_scoped_order_overlap_and_closed_billing(self):
         inputs = self.inputs(self.rule(), self.rule("google"), self.rule("claude"), self.rule("google", "work"))
         catalog = project_ordinary_discovery(**inputs)
@@ -932,11 +1064,13 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
             patch("oc_providers.catalog.preflight_admission_route", side_effect=unexpected),
         ):
             result = project_ordinary_discovery(**inputs)
+            targets = self.observation_targets(inputs)
         self.assertEqual(len(result.rows), 1)
+        self.assertEqual(targets, (DiscoveryTarget("openai", "personal"),))
 
     def test_private_markers_never_reach_outputs_or_errors(self):
         inputs = self.inputs(self.rule())
-        rendered = repr(project_ordinary_discovery(**inputs))
+        rendered = repr(project_ordinary_discovery(**inputs)) + repr(self.observation_targets(inputs))
         private_spec = ProviderInstanceSpec("openai", "personal", True, "subscription",
                                             credential_ref="private-credential-ref")
         adapter_input = InstancePreflight(private_spec, ReadinessState.READY, (self.shared,),
@@ -945,6 +1079,8 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
             self.refusal({**inputs, "observations": (adapter_input,)}),
             self.refusal({**inputs, "policy": PolicyError("bad", "private-diagnostic-marker")}),
             self.refusal({**inputs, "provider_filter": "private-credential-ref"}, "invalid_provider_filter"),
+            self.target_refusal({**inputs, "policy": PolicyError("bad", "private-diagnostic-marker")}),
+            self.target_refusal({**inputs, "provider_filter": "private-credential-ref"}, "invalid_provider_filter"),
         )
         for marker in ("private-instance-marker", "private-account-marker", "private-lineage-marker",
                        "private-credit-terms", "private-overage-terms", "private-credential-ref",

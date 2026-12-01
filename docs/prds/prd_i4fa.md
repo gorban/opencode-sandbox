@@ -128,6 +128,12 @@ configuration and policy. One provider can reach this milestone while the others
     Security and general review of the existing-code gap found no blocking projector change.
     Stock measurement, canonical protected evidence, and public launch custody remain
     separate prerequisites to wiring.
+  - [x] Expose the shared observation target resolver and test exact scope agreement with the
+    projector on `codex/ordinary-observation-target-resolver`. Security and General Gate 1
+    cleared for R1
+    (`a290938297b0327ff2281fefa7a728a3a21ab782e96533edd49e5ed03ab19715`).
+    The offline implementation validates the complete config and terminal policy before
+    narrowing. Exact implementation review, protected reader and public wiring remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
