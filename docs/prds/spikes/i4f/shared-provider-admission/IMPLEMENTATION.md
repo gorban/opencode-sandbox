@@ -11,7 +11,9 @@ The reference stays on the workstation. The worker config disables tools,
 MCP, and snapshots for this one-turn path. The default registry and public launch behavior are
 unchanged. The portable fixture supplies the factory and mocks Podman placement and lifecycle.
 
-The separate local transport fixture uses the relay image digest pinned at the deployment base.
+The separate local transport fixture pins the historical relay base image, digest
+`6d43704` (Python 3.12.13). Its evidence applies to that digest. The managed
+launcher now pins `c5ba3de` (Python 3.12.16), which needs its own runtime evidence.
 It starts two containers in a disposable rootless Podman pod with no external network, distinct
 SELinux labels, and a single read-only relay socket mount. It checks the relay's inspected command,
 PID and effective labels, then passes an accepted TCP descriptor from the relay to the workstation.
