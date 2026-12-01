@@ -75,6 +75,7 @@ ALLOWED_TERMINAL_ACTIONS = frozenset(
 )
 ALLOWED_VERIFY_PROFILES = frozenset({"pytest_unit"})
 ALLOWED_GATE_ACTIONS = frozenset({"approve", "request_changes", "reject"})
+APPROVING_GATE_ACTIONS = frozenset({"approve", "mark_reviewed"})
 NON_APPROVING_GATE_ACTIONS = frozenset({"request_changes", "reject"})
 ALLOWED_GATE_TIMEOUT_POLICIES = frozenset({"escalate", "fail", "cancel"})
 

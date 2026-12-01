@@ -11,8 +11,8 @@ from oc_workflow.canonical import (
     REPO_ID_RE,
     WAVE1_RUN_PARAMETER_KEYS,
     check_no_control_or_bidi,
-    compute_run_parameters_digest,
     domain_sha256,
+    is_contract_blank,
     validate_git_sha40,
     validate_hex_sha256,
     validate_opaque_id,
@@ -92,13 +92,17 @@ class DashboardWireError(WorkflowError):
         *,
         field: str | None = None,
         reason: str | None = None,
+        retry_after_ms: int | None = None,
     ) -> None:
         self.field = field
         self.reason = reason
+        self.retry_after_ms = retry_after_ms
         super().__init__(code, detail)
 
     def to_wire_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {"code": self.code, "message": self.detail or self.code}
+        payload: dict[str, Any] = {"code": self.code}
+        if self.retry_after_ms is not None:
+            payload["retry_after_ms"] = self.retry_after_ms
         if self.code == ERR_START_INPUTS_INVALID and self.field is not None and self.reason is not None:
             payload["field"] = self.field
             payload["reason"] = self.reason
@@ -117,6 +121,15 @@ def derive_start_run_id(op_id: str) -> str:
     return f"wfrun_{digest[:32]}"
 
 
+_START_INPUT_MAX_CODEPOINTS: dict[str, int] = {
+    "instance_name": 63,
+    "repo_id": 64,
+    "base_commit_sha": 40,
+    "task_title": 200,
+    "task_brief_md": 8192,
+}
+
+
 def _reject_start_input(field: str, reason: str) -> None:
     raise DashboardWireError(
         ERR_START_INPUTS_INVALID,
@@ -126,54 +139,105 @@ def _reject_start_input(field: str, reason: str) -> None:
     )
 
 
+def _check_start_forbidden(field: str, value: str, *, allow_newlines: bool) -> None:
+    try:
+        check_no_control_or_bidi(value, label=field, allow_newlines=allow_newlines)
+    except WorkflowSchemaError:
+        _reject_start_input(field, "forbidden_char")
+
+
+def _validate_start_text_field(
+    field: str, value: str, *, allow_newlines: bool, max_bytes: int
+) -> str:
+    _check_start_forbidden(field, value, allow_newlines=allow_newlines)
+    if is_contract_blank(value):
+        _reject_start_input(field, "blank")
+    if len(value.encode("utf-8")) > max_bytes:
+        _reject_start_input(field, "too_long")
+    return value
+
+
 def validate_start_inputs_wire(raw: object) -> dict[str, str]:
-    """Validate the closed 5-field command.workflow.start inputs with structured field/reason errors."""
+    """Validate the closed 5-field command.workflow.start inputs per oc.dashboard@1 §1.3."""
     if not isinstance(raw, Mapping):
         raise DashboardWireError(ERR_FRAME_INVALID, "inputs must be a mapping")
     keys = set(raw.keys())
-    extra = sorted(str(k) for k in keys - WAVE1_RUN_PARAMETER_KEYS)
-    missing = sorted(WAVE1_RUN_PARAMETER_KEYS - keys)
-    if extra or missing:
+    if keys != WAVE1_RUN_PARAMETER_KEYS:
         raise DashboardWireError(ERR_FRAME_INVALID, "inputs keys do not match closed Wave 1 schema")
+    for field_name, max_cp in _START_INPUT_MAX_CODEPOINTS.items():
+        val = raw[field_name]
+        if type(val) is not str:
+            raise DashboardWireError(ERR_FRAME_INVALID, f"{field_name} must be a string")
+        if len(val) > max_cp:
+            raise DashboardWireError(ERR_FRAME_INVALID, f"{field_name} exceeds maxLength {max_cp}")
 
-    instance_name = raw["instance_name"]
-    if type(instance_name) is not str or INSTANCE_NAME_RE.fullmatch(instance_name) is None:
-        _reject_start_input("instance_name", "must_match_lowercase_instance_grammar")
+    instance_name = str(raw["instance_name"])
+    _check_start_forbidden("instance_name", instance_name, allow_newlines=False)
+    if INSTANCE_NAME_RE.fullmatch(instance_name) is None:
+        _reject_start_input("instance_name", "pattern")
 
-    repo_id = raw["repo_id"]
-    if type(repo_id) is not str or REPO_ID_RE.fullmatch(repo_id) is None:
-        _reject_start_input("repo_id", "must_match_lowercase_repo_id_grammar")
+    repo_id = str(raw["repo_id"])
+    _check_start_forbidden("repo_id", repo_id, allow_newlines=False)
+    if REPO_ID_RE.fullmatch(repo_id) is None:
+        _reject_start_input("repo_id", "pattern")
 
+    base_commit_sha = str(raw["base_commit_sha"])
+    _check_start_forbidden("base_commit_sha", base_commit_sha, allow_newlines=False)
     try:
-        base_commit_sha = validate_git_sha40(raw["base_commit_sha"], label="base_commit_sha")
+        base_commit_sha = validate_git_sha40(base_commit_sha, label="base_commit_sha")
     except WorkflowSchemaError:
-        _reject_start_input("base_commit_sha", "must_be_40_hex_sha")
+        _reject_start_input("base_commit_sha", "pattern")
 
-    try:
-        task_title = check_no_control_or_bidi(
-            raw["task_title"], label="task_title", allow_newlines=False
-        )
-    except WorkflowSchemaError:
-        _reject_start_input("task_title", "contains_forbidden_control_or_bidi")
-    if not task_title.strip() or len(task_title.encode("utf-8")) > MAX_TASK_TITLE_BYTES:
-        _reject_start_input("task_title", "empty_or_exceeds_200_bytes")
-
-    try:
-        task_brief_md = check_no_control_or_bidi(
-            raw["task_brief_md"], label="task_brief_md", allow_newlines=True
-        )
-    except WorkflowSchemaError:
-        _reject_start_input("task_brief_md", "contains_forbidden_control_or_bidi")
-    if not task_brief_md.strip() or len(task_brief_md.encode("utf-8")) > MAX_TASK_BRIEF_BYTES:
-        _reject_start_input("task_brief_md", "empty_or_exceeds_8192_bytes")
+    task_title = _validate_start_text_field(
+        "task_title", str(raw["task_title"]), allow_newlines=False, max_bytes=MAX_TASK_TITLE_BYTES
+    )
+    task_brief_md = _validate_start_text_field(
+        "task_brief_md",
+        str(raw["task_brief_md"]),
+        allow_newlines=True,
+        max_bytes=MAX_TASK_BRIEF_BYTES,
+    )
 
     return {
-        "instance_name": str(instance_name),
-        "repo_id": str(repo_id),
+        "instance_name": instance_name,
+        "repo_id": repo_id,
         "base_commit_sha": base_commit_sha,
         "task_title": task_title,
         "task_brief_md": task_brief_md,
     }
+
+
+_RESOLVE_COMMON_KEYS: frozenset[str] = frozenset(
+    {
+        "item_id",
+        "owner_scope",
+        "action_id",
+        "gate_kind",
+        "note",
+        "displayed_item_revision",
+        "displayed_content_digest",
+    }
+)
+_RESOLVE_DECISION_KEYS: frozenset[str] = _RESOLVE_COMMON_KEYS | frozenset({"expected_lane_seq"})
+_RESOLVE_ANOMALY_KEYS: frozenset[str] = _RESOLVE_COMMON_KEYS | frozenset({"pin_state"})
+_RESOLVE_NORMAL_KEYS: frozenset[str] = _RESOLVE_COMMON_KEYS | frozenset(
+    {
+        "pin_state",
+        "expected_lane_seq",
+        "expected_repo_id",
+        "expected_base_commit_sha",
+        "expected_commit_sha",
+        "expected_tree_oid",
+        "expected_artifact_digest",
+        "review_pin_v2_sha256",
+    }
+)
+
+
+def _reject_extra_frame_keys(frame: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
+    extra = sorted(k for k in frame if k not in allowed)
+    if extra:
+        raise DashboardWireError(ERR_FRAME_INVALID, f"Unexpected key(s) for {label} frame: {extra}")
 
 
 def _parse_resolve_pins_from_frame(
@@ -181,8 +245,7 @@ def _parse_resolve_pins_from_frame(
 ) -> CodeReviewPinAssertion | DecisionPinAssertion | AnomalyPinAssertion:
     gate_kind = frame.get("gate_kind")
     if gate_kind == "decision":
-        if "pin_state" in frame:
-            raise DashboardWireError(ERR_FRAME_INVALID, "decision frame must not carry pin_state")
+        _reject_extra_frame_keys(frame, _RESOLVE_DECISION_KEYS, "decision")
         return DecisionPinAssertion(
             displayed_item_revision=frame.get("displayed_item_revision"),  # type: ignore[arg-type]
             displayed_content_digest=frame.get("displayed_content_digest"),  # type: ignore[arg-type]
@@ -193,12 +256,14 @@ def _parse_resolve_pins_from_frame(
 
     pin_state = frame.get("pin_state")
     if pin_state == "anomaly":
+        _reject_extra_frame_keys(frame, _RESOLVE_ANOMALY_KEYS, "code_review/anomaly")
         return AnomalyPinAssertion(
             displayed_item_revision=frame.get("displayed_item_revision"),  # type: ignore[arg-type]
             displayed_content_digest=frame.get("displayed_content_digest"),  # type: ignore[arg-type]
             pin_state="anomaly",
         )
     if pin_state == "normal":
+        _reject_extra_frame_keys(frame, _RESOLVE_NORMAL_KEYS, "code_review/normal")
         return CodeReviewPinAssertion(
             displayed_item_revision=frame.get("displayed_item_revision"),  # type: ignore[arg-type]
             displayed_content_digest=frame.get("displayed_content_digest"),  # type: ignore[arg-type]
@@ -329,10 +394,15 @@ class DashboardWireAdapter:
         if not isinstance(frame, Mapping):
             raise DashboardWireError(ERR_FRAME_INVALID, "frame must be a mapping")
         pins = _parse_resolve_pins_from_frame(frame)
+        raw_action_id = frame.get("action_id")
+        try:
+            action_id = validate_opaque_id(raw_action_id, label="action_id")
+        except WorkflowSchemaError as exc:
+            raise DashboardWireError(ERR_FRAME_INVALID, exc.detail) from exc
         cmd = InboxResolveCommand(
             item_id=frame.get("item_id"),  # type: ignore[arg-type]
             owner_scope=frame.get("owner_scope"),  # type: ignore[arg-type]
-            action_id=frame.get("action_id"),  # type: ignore[arg-type]
+            action_id=action_id,
             pins=pins,
             note=frame.get("note"),
         )
@@ -344,7 +414,7 @@ class DashboardWireAdapter:
             raise DashboardWireError(map_error_to_wire_code(exc.code), exc.detail) from exc
         return {
             "action_id": res.action_id,
-            "invalidates": [{"key": res.item_id, "topic": "inbox"}],
+            "invalidates": [{"key": res.item_id, "topic": "human_inbox"}],
             "item_id": res.item_id,
             "item_revision": res.new_item_revision,
             "pin_anomaly_recovery": res.receipt.pin_anomaly_recovery,
@@ -401,7 +471,10 @@ class DashboardWireAdapter:
                     f"instance_name {canonical_inputs['instance_name']!r} already has an active run",
                 )
 
-        run_id = derive_start_run_id(op_id)
+        try:
+            run_id = derive_start_run_id(op_id)
+        except WorkflowSchemaError as exc:
+            raise DashboardWireError(ERR_FRAME_INVALID, exc.detail) from exc
         try:
             receipt = self._engine.handle_dashboard_workflow_start(
                 actor,

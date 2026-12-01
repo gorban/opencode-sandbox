@@ -1539,6 +1539,8 @@ class TestBuiltinPipelineEndToEndEngine(unittest.TestCase):
                 action_id=action_id,
                 now_us=now_us,
                 receipt_digest="f" * 64,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=(action_id in ("approve", "mark_reviewed")),
             )
 
     def test_t2_12a_supervision_n2_metrics_and_limits_rejected(self) -> None:

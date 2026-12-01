@@ -404,18 +404,18 @@ def _is_valid_stage_dir_name(stage_name: object) -> bool:
         return False
 
 
-def cleanup_stage_dir(parent_fd: int, stage_name: str) -> None:
+def cleanup_stage_dir(parent_fd: int, stage_name: str) -> bool:
     """Best-effort descriptor-anchored removal of an unpublished .tmp-* staging directory."""
     if type(parent_fd) is not int or parent_fd < 0 or not _is_valid_stage_dir_name(stage_name):
-        return
+        return False
     try:
         stage_fd = os.open(stage_name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
     except OSError:
-        return
+        return False
     try:
         st = os.fstat(stage_fd)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
-            return
+            return False
         os.fchmod(stage_fd, 0o700)
         entries = os.listdir(stage_fd)
         for entry in entries:
@@ -424,13 +424,14 @@ def cleanup_stage_dir(parent_fd: int, stage_name: str) -> None:
             except OSError:
                 pass
     except OSError:
-        return
+        return False
     finally:
         os.close(stage_fd)
     try:
         os.rmdir(stage_name, dir_fd=parent_fd)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _file_stat_tuple(st: os.stat_result) -> FileStatTuple:
@@ -1002,11 +1003,12 @@ class OrphanSpoolCleanupReport:
     removed_tmp_dirs: tuple[str, ...] = ()
     removed_orphan_items: tuple[str, ...] = ()
     removed_orphan_runs: tuple[str, ...] = ()
+    failed_removals: tuple[str, ...] = ()
 
 
 def _listdir_fd_fresh(dir_fd: int) -> list[str]:
-    """Reopen '.' via O_NOFOLLOW before os.listdir so Btrfs/tmpfs dir offsets start at 0."""
-    dup_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    """Reopen '.' via O_NOFOLLOW | O_CLOEXEC before os.listdir so dir offsets start at 0."""
+    dup_fd = os.open(".", _DIR_OPEN_FLAGS, dir_fd=dir_fd)
     try:
         return sorted(os.listdir(dup_fd))
     finally:
@@ -1014,17 +1016,20 @@ def _listdir_fd_fresh(dir_fd: int) -> list[str]:
 
 
 def _remove_immutable_gate_dir(gates_fd: int, item_name: str, *, expected_uid: int) -> bool:
-    """Safely chmod 0o700 + unlink files + rmdir a published 0o500 gate spool dir."""
+    """Safely chmod 0o700 + unlink regular files + rmdir a published 0o500 gate spool dir."""
     try:
         item_fd = open_verified_dir_fd(gates_fd, item_name, expected_uid=expected_uid)
     except (WorkspaceProbeError, OSError):
         return False
     try:
-        os.fchmod(item_fd, 0o700)
-        for entry in _listdir_fd_fresh(item_fd):
+        entries = _listdir_fd_fresh(item_fd)
+        for entry in entries:
             st = os.lstat(entry, dir_fd=item_fd)
-            if stat.S_ISREG(st.st_mode):
-                os.unlink(entry, dir_fd=item_fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        os.fchmod(item_fd, 0o700)
+        for entry in entries:
+            os.unlink(entry, dir_fd=item_fd)
     except OSError:
         return False
     finally:
@@ -1045,15 +1050,20 @@ def _sweep_run_gates_dir(
     expected_uid: int,
     removed_tmp: list[str],
     removed_items: list[str],
+    failed_removals: list[str],
 ) -> None:
     for entry in _listdir_fd_fresh(gates_fd):
         if _is_valid_stage_dir_name(entry):
-            cleanup_stage_dir(gates_fd, entry)
-            removed_tmp.append(f"{run_name}/{entry}")
+            if cleanup_stage_dir(gates_fd, entry):
+                removed_tmp.append(f"{run_name}/{entry}")
+            else:
+                failed_removals.append(f"{run_name}/{entry}")
             continue
         if not run_is_live or entry not in open_gate_item_ids:
             if _remove_immutable_gate_dir(gates_fd, entry, expected_uid=expected_uid):
                 removed_items.append(f"{run_name}/{entry}")
+            else:
+                failed_removals.append(f"{run_name}/{entry}")
 
 
 def _try_rmdir(parent_fd: int, name: str) -> bool:
@@ -1074,6 +1084,7 @@ def _cleanup_single_run_spool_dir(
     removed_tmp: list[str],
     removed_items: list[str],
     removed_runs: list[str],
+    failed_removals: list[str],
 ) -> None:
     try:
         validate_safe_slug(run_name, label=_KEY_RUN_ID)
@@ -1095,6 +1106,7 @@ def _cleanup_single_run_spool_dir(
                     expected_uid=expected_uid,
                     removed_tmp=removed_tmp,
                     removed_items=removed_items,
+                    failed_removals=failed_removals,
                 )
             finally:
                 os.close(gates_fd)
@@ -1119,6 +1131,7 @@ def cleanup_orphan_gate_spools(
     removed_tmp: list[str] = []
     removed_items: list[str] = []
     removed_runs: list[str] = []
+    failed_removals: list[str] = []
     spool_fd = -1
     try:
         try:
@@ -1135,6 +1148,7 @@ def cleanup_orphan_gate_spools(
                 removed_tmp=removed_tmp,
                 removed_items=removed_items,
                 removed_runs=removed_runs,
+                failed_removals=failed_removals,
             )
     finally:
         _close_fds(spool_fd, root_fd)
@@ -1142,4 +1156,5 @@ def cleanup_orphan_gate_spools(
         removed_tmp_dirs=tuple(removed_tmp),
         removed_orphan_items=tuple(removed_items),
         removed_orphan_runs=tuple(removed_runs),
+        failed_removals=tuple(failed_removals),
     )

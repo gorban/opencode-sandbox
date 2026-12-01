@@ -1443,22 +1443,95 @@ def _classify_pin_v2_against_run(
     )
 
 
+def _is_gate_row(row: Mapping[str, Any]) -> bool:
+    return (
+        str(row.get("kind")) == "human_gate_async"
+        or bool(row.get("lane_paused"))
+        or row.get("gate_kind") is not None
+        or row.get("audience_role") is not None
+    )
+
+
+def _row_is_authorized_for_actor(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    actor: Principal,
+    *,
+    schema_mode: Literal["wave1c", "wave1b"],
+) -> bool:
+    """Enforce item-level audience authority fail-closed on both Wave 1C and Wave 1B."""
+    if schema_mode == "wave1c":
+        if _is_gate_row(row):
+            return principal_holds_audience(actor, row.get("audience_role"))
+        return principal_holds_audience(actor, "operator_only")
+    if not principal_holds_audience(actor, "operator_only"):
+        return False
+    aw_ref = row.get("awakeable_ref")
+    if aw_ref is None:
+        return True
+    if type(aw_ref) is not str:
+        return False
+    aw_row = conn.execute(
+        "SELECT allowed_resolver_role FROM workflow_awakeables WHERE token_hash = ?",
+        (aw_ref,),
+    ).fetchone()
+    if aw_row is None:
+        return False
+    return principal_holds_audience(
+        actor, map_allowed_resolver_role(aw_row.get("allowed_resolver_role"))
+    )
+
+
+def _load_origin_bound_anomaly_gate_step(
+    conn: sqlite3.Connection,
+    item_row: Mapping[str, Any],
+    *,
+    schema_mode: Literal["wave1c", "wave1b"],
+) -> tuple[str, str] | None:
+    """Resolve (run_id, step_id) strictly via origin-bound live workflow_awakeables on Wave 1C."""
+    if schema_mode != "wave1c":
+        return None
+    aw_ref = item_row.get("awakeable_ref")
+    item_id = item_row.get("item_id")
+    if type(aw_ref) is not str or type(item_id) is not str:
+        return None
+    aw = conn.execute(
+        """
+        SELECT run_id, step_id, item_id, allowed_resolver_role,
+               consumed_at_us, invalidated_at_us
+          FROM workflow_awakeables
+         WHERE token_hash = ?
+        """,
+        (aw_ref,),
+    ).fetchone()
+    if (
+        aw is None
+        or not _safe_str_equal(aw.get("item_id"), item_id)
+        or aw["consumed_at_us"] is not None
+        or aw["invalidated_at_us"] is not None
+        or map_allowed_resolver_role(aw.get("allowed_resolver_role")) != "operator_only"
+    ):
+        return None
+    run_id = aw.get("run_id")
+    step_id = aw.get("step_id")
+    if type(run_id) is not str or type(step_id) is not str or _STEP_ID_RE.fullmatch(step_id) is None:
+        return None
+    return run_id, step_id
+
+
 def derive_anomaly_actions(
     conn: sqlite3.Connection,
     item_row: Mapping[str, Any],
     *,
-    workflow_plan_digest: str | None,
+    workflow_plan_digest: str | None = None,
+    schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
 ) -> list[dict[str, Any]]:
-    """Derive anomaly leaf actions[] strictly from the step-one run's pinned plan & workflow_steps."""
-    run_id = item_row.get("workflow_run_id")
-    step_id = item_row.get("step_id")
-    if (
-        workflow_plan_digest is None
-        or type(run_id) is not str
-        or type(step_id) is not str
-        or _STEP_ID_RE.fullmatch(step_id) is None
-    ):
+    """Derive anomaly leaf actions[] strictly from the origin-bound awakeable's pinned plan & step."""
+    del workflow_plan_digest  # Always derived from origin-bound aw.run_id, never tampered item_row.
+    origin = _load_origin_bound_anomaly_gate_step(conn, item_row, schema_mode=schema_mode)
+    if origin is None:
         return []
+    run_id, step_id = origin
     run_row = conn.execute(
         """
         SELECT workflow_id, spec_digest, workflow_plan_digest, route_kind,
@@ -1478,7 +1551,7 @@ def derive_anomaly_actions(
         return []
     snap = conn.execute(
         "SELECT plan_json FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
-        (workflow_plan_digest,),
+        (str(run_row["workflow_plan_digest"]),),
     ).fetchone()
     if snap is None or type(snap["plan_json"]) is not str:
         return []
@@ -1497,7 +1570,13 @@ def derive_anomaly_actions(
     plan_body = lock.get("plan_body")
     if not isinstance(plan_body, Mapping):
         return []
-    state_name = str(step_row["state_name"])
+    return _derive_reject_action_from_plan_body(plan_body, str(step_row["state_name"]))
+
+
+def _derive_reject_action_from_plan_body(
+    plan_body: Mapping[str, Any],
+    state_name: str,
+) -> list[dict[str, Any]]:
     states = {str(s.get("name")): s for s in plan_body.get("states", ()) if isinstance(s, Mapping)}
     state_dict = states.get(state_name)
     if (
@@ -1570,10 +1649,11 @@ def _project_anomaly_code_review_row(
     cls: PinClassification,
     *,
     wire_status: str,
+    schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
 ) -> dict[str, Any]:
     title, summary_md = _project_sanitized_presentation(row)
     actions = derive_anomaly_actions(
-        conn, row, workflow_plan_digest=cls.workflow_plan_digest
+        conn, row, workflow_plan_digest=cls.workflow_plan_digest, schema_mode=schema_mode
     )
     reason = cls.anomaly_reason or "review_pin_mismatch"
     created_at_us = int(row["created_at_us"])
@@ -1755,7 +1835,9 @@ def project_inbox_row_in_conn(
             )
         cls = classify_pin_state(conn, row)
         if cls.pin_state == "anomaly":
-            return _project_anomaly_code_review_row(conn, row, cls, wire_status=wire_status)
+            return _project_anomaly_code_review_row(
+                conn, row, cls, wire_status=wire_status, schema_mode=schema_mode
+            )
         return _project_normal_code_review_row(row, cls, wire_status=wire_status)
     return _project_decision_or_advisory_row(
         conn, row, wire_status=wire_status, gate_kind=gate_kind
@@ -1912,11 +1994,38 @@ def _build_list_items_query(
     parsed_cursor: tuple[int, int, str] | None,
     limit: int,
     *,
+    actor: Principal,
     schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
 ) -> tuple[str, tuple[Any, ...]]:
     """Build list query selecting step-one columns only (NEVER selecting actions_json)."""
     where_clauses = ["owner_scope = ?"]
     params: list[Any] = [owner_scope]
+    if schema_mode == "wave1c":
+        if principal_holds_audience(actor, "operator_only"):
+            where_clauses.append(
+                "("
+                "(kind != 'human_gate_async' AND lane_paused = 0 "
+                "AND gate_kind IS NULL AND audience_role IS NULL) "
+                "OR audience_role = ?"
+                ")"
+            )
+            params.append("operator_only")
+        else:
+            where_clauses.append("1 = 0")
+    else:
+        if principal_holds_audience(actor, "operator_only"):
+            where_clauses.append(
+                "("
+                "awakeable_ref IS NULL "
+                "OR EXISTS ("
+                "SELECT 1 FROM workflow_awakeables aw "
+                "WHERE aw.token_hash = human_inbox_items.awakeable_ref "
+                "AND aw.allowed_resolver_role IN ('OPERATOR_ONLY', 'OPERATOR_OR_ORCHESTRATOR')"
+                ")"
+                ")"
+            )
+        else:
+            where_clauses.append("1 = 0")
     if db_status is not None:
         where_clauses.append("status = ?")
         params.append(db_status)
@@ -2160,7 +2269,9 @@ def _check_anomaly_click_binding_in_tx(
         raise _ResolveReject(ERR_TARGET_CHANGED, "invalid_anomaly_binding")
     item = target.item
     title, summary_md = _project_sanitized_presentation(item)
-    actions = derive_anomaly_actions(conn, item, workflow_plan_digest=cls.workflow_plan_digest)
+    actions = derive_anomaly_actions(
+        conn, item, workflow_plan_digest=cls.workflow_plan_digest, schema_mode=target.schema_mode
+    )
     reason = cls.anomaly_reason or "review_pin_mismatch"
     projected_digest = compute_projected_anomaly_digest(
         item_id=str(item["item_id"]),
@@ -2790,6 +2901,56 @@ class HumanInboxService:
             common_item_params,
         )
 
+    @staticmethod
+    def _validate_replacement_lineage_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        req: GatePostRequest,
+        schema_mode: Literal["wave1c", "wave1b"],
+    ) -> None:
+        if req.replacement_seq == 0:
+            return
+        if req.supersedes_item_id is None:
+            raise GatePostError(
+                "INVALID_REPLACEMENT_LINEAGE",
+                "replacement_seq > 0 requires supersedes_item_id",
+            )
+        if schema_mode == "wave1c":
+            prior = conn.execute(
+                """
+                SELECT workflow_run_id, lane_key, step_id, source_kind, status, replacement_seq
+                  FROM human_inbox_items
+                 WHERE item_id = ?
+                """,
+                (req.supersedes_item_id,),
+            ).fetchone()
+        else:
+            prior = conn.execute(
+                """
+                SELECT workflow_run_id, lane_key, step_id, source_kind, status
+                  FROM human_inbox_items
+                 WHERE item_id = ?
+                """,
+                (req.supersedes_item_id,),
+            ).fetchone()
+        if (
+            prior is None
+            or str(prior["source_kind"]) != _HOST_WORKFLOW_ENGINE
+            or str(prior["workflow_run_id"]) != req.run_id
+            or str(prior["lane_key"]) != req.lane_key
+            or str(prior["step_id"]) != req.step_id
+            or str(prior["status"]) not in ("superseded", "expired")
+        ):
+            raise GatePostError(
+                "INVALID_REPLACEMENT_LINEAGE",
+                "supersedes_item_id must reference a superseded/expired gate on the same step",
+            )
+        if schema_mode == "wave1c" and int(prior["replacement_seq"]) != req.replacement_seq - 1:
+            raise GatePostError(
+                "INVALID_REPLACEMENT_LINEAGE",
+                "replacement_seq must be prior replacement_seq + 1",
+            )
+
     def _insert_fresh_gate_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -2804,11 +2965,13 @@ class HumanInboxService:
         evidence_json: str,
         now_us: int,
     ) -> PostedGateItem:
-        if str(lane["status"]) != "active" or lane["awaiting_awakeable_ref"] is not None:
+        allowed_lane_statuses = ("active", "lane_paused") if req.replacement_seq > 0 else ("active",)
+        if str(lane["status"]) not in allowed_lane_statuses or lane["awaiting_awakeable_ref"] is not None:
             raise GatePostError("LANE_NOT_ACTIVE", "Lane is not active for fresh gate posting")
         schema_mode = detect_inbox_schema_mode(conn)
         if schema_mode == "invalid":
             raise GatePostError(ERR_INTERNAL, "Invalid inbox schema")
+        self._validate_replacement_lineage_in_tx(conn, req=req, schema_mode=schema_mode)
         caps = json.loads(str(run["lease_caps_json"]))
         max_open = int(caps.get("max_open_inbox_items", 16))
         open_row = conn.execute(
@@ -2890,8 +3053,11 @@ class HumanInboxService:
             common_item_params=common_item_params,
             audience_role=audience_role,
         )
+        lane_status_pred = (
+            "status IN ('active', 'lane_paused')" if req.replacement_seq > 0 else "status = 'active'"
+        )
         lane_cur = conn.execute(
-            """
+            f"""
             UPDATE workflow_lane_state
                SET status = 'lane_paused',
                    awaiting_awakeable_ref = ?,
@@ -2902,7 +3068,9 @@ class HumanInboxService:
                    pinned_artifact_digest = ?,
                    spool_relpath = ?,
                    updated_at_us = ?
-             WHERE run_id = ? AND lane_key = ? AND lane_seq = ? AND status = 'active'
+             WHERE run_id = ? AND lane_key = ? AND lane_seq = ?
+               AND {lane_status_pred}
+               AND awaiting_awakeable_ref IS NULL
             """,
             (
                 token_hash,
@@ -3044,7 +3212,12 @@ class HumanInboxService:
                     "Inbox sequence changed since cursor snapshot",
                 )
             sql, params = _build_list_items_query(
-                owner_scope, db_status, parsed_cursor, limit, schema_mode=schema_mode
+                owner_scope,
+                db_status,
+                parsed_cursor,
+                limit,
+                actor=actor,
+                schema_mode=schema_mode,
             )
             rows = conn.execute(sql, params).fetchall()
             has_more = len(rows) > limit
@@ -3052,11 +3225,7 @@ class HumanInboxService:
             projected_list: list[dict[str, Any]] = []
             unprojectable_count = 0
             for raw_row in page_rows:
-                if (
-                    schema_mode == "wave1c"
-                    and raw_row.get("audience_role") is not None
-                    and not principal_holds_audience(actor, raw_row.get("audience_role"))
-                ):
+                if not _row_is_authorized_for_actor(conn, raw_row, actor, schema_mode=schema_mode):
                     continue
                 proj = project_inbox_row_in_conn(conn, raw_row, schema_mode=schema_mode)
                 if proj is None:
@@ -3099,11 +3268,7 @@ class HumanInboxService:
             row = read_item_step_one(conn, item_id, schema_mode=schema_mode)
             if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
                 raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
-            if (
-                schema_mode == "wave1c"
-                and row.get("audience_role") is not None
-                and not principal_holds_audience(actor, row.get("audience_role"))
-            ):
+            if not _row_is_authorized_for_actor(conn, row, actor, schema_mode=schema_mode):
                 raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
             projected = project_inbox_row_in_conn(conn, row, schema_mode=schema_mode)
         if projected is None:
@@ -3133,6 +3298,7 @@ class HumanInboxService:
             require_strict_int(item_revision, label="item_revision", min_value=1)
 
         item = self._load_open_item_for_artifact(
+            actor=actor,
             owner_scope=owner_scope,
             item_id=item_id,
             blob_sha256=blob_sha256,
@@ -3187,22 +3353,32 @@ class HumanInboxService:
     def _load_open_item_for_artifact(
         self,
         *,
+        actor: Principal,
         owner_scope: str,
         item_id: str,
         blob_sha256: str,
         expected_revision: int | None,
     ) -> dict[str, Any]:
         with self._store.read_conn() as conn:
-            row = conn.execute(_SQL_SELECT_ITEM, (item_id,)).fetchone()
-        if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
-            raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
-        status = str(row["status"])
-        if status == "superseded":
-            raise InboxResolveError(ERR_STEP_SUPERSEDED, "Item was superseded")
-        if status == "expired":
-            raise InboxResolveError(ERR_AWAKEABLE_EXPIRED, "Item expired")
-        if status != "open":
-            raise InboxResolveError(ERR_STALE_ITEM_REVISION, "Item is not open")
+            schema_mode = detect_inbox_schema_mode(conn)
+            if schema_mode == "invalid":
+                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
+            row = read_item_step_one(conn, item_id, schema_mode=schema_mode)
+            if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
+                raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
+            if not _row_is_authorized_for_actor(conn, row, actor, schema_mode=schema_mode):
+                raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
+            if _derive_row_gate_kind(row, schema_mode=schema_mode) != "code_review":
+                raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
+            status = str(row["status"])
+            if status == "superseded":
+                raise InboxResolveError(ERR_STEP_SUPERSEDED, "Item was superseded")
+            if status == "expired":
+                raise InboxResolveError(ERR_AWAKEABLE_EXPIRED, "Item expired")
+            if status != "open":
+                raise InboxResolveError(ERR_STALE_ITEM_REVISION, "Item is not open")
+            if classify_pin_state(conn, row).pin_state != "normal":
+                raise InboxResolveError(ERR_TARGET_CHANGED, "Item pin state is not normal")
         if expected_revision is not None and int(row["item_revision"]) != expected_revision:
             raise InboxResolveError(ERR_STALE_ITEM_REVISION, "item_revision mismatch")
         if not _safe_str_equal(blob_sha256, row["diff_digest"]):
@@ -3292,8 +3468,7 @@ class HumanInboxService:
             target = _classify_and_authorize_in_tx(conn, actor=actor, cmd=cmd)
             if target.gate_kind != "code_review" or target.is_anomaly:
                 return False, None, decision_now_us
-            if cmd.pins.displayed_item_revision != int(target.item["item_revision"]):
-                raise _ResolveReject(ERR_STALE_ITEM_REVISION, "section1_revision_mismatch")
+            _check_click_binding_in_tx(conn, target, cmd)
             aw = _check_awakeable_rows_1_to_3_in_tx(
                 conn,
                 actor=actor,

@@ -69,26 +69,54 @@ WAVE1_RUN_PARAMETER_KEYS = frozenset(
     {"instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md"}
 )
 
-# Bidirectional override / isolate / directional formatting codepoints
-_BIDI_RANGES = (
-    (0x061C, 0x061C),
-    (0x200E, 0x200F),
-    (0x202A, 0x202E),
-    (0x2066, 0x2069),
+# Contract §2.2 sanitise forbidden ranges (excluding joiners U+200C, U+200D, U+FE0E, U+FE0F)
+_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x007F, 0x009F),  # DEL + C1 controls
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x061C, 0x061C),  # Arabic letter mark
+    (0x115F, 0x1160),  # Hangul fillers
+    (0x180E, 0x180E),  # Mongolian vowel separator
+    (0x200B, 0x200B),  # zero-width space (joiners 200C/200D allowed)
+    (0x200E, 0x200F),  # LRM / RLM
+    (0x2028, 0x202E),  # line/para separators + BiDi embeddings/overrides
+    (0x2060, 0x2064),  # word joiner + invisible math operators
+    (0x2066, 0x2069),  # BiDi isolates
+    (0x3164, 0x3164),  # Hangul filler
+    (0xD800, 0xDFFF),  # lone surrogates
+    (0xFE00, 0xFE0D),  # variation selectors 1..14 (FE0E/FE0F allowed)
+    (0xFEFF, 0xFEFF),  # BOM / ZWNBSP
+    (0xFFA0, 0xFFA0),  # halfwidth Hangul filler
+    (0xE0001, 0xE007F),  # tag block
 )
+
+# Contract §1.3 explicit blank whitespace set (never language .strip())
+CONTRACT_BLANK_CODEPOINTS: frozenset[int] = frozenset(
+    {
+        0x0009,
+        0x000A,
+        0x0020,
+        0x00A0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x202F,
+        0x205F,
+        0x3000,
+    }
+)
+
+
+def is_contract_blank(text: str) -> bool:
+    """Return True iff text is empty or consists solely of contract §1.3 blank code points."""
+    return len(text) == 0 or all(ord(ch) in CONTRACT_BLANK_CODEPOINTS for ch in text)
 
 
 def _is_forbidden_control_or_bidi(ch: str, *, allow_newlines: bool) -> bool:
     code = ord(ch)
-    if 0xD800 <= code <= 0xDFFF:
-        return True
-    if code == 0 or code == 0x7F or 0x80 <= code <= 0x9F:
-        return True
     if code < 0x20:
-        if allow_newlines and ch in ("\n", "\t"):
+        if allow_newlines and code in (0x09, 0x0A):
             return False
         return True
-    return any(lo <= code <= hi for lo, hi in _BIDI_RANGES)
+    return any(lo <= code <= hi for lo, hi in _FORBIDDEN_CODEPOINT_RANGES)
 
 
 def check_no_control_or_bidi(
@@ -245,12 +273,12 @@ def validate_run_parameters_wave1(raw: object) -> dict[str, str]:
         raise WorkflowSchemaError("INVALID_RUN_PARAMETERS", "Invalid repo_id")
     base_commit_sha = validate_git_sha40(raw["base_commit_sha"], label="base_commit_sha")
     task_title = check_no_control_or_bidi(raw["task_title"], label="task_title", allow_newlines=False)
-    if not task_title.strip() or len(task_title.encode("utf-8")) > MAX_TASK_TITLE_BYTES:
+    if is_contract_blank(task_title) or len(task_title.encode("utf-8")) > MAX_TASK_TITLE_BYTES:
         raise WorkflowSchemaError("INVALID_RUN_PARAMETERS", "task_title empty or exceeds 200 bytes")
     task_brief_md = check_no_control_or_bidi(
         raw["task_brief_md"], label="task_brief_md", allow_newlines=True
     )
-    if not task_brief_md.strip() or len(task_brief_md.encode("utf-8")) > MAX_TASK_BRIEF_BYTES:
+    if is_contract_blank(task_brief_md) or len(task_brief_md.encode("utf-8")) > MAX_TASK_BRIEF_BYTES:
         raise WorkflowSchemaError(
             "INVALID_RUN_PARAMETERS", "task_brief_md empty or exceeds 8192 bytes"
         )

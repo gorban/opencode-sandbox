@@ -1341,6 +1341,17 @@ def migrate_wave1b_to_wave1c(conn: sqlite3.Connection) -> Wave1CMigrationResult:
     return _execute_wave1b_to_wave1c_rebuild(conn)
 
 
+def _ensure_supervisor_meta_tx(conn: sqlite3.Connection, *, now_us: int) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        ensure_supervisor_meta_in_tx(conn, now_us=now_us)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def _initialize_schema(
     conn: sqlite3.Connection,
     *,
@@ -1355,19 +1366,16 @@ def _initialize_schema(
     }
     if "workflow_awakeables" in existing_tables or "human_inbox_items" in existing_tables:
         detected = detect_inbox_schema_mode(conn)
-        if detected == "wave1b":
-            if auto_migrate:
-                migrate_wave1b_to_wave1c(conn)
-            if init_supervisor_meta:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    ensure_supervisor_meta_in_tx(conn, now_us=now_us)
-                    conn.execute("COMMIT")
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    raise
-            return
+        if detected == "invalid":
+            raise WorkflowStoreError(
+                _ERR_UNSAFE_SQLITE_SCHEMA,
+                "Existing inbox/awakeable tables failed Wave 1B/Wave 1C schema validation",
+            )
+        if detected == "wave1b" and auto_migrate:
+            migrate_wave1b_to_wave1c(conn)
+        if init_supervisor_meta:
+            _ensure_supervisor_meta_tx(conn, now_us=now_us)
+        return
     statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
     conn.execute("BEGIN IMMEDIATE")
     try:

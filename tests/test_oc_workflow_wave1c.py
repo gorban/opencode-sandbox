@@ -33,12 +33,14 @@ from oc_workflow.dashboard_adapter import (
     DashboardWireError,
     ERR_CAPACITY_EXCEEDED,
     ERR_DIGEST_MISMATCH,
+    ERR_FRAME_INVALID,
     ERR_OP_DISABLED,
     ERR_START_ALREADY_PENDING,
     ERR_START_INPUTS_INVALID,
     derive_start_run_id,
     map_error_to_wire_code,
     resume_batch_card_to_wire,
+    validate_start_inputs_wire,
 )
 from oc_workflow.engine import WorkflowEngine
 from oc_workflow.errors import (
@@ -53,7 +55,9 @@ from oc_workflow.errors import (
     ERR_STEP_SUPERSEDED,
     ERR_TARGET_CHANGED,
     ERR_UNAUTHORIZED,
+    GatePostError,
     InboxResolveError,
+    WorkflowPolicyError,
     WorkflowSchemaError,
     WorkflowStaleError,
     WorkflowStoreError,
@@ -1008,13 +1012,21 @@ when = "gate_timeout_fail"
                 (canonical_json_str(self.h.plan.to_lock_dict()), self.h.plan.workflow_plan_digest),
             )
 
-        # Row 2: awakeable already consumed -> STEP_SUPERSEDED
-        r2, p2, a2 = _make_anomaly_gate("inst-row2")
+        # Row 2: awakeable already consumed -> actions=[], resolve refuses STEP_SUPERSEDED
+        r2, p2, _ = _make_anomaly_gate("inst-row2")
         with self.h.store.write_tx() as conn:
             conn.execute(
                 "UPDATE workflow_awakeables SET consumed_at_us = 1 WHERE token_hash = ?",
                 (p2.awakeable_ref,),
             )
+        v2 = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{r2}", item_id=p2.item_id
+        )
+        self.assertEqual(v2["actions"], [])
+        a2 = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(v2["content_digest"]),
+        )
         _assert_refused_zero_mutation(r2, p2, a2, ERR_STEP_SUPERSEDED)
 
         # Row 3: awakeable expired -> AWAKEABLE_EXPIRED
@@ -1569,6 +1581,9 @@ when = "gate_timeout_fail"
             on_commit_in_tx=_hook,
         )
         self.assertEqual(wire_res["action_id"], "reject")
+        self.assertEqual(
+            wire_res["invalidates"], [{"key": posted.item_id, "topic": "human_inbox"}]
+        )
         self.assertEqual(committed_hooks, [(True, posted.item_id)])
 
     def test_ruling_6_7_row4_missing_run_and_row10_pre66_plan_and_normal_matrix(self) -> None:
@@ -1851,6 +1866,592 @@ when = "gate_timeout_fail"
             self.assertEqual(int(row2["item_revision"]), 2)
             self.assertNotEqual(str(row2["review_pin_v2_sha256"]), old_pin2)
             self.assertEqual(classify_pin_state(conn, row2).pin_state, "normal")
+
+
+class TestWave1CReviewRegressions(unittest.TestCase):
+    """Gate 4 regression tests for PR #215 review findings (must fail on 9d15bca, pass on fix)."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.h = _Wave1CHarness(self._td.name)
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self._td.cleanup()
+
+    def test_p1_1_read_artifact_page_enforces_audience_schema_gate_kind_and_pin_state(self) -> None:
+        # 1. HOST_INTERNAL gate denied UNAUTHORIZED for both valid & wrong blob_sha256 with 0 actions_json read
+        r_hi, _, _, sp_hi, p_hi = self.h.start_run_at_gate(
+            instance_name="inst-art-hi", allowed_resolver_role="HOST_INTERNAL"
+        )
+        for digest_arg in (sp_hi.diff_digest, "0" * 64):
+            reads: list[tuple[str, str]] = []
+
+            def _auth(action: int, arg1: str | None, arg2: str | None, _db: str | None, _t: str | None) -> int:
+                if action == sqlite3.SQLITE_READ and arg1 is not None:
+                    reads.append((arg1, arg2 or ""))
+                return sqlite3.SQLITE_OK
+
+            self.h.store.conn.set_authorizer(_auth)
+            try:
+                with self.assertRaises(InboxResolveError) as ctx:
+                    self.h.inbox.read_artifact_page(
+                        self.h.operator_dash,
+                        self.h.session,
+                        owner_scope=f"run:{r_hi}",
+                        item_id=p_hi.item_id,
+                        blob_sha256=digest_arg,
+                        cursor=0,
+                    )
+                self.assertEqual(ctx.exception.code, ERR_UNAUTHORIZED)
+                self.assertFalse(any(col == "actions_json" for _, col in reads))
+            finally:
+                self.h.store.conn.set_authorizer(None)
+
+        # 2. Tampered audience_role=NULL gate denied UNAUTHORIZED
+        r_null, _, _, sp_null, p_null = self.h.start_run_at_gate(instance_name="inst-art-null")
+        orig_trig = str(
+            self.h.store.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_human_inbox_items_immutable_audience_role'"
+            ).fetchone()["sql"]
+        )
+        self.h.store.conn.execute("PRAGMA ignore_check_constraints = ON")
+        self.h.store.conn.execute("DROP TRIGGER trg_human_inbox_items_immutable_audience_role")
+        try:
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET audience_role = NULL WHERE item_id = ?",
+                    (p_null.item_id,),
+                )
+        finally:
+            self.h.store.conn.execute("PRAGMA ignore_check_constraints = OFF")
+            self.h.store.conn.execute(orig_trig)
+        with self.assertRaises(InboxResolveError) as ctx_n:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{r_null}",
+                item_id=p_null.item_id,
+                blob_sha256=sp_null.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_n.exception.code, ERR_UNAUTHORIZED)
+
+        # 3. Anomaly pin_state refuses read_artifact_page with TARGET_CHANGED before spool read
+        r_an, _, _, sp_an, p_an = self.h.start_run_at_gate(instance_name="inst-art-anom")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, p_an.item_id),
+            )
+        with self.assertRaises(InboxResolveError) as ctx_a:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{r_an}",
+                item_id=p_an.item_id,
+                blob_sha256=sp_an.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_a.exception.code, ERR_TARGET_CHANGED)
+
+        # 4. Invalid schema refuses read_artifact_page with INTERNAL
+        self.h.store.conn.execute("CREATE INDEX idx_evil_art ON human_inbox_items(status)")
+        with self.assertRaises(InboxResolveError) as ctx_i:
+            self.h.inbox.read_artifact_page(
+                self.h.operator_dash,
+                self.h.session,
+                owner_scope=f"run:{r_an}",
+                item_id=p_an.item_id,
+                blob_sha256=sp_an.diff_digest,
+                cursor=0,
+            )
+        self.assertEqual(ctx_i.exception.code, ERR_INTERNAL)
+
+    def test_p2_1_and_p2_2_list_items_sql_audience_filter_and_null_audience_fail_closed(self) -> None:
+        shared_scope = "global:shared-list-test"
+        _, _, _, _, p_op = self.h.start_run_at_gate(
+            instance_name="inst-list-op",
+            allowed_resolver_role="OPERATOR_ONLY",
+            owner_scope=shared_scope,
+        )
+        _, _, _, _, p_hi1 = self.h.start_run_at_gate(
+            instance_name="inst-list-hi1",
+            allowed_resolver_role="HOST_INTERNAL",
+            owner_scope=shared_scope,
+        )
+        _, _, _, _, p_hi2 = self.h.start_run_at_gate(
+            instance_name="inst-list-hi2",
+            allowed_resolver_role="HOST_INTERNAL",
+            owner_scope=shared_scope,
+        )
+        with self.h.store.write_tx() as conn:
+            conn.execute("UPDATE human_inbox_items SET priority_rank = 80 WHERE item_id = ?", (p_op.item_id,))
+            conn.execute("UPDATE human_inbox_items SET priority_rank = 70 WHERE item_id = ?", (p_hi1.item_id,))
+            conn.execute("UPDATE human_inbox_items SET priority_rank = 60 WHERE item_id = ?", (p_hi2.item_id,))
+
+        # P2-1: limit=1 and limit=2 must NOT leak host_internal in has_more or next_cursor!
+        res1 = self.h.inbox.list_items(self.h.operator_dash, owner_scope=shared_scope, limit=1)
+        self.assertEqual([it["item_id"] for it in res1.items], [p_op.item_id])
+        self.assertFalse(res1.has_more)
+        self.assertIsNone(res1.next_cursor)
+
+        res2 = self.h.inbox.list_items(self.h.operator_dash, owner_scope=shared_scope, limit=2)
+        self.assertEqual([it["item_id"] for it in res2.items], [p_op.item_id])
+        self.assertFalse(res2.has_more)
+        self.assertIsNone(res2.next_cursor)
+
+        # P2-2: tampered gate row with audience_role=NULL fails closed on get_item AND list_items!
+        orig_trig = str(
+            self.h.store.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_human_inbox_items_immutable_audience_role'"
+            ).fetchone()["sql"]
+        )
+        self.h.store.conn.execute("PRAGMA ignore_check_constraints = ON")
+        self.h.store.conn.execute("DROP TRIGGER trg_human_inbox_items_immutable_audience_role")
+        try:
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET audience_role = NULL WHERE item_id = ?",
+                    (p_op.item_id,),
+                )
+        finally:
+            self.h.store.conn.execute("PRAGMA ignore_check_constraints = OFF")
+            self.h.store.conn.execute(orig_trig)
+
+        with self.assertRaises(InboxResolveError) as ctx_g:
+            self.h.inbox.get_item(self.h.operator_dash, owner_scope=shared_scope, item_id=p_op.item_id)
+        self.assertEqual(ctx_g.exception.code, ERR_UNAUTHORIZED)
+        res_null = self.h.inbox.list_items(self.h.operator_dash, owner_scope=shared_scope, limit=10)
+        self.assertEqual(res_null.items, ())
+
+    def test_p2_3_verify_gate_plan_requires_pin_proof_and_covers_mark_reviewed(self) -> None:
+        r1, step_id, _, _, _ = self.h.start_run_at_gate(instance_name="inst-p23")
+        with self.h.store.read_conn() as conn:
+            run_row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (r1,)).fetchone()
+            step_row = conn.execute(
+                "SELECT * FROM workflow_steps WHERE run_id = ? AND step_id = ?", (r1, step_id)
+            ).fetchone()
+            assert run_row is not None and step_row is not None
+            # Omitting required args -> TypeError
+            with self.assertRaises(TypeError):
+                self.h.engine.verify_gate_plan_and_state_in_tx(  # type: ignore[call-arg]
+                    conn, run=run_row, step=step_row, action_id="approve"
+                )
+            # verified_snapshot_pin=False on approve and mark_reviewed -> TARGET_CHANGED
+            for act in ("approve", "mark_reviewed"):
+                with self.assertRaises(WorkflowPolicyError) as ctx:
+                    self.h.engine.verify_gate_plan_and_state_in_tx(
+                        conn,
+                        run=run_row,
+                        step=step_row,
+                        action_id=act,
+                        expected_gate_kind="code_review",
+                        verified_snapshot_pin=False,
+                    )
+                self.assertEqual(ctx.exception.code, ERR_TARGET_CHANGED)
+
+    def test_p2_4_derive_anomaly_actions_uses_origin_bound_awakeable(self) -> None:
+        # 1. Tampering item.step_id to main.s77 still projects reject (from aw.step_id) and reject settles run!
+        r1, _, _, _, p1 = self.h.start_run_at_gate(instance_name="inst-p24-step")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET step_id = 'main.s77' WHERE item_id = ?",
+                (p1.item_id,),
+            )
+        v1 = self.h.inbox.get_item(self.h.operator_dash, owner_scope=f"run:{r1}", item_id=p1.item_id)
+        self.assertEqual(v1["pin_state"], "anomaly")
+        self.assertEqual(v1["actions"], [{"action_id": "reject", "kind": "reject", "label": None}])
+        res = self.h.inbox.resolve_item(
+            self.h.operator_dash,
+            self.h.session,
+            InboxResolveCommand(
+                item_id=p1.item_id,
+                owner_scope=f"run:{r1}",
+                action_id="reject",
+                pins=AnomalyPinAssertion(
+                    displayed_item_revision=1,
+                    displayed_content_digest=str(v1["content_digest"]),
+                ),
+            ),
+        )
+        self.assertEqual(res.transition.run_status, "cancelled")
+
+        # 2. Invalidating the awakeable on an anomaly item projects actions=[]
+        r2, _, _, _, p2 = self.h.start_run_at_gate(instance_name="inst-p24-inv")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, p2.item_id),
+            )
+            conn.execute(
+                "UPDATE workflow_awakeables SET invalidated_at_us = 1 WHERE token_hash = ?",
+                (p2.awakeable_ref,),
+            )
+        v2 = self.h.inbox.get_item(self.h.operator_dash, owner_scope=f"run:{r2}", item_id=p2.item_id)
+        self.assertEqual(v2["actions"], [])
+
+        # 3. Wave 1B interim schema anomaly item projects actions=[]
+        with tempfile.TemporaryDirectory() as td1b:
+            h1b = _Wave1CHarness(td1b, schema_mode="wave1b")
+            try:
+                r1b, _, _, _, p1b = h1b.start_run_at_gate(instance_name="inst-p24-1b")
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                        ("0" * 64, p1b.item_id),
+                    )
+                v1b = h1b.inbox.get_item(
+                    h1b.operator_dash, owner_scope=f"run:{r1b}", item_id=p1b.item_id
+                )
+                self.assertEqual(v1b["pin_state"], "anomaly")
+                self.assertEqual(v1b["actions"], [])
+            finally:
+                h1b.close()
+
+    def test_p2_5_open_workflow_store_refuses_invalid_schema_without_repairing(self) -> None:
+        # 1. Dropped trigger & index must NOT be silently recreated on reopen
+        with tempfile.TemporaryDirectory() as td1:
+            sdir = Path(td1) / "state"
+            sdir.mkdir(mode=0o700)
+            os.chmod(sdir, 0o700)
+            st = open_workflow_store(sdir, schema_mode="wave1c", now_us=1_000)
+            st.conn.execute("DROP TRIGGER trg_human_inbox_items_immutable_gate_kind")
+            st.conn.execute("DROP INDEX idx_human_inbox_step_open")
+            st.close()
+            with self.assertRaises(WorkflowStoreError):
+                open_workflow_store(sdir, schema_mode="wave1c", now_us=2_000)
+
+        # 2. Extra column on human_inbox_items must refuse reopen
+        with tempfile.TemporaryDirectory() as td2:
+            sdir2 = Path(td2) / "state"
+            sdir2.mkdir(mode=0o700)
+            os.chmod(sdir2, 0o700)
+            st2 = open_workflow_store(sdir2, schema_mode="wave1c", now_us=1_000)
+            st2.conn.execute("ALTER TABLE human_inbox_items ADD COLUMN extra_evil TEXT")
+            st2.close()
+            with self.assertRaises(WorkflowStoreError):
+                open_workflow_store(sdir2, schema_mode="wave1c", now_us=2_000)
+
+    def test_p2_6_section1_checks_click_digest_before_run_paused(self) -> None:
+        r1, _, _, _, p1 = self.h.start_run_at_gate(instance_name="inst-p26")
+        pins = self.h.build_normal_pins(r1, p1.item_id)
+        bad_pins = replace(pins, displayed_content_digest="0" * 64)
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' WHERE run_id = ?",
+                (r1,),
+            )
+        spool_calls: list[str] = []
+        orig_hash = self.h.inbox._hash_spool_outside_mutex
+        try:
+            def _spy(*args: Any, **kwargs: Any) -> Any:
+                spool_calls.append("hashed")
+                return orig_hash(*args, **kwargs)
+
+            self.h.inbox._hash_spool_outside_mutex = _spy  # type: ignore[method-assign]
+            with self.assertRaises(InboxResolveError) as ctx:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=p1.item_id,
+                        owner_scope=f"run:{r1}",
+                        action_id="approve",
+                        pins=bad_pins,
+                    ),
+                )
+            self.assertEqual(ctx.exception.code, ERR_STALE_ITEM_REVISION)
+            self.assertEqual(spool_calls, [])
+        finally:
+            self.h.inbox._hash_spool_outside_mutex = orig_hash  # type: ignore[method-assign]
+
+    def test_v16_start_inputs_g16_sanitise_blank_and_closed_reasons(self) -> None:
+        # 1. All G16 invisible & separator chars rejected as forbidden_char in both title & brief
+        g16_forbidden = (
+            "\u200b", "\u2060", "\ufeff", "\u00ad", "\u2028", "\u2029",
+            "\u3164", "\U000e0041", "\ufe00", "\u202e", "\u0007", "\r",
+        )
+        for ch in g16_forbidden:
+            for fld in ("task_title", "task_brief_md"):
+                inp = {**_make_params(), fld: f"ship{ch}it"}
+                with self.assertRaises(DashboardWireError) as ctx:
+                    validate_start_inputs_wire(inp)
+                self.assertEqual(ctx.exception.code, ERR_START_INPUTS_INVALID)
+                self.assertEqual(ctx.exception.field, fld)
+                self.assertEqual(ctx.exception.reason, "forbidden_char")
+
+        # 2. The 4 joiners + LF/TAB in brief MUST PASS
+        joiners = "\u200c\u200d\ufe0e\ufe0f"
+        ok = validate_start_inputs_wire(
+            {
+                **_make_params(),
+                "task_title": f"ok{joiners}title",
+                "task_brief_md": f"line1\t{joiners}\nline2",
+            }
+        )
+        self.assertEqual(ok["task_title"], f"ok{joiners}title")
+
+        # 3. Closed blank list (NBSP, ideographic space) -> START_INPUTS_INVALID reason=blank
+        for blank_val in ("\u00a0" * 5, "\u3000" * 3, "   "):
+            with self.assertRaises(DashboardWireError) as ctx_b:
+                validate_start_inputs_wire({**_make_params(), "task_title": blank_val})
+            self.assertEqual(ctx_b.exception.code, ERR_START_INPUTS_INVALID)
+            self.assertEqual(ctx_b.exception.field, "task_title")
+            self.assertEqual(ctx_b.exception.reason, "blank")
+
+        # 4. Multi-byte too_long (<= maxLength code points, > max_bytes) -> START_INPUTS_INVALID too_long
+        with self.assertRaises(DashboardWireError) as ctx_tl:
+            validate_start_inputs_wire({**_make_params(), "task_title": "\u00e9" * 101})  # 202 bytes, 101 cp
+        self.assertEqual(ctx_tl.exception.code, ERR_START_INPUTS_INVALID)
+        self.assertEqual(ctx_tl.exception.field, "task_title")
+        self.assertEqual(ctx_tl.exception.reason, "too_long")
+
+        # 5. Pattern failure -> START_INPUTS_INVALID reason=pattern
+        with self.assertRaises(DashboardWireError) as ctx_pat:
+            validate_start_inputs_wire({**_make_params(), "instance_name": "a_b"})
+        self.assertEqual(ctx_pat.exception.code, ERR_START_INPUTS_INVALID)
+        self.assertEqual(ctx_pat.exception.field, "instance_name")
+        self.assertEqual(ctx_pat.exception.reason, "pattern")
+
+        # 6. Non-string & over-maxLength -> FRAME_INVALID
+        with self.assertRaises(DashboardWireError) as ctx_ns:
+            validate_start_inputs_wire({**_make_params(), "task_title": 123})
+        self.assertEqual(ctx_ns.exception.code, ERR_FRAME_INVALID)
+        with self.assertRaises(DashboardWireError) as ctx_ml:
+            validate_start_inputs_wire({**_make_params(), "task_title": "a" * 201})
+        self.assertEqual(ctx_ml.exception.code, ERR_FRAME_INVALID)
+
+    def test_p3_1_wire_error_closed_extra_keys_op_id_and_oversized_action_id(self) -> None:
+        # 1. Closed wire error (no message key): unknown vs host_internal are byte-identical
+        r_hi, _, _, _, p_hi = self.h.start_run_at_gate(
+            instance_name="inst-wire-hi", allowed_resolver_role="HOST_INTERNAL"
+        )
+        wire_dicts = []
+        for target_id in ("missing_item_999", p_hi.item_id):
+            with self.assertRaises(DashboardWireError) as ctx:
+                self.h.adapter.inbox_resolve(
+                    self.h.operator_dash,
+                    self.h.session,
+                    {
+                        "action_id": "reject",
+                        "displayed_content_digest": "0" * 64,
+                        "displayed_item_revision": 1,
+                        "gate_kind": "code_review",
+                        "item_id": target_id,
+                        "owner_scope": f"run:{r_hi}",
+                        "pin_state": "anomaly",
+                    },
+                )
+            d = ctx.exception.to_wire_dict()
+            self.assertEqual(d, {"code": ERR_UNAUTHORIZED})
+            self.assertNotIn("message", d)
+            wire_dicts.append(d)
+        self.assertEqual(wire_dicts[0], wire_dicts[1])
+
+        # 2. Bad op_id raises DashboardWireError(FRAME_INVALID), not raw WorkflowSchemaError
+        with self.assertRaises(DashboardWireError) as ctx_op:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs=_make_params(instance_name="inst-bad-op"),
+                op_id="../bad-op",
+            )
+        self.assertEqual(ctx_op.exception.code, ERR_FRAME_INVALID)
+
+        # 3. Extra cross-branch pin keys on decision/anomaly -> FRAME_INVALID
+        for bad_frame in (
+            {
+                "action_id": "reject",
+                "displayed_content_digest": "0" * 64,
+                "displayed_item_revision": 1,
+                "expected_lane_seq": 1,
+                "gate_kind": "code_review",
+                "item_id": p_hi.item_id,
+                "owner_scope": f"run:{r_hi}",
+                "pin_state": "anomaly",
+            },
+            {
+                "action_id": "approve",
+                "displayed_content_digest": "0" * 64,
+                "displayed_item_revision": 1,
+                "expected_commit_sha": "a" * 40,
+                "expected_lane_seq": 1,
+                "gate_kind": "decision",
+                "item_id": p_hi.item_id,
+                "owner_scope": f"run:{r_hi}",
+            },
+        ):
+            with self.assertRaises(DashboardWireError) as ctx_ex:
+                self.h.adapter.inbox_resolve(self.h.operator_dash, self.h.session, bad_frame)
+            self.assertEqual(ctx_ex.exception.code, ERR_FRAME_INVALID)
+
+        # 4. Oversized action_id (200k bytes) rejected FRAME_INVALID with zero audit_log growth
+        before_audit = int(
+            self.h.store.conn.execute("SELECT COUNT(*) AS cnt FROM audit_log").fetchone()["cnt"]
+        )
+        with self.assertRaises(DashboardWireError) as ctx_big:
+            self.h.adapter.inbox_resolve(
+                self.h.operator_dash,
+                self.h.session,
+                {
+                    "action_id": "a" * 200_000,
+                    "displayed_content_digest": "0" * 64,
+                    "displayed_item_revision": 1,
+                    "gate_kind": "code_review",
+                    "item_id": p_hi.item_id,
+                    "owner_scope": f"run:{r_hi}",
+                    "pin_state": "anomaly",
+                },
+            )
+        self.assertEqual(ctx_big.exception.code, ERR_FRAME_INVALID)
+        after_audit = int(
+            self.h.store.conn.execute("SELECT COUNT(*) AS cnt FROM audit_log").fetchone()["cnt"]
+        )
+        self.assertEqual(before_audit, after_audit)
+
+    def test_p3_2_p3_3_spool_failed_removals_replacement_lineage_and_settle_proposal(self) -> None:
+        # 1. P3-2 & Comment 3: nested dir inside .tmp-* and orphan gate dir -> reported in failed_removals, not removed, no half-unlink!
+        r_sp, _, _, _, _ = self.h.start_run_at_gate(instance_name="inst-sp-fail")
+        bad_tmp = self.h.state_dir / "inbox-spool" / r_sp / "gates" / ".tmp-nested12345678"
+        bad_tmp.mkdir(mode=0o700)
+        (bad_tmp / "subdir").mkdir(mode=0o700)
+
+        orphan_run = self.h.state_dir / "inbox-spool" / "wfrun_half0000"
+        orphan_run.mkdir(mode=0o700)
+        os.chmod(orphan_run, 0o700)
+        orphan_gates = orphan_run / "gates"
+        orphan_gates.mkdir(mode=0o700)
+        os.chmod(orphan_gates, 0o700)
+        orphan_gate = orphan_gates / "gate_half00000000000000000000"
+        orphan_gate.mkdir(mode=0o700)
+        (orphan_gate / "manifest.json").write_bytes(b"{}")
+        (orphan_gate / "unexpected_sub").mkdir(mode=0o700)
+        os.chmod(orphan_gate, 0o500)
+
+        report = cleanup_orphan_gate_spools(
+            self.h.state_dir,
+            live_run_ids=frozenset({r_sp}),
+            open_gate_item_ids=frozenset(),
+        )
+        self.assertEqual(report.removed_tmp_dirs, ())
+        self.assertIn(f"{r_sp}/.tmp-nested12345678", report.failed_removals)
+        self.assertIn("wfrun_half0000/gate_half00000000000000000000", report.failed_removals)
+        # manifest.json was NOT half-unlinked!
+        os.chmod(orphan_gate, 0o700)
+        self.assertTrue((orphan_gate / "manifest.json").exists())
+
+        # 2. P3-3: replacement posting after supersede works & validates lineage
+        r_rep, step_rep, seq_rep, _, p_old = self.h.start_run_at_gate(instance_name="inst-rep-ok")
+        with self.h.store.write_tx() as conn:
+            supersede_gate_in_tx(
+                conn,
+                run_id=r_rep,
+                awakeable_ref=p_old.awakeable_ref,
+                new_status="superseded",
+                reason="audience_change",
+                now_us=self.h.clock.wall_us(),
+            )
+        ded_rep, id_rep = compute_gate_dedupe_and_item_id(
+            r_rep, "main", step_rep, seq_rep, replacement_seq=1
+        )
+        sp_rep = publish_gate_spool(
+            state_root=self.h.state_dir,
+            run_id=r_rep,
+            item_id=id_rep,
+            repo_id=REPO_ID,
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha=BASE_SHA,
+                commit_sha=COMMIT_SHA,
+                tree_oid=TREE_OID,
+                diff_bytes=b"diff --git a/x b/x\n+rep\n",
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha=BASE_SHA,
+                candidate_commit_sha=COMMIT_SHA,
+                candidate_tree_oid=TREE_OID,
+                output_excerpt="ok",
+            ),
+        )
+        # Wrong replacement_seq (2 instead of 1) refused!
+        with self.assertRaises(GatePostError):
+            self.h.inbox.post_gate(
+                GatePostRequest(
+                    run_id=r_rep,
+                    lane_key="main",
+                    step_id=step_rep,
+                    expected_lane_seq=seq_rep,
+                    item_id=id_rep,
+                    title="Replacement gate",
+                    summary_md="Body",
+                    evidence={},
+                    actions=("approve", "request_changes", "reject"),
+                    spool=sp_rep,
+                    gate_ttl_us=3_600_000_000,
+                    owner_scope=f"run:{r_rep}",
+                    dedupe_key=ded_rep,
+                    replacement_seq=2,
+                    supersedes_item_id=p_old.item_id,
+                )
+            )
+        # Valid replacement_seq=1 succeeds even though lane_state stayed lane_paused with NULL awaiting_awakeable_ref!
+        p_new = self.h.inbox.post_gate(
+            GatePostRequest(
+                run_id=r_rep,
+                lane_key="main",
+                step_id=step_rep,
+                expected_lane_seq=seq_rep,
+                item_id=id_rep,
+                title="Replacement gate",
+                summary_md="Body",
+                evidence={},
+                actions=("approve", "request_changes", "reject"),
+                spool=sp_rep,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=f"run:{r_rep}",
+                dedupe_key=ded_rep,
+                replacement_seq=1,
+                supersedes_item_id=p_old.item_id,
+            )
+        )
+        self.assertEqual(p_new.item_id, id_rep)
+
+        # 3. Comment 2: .start-again (new op_id, same fields) -> START_ALREADY_PENDING; settle_proposal frees it
+        out1 = self.h.adapter.workflow_start(
+            self.h.operator_dash,
+            workflow_id=self.h.plan.workflow_id,
+            expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+            inputs=_make_params(instance_name="inst-settle-1"),
+            op_id="op_settle_a",
+        )
+        with self.assertRaises(DashboardWireError) as ctx_again:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs=_make_params(instance_name="inst-settle-1"),
+                op_id="op_settle_b",
+            )
+        self.assertEqual(ctx_again.exception.code, ERR_START_ALREADY_PENDING)
+        self.h.lease_port.settle_proposal(out1["data"]["request_id"])
+        out2 = self.h.adapter.workflow_start(
+            self.h.operator_dash,
+            workflow_id=self.h.plan.workflow_id,
+            expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+            inputs=_make_params(instance_name="inst-settle-1"),
+            op_id="op_settle_b",
+        )
+        self.assertNotEqual(out2["data"]["request_id"], out1["data"]["request_id"])
+
+        # 4. P2-7: docs/prds/prd_n3.md references PR #215 rather than a local branch name
+        prd_text = (Path(__file__).resolve().parent.parent / "docs/prds/prd_n3.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("implemented in PR #215", prd_text)
+        self.assertNotIn("implemented on branch", prd_text)
 
 
 if __name__ == "__main__":

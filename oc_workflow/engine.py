@@ -81,6 +81,7 @@ from oc_workflow.ports import (
 )
 from oc_workflow.schema import (
     ALLOWED_WAVE1_AUTONOMY,
+    APPROVING_GATE_ACTIONS,
     GATE_ACTION_TO_WHEN,
 )
 from oc_workflow.spool import (
@@ -2572,10 +2573,20 @@ class WorkflowEngine:
         run: Mapping[str, Any],
         step: Mapping[str, Any],
         action_id: str,
-        expected_gate_kind: str | None = None,
-        verified_snapshot_pin: bool | None = None,
+        expected_gate_kind: str,
+        verified_snapshot_pin: bool,
     ) -> tuple[dict[str, Any], dict[str, Any], str]:
         """Verify ruling 6.7 rows 9-10 and ruling 6.8 gate_kind & GateSnapshotPin proof."""
+        if expected_gate_kind not in ("code_review", "decision"):
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                f"Invalid expected_gate_kind: {expected_gate_kind!r}",
+            )
+        if type(verified_snapshot_pin) is not bool:
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                "verified_snapshot_pin must be a bool",
+            )
         plan_body = _load_plan_body_in_tx(conn, run)
         state_name = str(step["state_name"])
         try:
@@ -2589,15 +2600,15 @@ class WorkflowEngine:
             )
         require_pin = bool(state_dict.get("require_commit_pin", False))
         plan_gate_kind = "code_review" if require_pin else "decision"
-        if expected_gate_kind is not None and plan_gate_kind != expected_gate_kind:
+        if plan_gate_kind != expected_gate_kind:
             raise WorkflowPolicyError(
                 ERR_TARGET_CHANGED,
                 f"Plan gate_kind {plan_gate_kind!r} disagrees with item gate_kind {expected_gate_kind!r}",
             )
         if (
             require_pin
-            and action_id == "approve"
-            and verified_snapshot_pin is False
+            and action_id in APPROVING_GATE_ACTIONS
+            and verified_snapshot_pin is not True
         ):
             raise WorkflowPolicyError(
                 ERR_TARGET_CHANGED,
@@ -2671,8 +2682,8 @@ class WorkflowEngine:
         action_id: str,
         now_us: int,
         receipt_digest: str | None = None,
-        expected_gate_kind: str | None = None,
-        verified_snapshot_pin: bool | None = None,
+        expected_gate_kind: str,
+        verified_snapshot_pin: bool,
     ) -> StepTransitionResult:
         """Advance lane state inside inbox_resolve's BEGIN IMMEDIATE after awakeable consumption."""
         if not conn.in_transaction:

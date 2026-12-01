@@ -549,8 +549,14 @@ class InMemoryWorkflowLeasePort:
             existing_pair = self._proposals.get(existing_req_id)
             if existing_pair is not None:
                 prev_actor, prev_req = existing_pair
+                same_op = (
+                    req.run_id is None
+                    or prev_req.run_id is None
+                    or req.run_id == prev_req.run_id
+                )
                 same_start = (
-                    prev_actor.identifier == actor.identifier
+                    same_op
+                    and prev_actor.identifier == actor.identifier
                     and prev_req.workflow_id == req.workflow_id
                     and _digest_matches(prev_req.workflow_plan_digest, req.workflow_plan_digest)
                     and _digest_matches(prev_req.run_parameters_digest, req.run_parameters_digest)
@@ -593,6 +599,9 @@ class InMemoryWorkflowLeasePort:
                 "Direct mint_operator_lease requires local_cli_attended channel",
             )
         self._verify_display_confirmation(actor, req, display_confirmation)
+        pending_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if pending_req_id is not None:
+            self.settle_proposal(pending_req_id)
         return self._mint_grant_in_tx(txn, req, now_us=now_us)
 
     def mint_auto_observer_lease(
@@ -611,6 +620,9 @@ class InMemoryWorkflowLeasePort:
             raise WorkflowLeaseError("OBSERVE_ONLY_EFFECT_FORBIDDEN", "disallowed auto-observer effect")
         if req.max_decisions_spend_microusd != 0 or req.max_blind_check_spend_microusd != 0:
             raise WorkflowLeaseError("ZERO_SPEND_REQUIRED", "auto-observer requires $0 spend caps")
+        pending_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if pending_req_id is not None:
+            self.settle_proposal(pending_req_id)
         return self._mint_grant_in_tx(txn, req, now_us=now_us)
 
     def _verify_display_confirmation(

@@ -1207,6 +1207,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="approve",
                     now_us=now_us,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=True,
                 )
         # Consume awakeable (Section 3 inbox_resolve responsibility), then call consume_gate_in_tx
         with self.store.write_tx() as conn:
@@ -1223,6 +1225,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 action_id="approve",
                 now_us=now_us,
                 receipt_digest="f" * 64,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=True,
             )
         self.assertTrue(tr.terminal)
         self.assertEqual(tr.run_status, "completed")
@@ -1244,6 +1248,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 awakeable_token_hash=tok_rc,
                 action_id="request_changes",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=False,
             )
         self.assertFalse(tr_rc.terminal)
         self.assertEqual(tr_rc.next_state_name, "implement_and_review")
@@ -1265,6 +1271,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 awakeable_token_hash=tok_rej,
                 action_id="reject",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=False,
             )
         self.assertTrue(tr_rej.terminal)
         self.assertEqual(tr_rej.run_status, "cancelled")
@@ -1610,6 +1618,8 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="request_changes",
                     now_us=now_us,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=False,
                 )
             self.assertEqual(ctx_act.exception.code, "INVALID_ACTION_FOR_REVISION")
 
@@ -1628,6 +1638,8 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="approve",
                     now_us=now_us + 120_000_000,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=True,
                 )
             self.assertEqual(ctx_exp.exception.code, ERR_AWAKEABLE_EXPIRED)
 
@@ -2165,6 +2177,8 @@ class TestGate2Regressions(_EngineTestBase):
                 awakeable_token_hash=tok_crit,
                 action_id="approve",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=True,
             )
         self.assertEqual(ctx_cg.exception.code, "TRANSACTION_REQUIRED")
 

@@ -328,7 +328,7 @@ minimal crew pipeline come first.
       with history and current-item indexes, and a compile-time rule that every `code_review` gate
       offers `reject`. Decided by the maintainer on 2026-11-29; see
       [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c)
-      (implemented on branch `agy/prd-n-wave1c`).
+      (implemented in PR #215).
 - [ ] Expose `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`, and
       `calibration_*` MCP tools on `-o`'s private UDS RPC server (`oc_coord_rpc.py` /
       `oc_config_mcp.py`).
