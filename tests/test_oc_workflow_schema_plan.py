@@ -1144,7 +1144,7 @@ initial = false
 terminal = false
 ttl_s = 3600
 on_timeout = "fail"
-actions = ["approve", "request_changes"]
+actions = ["approve", "request_changes", "reject"]
 require_commit_pin = true
 
 [[states]]
@@ -1153,6 +1153,13 @@ shape = "deterministic"
 initial = false
 terminal = true
 action = "terminal_complete"
+
+[[states]]
+name = "rejected"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_reject"
 
 [[states]]
 name = "failed"
@@ -1207,6 +1214,11 @@ dst = "pre_check"
 when = "gate_request_changes"
 max_iterations = 2
 on_exhausted_dst = "failed"
+
+[[transitions]]
+src = "review_gate"
+dst = "rejected"
+when = "gate_reject"
 
 [[transitions]]
 src = "review_gate"
