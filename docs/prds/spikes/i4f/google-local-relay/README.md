@@ -19,6 +19,20 @@ credentials, route or inference. Its only output is one synthetic observation
 after the controller sends a random nonce. The host listener's kernel socket
 identity and the visible pathname's VFS identity are recorded separately.
 
+The calibration manifest selects one image provenance format. The existing
+`google-peer-calibration-manifest-v1` requires a pull receipt and emits
+`origin_kind=registry-pull`. A historical base using a retained OCI export
+requires `google-peer-calibration-retained-manifest-v1` and a
+`google-peer-retained-source-image-v1` receipt. Its manifest also pins
+`image_archive_size` and `image_archive_manifest_digest`. The receipt records
+the independently attested registry index and Linux/amd64 manifest, the
+distinct serialized OCI manifest, archive hash and size, config and ordered
+layer diff IDs, and `raw_registry_manifests_retained=false`. Its result emits
+`origin_kind=retained-oci`. Before importing retained bytes, the separately
+reviewed preboot package must independently rehash and verify the closed OCI
+graph from the private archive copy. The guest checks the imported image ID,
+OS, architecture and ordered layer diff IDs before and after the cases.
+
 Offline checks:
 
 ```sh

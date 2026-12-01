@@ -14,8 +14,9 @@ import struct
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+import peer_identity_calibrate as calibration
 from peer_identity_calibrate import (
     EvidenceError as CalibrationEvidenceError, _BASE_DIGEST, _hash_regular_file,
     _manifest, _private_directory, _regular_bytes, _source_receipt, _verify_imported_image,
@@ -504,6 +505,262 @@ class CalibrationTests(unittest.TestCase):
             control.close()
         self.assertIn(("rm", "--force", "a" * 64), calls)
         self.assertIn(("pod", "rm", "--force", "b" * 64), calls)
+
+
+class RetainedSourceTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="oc-peer-retained-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.receipt = {
+            "schema": "google-peer-retained-source-image-v1",
+            "origin_kind": "retained-oci",
+            "requested_index_digest": _BASE_DIGEST,
+            "selected_registry_manifest_digest":
+                "sha256:aa679aa4eed6eb56c1dc6ad3f1b98b7d2d788fd961596779d188fdedad97fb38",
+            "archive_manifest_digest":
+                "sha256:c6e9205553f78e275255d62be9594f7a4c2f84a36b83d9519c2b23e793b7a9c1",
+            "archive_sha256": "268626c64badfe94a64d70d90dc3f73cf3e2d45cab3ce98e3f6ff6a4ae39efd9",
+            "archive_size": 18628608,
+            "attestation_sha256": "89b68fc199508af9849c600dbaf2e0ba8892edaa426c23983b54d76b011a6816",
+            "image_id": "2893cf9f584f34cfa2d0b8dd6ba9e63dfacd1e1105a304bb4f72317b00f89029",
+            "os": "linux",
+            "architecture": "amd64",
+            "ordered_diff_ids": [
+                "sha256:34884abbe92863fce933ed7c39c0e045631af0ed86d5cc0dfbdf9fdca426ce3c",
+                "sha256:c83582aeaa36eca050f912d75169d201e89677463d58c2ce5a04dd2a562c46ab",
+                "sha256:e93d90c70bdffabd4d86fb87571951f5372d4a403138d03305e6eef4fa8be229",
+                "sha256:8e5e9a87b99a1854e8092efc0af2e6705f903feee92924e884fe710add465b9d",
+            ],
+            "raw_registry_manifests_retained": False,
+        }
+        self.manifest = {
+            "schema": "google-peer-calibration-retained-manifest-v1",
+            "image_id": self.receipt["image_id"],
+            "image_archive_sha256": self.receipt["archive_sha256"],
+            "image_archive_size": self.receipt["archive_size"],
+            "image_archive_manifest_digest": self.receipt["archive_manifest_digest"],
+            "image_archive_path": str(self.root / "image.tar"),
+            "source_receipt_path": str(self.root / "receipt.json"),
+            "source_sha256": dict.fromkeys(calibration._SOURCES, "a" * 64),
+            "guest_kernel": "test-kernel",
+            "guest_arch": "x86_64",
+            "podman_version": "test-version",
+            "home": str(self.root / "home"),
+            "runtime_dir": str(self.root / "run"),
+        }
+
+    def _write_json(self, path, value):
+        payload = json.dumps(value).encode()
+        path.write_bytes(payload)
+        path.chmod(0o600)
+        return hashlib.sha256(payload).hexdigest()
+
+    def _write_package(self):
+        receipt_path = Path(self.manifest["source_receipt_path"])
+        self.manifest["source_receipt_sha256"] = self._write_json(receipt_path, self.receipt)
+        manifest_path = self.root / "manifest.json"
+        return str(manifest_path), self._write_json(manifest_path, self.manifest)
+
+    def _use_pull_manifest(self):
+        self.manifest["schema"] = "google-peer-calibration-manifest-v1"
+        del self.manifest["image_archive_size"]
+        del self.manifest["image_archive_manifest_digest"]
+
+    def _use_pull_receipt(self):
+        self.receipt = {
+            "schema": "google-peer-source-image-v1",
+            "requested_digest": _BASE_DIGEST,
+            "image_id": self.receipt["image_id"],
+            "os": self.receipt["os"],
+            "architecture": self.receipt["architecture"],
+            "diff_ids": self.receipt["ordered_diff_ids"],
+        }
+
+    def test_retained_manifest_and_receipt_are_accepted(self):
+        path, digest = self._write_package()
+        record = _manifest(path, digest)
+        self.assertEqual(record, self.manifest)
+        with patch.object(calibration, "_hash_regular_file",
+                          return_value=self.receipt["archive_sha256"]) as archive_hash:
+            origin, image = calibration._calibration_source(record)
+        self.assertEqual(origin, "retained-oci")
+        self.assertEqual(image, {
+            "image_id": self.receipt["image_id"], "os": "linux", "architecture": "amd64",
+            "diff_ids": self.receipt["ordered_diff_ids"],
+        })
+        archive_hash.assert_called_once_with(record["image_archive_path"], calibration._MAX_ARCHIVE,
+                                            expected_size=18628608)
+
+    def test_retained_receipt_rejects_changed_or_conflated_pins(self):
+        changes = {
+            "origin_kind": "registry-pull",
+            "requested_index_digest": "sha256:" + "0" * 64,
+            "selected_registry_manifest_digest": self.receipt["archive_manifest_digest"],
+            "archive_manifest_digest": self.receipt["selected_registry_manifest_digest"],
+            "archive_sha256": "0" * 64,
+            "archive_size": float(self.receipt["archive_size"]),
+            "attestation_sha256": "0" * 64,
+            "image_id": "0" * 64,
+            "os": "other",
+            "architecture": "arm64",
+            "ordered_diff_ids": list(reversed(self.receipt["ordered_diff_ids"])),
+            "raw_registry_manifests_retained": 0,
+            "requested_digest": _BASE_DIGEST,
+        }
+        original = self.receipt.copy()
+        for field, changed in changes.items():
+            with self.subTest(field=field):
+                self.receipt = {**original, field: changed}
+                path, digest = self._write_package()
+                record = _manifest(path, digest)
+                with self.assertRaisesRegex(CalibrationEvidenceError, "Retained source image receipt"):
+                    calibration._calibration_source(record)
+        self.receipt = original
+        del self.receipt["attestation_sha256"]
+        path, digest = self._write_package()
+        record = _manifest(path, digest)
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Retained source image receipt"):
+            calibration._calibration_source(record)
+
+    def test_retained_manifest_rejects_invalid_archive_pins(self):
+        original = self.manifest.copy()
+        for field, changed in {
+            "image_id": "0" * 64,
+            "image_archive_sha256": "0" * 64,
+            "image_archive_size": self.receipt["archive_size"] + 1,
+            "image_archive_manifest_digest": self.receipt["selected_registry_manifest_digest"],
+            "origin_kind": "retained-oci",
+        }.items():
+            with self.subTest(field=field):
+                self.manifest = {**original, field: changed}
+                path, digest = self._write_package()
+                with self.assertRaises(CalibrationEvidenceError):
+                    _manifest(path, digest)
+
+    def test_pull_manifest_refuses_retained_receipt(self):
+        self._use_pull_manifest()
+        path, digest = self._write_package()
+        record = _manifest(path, digest)
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Source image receipt shape"):
+            calibration._calibration_source(record)
+
+    def test_pull_manifest_refuses_retained_archive_fields(self):
+        self.manifest["schema"] = "google-peer-calibration-manifest-v1"
+        path, digest = self._write_package()
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Calibration manifest shape"):
+            _manifest(path, digest)
+
+    def test_retained_manifest_refuses_pull_receipt(self):
+        self._use_pull_receipt()
+        path, digest = self._write_package()
+        record = _manifest(path, digest)
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Retained source image receipt"):
+            calibration._calibration_source(record)
+
+    def test_retained_archive_bytes_must_match_manifest(self):
+        path, digest = self._write_package()
+        record = _manifest(path, digest)
+        archive = Path(record["image_archive_path"])
+        archive.touch(mode=0o600)
+        with archive.open("r+b") as stream:
+            stream.truncate(record["image_archive_size"] - 1)
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Unpinned guest archive"):
+            calibration._calibration_source(record)
+        with archive.open("r+b") as stream:
+            stream.truncate(record["image_archive_size"])
+        with self.assertRaisesRegex(CalibrationEvidenceError, "Calibration archive provenance"):
+            calibration._calibration_source(record)
+
+    def _run_with_fake_guest(self, inspect_changes=None, *, after_changes=None, output_name="result.json"):
+        path, digest = self._write_package()
+        output = self.root / output_name
+        inventory = {"containers": [], "pods": [], "volumes": []}
+        podman = Mock()
+        podman.inventory.return_value = inventory
+        image = {
+            "Id": "sha256:" + self.receipt["image_id"],
+            "Os": "linux",
+            "Architecture": "amd64",
+            "RootFS": {"Layers": self.receipt.get("ordered_diff_ids", self.receipt.get("diff_ids"))},
+        }
+        podman.run.side_effect = [
+            SimpleNamespace(stdout=b"true true"),
+            SimpleNamespace(stdout=b"test-version"),
+            SimpleNamespace(stdout=json.dumps([{**image, **(inspect_changes or {})}]).encode()),
+        ]
+        guest = Mock()
+        guest.GuestPodman.return_value = podman
+        guest.calibrate.return_value = {"production_verdict": "QUALIFIED"}
+        retained = self.receipt.get("origin_kind") == "retained-oci"
+        if retained:
+            def add_after_inspection(*_args, **_kwargs):
+                after = {**image, **(after_changes or {})}
+                podman.run.side_effect = [SimpleNamespace(stdout=json.dumps([after]).encode())]
+                return {"production_verdict": "QUALIFIED"}
+
+            guest.calibrate.side_effect = add_after_inspection
+        history = Mock()
+        history.attach_mock(podman.run, "run")
+        history.attach_mock(guest.calibrate, "calibrate")
+        with (
+            patch.object(calibration, "sys", SimpleNamespace(
+                dont_write_bytecode=True, flags=SimpleNamespace(isolated=1))),
+            patch.object(calibration, "_check_guest_isolation"),
+            patch.object(calibration, "_check_sources", return_value=(self.root, dict.fromkeys(
+                calibration._SOURCES, b""))),
+            patch.object(calibration, "_load_verified", side_effect=(None, guest)),
+            patch.object(calibration, "_hash_regular_file", side_effect=(
+                self.manifest["image_archive_sha256"], self.manifest["image_archive_sha256"],
+                self.manifest["source_receipt_sha256"])),
+        ):
+            result_digest = calibration.run(path, digest, str(output))
+        inspect_call = call.run("image", "inspect", self.receipt["image_id"])
+        calibration_call = call.calibrate(podman, image=self.receipt["image_id"],
+                                          source_dir=self.root,
+                                          source_hashes=self.manifest["source_sha256"])
+        expected_calls = [inspect_call, calibration_call]
+        if retained:
+            expected_calls.append(inspect_call)
+        if after_changes is None:
+            self.assertEqual(history.mock_calls[2:], expected_calls)
+        self.assertEqual(result_digest, hashlib.sha256(output.read_bytes()).hexdigest())
+        result = json.loads(output.read_bytes())
+        self.assertEqual(result["production_verdict"], "UNQUALIFIED")
+        return result
+
+    def test_retained_import_refuses_mismatched_config_or_layers(self):
+        for changed in (
+            {"Id": "sha256:" + "a" * 64},
+            {"RootFS": {"Layers": list(reversed(self.receipt["ordered_diff_ids"]))}},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(CalibrationEvidenceError, "Imported image differs"):
+                    self._run_with_fake_guest(changed)
+                self.assertFalse((self.root / "result.json").exists())
+
+    def test_retained_image_change_after_cases_refuses_result(self):
+        changes = {
+            "Id": "sha256:" + "a" * 64,
+            "Os": "other",
+            "Architecture": "arm64",
+            "RootFS": {"Layers": list(reversed(self.receipt["ordered_diff_ids"]))},
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                after = {field: value}
+                output_name = f"result-{field}.json"
+                with self.assertRaisesRegex(CalibrationEvidenceError, "Imported image differs"):
+                    self._run_with_fake_guest(after_changes=after, output_name=output_name)
+                self.assertFalse((self.root / output_name).exists())
+
+    def test_retained_result_reports_retained_origin_and_unqualified_verdict(self):
+        self.assertEqual(self._run_with_fake_guest()["origin_kind"], "retained-oci")
+
+    def test_pull_result_reports_pull_origin_and_unqualified_verdict(self):
+        self._use_pull_manifest()
+        self._use_pull_receipt()
+        self.assertEqual(self._run_with_fake_guest()["origin_kind"], "registry-pull")
 
 
 class PackagePinTests(unittest.TestCase):
