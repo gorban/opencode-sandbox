@@ -330,7 +330,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotIn('always()', scan)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()
         self.assertIn("&branch=main&status=success&head_sha={base}", lookup)
-        self.assertIn("item['conclusion'] != 'success'", lookup)
+        self.assertIn("item['conclusion'] == 'success'", lookup)
 
     def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
         for name, text in (('producer', self.producer_text), ('consumer', self.consumer_text)):

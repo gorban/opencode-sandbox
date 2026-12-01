@@ -550,6 +550,7 @@ class RetryDispatchTest(unittest.TestCase):
     def test_a_retry_names_only_a_successful_pull_request_producer_run_here(self):
         cases = (
             ({'producer_run': '41x'}, producer_run()),
+            ({'producer_run': '\N{ARABIC-INDIC DIGIT FOUR}\N{ARABIC-INDIC DIGIT ONE}'}, producer_run()),
             ({'producer_run': '0'}, producer_run()),
             ({}, producer_run()),
             ({'producer_run': '42'}, producer_run()),

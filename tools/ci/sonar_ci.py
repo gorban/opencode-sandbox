@@ -138,7 +138,7 @@ def workflow_run():
     event = json.loads(read_bytes(Path(os.environ['GITHUB_EVENT_PATH']), 4_000_000))
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
         producer = str((event.get('inputs') or {}).get('producer_run', ''))
-        if not re.fullmatch(r'[1-9][0-9]{0,19}', producer):
+        if not re.fullmatch(r'[1-9]\d{0,19}', producer, re.ASCII):
             fail('A retry must name a producer run')
         run = cloud.github(f'actions/runs/{producer}')
         if run.get('id') != int(producer) or run.get('event') != 'pull_request':
@@ -276,22 +276,31 @@ def current_policy():
     return policy
 
 
+def main_consumer_run(item, base):
+    """True for a successful run of this workflow on main, for `base`, in this repository."""
+    return (item['path'] == CONSUMER and item['event'] == 'workflow_run' and item['head_branch'] == 'main'
+            and item['head_sha'] == base and item['conclusion'] == 'success'
+            and item['repository']['full_name'] == checkout.REPOSITORY)
+
+
+def baseline_runs(base):
+    """Main consumer runs at `base` that still hold an unexpired baseline receipt."""
+    name = f'sonar-baseline-{base}'
+    runs = cloud.github(f'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
+                        f'&branch=main&status=success&head_sha={base}&per_page=20')['workflow_runs']
+    found = []
+    for item in (item for item in runs if main_consumer_run(item, base)):
+        artifacts = cloud.github(f'actions/runs/{item["id"]}/artifacts?name={name}')['artifacts']
+        if any(a['name'] == name and not a['expired'] for a in artifacts):
+            found.append(item['id'])
+    return found
+
+
 def find_baseline(base, wait=BASELINE_WAIT):
     """The newest successful main consumer run at `base` that kept a baseline receipt."""
-    name = f'sonar-baseline-{base}'
     deadline = time.monotonic() + wait
     while True:
-        runs = cloud.github(f'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
-                            f'&branch=main&status=success&head_sha={base}&per_page=20')['workflow_runs']
-        found = []
-        for item in runs:
-            if (item['path'] != CONSUMER or item['event'] != 'workflow_run' or item['head_branch'] != 'main'
-                    or item['head_sha'] != base or item['conclusion'] != 'success'
-                    or item['repository']['full_name'] != checkout.REPOSITORY):
-                continue
-            artifacts = cloud.github(f'actions/runs/{item["id"]}/artifacts?name={name}')['artifacts']
-            if any(a['name'] == name and not a['expired'] for a in artifacts):
-                found.append(item['id'])
+        found = baseline_runs(base)
         if found:
             return max(found)
         if time.monotonic() >= deadline:
