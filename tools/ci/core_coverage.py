@@ -2,6 +2,7 @@
 """Measure statement and branch coverage of the offline Python cores and the measured packages."""
 
 import ast
+import errno
 from fnmatch import fnmatchcase
 import json
 import os
@@ -86,8 +87,7 @@ def read_bounded(item, name, budget, directory):
     return source
 
 
-def _raise(error):
-    raise error
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class Inventory:
@@ -101,36 +101,72 @@ class Inventory:
         if self.entries > INVENTORY_ENTRY_LIMIT:
             raise ValueError('Measured packages exceed the inventory entry limit')
 
+    def listing(self, directory, path):
+        """Sorted subdirectories and Python files of one open directory.
+
+        Each entry is charged to the budget as it streams in, before it is kept, so one very wide
+        directory is refused at the limit rather than listed whole. Anything but a directory or a
+        regular file, links included, is refused.
+        """
+        folders, sources = [], []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                self.count(1)
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    folders.append(entry.name)
+                elif not stat.S_ISREG(mode):
+                    raise ValueError(f'Measured path {path}/{entry.name} is not a regular file')
+                elif entry.name.endswith('.py'):
+                    sources.append(entry.name)
+        return sorted(folders), sorted(sources)
+
     def read(self, item, name, directory):
         source = read_bounded(item, name, INVENTORY_BYTE_LIMIT - self.bytes, directory)
         self.bytes += len(source)
         return source
 
 
+def open_directory(item, parent, what):
+    """Open one directory entry relative to an open parent, never through a link."""
+    try:
+        return os.open(item, DIRECTORY_FLAGS, dir_fd=parent)
+    except OSError as error:
+        if isinstance(error, NotADirectoryError) or error.errno == errno.ELOOP:
+            raise ValueError(f'Measured {what} is not a directory') from error
+        raise
+
+
+def directory_sources(directory, path, inventory):
+    """Yield `(name, source)` for the Python files under one open directory, depth first."""
+    folders, sources = inventory.listing(directory, path)
+    for item in sources:
+        name = f'{path}/{item}'
+        yield name, inventory.read(item, name, directory)
+    for folder in folders:
+        child = open_directory(folder, directory, f'path {path}/{folder}')
+        try:
+            yield from directory_sources(child, f'{path}/{folder}', inventory)
+        finally:
+            os.close(child)
+
+
 def package_sources(root, package, inventory):
     """Yield `(name, source)` for every `.py` file under one measured package, in a stable order.
 
-    The walk holds each directory open and checks and reads its entries through that descriptor,
-    so a parent swapped for a link cannot redirect a read. It yields nothing for a package that
-    does not exist, and refuses a linked or non-directory package, any link or special file
-    inside it, and an inventory beyond the shared limits.
+    `root` is the open checkout directory. The package is opened relative to it as one component,
+    and every directory below through its open parent, so no path is resolved again after a check.
+    It yields nothing for a package that does not exist, and refuses a linked or non-directory
+    package, any link or special file inside it, and an inventory beyond the shared limits.
     """
-    top = root / package
-    if top.is_symlink() or (top.exists() and not top.is_dir()):
-        raise ValueError(f'Measured package {package} is not a directory')
-    if not top.exists():
+    try:
+        top = open_directory(package, root, f'package {package}')
+    except FileNotFoundError:
         return
-    for directory, folders, files, descriptor in os.fwalk(top, onerror=_raise, follow_symlinks=False):
-        folders.sort()
-        inventory.count(len(folders) + len(files))
-        for item in (*folders, *files):
-            mode = os.stat(item, dir_fd=descriptor, follow_symlinks=False).st_mode
-            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-                raise ValueError(f'Measured path {Path(directory, item).relative_to(root).as_posix()} '
-                                 'is not a regular file')
-        for item in sorted(name for name in files if name.endswith('.py')):
-            name = Path(directory, item).relative_to(root).as_posix()
-            yield name, inventory.read(item, name, descriptor)
+    try:
+        yield from directory_sources(top, package, inventory)
+    finally:
+        os.close(top)
 
 
 def measured_files(root):
@@ -142,9 +178,13 @@ def measured_files(root):
     """
     required, empty = set(CORES), set()
     inventory = Inventory()
-    for package in PACKAGES:
-        for name, source in package_sources(root, package, inventory):
-            (empty if statement_free(source, name) else required).add(name)
+    checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for package in PACKAGES:
+            for name, source in package_sources(checkout, package, inventory):
+                (empty if statement_free(source, name) else required).add(name)
+    finally:
+        os.close(checkout)
     return required, empty
 
 

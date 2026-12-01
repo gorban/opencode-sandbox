@@ -172,6 +172,63 @@ class CoverageTests(unittest.TestCase):
                 self.assertIsInstance(fd, int)
                 self.assertTrue(flags & os.O_NOFOLLOW)
 
+    def test_a_wide_directory_is_refused_while_it_streams(self):
+        # PR #229 re-review: the entry limit applies as entries arrive, not after the walk has
+        # listed and sorted a whole directory.
+        streamed = []
+        real_scandir = os.scandir
+
+        class Counted:
+            def __init__(self, target):
+                self.inner = real_scandir(target)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *error):
+                self.inner.close()
+
+            def __iter__(self):
+                for entry in self.inner:
+                    streamed.append(entry.name)
+                    yield entry
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 5), \
+                patch.object(os, 'scandir', side_effect=Counted):
+            root = Path(directory)
+            (root / 'pkg').mkdir()
+            for index in range(200):
+                (root / 'pkg' / f'm{index}.py').write_text('')
+            with self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.measured_files(root)
+        self.assertEqual(len(streamed), 6)
+
+    def test_the_package_is_opened_by_one_component_from_the_pinned_checkout(self):
+        # PR #229 re-review: no measured path is resolved through the checkout's own ancestors
+        # after the checkout directory is opened.
+        opened = []
+        real_open = os.open
+
+        def record(path, flags, *args, dir_fd=None, **kwargs):
+            opened.append((str(path), dir_fd, flags))
+            return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage.os, 'open', side_effect=record):
+            root = Path(directory)
+            self.package_tree(root)
+            core_coverage.measured_files(root)
+        self.assertEqual(opened[0][:2], (str(root), None))
+        for path, dir_fd, flags in opened[1:]:
+            with self.subTest(path=path):
+                self.assertNotIn('/', path)
+                self.assertIsInstance(dir_fd, int)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+        self.assertEqual([path for path, _fd, flags in opened if flags & os.O_DIRECTORY][1:], ['pkg', 'sub'])
+
     def test_byte_limit_applies_before_a_large_file_is_read_whole(self):
         # PR #229 re-review: read at most the remaining budget plus one byte, never the whole file.
         with tempfile.TemporaryDirectory() as directory, \
