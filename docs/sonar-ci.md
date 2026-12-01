@@ -30,9 +30,11 @@ Sonar rejects scanner runs while automatic analysis is on.
      Coverage.py wheel and include list) runs the PR's two core suites in a rootless container
      from a digest-pinned Python image. The container has no network, and the PR tree is
      mounted read-only. The result goes through `canonical_report`, and the job uploads only
-     that report and a receipt. A PR cannot change the harness or hand in its own numbers.
-     Only its tests, which run under the tracer, can still affect measurement. Changing them
-     shows in the PR's diff.
+     that report and a receipt. A PR cannot replace the harness or hand in a report of its
+     own. It still runs inside the measurement: the PR's tests **and the measured source
+     code** run in the same process as the tracer, and can affect the coverage data. Such a
+     change is in the PR's diff, so the percentage is a reviewed quality signal, **not an
+     attestation against hostile PR code**.
    - `scan` needs `validate` and is the only job with the `sonar-analysis` environment. Its
      steps run [`tools/ci/sonar_ci.py`](../tools/ci/sonar_ci.py) as four phases (see the
      list below). Only the last step has `SONAR_TOKEN`. The scanner is the digest-pinned

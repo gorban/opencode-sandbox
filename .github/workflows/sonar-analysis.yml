@@ -1,7 +1,10 @@
 name: oc-sandbox sonar analysis
 
 # Trusted consumer for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md section 6). GitHub loads
-# it from main only. It never runs PR code: the PR tree is data for the scanner's container.
+# it from main only. Only `validate`, which has no token, runs PR code: it runs the PR's two core
+# suites under main's coverage harness in a network-less container. PR tests and measured source
+# can still affect the in-process coverage data, so the percentage is a reviewed quality signal,
+# not an attestation against hostile PR code. For the scanner, the PR tree is only data.
 # Dormant until the owner sets the repository variable SONAR_CI_ANALYSIS to 'on', after creating
 # the sonar-analysis environment (main only) with SONAR_TOKEN and turning automatic analysis off.
 on:

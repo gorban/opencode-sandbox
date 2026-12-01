@@ -177,6 +177,35 @@ class SonarWorkflowTests(unittest.TestCase):
     def job(self, name):
         return workflow_blocks(self.consumer_jobs[name], 4)
 
+    @staticmethod
+    def prose(text):
+        """Text with comment marks, emphasis and line wrapping removed."""
+        return ' '.join(text.replace('*', '').replace('#', ' ').split())
+
+    def test_trust_claim_says_pr_code_can_still_affect_the_coverage_data(self):
+        # PR #209 re-review: the harness and the artifact boundary stop a PR from replacing the
+        # measurement, but its tests and measured source run beside the tracer.
+        runbook = (ci.ROOT / 'docs/sonar-ci.md').read_text()
+        prd = (ci.ROOT / 'docs/prds/prd_k1.md').read_text()
+        self.assertNotIn('never runs PR code', self.prose(self.consumer_text))
+        self.assertNotIn('Only its tests', self.prose(runbook))
+        for text in (self.consumer_text, runbook, prd):
+            self.assertIn('measured source', self.prose(text))
+            self.assertIn('not an attestation against hostile PR code', self.prose(text))
+
+    def test_prd_cutover_prerequisite_matches_the_runbook(self):
+        # PR #209 re-review: the PRD and the runbook must give the same switch-on condition.
+        prd = (ci.ROOT / 'docs/prds/prd_k1.md').read_text()
+        runbook = self.prose((ci.ROOT / 'docs/sonar-ci.md').read_text())
+        cutover = re.search(r'\*\*Dormant merge, attended cutover\.\*\*.*?(?=^- \[)', prd,
+                            re.M | re.S)
+        order = re.search(r'^5\. The merge-time current-base gate.*?(?=^6\. )', prd, re.M | re.S)
+        self.assertIn('Revised Gate 1 verdict, recorded', self.prose(prd))
+        for text in (runbook, self.prose(cutover.group(0)), self.prose(order.group(0))):
+            self.assertIn('revised Gate 1 verdict', text)
+            self.assertIn('deferral', text)
+            self.assertIn('older', text)
+
     def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
         self.assertEqual(stripped(self.producer['on']), [

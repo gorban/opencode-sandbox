@@ -131,10 +131,15 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   `--network=none`, all capabilities dropped and the PR tree mounted read-only. The head, not
   the merge commit, because GitHub counts the Sonar check only on the head SHA and the report's
   line numbers must match the analyzed tree. The artifact may hold only `meta.json`, so a report
-  in it is rejected. Residual: the PR's suites run under the tracer, so test code that
-  deliberately tampers with Coverage.py inside its own process is not prevented. It shows in
-  the PR's test diff, which review covers. Tests: a forged all-covered report in the artifact
-  fails, and a PR that rewrites its coverage script still gets main's harness.
+  in it is rejected. Residual: the PR's tests **and the measured source code** run in the same
+  process as the tracer, and the coverage data file is writable there. So PR code can still
+  affect the measured hits, through Coverage.py's in-process API or its data file. Such a change
+  is in the PR's test or source diff, which review covers. The trusted harness and the artifact
+  boundary stop a PR from replacing the harness or handing in its own report. They do not make
+  the percentage **an attestation against hostile PR code**: it is a reviewed quality signal.
+  The PR #209 re-review accepted this residual on those terms. Tests: a forged all-covered
+  report in the artifact fails, and a PR that rewrites its coverage script still gets main's
+  harness.
 - [x] **The consumer trusts nothing in the artifact.** `on: workflow_run` with `types: [completed]`,
   limited to the producer workflow. It proceeds only when the triggering run succeeded, its event
   is `pull_request` or `push`, its workflow path is the expected file, and its `head_sha` is a full
@@ -231,6 +236,12 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     The PR #209 review held that the deferral needs an explicit revised Gate 1 verdict. So the
     switch-on runbook ([CI coverage](../sonar-ci.md), step 5) does not proceed until either (b)
     is on or such a verdict is recorded here.
+    **Revised Gate 1 verdict, recorded:** the PR #209 re-review at `92e4c75` accepted the
+    owner's temporary deferral for this quality gate. Its stated consequence: after `main`
+    moves, a PR's earlier green check can still let it merge, and a failing `main` analysis
+    after the merge detects that failure but cannot prevent it. The acceptance does not make
+    checks current-base bound at merge time. (b) stays recommended once parallel-branch churn
+    is acceptable, and (c) still needs its own review.
     "Require branches to be up to date" is off, so a PR's green Sonar check stays green
     after `main` advances, and it can satisfy the ruleset before any new analysis posts. The checks
     above do not close that window. The options when it is revisited:
@@ -291,8 +302,11 @@ are implemented, with their tests, on `sonar-ci-coverage`.
 - [ ] **Dormant merge, attended cutover.** The consumer can only run from `main`, and Sonar rejects
   a scanner run while automatic analysis is on. So merge the consumer behind an owner-set
   repository variable (for example `SONAR_CI_ANALYSIS`), which keeps it a no-op until switched on.
-  Prerequisites: the consumer has passed external and human review, and the merge-time
-  current-base gate, (b) or a reviewed (c), is in place. If K1-A is chosen, this replaces the
+  Prerequisites: the consumer has passed external and human review, and one of these holds:
+  the merge-time current-base gate, (b) or a reviewed (c), is in place; or a revised Gate 1
+  verdict accepting the owner's deferral is recorded (section 1; recorded at `92e4c75`). Under
+  the deferral, a PR's older green check can satisfy the ruleset, and only the `main` analysis
+  after the merge detects a combined failure. If K1-A is chosen, this replaces the
   publisher prerequisite in [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). The publisher
   does not need to qualify before this cutover.
   Qualification can only happen during the switch, because Sonar rejects scanner runs while
@@ -392,6 +406,10 @@ Change this list together with the matching item in
    change to `tools/dashboard/` ([section 5](#5--restrictions-on-new-workflows)).
 4. External and human review, then merge.
 5. The merge-time current-base gate is in place: (b) is turned on, or (c) is reviewed and merged.
+   Or a revised Gate 1 verdict accepting the owner's deferral is recorded (recorded at
+   `92e4c75`, [section 1](#1--getting-coverage-into-sonar)). Under the deferral, a PR's older
+   green check can satisfy the ruleset, and only the `main` analysis after the merge detects a
+   combined failure.
 6. A bounded, attended switch, with qualification during it and rollback if it fails (section 1),
    including the exact-base freshness cases. The ruleset contexts are updated if needed. For K1-A,
    publisher qualification is not a prerequisite.
@@ -459,6 +477,15 @@ Revision 3 (`sonar-ci-coverage`) answers the PR #209 implementation review:
   from `main` in a network-less rootless container, and a report in the artifact is rejected.
 - Switching on needs "Require branches to be up to date", or a revised Gate 1 verdict that
   accepts the owner's deferral.
+
+Revision 4 answers the PR #209 re-review of `92e4c75` (security CLEAR, two P3s):
+
+- The trust claim is narrowed. PR tests and measured source can affect the in-process coverage
+  data, so the percentage is a reviewed quality signal, not an attestation against hostile PR
+  code. The workflow comment, the runbook and this PRD say the same.
+- The re-review's acceptance of the owner's deferral is recorded in section 1. The cutover
+  prerequisite in section 1 and step 5 of the order in section 4 now name that verdict as the
+  alternative to (b) or (c), as the runbook does.
 
 Revision 2 answers the first round of both reviews:
 
