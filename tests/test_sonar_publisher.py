@@ -289,6 +289,18 @@ class CloudTest(unittest.TestCase):
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
                 cloud.task_snapshot(REVISION, TASK, SINCE)
 
+    def test_main_task_without_branch_field_is_read_in_main_context(self):
+        main = checkout.Revision(BASE, BASE)
+        current = ce_task()
+        del current['branch'], current['pullRequest']
+        response = {'queue': [], 'current': current}
+        with patch.object(cloud, 'sonar', return_value=response) as sonar:
+            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+            sonar.assert_called_once_with('ce/component', component=cloud.PROJECT, branch='main')
+            for key, value in [('branch', 'topic'), ('branch', None), ('pullRequest', '36')]:
+                with self.subTest(key=key, value=value), patch.dict(current, {key: value}), self.assertRaises(PublishError):
+                    cloud.task_snapshot(main, TASK, SINCE)
+
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
         with patch.object(cloud, 'sonar', side_effect=absent):

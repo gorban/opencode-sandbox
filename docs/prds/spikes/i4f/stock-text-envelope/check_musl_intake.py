@@ -159,7 +159,7 @@ class IntakeChecks(unittest.TestCase):
         large = 8 << 30
         planned = intake.budget(layers, 17, 21, large, large)
         required = planned["required_bytes"]
-        self.assertEqual(planned["expanded_layers_bytes"], 22)
+        self.assertEqual(22, planned["expanded_layers_bytes"])
         self.assertEqual(planned["temporary_import_bytes"], intake.IMAGE_SIZE + 22)
         self.assertEqual(intake.budget(layers, 17, 21, required, required)["required_bytes"], required)
         for free, quota in ((required - 1, large), (large, required - 1)):

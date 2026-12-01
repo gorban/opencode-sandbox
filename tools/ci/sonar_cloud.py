@@ -97,9 +97,10 @@ def task_snapshot(revision, task, since):
         raise PublishError('A different Sonar task is current')
     if current['status'] != 'SUCCESS' or current['componentKey'] != PROJECT:
         raise PublishError('The exact Sonar task did not complete successfully')
-    branch, pr = current.get('branch'), current.get('pullRequest')
+    pr = current.get('pullRequest')
     if revision.number is None:
-        valid = branch == 'main' and pr is None
+        # The main-scoped response can omit the branch field. The published revision is verified separately.
+        valid = current.get('branch', 'main') == 'main' and pr is None
     else:
         valid = str(pr) == str(revision.number)
     if not valid or not ANALYSIS_ID.fullmatch(current.get('analysisId', '')):

@@ -299,8 +299,8 @@ class ControlTests(unittest.TestCase):
     def test_native_pins_match_independent_musl_intake(self):
         from musl_intake import ABSENT as INTAKE_ABSENT, ALIASES, CONFIG as INTAKE_CONFIG, ELFS, MANIFEST as INTAKE_MANIFEST
 
-        self.assertEqual(IMAGE, INTAKE_CONFIG.removeprefix("sha256:"))
-        self.assertEqual(MANIFEST, INTAKE_MANIFEST.removeprefix("sha256:"))
+        self.assertEqual(INTAKE_CONFIG.removeprefix("sha256:"), IMAGE)
+        self.assertEqual(INTAKE_MANIFEST.removeprefix("sha256:"), MANIFEST)
         self.assertEqual(set(ABSENT), {f"/{path}" for path in INTAKE_ABSENT} | {"/etc/opencode"})
         self.assertEqual(tuple(digest for _, digest in NATIVE_FILES),
                          tuple(ELFS[path][0] for path in ("usr/local/bin/opencode", "usr/lib/libstdc++.so.6.0.34",
