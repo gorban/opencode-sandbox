@@ -55,7 +55,8 @@ struct ri_credential_operations {
 
 struct ri_child_pin {
     int pidfd;
-    pid_t pid, parent_pid;
+    pid_t pid;
+    pid_t parent_pid;
     uint64_t start_ticks;
     uid_t uid;
     gid_t gid;
@@ -63,12 +64,17 @@ struct ri_child_pin {
 };
 
 struct ri_child_state {
-    pid_t pid, parent_pid;
+    pid_t pid;
+    pid_t parent_pid;
     uint64_t start_ticks;
     uid_t uid[4]; /* real, effective, saved, filesystem */
     gid_t gid[4];
     unsigned group_count;
-    uint64_t permitted, effective, inheritable, bounding, ambient;
+    uint64_t permitted;
+    uint64_t effective;
+    uint64_t inheritable;
+    uint64_t bounding;
+    uint64_t ambient;
     unsigned seccomp;
     bool no_new_privs;
     bool enforcing_domain_matches;

@@ -12,7 +12,8 @@ _Static_assert(sizeof(uid_t) == sizeof(uint32_t) && (uid_t)-1 > 0
                "unsupported native UID/GID bounds");
 
 struct ri_proc_field {
-    struct ri_proc_bytes key, value;
+    struct ri_proc_bytes key;
+    struct ri_proc_bytes value;
 };
 
 static bool equal(struct ri_proc_bytes left, struct ri_proc_bytes right)
@@ -192,7 +193,8 @@ static bool stat_field(struct ri_proc_bytes token, unsigned position, const stru
             return false;
     }
 
-    const uint64_t maximum = allows_sign ? (uint64_t)INT64_MAX + negative : UINT64_MAX;
+    const uint64_t sign_offset = negative ? 1U : 0U;
+    const uint64_t maximum = allows_sign ? (uint64_t)INT64_MAX + sign_offset : UINT64_MAX;
     uint64_t parsed;
     if (!decimal(token, maximum, &parsed) || (negative && parsed == 0))
         return false;
@@ -298,8 +300,10 @@ static bool read_status(struct ri_proc_bytes status, const struct ri_child_pin *
         || !groups.data || word(&groups).length != 0)
         return false;
 
-    uint32_t uids[4], gids[4];
-    uint64_t seccomp, nnp;
+    uint32_t uids[4];
+    uint32_t gids[4];
+    uint64_t seccomp;
+    uint64_t nnp;
     if (!four_ids(field(fields, count, "Uid"), uids)
         || !four_ids(field(fields, count, "Gid"), gids)
         || !mask(field(fields, count, "CapInh"), &observed->inheritable)

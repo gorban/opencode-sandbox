@@ -2,8 +2,10 @@
 
 This source-only slice implements reviewed design R2, SHA-256
 `61c00deb991b0798d7dbd0ed8a7a699cd9bf9b56c47b153e5baf37b7d4e0ce05`.
-It reuses the byte-identical bootstrap header from native parent R2 manifest
-`26d23d42e6c5a2c64af4d6dde658cc01b59eda2fa92e5f13e1630c73589b442f`.
+It preserves the exact ABI, types, and field order of the bootstrap header
+from native parent R2 manifest
+`26d23d42e6c5a2c64af4d6dde658cc01b59eda2fa92e5f13e1630c73589b442f`, with
+one declaration per identifier for C static analysis.
 The typed APIs consume only supplied byte spans. Their input size limits are
 part of the header. Record size caps also bound every key and value span.
 The routines use fixed storage, ASCII rules and checked unsigned arithmetic.

@@ -90,7 +90,8 @@ static void exact_stat_grammar(void)
 {
     char input[RI_STAT_BYTES + 1];
     const struct {
-        const char *from, *to;
+        const char *from;
+        const char *to;
     } invalid[] = {
         { "321 (", "322 (" }, { "321 (", "-321 (" }, { "321 (", "0321 (" },
         { "321 (", "2147483648 (" },
@@ -152,7 +153,10 @@ static void stopped_projection(void)
 static void reject_stopped_mismatch(void)
 {
     char input[RI_STATUS_BYTES + 1];
-    const struct { const char *from, *to; } invalid[] = {
+    const struct {
+        const char *from;
+        const char *to;
+    } invalid[] = {
         { "State:\tT (stopped)", "State:\tt (tracing stop)" },
         { "State:\tT (stopped)", "State:\tZ (zombie)" },
         { "State:\tT (stopped)", "State: T (stopped)" },
