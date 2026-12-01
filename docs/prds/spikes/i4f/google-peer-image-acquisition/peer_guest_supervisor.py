@@ -13,6 +13,8 @@ from dataclasses import dataclass
 import os
 import secrets
 import signal
+import socket
+import stat
 import sys
 import time
 
@@ -22,15 +24,18 @@ from peer_acquisition_commands import (
 from peer_acquisition_job import _ROLE_LIMITS
 from peer_acquisition_plan import AcquisitionPlan, load_plan
 from peer_acquisition_quiescence import require_empty_cgroup
-from peer_acquisition_transaction import ProxySettlement
+from peer_acquisition_transaction import ProxySettlement, _preserve_active_control
+from peer_deny_entry import DENY_RESULT
 from peer_guest_role_io import RoleIO
 from peer_guest_spawn import ChildStdio, RoleCustody, RoleLaunch, spawn_held_role
+from peer_origin_server import LOOPBACK_ADDRESS, ServeOutcome
 from peer_proxy_records import ProxyRecordExpectation
 
 
-_SLOTS = frozenset({"deny", "pull-proxy", "pull", "inspect", "save"})
+_SLOTS = frozenset({"deny", "deny-job", "pull-proxy", "pull", "inspect", "save"})
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 _POLL_SECONDS = 0.05
+_DIRECT_POSITIVE_SECONDS = 1
 _STDIO_PARENT_INDEXES = frozenset({1, 2, 4})
 _NEXT = {"pull": "settle", "inspect": "save", "save": "export"}
 
@@ -109,6 +114,110 @@ def _private_stdio(custody, deadline, stop_requested):
         yield role_io, ChildStdio(child_in, child_out, child_err)
 
 
+def _direct_remaining(deadline):
+    if not _valid_deadline(deadline) or (left := deadline - time.monotonic()) <= 0:
+        raise SupervisorError("Guest direct control deadline expired")
+    return left
+
+
+def _is_loopback_endpoint(endpoint):
+    return (type(endpoint) is tuple and len(endpoint) == 2 and endpoint[0] == LOOPBACK_ADDRESS
+            and type(endpoint[1]) is int and 1 <= endpoint[1] <= 65535)
+
+
+def _direct_listener_identity(listener, endpoint):
+    fd = listener.fileno()
+    info = os.fstat(fd)
+    if (listener.family != socket.AF_INET or listener.type != socket.SOCK_STREAM
+            or not stat.S_ISSOCK(info.st_mode) or info.st_ino <= 0
+            or listener.getsockname() != endpoint
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1):
+        raise SupervisorError("Owned direct control listener changed")
+    return fd, info.st_dev, info.st_ino
+
+
+@dataclass(frozen=True, slots=True)
+class DirectControlWitness:
+    """Retained listener pinned by the same-namespace root positive control."""
+
+    listener: socket.socket
+    endpoint: tuple[str, int]
+    identity: tuple[int, int, int]
+
+    @property
+    def port(self) -> int:
+        return self.endpoint[1]
+
+    def require_clear(self, deadline):
+        """Bracket a nonblocking queue observation with exact listener evidence."""
+        _direct_remaining(deadline)
+        if (not _is_loopback_endpoint(self.endpoint) or self.listener.getblocking() is not False
+                or _direct_listener_identity(self.listener, self.endpoint) != self.identity):
+            raise SupervisorError("Owned direct control witness changed")
+        with _defer_stop_signals():
+            _direct_remaining(deadline)
+            try:
+                accepted, _peer = self.listener.accept()
+            except BlockingIOError:
+                pass
+            else:
+                accepted.close()
+                raise SupervisorError("Unexpected connection reached the direct control listener")
+        if _direct_listener_identity(self.listener, self.endpoint) != self.identity:
+            raise SupervisorError("Owned direct control witness changed")
+        _direct_remaining(deadline)
+
+
+def _close_direct_socket(endpoint):
+    with _defer_stop_signals():
+        endpoint.close()
+
+
+def _direct_socket(closes):
+    with _defer_stop_signals():
+        endpoint = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closes.enter_context(_close_even_on_stop(lambda: _close_direct_socket(endpoint)))
+    return endpoint
+
+
+@contextmanager
+def open_direct_control(expectation: ProxyRecordExpectation, deadline: float):
+    """Hold one positively measured listener in the independently verified guest netns."""
+    if (type(expectation) is not ProxyRecordExpectation or expectation.purpose != "deny"
+            or os.getresuid() != (0, 0, 0)):
+        raise SupervisorError("Expected a root-side direct control for the deny generation")
+    _direct_remaining(deadline)
+    positive_deadline = min(deadline, time.monotonic() + _DIRECT_POSITIVE_SECONDS)
+    with ExitStack() as listener_closes:
+        listener = _direct_socket(listener_closes)
+        listener.bind((LOOPBACK_ADDRESS, 0))
+        endpoint = listener.getsockname()
+        if not _is_loopback_endpoint(endpoint) or endpoint[1] < 1024 or endpoint[1] == expectation.port:
+            raise SupervisorError("Direct control listener did not use a separate loopback port")
+        listener.listen(1)
+        identity = _direct_listener_identity(listener, endpoint)
+        with ExitStack() as positive_closes:
+            client = _direct_socket(positive_closes)
+            client.settimeout(_direct_remaining(positive_deadline))
+            client.connect(endpoint)
+            local = client.getsockname()
+            listener.settimeout(_direct_remaining(positive_deadline))
+            with _defer_stop_signals():
+                accepted, peer = listener.accept()
+                positive_closes.enter_context(_close_even_on_stop(lambda: _close_direct_socket(accepted)))
+            if (accepted.family != socket.AF_INET or accepted.type != socket.SOCK_STREAM
+                    or not _is_loopback_endpoint(local) or local == endpoint or peer != local
+                    or client.getpeername() != endpoint or accepted.getpeername() != local
+                    or accepted.getsockname() != endpoint):
+                raise SupervisorError("Guest direct positive control endpoints did not match")
+        listener.setblocking(False)
+        _direct_remaining(positive_deadline)
+        if _direct_listener_identity(listener, endpoint) != identity:
+            raise SupervisorError("Owned direct control listener changed after the positive control")
+        _direct_remaining(positive_deadline)
+        yield DirectControlWitness(listener, endpoint, identity)
+
+
 @dataclass(slots=True)
 class _RunningRole:
     io: RoleIO
@@ -145,16 +254,16 @@ class GuestRoleSupervisor:
 
     The pinned preboot listener verifier independently proves listener
     custody for each ready proxy immediately before its dependent operation.
-    The readiness frame identifies the process for that proof. `run_deny_controls`
-    owns its separately supervised negative probe. The export callback owns
-    bounded archive verification.
+    The readiness frame identifies the process for that proof. The direct
+    control context owns its separate positive listener in the verified guest
+    network namespace. The export callback owns bounded archive verification.
     """
 
     def __init__(
         self, *, plan_bytes: bytes, plan_sha256: str, package_root: str, paths: GuestPaths,
         acquisition_gid: int, proxy_gid: int, groups: Mapping[str, RoleCgroup],
         deadline: float, cleanup_deadline: float, stop_requested, retire_role,
-        verify_listener, run_deny_controls, verify_export,
+        verify_listener, verify_export, direct_control=open_direct_control,
     ):
         self._plan = load_plan(plan_bytes, plan_sha256)
         _check_path(package_root)
@@ -168,7 +277,7 @@ class GuestRoleSupervisor:
                 or len({group.fd for group in pins.values()}) != len(_SLOTS)
                 or len({(group.dev, group.ino) for group in pins.values()}) != len(_SLOTS)):
             raise SupervisorError("Each guest role requires a distinct pinned cgroup")
-        authorities = (stop_requested, retire_role, verify_listener, run_deny_controls, verify_export)
+        authorities = (stop_requested, retire_role, verify_listener, direct_control, verify_export)
         if not all(callable(item) for item in authorities):
             raise SupervisorError("Missing reviewed guest role authority")
         self._pkg = package_root
@@ -182,7 +291,7 @@ class GuestRoleSupervisor:
         self._stop_requested = stop_requested
         self._retire_role = retire_role
         self._verify_listener = verify_listener
-        self._run_deny_controls = run_deny_controls
+        self._direct_control = direct_control
         self._verify_export = verify_export
         self._phase = "deny"
         self._active_proxy = None
@@ -266,10 +375,30 @@ class GuestRoleSupervisor:
         with self._launch("deny", launch, deadline) as role:
             role.io.read_proxy_ready(expected)
             self._confirm_ready_listener(expected, role, deadline)
-            if self._run_deny_controls(expected, deadline) is not None:
+            denied = False
+            with _preserve_active_control(self._direct_control(expected, deadline)) as witness:
+                self._check(deadline)
+                if (type(witness) is not DirectControlWitness or not _is_loopback_endpoint(witness.endpoint)
+                        or witness.port < 1024 or witness.port == expected.port):
+                    raise SupervisorError("Expected a separate retained direct control witness")
+                witness.require_clear(deadline)
+                self._confirm_ready_listener(expected, role, deadline)
+                deny_job = RoleLaunch("deny", self._pkg, self._acquisition_gid, self._plan_bytes,
+                                      (self._plan.sha256, str(witness.port)))
+                with self._launch("deny-job", deny_job, deadline) as client:
+                    token = client.io.read_command_stdout(stdout_limit=len(DENY_RESULT))
+                    if type(token) is not bytes or token != DENY_RESULT:
+                        raise SupervisorError("Guest deny job did not return the fixed result")
+                    self._confirm_exit(client, deadline)
+                witness.require_clear(deadline)
+                self._check(deadline)
+                denied = True
+            if not denied:
                 raise SupervisorError("Guest deny controls did not establish completion")
             self._check(deadline)
             outcome = role.io.read_proxy_outcome()
+            if type(outcome) is not ServeOutcome or outcome != ServeOutcome(1, policy_denied=1):
+                raise SupervisorError("Guest deny proxy did not report its one denied worker")
             self._confirm_exit(role, deadline)
         self._phase = "proxy"
         return ProxySettlement(expected.generation, outcome)
