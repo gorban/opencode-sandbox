@@ -15,12 +15,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from peer_identity_calibrate import (
-    _BASE_DIGEST, _hash_regular_file, _manifest, _source_receipt, _verify_imported_image,
+    EvidenceError as CalibrationEvidenceError, _BASE_DIGEST, _hash_regular_file,
+    _manifest, _source_receipt, _verify_imported_image,
 )
 from peer_identity_helper import one_exchange
 from peer_identity_guest import (
     GuestPodman, PositiveControl, _bounded_run, _verify_created_relay,
-    _verify_pod_network, _verify_process_placement, calibrate, distinct_task_selfcheck,
+    _verify_infra_network, _verify_pod_network, _verify_process_placement,
+    calibrate, distinct_task_selfcheck,
 )
 from peer_identity_control import (
     EvidenceError, PID_FS_MAGIC, PidfsEvidenceError, ProcessPin,
@@ -163,6 +165,36 @@ class HelperFrameTests(unittest.TestCase):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_isolated_entrypoint_starts_without_unverified_sibling_imports(self):
+        script = Path(__file__).with_name("peer_identity_calibrate.py")
+        result = subprocess.run(("/usr/bin/python3", "-I", "-B", str(script), "--help"),
+                                capture_output=True, check=False, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"--manifest", result.stdout)
+
+    def test_verified_modules_load_under_isolated_python(self):
+        names = ("peer_identity_control.py", "peer_identity_helper.py",
+                 "peer_identity_guest.py", "peer_identity_calibrate.py")
+        with tempfile.TemporaryDirectory(prefix="oc-peer-modules-") as root:
+            source = Path(__file__).parent
+            staging = Path(root)
+            for name in names:
+                (staging / name).write_bytes((source / name).read_bytes())
+            program = (
+                "import hashlib, pathlib, runpy, sys\n"
+                "p=pathlib.Path(sys.argv[1]); n=runpy.run_path(str(p/'peer_identity_calibrate.py'))\n"
+                "h={x:hashlib.sha256((p/x).read_bytes()).hexdigest() for x in "
+                "('peer_identity_control.py','peer_identity_helper.py',"
+                "'peer_identity_guest.py','peer_identity_calibrate.py')}\n"
+                "source,bodies=n['_check_sources'](h)\n"
+                "n['_load_verified']('peer_identity_control',bodies['peer_identity_control.py'])\n"
+                "guest=n['_load_verified']('peer_identity_guest',bodies['peer_identity_guest.py'])\n"
+                "assert guest.GuestPodman.__name__ == 'GuestPodman'\n"
+            )
+            result = subprocess.run(("/usr/bin/python3", "-I", "-B", "-c", program, root),
+                                    capture_output=True, check=False, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_bad_helper_hash_cleans_initial_owned_scratch(self):
         with tempfile.TemporaryDirectory(prefix="oc-peer-init-", dir="/var/tmp") as root:
             source = Path(root) / "input"
@@ -233,6 +265,35 @@ class CalibrationTests(unittest.TestCase):
         child.kill.assert_called_once_with()
         child.wait.assert_called_once()
 
+    def test_selfcheck_cleanup_does_not_consume_unrelated_caller_exception(self):
+        children = [SimpleNamespace(pid=index, wait=Mock()) for index in (101, 102)]
+        with patch("peer_identity_guest.subprocess.Popen", side_effect=children), \
+                patch("peer_identity_guest.os.pidfd_open", side_effect=(11, 12)), \
+                patch("peer_identity_guest.require_distinct_live_tasks",
+                      return_value=((1, 11), (1, 12))), \
+                patch("peer_identity_guest.pidfd_live", return_value=False), \
+                patch("peer_identity_guest.os.close", side_effect=OSError(5, "synthetic")) as close:
+            try:
+                raise RuntimeError("unrelated caller failure")
+            except RuntimeError as outer:
+                with self.assertRaisesRegex(EvidenceError, "pidfd-close"):
+                    distinct_task_selfcheck()
+                self.assertFalse(getattr(outer, "__notes__", []))
+        self.assertEqual(close.call_count, 2)
+
+    def test_selfcheck_interrupt_still_closes_every_pidfd(self):
+        children = [SimpleNamespace(pid=101, wait=Mock(side_effect=KeyboardInterrupt())),
+                    SimpleNamespace(pid=102, wait=Mock())]
+        with patch("peer_identity_guest.subprocess.Popen", side_effect=children), \
+                patch("peer_identity_guest.os.pidfd_open", side_effect=(11, 12)), \
+                patch("peer_identity_guest.require_distinct_live_tasks",
+                      return_value=((1, 11), (1, 12))), \
+                patch("peer_identity_guest.pidfd_live", return_value=False), \
+                patch("peer_identity_guest.os.close") as close, \
+                self.assertRaises(KeyboardInterrupt):
+            distinct_task_selfcheck()
+        self.assertEqual(close.call_count, 2)
+
     def test_process_cgroup_label_and_namespace_are_bound_to_container(self):
         container_id = "a" * 64
         label = "system_u:system_r:container_t:s0:c1,c2"
@@ -247,19 +308,31 @@ class CalibrationTests(unittest.TestCase):
             "namespaces": {name: (2, number) for number, name in enumerate(
                 ("pid", "ipc", "mnt", "net", "cgroup"), 10)},
         })
+        infra = SimpleNamespace(identity={"namespaces": {
+            "net": expected.identity["namespaces"]["net"],
+        }})
         with tempfile.TemporaryDirectory(prefix="oc-peer-cgroup-") as root:
             location = Path(root) / "user.slice" / f"libpod-{container_id}.scope"
             location.mkdir(parents=True)
             (location / "cgroup.procs").write_text("123\n")
-            _verify_process_placement(expected, broker, container_id, label, Path(root))
+            (location / "cgroup.stat").write_text("nr_descendants 0\nnr_dying_descendants 0\n")
+            _verify_process_placement(expected, broker, infra, container_id, label, Path(root))
             for wrong in ("124\n", "123\n124\n"):
                 (location / "cgroup.procs").write_text(wrong)
                 with self.subTest(wrong=wrong), self.assertRaises(EvidenceError):
-                    _verify_process_placement(expected, broker, container_id, label, Path(root))
+                    _verify_process_placement(expected, broker, infra, container_id, label, Path(root))
             (location / "cgroup.procs").write_text("123\n")
+            (location / "cgroup.stat").write_text("nr_descendants 1\n")
+            with self.assertRaises(EvidenceError):
+                _verify_process_placement(expected, broker, infra, container_id, label, Path(root))
+            (location / "cgroup.stat").write_text("nr_descendants 0\n")
             broker.identity["namespaces"]["pid"] = expected.identity["namespaces"]["pid"]
             with self.assertRaises(EvidenceError):
-                _verify_process_placement(expected, broker, container_id, label, Path(root))
+                _verify_process_placement(expected, broker, infra, container_id, label, Path(root))
+            broker.identity["namespaces"]["pid"] = (2, 10)
+            infra.identity["namespaces"]["net"] = (3, 99)
+            with self.assertRaises(EvidenceError):
+                _verify_process_placement(expected, broker, infra, container_id, label, Path(root))
 
     def test_each_generation_stages_only_verified_helper_modules(self):
         with tempfile.TemporaryDirectory(prefix="oc-peer-source-") as root:
@@ -365,7 +438,7 @@ class PackagePinTests(unittest.TestCase):
             path.chmod(0o600)
             parsed = _source_receipt(str(path), hashlib.sha256(raw).hexdigest())
             self.assertEqual(parsed, receipt)
-            with self.assertRaises(EvidenceError):
+            with self.assertRaises(CalibrationEvidenceError):
                 _source_receipt(str(path), "0" * 64)
         class Podman:
             def __init__(self, layers):
@@ -377,7 +450,7 @@ class PackagePinTests(unittest.TestCase):
                     "RootFS": {"Layers": self.layers},
                 }]).encode())
         _verify_imported_image(Podman(receipt["diff_ids"]), receipt)
-        with self.assertRaises(EvidenceError):
+        with self.assertRaises(CalibrationEvidenceError):
             _verify_imported_image(Podman(["sha256:" + "c" * 64]), receipt)
 
     def test_pod_network_and_membership_are_pinned(self):
@@ -391,7 +464,7 @@ class PackagePinTests(unittest.TestCase):
             "NumContainers": 2, "InfraContainerID": infra_id,
             "Containers": [{"Id": infra_id}, {"Id": relay_id}],
         }
-        _verify_pod_network(detail, pod_id, relay_id)
+        self.assertEqual(_verify_pod_network(detail, pod_id, relay_id), infra_id)
         for changed in (
             {"CreateCommand": ["podman", "pod", "create", "--network=host"]},
             {"InfraConfig": {**detail["InfraConfig"], "HostNetwork": True}},
@@ -399,6 +472,24 @@ class PackagePinTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed), self.assertRaises(EvidenceError):
                 _verify_pod_network({**detail, **changed}, pod_id, relay_id)
+
+    def test_infra_container_must_have_no_network_or_published_port(self):
+        pod_id, infra_id = "a" * 64, "b" * 64
+        detail = {
+            "Id": infra_id, "Pod": pod_id, "IsInfra": True,
+            "State": {"Running": True, "Pid": 123},
+            "HostConfig": {"NetworkMode": "none", "Privileged": False,
+                           "PortBindings": {}},
+            "NetworkSettings": {"Ports": {}, "Networks": {}},
+        }
+        self.assertEqual(_verify_infra_network(detail, pod_id, infra_id), 123)
+        for changed in (
+            {"HostConfig": {**detail["HostConfig"], "NetworkMode": "pasta"}},
+            {"HostConfig": {**detail["HostConfig"], "PortBindings": {"80/tcp": [{}]}}},
+            {"NetworkSettings": {**detail["NetworkSettings"], "Ports": {"80/tcp": [{}]}}},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(EvidenceError):
+                _verify_infra_network({**detail, **changed}, pod_id, infra_id)
 
     def test_symlink_archive_is_refused_before_any_podman_call(self):
         with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
@@ -431,7 +522,7 @@ class PackagePinTests(unittest.TestCase):
             manifest.write_bytes(b'{"schema":"one","schema":"two"}')
             manifest.chmod(0o600)
             digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-            with self.assertRaises(EvidenceError):
+            with self.assertRaises(CalibrationEvidenceError):
                 _manifest(str(manifest), digest)
 
     def test_podman_invocation_uses_private_environment_and_no_shell(self):
@@ -474,7 +565,7 @@ class PackagePinTests(unittest.TestCase):
             "HostConfig": {
                 "Privileged": False, "ReadonlyRootfs": True,
                 "PidMode": "private", "IpcMode": "private", "CgroupMode": "private",
-                "NetworkMode": "container:infra", "Memory": 128 * 1024**2,
+                "NetworkMode": "container:" + "d" * 64, "Memory": 128 * 1024**2,
                 "MemorySwap": 128 * 1024**2, "PidsLimit": 64,
                 "CapDrop": ["ALL"], "CapAdd": [],
                 "SecurityOpt": ["no-new-privileges", "label=level:s0:c1,c2"],
@@ -497,10 +588,16 @@ class PackagePinTests(unittest.TestCase):
         }
         arguments = {
             "pod_id": "a" * 64, "image": "b" * 64,
+            "infra_id": "d" * 64,
             "provider": "/fixture/provider", "source": "/fixture/source",
             "mcs_level": label,
         }
         self.assertEqual(_verify_created_relay(detail, **arguments)[1], detail["MountLabel"])
+        real_shape = {
+            **detail, "EffectiveCaps": None,
+            "HostConfig": {**detail["HostConfig"], "SecurityOpt": ["no-new-privileges"]},
+        }
+        self.assertEqual(_verify_created_relay(real_shape, **arguments)[1], detail["MountLabel"])
         extra = {**detail, "Mounts": [*detail["Mounts"], {"Destination": "/home"}]}
         with self.assertRaises(EvidenceError):
             _verify_created_relay(extra, **arguments)
@@ -511,6 +608,8 @@ class PackagePinTests(unittest.TestCase):
             {"ProcessLabel": "unconfined_u:unconfined_r:spc_t:s0:c1,c2"},
             {"MountLabel": "system_u:object_r:tmp_t:s0:c1,c2"},
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "host"}},
+            {"HostConfig": {**detail["HostConfig"], "NetworkMode": "ns:/run/netns/other"}},
+            {"HostConfig": {**detail["HostConfig"], "NetworkMode": "container:" + "e" * 64}},
             {"HostConfig": {**detail["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
             {"HostConfig": {**detail["HostConfig"], "SecurityOpt": []}},
             {"HostConfig": {**detail["HostConfig"], "Memory": 0}},

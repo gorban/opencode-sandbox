@@ -17,7 +17,6 @@ import socket
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -73,6 +72,25 @@ def _mcs(label):
     return frozenset((first, second))
 
 
+def _open_private_source(path):
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise EvidenceError("Missing private helper source")
+        result, fd = fd, None
+        return result
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _observed_socket(listener, pathname, provider_fd):
     fd_stat = os.fstat(listener.fileno())
     name_stat = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
@@ -81,7 +99,7 @@ def _observed_socket(listener, pathname, provider_fd):
     raw_cookie = listener.getsockopt(socket.SOL_SOCKET, _SO_COOKIE, 8)
     if len(raw_cookie) != 8:
         raise EvidenceError("Listener socket cookie is missing")
-    label = os.getxattr(pathname, "security.selinux").rstrip(b"\0").decode("ascii")
+    label = os.getxattr(pathname, "security.selinux", follow_symlinks=False).rstrip(b"\0").decode("ascii")
     after = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
     if (name_stat.st_dev, name_stat.st_ino) != (after.st_dev, after.st_ino):
         raise EvidenceError("Socket pathname changed during SELinux observation")
@@ -93,27 +111,50 @@ def _observed_socket(listener, pathname, provider_fd):
     }
 
 
-def _verify_process_placement(expected, broker, container_id, process_label,
+def _verify_process_placement(expected, broker, infra, container_id, process_label,
                               cgroup_root=Path("/sys/fs/cgroup")):
     if expected.identity["selinux_label"] != process_label:
         raise EvidenceError("Relay process security label differs from container")
     for name in ("pid", "ipc", "mnt", "net", "cgroup"):
         if expected.identity["namespaces"][name] == broker.identity["namespaces"][name]:
             raise EvidenceError("Relay retained a host process namespace")
+    if expected.identity["namespaces"]["net"] != infra.identity["namespaces"]["net"]:
+        raise EvidenceError("Relay network namespace differs from pinned pod infra")
     raw = bytes.fromhex(expected.identity["cgroup_hex"])
     prefix, separator, path = raw.rstrip(b"\n").partition(b"0::/")
     if (prefix or not separator or not path or b"\n" in path
             or container_id.encode("ascii") not in path
             or any(unit in (b"", b".", b"..") for unit in path.split(b"/"))):
         raise EvidenceError("Relay cgroup is not the pinned container")
-    member_file = cgroup_root.joinpath(*[unit.decode("ascii") for unit in path.split(b"/")]) / "cgroup.procs"
-    fd = os.open(member_file, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    root_fd = os.open(cgroup_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    directory_fd = root_fd
     try:
-        body = os.read(fd, 4097)
+        for unit in path.split(b"/"):
+            next_fd = os.open(unit.decode("ascii"),
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=directory_fd)
+            if directory_fd != root_fd:
+                os.close(directory_fd)
+            directory_fd = next_fd
+        def read_member(name):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=directory_fd)
+            try:
+                return os.read(fd, 4097)
+            finally:
+                os.close(fd)
+        members = read_member("cgroup.procs")
+        stats = read_member("cgroup.stat")
     finally:
-        os.close(fd)
-    if body != f"{expected.pid}\n".encode("ascii"):
+        if directory_fd != root_fd:
+            os.close(directory_fd)
+        os.close(root_fd)
+    if members != f"{expected.pid}\n".encode("ascii"):
         raise EvidenceError("Relay container cgroup has a different process census")
+    stat_lines = stats.splitlines()
+    if (len(stats) > 4096 or not 1 <= len(stat_lines) <= 64
+            or stat_lines.count(b"nr_descendants 0") != 1):
+        raise EvidenceError("Relay container has nested process cgroups")
 
 
 def _verify_pod_network(detail, pod_id, container_id):
@@ -130,9 +171,26 @@ def _verify_pod_network(detail, pod_id, container_id):
             or container_id not in ids
             or detail.get("InfraContainerID") not in ids):
         raise EvidenceError("Synthetic pod network or membership changed")
+    return detail["InfraContainerID"]
 
 
-def _verify_created_relay(detail, *, pod_id, image, provider, source, mcs_level):
+def _verify_infra_network(detail, pod_id, infra_id):
+    host = detail.get("HostConfig") or {}
+    settings = detail.get("NetworkSettings") or {}
+    state = detail.get("State") or {}
+    pid = state.get("Pid")
+    if (detail.get("Id") != infra_id or detail.get("Pod") != pod_id
+            or detail.get("IsInfra") is not True or state.get("Running") is not True
+            or type(pid) is not int or pid <= 0
+            or host.get("NetworkMode") != "none" or host.get("Privileged") is not False
+            or host.get("PortBindings") not in (None, {}, [])
+            or settings.get("Ports") not in (None, {}, [])
+            or settings.get("Networks") not in (None, {}, {"none": {}})):
+        raise EvidenceError("Pinned pod infra network or process changed")
+    return pid
+
+
+def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, mcs_level):
     if (detail.get("Pod") != pod_id or detail.get("Image", "").removeprefix("sha256:") != image
             or detail.get("IsInfra") is not False):
         raise EvidenceError("Synthetic relay container identity changed")
@@ -144,10 +202,16 @@ def _verify_created_relay(detail, *, pod_id, image, provider, source, mcs_level)
             or host.get("MemorySwap") != 128 * 1024**2
             or host.get("PidsLimit") != 64
             or host.get("CapDrop") != ["ALL"] or host.get("CapAdd")
-            or set(host.get("SecurityOpt") or ())
-               != {"no-new-privileges", f"label=level:{mcs_level}"}
-            or host.get("NetworkMode") in (None, "host", "bridge", "slirp4netns")
-            or detail.get("EffectiveCaps") != []
+            or host.get("SecurityOpt") not in (
+                ["no-new-privileges"],
+                ["no-new-privileges", f"label=level:{mcs_level}"],
+                [f"label=level:{mcs_level}", "no-new-privileges"],
+            )
+            or host.get("NetworkMode") != "container:" + infra_id
+            or host.get("PortBindings") not in (None, {}, [])
+            or host.get("PublishAllPorts") not in (None, False)
+            or host.get("Devices") not in (None, [])
+            or detail.get("EffectiveCaps") not in (None, [])
             or set((detail.get("NetworkSettings") or {}).get("Networks") or {})
                not in (set(), {"none"})):
         raise EvidenceError("Synthetic relay isolation flags changed")
@@ -257,6 +321,7 @@ def _bounded_run(argv, env, timeout):
     )
     outputs = {process.stdout: bytearray(), process.stderr: bytearray()}
     deadline = time.monotonic() + timeout
+    primary_error = None
     try:
         with selectors.DefaultSelector() as selector:
             for stream in outputs:
@@ -282,6 +347,7 @@ def _bounded_run(argv, env, timeout):
             bytes(outputs[process.stdout]), bytes(outputs[process.stderr]),
         )
     except BaseException as primary:
+        primary_error = primary
         if process.returncode is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -302,9 +368,8 @@ def _bounded_run(argv, env, timeout):
             except OSError:
                 close_failures.append("pipe-close")
         if close_failures:
-            active = sys.exc_info()[1]
-            if active is not None:
-                active.add_note("Exact command pipe close failed")
+            if primary_error is not None:
+                primary_error.add_note("Exact command pipe close failed")
             else:
                 raise EvidenceError("Exact command pipe close failed")
     return result
@@ -322,10 +387,6 @@ class PositiveControl:
         source_path = Path(source_dir)
         if not source_path.is_absolute() or ".." in source_path.parts:
             raise EvidenceError("Invalid helper source path")
-        source_info = os.lstat(source_path)
-        if (not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.geteuid()
-                or stat.S_IMODE(source_info.st_mode) != 0o700):
-            raise EvidenceError("Missing private helper source")
         if (type(source_hashes) is not dict or not set(_HELPER_FILES) <= source_hashes.keys()
                 or any(type(source_hashes[name]) is not str
                        or _ID.fullmatch(source_hashes[name]) is None for name in _HELPER_FILES)):
@@ -335,14 +396,20 @@ class PositiveControl:
         self.source_dir = source_path
         self.source_hashes = source_hashes
         self.mcs_level = mcs_level
+        var_tmp_info = os.stat("/var/tmp", follow_symlinks=False)
+        if (not stat.S_ISDIR(var_tmp_info.st_mode) or var_tmp_info.st_uid != 0
+                or stat.S_IMODE(var_tmp_info.st_mode) != 0o1777):
+            raise EvidenceError("Synthetic scratch parent is not protected")
         self.root = Path(tempfile.mkdtemp(prefix="oc-google-peer-", dir="/var/tmp"))
         self.provider = self.root / "provider"
         self.source = self.root / "source"
+        self.input_source_fd = None
         self.tmp_fd = None
         self.root_fd = None
         self.provider_fd = None
         self.source_fd = None
         try:
+            self.input_source_fd = _open_private_source(source_path)
             self.provider.mkdir(mode=0o700)
             self.source.mkdir(mode=0o700)
             self.tmp_fd = os.open("/var/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -395,6 +462,8 @@ class PositiveControl:
         self.accepted = None
         self._socket_vfs = None
         self.pod_id = None
+        self.infra_id = None
+        self.infra_pid = None
         self.container_id = None
         self.pod_create_attempted = False
         self.container_create_attempted = False
@@ -421,7 +490,7 @@ class PositiveControl:
 
     def _release_dirfds(self):
         failures = []
-        for name in ("source_fd", "provider_fd", "root_fd", "tmp_fd"):
+        for name in ("source_fd", "provider_fd", "root_fd", "tmp_fd", "input_source_fd"):
             fd = getattr(self, name, None)
             if fd is not None:
                 try:
@@ -433,53 +502,51 @@ class PositiveControl:
         return failures
 
     def _stage_helpers(self):
-        source_fd = os.open(self.source_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        target_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            for name in _HELPER_FILES:
-                input_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                   dir_fd=source_fd)
-                try:
-                    info = os.fstat(input_fd)
-                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                            or info.st_nlink != 1 or not 0 < info.st_size <= 131072):
-                        raise EvidenceError("Unpinned helper source metadata")
-                    body = bytearray()
-                    while len(body) <= 131072:
-                        piece = os.read(input_fd, min(8192, 131073 - len(body)))
-                        if not piece:
-                            break
-                        body.extend(piece)
-                    if (len(body) != info.st_size or len(body) > 131072
-                            or hashlib.sha256(body).hexdigest() != self.source_hashes[name]):
-                        raise EvidenceError("Helper source bytes differ from pin")
-                finally:
-                    os.close(input_fd)
-                output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-                                    0o400, dir_fd=target_fd)
-                try:
-                    view = memoryview(body)
-                    while view:
-                        written = os.write(output_fd, view)
-                        if written <= 0:
-                            raise EvidenceError("Helper staging write made no progress")
-                        view = view[written:]
-                    os.fchmod(output_fd, 0o444)
-                    os.fsync(output_fd)
-                finally:
-                    os.close(output_fd)
-            listing_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
-                                 dir_fd=target_fd)
+        source_fd = self.input_source_fd
+        target_fd = self.source_fd
+        if source_fd is None or target_fd is None:
+            raise EvidenceError("Helper source or target descriptor is missing")
+        for name in _HELPER_FILES:
+            input_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                               dir_fd=source_fd)
             try:
-                observed = set(os.listdir(listing_fd))
+                info = os.fstat(input_fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1 or not 0 < info.st_size <= 131072):
+                    raise EvidenceError("Unpinned helper source metadata")
+                body = bytearray()
+                while len(body) <= 131072:
+                    piece = os.read(input_fd, min(8192, 131073 - len(body)))
+                    if not piece:
+                        break
+                    body.extend(piece)
+                if (len(body) != info.st_size or len(body) > 131072
+                        or hashlib.sha256(body).hexdigest() != self.source_hashes[name]):
+                    raise EvidenceError("Helper source bytes differ from pin")
             finally:
-                os.close(listing_fd)
-            if observed != set(_HELPER_FILES):
-                raise EvidenceError("Helper staging directory is not closed")
-            os.fsync(target_fd)
+                os.close(input_fd)
+            output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                                0o400, dir_fd=target_fd)
+            try:
+                view = memoryview(body)
+                while view:
+                    written = os.write(output_fd, view)
+                    if written <= 0:
+                        raise EvidenceError("Helper staging write made no progress")
+                    view = view[written:]
+                os.fchmod(output_fd, 0o444)
+                os.fsync(output_fd)
+            finally:
+                os.close(output_fd)
+        listing_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+                             dir_fd=target_fd)
+        try:
+            observed = set(os.listdir(listing_fd))
         finally:
-            os.close(target_fd)
-            os.close(source_fd)
+            os.close(listing_fd)
+        if observed != set(_HELPER_FILES):
+            raise EvidenceError("Helper staging directory is not closed")
+        os.fsync(target_fd)
 
     def _create(self):
         self.pod_create_attempted = True
@@ -491,10 +558,15 @@ class PositiveControl:
             raise EvidenceError("Podman pod ID file differs from created pod")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.settimeout(10)
-        self.listener.bind(str(self.socket_path))
+        previous_umask = os.umask(0o077)
+        try:
+            self.listener.bind(str(self.socket_path))
+        finally:
+            os.umask(previous_umask)
         bound = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
         self._socket_vfs = (bound.st_dev, bound.st_ino)
-        os.chmod("provider.sock", 0o600, dir_fd=self.provider_fd, follow_symlinks=False)
+        if not stat.S_ISSOCK(bound.st_mode) or stat.S_IMODE(bound.st_mode) & 0o077:
+            raise EvidenceError("Synthetic socket pathname is not private")
         self.listener.listen(1)
         before = _observed_socket(self.listener, self.socket_path, self.provider_fd)
         self.container_create_attempted = True
@@ -515,10 +587,14 @@ class PositiveControl:
         )
         if self._read_idfile("container.id") != self.container_id:
             raise EvidenceError("Podman container ID file differs from created container")
-        _verify_pod_network(self.podman.inspect_pod(self.pod_id), self.pod_id, self.container_id)
+        self.infra_id = _verify_pod_network(
+            self.podman.inspect_pod(self.pod_id), self.pod_id, self.container_id,
+        )
+        infra_detail = self.podman.inspect(self.infra_id)
+        self.infra_pid = _verify_infra_network(infra_detail, self.pod_id, self.infra_id)
         detail = self.podman.inspect(self.container_id)
         process_label, mount_label = _verify_created_relay(
-            detail, pod_id=self.pod_id, image=self.image,
+            detail, pod_id=self.pod_id, infra_id=self.infra_id, image=self.image,
             provider=self.provider, source=self.source, mcs_level=self.mcs_level,
         )
         self.podman.run("start", self.container_id)
@@ -541,8 +617,9 @@ class PositiveControl:
             raise EvidenceError("Invalid synthetic nonce")
         pid, process_label, mount_label, socket_pin = self._create()
         deadline = time.monotonic() + 30
-        with ProcessPin(os.getpid()) as broker, ProcessPin(pid) as expected:
-            _verify_process_placement(expected, broker, self.container_id, process_label)
+        with (ProcessPin(os.getpid()) as broker, ProcessPin(pid) as expected,
+              ProcessPin(self.infra_pid) as infra):
+            _verify_process_placement(expected, broker, infra, self.container_id, process_label)
             self.listener.settimeout(_remaining(deadline))
             self.accepted, _ = self.listener.accept()
             self.accepted.settimeout(_remaining(deadline))
@@ -562,6 +639,7 @@ class PositiveControl:
             if self.accepted.recv(1):
                 raise EvidenceError("Unexpected extra synthetic reply")
             expected.recheck()
+            infra.recheck()
             broker.recheck()
         if (type(reply) is not dict or reply.get("nonce_hex") != nonce.hex()
                 or reply.get("role") != "relay-observed"
@@ -583,6 +661,8 @@ class PositiveControl:
             "relay_observation": reply["observation"],
             "expected_relay": expected.identity,
             "expected_broker": broker.identity,
+            "expected_pod_infra": infra.identity,
+            "pod_infra_id": self.infra_id,
             "relay_reported_broker_pidfs_match": (
                 reply["observation"]["peerpidfd"].get("pidfs") == list(broker.identity["pidfs"])
             ),
@@ -650,13 +730,20 @@ class PositiveControl:
                                 + ",".join(failures + remote_failures))
         try:
             current = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
+            socket_stat_failed = False
         except FileNotFoundError:
             current = None
-        if ((current is not None and self._socket_vfs is None)
-                or (self._socket_vfs is not None and
-                    (current is None or (current.st_dev, current.st_ino) != self._socket_vfs
-                     or not stat.S_ISSOCK(current.st_mode)))):
-            raise EvidenceError("Owned synthetic socket pathname changed before cleanup")
+            socket_stat_failed = False
+        except OSError:
+            current = None
+            socket_stat_failed = True
+        socket_changed = (socket_stat_failed
+                          or (current is not None and self._socket_vfs is None)
+                          or (self._socket_vfs is not None and
+                              (current is None or (current.st_dev, current.st_ino) != self._socket_vfs
+                               or not stat.S_ISSOCK(current.st_mode))))
+        if socket_changed:
+            failures.append("socket-path-change")
         for name in _HELPER_FILES:
             try:
                 os.unlink(name, dir_fd=self.source_fd)
@@ -669,7 +756,7 @@ class PositiveControl:
                 pass
             except OSError:
                 failures.append("scratch-idfile-unlink")
-        if current is not None:
+        if current is not None and not socket_changed:
             try:
                 os.unlink("provider.sock", dir_fd=self.provider_fd)
             except OSError:
@@ -708,6 +795,7 @@ def distinct_task_selfcheck():
     """Use two disposable same-UID children to reject singleton pidfd inodes."""
     children = []
     held = []
+    primary_error = None
     try:
         for _ in range(2):
             child = subprocess.Popen(
@@ -719,9 +807,12 @@ def distinct_task_selfcheck():
             held.append(os.pidfd_open(child.pid))
         identities = require_distinct_live_tasks(*held)
         return [list(item) for item in identities]
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        primary = sys.exc_info()[1]
         failures = []
+        control_error = None
         for index, child in enumerate(children):
             try:
                 if index < len(held):
@@ -733,6 +824,8 @@ def distinct_task_selfcheck():
                 pass
             except OSError:
                 failures.append("signal")
+            except (KeyboardInterrupt, SystemExit) as error:
+                control_error = control_error or error
         for child in children:
             try:
                 child.wait(timeout=6)
@@ -742,15 +835,26 @@ def distinct_task_selfcheck():
                     child.wait(timeout=2)
                 except (OSError, subprocess.TimeoutExpired):
                     failures.append("reap")
+            except OSError:
+                failures.append("reap")
+            except (KeyboardInterrupt, SystemExit) as error:
+                control_error = control_error or error
         for pidfd in held:
             try:
                 os.close(pidfd)
             except OSError:
                 failures.append("pidfd-close")
+            except (KeyboardInterrupt, SystemExit) as error:
+                control_error = control_error or error
+        if control_error is not None:
+            if failures:
+                control_error.add_note("Disposable self-check cleanup also failed: "
+                                       + ",".join(failures))
+            raise control_error
         if failures:
             detail = "Disposable self-check cleanup uncertain: " + ",".join(failures)
-            if primary is not None:
-                primary.add_note(detail)
+            if primary_error is not None:
+                primary_error.add_note(detail)
             else:
                 raise EvidenceError(detail)
 

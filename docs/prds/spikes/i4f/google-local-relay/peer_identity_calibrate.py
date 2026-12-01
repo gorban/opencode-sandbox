@@ -10,9 +10,11 @@ import platform
 import re
 import stat
 import sys
+import types
 
-from peer_identity_control import EvidenceError
-from peer_identity_guest import GuestPodman, calibrate
+
+class EvidenceError(RuntimeError):
+    """The isolated calibration cannot verify its bounded input."""
 
 
 _HEX = re.compile(r"[a-f0-9]{64}\Z")
@@ -133,19 +135,36 @@ def _manifest(path, expected_sha):
             or type(record["source_sha256"]) is not dict
             or set(record["source_sha256"]) != _SOURCES
             or any(type(value) is not str or _HEX.fullmatch(value) is None
-                   for value in record["source_sha256"].values())):
+                   for value in record["source_sha256"].values())
+            or record["guest_arch"] != "x86_64"):
         raise EvidenceError("Calibration manifest shape is not closed")
     return record
 
 
 def _check_sources(expected):
     source = Path(__file__).resolve().parent
+    bodies = {}
     with _private_directory(str(source)) as source_fd:
         for name in _SOURCES:
             data = _regular_bytes(source_fd, name, 131072)
             if hashlib.sha256(data).hexdigest() != expected[name]:
                 raise EvidenceError("Calibration source hash changed")
-    return source
+            bodies[name] = data
+    return source, bodies
+
+
+def _load_verified(name, body):
+    if name in sys.modules:
+        raise EvidenceError("Calibration module was loaded before source verification")
+    module = types.ModuleType(name)
+    module.__file__ = name + ".py"
+    sys.modules[name] = module
+    try:
+        exec(compile(body, module.__file__, "exec"), module.__dict__)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    return module
 
 
 def _source_receipt(path, expected_sha):
@@ -208,11 +227,10 @@ def run(manifest_path, manifest_sha, output_path):
     if not sys.dont_write_bytecode or sys.flags.isolated != 1:
         raise EvidenceError("Calibration requires isolated no-bytecode Python")
     record = _manifest(manifest_path, manifest_sha)
-    source = _check_sources(record["source_sha256"])
-    if (_hash_regular_file(record["image_archive_path"], _MAX_ARCHIVE)
-            != record["image_archive_sha256"]
-            or _hash_regular_file(record["source_receipt_path"], 65536)
-            != record["source_receipt_sha256"]):
+    source, verified = _check_sources(record["source_sha256"])
+    _load_verified("peer_identity_control", verified["peer_identity_control.py"])
+    guest = _load_verified("peer_identity_guest", verified["peer_identity_guest.py"])
+    if _hash_regular_file(record["image_archive_path"], _MAX_ARCHIVE) != record["image_archive_sha256"]:
         raise EvidenceError("Calibration archive provenance changed")
     receipt = _source_receipt(record["source_receipt_path"], record["source_receipt_sha256"])
     if receipt["image_id"] != record["image_id"]:
@@ -222,7 +240,7 @@ def run(manifest_path, manifest_sha, output_path):
             or Path("/sys/fs/selinux/enforce").read_bytes() != b"1\n"
             or not Path("/sys/fs/cgroup/cgroup.controllers").is_file()):
         raise EvidenceError("Guest isolation preflight failed")
-    podman = GuestPodman(home=record["home"], runtime_dir=record["runtime_dir"])
+    podman = guest.GuestPodman(home=record["home"], runtime_dir=record["runtime_dir"])
     security = podman.run(
         "info", "--format", "{{.Host.Security.Rootless}} {{.Host.Security.SELinuxEnabled}}",
     ).stdout.decode("ascii").strip()
@@ -233,8 +251,8 @@ def run(manifest_path, manifest_sha, output_path):
     before_inventory = podman.inventory()
     if any(before_inventory[kind] for kind in ("containers", "pods", "volumes")):
         raise EvidenceError("Calibration guest Podman store is not clean")
-    result = calibrate(podman, image=record["image_id"], source_dir=source,
-                       source_hashes=record["source_sha256"])
+    result = guest.calibrate(podman, image=record["image_id"], source_dir=source,
+                             source_hashes=record["source_sha256"])
     after_inventory = podman.inventory()
     if after_inventory != before_inventory:
         raise EvidenceError("Calibration left a Podman resource")
