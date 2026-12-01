@@ -1296,6 +1296,12 @@
       "pattern": "^[a-z0-9._-]{1,64}$",
       "$comment": "repo_id: 1 to 64 of a-z 0-9 . _ -, first in a-z 0-9 (semantic rule)."
     },
+    "inbox_resolve_note": {
+      "type": "string",
+      "maxLength": 2048,
+      "x-oc-max-bytes": 2048,
+      "$comment": "Operator text for command.inbox.resolve, sanitised at intake like stored Authored text; at most 2 KiB measured on the sanitised text. In no digest, key or card, so the workflow.start rejection rule does not apply (1.3)."
+    },
     "read_session_id": {
       "type": "string",
       "minLength": 32,

@@ -510,7 +510,8 @@ describe('commands.schema.json: compile and wiring', () => {
     const fresh = new Ajv2020({ strict: true });
     for (const k of ANNOTATIONS) fresh.addKeyword({ keyword: k });
     fresh.addSchema(commands);
-    expect(() => fresh.getSchema(`${ID}#/$defs/inbox_resolve_note`)).not.toThrow(); // no reference
+    expect(() => fresh.getSchema(`${ID}#/$defs/inbox_resolve_note`)).toThrow(); // a thin $ref to common
+    expect(() => fresh.getSchema(`${ID}#/$defs/approval_decide_decision`)).not.toThrow(); // no reference
     expect(() => fresh.getSchema(`${ID}#/$defs/invalidate_list`)).toThrow();
     expect(() => fresh.getSchema(`${ID}#/$defs/command_approval_decide_request`)).toThrow();
   });
@@ -873,15 +874,20 @@ describe('portable subset', () => {
       [...new Set(nodes.filter(({ node }) => typeof node.$ref === 'string' && node.$ref.startsWith(file))
         .map(({ node }) => node.$ref.split('/').pop() as string))].sort();
     expect(shared('common.schema.json')).toEqual([
-      'GitOid', 'HostDigest', 'HostId', 'HostNum', 'ident_repo_id', 'start_commit_sha', 'start_instance_name',
+      'GitOid', 'HostDigest', 'HostId', 'HostNum', 'ident_repo_id', 'inbox_resolve_note', 'start_commit_sha',
+      'start_instance_name',
       'start_repo_id', 'start_task_brief', 'start_task_title'
     ]);
     expect(shared('envelope.schema.json')).toEqual([
       'contract_id', 'frame_id', 'idempotency_key', 'invalidate_entry', 'minor', 'session', 'snapshot_seq'
     ]);
-    for (const local of Object.keys(defs)) {
+    for (const [local, d] of Object.entries(defs)) {
+      // the one allowed overlap is a name that is nothing but a $ref to the shared def of the same name
+      const alias = d.$ref === `common.schema.json#/$defs/${local}` && Object.keys(d).length === 1;
+      if (alias) continue;
       expect(local in common.$defs || local in envelope.$defs, `${local} duplicates a shared def`).toBe(false);
     }
+    expect(Object.keys(defs).filter((n) => n in common.$defs)).toEqual(['inbox_resolve_note']);
   });
 
   it('closes every object, lists only declared properties as required, and names them in snake_case', () => {
@@ -1005,8 +1011,12 @@ describe('portable subset', () => {
     }
   });
 
-  it('uses no bare string type for authored, host or free text names', () => {
-    // L4 names: only `note` appears, as operator text with a 2 KiB byte cap (reported as an exception)
+  it('has no bare string type in this file, and `note` (the only L4 name) is the shared 2 KiB def', () => {
+    expect(nodes.filter(({ node }) => node.type === 'string' && !('enum' in node)).map(({ path }) => path)).toEqual([]);
+    expect(defs.inbox_resolve_note).toEqual({ $ref: 'common.schema.json#/$defs/inbox_resolve_note' });
+    expect(defs.inbox_resolve_params.properties.note).toEqual({ $ref: '#/$defs/inbox_resolve_note' });
+    expect(common.$defs.inbox_resolve_note.maxLength).toBe(2048);
+    expect(common.$defs.inbox_resolve_note['x-oc-max-bytes']).toBe(2048);
     const names = new Set(['label', 'title', 'name', 'description', 'text', 'summary', 'detail', 'note', 'reason',
       'message', 'body']);
     const hit: string[] = [];

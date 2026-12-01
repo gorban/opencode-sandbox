@@ -298,10 +298,7 @@
       ]
     },
     "inbox_resolve_note": {
-      "description": "Operator text, sanitised at intake; at most 2 KiB measured on the sanitised text.",
-      "type": "string",
-      "maxLength": 2048,
-      "x-oc-max-bytes": 2048
+      "$ref": "common.schema.json#/$defs/inbox_resolve_note"
     },
     "inbox_resolve_params": {
       "type": "object",

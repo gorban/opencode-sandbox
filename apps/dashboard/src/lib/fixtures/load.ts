@@ -63,8 +63,8 @@ export function pointer(root: Json, ptr: string): Json | undefined {
   for (const raw of ptr.split('/').slice(1)) {
     const key = raw.replace(/~1/g, '/').replace(/~0/g, '~');
     if (Array.isArray(node)) {
-      node = node[Number(key)];
-    } else if (node !== null && typeof node === 'object') {
+      node = Object.hasOwn(node, key) ? node[Number(key)] : undefined;
+    } else if (node !== null && typeof node === 'object' && Object.hasOwn(node, key)) {
       node = node[key];
     } else {
       return undefined;

@@ -12,6 +12,9 @@ export type PatchOp =
 
 type Node = { [key: string]: Json } | Json[];
 
+/** An array index token: `0` or a decimal without a leading zero or any sign, space, exponent or radix prefix (as `pointer` reads it). */
+const INDEX = /^(0|[1-9][0-9]*)$/;
+
 /** Every node that the path reaches, as `[parent, key]` pairs (the last token is the key inside the parent). */
 function locate(root: Json, path: string): [Node, string][] {
   const tokens = path.split('/').slice(1).map((t) => t.replace(/~1/g, '/').replace(/~0/g, '~'));
@@ -21,7 +24,7 @@ function locate(root: Json, path: string): [Node, string][] {
     for (const node of level) {
       if (Array.isArray(node)) {
         if (token === '*') next.push(...node);
-        else if (node[Number(token)] !== undefined) next.push(node[Number(token)]!);
+        else if (INDEX.test(token) && node[Number(token)] !== undefined) next.push(node[Number(token)]!);
       } else if (node !== null && typeof node === 'object' && Object.hasOwn(node, token)) {
         next.push(node[token]!);
       }
@@ -33,7 +36,7 @@ function locate(root: Json, path: string): [Node, string][] {
   for (const node of level) {
     if (Array.isArray(node)) {
       if (last === '*') node.forEach((_, i) => out.push([node, String(i)]));
-      else out.push([node, last]);
+      else if (INDEX.test(last)) out.push([node, last]);
     } else if (node !== null && typeof node === 'object') {
       out.push([node, last]);
     }
@@ -69,13 +72,13 @@ export function applyPatch(frame: Json, patch: PatchOp[]): { value: Json; change
           changed = true;
         }
       } else if (step.op === 'map') {
-        const current = slot[key];
+        const current = has ? slot[key] : undefined;
         if (typeof current === 'string' && Object.hasOwn(step.table, current)) {
-          slot[key] = step.table[current]!;
+          Object.defineProperty(slot, key, { value: step.table[current]!, enumerable: true, writable: true, configurable: true });
           changed = true;
         }
       } else {
-        const list = slot[key];
+        const list = has ? slot[key] : undefined;
         if (Array.isArray(list) && list.length > step.max) {
           list.length = step.max;
           changed = true;

@@ -36,7 +36,7 @@ docs/prds/spikes/m/ui-contract/harness/run.sh cover
 
 ## Review record (wave 1)
 
-Each stream had a Sonnet implementor and its own adversarial Opus reviewer. Reviewers reproduced
+Each stream had an implementor and its own independent adversarial reviewer. Reviewers reproduced
 every finding before reporting it.
 
 | Stream | Rounds | Outcome |
@@ -156,10 +156,51 @@ every finding before reporting it.
    invalidate key equal to `request_id`, the `repo_id` first-character rule on `expected_repo_id`,
    and refusing `-0` (Ajv accepts it).
 
+### Answers received from a host-side reviewer (AGY), pending adoption
+
+These come from AGY's reciprocal review of `c2183a9`. They are recorded here, not yet applied.
+
+1. **Compact separators:** confirmed. The host spikes already serialise wire frames with
+   `separators=(",", ":")` and `ensure_ascii=False`. `oc_controller.Payload.digest()` stays at
+   `ensure_ascii=True` for Tier A compatibility.
+2. **Uncovered fields:**
+   - Put the three decision target fields into `content_digest`.
+   - Keep Tier B `status` and `snooze_until` out of digests as lifecycle state.
+   - Treat the const tags and the derived `review_ready` as explicit exclusions in the DP-30
+     self-check.
+   - Tier A `requester_role`: either carry it in the v2 `Payload` body or record it as an
+     `indirection`.
+3. **Result shapes:** confirmed as implemented. For `replayed-flag`, add an optional
+   `replayed: boolean` to the three command success `data` schemas.
+4. **Working vocabularies diverge from the host spikes on `main`:**
+   - `stage_kind` lacks `observe`.
+   - `effect_code` has the design's 8 Wave 1 codes, while `oc_workflow_schema.py` `ALLOWED_EFFECTS`
+     has 13.
+   - `trigger_code` lacks 7 of `SECURITY_DELTA_TRIGGERS`.
+   - `severity` lacks `low` and `critical`.
+   - `source_kind` lacks `supervision_escalation` and `calibration_drift`. That last gap is why
+     `hi-3` has no leaf.
+
+   Reconcile these with the PRD M and PRD N owners before wave 2 freezes the vocabularies.
+5. **v1 approvals and `requested_by`:**
+   - Add a minimal, Deny-only `format_version` 1 row to `approvals.list` if the controller can still
+     return v1 records.
+   - `requested_by` should carry `{role, id}`, because `START_ALREADY_PENDING` deduplicates per
+     principal. Otherwise rename it `requested_by_role`.
+6. **Paused runs:** keep `needs_reconcile` as a held-apart reason, and add a `pause_reason` host code
+   on `workflow.run`.
+7. **Lists:**
+   - Add `threads_truncated` (or a total) to sandbox summaries.
+   - Reserve optional cursors on `targets.list` and `workflows.list` while the minor version is 0.
+   - Check `workspace.tree` paging.
+8. **Semantic rules:** every listed rule is a release blocker for wave 1 validation.
+
 ### For the Tauri lane
 
-1. Confirm `serde_json`'s error class for the number tokens `-01` and `1.5e`. The TypeScript and
-   Python profiles agree on them, and no Rust toolchain was available here.
+1. The number tokens `-01`, `1.5e`, `1.5e+`, `1.5.2` and `1e5.2` have two defects. `serde_json`
+   rejects them while lexing (`parse.syntax`, per AGY), and TypeScript and Python say
+   `parse.number`. They stay out of the shared corpus. A lone surrogate followed by a syntax
+   error in a later string is the same kind of case.
 2. Compare `fixtures/host/hello-vectors.json` with an independent computation.
 
 ### For the owner of `tests/`
@@ -195,6 +236,8 @@ complete until the semantic layer enforces the rules listed under host question 
   - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
     or `map` patch could hide a second defect);
   - `clean.ts` must never delete files under `conformance/`, which are written by hand;
+  - `patch.ts` should refuse a `set` at an array index past the end (today it leaves `null` holes,
+    which fail validation, so nothing is hidden);
   - a separate PENDING pair for `resolve.shape.decision-frame`;
   - the `run-pl-03` restart scenario;
   - the approval-twin anchors, once the oracle PR lands.

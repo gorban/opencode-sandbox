@@ -40,6 +40,10 @@ describe('load', () => {
     expect(pointer(doc, '/a/missing')).toBeUndefined();
     expect(pointer(doc, '/n/deeper')).toBeUndefined();
     expect(pointer({ z: null }, '/z/deeper')).toBeUndefined();
+    // an inherited name is not a member (S-P2-4)
+    for (const ptr of ['/constructor', '/toString', '/__proto__', '/a/constructor', '/a/b~1c/length', '/a/b~1c/constructor']) expect(pointer(doc, ptr), ptr).toBeUndefined();
+    expect(pointer(JSON.parse('{"__proto__": 7}'), '/__proto__')).toBe(7);
+    expect(pointer(doc, '/a/b~1c/01')).toBeUndefined();
   });
 
   it('expands long catalogue strings', () => {

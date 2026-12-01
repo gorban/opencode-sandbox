@@ -6,12 +6,12 @@
     {
       "path": "commands.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/commands.schema.json",
-      "sha256": "529e1333f8230fce64fdb46848d896e406825f0755c7071d23b69f23ccfb1603"
+      "sha256": "df9d2418eeb54a644f2c19d345ab608418ad415a60f80a3280fd4465154bf810"
     },
     {
       "path": "common.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/common.schema.json",
-      "sha256": "6fa6a8c0e0eeadc604b7dedd1ab085eed4da764cc96b7e5b23f4252b6b8401fa"
+      "sha256": "4e638b80b95bc376493092b79130cc8eed949bef2bfa90e82fde9fdd9e82732f"
     },
     {
       "path": "envelope.schema.json",
@@ -26,7 +26,7 @@
     {
       "path": "queries.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
-      "sha256": "739e72c21d3e630fa09bed07cb3973691307bd4e360085e08bb20cdca9c1cd32"
+      "sha256": "81d2c34571ef02bc9aec1adddc64a7894e9f2af44373a3c2b1ae8558d19fe8e2"
     },
     {
       "path": "surface.schema.json",

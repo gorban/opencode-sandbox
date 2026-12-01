@@ -159,11 +159,17 @@ function scan(text: string): void {
     return HEX4.test(digits) ? Number.parseInt(digits, 16) : -1;
   }
 
-  /** Scans a string starting at the opening quote and returns its decoded value (used for keys). */
+  /**
+   * Scans a string starting at the opening quote and returns its decoded value (used for keys). A lone
+   * surrogate escape or an escaped U+0000 (`parse.string`) is reported when the string ends, so a
+   * syntax error anywhere in the same string (a malformed escape after a high surrogate, a raw
+   * control character, no closing quote) is reported first, as `json.loads` and `serde_json` do.
+   */
   function scanString(): string {
     index += 1;
     let decoded = '';
     let run = index;
+    let badEscape = false;
     for (;;) {
       if (index >= text.length) {
         return fault('parse.syntax');
@@ -172,6 +178,9 @@ function scan(text: string): void {
       if (unit === QUOTE) {
         decoded += text.slice(run, index);
         index += 1;
+        if (badEscape) {
+          fault('parse.string');
+        }
         return decoded;
       }
       if (unit < 0x20) {
@@ -189,18 +198,14 @@ function scan(text: string): void {
           return fault('parse.syntax');
         }
         index += 6;
-        if (first === 0) {
-          return fault('parse.string');
-        }
-        if (first >= 0xd800 && first <= 0xdbff) {
-          const second = text.startsWith('\\u', index) ? hex4(index + 2) : -1;
-          if (second < 0xdc00 || second > 0xdfff) {
-            return fault('parse.string');
-          }
+        // A high surrogate is paired only with a `\u` escape of a low surrogate right after it, which
+        // is read and consumed here; anything else leaves it lone and the next escape is read as usual.
+        const second = first >= 0xd800 && first <= 0xdbff && text.startsWith('\\u', index) ? hex4(index + 2) : -1;
+        if (second >= 0xdc00 && second <= 0xdfff) {
           decoded += String.fromCharCode(first, second);
           index += 6;
-        } else if (first >= 0xdc00 && first <= 0xdfff) {
-          return fault('parse.string');
+        } else if (first === 0 || (first >= 0xd800 && first <= 0xdfff)) {
+          badEscape = true;
         } else {
           decoded += String.fromCharCode(first);
         }

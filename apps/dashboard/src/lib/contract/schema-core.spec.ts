@@ -3,6 +3,7 @@
 // built from the files, with no retriever. Also checks the portable subset (2.2) over those files,
 // the bound-view annotations (L10), the size budget (L9) and index.json against the files.
 import { readFileSync } from 'node:fs';
+import { listJsonFiles, readFixture } from '../fixtures/load';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 
@@ -86,6 +87,23 @@ function resolveRef(ref: string, from: string): Json {
   const f = file === '' ? from : (file as string);
   return files[f]!.$defs[(frag as string).replace('/$defs/', '')];
 }
+
+/** The leaf schemas under a node: nested unions and refs to unions are resolved, a Authored | Withheld wrapper (_w) is a leaf. */
+function leavesOf(node: Json, from: string, name = ''): { leaf: Json; file: string }[] {
+  if (node.$ref) {
+    const [file, frag] = (node.$ref as string).split('#') as [string, string];
+    const f = file === '' ? from : file;
+    const n = frag.replace('/$defs/', '');
+    return leavesOf(files[f]!.$defs[n], f, n);
+  }
+  if (node.oneOf && !name.endsWith('_w')) return node.oneOf.flatMap((b: Json) => leavesOf(b, from));
+  return [{ leaf: node, file: from }];
+}
+const constTags = (leaf: Json): Record<string, unknown> => {
+  const t: Record<string, unknown> = {};
+  for (const r of leaf.required ?? []) if ('const' in (leaf.properties?.[r] ?? {})) t[r] = leaf.properties[r].const;
+  return t;
+};
 
 describe('portable subset', () => {
   for (const f of MINE) {
@@ -1085,6 +1103,150 @@ describe('bound-view annotations (L10 shape)', () => {
 });
 
 // ---- authority, sources, L6 -----------------------------------------------------------------------
+// ---- nested unions (L12, lines 1526-1531 and 2524-2527) -------------------------------------------------
+describe('nested oneOf unions', () => {
+  const unions = (): { file: string; name: string; node: Json }[] => {
+    const out: { file: string; name: string; node: Json }[] = [];
+    for (const f of ALL) for (const [name, d] of Object.entries(files[f]!.$defs as Record<string, Json>)) if (d.oneOf && !name.endsWith('_w')) out.push({ file: f, name, node: d });
+    return out;
+  };
+  it('gives the direct branches of every oneOf one shared required const property with distinct values, and every leaf under a branch the same value', () => {
+    const all = unions();
+    expect(all.length).toBeGreaterThan(20);
+    for (const { file, name, node } of all) {
+      const branches = (node.oneOf as Json[]).map((b) => leavesOf(b, file).map(({ leaf }) => constTags(leaf)));
+      const first = branches[0]![0]!;
+      const shared = Object.keys(first).filter((p) => branches.every((leaves) => leaves.every((t) => p in t)));
+      // one property that is a required const in every leaf, constant within a branch and distinct across branches
+      const good = shared.filter((p) => {
+        const vals = branches.map((leaves) => new Set(leaves.map((t) => JSON.stringify(t[p]))));
+        if (vals.some((v) => v.size !== 1)) return false;
+        const flat = vals.map((v) => [...v][0]);
+        return new Set(flat).size === flat.length;
+      });
+      expect(good.length, `${file} ${name}: no shared required const property that splits the direct branches`).toBeGreaterThan(0);
+    }
+  });
+  it('nests the multi-tag unions: approval_view, inbox_view, inbox_row and thread_entry select by their outer tag first', () => {
+    const outer = (name: string, tag: string, values: unknown[]) => {
+      const node = qdefs[name]!;
+      const branches = (node.oneOf as Json[]).map((b) => new Set(leavesOf(b, 'queries.schema.json').map(({ leaf }) => JSON.stringify(constTags(leaf)[tag]))));
+      expect(branches.every((v) => v.size === 1), `${name} by ${tag}`).toBe(true);
+      expect(branches.map((v) => JSON.parse([...v][0]!))).toEqual(values);
+    };
+    outer('approval_view', 'format_version', [1, 2]);
+    outer('inbox_view', 'source_kind', ['host_workflow_engine', 'orchestrator_advisory']);
+    outer('inbox_row', 'source_kind', ['host_workflow_engine', 'orchestrator_advisory']);
+    outer('inbox_view_host', 'gate_kind', ['decision', 'code_review']);
+    outer('inbox_row_host', 'gate_kind', ['decision', 'code_review']);
+    outer('inbox_get_code_review', 'pin_state', ['normal', 'anomaly', 'closed']);
+    outer('inbox_row_code_review', 'pin_state', ['normal', 'anomaly', 'closed']);
+    outer('approval_view_v2', 'kind', ['workflow_run_lease', 'workflow_resume_batch', 'sandbox_launch_plan', 'paid_fallback_grant', 'calibration_replay_grant', 'config_propose_revision', 'input_lease']);
+    const badges = (qdefs['thread_entry']!.oneOf as Json[]).map((b) => leavesOf(b, 'queries.schema.json').map(({ leaf }) => constTags(leaf)['provenance_anomaly']));
+    for (const b of badges) expect(b.sort()).toEqual([false, true]);
+    outer('thread_entry', 'badge', badges.map((_, i) => leavesOf((qdefs['thread_entry']!.oneOf as Json[])[i], 'queries.schema.json')[0]!.leaf.properties.badge.const));
+  });
+
+  // The flat reference: every nested union rewritten as one flat oneOf over its leaves. A nested union must give the same verdict.
+  const absolutize = (x: Json, from: string): Json => {
+    if (Array.isArray(x)) return x.map((v) => absolutize(v, from));
+    if (x === null || typeof x !== 'object') return x;
+    return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === '$ref' && (v as string).startsWith('#') ? `${from}${v as string}` : absolutize(v, from)]));
+  };
+  const flatBranches = (b: Json, from: string): Json[] => {
+    if (b.$ref) {
+      const [file, frag] = (b.$ref as string).split('#') as [string, string];
+      const f = file === '' ? from : file;
+      const n = frag.replace('/$defs/', '');
+      const t = files[f]!.$defs[n];
+      if (t.oneOf && !n.endsWith('_w')) return (t.oneOf as Json[]).flatMap((x) => flatBranches(x, f));
+      return [{ $ref: `${f}#${frag}` }];
+    }
+    if (b.oneOf) return (b.oneOf as Json[]).flatMap((x) => flatBranches(x, from));
+    return [absolutize(b, from)];
+  };
+  const flatFilesExpanded = (): Record<string, Json> => {
+    const out: Record<string, Json> = {};
+    for (const f of ALL) {
+      const copy: Json = structuredClone(files[f]);
+      for (const [name, d] of Object.entries(copy.$defs as Record<string, Json>))
+        if (d.oneOf && !name.endsWith('_w')) d.oneOf = (files[f]!.$defs[name].oneOf as Json[]).flatMap((x) => flatBranches(x, f));
+      out[f] = copy;
+    }
+    return out;
+  };
+  it('flattens to the same leaves: the flat form of each union lists exactly the leaves of the nested one', () => {
+    const ff = flatFilesExpanded();
+    for (const { file, name, node } of unions()) {
+      const nestedLeaves = leavesOf(node, file).length;
+      expect(ff[file].$defs[name].oneOf.length, `${file} ${name}`).toBe(nestedLeaves);
+    }
+  });
+  it('gives the same verdict as the flat form on every fixture frame and every dispatched schema', () => {
+    const flat = new Ajv2020({ strict: true });
+    for (const k of ANNOTATIONS) flat.addKeyword({ keyword: k, metaSchema: index.annotations[k].value });
+    const ff = flatFilesExpanded();
+    for (const f of ALL) flat.addSchema(ff[f]);
+    const nested = ajv;
+    const refs = [...Object.values(index.dispatch.requests), ...Object.values(index.dispatch.responses), ...Object.values(index.dispatch.events), index.dispatch.errors] as string[];
+    const frames: unknown[] = [];
+    const collect = (x: unknown): void => {
+      if (Array.isArray(x)) x.forEach(collect);
+      else if (x !== null && typeof x === 'object') {
+        const o = x as Json;
+        if (['request', 'response', 'event'].includes(o.kind) && o.contract === 'oc.dashboard@1') frames.push(o);
+        Object.values(o).forEach(collect);
+      }
+    };
+    for (const rel of listJsonFiles()) collect(readFixture(rel));
+    expect(frames.length).toBeGreaterThan(500);
+    let agree = 0;
+    let valid = 0;
+    for (const fr of frames)
+      for (const ref of refs) {
+        const a = nested.getSchema(`${BASE}${ref}`)!(fr) as boolean;
+        const b = flat.getSchema(`${BASE}${ref}`)!(fr) as boolean;
+        expect(a, `${JSON.stringify(fr).slice(0, 80)} vs ${ref}`).toBe(b);
+        agree += 1;
+        if (a) valid += 1;
+      }
+    expect(agree).toBe(frames.length * refs.length);
+    expect(valid).toBeGreaterThan(400); // the proof is not vacuous: most frames are valid under their own schema
+  });
+  it('gives the same verdict as the flat form on 4,096 generated thread_entry combinations', () => {
+    const flat = new Ajv2020({ strict: true });
+    for (const k of ANNOTATIONS) flat.addKeyword({ keyword: k, metaSchema: index.annotations[k].value });
+    const ff = flatFilesExpanded();
+    for (const f of ALL) flat.addSchema(ff[f]);
+    const a = ajv.getSchema(`${BASE}queries.schema.json#/$defs/thread_entry`)!;
+    const b = flat.getSchema(`${BASE}queries.schema.json#/$defs/thread_entry`)!;
+    let n = 0;
+    let ok = 0;
+    for (const badge of qdefs['badge']!.enum as string[])
+      for (const shape of ['message', 'tool'])
+        for (const source of ['builtin', 'operator', 'orchestrator', 'sandbox'])
+          for (const untrusted of [true, false])
+            for (const anomaly of [true, false])
+              for (const reason of [undefined, 'unverified_badge', 'badge_mismatch', 'malformed_metadata'])
+                for (const collapsed of [true, undefined])
+                  for (const sender of [true, undefined]) {
+                    const e: Json = { msg_id: 'm1', seq: 1, badge, authority_rank: 1, provenance_anomaly: anomaly, untrusted_content: untrusted, time: T };
+                    if (shape === 'message') Object.assign(e, { msg_kind: 'prompt', body: A('x', source) });
+                    else Object.assign(e, { tool: A('t', source), summary: A('s', source) });
+                    if (reason) e.anomaly_reason = reason;
+                    if (collapsed) e.collapsed = true;
+                    if (sender) e.sender = 'gpu-box';
+                    const va = a(e) as boolean;
+                    expect(va, JSON.stringify(e)).toBe(b(e) as boolean);
+                    n += 1;
+                    if (va) ok += 1;
+                  }
+    expect(n).toBe(4096);
+    expect(ok).toBeGreaterThan(100);
+    expect(ok).toBeLessThan(n);
+  });
+});
+
 describe('design vocabularies the fixtures need (schema-gaps)', () => {
   const en = (n: string): string[] => qdefs[n]!.enum;
   it('uses the Wave 1 effect codes of 3.4 (a): eight, terminal_cancel included', () => {
@@ -1166,13 +1328,13 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     expect(ok(e('workflow', 'sandbox', false, false))).toBe(false);
     expect(ok(e('workflow', 'builtin', false, false))).toBe(false);
     // the union carries badge and provenance_anomaly as required consts on every leaf
-    for (const l of qdefs['thread_entry']!.oneOf as Json[]) {
+    for (const { leaf: l } of leavesOf({ $ref: '#/$defs/thread_entry' }, 'queries.schema.json')) {
       expect(l.required).toEqual(expect.arrayContaining(['badge', 'provenance_anomaly', 'untrusted_content']));
       expect('const' in l.properties.badge && 'const' in l.properties.provenance_anomaly).toBe(true);
       expect(l.required.includes('anomaly_reason')).toBe(l.properties.provenance_anomaly.const === true);
       expect('anomaly_reason' in l.properties).toBe(l.properties.provenance_anomaly.const === true);
     }
-    expect(new Set((qdefs['thread_entry']!.oneOf as Json[]).map((l) => l.properties.badge.const))).toEqual(new Set(en('badge')));
+    expect(new Set(leavesOf({ $ref: '#/$defs/thread_entry' }, 'queries.schema.json').map(({ leaf: l }) => l.properties.badge.const))).toEqual(new Set(en('badge')));
   });
   it('makes a tool call untrusted content: const true, with the same anomaly pairing', () => {
     expect(check('queries', 'thread_entry', toolEntry())).toBe(true);
@@ -1239,7 +1401,7 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     expect(check('queries', 'thread_entry', noBody)).toBe(false);
     expect(check('queries', 'thread_entry', { ...m, badge: 'tool_call' })).toBe(false);
     expect(check('queries', 'thread_entry', { ...m, collapsed: false })).toBe(true);
-    const kinds = (qdefs['thread_entry']!.oneOf as Json[]).map((l) => l.properties.badge.const);
+    const kinds = leavesOf({ $ref: '#/$defs/thread_entry' }, 'queries.schema.json').map(({ leaf: l }) => l.properties.badge.const);
     expect([...new Set(kinds)].sort()).toEqual([...en('badge')].sort());
   });
   it('types scope keys capabilities and model, and gives the paid grant a security_delta', () => {
@@ -1401,7 +1563,7 @@ describe('size budget (L9, 1.1 limits)', () => {
           const name = path.split('/').pop()!;
           const named = START_ID.has(name) || START_TEXT.has(name);
           const isText = path.endsWith('/text');
-          const unclassed = ['Addr', 'HostUrl', 'start_instance_name', 'start_repo_id', 'start_commit_sha', 'start_task_title', 'start_task_brief'].includes(name);
+          const unclassed = ['inbox_resolve_note', 'Addr', 'HostUrl', 'start_instance_name', 'start_repo_id', 'start_commit_sha', 'start_task_title', 'start_task_brief'].includes(name);
           expect(named || isText || unclassed, `${path} is a bare string priced at 6 bytes per code point`).toBe(true);
         }
       });

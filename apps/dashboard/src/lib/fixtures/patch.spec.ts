@@ -56,8 +56,34 @@ describe('applyPatch', () => {
     expect(applyPatch({ l: ['a', 'b'] }, [{ op: 'map', path: '/l/*', table: { a: 'z' } }]).value).toEqual({ l: ['z', 'b'] });
   });
 
+  it('accepts on an array only * or a plain decimal index: 0x1, " 1", 1e0, 01, an empty token and a sign reach nothing (R6-2)', () => {
+    const doc = { list: [{ k: 'a' }, { k: 'b' }] };
+    for (const token of ['', '0x1', ' 1', '1 ', '1e0', '01', '+1', '-0', '1.0']) {
+      expect(applyPatch(doc, [{ op: 'relabel', path: `/list/${token}/k`, value: 'x' }]).changed, JSON.stringify(token)).toBe(false);
+      expect(applyPatch(doc, [{ op: 'relabel', path: `/list/${token}`, value: 'x' }]).changed, JSON.stringify(token)).toBe(false);
+    }
+    expect(applyPatch(doc, [{ op: 'set', path: '/list//k', value: 'x' }]).changed).toBe(false);
+    expect(applyPatch(doc, [{ op: 'relabel', path: '/list/0/k', value: 'x' }]).value).toEqual({ list: [{ k: 'x' }, { k: 'b' }] });
+    expect(applyPatch(doc, [{ op: 'relabel', path: '/list/1/k', value: 'y' }]).value).toEqual({ list: [{ k: 'a' }, { k: 'y' }] });
+  });
+
   it('creates an own key even when it is named __proto__', () => {
     const r = applyPatch({ o: {} }, [{ op: 'set', path: '/o/__proto__', value: 1 }]);
     expect(Object.keys((r.value as { o: object }).o)).toEqual(['__proto__']);
+  });
+
+  it('reads and writes only own members: map and truncate ignore inherited names, and map writes an own key (S-P2-4)', () => {
+    const base = { s: 'x', list: [1, 2, 3] };
+    // `constructor`, `toString` and `__proto__` are inherited, never own members of a parsed frame
+    for (const key of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      expect(applyPatch(base, [{ op: 'map', path: `/${key}`, table: { x: 'y' } }]).changed, key).toBe(false);
+      expect(applyPatch(base, [{ op: 'truncate', path: `/${key}`, max: 0 }]).changed, key).toBe(false);
+      expect(applyPatch(base, [{ op: 'delete', path: `/${key}` }]).changed, key).toBe(false);
+    }
+    const mapped = applyPatch(JSON.parse('{"__proto__": "x", "k": "a"}') as never, [{ op: 'map', path: '/__proto__', table: { x: 'y' } }]);
+    expect(Object.keys(mapped.value as object)).toEqual(['__proto__', 'k']);
+    expect(Object.getPrototypeOf(mapped.value)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(mapped.value, '__proto__')?.value).toBe('y');
+    expect(applyPatch(base, [{ op: 'map', path: '/s', table: { constructor: 'z', toString: 'z' } }]).changed).toBe(false);
   });
 });

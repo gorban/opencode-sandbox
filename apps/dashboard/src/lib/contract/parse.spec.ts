@@ -341,9 +341,6 @@ describe('parse.number (2.5, 2.2)', () => {
     ['-0', '-0'],
     ['-0.0', '-0.0'],
     ['-0e0', '-0e0'],
-    ['-0 with a leading-zero tail (the prefix is -0)', '-01'],
-    ['a float followed by an exponent letter (the prefix is a float)', '1.5e'],
-    ['a float followed by an exponent sign (the prefix is a float)', '1.5e+'],
     ['NaN', 'NaN'],
     ['Infinity', 'Infinity'],
     ['-Infinity', '-Infinity'],
@@ -382,11 +379,6 @@ describe('parse.number (2.5, 2.2)', () => {
       ['01.5', 'parse.syntax'],
       ['0.e1', 'parse.syntax'],
       ['00', 'parse.syntax'],
-      ['-01', 'parse.number'],
-      ['1.5e', 'parse.number'],
-      ['1.5e+', 'parse.number'],
-      ['1.5.2', 'parse.number'],
-      ['1e5.2', 'parse.number'],
       ['12a', 'parse.syntax']
     ] as const) {
       expectFailure(parse(`{"a":${tail}}`), reason);
@@ -427,6 +419,22 @@ describe('parse.string (2.5)', () => {
     expectFailure(parse('{"a":[{"b":"\\ud800"}]}'), 'parse.string');
   });
 
+  it.each([
+    ['non-hex digits', '\\ud800\\uZZZZ'],
+    ['two digits', '\\ud800\\u12'],
+    ['no digits at the end of the string', '\\ud800\\u'],
+    ['three digits', '\\ud83d\\u123'],
+    ['one bad digit in four', '\\ud83d\\u12G4'],
+    ['a non-unicode escape', '\\ud83d\\x'],
+    ['a lone low surrogate then a malformed escape', '\\udc00\\uZZZZ'],
+    ['a high surrogate, a high surrogate, a malformed escape', '\\ud800\\ud800\\uZZZZ'],
+    ['an escaped NUL then a malformed escape', '\\u0000\\uZZZZ'],
+    ['a high surrogate then an unterminated escape', '\\ud800\\']
+  ])('a malformed escape after a high surrogate is parse.syntax, not parse.string: %s', (_name, content) => {
+    expectFailure(parse(`{"a":"${content}"}`), 'parse.syntax');
+    expectFailure(parse(`{"\\ud800\\uZZZZ":1}`), 'parse.syntax');
+  });
+
   it('accepts a surrogate pair and a boundary pair', () => {
     expect(parse('{"a":"\\ud800\\udc00\\udbff\\udfff"}')).toEqual({
       ok: true,
@@ -459,8 +467,12 @@ describe('TypeScript-only ordering of frames with several defects (never export 
     expectFailure(parse('{"a":"\\ud800","b":}'), 'parse.string');
   });
 
-  it('a lone high surrogate and a malformed escape after it', () => {
-    expectFailure(parse('{"a":"\\ud83d\\u12"}'), 'parse.string');
+  it('a valid number prefix followed by more number characters: the lexers disagree, so no shared row', () => {
+    // TypeScript and Python classify the prefix (`-0`, `1.5`); Rust's serde_json rejects the whole token
+    // while lexing, as parse.syntax.
+    for (const tail of ['-01', '1.5e', '1.5e+', '1.5.2', '1e5.2']) {
+      expectFailure(parse(`{"a":${tail}}`), 'parse.number');
+    }
   });
 
   it('a top level that is not an object and a float or NaN inside it: the top-level rule is first', () => {
