@@ -284,15 +284,44 @@ approving a workflow does not turn its text into host text.
   fixtures, and check they cannot imitate a host label in the list, the diagram, the run view or
   the change review.
 
-- **Workflow list.** Available workflows and active runs, with owner (operator or `-o`), mode,
-  autonomy level, status and lease state.
-- **Workflow definition.** A diagram the host generates from the compiled plan
+- **Workflow list & synchronized Fleet / Left-Nav filtering.** Available workflows and active
+  runs, with owner (operator or `-o`), mode, autonomy level, status and lease state. Fleet
+  Overview carries permanent dropdown filters for Status, Workers, Projects, and Workflows; the
+  left navigation carries a matching top-right filter toggle (opposite Fleet Overview) with a
+  distinct active-state icon and an `×` clear control. Filter state stays sticky and synchronized
+  between left navigation and Fleet Overview. Viewing or editing a workflow automatically applies
+  that workflow filter to left navigation so its sandboxes stay visible; the Orchestrator stays
+  pinned, top-level project groupings remain visible, and hosts/remotes with no matching entries
+  collapse out. Clicking a sandbox or thread displays its active workflow instance in detail with
+  a direct link to the run view.
+- **Workflow definition (Option C — view-only diagram + disk file link + `/btw` staged edits).**
+  A view-only diagram the host generates from the compiled plan
   ([prd_n1](prd_n1.md#authoring-surface-and-authored-deterministic-steps)): stages, lanes, gates
   and transitions. Each stage is marked as an LLM lane, a deterministic host action or a human
-  gate. Beside it sit the reachable effects, the limits and the plan digest.
-- **Workflow run.** The same diagram with the run's current position, per-lane state and the
-  step log. Each lane links to its sandbox thread, each gate to its Human Inbox item or
-  approval. `oc-ui@1` surfaces for the run appear here with their provenance pills.
+  gate. Beside it sit the reachable effects, the limits, the plan digest, and a clickable link
+  opening the workflow file's host folder in the system file explorer for out-of-band editing.
+  The host watches the file on disk and validates every save fail-closed, surfacing inline
+  validation errors without activating an invalid definition. Operator-requested edits or workflow
+  controls run through a `/btw` fork of the orchestrator context whose workflow-edit and
+  workflow-control tools go through explicit approval requests: staged edits switch the definition
+  view into a side-by-side diff view that continues accepting iterative follow-up prompts until
+  approved (and returns to diff view if subsequent prompts again diverge from the approved copy).
+  Approved changes notify the main orchestrator context.
+- **Workflow run (Option A — diagram canvas + right-hand Node Inspector drawer).** The same
+  diagram with the run's current position, per-lane state, and a right-hand Node Inspector drawer
+  showing the selected stage's step log, status, and linked artifacts. Each lane links to its
+  sandbox thread, each gate to its Human Inbox item or approval. `oc-ui@1` surfaces for the run
+  appear here with their provenance pills. Collapsible/expandable side panes are deferred to a
+  later PRD pass.
+- **Start / Queue Run drawer (Expanded Option A).** Supports launching multiple concurrent
+  instances of the same workflow (each with its own `instance_name` and run parameters) while
+  enforcing per-workstation and per-remote concurrency caps and orchestrator-managed queueing: an
+  agent belongs to at most one workflow at a time, while separate agents on the same workstation
+  or remote may run separate workflows (an orchestrator-of-orchestrators is deferred). The drawer
+  and queue UI account for a `Blocked` state that disables `Approve & Start Run` while upstream
+  blockers remain unresolved; automated ingestion of external `blocked by` links (such as Jira) is
+  deferred to a later PRD pass. Visual design for all views above stays with
+  **Dashboard design** ([prd_m3a1](prd_m3a1.md#design-supplement)).
 - **Change review (Wave 2 / [Gap M3.7](prd_m3.md#concrete-gaps-and-checkboxes)).** A proposed
   workflow revision arrives as a Tier A approval from `config_propose_revision`. Show what changed
   in the workflow's own terms: stages, transitions, effects, limits and templates added, removed or
@@ -339,10 +368,14 @@ minimal crew pipeline come first.
       qualification first. The views are:
       `Tier B Human Inbox` drawer (strictly separate from `Tier A Approval Inbox`), `Tier C Health
       Ribbon`, `Workflows` panel, and closed `oc-ui@1` Svelte component catalog with provenance pills.
-- [ ] Author minimal `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 1: single `ship_lane`,
-      one `safe_run` verification step, and one non-blocking `human_gate_async` gate).
+- [x] Author minimal `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 1: single `ship_lane`,
+      one `safe_run` verification step, and one non-blocking `human_gate_async` gate; implemented
+      in `oc_workflow/builtin_pipeline.py`, PR #126).
 - [ ] Extend `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 2: parallel implementor /
       adversarial-reviewer lanes and scout lane).
+- [ ] **(later PRD pass)** Collapsible/expandable workflow inspector panes, external issue-tracker
+      `blocked by` ingestion (e.g., Jira) driving the `Blocked` queue state automatically, and
+      orchestrator-of-orchestrators coordination.
 - [ ] **(decision needed)** Should `-o` be allowed to register `[Orchestrator Overlay]` dashboard
       surfaces *outside* an active workflow run (e.g., an ad-hoc project status card), or only bound
       to a `workflow_run_id`?
