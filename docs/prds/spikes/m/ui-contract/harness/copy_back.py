@@ -150,14 +150,15 @@ def write_if_changed(target, data):
     # Exclusive create refuses any existing entry, a symlink included. The mode
     # follows the caller's umask, which run.sh sets to 022.
     temporary = f"{target}.{secrets.token_hex(8)}.copy-back.tmp"
+    handle = open(temporary, "xb")  # only a file this call created is ever cleaned up below
     try:
-        with open(temporary, "xb") as handle:
+        with handle:
             handle.write(data)
+        os.replace(temporary, target)
     except BaseException:
         if os.path.lexists(temporary):
             os.unlink(temporary)
         raise
-    os.replace(temporary, target)
 
 
 def copy_fixtures(out_dir, repo_dir):

@@ -177,6 +177,25 @@ class CopyBackTest(unittest.TestCase):
         (self.repo / "crew" / "b.json").symlink_to(self.outside / "a.json")
         self.assert_refused("not a regular file")
 
+    def test_an_existing_temporary_name_is_refused_and_left_alone(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import copy_back
+        finally:
+            sys.path.pop(0)
+        target = self.repo / "crew" / "a.json"
+        squatter = self.repo / "crew" / "a.json.0000000000000000.copy-back.tmp"
+        squatter.write_text("someone else's\n")
+        original = copy_back.secrets.token_hex
+        copy_back.secrets.token_hex = lambda n: "0" * (2 * n)
+        try:
+            with self.assertRaises(FileExistsError):
+                copy_back.write_if_changed(str(target), b"new\n")
+        finally:
+            copy_back.secrets.token_hex = original
+        self.assertEqual(squatter.read_text(), "someone else's\n")
+        self.assertEqual(target.read_text(), '{"ok": 0}\n')
+
     def test_schema_mode_copies_only_the_index_and_digest(self):
         for name in ("index.json", "DIGEST", "common.schema.json"):
             (self.out / name).write_text(f"{name}\n")
