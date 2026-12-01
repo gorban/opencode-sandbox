@@ -206,6 +206,20 @@ class SonarWorkflowTests(unittest.TestCase):
             self.assertIn('deferral', text)
             self.assertIn('older', text)
 
+    def test_recovery_for_a_moving_main_does_not_require_updating_the_pr(self):
+        # PR #219 review: only a PR push starts a new producer run. When only `main` moves, the
+        # PR needs a re-run or its next push, and updating the branch is no longer required.
+        prd = (ci.ROOT / 'docs/prds/prd_k1.md').read_text()
+        table = self.prose(re.search(r'^### 6\.4 .*?(?=^### )', prd, re.M | re.S).group(0))
+        runbook = self.prose((ci.ROOT / 'docs/sonar-ci.md').read_text())
+        self.assertNotIn('(b) requires', table)
+        self.assertNotIn('`main` moved before the scan | Skips with a notice | The newer run', table)
+        self.assertIn('`main` moved before the scan | Skips with a notice | On `main`, the newer '
+                      'run publishes. For a PR, re-run its producer or wait for its next push',
+                      table)
+        self.assertIn("A PR's producer does not run again when only `main` moves", table)
+        self.assertIn('a change to `main` does not', runbook)
+
     def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
         self.assertEqual(stripped(self.producer['on']), [

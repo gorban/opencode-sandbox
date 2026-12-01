@@ -735,8 +735,9 @@ scanner in its container, as with the publisher.
 | The PR's core suites fail, or are missing, in the measurement container | `validate` fails | Fix the tests |
 | PR claim mismatch (number, head, base, repository) | `validate` fails | Investigate; possible spoofing |
 | PR's `base.sha` is older than the current `main` | Accepted. The PR is compared with the current `main` through their merge base | None needed |
-| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | A PR updates, which (b) requires anyway, or re-runs the producer. On `main`, the newer run publishes |
-| PR head or `main` moved before the scan | Skips with a notice | The newer run publishes |
+| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | On `main`, the newer run publishes. A PR's producer does not run again when only `main` moves: re-run it, or wait for the PR's next push. The branch need not be updated |
+| PR head moved before the scan | Skips with a notice | The push started a newer producer run, which publishes |
+| `main` moved before the scan | Skips with a notice | On `main`, the newer run publishes. For a PR, re-run its producer or wait for its next push |
 | No verified baseline for `M`: no receipt, a receipt from another workflow, event or commit, Sonar's latest `main` analysis is not the receipt's, or its imported counters differ | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` producer, so its consumer publishes a baseline, then re-run this one |
 | Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
 | Automatic analysis on, or the gate policy changed | Fails before the scanner | The owner restores the reviewed settings |
