@@ -1,6 +1,7 @@
 """Exercise Google registration authority using fake profiles under a scratch home."""
 
-from dataclasses import replace
+from contextlib import ExitStack
+from dataclasses import asdict, replace
 import errno
 import fcntl
 import json
@@ -24,6 +25,9 @@ FAKE_CREDENTIAL = b"synthetic fixture bytes never copied into the registration"
 FAKE_SUBJECT = b'{"id":"408903144981226013344"}'
 FAKE_BEARER = b"fixture-enrollment-bearer"
 FAKE_REFRESHED = b"fixture-reopened-bearer"
+_CATALOG_FIELD = "historical_catalog_models"
+_CATALOG_REFUSAL = "historical catalog is unavailable"
+_FLASH = "gemini-2.5-flash"
 
 
 class RegistrationTests(unittest.TestCase):
@@ -339,6 +343,268 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn(check.nonce.encode(), self.receipt.read_bytes())
         with self.assertRaises(registration.RegistrationUnavailable):
             record_cold_observation(self.journal, check, proof)
+
+    def historical_catalog(self, *, build=BUILD, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 1
+        return self.journal.read_historical_catalog(expected_build_digest=build, deadline=deadline)
+
+    def legacy_terminal_record(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        status = record_cold_observation(self.journal, check, observation)
+        return status, json.loads(self.receipt.read_bytes())
+
+    def seed_historical_receipt(self):
+        _, legacy = self.legacy_terminal_record()
+        values = legacy | {"version": 2, "enrollment_metadata_spent": 3, "cold_metadata_spent": 4,
+                           _CATALOG_FIELD: [_FLASH]}
+        self.receipt.write_text(json.dumps(values), encoding="ascii")
+        return values
+
+    def test_historical_catalog_refuses_missing_and_legacy_receipts_without_creating_evidence(self):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.assertFalse(self.root.exists())
+        status, legacy = self.legacy_terminal_record()
+        self.assertEqual(legacy["version"], 1)
+        self.assertNotIn(_CATALOG_FIELD, legacy)
+        self.assertEqual(self.journal.status(), status)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.assertEqual(json.loads(self.receipt.read_bytes()), legacy)
+
+    def test_historical_catalog_codec_is_terminal_and_closed(self):
+        valid = self.seed_historical_receipt()
+        without_models = {key: value for key, value in valid.items() if key != _CATALOG_FIELD}
+        for label, values in {
+            "missing": without_models,
+            "v1 with evidence": valid | {"version": 1},
+            "unknown": valid | {"version": 3},
+            "bool": valid | {"version": True},
+            "floating": valid | {"version": 2.0},
+            "extra": valid | {"extra": "fixture"},
+            "other-phase": valid | {"phase": "cold-checking", "check_nonce": "b" * 32},
+            "partial enrollment": valid | {"enrollment_metadata_spent": 2},
+            "partial cold": valid | {"cold_metadata_spent": 3},
+            "pending": valid | {"metadata_pending": True},
+            "wrong model": valid | {_CATALOG_FIELD: ["gemini-fixture"]},
+            "many": valid | {_CATALOG_FIELD: [_FLASH] * 2},
+            "null": valid | {_CATALOG_FIELD: None},
+            "scalar": valid | {_CATALOG_FIELD: _FLASH},
+            "nonstandard constant": valid | {_CATALOG_FIELD: float("nan")},
+        }.items():
+            with self.subTest(label=label):
+                self.receipt.write_text(json.dumps(values), encoding="ascii")
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+
+    def test_historical_catalog_refuses_non_ascii_and_duplicate_record_bytes(self):
+        valid = json.dumps(self.seed_historical_receipt())
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+        duplicate = (valid[:-1] + ', "historical_catalog_models": []}').encode("ascii")
+        other_encodings = (valid.encode(encoding) for encoding in (
+            "utf-16", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"
+        ))
+        for raw in (duplicate, *other_encodings, b'["version"]'):
+            with self.subTest(raw=raw[:30]):
+                self.receipt.write_bytes(raw)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+
+    def test_historical_catalog_checks_label_build_and_lock_identity(self):
+        valid = self.seed_historical_receipt()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog(build="b" * 64)
+        different = valid | {"enrollment": valid["enrollment"] | {"label": "another"}}
+        self.receipt.write_text(json.dumps(different), encoding="ascii")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.receipt.write_text(json.dumps(valid), encoding="ascii")
+        self.replace_private_file(self.lock)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+
+    def test_historical_catalog_preflight_refuses_invalid_deadlines_before_storage(self):
+        now = time.monotonic()
+        with patch.object(self.journal, "_registration_root", side_effect=AssertionError("storage was touched")):
+            for deadline in (False, now - 1, float("nan"), float("inf"), "future", object()):
+                with self.subTest(deadline=deadline):
+                    with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                        self.historical_catalog(deadline=deadline)
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog(build="invalid")
+
+    def test_historical_catalog_uses_a_shared_lock_and_refuses_writer_within_deadline(self):
+        self.seed_historical_receipt()
+        with self.lock.open("rb") as peer:
+            fcntl.flock(peer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertEqual(self.historical_catalog().models, (_FLASH,))
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (patch.object(registration, "_LOCK_TIME", 10),
+                  patch.object(registration.time, "monotonic", side_effect=(10, 10, 10, 10.05, 10.1)),
+                  patch.object(registration.time, "sleep") as wait):
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog(deadline=10.1)
+                wait.assert_called_once_with(.025)
+
+    def test_historical_catalog_rechecks_deadline_after_closing_all_pins(self):
+        self.seed_historical_receipt()
+        with patch.object(registration.time, "monotonic", side_effect=(10, 10, 10, 11)):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog(deadline=11)
+
+    def test_historical_catalog_refuses_held_lock_and_changed_ready_marker(self):
+        self.seed_historical_receipt()
+        for marker in (b"", b"!", b"RR"):
+            with self.subTest(marker=marker):
+                self.lock.write_bytes(marker)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+        self.lock.write_bytes(b"R")
+        real_pread = os.pread
+
+        def change_marker(fd, length, offset):
+            if length == registration._LIMIT + 1:
+                self.lock.write_bytes(b"!")
+            return real_pread(fd, length, offset)
+
+        with patch.object(registration.os, "pread", side_effect=change_marker):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+
+    def test_historical_catalog_refuses_same_byte_replacement_with_original_descriptor_open(self):
+        self.seed_historical_receipt()
+        original = self.receipt.stat()
+        real_decode = registration._decode
+
+        def replace_after_read(raw):
+            self.replace_private_file(self.receipt)
+            return real_decode(raw)
+
+        with patch.object(registration, "_decode", side_effect=replace_after_read):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.assertNotEqual(self.receipt.stat().st_ino, original.st_ino)
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+
+    def test_historical_catalog_refuses_in_place_metadata_change(self):
+        self.seed_historical_receipt()
+        real_decode = registration._decode
+
+        def change_after_read(raw):
+            info = self.receipt.stat()
+            os.utime(self.receipt, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
+            return real_decode(raw)
+
+        with patch.object(registration, "_decode", side_effect=change_after_read):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+
+    def test_historical_catalog_refuses_short_oversized_and_linked_record_reads(self):
+        self.seed_historical_receipt()
+        original = self.receipt.read_bytes()
+        real_pread = os.pread
+
+        def short(fd, length, offset):
+            raw = real_pread(fd, length, offset)
+            return raw[:-1] if length == registration._LIMIT + 1 else raw
+
+        with patch.object(registration.os, "pread", side_effect=short):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.receipt.write_bytes(original.ljust(registration._LIMIT + 1))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        other = self.slot / "fixture-record"
+        self.receipt.rename(other)
+        other.write_bytes(original)
+        self.receipt.symlink_to(other.name)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+
+    def test_historical_catalog_uses_only_read_only_pins_and_exposes_only_models(self):
+        self.seed_historical_receipt()
+        real_open = os.open
+        opened = []
+        pins = []
+
+        def read_only(path, flags, *args, **kwargs):
+            self.assertEqual(flags & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC), os.O_RDONLY)
+            if not flags & os.O_DIRECTORY:
+                opened.append(path)
+            fd = real_open(path, flags, *args, **kwargs)
+            pins.append(fd)
+            return fd
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(registration.os, "open", side_effect=read_only))
+            for operation in ("mkdir", "fsync", "fchmod", "write", "pwrite", "unlink", "rename", "replace"):
+                stack.enter_context(patch.object(registration.os, operation,
+                                                 side_effect=AssertionError("historical read attempted a write")))
+            receipt = self.historical_catalog()
+        self.assertEqual(asdict(receipt), {"models": (_FLASH,)})
+        self.assertEqual(opened, ["registration.lock", "registration.json"])
+        for fd in pins:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_historical_catalog_propagates_control_flow_and_closes_all_pins(self):
+        self.seed_historical_receipt()
+        original = self.receipt.stat()
+        real_close = os.close
+
+        def close_with_error(fd):
+            sampled = os.path.samestat(original, os.fstat(fd))
+            real_close(fd)
+            if sampled:
+                raise OSError(errno.EIO, "synthetic close failure")
+
+        for interruption in (KeyboardInterrupt(), SystemExit(1)):
+            with self.subTest(interruption=type(interruption)):
+                with (patch.object(registration, "_decode", side_effect=interruption),
+                      patch.object(registration.os, "close", side_effect=close_with_error)):
+                    with self.assertRaises(type(interruption)) as raised:
+                        self.historical_catalog()
+                self.assertIs(raised.exception, interruption)
+                self.assertEqual(self.historical_catalog().models, (_FLASH,))
+
+    def test_historical_catalog_cleanup_preserves_first_interrupt(self):
+        self.seed_historical_receipt()
+        for later_control in (None, SystemExit(1)):
+            with self.subTest(later_control=later_control):
+                self.assert_historical_catalog_cleanup_priority(KeyboardInterrupt(), later_control)
+
+    def test_historical_catalog_cleanup_preserves_first_exit(self):
+        self.seed_historical_receipt()
+        for later_control in (None, KeyboardInterrupt()):
+            with self.subTest(later_control=later_control):
+                self.assert_historical_catalog_cleanup_priority(SystemExit(1), later_control)
+
+    def assert_historical_catalog_cleanup_priority(self, first_control, later_control):
+        real_open, real_close = os.open, os.close
+        opened, closed = [], []
+        failures = {1: first_control, 2: OSError(errno.EIO, "ordinary close failure")}
+        if later_control is not None:
+            failures[3] = later_control
+
+        def remember_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        def interrupt_close(fd):
+            closed.append(fd)
+            real_close(fd)
+            if failure := failures.get(len(closed)):
+                raise failure
+
+        with (patch.object(registration.os, "open", side_effect=remember_open),
+              patch.object(registration.os, "close", side_effect=interrupt_close)):
+            with self.assertRaises((KeyboardInterrupt, SystemExit)) as raised:
+                self.historical_catalog()
+        self.assertIs(raised.exception, first_control)
+        self.assertEqual(closed, list(reversed(opened)))
 
     def test_wrong_generation_and_unstarted_cold_check_cannot_record_observation(self):
         enrollment, _ = self.enroll()

@@ -16,7 +16,8 @@ from .native_namespace import public_certificate, reserve_native_unit
 from .native_service import NativeRetirementUnconfirmed, open_cold_service, open_enrollment_service, read_host_cgroup
 from .native_transport import native_server_context, open_native_browser_listener, open_native_metadata_listener
 from .registration import (
-    ColdObservation, Enrollment, Phase, RegistrationStatus, RegistrationUnavailable, _DIRECTORY, _write_private,
+    ColdObservation, Enrollment, Phase, RegistrationStatus, RegistrationUnavailable, _DIRECTORY,
+    _historical_catalog_models, _write_private,
 )
 from .token_diagnostic import PostTokenStage, scoped_post_token, observe_post_token
 
@@ -304,7 +305,7 @@ def reopen_metadata(journal, enrollment, runtime, *, runtime_scope, destination,
             exact = _retired_phase_diagnostic(post_diagnostic, owner, service, retired=True)
             with observe_post_token(exact, PostTokenStage.COLD_COMMIT, RegistrationUnavailable):
                 committed = profile.complete_cold_custody(
-                    ColdObservation(check, True, 0, True), completion=completion, service=service,
+                    ColdObservation(check, True, 0, True), observed=observed, completion=completion, service=service,
                     acp=acp, authorized=owner.authorized,
                 )
             models = _cold_projection_models(owner, profile, enrollment, committed, journal, runtime, observed)
@@ -328,7 +329,7 @@ def _cold_projection_models(owner, profile, enrollment, committed, journal, runt
             or enrollment.label != journal.label or enrollment.build_digest != runtime.build.digest
             or type(observed) is not ColdMetadataObservation):
         raise MetadataWorkflowError("Google cold metadata projection changed")
-    return ("gemini-2.5-flash",) if "gemini-2.5-flash" in observed.gemini_models else ()
+    return _historical_catalog_models(observed.gemini_models)
 
 
 def _retire_replica(replica, service, fence, custody):
