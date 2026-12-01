@@ -1,0 +1,524 @@
+"""Offline checks for the diagnostic scope and pidfd negative control."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import struct
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from peer_identity_calibrate import (
+    _BASE_DIGEST, _hash_regular_file, _manifest, _source_receipt, _verify_imported_image,
+)
+from peer_identity_helper import one_exchange
+from peer_identity_guest import (
+    GuestPodman, PositiveControl, _bounded_run, _verify_created_relay,
+    _verify_pod_network, _verify_process_placement, calibrate, distinct_task_selfcheck,
+)
+from peer_identity_control import (
+    EvidenceError, PID_FS_MAGIC, PidfsEvidenceError, ProcessPin,
+    observe_peer, parse_start_ticks, pidfs_identity,
+    require_distinct_live_tasks,
+)
+
+
+class PidfdSelfCheckTests(unittest.TestCase):
+    def test_pidfs_fstat_can_have_no_file_type_bits(self):
+        class Call:
+            argtypes = None
+            restype = None
+
+            def __call__(self, _fd, pointer):
+                pointer._obj.f_type = PID_FS_MAGIC
+                return 0
+
+        with patch("peer_identity_control.ctypes.CDLL", return_value=SimpleNamespace(fstatfs=Call())), \
+                patch("peer_identity_control.os.uname", return_value=SimpleNamespace(machine="x86_64")), \
+                patch("peer_identity_control.os.fstat",
+                      return_value=SimpleNamespace(st_dev=7, st_ino=23, st_mode=0)):
+            self.assertEqual(pidfs_identity(9), (7, 23))
+
+    def test_distinct_live_pidfs_inodes_are_required(self):
+        with patch("peer_identity_control.pidfs_identity", side_effect=((1, 11), (1, 12))), \
+                patch("peer_identity_control.pidfd_live", return_value=True):
+            self.assertEqual(require_distinct_live_tasks(3, 4), ((1, 11), (1, 12)))
+        with patch("peer_identity_control.pidfs_identity", return_value=(1, 11)), \
+                patch("peer_identity_control.pidfd_live", return_value=True), \
+                self.assertRaises(EvidenceError):
+            require_distinct_live_tasks(3, 4)
+        with patch("peer_identity_control.pidfs_identity", side_effect=((1, 11), (1, 12))), \
+                patch("peer_identity_control.pidfd_live", side_effect=(True, False)), \
+                self.assertRaises(EvidenceError):
+            require_distinct_live_tasks(3, 4)
+
+    def test_peer_observation_retains_other_fields_when_pidfs_is_unavailable(self):
+        class SyntheticSocket:
+            family = socket.AF_UNIX
+            type = socket.SOCK_STREAM
+
+            def getsockopt(self, _level, option, _size):
+                if option == socket.SO_PEERCRED:
+                    return struct.pack("=3i", 7, 8, 9)
+                if option == getattr(socket, "SO_PEERPIDFD", 77):
+                    return struct.pack("=i", 42)
+                return b"label"
+
+            def fileno(self):
+                return 100
+
+            def getsockname(self):
+                return "/provider/provider.sock"
+
+            def getpeername(self):
+                return ""
+
+        with patch("peer_identity_control.pidfs_identity", side_effect=PidfsEvidenceError("anon_inodefs")), \
+                patch("peer_identity_control.os.fstat",
+                      return_value=SimpleNamespace(st_mode=stat.S_IFSOCK, st_dev=3, st_ino=4)), \
+                patch("peer_identity_control.os.close"):
+            record = observe_peer(SyntheticSocket())
+        self.assertEqual(record["peercred"], {"pid": 7, "uid": 8, "gid": 9})
+        self.assertIsNone(record["peerpidfd"]["pidfs"])
+        self.assertEqual(record["peerpidfd"]["fs_type"], "anon_inodefs")
+        self.assertEqual(record["local_name"]["kind"], "pathname")
+        self.assertEqual(record["peer_name"]["kind"], "anonymous")
+        self.assertIn("pid", record["receiver_namespaces"])
+
+
+class ProcessStatTests(unittest.TestCase):
+    def test_start_ticks_uses_last_command_delimiter(self):
+        fields = [b"S"] + [b"0"] * 18 + [b"12345"]
+        self.assertEqual(parse_start_ticks(b"42 (a ) tricky name) " + b" ".join(fields)), 12345)
+        with self.assertRaises(EvidenceError):
+            parse_start_ticks(b"42 (name) S 0")
+        with self.assertRaises(EvidenceError):
+            parse_start_ticks(b"42 (name) " + b" ".join(fields[:-1] + [b"-1"]))
+
+    def test_live_namespace_link_drift_is_detected(self):
+        with ProcessPin(os.getpid()) as pin:
+            real_stat = os.stat
+            def changed_live_link(path, **kwargs):
+                result = real_stat(path, **kwargs)
+                if path == "ns/user":
+                    return SimpleNamespace(st_dev=result.st_dev, st_ino=result.st_ino + 1)
+                return result
+            with patch("peer_identity_control.os.stat", side_effect=changed_live_link), \
+                    self.assertRaises(EvidenceError):
+                pin.recheck()
+
+
+class _Channel:
+    def __init__(self, data):
+        self.data = bytearray(data)
+        self.sent = bytearray()
+
+    def recv(self, count):
+        part = self.data[:count]
+        del self.data[:count]
+        return bytes(part)
+
+    def sendall(self, data):
+        self.sent.extend(data)
+
+    def settimeout(self, _seconds):
+        pass
+
+
+class HelperFrameTests(unittest.TestCase):
+    def test_helper_deadline_is_not_reset_by_partial_reads(self):
+        class SlowChannel(_Channel):
+            def recv(self, _count):
+                return super().recv(1)
+
+        channel = SlowChannel(b"N" * 32)
+        with patch("peer_identity_helper.observe_peer", return_value={}), \
+                patch("peer_identity_helper.time.monotonic", side_effect=(0.0, 0.5, 2.0)), \
+                self.assertRaises(EvidenceError):
+            one_exchange(channel, deadline=1.0)
+
+    def test_one_bounded_nonce_after_local_observation(self):
+        channel = _Channel(b"N" * 32)
+        with patch("peer_identity_helper.observe_peer", return_value={"peercred": {"pid": 1}}) as observe:
+            result = one_exchange(channel)
+        observe.assert_called_once_with(channel)
+        length, = struct.unpack("!I", channel.sent[:4])
+        self.assertEqual(length, len(channel.sent) - 4)
+        self.assertEqual(json.loads(channel.sent[4:]), result)
+        self.assertEqual(result["production_verdict"], "UNQUALIFIED")
+        self.assertEqual(result["nonce_hex"], (b"N" * 32).hex())
+
+    def test_truncated_or_extra_input_fails_closed(self):
+        for data in (b"N" * 31, b"N" * 33):
+            with self.subTest(length=len(data)), \
+                    patch("peer_identity_helper.observe_peer", return_value={}), \
+                    self.assertRaises(EvidenceError):
+                one_exchange(_Channel(data))
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_bad_helper_hash_cleans_initial_owned_scratch(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-init-", dir="/var/tmp") as root:
+            source = Path(root) / "input"
+            source.mkdir(mode=0o700)
+            for name in ("peer_identity_control.py", "peer_identity_helper.py"):
+                (source / name).write_bytes(b"synthetic helper\n")
+            case = Path(tempfile.mkdtemp(prefix="oc-peer-init-case-", dir="/var/tmp"))
+            try:
+                with patch("peer_identity_guest.tempfile.mkdtemp", return_value=str(case)), \
+                        self.assertRaises(EvidenceError):
+                    PositiveControl(object(), image="a" * 64, source_dir=source,
+                                    source_hashes={name: "0" * 64 for name in
+                                                   ("peer_identity_control.py", "peer_identity_helper.py")},
+                                    mcs_level="s0:c1,c2")
+                self.assertFalse(case.exists())
+            finally:
+                if case.exists():
+                    shutil.rmtree(case)
+
+    def test_timed_out_create_uses_only_exact_private_idfile_for_cleanup(self):
+        class Podman:
+            def __init__(self):
+                self.calls = []
+
+            def run(self, *args, **_kwargs):
+                self.calls.append(args)
+                return SimpleNamespace(returncode=1 if args[:2] == ("pod", "exists") else 0)
+
+        with tempfile.TemporaryDirectory(prefix="oc-peer-source-") as root:
+            source = Path(root)
+            bodies = {name: (name + "\n").encode() for name in
+                      ("peer_identity_control.py", "peer_identity_helper.py")}
+            for name, body in bodies.items():
+                (source / name).write_bytes(body)
+            hashes = {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()}
+            podman = Podman()
+            control = PositiveControl(podman, image="a" * 64, source_dir=source,
+                                      source_hashes=hashes, mcs_level="s0:c1,c2")
+            control.pod_create_attempted = True
+            (control.root / "pod.id").write_text("b" * 64 + "\n")
+            control.close()
+            self.assertIn(("pod", "rm", "--force", "b" * 64), podman.calls)
+            self.assertFalse(control.root.exists())
+
+    def test_cleanup_failure_preserves_original_body_exception(self):
+        class Podman:
+            def run(self, *_args, **_kwargs):
+                return SimpleNamespace(returncode=2)
+
+        control = PositiveControl.__new__(PositiveControl)
+        control._closed = False
+        control.accepted = None
+        control.listener = None
+        control.container_id = "a" * 64
+        control.pod_id = "b" * 64
+        control.podman = Podman()
+        with self.assertRaisesRegex(ValueError, "original") as caught:
+            with control:
+                raise ValueError("original")
+        self.assertTrue(any("cleanup also failed" in note for note in caught.exception.__notes__))
+
+    def test_selfcheck_kills_unpinned_child_without_masking_pidfd_failure(self):
+        child = SimpleNamespace(pid=123, kill=Mock(), wait=Mock())
+        with patch("peer_identity_guest.subprocess.Popen", return_value=child), \
+                patch("peer_identity_guest.os.pidfd_open", side_effect=OSError(5, "synthetic")), \
+                self.assertRaises(OSError):
+            distinct_task_selfcheck()
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once()
+
+    def test_process_cgroup_label_and_namespace_are_bound_to_container(self):
+        container_id = "a" * 64
+        label = "system_u:system_r:container_t:s0:c1,c2"
+        cgroup = f"0::/user.slice/libpod-{container_id}.scope\n".encode()
+        expected = SimpleNamespace(pid=123, identity={
+            "selinux_label": label,
+            "namespaces": {name: (1, number) for number, name in enumerate(
+                ("pid", "ipc", "mnt", "net", "cgroup"), 10)},
+            "cgroup_hex": cgroup.hex(),
+        })
+        broker = SimpleNamespace(identity={
+            "namespaces": {name: (2, number) for number, name in enumerate(
+                ("pid", "ipc", "mnt", "net", "cgroup"), 10)},
+        })
+        with tempfile.TemporaryDirectory(prefix="oc-peer-cgroup-") as root:
+            location = Path(root) / "user.slice" / f"libpod-{container_id}.scope"
+            location.mkdir(parents=True)
+            (location / "cgroup.procs").write_text("123\n")
+            _verify_process_placement(expected, broker, container_id, label, Path(root))
+            for wrong in ("124\n", "123\n124\n"):
+                (location / "cgroup.procs").write_text(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(EvidenceError):
+                    _verify_process_placement(expected, broker, container_id, label, Path(root))
+            (location / "cgroup.procs").write_text("123\n")
+            broker.identity["namespaces"]["pid"] = expected.identity["namespaces"]["pid"]
+            with self.assertRaises(EvidenceError):
+                _verify_process_placement(expected, broker, container_id, label, Path(root))
+
+    def test_each_generation_stages_only_verified_helper_modules(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-source-") as root:
+            source = Path(root)
+            source.chmod(0o700)
+            bodies = {
+                "peer_identity_control.py": b"control bytes\n",
+                "peer_identity_helper.py": b"helper bytes\n",
+            }
+            for name, body in bodies.items():
+                (source / name).write_bytes(body)
+            (source / "controller-private.py").write_bytes(b"never mounted\n")
+            hashes = {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()}
+            with PositiveControl(object(), image="a" * 64, source_dir=source,
+                                 source_hashes=hashes, mcs_level="s0:c1,c2") as control:
+                self.assertEqual(set(os.listdir(control.source)), set(bodies))
+                for name, body in bodies.items():
+                    self.assertEqual((control.source / name).read_bytes(), body)
+            self.assertFalse(control.root.exists())
+
+    def test_socket_close_failure_still_removes_local_scratch(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-source-") as root:
+            source = Path(root)
+            bodies = {name: (name + "\n").encode() for name in
+                      ("peer_identity_control.py", "peer_identity_helper.py")}
+            for name, body in bodies.items():
+                (source / name).write_bytes(body)
+            hashes = {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()}
+            control = PositiveControl(object(), image="a" * 64, source_dir=source,
+                                      source_hashes=hashes, mcs_level="s0:c1,c2")
+            control.listener = SimpleNamespace(close=Mock(side_effect=OSError(5, "synthetic")))
+            with self.assertRaises(EvidenceError):
+                control.close()
+            self.assertFalse(control.root.exists())
+
+    def test_two_generations_never_emit_a_direction_verdict(self):
+        first = {
+            "pod_id": "a" * 64, "container_id": "b" * 64, "nonce_hex": "01",
+            "process_label": "system_u:system_r:container_t:s0:c1,c2",
+        }
+        second = {
+            "pod_id": "c" * 64, "container_id": "d" * 64, "nonce_hex": "02",
+            "process_label": "system_u:system_r:container_t:s0:c3,c4",
+        }
+        class Control:
+            def __init__(self, result):
+                self.result = result
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def measure(self, _nonce):
+                return self.result
+
+        with patch("peer_identity_guest.distinct_task_selfcheck", return_value=[[1, 2], [1, 3]]), \
+                patch("peer_identity_guest.PositiveControl", side_effect=(Control(first), Control(second))):
+            result = calibrate(object(), image="e" * 64, source_dir="/fixture",
+                               source_hashes={})
+        self.assertEqual(result["direction_verdicts"], {
+            "relay_as_seen_by_broker": "NOT_EVALUATED",
+            "broker_as_seen_by_relay": "NOT_EVALUATED",
+        })
+        self.assertEqual(result["production_verdict"], "UNQUALIFIED")
+        self.assertIs(result["production_held_start_qualified"], False)
+        self.assertEqual(len(result["cases"]), 2)
+        self.assertTrue(all(case["cleanup"]["exact_container_pod_and_scratch_absent"]
+                            for case in result["cases"]))
+
+    def test_failed_container_removal_still_attempts_exact_pod_removal(self):
+        calls = []
+        class Podman:
+            def run(self, *args, **_):
+                calls.append(args)
+                return SimpleNamespace(returncode=2 if args[0] == "rm" else 0)
+
+        control = PositiveControl.__new__(PositiveControl)
+        control._closed = False
+        control.accepted = None
+        control.listener = None
+        control.container_id = "a" * 64
+        control.pod_id = "b" * 64
+        control.podman = Podman()
+        with self.assertRaises(EvidenceError):
+            control.close()
+        self.assertIn(("rm", "--force", "a" * 64), calls)
+        self.assertIn(("pod", "rm", "--force", "b" * 64), calls)
+
+
+class PackagePinTests(unittest.TestCase):
+    def test_source_receipt_and_imported_layer_list_must_agree(self):
+        receipt = {
+            "schema": "google-peer-source-image-v1", "requested_digest": _BASE_DIGEST,
+            "image_id": "a" * 64, "os": "linux", "architecture": "amd64",
+            "diff_ids": ["sha256:" + "b" * 64],
+        }
+        with tempfile.TemporaryDirectory(prefix="oc-peer-receipt-") as root:
+            path = Path(root) / "receipt.json"
+            raw = json.dumps(receipt).encode()
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            parsed = _source_receipt(str(path), hashlib.sha256(raw).hexdigest())
+            self.assertEqual(parsed, receipt)
+            with self.assertRaises(EvidenceError):
+                _source_receipt(str(path), "0" * 64)
+        class Podman:
+            def __init__(self, layers):
+                self.layers = layers
+
+            def run(self, *_args):
+                return SimpleNamespace(stdout=json.dumps([{
+                    "Id": receipt["image_id"], "Os": "linux", "Architecture": "amd64",
+                    "RootFS": {"Layers": self.layers},
+                }]).encode())
+        _verify_imported_image(Podman(receipt["diff_ids"]), receipt)
+        with self.assertRaises(EvidenceError):
+            _verify_imported_image(Podman(["sha256:" + "c" * 64]), receipt)
+
+    def test_pod_network_and_membership_are_pinned(self):
+        pod_id = "a" * 64
+        infra_id = "b" * 64
+        relay_id = "c" * 64
+        detail = {
+            "Id": pod_id, "CreateInfra": True,
+            "CreateCommand": ["podman", "pod", "create", "--network=none"],
+            "InfraConfig": {"HostNetwork": False, "Networks": [], "PortBindings": []},
+            "NumContainers": 2, "InfraContainerID": infra_id,
+            "Containers": [{"Id": infra_id}, {"Id": relay_id}],
+        }
+        _verify_pod_network(detail, pod_id, relay_id)
+        for changed in (
+            {"CreateCommand": ["podman", "pod", "create", "--network=host"]},
+            {"InfraConfig": {**detail["InfraConfig"], "HostNetwork": True}},
+            {"Containers": [{"Id": infra_id}, {"Id": "d" * 64}]},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(EvidenceError):
+                _verify_pod_network({**detail, **changed}, pod_id, relay_id)
+
+    def test_symlink_archive_is_refused_before_any_podman_call(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
+            directory = Path(root)
+            archive = directory / "archive.tar"
+            archive.write_bytes(b"synthetic archive")
+            archive.chmod(0o600)
+            (directory / "alias.tar").symlink_to(archive)
+            with self.assertRaises(OSError):
+                _hash_regular_file(str(directory / "alias.tar"), 1024)
+
+    def test_symlink_ancestor_is_refused_before_archive_read(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
+            directory = Path(root)
+            private = directory / "private"
+            inner = private / "inner"
+            inner.mkdir(parents=True)
+            inner.chmod(0o700)
+            archive = inner / "archive.tar"
+            archive.write_bytes(b"synthetic archive")
+            archive.chmod(0o600)
+            (directory / "alias").symlink_to(private, target_is_directory=True)
+            with self.assertRaises(OSError):
+                _hash_regular_file(str(directory / "alias" / "inner" / "archive.tar"), 1024)
+
+    def test_duplicate_manifest_key_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
+            directory = Path(root)
+            manifest = directory / "manifest.json"
+            manifest.write_bytes(b'{"schema":"one","schema":"two"}')
+            manifest.chmod(0o600)
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            with self.assertRaises(EvidenceError):
+                _manifest(str(manifest), digest)
+
+    def test_podman_invocation_uses_private_environment_and_no_shell(self):
+        with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
+            home = Path(root) / "home"
+            runtime = Path(root) / "runtime"
+            home.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            captured = []
+            def invoke(argv, env, timeout):
+                captured.append((argv, env, timeout))
+                return SimpleNamespace(returncode=0, stdout=b"ok", stderr=b"")
+            with patch("peer_identity_guest._bounded_run", side_effect=invoke):
+                result = GuestPodman(home=home, runtime_dir=runtime).run("version")
+            self.assertEqual(result.stdout, b"ok")
+            self.assertEqual(captured[0][0], ("/usr/bin/podman", "version"))
+            self.assertEqual(set(captured[0][1]), {"HOME", "XDG_RUNTIME_DIR", "PATH", "LANG"})
+            self.assertEqual(captured[0][2], 30)
+
+    def test_fixed_command_output_is_bounded_during_capture(self):
+        environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        result = _bounded_run(
+            ("/usr/bin/python3", "-c", "print('ok')"), environment, 5,
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, b"ok\n"))
+        with self.assertRaisesRegex(EvidenceError, "Unbounded Podman diagnostic"):
+            _bounded_run(
+                ("/usr/bin/python3", "-c", "import sys; sys.stdout.buffer.write(b'x' * 70000)"),
+                environment, 5,
+            )
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _bounded_run(("/usr/bin/python3", "-c", "import time; time.sleep(5)"),
+                         environment, 0.02)
+
+    def test_relay_inspection_rejects_extra_mount_and_provider_environment(self):
+        label = "s0:c1,c2"
+        detail = {
+            "Pod": "a" * 64, "Image": "b" * 64, "IsInfra": False,
+            "EffectiveCaps": [], "NetworkSettings": {"Networks": {"none": {}}},
+            "HostConfig": {
+                "Privileged": False, "ReadonlyRootfs": True,
+                "PidMode": "private", "IpcMode": "private", "CgroupMode": "private",
+                "NetworkMode": "container:infra", "Memory": 128 * 1024**2,
+                "MemorySwap": 128 * 1024**2, "PidsLimit": 64,
+                "CapDrop": ["ALL"], "CapAdd": [],
+                "SecurityOpt": ["no-new-privileges", "label=level:s0:c1,c2"],
+            },
+            "Mounts": [
+                {"Destination": "/provider", "Type": "bind", "Source": "/fixture/provider",
+                 "RW": False, "Mode": "Z", "Propagation": "rprivate",
+                 "Options": ["nosuid", "nodev", "noexec"]},
+                {"Destination": "/source", "Type": "bind", "Source": "/fixture/source",
+                 "RW": False, "Mode": "Z", "Propagation": "rprivate",
+                 "Options": ["nosuid", "nodev", "noexec"]},
+            ],
+            "Config": {
+                "Entrypoint": ["/usr/local/bin/python3"],
+                "Cmd": ["-B", "/source/peer_identity_helper.py"], "User": "0:0",
+                "Env": ["HOME=/nonexistent", "PYTHON_VERSION=3.12.0"],
+            },
+            "MountLabel": "system_u:object_r:container_file_t:" + label,
+            "ProcessLabel": "system_u:system_r:container_t:" + label,
+        }
+        arguments = {
+            "pod_id": "a" * 64, "image": "b" * 64,
+            "provider": "/fixture/provider", "source": "/fixture/source",
+            "mcs_level": label,
+        }
+        self.assertEqual(_verify_created_relay(detail, **arguments)[1], detail["MountLabel"])
+        extra = {**detail, "Mounts": [*detail["Mounts"], {"Destination": "/home"}]}
+        with self.assertRaises(EvidenceError):
+            _verify_created_relay(extra, **arguments)
+        secret = {**detail, "Config": {**detail["Config"], "Env": [*detail["Config"]["Env"], "OPENAI_API_KEY=x"]}}
+        with self.assertRaises(EvidenceError):
+            _verify_created_relay(secret, **arguments)
+        for changed in (
+            {"ProcessLabel": "unconfined_u:unconfined_r:spc_t:s0:c1,c2"},
+            {"MountLabel": "system_u:object_r:tmp_t:s0:c1,c2"},
+            {"HostConfig": {**detail["HostConfig"], "NetworkMode": "host"}},
+            {"HostConfig": {**detail["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
+            {"HostConfig": {**detail["HostConfig"], "SecurityOpt": []}},
+            {"HostConfig": {**detail["HostConfig"], "Memory": 0}},
+            {"HostConfig": {**detail["HostConfig"], "PidsLimit": 0}},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(EvidenceError):
+                _verify_created_relay({**detail, **changed}, **arguments)
+
+
+if __name__ == "__main__":
+    unittest.main()

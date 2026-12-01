@@ -1,0 +1,789 @@
+"""Guest-only synthetic prebound identity control.
+
+This is an inert measurement building block, not a complete R4 case controller.
+It has no command-line entry point. A later exact preboot package must pin its
+source/image/runtime and add the negative case matrix before execution.
+"""
+
+import json
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+from peer_identity_control import (
+    EvidenceError, ProcessPin, observe_peer, pidfd_live, require_distinct_live_tasks,
+)
+
+
+_ID = re.compile(r"[a-f0-9]{64}\Z")
+_IMAGE = re.compile(r"[a-f0-9]{64}\Z")
+_LENGTH = struct.Struct("!I")
+_REPLY_LIMIT = 8192
+_NONCE_LENGTH = 32
+_MCS = re.compile(r"[^:]+:[^:]+:[^:]+:s0:c([0-9]{1,4}),c([0-9]{1,4})\Z")
+_SO_COOKIE = getattr(socket, "SO_COOKIE", 57)
+_HELPER_FILES = ("peer_identity_control.py", "peer_identity_helper.py")
+
+
+def _only_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise EvidenceError("Duplicate synthetic reply key")
+        result[key] = value
+    return result
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise EvidenceError("Synthetic exchange exceeded its total deadline")
+    return remaining
+
+
+def _read_exact(channel, count, deadline):
+    data = bytearray()
+    while len(data) < count:
+        channel.settimeout(_remaining(deadline))
+        part = channel.recv(count - len(data))
+        if not part:
+            raise EvidenceError("Synthetic relay reply ended early")
+        data.extend(part)
+    return bytes(data)
+
+
+def _mcs(label):
+    match = _MCS.fullmatch(label)
+    if match is None:
+        raise EvidenceError("Unqualified relay SELinux label")
+    first, second = map(int, match.groups())
+    if first == second or first >= 1024 or second >= 1024:
+        raise EvidenceError("Invalid relay MCS categories")
+    return frozenset((first, second))
+
+
+def _observed_socket(listener, pathname, provider_fd):
+    fd_stat = os.fstat(listener.fileno())
+    name_stat = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
+    if not stat.S_ISSOCK(fd_stat.st_mode) or not stat.S_ISSOCK(name_stat.st_mode):
+        raise EvidenceError("Synthetic endpoint is not a socket")
+    raw_cookie = listener.getsockopt(socket.SOL_SOCKET, _SO_COOKIE, 8)
+    if len(raw_cookie) != 8:
+        raise EvidenceError("Listener socket cookie is missing")
+    label = os.getxattr(pathname, "security.selinux").rstrip(b"\0").decode("ascii")
+    after = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
+    if (name_stat.st_dev, name_stat.st_ino) != (after.st_dev, after.st_ino):
+        raise EvidenceError("Socket pathname changed during SELinux observation")
+    return {
+        "socket_fd": [fd_stat.st_dev, fd_stat.st_ino],
+        "socket_cookie": struct.unpack("=Q", raw_cookie)[0],
+        "pathname_vfs": [name_stat.st_dev, name_stat.st_ino],
+        "pathname_label": label,
+    }
+
+
+def _verify_process_placement(expected, broker, container_id, process_label,
+                              cgroup_root=Path("/sys/fs/cgroup")):
+    if expected.identity["selinux_label"] != process_label:
+        raise EvidenceError("Relay process security label differs from container")
+    for name in ("pid", "ipc", "mnt", "net", "cgroup"):
+        if expected.identity["namespaces"][name] == broker.identity["namespaces"][name]:
+            raise EvidenceError("Relay retained a host process namespace")
+    raw = bytes.fromhex(expected.identity["cgroup_hex"])
+    prefix, separator, path = raw.rstrip(b"\n").partition(b"0::/")
+    if (prefix or not separator or not path or b"\n" in path
+            or container_id.encode("ascii") not in path
+            or any(unit in (b"", b".", b"..") for unit in path.split(b"/"))):
+        raise EvidenceError("Relay cgroup is not the pinned container")
+    member_file = cgroup_root.joinpath(*[unit.decode("ascii") for unit in path.split(b"/")]) / "cgroup.procs"
+    fd = os.open(member_file, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        body = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if body != f"{expected.pid}\n".encode("ascii"):
+        raise EvidenceError("Relay container cgroup has a different process census")
+
+
+def _verify_pod_network(detail, pod_id, container_id):
+    infra = detail.get("InfraConfig") or {}
+    command = detail.get("CreateCommand") or []
+    containers = detail.get("Containers") or []
+    ids = {item.get("Id") for item in containers if type(item) is dict}
+    if (detail.get("Id") != pod_id or detail.get("CreateInfra") is not True
+            or type(command) is not list or "--network=none" not in command
+            or infra.get("HostNetwork") is not False
+            or infra.get("Networks") not in (None, [])
+            or infra.get("PortBindings") not in (None, [], {})
+            or detail.get("NumContainers") != 2 or len(containers) != 2
+            or container_id not in ids
+            or detail.get("InfraContainerID") not in ids):
+        raise EvidenceError("Synthetic pod network or membership changed")
+
+
+def _verify_created_relay(detail, *, pod_id, image, provider, source, mcs_level):
+    if (detail.get("Pod") != pod_id or detail.get("Image", "").removeprefix("sha256:") != image
+            or detail.get("IsInfra") is not False):
+        raise EvidenceError("Synthetic relay container identity changed")
+    host = detail.get("HostConfig", {})
+    if (host.get("Privileged") is not False or host.get("ReadonlyRootfs") is not True
+            or host.get("PidMode") != "private" or host.get("IpcMode") != "private"
+            or host.get("CgroupMode") != "private"
+            or host.get("Memory") != 128 * 1024**2
+            or host.get("MemorySwap") != 128 * 1024**2
+            or host.get("PidsLimit") != 64
+            or host.get("CapDrop") != ["ALL"] or host.get("CapAdd")
+            or set(host.get("SecurityOpt") or ())
+               != {"no-new-privileges", f"label=level:{mcs_level}"}
+            or host.get("NetworkMode") in (None, "host", "bridge", "slirp4netns")
+            or detail.get("EffectiveCaps") != []
+            or set((detail.get("NetworkSettings") or {}).get("Networks") or {})
+               not in (set(), {"none"})):
+        raise EvidenceError("Synthetic relay isolation flags changed")
+    mounts = detail.get("Mounts")
+    expected = {"/provider": str(provider), "/source": str(source)}
+    if type(mounts) is not list or len(mounts) != 2:
+        raise EvidenceError("Synthetic relay mount count changed")
+    for item in mounts:
+        destination = item.get("Destination")
+        if (destination not in expected or item.get("Type") != "bind"
+                or item.get("Source") != expected[destination]
+                or item.get("RW") is not False
+                or item.get("Mode") != "Z"
+                or item.get("Propagation") != "rprivate"
+                or not {"nosuid", "nodev", "noexec"} <= set(item.get("Options") or ())):
+            raise EvidenceError("Synthetic relay mount differs from pin")
+    config = detail.get("Config", {})
+    entry = config.get("Entrypoint")
+    if entry not in ("/usr/local/bin/python3", ["/usr/local/bin/python3"]):
+        raise EvidenceError("Synthetic relay entrypoint changed")
+    if config.get("Cmd") != ["-B", "/source/peer_identity_helper.py"] or config.get("User") != "0:0":
+        raise EvidenceError("Synthetic relay command changed")
+    env = config.get("Env")
+    if type(env) is not list or "HOME=/nonexistent" not in env:
+        raise EvidenceError("Synthetic relay environment changed")
+    forbidden = ("PROXY", "TOKEN", "SECRET", "AUTH", "AWS_", "GOOGLE_", "OPENAI_", "ANTHROPIC_")
+    if (any(any(mark in item.partition("=")[0].upper() for mark in forbidden) for item in env)
+            or any(item.partition("=")[0].upper().startswith("PYTHON")
+                   and item.partition("=")[0] not in {"PYTHON_VERSION", "PYTHON_SHA256"}
+                   for item in env)):
+        raise EvidenceError("Unexpected provider or network environment")
+    mount_label = detail.get("MountLabel", "")
+    process_label = detail.get("ProcessLabel", "")
+    if (process_label != f"system_u:system_r:container_t:{mcs_level}"
+            or mount_label != f"system_u:object_r:container_file_t:{mcs_level}"):
+        raise EvidenceError("Synthetic relay labels have different MCS")
+    return process_label, mount_label
+
+
+class GuestPodman:
+    """Run only fixed Podman commands in the separately approved guest account."""
+
+    def __init__(self, *, home, runtime_dir):
+        for candidate in (home, runtime_dir):
+            info = os.lstat(candidate)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise EvidenceError("Guest Podman state is not private")
+        self.env = {
+            "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime_dir),
+            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+        }
+
+    def run(self, *arguments, timeout=30, check=True):
+        argv = ("/usr/bin/podman", *arguments)
+        result = _bounded_run(argv, self.env, timeout)
+        if check and result.returncode != 0:
+            raise EvidenceError("Exact guest Podman operation failed")
+        return result
+
+    def identifier(self, *arguments):
+        value = self.run(*arguments).stdout.decode("ascii").strip()
+        if _ID.fullmatch(value) is None:
+            raise EvidenceError("Podman returned a noncanonical ID")
+        return value
+
+    def inspect(self, identifier):
+        if _ID.fullmatch(identifier) is None:
+            raise EvidenceError("Invalid inspected container ID")
+        raw = self.run("container", "inspect", identifier).stdout
+        result = json.loads(raw, object_pairs_hook=_only_object)
+        if type(result) is not list or len(result) != 1 or result[0].get("Id") != identifier:
+            raise EvidenceError("Podman inspected a different container")
+        return result[0]
+
+    def inspect_pod(self, identifier):
+        if _ID.fullmatch(identifier) is None:
+            raise EvidenceError("Invalid inspected pod ID")
+        raw = self.run("pod", "inspect", identifier).stdout
+        result = json.loads(raw, object_pairs_hook=_only_object)
+        if type(result) is not dict or result.get("Id") != identifier:
+            raise EvidenceError("Podman inspected a different pod")
+        return result
+
+    def inventory(self):
+        commands = {
+            "containers": ("ps", "--all", "--quiet"),
+            "pods": ("pod", "ps", "--quiet"),
+            "volumes": ("volume", "ls", "--quiet"),
+            "networks": ("network", "ls", "--format", "{{.Name}}"),
+        }
+        snapshot = {}
+        for kind, command in commands.items():
+            rows = self.run(*command).stdout.decode("ascii").splitlines()
+            if (len(rows) > 128 or any(not row or len(row) > 128 for row in rows)
+                    or len(rows) != len(set(rows))):
+                raise EvidenceError("Guest Podman inventory is not bounded")
+            snapshot[kind] = sorted(rows)
+        return snapshot
+
+
+def _bounded_run(argv, env, timeout):
+    """Capture a fixed command without retaining more than 64 KiB per stream."""
+    process = subprocess.Popen(
+        argv, env=env, cwd="/", stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+    outputs = {process.stdout: bytearray(), process.stderr: bytearray()}
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            for stream in outputs:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in selector.select(remaining):
+                    stream = key.fileobj
+                    data = os.read(stream.fileno(), min(65536, 65537 - len(outputs[stream])))
+                    if not data:
+                        selector.unregister(stream)
+                    else:
+                        outputs[stream].extend(data)
+                        if len(outputs[stream]) > 65536:
+                            raise EvidenceError("Unbounded Podman diagnostic")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        result = subprocess.CompletedProcess(
+            argv, process.wait(timeout=remaining),
+            bytes(outputs[process.stdout]), bytes(outputs[process.stderr]),
+        )
+    except BaseException as primary:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as error:
+                primary.add_note(f"Exact command kill failed: {error.errno}")
+        try:
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            primary.add_note(f"Exact command reap failed: {type(error).__name__}")
+        raise
+    finally:
+        close_failures = []
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                close_failures.append("pipe-close")
+        if close_failures:
+            active = sys.exc_info()[1]
+            if active is not None:
+                active.add_note("Exact command pipe close failed")
+            else:
+                raise EvidenceError("Exact command pipe close failed")
+    return result
+
+
+class PositiveControl:
+    """Own one fresh pod, container, socket and private scratch directory."""
+
+    def __init__(self, podman, *, image, source_dir, source_hashes, mcs_level):
+        if type(image) is not str or _IMAGE.fullmatch(image) is None:
+            raise EvidenceError("Unpinned relay image")
+        if type(mcs_level) is not str:
+            raise EvidenceError("Unpinned relay MCS level")
+        _mcs(f"system_u:system_r:container_t:{mcs_level}")
+        source_path = Path(source_dir)
+        if not source_path.is_absolute() or ".." in source_path.parts:
+            raise EvidenceError("Invalid helper source path")
+        source_info = os.lstat(source_path)
+        if (not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.geteuid()
+                or stat.S_IMODE(source_info.st_mode) != 0o700):
+            raise EvidenceError("Missing private helper source")
+        if (type(source_hashes) is not dict or not set(_HELPER_FILES) <= source_hashes.keys()
+                or any(type(source_hashes[name]) is not str
+                       or _ID.fullmatch(source_hashes[name]) is None for name in _HELPER_FILES)):
+            raise EvidenceError("Missing pinned helper source hashes")
+        self.podman = podman
+        self.image = image
+        self.source_dir = source_path
+        self.source_hashes = source_hashes
+        self.mcs_level = mcs_level
+        self.root = Path(tempfile.mkdtemp(prefix="oc-google-peer-", dir="/var/tmp"))
+        self.provider = self.root / "provider"
+        self.source = self.root / "source"
+        self.tmp_fd = None
+        self.root_fd = None
+        self.provider_fd = None
+        self.source_fd = None
+        try:
+            self.provider.mkdir(mode=0o700)
+            self.source.mkdir(mode=0o700)
+            self.tmp_fd = os.open("/var/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self.root_fd = os.open(self.root.name,
+                                   os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                   dir_fd=self.tmp_fd)
+            self.provider_fd = os.open("provider",
+                                       os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                       dir_fd=self.root_fd)
+            self.source_fd = os.open("source",
+                                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                     dir_fd=self.root_fd)
+            self._stage_helpers()
+        except BaseException as primary:
+            failures = []
+            for name in _HELPER_FILES:
+                try:
+                    if self.source_fd is not None:
+                        os.unlink(name, dir_fd=self.source_fd)
+                    else:
+                        (self.source / name).unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failures.append("helper-unlink")
+            for name, path in (("source", self.source), ("provider", self.provider)):
+                try:
+                    if self.root_fd is not None:
+                        os.rmdir(name, dir_fd=self.root_fd)
+                    else:
+                        path.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failures.append("directory-remove")
+            try:
+                if self.tmp_fd is not None:
+                    os.rmdir(self.root.name, dir_fd=self.tmp_fd)
+                else:
+                    self.root.rmdir()
+            except OSError:
+                failures.append("root-remove")
+            failures.extend(self._release_dirfds())
+            if failures:
+                primary.add_note("Initial synthetic scratch cleanup uncertain: "
+                                 + ",".join(failures))
+            raise
+        self.socket_path = self.provider / "provider.sock"
+        self.listener = None
+        self.accepted = None
+        self._socket_vfs = None
+        self.pod_id = None
+        self.container_id = None
+        self.pod_create_attempted = False
+        self.container_create_attempted = False
+        self._closed = False
+
+    def _read_idfile(self, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                         dir_fd=self.root_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(fd)
+            raw = os.read(fd, 66)
+            identifier = raw.rstrip(b"\n")
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_size != len(raw)
+                    or raw not in (identifier, identifier + b"\n")
+                    or _ID.fullmatch(identifier.decode("ascii")) is None):
+                raise EvidenceError("Invalid exact Podman ID file")
+            return identifier.decode("ascii")
+        finally:
+            os.close(fd)
+
+    def _release_dirfds(self):
+        failures = []
+        for name in ("source_fd", "provider_fd", "root_fd", "tmp_fd"):
+            fd = getattr(self, name, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    failures.append(name)
+                else:
+                    setattr(self, name, None)
+        return failures
+
+    def _stage_helpers(self):
+        source_fd = os.open(self.source_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        target_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            for name in _HELPER_FILES:
+                input_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                   dir_fd=source_fd)
+                try:
+                    info = os.fstat(input_fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                            or info.st_nlink != 1 or not 0 < info.st_size <= 131072):
+                        raise EvidenceError("Unpinned helper source metadata")
+                    body = bytearray()
+                    while len(body) <= 131072:
+                        piece = os.read(input_fd, min(8192, 131073 - len(body)))
+                        if not piece:
+                            break
+                        body.extend(piece)
+                    if (len(body) != info.st_size or len(body) > 131072
+                            or hashlib.sha256(body).hexdigest() != self.source_hashes[name]):
+                        raise EvidenceError("Helper source bytes differ from pin")
+                finally:
+                    os.close(input_fd)
+                output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                                    0o400, dir_fd=target_fd)
+                try:
+                    view = memoryview(body)
+                    while view:
+                        written = os.write(output_fd, view)
+                        if written <= 0:
+                            raise EvidenceError("Helper staging write made no progress")
+                        view = view[written:]
+                    os.fchmod(output_fd, 0o444)
+                    os.fsync(output_fd)
+                finally:
+                    os.close(output_fd)
+            listing_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+                                 dir_fd=target_fd)
+            try:
+                observed = set(os.listdir(listing_fd))
+            finally:
+                os.close(listing_fd)
+            if observed != set(_HELPER_FILES):
+                raise EvidenceError("Helper staging directory is not closed")
+            os.fsync(target_fd)
+        finally:
+            os.close(target_fd)
+            os.close(source_fd)
+
+    def _create(self):
+        self.pod_create_attempted = True
+        self.pod_id = self.podman.identifier(
+            "pod", "create", "--network=none", "--infra=true",
+            "--pod-id-file", str(self.root / "pod.id"),
+        )
+        if self._read_idfile("pod.id") != self.pod_id:
+            raise EvidenceError("Podman pod ID file differs from created pod")
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.settimeout(10)
+        self.listener.bind(str(self.socket_path))
+        bound = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
+        self._socket_vfs = (bound.st_dev, bound.st_ino)
+        os.chmod("provider.sock", 0o600, dir_fd=self.provider_fd, follow_symlinks=False)
+        self.listener.listen(1)
+        before = _observed_socket(self.listener, self.socket_path, self.provider_fd)
+        self.container_create_attempted = True
+        self.container_id = self.podman.identifier(
+            "container", "create", "--pod", self.pod_id, "--pull=never",
+            "--cidfile", str(self.root / "container.id"),
+            "--http-proxy=false", "--image-volume=ignore", "--log-driver=none",
+            "--restart=no", "--read-only", "--user=0:0", "--pid=private",
+            "--ipc=private", "--cgroupns=private", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--security-opt", f"label=level:{self.mcs_level}",
+            "--memory=128m", "--memory-swap=128m", "--pids-limit=64",
+            "--env", "HOME=/nonexistent",
+            "--volume", f"{self.provider}:/provider:ro,Z,nosuid,nodev,noexec",
+            "--volume", f"{self.source}:/source:ro,Z,nosuid,nodev,noexec",
+            "--entrypoint", "/usr/local/bin/python3", self.image,
+            "-B", "/source/peer_identity_helper.py",
+        )
+        if self._read_idfile("container.id") != self.container_id:
+            raise EvidenceError("Podman container ID file differs from created container")
+        _verify_pod_network(self.podman.inspect_pod(self.pod_id), self.pod_id, self.container_id)
+        detail = self.podman.inspect(self.container_id)
+        process_label, mount_label = _verify_created_relay(
+            detail, pod_id=self.pod_id, image=self.image,
+            provider=self.provider, source=self.source, mcs_level=self.mcs_level,
+        )
+        self.podman.run("start", self.container_id)
+        started = self.podman.inspect(self.container_id)
+        pid = started.get("State", {}).get("Pid")
+        if (type(pid) is not int or pid <= 0 or started.get("State", {}).get("Running") is not True
+                or started.get("ProcessLabel") != process_label):
+            raise EvidenceError("Synthetic relay process incarnation changed")
+        after = _observed_socket(self.listener, self.socket_path, self.provider_fd)
+        if (before["socket_fd"] != after["socket_fd"]
+                or before["socket_cookie"] != after["socket_cookie"]
+                or before["pathname_vfs"] != after["pathname_vfs"]
+                or tuple(after["pathname_vfs"]) != self._socket_vfs
+                or after["pathname_label"] != mount_label):
+            raise EvidenceError("Prebound endpoint changed during Podman relabel/start")
+        return pid, process_label, mount_label, after
+
+    def measure(self, nonce):
+        if type(nonce) is not bytes or len(nonce) != _NONCE_LENGTH:
+            raise EvidenceError("Invalid synthetic nonce")
+        pid, process_label, mount_label, socket_pin = self._create()
+        deadline = time.monotonic() + 30
+        with ProcessPin(os.getpid()) as broker, ProcessPin(pid) as expected:
+            _verify_process_placement(expected, broker, self.container_id, process_label)
+            self.listener.settimeout(_remaining(deadline))
+            self.accepted, _ = self.listener.accept()
+            self.accepted.settimeout(_remaining(deadline))
+            host_seen = observe_peer(self.accepted)
+            if (host_seen["peerpidfd"]["pidfs"] != expected.identity["pidfs"]
+                    or host_seen["peerpidfd"]["live"] is not True):
+                raise EvidenceError("Accepted relay peer did not match the pinned process")
+            expected.recheck()
+            self.accepted.settimeout(_remaining(deadline))
+            self.accepted.sendall(nonce)
+            self.accepted.shutdown(socket.SHUT_WR)
+            length, = _LENGTH.unpack(_read_exact(self.accepted, _LENGTH.size, deadline))
+            if not 0 < length <= _REPLY_LIMIT:
+                raise EvidenceError("Invalid synthetic reply frame")
+            reply = json.loads(_read_exact(self.accepted, length, deadline), object_pairs_hook=_only_object)
+            self.accepted.settimeout(_remaining(deadline))
+            if self.accepted.recv(1):
+                raise EvidenceError("Unexpected extra synthetic reply")
+            expected.recheck()
+            broker.recheck()
+        if (type(reply) is not dict or reply.get("nonce_hex") != nonce.hex()
+                or reply.get("role") != "relay-observed"
+                or reply.get("endpoint_sequence") != "prebound_identity_control"
+                or reply.get("production_verdict") != "UNQUALIFIED"
+                or reply.get("production_held_start_qualified") is not False
+                or type(reply.get("observation")) is not dict
+                or type(reply["observation"].get("peerpidfd")) is not dict):
+            raise EvidenceError("Relay-side observation did not match this control")
+        return {
+            "schema": "google-peer-identity-positive-v1",
+            "endpoint_sequence": "prebound_identity_control",
+            "production_held_start_qualified": False,
+            "production_verdict": "UNQUALIFIED",
+            "nonce_hex": nonce.hex(),
+            "pod_id": self.pod_id,
+            "container_id": self.container_id,
+            "host_observation": host_seen,
+            "relay_observation": reply["observation"],
+            "expected_relay": expected.identity,
+            "expected_broker": broker.identity,
+            "relay_reported_broker_pidfs_match": (
+                reply["observation"]["peerpidfd"].get("pidfs") == list(broker.identity["pidfs"])
+            ),
+            "socket": socket_pin,
+            "process_label": process_label,
+            "mount_label": mount_label,
+        }
+
+    def close(self):
+        try:
+            self._close_owned()
+        except BaseException as primary:
+            failures = self._release_dirfds()
+            if failures:
+                primary.add_note("Directory descriptor close also failed: " + ",".join(failures))
+            raise
+        failures = self._release_dirfds()
+        if failures:
+            raise EvidenceError("Directory descriptor close failed: " + ",".join(failures))
+
+    def _close_owned(self):
+        if self._closed:
+            return
+        self._closed = True
+        failures = []
+        remote_failures = []
+        for endpoint in (self.accepted, self.listener):
+            if endpoint is not None:
+                try:
+                    endpoint.close()
+                except OSError:
+                    failures.append("socket-close")
+        for kind, name in (("container", "container.id"), ("pod", "pod.id")):
+            if getattr(self, f"{kind}_id", None) is None and getattr(
+                    self, f"{kind}_create_attempted", False):
+                try:
+                    recovered = self._read_idfile(name)
+                except (OSError, EvidenceError, UnicodeDecodeError):
+                    remote_failures.append(f"{kind}-idfile")
+                else:
+                    if recovered is None:
+                        remote_failures.append(f"{kind}-create-unknown")
+                    else:
+                        setattr(self, f"{kind}_id", recovered)
+        if self.container_id is not None:
+            try:
+                result = self.podman.run("rm", "--force", self.container_id, check=False)
+                if result.returncode != 0:
+                    remote_failures.append("container")
+                elif self.podman.run("container", "exists", self.container_id, check=False).returncode != 1:
+                    remote_failures.append("container-readback")
+            except (OSError, EvidenceError, subprocess.TimeoutExpired):
+                remote_failures.append("container-operation")
+        if self.pod_id is not None:
+            try:
+                result = self.podman.run("pod", "rm", "--force", self.pod_id, check=False)
+                if result.returncode != 0:
+                    remote_failures.append("pod")
+                elif self.podman.run("pod", "exists", self.pod_id, check=False).returncode != 1:
+                    remote_failures.append("pod-readback")
+            except (OSError, EvidenceError, subprocess.TimeoutExpired):
+                remote_failures.append("pod-operation")
+        if remote_failures:
+            raise EvidenceError("Exact synthetic Podman cleanup uncertain: "
+                                + ",".join(failures + remote_failures))
+        try:
+            current = os.stat("provider.sock", dir_fd=self.provider_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            current = None
+        if ((current is not None and self._socket_vfs is None)
+                or (self._socket_vfs is not None and
+                    (current is None or (current.st_dev, current.st_ino) != self._socket_vfs
+                     or not stat.S_ISSOCK(current.st_mode)))):
+            raise EvidenceError("Owned synthetic socket pathname changed before cleanup")
+        for name in _HELPER_FILES:
+            try:
+                os.unlink(name, dir_fd=self.source_fd)
+            except OSError:
+                failures.append("scratch-helper-unlink")
+        for name in ("container.id", "pod.id"):
+            try:
+                os.unlink(name, dir_fd=self.root_fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                failures.append("scratch-idfile-unlink")
+        if current is not None:
+            try:
+                os.unlink("provider.sock", dir_fd=self.provider_fd)
+            except OSError:
+                failures.append("scratch-socket-unlink")
+        for name, parent_fd, child_fd in (
+            ("source", self.root_fd, self.source_fd),
+            ("provider", self.root_fd, self.provider_fd),
+            (self.root.name, self.tmp_fd, self.root_fd),
+        ):
+            try:
+                entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                held = os.fstat(child_fd)
+                if (not stat.S_ISDIR(entry.st_mode)
+                        or (entry.st_dev, entry.st_ino) != (held.st_dev, held.st_ino)):
+                    raise EvidenceError("Owned scratch directory identity changed")
+                os.rmdir(name, dir_fd=parent_fd)
+            except (OSError, EvidenceError):
+                failures.append("scratch-dir-remove")
+        if failures:
+            raise EvidenceError("Exact synthetic scratch cleanup uncertain: " + ",".join(failures))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _type, _value, _traceback):
+        try:
+            self.close()
+        except Exception as cleanup:
+            if _value is None:
+                raise
+            _value.add_note(f"Synthetic cleanup also failed: {cleanup}")
+        return False
+
+
+def distinct_task_selfcheck():
+    """Use two disposable same-UID children to reject singleton pidfd inodes."""
+    children = []
+    held = []
+    try:
+        for _ in range(2):
+            child = subprocess.Popen(
+                ("/usr/bin/sleep", "5"), env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            children.append(child)
+            held.append(os.pidfd_open(child.pid))
+        identities = require_distinct_live_tasks(*held)
+        return [list(item) for item in identities]
+    finally:
+        primary = sys.exc_info()[1]
+        failures = []
+        for index, child in enumerate(children):
+            try:
+                if index < len(held):
+                    if pidfd_live(held[index]):
+                        signal.pidfd_send_signal(held[index], signal.SIGKILL)
+                else:
+                    child.kill()
+            except ProcessLookupError:
+                pass
+            except OSError:
+                failures.append("signal")
+        for child in children:
+            try:
+                child.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                    child.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    failures.append("reap")
+        for pidfd in held:
+            try:
+                os.close(pidfd)
+            except OSError:
+                failures.append("pidfd-close")
+        if failures:
+            detail = "Disposable self-check cleanup uncertain: " + ",".join(failures)
+            if primary is not None:
+                primary.add_note(detail)
+            else:
+                raise EvidenceError(detail)
+
+
+def calibrate(podman, *, image, source_dir, source_hashes):
+    """Two fresh positives only; no directional or production verdict."""
+    selfcheck = distinct_task_selfcheck()
+    cases = []
+    categories = secrets.SystemRandom().sample(range(1024), 4)
+    levels = []
+    for pair in (categories[:2], categories[2:]):
+        low, high = sorted(pair)
+        levels.append(f"s0:c{low},c{high}")
+    for level in levels:
+        with PositiveControl(podman, image=image, source_dir=source_dir,
+                             source_hashes=source_hashes, mcs_level=level) as control:
+            case = control.measure(os.urandom(_NONCE_LENGTH))
+        case["cleanup"] = {"exact_container_pod_and_scratch_absent": True}
+        cases.append(case)
+    if (cases[0]["pod_id"] == cases[1]["pod_id"]
+            or cases[0]["container_id"] == cases[1]["container_id"]
+            or cases[0]["nonce_hex"] == cases[1]["nonce_hex"]
+            or _mcs(cases[0]["process_label"]) == _mcs(cases[1]["process_label"])):
+        raise EvidenceError("Calibration generations were not independent")
+    return {
+        "schema": "google-peer-identity-calibration-v1",
+        "endpoint_sequence": "prebound_identity_control",
+        "production_held_start_qualified": False,
+        "production_verdict": "UNQUALIFIED",
+        "direction_verdicts": {
+            "relay_as_seen_by_broker": "NOT_EVALUATED",
+            "broker_as_seen_by_relay": "NOT_EVALUATED",
+        },
+        "distinct_task_pidfs": selfcheck,
+        "cases": cases,
+    }
