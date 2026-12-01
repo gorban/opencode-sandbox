@@ -256,13 +256,17 @@ def process_start(pid):
     return process_identity(pid)[1]
 
 
-def verify_process(pid, started, state, entry, digest):
+def verify_process(pid, started, state, entry, digest, *, arguments=()):
+    if type(arguments) is not tuple or any(
+        type(argument) is not bytes or not argument or b"\0" in argument for argument in arguments
+    ):
+        raise ValueError("Invalid measured process arguments")
     proc = Path("/proc") / str(pid)
     source = PROJECTED_TREE / entry
     checked_node(source, directory=False, read_only=True)
     interpreter = PYTHON.resolve(strict=True)
     checked_node(interpreter, directory=False)
-    cmdline = b"\0".join((os.fsencode(PYTHON), b"-IB", os.fsencode(source), b""))
+    cmdline = b"\0".join((os.fsencode(PYTHON), b"-IB", os.fsencode(source), *arguments, b""))
     status = (proc / "status").read_text()
     uid = next(line.split()[1:] for line in status.splitlines() if line.startswith("Uid:"))
     if (process_start(pid) != started or uid != [str(state.uid)] * 4
@@ -273,7 +277,7 @@ def verify_process(pid, started, state, entry, digest):
 
 
 def verify_supervisor(pid, started, state):
-    verify_process(pid, started, state, SUPERVISOR, state.supervisor_sha256)
+    verify_process(pid, started, state, SUPERVISOR, state.supervisor_sha256, arguments=(b"--admission",))
 
 
 def in_launch_tree(supervisor, pane):

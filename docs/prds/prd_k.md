@@ -111,18 +111,26 @@ when inspected. This establishes the check identity and a scope gap. PR qualific
 - [ ] Plan routine coverage import in [prd_k1](prd_k1.md). It covers how reports reach Sonar
   without exposing a token to PR code, which code they measure, and whether GitHub's own coverage
   and code quality rules add anything. Its decisions:
-  - [ ] `(decision needed)` Choose the import path: a trusted `workflow_run` consumer with an
-        Environment-scoped token (recommended), the maintainer publisher alone, or coverage
-        floors in Actions only ([section 1](prd_k1.md#1--getting-coverage-into-sonar)). K1-A
-        also needs a merge-time gate on a current base before cutover: "Require branches to be
-        up to date" (recommended) or a reviewed merge-time verifier.
-  - [ ] `(decision needed)` Choose the measured scope, how unmeasured files count, and the
-        coverage condition ([section 2](prd_k1.md#2--what-the-report-measures)).
+  - [x] Choose the import path: **K1-A**, a trusted `workflow_run` consumer with an
+        Environment-scoped token. The owner chose it on 2026-11-30 (`docs/sonar-k1a-gate1`;
+        [section 1](prd_k1.md#1--getting-coverage-into-sonar)).
+  - [ ] `(decision needed)` Confirm the proposals in the
+        [K1-A Gate 1 walkthrough](prd_k1.md#6--k1-a-gate-1-walkthrough), including the
+        Actions policy for the consumer. The owner deferred the merge-time gate on a current
+        base on 2026-11-30. The PR #209 re-review at `92e4c75` accepted that deferral as a
+        revised Gate 1 verdict, recorded in [PRD K1](prd_k1.md#1--getting-coverage-into-sonar).
+        Both Gate 1 reviews of the walkthrough cleared at `2f4c63d`. The repository restrictions
+        found are in [section 5](prd_k1.md#5--restrictions-on-new-workflows).
+  - [ ] `(decision needed)` Choose the measured scope and how unmeasured files count
+        ([section 2](prd_k1.md#2--what-the-report-measures)). The 100% coverage condition is
+        already in the owner's quality gate.
   - [ ] `(decision needed)` Turn on GitHub's "Restrict code coverage" or "Require code quality
         results" rules. Recommended: leave both off
         ([section 3](prd_k1.md#3--githubs-own-coverage-and-code-quality-rules)).
-  - [ ] Ordering: implementation starts only after the `dashboard-gates` PR has merged
-        ([section 4](prd_k1.md#4--ordering)). Change this item and that list together.
+  - [x] Ordering ([section 4](prd_k1.md#4--ordering)): the owner chose on 2026-11-30 to
+        implement K1-A before `dashboard-gates` merges. It is on `sonar-ci-coverage`, dormant
+        until the owner switches it on ([CI coverage for SonarQube Cloud](../sonar-ci.md)).
+        Change this item and that list together.
 
 [Sonar GitHub analysis](https://docs.sonarsource.com/sonarqube-cloud/getting-started/github) ·
 [Sonar coverage import](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/test-coverage/overview) ·

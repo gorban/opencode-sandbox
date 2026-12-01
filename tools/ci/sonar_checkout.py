@@ -13,8 +13,16 @@ REPOSITORY = 'gorban/opencode-sandbox'
 ORIGIN = f'https://github.com/{REPOSITORY}.git'
 SHA = re.compile(r'[0-9a-f]{40}')
 FILE_LIMIT = 2_000_000
-TREE_LIMIT = 16_000_000
+# Bounds on the untrusted tree: about four times main's size in December 2026 (718 files,
+# 16.6 MB). A contract test runs parse_tree over the repository's own tree, so a PR that
+# would outgrow them fails its own tests first.
+FILE_COUNT_LIMIT = 10_000
+TREE_LIMIT = 64_000_000
+LISTING_LIMIT = 4_000_000
 FETCH_LIMIT = 70_000_000
+# One path component. Brackets and '=' are web route syntax ('[section]', '[...rest]',
+# '[[optional]]', '[id=matcher]'); none of these characters is special in a Sonar path pattern.
+PATH_PART = re.compile(r'[A-Za-z0-9_. @+()=\[\]-]{1,120}')
 
 
 @dataclass(frozen=True)
@@ -26,7 +34,13 @@ class Revision:
     repository: str = REPOSITORY
 
 
-def resolve(read_github, head, base, number=None):
+def resolve(read_github, head, base, number=None, *, pr_base_current=True):
+    """The revision to analyze. `base` must be the current upstream main.
+
+    With `pr_base_current=False` (the K1-A consumer), a PR need not be updated to that main: it is
+    compared with it through their merge base, as Sonar compares a PR with its latest main analysis.
+    The maintainer publisher keeps the stricter rule, where the PR's own base must be `base`.
+    """
     remote_main = read_github('git/ref/heads/main')['object']['sha']
     if base != remote_main:
         raise PublishError('The approved base is no longer the current upstream main')
@@ -38,7 +52,7 @@ def resolve(read_github, head, base, number=None):
     source, target = pr['head'], pr['base']
     if (pr['number'] != number or pr['state'] != 'open'
             or target['repo']['full_name'] != REPOSITORY or target['ref'] != 'main'
-            or target['sha'] != base or source['sha'] != head or not source.get('repo')):
+            or (pr_base_current and target['sha'] != base) or source['sha'] != head or not source.get('repo')):
         raise PublishError('The open pull request does not match the approved head and base')
     branch = source['ref']
     if not re.fullmatch(r'[A-Za-z0-9_./+-]{1,240}', branch):
@@ -117,7 +131,7 @@ def check_fetch_size(directory):
 
 def parse_tree(data):
     records = data.split(b'\0')[:-1]
-    if not data.endswith(b'\0') or not 0 < len(records) <= 2000:
+    if not data.endswith(b'\0') or not 0 < len(records) <= FILE_COUNT_LIMIT:
         raise PublishError('Git tree has an invalid file count')
     total = 0
     names = set()
@@ -126,7 +140,7 @@ def parse_tree(data):
         mode, kind, oid, count = attributes.decode('ascii').split()
         parts = name.decode('utf-8').split('/')
         if (kind != 'blob' or mode not in ('100644', '100755') or not SHA.fullmatch(oid)
-                or len(parts) > 16 or any(not re.fullmatch(r'[A-Za-z0-9_. @+()-]{1,120}', part)
+                or len(parts) > 16 or any(not PATH_PART.fullmatch(part)
                                         or part.lower() in ('.', '..', '.git') for part in parts)):
             raise PublishError('Git tree contains an unsupported file mode or path')
         size = int(count)
@@ -139,7 +153,7 @@ def parse_tree(data):
 
 
 def materialize(repo, env, revision):
-    entries = tuple(parse_tree(git(repo, env, 'ls-tree', '-rlz', revision)))
+    entries = tuple(parse_tree(git(repo, env, 'ls-tree', '-rlz', revision, limit=LISTING_LIMIT)))
     for path, oid, size, mode in entries:
         blob = git(repo, env, 'cat-file', 'blob', oid, limit=size + 2048)
         header = f'blob {size}\0'.encode('ascii')

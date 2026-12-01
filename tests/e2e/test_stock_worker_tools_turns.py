@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 from http.client import HTTPException
+import json
 from pathlib import Path
 import socket
 import sqlite3
@@ -19,11 +20,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
 from oc_openai.connection_state import ConnectionError as ProviderConnectionError
-from oc_openai.session_protocol import ReasoningVault, StreamAborted
+from oc_openai.session_protocol import ReasoningVault, StreamAborted, encode_chunk
+from stock_worker_tools_capture import FakeUpstream
 from stock_worker_tools_history import (
     MAX_BATCH, MAX_INPUT, MAX_OUTPUT, classify, digest, stock_history, stock_pair,
 )
-from stock_worker_tools_protocol import MODEL, TITLE_PROMPT, FixtureMismatch, encode_sse, response_events
+from stock_worker_tools_protocol import (
+    MODEL, PROMPT, TITLE_PROMPT, FixtureMismatch, encode_sse, expected_result, response_events,
+)
 from stock_worker_tools_stream import SyntheticResponse, project_stream, terminal_output
 from stock_worker_tools_turns import HANDOFF_END, Authority, FixtureTurns
 
@@ -101,6 +105,163 @@ class HistoryTests(unittest.TestCase):
             for tools in ([], [tool, tool], [{**tool, "type": "web_search"}], [{**tool, "strict": True}]):
                 with self.subTest(tools=tools), self.assertRaises(FixtureMismatch):
                     classify({**body, "tools": tools})
+
+
+class SocketHandoffTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="oc-stock-handoff-")
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / "handoff.sqlite"
+        self.turns = FixtureTurns(self.path, AUTHORITY)
+        self.broker, self.worker = socket.socketpair()
+        self.addCleanup(self.broker.close)
+        self.addCleanup(self.worker.close)
+        self.broker.settimeout(1)
+        self.worker.settimeout(1)
+        self.upstream = FakeUpstream("tools")
+        patch_tool = {"type": "function", "name": "patch", "parameters": {"properties": {"patchText": {}}}}
+        read_tool = {"type": "function", "name": "read", "parameters": {"properties": {"path": {}}}}
+        self.body = {"model": MODEL, "input": [user(PROMPT)], "stream": True, "store": False,
+                     "max_output_tokens": MAX_OUTPUT,
+                     "tools": [patch_tool, read_tool, {"type": "function", "name": "shell"}]}
+        self.request, stream = self.turns.dispatch(
+            AUTHORITY, SESSION, stock_history(self.body["input"]), lambda _: self.upstream.start(self.body),
+            worker=self.broker,
+        )
+        self.frames, self.usage = project_stream(stream, ReasoningVault(), ("patch",), "resp_local_test")
+        self.wire = b"".join(encode_chunk(frame) for frame in self.frames) + HANDOFF_END
+        call = call_and_result("call_worker_proof_patch", name="patch",
+                               arguments=json.dumps(self.upstream.script.arguments[0]),
+                               output=expected_result(0, self.upstream.script.workspace))
+        self.continuation = {**self.body, "input": [*self.body["input"], *call]}
+        self.history = stock_history(self.continuation["input"])
+
+    def continue_turn(self):
+        return self.turns.dispatch(AUTHORITY, SESSION, self.history, lambda _: self.upstream.start(self.continuation))
+
+    def stage_handoff(self):
+        return self.turns.settle_handoff(AUTHORITY, self.request, frames=self.frames, usage=self.usage)
+
+    def records(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT sequence, batch, frame_digest, state FROM handoff ORDER BY sequence").fetchall()
+
+    def assert_ineligible(self):
+        with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+            self.continue_turn()
+        self.assertEqual(self.upstream.writes, 1)
+        self.assertEqual(len(self.turns.records()), 1)
+        self.assertEqual([row[-1] for row in self.records()], ["pending"])
+
+    def test_durable_pending_precedes_every_byte_and_submission_precedes_continuation(self):
+        pending = self.stage_handoff()
+        expected = (1, pending.identity, hashlib.sha256(self.wire).hexdigest(), "pending")
+        self.assertEqual(self.records(), [expected])
+        self.worker.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            self.worker.recv(1)
+        self.worker.settimeout(1)
+
+        original_send = socket.socket.sendall
+        writes = []
+
+        def witness_send(peer, data):
+            self.assertIs(peer, self.broker)
+            self.assertEqual(self.records(), [expected])
+            writes.append(data)
+            return original_send(peer, data)
+
+        with patch.object(socket.socket, "sendall", witness_send):
+            self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+        self.assertEqual(b"".join(writes), self.wire)
+        with self.worker.makefile("rb") as received:
+            self.assertEqual(received.read(len(self.wire)), self.wire)
+        self.assertEqual(self.records(), [(*expected[:-1], "submitted")])
+        second, _ = self.continue_turn()
+        self.assertEqual(second.parent, pending.identity)
+        self.assertEqual(self.upstream.writes, 2)
+
+    def test_socket_terminator_race_waits_for_submitted_publication(self):
+        pending = self.stage_handoff()
+        attempting = Event()
+        completed = Event()
+        delivering_thread = current_thread()
+        original_lock = self.turns._lock
+        submit = self.turns._submit_handoff
+
+        class WitnessLock:
+            def __enter__(self):
+                if current_thread() is not delivering_thread:
+                    attempting.set()
+                original_lock.acquire()
+
+            def __exit__(self, *_args):
+                original_lock.release()
+
+        def race_from_worker():
+            try:
+                with self.worker.makefile("rb") as received:
+                    self.assertEqual(received.read(len(self.wire)), self.wire)
+                return self.continue_turn()
+            finally:
+                completed.set()
+
+        def before_submission(*args):
+            self.assertTrue(attempting.wait(2))
+            self.assertFalse(completed.is_set())
+            self.assertEqual([row[-1] for row in self.records()], ["pending"])
+            self.assertEqual(self.upstream.writes, 1)
+            return submit(*args)
+
+        with patch.object(self.turns, "_lock", WitnessLock()), \
+                patch.object(self.turns, "_submit_handoff", side_effect=before_submission), ThreadPoolExecutor() as pool:
+            result = pool.submit(race_from_worker)
+            self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+            continuation, _ = result.result(timeout=2)
+        self.assertEqual(continuation.parent, pending.identity)
+        self.assertEqual([row[-1] for row in self.records()], ["submitted"])
+        self.assertEqual(self.upstream.writes, 2)
+
+    def test_partial_socket_submission_never_qualifies_batch(self):
+        pending = self.stage_handoff()
+        original_send = socket.socket.sendall
+
+        def short_write(peer, frame):
+            original_send(peer, frame[:9])
+            raise TimeoutError("synthetic partial submission")
+
+        with patch.object(socket.socket, "sendall", short_write):
+            with self.assertRaisesRegex(TimeoutError, "partial submission"):
+                self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+        self.assertEqual(self.worker.recv(9), self.wire[:9])
+        self.assert_ineligible()
+
+    def test_disconnected_original_worker_never_qualifies_batch(self):
+        pending = self.stage_handoff()
+        self.worker.close()
+        with self.assertRaises(OSError):
+            self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+        self.assert_ineligible()
+
+    def test_revocation_after_pending_publication_blocks_all_bytes(self):
+        pending = self.stage_handoff()
+        self.turns.retire()
+        with self.assertRaisesRegex(FixtureMismatch, "Stale or expired"):
+            self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+        self.worker.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            self.worker.recv(1)
+        self.assert_ineligible()
+
+    def test_failed_eligibility_write_after_full_submission_retires_batch(self):
+        pending = self.stage_handoff()
+        with patch.object(self.turns, "_submit_handoff", side_effect=sqlite3.OperationalError("fixture fault")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "fixture fault"):
+                self.turns.deliver_handoff(AUTHORITY, self.request, pending)
+        with self.worker.makefile("rb") as received:
+            self.assertEqual(received.read(len(self.wire)), self.wire)
+        self.assert_ineligible()
+
 
 
 class FixtureTurnsTests(unittest.TestCase):
@@ -387,7 +548,7 @@ class FixtureTurnsTests(unittest.TestCase):
         pending = self.stage(request, pair)
         self.deliver(request, pending)
         self.history.extend(pair)
-        first, = self.turns.verified_records()
+        first, = self.turns.verified_evidence()[0]
         claim = self.turns._claim
         primary = sqlite3.OperationalError("synthetic error after SQLite commit")
 
@@ -399,7 +560,7 @@ class FixtureTurnsTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError) as raised:
                 self.dispatch()
         self.assertIs(raised.exception, primary)
-        settled, unresolved = self.turns.verified_records()
+        settled, unresolved = self.turns.verified_evidence()[0]
         self.assertEqual(settled, first)
         self.assertEqual(self.turns.records(), [settled, unresolved])
         self.assertEqual((unresolved["sequence"], unresolved["turn"], unresolved["parent"]),
@@ -416,7 +577,7 @@ class FixtureTurnsTests(unittest.TestCase):
                 with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute(f"UPDATE exposure SET {field} = ? WHERE sequence = ?", (1, sequence))
                 with self.assertRaisesRegex(FixtureMismatch, "needs reconciliation"):
-                    self.turns.verified_records()
+                    self.turns.verified_evidence()[0]
                 with closing(sqlite3.connect(self.path)) as db, db:
                     exact_value = (settled, unresolved)[sequence - 1][field]
                     db.execute(f"UPDATE exposure SET {field} = ? WHERE sequence = ?", (exact_value, sequence))
@@ -432,13 +593,13 @@ class FixtureTurnsTests(unittest.TestCase):
         with patch.object(self.turns, "_claim", side_effect=rollback):
             with self.assertRaises(sqlite3.OperationalError):
                 self.dispatch()
-        self.assertEqual(self.turns.verified_records(), [])
+        self.assertEqual(self.turns.verified_evidence()[0], [])
         self.assert_refused("Stale or expired")
         self.assertEqual(self.sent, [])
 
     def test_unresolved_claim_rejects_equal_sqlite_real_reservation(self):
         self.dispatch()
-        (original,) = self.turns.verified_records()
+        (original,) = self.turns.verified_evidence()[0]
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("ALTER TABLE exposure RENAME TO original_exposure")
             db.execute("""CREATE TABLE exposure AS
@@ -447,7 +608,7 @@ class FixtureTurnsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT typeof(reserved_input) FROM exposure").fetchone(), ("real",))
         self.assertEqual(self.turns.records(), [original])
         with self.assertRaisesRegex(FixtureMismatch, "needs reconciliation"):
-            self.turns.verified_records()
+            self.turns.verified_evidence()[0]
         self.assert_refused("Stale or expired")
 
     def test_overage_is_recorded_and_closes_grant(self):

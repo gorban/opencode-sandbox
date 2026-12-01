@@ -22,6 +22,11 @@ reservation explicitly in this index.
       ([I4fa](prd_i4fa.md#first-inference-and-model-switches)) — **Codex · fake-pair stock
       measurement**. This reservation covers a synthetic probe and its evidence, not public
       launcher wiring or live provider qualification.
+    - [ ] Multi-profile inference and sandbox tool acceptance ([I4fc](prd_i4fc.md)) —
+      **Codex** for Claude/Google, **AGY** for OpenAI; coordinate only the shared
+      launcher, catalog, and broker seams. This is the primary user outcome.
+    - [ ] Physical proxy safety evidence ([I4fb](prd_i4fb.md)) — **Codex**; the
+      offline LOSS check is recorded in #208, while guest and stock evidence remain open.
   - [*] Amazon Bedrock planning and qualification ([I4e](prd_i4e.md)) — **AGY**. Plan when
     ChatGPT review leaves capacity. Live Bedrock follows ChatGPT text in both placements.
 - [*] SSH remote host onboarding and first remote sandbox run

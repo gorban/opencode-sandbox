@@ -323,11 +323,12 @@ minimal crew pipeline come first.
 
 - [ ] Add `human_inbox_items` and `dashboard_surfaces` tables + TOCTOU fingerprint verification +
       `HumanDecisionReceipt` audit trail in `oc_registry.py` / `oc_daemon.py`.
-- [ ] Wave 1C: item-local `gate_kind` and `audience_role` columns, the resolver-role mapping, separate
+- [x] Wave 1C: item-local `gate_kind` and `audience_role` columns, the resolver-role mapping, separate
       stored and projected digests, the `inbox_resolve` classifier order, replacement identity
       with history and current-item indexes, and a compile-time rule that every `code_review` gate
       offers `reject`. Decided by the maintainer on 2026-11-29; see
-      [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c).
+      [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c)
+      (implemented in PR #215).
 - [ ] Expose `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`, and
       `calibration_*` MCP tools on `-o`'s private UDS RPC server (`oc_coord_rpc.py` /
       `oc_config_mcp.py`).

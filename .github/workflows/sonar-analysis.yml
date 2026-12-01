@@ -1,0 +1,128 @@
+name: oc-sandbox sonar analysis
+
+# Trusted consumer for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md section 6). GitHub loads
+# it from main only. Only `validate`, which has no token, runs PR code: it runs the PR's two core
+# suites under main's coverage harness in a network-less container. PR tests and measured source
+# can still affect the in-process coverage data, so the percentage is a reviewed quality signal,
+# not an attestation against hostile PR code. For the scanner, the PR tree is only data.
+# Dormant until the owner sets the repository variable SONAR_CI_ANALYSIS to 'on', after creating
+# the sonar-analysis environment (main only) with SONAR_TOKEN and turning automatic analysis off.
+on:
+  workflow_run:
+    workflows: [oc-sandbox sonar coverage]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: >-
+    sonar-analysis-${{ github.event.workflow_run.event == 'push' && 'main'
+    || format('{0}/{1}', github.event.workflow_run.head_repository.full_name,
+    github.event.workflow_run.head_branch) }}
+  cancel-in-progress: false
+
+jobs:
+  # No environment and no secrets: reads the producer's request and measures coverage itself.
+  validate:
+    name: Measure coverage
+    if: >-
+      vars.SONAR_CI_ANALYSIS == 'on'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.path == '.github/workflows/sonar-coverage.yml'
+      && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.validate.outputs.skip }}
+    steps:
+      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
+      # then requires that commit to be the current main tip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-request
+          path: ${{ runner.temp }}/producer
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Measure coverage with trusted code, without a Sonar token
+        id: validate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          exec python3 -IB trusted/tools/ci/sonar_ci.py validate --trusted trusted
+          --input "$RUNNER_TEMP/producer" --output "$RUNNER_TEMP/validated"
+      - if: ${{ steps.validate.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-validated
+          path: ${{ runner.temp }}/validated/
+          retention-days: 1
+          if-no-files-found: error
+
+  # The only job with the environment. Only its last step has the token.
+  scan:
+    name: Publish coverage to SonarQube Cloud
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && needs.validate.outputs.skip != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: sonar-analysis
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
+      # then requires that commit to be the current main tip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-validated
+          path: ${{ runner.temp }}/validated
+      - name: Prepare without the Sonar token
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          exec python3 -IB trusted/tools/ci/sonar_ci.py prepare --trusted trusted
+          --input "$RUNNER_TEMP/validated" --work "$RUNNER_TEMP/work"
+      - if: ${{ steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-baseline-${{ steps.prepare.outputs.main }}
+          path: ${{ runner.temp }}/baseline
+          run-id: ${{ steps.prepare.outputs.baseline-run }}
+          github-token: ${{ github.token }}
+      - name: Verify the main baseline without the Sonar token
+        if: ${{ steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          exec python3 -IB trusted/tools/ci/sonar_ci.py baseline --trusted trusted
+          --input "$RUNNER_TEMP/validated" --work "$RUNNER_TEMP/work" --baseline "$RUNNER_TEMP/baseline"
+      - name: Scan and confirm
+        id: scan
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: >-
+          exec python3 -IB trusted/tools/ci/sonar_ci.py scan --trusted trusted
+          --input "$RUNNER_TEMP/validated" --work "$RUNNER_TEMP/work" --output "$RUNNER_TEMP/baseline-out"
+      - if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-baseline-${{ github.sha }}
+          path: ${{ runner.temp }}/baseline-out/
+          retention-days: 90
+          if-no-files-found: error

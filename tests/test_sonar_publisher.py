@@ -170,16 +170,63 @@ class CheckoutTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             checkout.resolve(read, HEAD, BASE, 36)
 
+    def test_consumer_pr_need_not_be_updated_to_the_current_main(self):
+        # The third K1-A switch-on: GitHub's base.sha is main as of the PR's last push, so every PR
+        # not pushed since the latest merge failed. The consumer compares the PR with current main.
+        pr = github_pr()
+        pr['base']['sha'] = 'c' * 40
+
+        def read(endpoint):
+            return {'object': {'sha': BASE}} if endpoint == 'git/ref/heads/main' else pr
+
+        self.assertEqual(checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False), REVISION)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, BASE, 36)  # the maintainer publisher keeps its rule
+        for change in ({'state': 'closed'}, {'number': 35}):
+            with self.subTest(change=change), patch.dict(pr, change), self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        for side, key, value in (('base', 'ref', 'release'), ('head', 'sha', 'd' * 40)):
+            with self.subTest(side=side, key=key), patch.dict(pr[side], {key: value}), \
+                    self.assertRaises(PublishError):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        with self.assertRaises(PublishError):
+            checkout.resolve(read, HEAD, 'e' * 40, 36, pr_base_current=False)
+
     def test_tree_rejects_links_submodules_and_unsafe_paths(self):
         for mode, kind, path in [
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
             ('100644', 'blob', 'a/.git/config'), ('100644', 'blob', 'a/../b'),
             ('100644', 'blob', 'control\nfile'), ('100644', 'blob', 'a' * 121),
+            ('100644', 'blob', 'a/./b'), ('100644', 'blob', 'a/.GIT/b'), ('100644', 'blob', 'back\\slash'),
+            ('100644', 'blob', 'star*'), ('100644', 'blob', 'question?'), ('100644', 'blob', 'a/' * 16 + 'b'),
         ]:
             with self.subTest(path=path, mode=mode), self.assertRaises(PublishError):
                 list(checkout.parse_tree(f'{mode} {kind} {HEAD} 1\t{path}\0'.encode()))
         with self.assertRaises(PublishError):
             list(checkout.parse_tree(f'100644 blob {HEAD} 2000001\ttoo-large\0'.encode()))
+
+    def test_tree_accepts_web_route_paths(self):
+        # Main gained SvelteKit route folders, and the first K1-A switch-on failed on them.
+        paths = [
+            'docs/prds/spikes/m/web-ui/src/routes/dashboard/[section]/+page.svelte',
+            'docs/prds/spikes/m/web-ui/src/routes/dashboard/[section]/+page.ts',
+            'web/src/routes/[...rest]/+page.ts', 'web/src/routes/[[lang]]/+layout.ts',
+            'web/src/routes/item/[id=integer]/+page.ts', 'web/src/routes/(group)/@slot/page.tsx',
+        ]
+        data = ''.join(f'100644 blob {HEAD} 1\t{path}\0' for path in paths).encode()
+        self.assertEqual([str(entry[0]) for entry in checkout.parse_tree(data)], paths)
+
+    def test_tree_limits_leave_room_for_main_to_grow(self):
+        # Main was 718 files and 16.6 MB, over the old 16 MB total, when the switch-on was tried.
+        def tree(count, size):
+            return ''.join(f'100644 blob {HEAD} {size}\tf/{index}\0' for index in range(count)).encode()
+
+        self.assertEqual(len(list(checkout.parse_tree(tree(3_000, 15_000)))), 3_000)  # 45 MB
+        self.assertEqual(len(list(checkout.parse_tree(tree(checkout.FILE_COUNT_LIMIT, 1)))),
+                         checkout.FILE_COUNT_LIMIT)
+        for count, size in ((checkout.FILE_COUNT_LIMIT + 1, 1), (40, 1_700_000)):
+            with self.subTest(count=count, size=size), self.assertRaises(PublishError):
+                list(checkout.parse_tree(tree(count, size)))
 
     def test_materialization_uses_blob_bytes_even_with_git_eol_attributes(self):
         with TemporaryDirectory() as directory:
@@ -263,6 +310,22 @@ class CloudTest(unittest.TestCase):
                         cloud.task_snapshot(REVISION, TASK, SINCE)
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
                 cloud.task_snapshot(REVISION, TASK, SINCE)
+
+    def test_main_task_as_sonarqube_cloud_reports_it(self):
+        # The task from the first main scan on 2026-12-01: Sonar leaves `branch` empty for main,
+        # and the consumer refused it, so no baseline was kept.
+        main = checkout.Revision(HEAD, HEAD)
+        current = dict(ce_task(), pullRequest=None, branch=None)
+        with patch.object(cloud, 'sonar', return_value={'queue': [], 'current': current}):
+            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+            for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
+                               ('analysisId', '')]:
+                with self.subTest(key=key, value=value), patch.dict(current, {key: value}):
+                    if (key, value) == ('branch', 'main'):
+                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+                    else:
+                        with self.assertRaises(PublishError):
+                            cloud.task_snapshot(main, TASK, SINCE)
 
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
