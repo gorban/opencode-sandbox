@@ -4,18 +4,25 @@
 # Node tooling runs in a digest-pinned Podman container, and the tests run
 # third-party code, so the container gets as little as possible and SELinux
 # confinement stays on:
-#   - each run copies the working tree (git-tracked and untracked files, no
-#     .git) into a private staging directory and mounts that copy read-only
-#     with a private SELinux label; the checkout itself is never mounted;
+#   - each run copies only the paths the specs and the generator read
+#     (apps/dashboard, this harness, and the two spike fixture sources),
+#     tracked and untracked but not ignored, without .git or symlinks, into a
+#     private 0700 staging directory, and mounts that copy read-only with a
+#     private SELinux label; the checkout itself is never mounted;
 #   - the dependency cache is an overlay, so writes are discarded;
 #   - HOME and /tmp are nosuid,nodev,noexec tmpfs, the root filesystem is
 #     read-only, every capability is dropped, no-new-privileges is set, and
 #     process count and memory are capped;
 #   - every run except `install` has no network, and a missing or stale
 #     dependency cache is an error, never an implicit install.
-# The two writers run on a writable staging copy, and the host copies back
-# only their expected outputs: the fixture JSON files for `write-fixtures`,
-# and schema/index.json and schema/DIGEST for `write-schema-index`.
+# The two writers also mount the staged tree read-only. Only one host-made
+# output directory (a copy of the fixtures or schema directory) is bound
+# read-write over its place in the tree, so the container cannot replace any
+# ancestor. After the container exits, copy_back.py (host Python, isolated
+# mode) normalises and checks that output without following links, refuses
+# any entry that is not a regular file or a directory, and copies back only
+# the expected outputs: manifest.json and the fixture files it lists, or
+# schema/index.json and schema/DIGEST.
 #
 # Usage: run.sh install | test | cover | typecheck | exec <cmd...>
 #        run.sh write-fixtures | write-schema-index [--check]
@@ -31,23 +38,50 @@ cache=${OC_UIC_CACHE:-$HOME/.cache/oc-ui-contract-harness}
 install -d -m 0700 "$cache" "$cache/node_modules"
 lockhash=$(sha256sum "$here/package-lock.json" | cut -c1-64)
 name="oc-uic-harness-$$-$RANDOM"
+remove_dir() { chmod -R u+rwX -- "$1" 2>/dev/null || true; rm -rf -- "$1" 2>/dev/null || true; }
+# Remove staging directories left by killed runs. A live run holds a flock on
+# its stage's .lock file, which works across PID namespaces.
+for old in "$cache"/stage.*; do
+  [ -d "$old" ] && [ ! -L "$old" ] || continue
+  if [ -f "$old/.lock" ]; then
+    flock -n "$old/.lock" true 2>/dev/null && remove_dir "$old"
+  elif [ -n "$(find "$old" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
+    remove_dir "$old"
+  fi
+done
+# Lock the stage before it gets its .lock name, so no cleaner can see it unlocked.
 stage=$(mktemp -d "$cache/stage.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+exec 9>"$stage/.lock.new"
+flock -n 9
+mv -- "$stage/.lock.new" "$stage/.lock"
+trap 'remove_dir "$stage"' EXIT
+staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/dashboard-design/brief/fixtures
+  docs/prds/spikes/m/web-ui/fixtures)
 
-# Copy the working tree, without .git and without symlinks, into the stage.
+# Copy the staged paths, without .git and without symlinks, into the stage.
 stage_tree() {
-  (cd "$repo" && git ls-files -co --exclude-standard -z) |
-    rsync -r --times --from0 --files-from=- --no-links --exclude=.git "$repo/" "$stage/tree/"
+  (cd "$repo" && git ls-files -co --exclude-standard -z -- "${staged_paths[@]}") |
+    rsync -r --times --from0 --files-from=- --ignore-missing-args --no-links --exclude=.git \
+      "$repo/" "$stage/tree/"
 }
 
-# run NETWORK TREE_MODE NODE_MODULES_MODE -- command...
+# Make a writable copy of one staged directory for a writer to fill.
+stage_out() {
+  install -d -m 0700 "$stage/out"
+  rsync -r --times --no-links "$stage/tree/$1/" "$stage/out/"
+}
+
+# run NETWORK TREE_MODE NODE_MODULES_MODE [extra podman args...] -- command...
 run() {
-  local net=$1 tree=$2 nm=$3; shift 4
+  local net=$1 tree=$2 nm=$3; shift 3
+  local extra=()
+  while [ "$1" != -- ]; do extra+=("$1"); shift; done
+  shift
   podman run --rm --name "$name" --network="$net" --http-proxy=false --userns=keep-id \
     --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 --memory=4g \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g --tmpfs /h:rw,nosuid,nodev,noexec,size=256m \
     -e HOME=/h -e npm_config_update_notifier=false -e npm_config_fund=false -e npm_config_audit=false \
-    -v "$stage/tree:/work/repo:$tree" -v "$cache/node_modules:/work/node_modules:$nm" \
+    -v "$stage/tree:/work/repo:$tree" -v "$cache/node_modules:/work/node_modules:$nm" "${extra[@]}" \
     -w "/work/repo/$rel_harness" "$image" "$@"
 }
 
@@ -75,22 +109,21 @@ case $cmd in
   typecheck) run none ro,Z O -- node /work/node_modules/typescript/bin/tsc -p ./tsconfig.json "$@" ;;
   exec) run none ro,Z O -- "$@" ;;
   write-fixtures)
-    run none rw,Z O -- node "/work/repo/$rel_lib/fixtures/generate/main.mjs" "$@"
-    out=$stage/tree/$rel_lib/fixtures
-    if [ -n "$(find "$out" -type l -print -quit)" ]; then echo "run.sh: generator output holds a symlink; nothing copied" >&2; exit 1; fi
-    # Copy back only JSON files; delete JSON files the generator no longer writes.
-    rsync -r --checksum --no-links --delete --include='*/' --include='*.json' --exclude='*' \
-      "$out/" "$repo/$rel_lib/fixtures/" ;;
+    [ $# -eq 0 ] || { echo "run.sh: write-fixtures takes no arguments" >&2; exit 2; }
+    stage_out "$rel_lib/fixtures"
+    run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/fixtures:rw,Z" -- \
+      node "/work/repo/$rel_lib/fixtures/generate/main.mjs"
+    python3 -I -B "$here/copy_back.py" fixtures "$stage/out" "$repo/$rel_lib/fixtures" ;;
   write-schema-index)
-    if [ "${1:-}" = --check ]; then
+    if [ $# -eq 1 ] && [ "$1" = --check ]; then
       run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts" --check
+    elif [ $# -eq 0 ]; then
+      stage_out "$rel_lib/contract/schema"
+      run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/contract/schema:rw,Z" -- \
+        "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts"
+      python3 -I -B "$here/copy_back.py" schema "$stage/out" "$repo/$rel_lib/contract/schema"
     else
-      run none rw,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts" "$@"
-      for f in index.json DIGEST; do
-        src=$stage/tree/$rel_lib/contract/schema/$f
-        [ -f "$src" ] && [ ! -L "$src" ] || { echo "run.sh: $f missing from output" >&2; exit 1; }
-        cp -- "$src" "$repo/$rel_lib/contract/schema/$f"
-      done
+      echo "run.sh: write-schema-index takes no arguments or exactly --check" >&2; exit 2
     fi ;;
   *) echo "usage: run.sh install|test|cover|typecheck|exec <cmd...>|write-fixtures|write-schema-index [--check]" >&2; exit 2 ;;
 esac

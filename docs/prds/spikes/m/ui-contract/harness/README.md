@@ -7,21 +7,47 @@ It is never shipped. When the base is seeded, the lane asks the foundation lane 
 dev dependencies and deletes this directory in the same change.
 
 `run.sh` runs Node in a digest-pinned `node:24-alpine` Podman container. Tests execute
-third-party code, so the container is kept to a minimum:
+third-party code, so the container gets as little as possible and SELinux confinement stays on:
 
-- **Repository:** mounted read-only, with SELinux labelling disabled for the container rather than
-  relabelling the checkout.
+- **Source:** the checkout is never mounted.
+  - Each run copies only the paths the specs and the generator read into a private 0700
+    staging directory under the cache, and mounts that copy read-only with a private SELinux
+    label.
+  - The paths are `apps/dashboard`, this directory, and the two spike fixture sources under
+    `docs/prds/spikes/m/`.
+  - The copy holds tracked files and untracked files that are not ignored, never `.git` and never
+    symlinks.
+  - Untracked files elsewhere in the checkout are not visible.
 - **Dependency cache:** mounted as an overlay, so anything written there is discarded.
-- **Container:** `HOME` and `/tmp` are tmpfs, the root filesystem is read-only, every capability
-  is dropped, and `no-new-privileges` is set.
-- **Install:** `npm ci --ignore-scripts` of the committed lockfile into a cache outside the
-  repository (`$OC_UIC_CACHE`, default `~/.cache/oc-ui-contract-harness`). It is the only step
-  with network access, and the host's npm configuration is never read.
+- **Container:** `HOME` and `/tmp` are `nosuid,nodev,noexec` tmpfs, and the root filesystem is
+  read-only. Every capability is dropped, `no-new-privileges` is set, process count and memory
+  are capped, and the host proxy is not passed in.
+- **Install:** `run.sh install` runs `npm ci --ignore-scripts` of the committed lockfile into a
+  cache outside the repository (`$OC_UIC_CACHE`, default `~/.cache/oc-ui-contract-harness`).
+  - It is the only step with network access, and the host's npm configuration is never read.
+  - Every other command fails if the cache is missing or stale. It never installs implicitly.
 
-Only two commands write to the repository, and each mounts just its own directory read-write:
-`write-fixtures` (the fixture generator) and `write-schema-index` (`index.json` and `DIGEST`).
+Only two commands change the checkout, and neither mounts it. Each mounts the staged tree
+read-only and binds one host-made output directory, a copy of the fixtures or schema directory,
+read-write in its place, so the container cannot replace any ancestor. After the container exits,
+`copy_back.py` runs on the host with `python3 -I -B`. It treats the output as hostile:
+
+- It walks the output without following links and makes every entry owner-readable, so nothing
+  can hide below an unreadable directory.
+- It refuses any entry that is not a regular file or a directory, any file with more than one
+  link, and output beyond 4,096 entries, 4 MiB per file or 64 MiB in total.
+- It reads only the expected files, each opened with `O_NOFOLLOW`:
+  - `write-fixtures`: `manifest.json` and the files it lists, each name checked against the
+    fixture path rule. Files the previous manifest listed and the new one does not are deleted.
+    `conformance/` and tool configuration names are never written or deleted.
+  - `write-schema-index`: `schema/index.json` and `schema/DIGEST`. With `--check` the command runs
+    read-only.
+
+Stale staging directories from killed runs are found by `flock` on each stage's lock file and
+removed at start.
 
 ```bash
+docs/prds/spikes/m/ui-contract/harness/run.sh install              # once, and after a lockfile change
 docs/prds/spikes/m/ui-contract/harness/run.sh test                 # all specs
 docs/prds/spikes/m/ui-contract/harness/run.sh test contract/parse  # specs matching a filter
 docs/prds/spikes/m/ui-contract/harness/run.sh cover                # 100% line, branch, function, statement gate
@@ -34,7 +60,7 @@ docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index   # regenerate 
 docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index --check
 ```
 
-Inside the container the repository is at `/work/repo` and dependencies at `/work/node_modules`.
+Inside the container the staged copy is at `/work/repo` and dependencies at `/work/node_modules`.
 Vitest's root is `/work`, so its caches stay out of the source tree.
 
 Pinned dev dependencies: `ajv` 8.20.0 (the walkthrough's checked version), `vitest` and
