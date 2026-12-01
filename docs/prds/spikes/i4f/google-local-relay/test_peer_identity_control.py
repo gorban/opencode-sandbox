@@ -294,6 +294,21 @@ class CalibrationTests(unittest.TestCase):
             distinct_task_selfcheck()
         self.assertEqual(close.call_count, 2)
 
+    def test_selfcheck_cleanup_interrupt_keeps_primary_as_cause(self):
+        children = [SimpleNamespace(pid=101, wait=Mock(side_effect=KeyboardInterrupt())),
+                    SimpleNamespace(pid=102, wait=Mock())]
+        with patch("peer_identity_guest.subprocess.Popen", side_effect=children), \
+                patch("peer_identity_guest.os.pidfd_open", side_effect=(11, 12)), \
+                patch("peer_identity_guest.require_distinct_live_tasks",
+                      side_effect=RuntimeError("primary")), \
+                patch("peer_identity_guest.pidfd_live", return_value=False), \
+                patch("peer_identity_guest.os.close") as close, \
+                self.assertRaises(KeyboardInterrupt) as caught:
+            distinct_task_selfcheck()
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+        self.assertEqual(str(caught.exception.__cause__), "primary")
+        self.assertEqual(close.call_count, 2)
+
     def test_process_cgroup_label_and_namespace_are_bound_to_container(self):
         container_id = "a" * 64
         label = "system_u:system_r:container_t:s0:c1,c2"
@@ -440,6 +455,9 @@ class PackagePinTests(unittest.TestCase):
             self.assertEqual(parsed, receipt)
             with self.assertRaises(CalibrationEvidenceError):
                 _source_receipt(str(path), "0" * 64)
+            path.chmod(0o644)
+            with self.assertRaises(CalibrationEvidenceError):
+                _source_receipt(str(path), hashlib.sha256(raw).hexdigest())
         class Podman:
             def __init__(self, layers):
                 self.layers = layers
@@ -482,14 +500,101 @@ class PackagePinTests(unittest.TestCase):
                            "PortBindings": {}},
             "NetworkSettings": {"Ports": {}, "Networks": {}},
         }
-        self.assertEqual(_verify_infra_network(detail, pod_id, infra_id), 123)
+        self.assertEqual(_verify_infra_network(detail, pod_id, infra_id,
+                                               require_running=True), 123)
+        stopped = {**detail, "State": {"Running": False, "Pid": 0}}
+        self.assertIsNone(_verify_infra_network(stopped, pod_id, infra_id,
+                                                require_running=False))
+        with self.assertRaises(EvidenceError):
+            _verify_infra_network(stopped, pod_id, infra_id, require_running=True)
+        populated = {**detail, "NetworkSettings": {
+            "Ports": {}, "Networks": {"none": {"NetworkID": "none", "IPAddress": "",
+                                                 "Gateway": "", "MacAddress": ""}},
+        }}
+        self.assertEqual(_verify_infra_network(populated, pod_id, infra_id,
+                                               require_running=True), 123)
         for changed in (
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "pasta"}},
             {"HostConfig": {**detail["HostConfig"], "PortBindings": {"80/tcp": [{}]}}},
             {"NetworkSettings": {**detail["NetworkSettings"], "Ports": {"80/tcp": [{}]}}},
+            {"NetworkSettings": {"Ports": {}, "Networks": {
+                "none": {"IPAddress": "10.88.0.5", "Gateway": "10.88.0.1"}}}},
         ):
             with self.subTest(changed=changed), self.assertRaises(EvidenceError):
-                _verify_infra_network({**detail, **changed}, pod_id, infra_id)
+                _verify_infra_network({**detail, **changed}, pod_id, infra_id,
+                                      require_running=True)
+
+    def test_new_pod_starts_before_live_infra_process_is_pinned(self):
+        pod_id, infra_id, relay_id = "a" * 64, "b" * 64, "c" * 64
+        process_label = "system_u:system_r:container_t:s0:c1,c2"
+        mount_label = "system_u:object_r:container_file_t:s0:c1,c2"
+
+        class Podman:
+            def __init__(self):
+                self.started = False
+                self.calls = []
+
+            def identifier(self, *args):
+                self.calls.append(args[:2])
+                name, value = (("--pod-id-file", pod_id) if args[:2] == ("pod", "create")
+                               else ("--cidfile", relay_id))
+                Path(args[args.index(name) + 1]).write_text(value + "\n")
+                return value
+
+            def inspect_pod(self, _identifier):
+                return {
+                    "Id": pod_id, "CreateInfra": True,
+                    "CreateCommand": ["podman", "pod", "create", "--network=none"],
+                    "InfraConfig": {"HostNetwork": False, "Networks": [], "PortBindings": []},
+                    "NumContainers": 2, "InfraContainerID": infra_id,
+                    "Containers": [{"Id": infra_id}, {"Id": relay_id}],
+                }
+
+            def inspect(self, identifier):
+                self.calls.append(("inspect", identifier, self.started))
+                if identifier == infra_id:
+                    return {
+                        "Id": infra_id, "Pod": pod_id, "IsInfra": True,
+                        "State": {"Running": self.started, "Pid": 101 if self.started else 0},
+                        "HostConfig": {"NetworkMode": "none", "Privileged": False,
+                                       "PortBindings": {}},
+                        "NetworkSettings": {"Ports": {}, "Networks": {}},
+                    }
+                return {"State": {"Running": self.started, "Pid": 102 if self.started else 0},
+                        "ProcessLabel": process_label}
+
+            def run(self, *args, **_kwargs):
+                self.calls.append(args)
+                if args[:2] == ("pod", "start"):
+                    self.started = True
+                return SimpleNamespace(returncode=1 if "exists" in args else 0)
+
+        def observed(listener, _pathname, provider_fd):
+            name = os.stat("provider.sock", dir_fd=provider_fd, follow_symlinks=False)
+            descriptor = os.fstat(listener.fileno())
+            return {"socket_fd": [descriptor.st_dev, descriptor.st_ino],
+                    "socket_cookie": 1, "pathname_vfs": [name.st_dev, name.st_ino],
+                    "pathname_label": mount_label}
+
+        with tempfile.TemporaryDirectory(prefix="oc-peer-source-") as root:
+            source = Path(root)
+            bodies = {name: (name + "\n").encode() for name in
+                      ("peer_identity_control.py", "peer_identity_helper.py")}
+            for name, body in bodies.items():
+                (source / name).write_bytes(body)
+            hashes = {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()}
+            podman = Podman()
+            with patch("peer_identity_guest._observed_socket", side_effect=observed), \
+                    patch("peer_identity_guest._verify_created_relay",
+                          return_value=(process_label, mount_label)), \
+                    PositiveControl(podman, image="d" * 64, source_dir=source,
+                                    source_hashes=hashes, mcs_level="s0:c1,c2") as control:
+                self.assertEqual(control._create()[0], 102)
+                self.assertEqual(control.infra_pid, 101)
+                self.assertLess(podman.calls.index(("inspect", infra_id, False)),
+                                podman.calls.index(("pod", "start", pod_id)))
+                self.assertLess(podman.calls.index(("pod", "start", pod_id)),
+                                podman.calls.index(("inspect", infra_id, True)))
 
     def test_symlink_archive_is_refused_before_any_podman_call(self):
         with tempfile.TemporaryDirectory(prefix="oc-peer-offline-") as root:
@@ -598,6 +703,15 @@ class PackagePinTests(unittest.TestCase):
             "HostConfig": {**detail["HostConfig"], "SecurityOpt": ["no-new-privileges"]},
         }
         self.assertEqual(_verify_created_relay(real_shape, **arguments)[1], detail["MountLabel"])
+        expanded_caps = [
+            "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
+            "CAP_NET_BIND_SERVICE", "CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP",
+            "CAP_SETUID", "CAP_SYS_CHROOT",
+        ]
+        expanded = {**real_shape, "HostConfig": {
+            **real_shape["HostConfig"], "CapDrop": expanded_caps,
+        }}
+        self.assertEqual(_verify_created_relay(expanded, **arguments)[1], detail["MountLabel"])
         extra = {**detail, "Mounts": [*detail["Mounts"], {"Destination": "/home"}]}
         with self.assertRaises(EvidenceError):
             _verify_created_relay(extra, **arguments)
@@ -610,6 +724,8 @@ class PackagePinTests(unittest.TestCase):
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "host"}},
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "ns:/run/netns/other"}},
             {"HostConfig": {**detail["HostConfig"], "NetworkMode": "container:" + "e" * 64}},
+            {"NetworkSettings": {"Networks": {}, "Ports": {"80/tcp": [{}]}}},
+            {"NetworkSettings": {"Networks": {"none": {"IPAddress": "10.88.0.5"}}}},
             {"HostConfig": {**detail["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
             {"HostConfig": {**detail["HostConfig"], "SecurityOpt": []}},
             {"HostConfig": {**detail["HostConfig"], "Memory": 0}},

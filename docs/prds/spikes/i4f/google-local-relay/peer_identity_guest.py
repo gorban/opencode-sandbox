@@ -33,6 +33,15 @@ _NONCE_LENGTH = 32
 _MCS = re.compile(r"[^:]+:[^:]+:[^:]+:s0:c([0-9]{1,4}),c([0-9]{1,4})\Z")
 _SO_COOKIE = getattr(socket, "SO_COOKIE", 57)
 _HELPER_FILES = ("peer_identity_control.py", "peer_identity_helper.py")
+_NETWORK_LEAK_FIELDS = (
+    "Gateway", "IPAddress", "IPv6Gateway", "GlobalIPv6Address", "MacAddress",
+    "SecondaryIPAddresses", "SecondaryIPv6Addresses",
+)
+_PODMAN_DEFAULT_CAPS = frozenset({
+    "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
+    "CAP_NET_BIND_SERVICE", "CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP",
+    "CAP_SETUID", "CAP_SYS_CHROOT",
+})
 
 
 def _only_object(pairs):
@@ -174,20 +183,36 @@ def _verify_pod_network(detail, pod_id, container_id):
     return detail["InfraContainerID"]
 
 
-def _verify_infra_network(detail, pod_id, infra_id):
+def _network_has_no_route(settings):
+    if type(settings) is not dict or settings.get("Ports") not in (None, {}, []):
+        return False
+    networks = settings.get("Networks")
+    if networks is None:
+        networks = {}
+    if type(networks) is not dict or set(networks) not in (set(), {"none"}):
+        return False
+    if any(settings.get(field) for field in _NETWORK_LEAK_FIELDS):
+        return False
+    return all(type(value) is dict and not any(value.get(field) for field in _NETWORK_LEAK_FIELDS)
+               for value in networks.values())
+
+
+def _verify_infra_network(detail, pod_id, infra_id, *, require_running):
     host = detail.get("HostConfig") or {}
     settings = detail.get("NetworkSettings") or {}
     state = detail.get("State") or {}
     pid = state.get("Pid")
     if (detail.get("Id") != infra_id or detail.get("Pod") != pod_id
-            or detail.get("IsInfra") is not True or state.get("Running") is not True
-            or type(pid) is not int or pid <= 0
+            or detail.get("IsInfra") is not True
+            or (require_running and (state.get("Running") is not True
+                                     or type(pid) is not int or pid <= 0))
+            or (not require_running and (state.get("Running") is not False
+                                         or type(pid) is not int or pid != 0))
             or host.get("NetworkMode") != "none" or host.get("Privileged") is not False
             or host.get("PortBindings") not in (None, {}, [])
-            or settings.get("Ports") not in (None, {}, [])
-            or settings.get("Networks") not in (None, {}, {"none": {}})):
+            or not _network_has_no_route(settings)):
         raise EvidenceError("Pinned pod infra network or process changed")
-    return pid
+    return pid if require_running else None
 
 
 def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, mcs_level):
@@ -195,13 +220,18 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
             or detail.get("IsInfra") is not False):
         raise EvidenceError("Synthetic relay container identity changed")
     host = detail.get("HostConfig", {})
+    network = detail.get("NetworkSettings") or {}
+    drops = host.get("CapDrop")
+    normalized_drops = ({value.upper() for value in drops}
+                        if type(drops) is list and all(type(value) is str for value in drops)
+                        else set())
     if (host.get("Privileged") is not False or host.get("ReadonlyRootfs") is not True
             or host.get("PidMode") != "private" or host.get("IpcMode") != "private"
             or host.get("CgroupMode") != "private"
             or host.get("Memory") != 128 * 1024**2
             or host.get("MemorySwap") != 128 * 1024**2
             or host.get("PidsLimit") != 64
-            or host.get("CapDrop") != ["ALL"] or host.get("CapAdd")
+            or normalized_drops not in ({"ALL"}, _PODMAN_DEFAULT_CAPS) or host.get("CapAdd")
             or host.get("SecurityOpt") not in (
                 ["no-new-privileges"],
                 ["no-new-privileges", f"label=level:{mcs_level}"],
@@ -212,8 +242,7 @@ def _verify_created_relay(detail, *, pod_id, infra_id, image, provider, source, 
             or host.get("PublishAllPorts") not in (None, False)
             or host.get("Devices") not in (None, [])
             or detail.get("EffectiveCaps") not in (None, [])
-            or set((detail.get("NetworkSettings") or {}).get("Networks") or {})
-               not in (set(), {"none"})):
+            or not _network_has_no_route(network)):
         raise EvidenceError("Synthetic relay isolation flags changed")
     mounts = detail.get("Mounts")
     expected = {"/provider": str(provider), "/source": str(source)}
@@ -591,17 +620,22 @@ class PositiveControl:
             self.podman.inspect_pod(self.pod_id), self.pod_id, self.container_id,
         )
         infra_detail = self.podman.inspect(self.infra_id)
-        self.infra_pid = _verify_infra_network(infra_detail, self.pod_id, self.infra_id)
+        _verify_infra_network(infra_detail, self.pod_id, self.infra_id, require_running=False)
         detail = self.podman.inspect(self.container_id)
         process_label, mount_label = _verify_created_relay(
             detail, pod_id=self.pod_id, infra_id=self.infra_id, image=self.image,
             provider=self.provider, source=self.source, mcs_level=self.mcs_level,
         )
-        self.podman.run("start", self.container_id)
+        self.podman.run("pod", "start", self.pod_id)
+        started_infra = self.podman.inspect(self.infra_id)
+        self.infra_pid = _verify_infra_network(
+            started_infra, self.pod_id, self.infra_id, require_running=True,
+        )
         started = self.podman.inspect(self.container_id)
         pid = started.get("State", {}).get("Pid")
         if (type(pid) is not int or pid <= 0 or started.get("State", {}).get("Running") is not True
-                or started.get("ProcessLabel") != process_label):
+                or started.get("ProcessLabel") != process_label
+                or started.get("EffectiveCaps") not in (None, [])):
             raise EvidenceError("Synthetic relay process incarnation changed")
         after = _observed_socket(self.listener, self.socket_path, self.provider_fd)
         if (before["socket_fd"] != after["socket_fd"]
@@ -850,6 +884,8 @@ def distinct_task_selfcheck():
             if failures:
                 control_error.add_note("Disposable self-check cleanup also failed: "
                                        + ",".join(failures))
+            if primary_error is not None:
+                raise control_error from primary_error
             raise control_error
         if failures:
             detail = "Disposable self-check cleanup uncertain: " + ",".join(failures)

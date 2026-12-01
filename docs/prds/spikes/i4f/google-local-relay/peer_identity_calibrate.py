@@ -58,14 +58,14 @@ def _private_directory(path):
         os.close(fd)
 
 
-def _regular_bytes(parent_fd, name, limit):
+def _regular_bytes(parent_fd, name, limit, *, allowed_modes=(0o600, 0o644)):
     if type(name) is not str or name in ("", ".", "..") or "/" in name:
         raise EvidenceError("Invalid guest file name")
     fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) not in (0o600, 0o644)
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) not in allowed_modes
                 or info.st_size > limit):
             raise EvidenceError("Unpinned guest input file")
         data = bytearray()
@@ -169,7 +169,7 @@ def _load_verified(name, body):
 
 def _source_receipt(path, expected_sha):
     with _private_directory(str(Path(path).parent)) as parent_fd:
-        raw = _regular_bytes(parent_fd, Path(path).name, 65536)
+        raw = _regular_bytes(parent_fd, Path(path).name, 65536, allowed_modes=(0o600,))
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise EvidenceError("Source image receipt digest changed")
     receipt = json.loads(raw, object_pairs_hook=_closed_object)
