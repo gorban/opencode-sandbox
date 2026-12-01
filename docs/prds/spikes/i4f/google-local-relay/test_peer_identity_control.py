@@ -24,7 +24,7 @@ from peer_identity_helper import one_exchange
 from peer_identity_guest import (
     GuestPodman, PositiveControl, _bounded_run, _open_private_source, _open_scratch_parent,
     _read_pinned_helper, _verify_created_relay,
-    _verify_infra_network, _verify_pod_network, _verify_process_placement,
+    _verify_infra_network, _verify_pod_network, _verify_process_placement, _write_pinned_helper,
     calibrate, distinct_task_selfcheck,
 )
 from peer_identity_control import (
@@ -177,6 +177,29 @@ class HelperFrameTests(unittest.TestCase):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_staged_helper_is_owner_read_only_independent_of_umask(self):
+        body = b"synthetic helper\n"
+        with tempfile.TemporaryDirectory(prefix="oc-peer-stage-mode-") as root:
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                owner = os.fstat(directory_fd).st_uid
+                for mask in (0, 0o777):
+                    with self.subTest(umask=oct(mask)):
+                        name = f"helper-{mask}.py"
+                        previous = os.umask(mask)
+                        try:
+                            _write_pinned_helper(directory_fd, name, body)
+                        finally:
+                            os.umask(previous)
+                        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        self.assertEqual(stat.S_IMODE(info.st_mode), 0o400)
+                        self.assertEqual(info.st_uid, owner)
+                        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                        with os.fdopen(fd, "rb") as helper:
+                            self.assertEqual(helper.read(), body)
+            finally:
+                os.close(directory_fd)
+
     def test_scratch_parent_closes_child_when_intermediate_close_fails(self):
         failure = OSError(5, "synthetic intermediate close")
         with (patch("peer_identity_guest.os.open", side_effect=(41, 42)),

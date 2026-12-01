@@ -574,9 +574,9 @@ def _write_pinned_helper(target_fd, name, body):
             if written <= 0:
                 raise EvidenceError("Helper staging write made no progress")
             view = view[written:]
-        # Normalize the held file independently of umask for the read-only
-        # relay mount. Its guest-owned source directory remains private.
-        os.fchmod(output_fd, 0o444)
+        # The capability-free relay must already map to the owner to traverse
+        # the 0700 source directory. Pin owner read access independently of umask.
+        os.fchmod(output_fd, 0o400)
         os.fsync(output_fd)
     finally:
         os.close(output_fd)
