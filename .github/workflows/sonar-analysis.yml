@@ -28,9 +28,11 @@ on:
 
 permissions: {}
 
-# Runs for main queue in one group, so main analyses publish in order. GitHub keeps one waiting
-# run per group and cancels an older waiting one, which only ever skips a main that is no longer
-# the newest. A retry has its own group per producer run.
+# Runs for main queue in one group. GitHub keeps one waiting run per group and cancels the older
+# waiting one, and producers can finish out of commit order, so whichever run is left analyzes
+# the main it is bound to (github.sha, the newest when GitHub created it) even if main has moved
+# on since. sonar_ci.py requires the push to be in that main's history and never publishes over a
+# newer main analysis. A retry has its own group per producer run.
 concurrency:
   group: >-
     sonar-analysis-${{ github.event_name == 'workflow_dispatch'
@@ -62,8 +64,8 @@ jobs:
       target: ${{ steps.validate.outputs.target }}
       head: ${{ steps.validate.outputs.head }}
     steps:
-      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
-      # then requires that commit to be the current main tip.
+      # No ref: the job checks out the default branch at github.sha. sonar_ci.py binds that
+      # commit, which upstream main must still contain; later merges do not stop the run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: trusted
@@ -109,8 +111,8 @@ jobs:
     outputs:
       retry: ${{ steps.prepare.outputs.retry || steps.verify.outputs.retry || steps.scan.outputs.retry }}
     steps:
-      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
-      # then requires that commit to be the current main tip.
+      # No ref: the job checks out the default branch at github.sha. sonar_ci.py binds that
+      # commit, which upstream main must still contain; later merges do not stop the run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: trusted
