@@ -377,9 +377,53 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   - Still open: if `main` moves while a PR run is in progress (about five minutes), the run
     stops without publishing. Nothing re-runs it, so that PR has no Sonar check until its next
     push or a re-run of its producer. Watch how often this happens under real traffic.
-- [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
+  - Fourth attempt, 2026-12-01 (#219 merged as `9a53a0b`): **succeeded, and left on.** The owner
+    turned off automatic analysis and paused merges, and the variable was set at 14:19 UTC.
+    - `main` at `9a53a0b`: consumer run 46666058018, task `AaIx_BD4KruWrccPC2FP`, analysis
+      `6bda10b1…`. Imported `oc_bridge_merge.py` 375 lines (3 uncovered) and 94 conditions
+      (1 uncovered), and `oc_controller.py` 487 lines (14 uncovered) and 136 conditions
+      (15 uncovered), which match the trusted measurement. `main`'s own gate is `ERROR`, with
+      new coverage 97.2. The run warned and kept `sonar-baseline-9a53a0b…`, as designed.
+    - All 13 open PRs with a producer run were analyzed against `main` `9a53a0b`, although
+      GitHub's `base.sha` for each was an older `main` (`8c059b8`, `d60b800` or `370d940`).
+      Every run measured the PR head and confirmed a newer App 12526 check whose conclusion
+      matched the gate:
+
+      | PR | Kind | Head | Task | App 12526 check | Gate |
+      |---|---|---|---|---|---|
+      | #225 | excluded Python only | `71fea63` | `AaIx_4JV3lhZu1riqttx` | 142712670997 | OK |
+      | #224 | excluded Python and docs | `c2c9108` | `AaIyAwAWqzqFiCtChj9a` | 142715299546 | OK |
+      | #223 | excluded Python and docs | `0fc01b9` | `AaIyBfJlMcTcds9bIXE7` | 142717544036 | OK |
+      | #222 | excluded Python and docs | `c51aa58` | `AaIyCSfj3lhZu1riqvfW` | 142719939472 | OK |
+      | #221 | excluded Python and docs | `6a70e55` | `AaIyDDpbTWBbTSWRTjak` | 142722251301 | OK |
+      | #220 | excluded Python and docs | `3de456a` | `AaIyD4xaUxbtMMkbmyvY` | 142725310449 | ERROR (its own new issues) |
+      | #218 | no Python | `c4a316b` | `AaIyE0WXUxbtMMkbmzFa` | 142727822557 | ERROR (its own new issues) |
+      | #218 | no Python, fresh push | `ceb601a` | `AaIyF26l-CGfbgM8_m3P` | 142731074452 | OK |
+      | #216 | excluded Python only | `df56354` | `AaIyFluEzDuw0DNKIR8s` | 142730239562 | OK |
+      | #215 | excluded Python and docs | `fba4f9a` | `AaIyGgBr-CGfbgM8_nIX` | 142732647947 | OK |
+      | #214 | no Python | `354b47e` | `AaIyHNSNRbu_2x0vkDWq` | 142734787809 | OK |
+      | #212 | excluded Python and docs | `63e41f3` | `AaIyH8B3umCXnVJ8ej5r` | 142737016517 | ERROR (its own new issues) |
+      | #211 | documentation only | `2df1e90` | `AaIyIxnhGyTn6M6tkUSY` | 142739589419 | OK |
+      | #185 | Renovate | `7ae8ab1` | `AaIyJj6_Cu0js6MxSE_2` | 142742069333 | OK |
+
+      No PR changes a measured file, so each had 0 new coverable lines, and Sonar omitted
+      `new_coverage`, as predicted. The three `ERROR` gates fail on new issues and ratings,
+      which match what automatic analysis reported for those PRs before the switch. #218's
+      fresh push at 14:48 ran unattended: its producer and consumer started from the push,
+      with no re-run.
+    - Not yet qualified, because no open PR is of these kinds: a fork PR, a Dependabot PR, a
+      comment-only change to a measured file, and a PR with new coverable lines in a measured
+      file. The last is the path that enforces 100% coverage on new code. The Renovate run was
+      a maintainer re-run, not one started by Renovate's own push.
+- [x] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
+  Recorded in the fourth attempt: CI-based analysis posts both. `SonarCloud Code Analysis`
+  (App 12526) is posted for every analysis. `SonarCloud` (App 57789) reports new alerts in the
+  PR's changed code. It is posted once per commit, so a re-run on a commit that automatic
+  analysis already checked keeps the earlier one. #218's fresh push `ceb601a` received both from
+  CI-based analysis (14:52 UTC), as did #185, which had neither before. The ruleset needs no
+  change.
 - [ ] Keep the publisher as the documented break-glass path, or retire it after a stable period
   `(decision needed)`. If it is kept, it stays unused until it passes its own qualification in
   [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). Update `docs/ci-baselines.md`,
