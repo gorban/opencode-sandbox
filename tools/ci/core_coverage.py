@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """Measure statement and branch coverage of the two offline Python cores."""
 
-import argparse
 import json
 import os
-import re
-import tempfile
 from pathlib import Path
 import subprocess
 import sys
@@ -36,8 +33,6 @@ if sys.argv[1] == 'run':
 
 raise SystemExit(main())
 '''
-# The framing that sonar_coverage.canonical_report expects before the XML.
-REPORT_HEADER = b'OC-COVERAGE-XML\n'
 CORES = {
     'oc_bridge_merge.py': 'bridge_merge_core.py',
     'oc_controller.py': 'test_controller_core.py',
@@ -73,57 +68,7 @@ def report_coverage(json_report, xml_report):
               f"{summary['covered_branches']}/{branches} branches")
 
 
-def report_metadata(event, head_sha, pr):
-    """The four keys the Sonar consumer accepts. Every value is a claim it checks against GitHub."""
-    if not re.fullmatch(r'[0-9a-f]{40}', head_sha):
-        raise ValueError('expected a full commit SHA')
-    if event == 'push' and not pr:
-        number = None
-    elif event == 'pull_request' and re.fullmatch(r'[1-9]\d{0,8}', pr or '', re.ASCII):
-        number = int(pr)
-    else:
-        raise ValueError('expected a push without a PR number, or a pull request with one')
-    return {'schema': 1, 'event': event, 'head_sha': head_sha, 'pr': number}
-
-
-def report_directory():
-    """The one place the kept report goes: sonar-coverage in the runner's temporary directory.
-
-    No path comes from the command line, so a caller cannot redirect the write.
-    """
-    return Path(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir()) / 'sonar-coverage'
-
-
-def write_report(directory, xml_report, metadata):
-    """Keep the report for the Sonar consumer: the framed XML and its metadata, nothing else."""
-    directory.mkdir(mode=0o700)
-    (directory / 'report.xml').write_bytes(REPORT_HEADER + xml_report.read_bytes())
-    (directory / 'meta.json').write_text(json.dumps(metadata, sort_keys=True) + '\n', encoding='ascii')
-
-
-def arguments(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--keep-report', action='store_true',
-                        help='write report.xml and meta.json to sonar-coverage in $RUNNER_TEMP '
-                        '(or the temporary directory)')
-    parser.add_argument('--event', choices=('pull_request', 'push'))
-    parser.add_argument('--head-sha')
-    parser.add_argument('--pr', default='')
-    opts = parser.parse_args(argv)
-    opts.metadata = opts.report_dir = None
-    if opts.keep_report:
-        if opts.event is None or opts.head_sha is None:
-            parser.error('--keep-report needs --event and --head-sha')
-        try:
-            opts.metadata = report_metadata(opts.event, opts.head_sha, opts.pr)
-        except ValueError as error:
-            parser.error(str(error))
-        opts.report_dir = report_directory()
-    return opts
-
-
-def main(argv=None):
-    opts = arguments(argv)
+def main():
     with TemporaryDirectory(prefix='oc-core-coverage-') as directory:
         scratch = Path(directory).resolve()
         python = install_coverage(scratch)
@@ -144,8 +89,6 @@ def main(argv=None):
         coverage('json', '-o', str(json_report))
         coverage('xml', '-o', str(xml_report))
         report_coverage(json_report, xml_report)
-        if opts.report_dir is not None:
-            write_report(opts.report_dir, xml_report, opts.metadata)
 
 
 if __name__ == '__main__':

@@ -58,37 +58,6 @@ def outputs(root):
     return dict(line.split('=', 1) for line in path.read_text().splitlines()) if path.exists() else {}
 
 
-class MetadataTest(unittest.TestCase):
-    def test_producer_writes_exactly_four_keys(self):
-        self.assertEqual(wheel.report_metadata('pull_request', HEAD, '7'),
-                         {'schema': 1, 'event': 'pull_request', 'head_sha': HEAD, 'pr': 7})
-        self.assertEqual(wheel.report_metadata('push', MAIN, ''), {'schema': 1, 'event': 'push',
-                                                                   'head_sha': MAIN, 'pr': None})
-        for args in (('push', MAIN, '7'), ('pull_request', HEAD, ''), ('pull_request', HEAD, '07'),
-                     ('pull_request', 'B' * 40, '7'), ('schedule', MAIN, '')):
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                wheel.report_metadata(*args)
-
-    def test_kept_report_goes_only_to_the_runner_temp_directory(self):
-        with TemporaryDirectory() as directory, patch.dict(os.environ, {'RUNNER_TEMP': directory}):
-            opts = wheel.arguments(['--keep-report', '--event', 'push', '--head-sha', MAIN])
-            self.assertEqual(opts.report_dir, Path(directory) / 'sonar-coverage')
-            self.assertIsNone(wheel.arguments([]).report_dir)
-        for argv in (['--keep-report'], ['--report-dir', '/etc/x', '--event', 'push', '--head-sha', MAIN],
-                     ['--keep-report', '--event', 'push', '--head-sha', MAIN, '--pr', '7']):
-            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
-                wheel.arguments(argv)
-
-    def test_report_is_framed_for_canonical_report(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'coverage.xml').write_bytes(b'<coverage/>')
-            wheel.write_report(root / 'out', root / 'coverage.xml', {'schema': 1})
-            self.assertEqual(sorted(os.listdir(root / 'out')), ['meta.json', 'report.xml'])
-            self.assertEqual((root / 'out/report.xml').read_bytes(), coverage.REPORT_HEADER + b'<coverage/>')
-            self.assertEqual(wheel.REPORT_HEADER, coverage.REPORT_HEADER)
-
-
 class StrictInputTest(unittest.TestCase):
     def test_json_rejects_duplicates_extra_missing_constants_links_and_size(self):
         with TemporaryDirectory() as directory:
@@ -411,11 +380,97 @@ class TokenBoundaryTest(unittest.TestCase):
                 patch.object(checkout, 'checkout', side_effect=AssertionError('fetched')):
             producer = root / 'producer'
             producer.mkdir()
-            (producer / 'report.xml').write_bytes(b'x')
             (producer / 'meta.json').write_text('{"schema": 1}')
+            opts = SimpleNamespace(trusted=Path('trusted'), input=producer, output=root / 'o')
             with self.assertRaises(PublishError):
-                ci.validate(SimpleNamespace(trusted=Path('trusted'), input=producer, output=root / 'o'))
+                ci.validate(opts)
             self.assertFalse((root / 'o').exists())
+
+
+FORGED = (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
+          + b''.join(f'<class filename="{core}"><lines><line number="1" hits="1"/></lines></class>'.encode()
+                     for core in wheel.CORES)
+          + b'</classes></package></packages></coverage>')
+
+
+class TrustedMeasurementTest(unittest.TestCase):
+    """The PR supplies code and suites; the coverage numbers come only from main's harness."""
+
+    @contextmanager
+    def validating(self, files):
+        with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main')) as root, \
+                TemporaryDirectory() as tree:
+            repo = Path(tree)
+            for core in wheel.CORES:
+                (repo / core).write_text('x = 1\n')
+            # A PR that rewrites its own coverage script to report everything as covered.
+            (repo / 'tools/ci').mkdir(parents=True)
+            (repo / 'tools/ci/core_coverage.py').write_text('print("forged")\n')
+            producer = root / 'producer'
+            producer.mkdir()
+            for name, data in files.items():
+                (producer / name).write_bytes(data)
+            seen = {}
+
+            def measured(store, source, tooling, module):
+                seen.update(source=source, entry=(tooling / 'measure.py').read_text(),
+                            ini=(tooling / 'coverage.ini').read_text(), module=module)
+                return coverage.REPORT_HEADER + (
+                    b'<coverage><packages><package><classes>'
+                    + b''.join(f'<class filename="{core}"><lines><line number="1" hits="0" branch="true" '
+                               f'condition-coverage="0% (0/2)"/></lines></class>'.encode() for core in wheel.CORES)
+                    + b'</classes></package></packages></coverage>')
+
+            @contextmanager
+            def store(*_args):
+                yield Mock()
+
+            with patch.object(cloud, 'github', return_value={'object': {'sha': MAIN}}), \
+                    patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(stdout=MAIN)), \
+                    patch.object(checkout, 'resolve', return_value=MAIN_REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(repo, {}, MAIN)), \
+                    patch.object(checkout, 'changed_cores', return_value=set(wheel.CORES)), \
+                    patch.object(cloud, 'download', return_value=b'wheel'), \
+                    patch.object(ci.sandbox, 'measurement_inputs', wraps=self.inputs), \
+                    patch.object(ci.sandbox, 'private_store', store), \
+                    patch.object(ci.sandbox, 'measure', side_effect=measured):
+                yield SimpleNamespace(trusted=Path('trusted'), input=producer, output=root / 'o'), seen, repo
+
+    @staticmethod
+    def inputs(tooling, module, _data):
+        (tooling / 'measure.py').write_text(module.COVERAGE_ENTRY)
+        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.CORES)
+        (tooling / 'coverage.ini').write_text(config + '\n')
+
+    def test_forged_all_covered_report_in_the_artifact_is_rejected(self):
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        with self.validating({'meta.json': meta, 'report.xml': FORGED}) as (opts, seen, _repo), \
+                self.assertRaisesRegex(PublishError, 'Expected exactly'):
+            ci.validate(opts)
+        self.assertEqual(seen, {})
+
+    def test_coverage_comes_from_mains_harness_not_the_prs_script(self):
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        with self.validating({'meta.json': meta}) as (opts, seen, repo):
+            ci.validate(opts)
+            receipt = json.loads((opts.output / 'receipt.json').read_text())
+        self.assertEqual(seen['source'], repo)
+        self.assertIs(seen['module'], wheel)
+        self.assertEqual(seen['entry'], wheel.COVERAGE_ENTRY)
+        self.assertNotIn('forged', seen['entry'])
+        self.assertEqual(sorted(receipt['counts']), sorted(wheel.CORES))
+        for counts in receipt['counts'].values():
+            self.assertEqual((counts['lines_to_cover'], counts['uncovered_lines']), (1, 1))
+
+    def test_measurement_container_has_no_network_and_a_read_only_tree(self):
+        store = Mock()
+        store.run.return_value = (0, FORGED, b'')
+        with TemporaryDirectory() as directory:
+            ci.sandbox.measure(store, Path(directory) / 'tree', Path(directory) / 'tools', wheel)
+        options = store.run.call_args.args[1]
+        self.assertIn('--network=none', options)
+        self.assertIn(f'{Path(directory) / "tree"}:/work:ro,Z', options)
+
 
     def scan_setup(self, root):
         directory = validated(root)

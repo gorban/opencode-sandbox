@@ -14,19 +14,25 @@ Sonar rejects scanner runs while automatic analysis is on.
 ## How it works
 
 1. [`sonar-coverage.yml`](../.github/workflows/sonar-coverage.yml) (the producer) runs on
-   `pull_request` and on `push` to `main`. It runs PR code, so it has no secrets and only
-   `contents: read`. It measures the PR head (not the merge commit) with
-   `tools/ci/core_coverage.py --keep-report`. Then it uploads the artifact `sonar-coverage`,
-   kept for one day, which holds the framed `report.xml` and a `meta.json` with exactly
-   `schema`, `event`, `head_sha` and `pr`.
+   `pull_request` and on `push` to `main`. It checks out nothing, has no permissions and no
+   secrets. It only uploads the artifact `sonar-request`, kept for one day, holding a
+   `meta.json` with exactly `schema`, `event`, `head_sha` and `pr`. It does not measure
+   coverage. A PR controls its own copy of this workflow, so every field is a claim, and any
+   other file in the artifact is rejected.
 2. [`sonar-analysis.yml`](../.github/workflows/sonar-analysis.yml) (the consumer) runs on
    `workflow_run`, so GitHub always loads it from `main`. Both of its jobs check that the
    workflow's own commit is the current `main` tip. Otherwise they stop, and the run for the
    newer `main` publishes.
    - `validate` has no environment and no secrets. It is the only code that reads the
-     producer's files. It resolves the PR from the GitHub API, not from the artifact, fetches
-     the PR head as data, and rewrites the report through `canonical_report`. It uploads only
-     that canonical report and a receipt.
+     producer's files. It resolves the PR from the GitHub API, not from the artifact, and
+     fetches the PR head (not the merge commit) as data. Then it **measures coverage itself**.
+     The pinned harness from `main` (`core_coverage.py`'s entry point, its hash-pinned
+     Coverage.py wheel and include list) runs the PR's two core suites in a rootless container
+     from a digest-pinned Python image. The container has no network, and the PR tree is
+     mounted read-only. The result goes through `canonical_report`, and the job uploads only
+     that report and a receipt. A PR cannot change the harness or hand in its own numbers.
+     Only its tests, which run under the tracer, can still affect measurement. Changing them
+     shows in the PR's diff.
    - `scan` needs `validate` and is the only job with the `sonar-analysis` environment. Its
      steps run [`tools/ci/sonar_ci.py`](../tools/ci/sonar_ci.py) as four phases (see the
      list below). Only the last step has `SONAR_TOKEN`. The scanner is the digest-pinned
@@ -77,7 +83,14 @@ Sonar settings.
    small changes. Otherwise every PR with fewer than 20 new lines fails the consumer, because
    it rejects ignored conditions. Check that the gate still has `new_coverage` less than 100
    as an error condition.
-5. In a quiet window:
+5. **Current-base prerequisite.** With "Require branches to be up to date" off, a PR's green
+   Sonar check stays valid after `main` advances, so a PR can merge on an analysis of an older
+   base. Before the window, either turn that rule on in the `main` ruleset, or have a revised
+   Gate 1 verdict that explicitly accepts the owner's deferral recorded in
+   [PRD K1](prds/prd_k1.md). Without either, do not switch on. While the deferral stands, any
+   PR may merge with a check computed against an older `main`. The `main` analysis after the
+   merge is the only signal. If it fails, fix it on `main`.
+6. In a quiet window:
    1. Turn off automatic analysis (**Administration → Analysis Method**).
    2. Set the repository variable `SONAR_CI_ANALYSIS` to `on`.
    3. Re-run the latest producer run on `main`, and wait for the consumer to publish and upload
@@ -89,7 +102,7 @@ Sonar settings.
       [PRD K1](prds/prd_k1.md).
    6. Check which check contexts appear. If `SonarCloud` (App 57789) stops appearing, update
       the ruleset in the same window.
-6. **Rollback**, in the same window, if any case fails: set `SONAR_CI_ANALYSIS` to anything
+7. **Rollback**, in the same window, if any case fails: set `SONAR_CI_ANALYSIS` to anything
    other than `on`, and turn automatic analysis back on.
 
 ## Recovery

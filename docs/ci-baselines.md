@@ -11,10 +11,9 @@ Run `python3 -IB tools/ci/core_coverage.py` from the repository with Python 3, v
 and network access to the pinned Coverage.py wheel. The command runs both offline unittest
 suites and reports covered and total statements and branches for `oc_bridge_merge.py` and
 `oc_controller.py`. It verifies repository-relative paths in the XML before discarding
-the private scratch reports. With `--keep-report --event EVENT --head-sha SHA [--pr N]` it
-also keeps the framed report and its metadata in `sonar-coverage` under `$RUNNER_TEMP` (or the
-temporary directory) for the
-[CI Sonar consumer](sonar-ci.md). Shell scripts, subprocesses, and separately launched
+the private scratch reports. The [CI Sonar consumer](sonar-ci.md) runs the same harness on
+the PR tree in a network-less container, from the trusted `main` checkout. Shell scripts,
+subprocesses, and separately launched
 interpreters are outside this measurement.
 Compare counts from the same Python version because the set of traced statements can vary.
 

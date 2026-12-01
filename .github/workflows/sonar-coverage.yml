@@ -1,8 +1,9 @@
 name: oc-sandbox sonar coverage
 
-# Producer for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md). It runs PR code, so it holds
-# no secrets and only uploads the framed coverage report and its metadata. The trusted consumer,
-# sonar-analysis.yml, validates and publishes it.
+# Trigger for CI-based Sonar analysis (K1-A, docs/prds/prd_k1.md). It runs on every PR and main
+# commit, checks out nothing and has no secret. It only records which PR or commit to analyze.
+# The trusted consumer, sonar-analysis.yml, measures coverage itself with code from main, so a PR
+# cannot supply its own coverage numbers. Every field here is a claim the consumer checks.
 on:
   pull_request:
     branches: [main]
@@ -18,31 +19,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  measure:
-    name: Sonar coverage report
+  record:
+    name: Sonar analysis request
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      # The PR head, not the merge commit: GitHub counts Sonar's check on the head SHA, and the
-      # report's line numbers must match the tree Sonar analyzes.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Measure the Python cores
+      - name: Record the revision to analyze
         env:
           EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          [[ "$(git rev-parse --verify HEAD)" == "$HEAD_SHA" ]]
-          exec python3 -IB tools/ci/core_coverage.py --keep-report \
-            --event "$EVENT" --head-sha "$HEAD_SHA" --pr "$PR_NUMBER"
+          mkdir -m 700 "$RUNNER_TEMP/sonar-request"
+          exec python3 -IB -c '
+          import json, os, sys
+          pr = os.environ["PR_NUMBER"]
+          meta = {"schema": 1, "event": os.environ["EVENT"], "head_sha": os.environ["HEAD_SHA"],
+                  "pr": int(pr) if pr else None}
+          with open(sys.argv[1], "x", encoding="ascii") as stream:
+              json.dump(meta, stream, sort_keys=True)
+          ' "$RUNNER_TEMP/sonar-request/meta.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sonar-coverage
-          path: ${{ runner.temp }}/sonar-coverage/
+          name: sonar-request
+          path: ${{ runner.temp }}/sonar-request/
           retention-days: 1
           if-no-files-found: error

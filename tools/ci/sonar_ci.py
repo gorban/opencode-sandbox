@@ -4,8 +4,10 @@
 Runs from the trusted `main` checkout in `.github/workflows/sonar-analysis.yml`. The phases are
 separate processes, and only `scan` ever holds the Sonar token:
 
-- `validate` (its own job, no secrets): the only code that reads the producer's artifact. It
-  writes a canonical report and a receipt.
+- `validate` (its own job, no secrets): the only code that reads the producer's artifact, which
+  only names the revision. It measures coverage itself: the reviewed harness from this trusted
+  checkout runs the PR's suites in a network-less rootless container, with the PR tree mounted
+  read-only as data. It writes the canonical report and a receipt.
 - `prepare` (scan job, no token): checks the receipt, fetches the analyzed tree, and finds the
   `main` baseline receipt for a PR.
 - `baseline` (scan job, no token): verifies that receipt against SonarQube Cloud.
@@ -180,19 +182,32 @@ def scratch(name):
     return path
 
 
+def measure(repo):
+    """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
+
+    The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
+    hash-pinned Coverage.py wheel and the include list) comes from main, and the PR tree is mounted
+    read-only in a container with no network. A report in the producer's artifact is never read.
+    """
+    tooling = scratch('sonar-measure')
+    sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
+    with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
+        raw = sandbox.measure(store, repo, tooling, wheel)
+    return coverage.canonical_report(raw, repo, wheel.CORES)
+
+
 def validate(opts):
     run = workflow_run()
     base = bind_main(opts.trusted)
-    exact_files(opts.input, (REPORT, META))
+    exact_files(opts.input, (META,))
     meta = read_json(opts.input / META, META_LIMIT, META_KEYS)
-    raw = read_bytes(opts.input / REPORT, coverage.REPORT_LIMIT)
     if meta['event'] != run['event'] or meta['head_sha'] != run['head_sha']:
-        fail('Report metadata does not match the producer run')
+        fail('Request metadata does not match the producer run')
     revision = revision_for(run, base, meta['pr'])
     repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision)
     if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
-    report = coverage.canonical_report(raw, repo, wheel.CORES)
+    report = measure(repo)
     opts.output.mkdir(mode=0o700)
     (opts.output / REPORT).write_bytes(report.xml)
     write_json(opts.output / RECEIPT, {
@@ -203,7 +218,7 @@ def validate(opts):
         'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, wheel.CORES)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml),
     })
-    print(f'Validated the {run["event"]} report for {revision.head} against main {base}.')
+    print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
 
 
 def load_receipt(directory, run):

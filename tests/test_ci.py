@@ -49,7 +49,7 @@ class CoverageTests(unittest.TestCase):
             with patch.object(core_coverage, 'ROOT', root), \
                     patch.object(core_coverage, 'install_coverage', return_value=str(python)), \
                     patch.object(core_coverage, 'report_coverage'):
-                core_coverage.main([])
+                core_coverage.main()
             self.assertEqual((root / 'calls').read_text().splitlines(), ['run', 'run', 'json', 'xml'])
 
 
@@ -177,7 +177,7 @@ class SonarWorkflowTests(unittest.TestCase):
     def job(self, name):
         return workflow_blocks(self.consumer_jobs[name], 4)
 
-    def test_producer_runs_pr_code_without_secrets_on_every_pr_and_main_commit(self):
+    def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
         self.assertEqual(stripped(self.producer['on']), [
             'pull_request:', 'branches: [main]', 'types: [opened, synchronize, reopened, edited]',
@@ -185,14 +185,13 @@ class SonarWorkflowTests(unittest.TestCase):
         ])
         self.assertEqual(self.producer['permissions'], ['{}'])
         jobs = workflow_blocks(self.producer['jobs'], 2)
-        self.assertEqual(list(jobs), ['measure'])
-        measure = workflow_blocks(jobs['measure'], 4)
-        self.assertEqual(stripped(measure['permissions']), ['contents: read'])
-        self.assertNotIn('environment', measure)
-        self.assertNotIn('secrets.', self.producer_text)
-        self.assertNotIn('paths', self.producer_text)
-        self.assertIn('ref: ${{ github.event.pull_request.head.sha || github.sha }}', self.producer_text)
-        for setting in ('name: sonar-coverage', 'retention-days: 1', 'if-no-files-found: error'):
+        self.assertEqual(list(jobs), ['record'])
+        record = workflow_blocks(jobs['record'], 4)
+        self.assertEqual(record['permissions'], ['{}'])
+        self.assertNotIn('environment', record)
+        for text in ('secrets.', 'actions/checkout', 'core_coverage', 'paths:'):
+            self.assertNotIn(text, self.producer_text)
+        for setting in ('name: sonar-request', 'retention-days: 1', 'if-no-files-found: error'):
             self.assertIn(setting, stripped(self.producer_text.splitlines()))
 
     def test_consumer_is_loaded_from_main_only_and_dormant_until_switched_on(self):
@@ -231,7 +230,7 @@ class SonarWorkflowTests(unittest.TestCase):
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
         uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
-        self.assertEqual(uploads, ['name: sonar-coverage', 'name: sonar-validated', 'name: sonar-validated',
+        self.assertEqual(uploads, ['name: sonar-request', 'name: sonar-validated', 'name: sonar-validated',
                                    'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
                                    'name: sonar-baseline-${{ github.sha }}'])
         scan = '\n'.join(self.consumer_jobs['scan'])
@@ -255,6 +254,7 @@ class SonarWorkflowTests(unittest.TestCase):
                     self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                     self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
         self.assertEqual(self.consumer_text.count(self.CHECKOUT), 2)
+        self.assertNotIn('actions/checkout', self.producer_text)
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
