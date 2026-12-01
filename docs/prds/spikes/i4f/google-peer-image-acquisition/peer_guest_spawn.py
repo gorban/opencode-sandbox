@@ -66,7 +66,7 @@ class RoleCustody:
     """A retained, one-use sole-parent handle. Polling never reaps the child."""
 
     __slots__ = ("_used", "_pid", "_role", "_released", "_lost", "_stop_attempted",
-                 "_release_writer", "_writer_retirement_attempted")
+                 "_release_writer", "_writer_retirement_attempted", "_retirement_started")
 
     def __init__(self) -> None:
         self._used = False
@@ -77,6 +77,7 @@ class RoleCustody:
         self._stop_attempted = False
         self._release_writer = None
         self._writer_retirement_attempted = False
+        self._retirement_started = False
 
     @property
     def child_stdio_consumed(self) -> bool:

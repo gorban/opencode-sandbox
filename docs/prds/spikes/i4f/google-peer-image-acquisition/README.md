@@ -62,6 +62,10 @@ components for an isolated Fedora guest.
   and cgroup quiescence and hands every launched role to terminal retirement.
   A failed plan send can still reach the role as complete bytes followed by
   EOF. The supervisor force-retires its custody and refuses a retry.
+- `peer_guest_retire.py` verifies the exact waitable child and held cgroup
+  before and after reap. Forced retirement is restricted to that child's
+  pidfd and the exclusive role cgroup. Any unresolved custody prevents
+  successful retirement.
 
 Run the offline tests from the repository root.
 
