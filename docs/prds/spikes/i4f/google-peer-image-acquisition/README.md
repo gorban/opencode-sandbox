@@ -19,6 +19,8 @@ components for an isolated Fedora guest.
 - `peer_acquisition_commands.py` builds the digest-qualified pull, image inspect,
   and OCI export commands. The pull uses the planned proxy and the private auth
   file. Inspect and export use a full image configuration ID.
+- `peer_acquisition_exec.py` executes those commands with bounded output and
+  retains child custody when a signal or reap cannot be verified.
 - `peer_image_inspect.py` projects complete bounded Podman inspect output to the
   receipt fields without changing their values or retaining unrelated metadata.
 - `peer_image_receipt.py` binds the pull ID to the image inspected by Podman and preserves
@@ -27,6 +29,13 @@ components for an isolated Fedora guest.
   configuration and diff IDs against that receipt. The source receipt records Podman's
   attribution. The independently verified archive binds the exported bytes to its
   configuration and filesystem contents.
+- `peer_acquisition_stage.py` publishes both receipts exclusively after checking
+  the held archive and directory identities. A failed publication leaves the
+  stage available for quarantine.
+- `peer_acquisition_transaction.py` sequences the separate deny probe, pull and
+  proxy retirement, local inspect and export, and stage verification. The
+  supervisor verifies that all owned command processes have exited before the
+  transaction interprets their output.
 
 Run the offline tests from the repository root.
 

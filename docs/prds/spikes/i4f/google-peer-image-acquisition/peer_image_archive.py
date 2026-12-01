@@ -232,6 +232,24 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
 @contextmanager
+def _close_on_exit(close):
+    """Run one owned close and preserve any active interrupt or exit."""
+    control = None
+    try:
+        yield
+    except (KeyboardInterrupt, SystemExit) as exc:
+        control = exc
+        raise
+    finally:
+        try:
+            close()
+        except OSError as exc:
+            if control is None:
+                raise
+            control.add_note(f"Closing an acquisition descriptor failed (errno {exc.errno})")
+
+
+@contextmanager
 def _private_parent(path):
     _require(type(path) is str and len(path) <= 4096 and path.startswith("/")
              and "\0" not in path, "Expected an absolute OCI archive path")
@@ -239,17 +257,15 @@ def _private_parent(path):
     _require(len(parts) >= 2 and all(part not in ("", ".", "..") for part in parts),
              "Invalid OCI archive path")
     fd = os.open("/", _DIR_FLAGS)
-    try:
+    with _close_on_exit(lambda: os.close(fd)):
         for part in parts[:-1]:
             child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
+            previous, fd = fd, child
+            os.close(previous)
         info = os.fstat(fd)
         _require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
                  "OCI archive directory lacks private ownership")
         yield fd, parts[-1]
-    finally:
-        os.close(fd)
 
 
 def _file_fingerprint(info):
@@ -264,11 +280,12 @@ def _verify_file(path, expected_size, expected_sha256, source, source_sha256):
                  and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
                  and info.st_size == expected_size, "Invalid OCI archive file identity")
         fd = os.open(name, _FILE_FLAGS, dir_fd=parent)
-        try:
+        with _close_on_exit(lambda: os.close(fd)):
             _require(_file_fingerprint(info) == _file_fingerprint(os.fstat(fd)),
                      "OCI archive changed while opening")
             _require(_hash_fd(fd, expected_size) == expected_sha256, "OCI archive SHA-256 mismatch")
-            with os.fdopen(os.dup(fd), "rb") as stream:
+            stream = os.fdopen(fd, "rb", closefd=False)
+            with _close_on_exit(stream.close):
                 with tarfile.open(fileobj=stream, mode="r:", tarinfo=_StrictHeader) as archive:
                     receipt = _verify_graph(archive, expected_size, expected_sha256, source)
             _require(_hash_fd(fd, expected_size) == expected_sha256,
@@ -279,8 +296,6 @@ def _verify_file(path, expected_size, expected_sha256, source, source_sha256):
                 current = os.stat(current_name, dir_fd=current_parent, follow_symlinks=False)
                 _require(_file_fingerprint(info) == _file_fingerprint(os.fstat(fd))
                          == _file_fingerprint(current), "OCI archive changed during verification")
-        finally:
-            os.close(fd)
     receipt["source_receipt_sha256"] = source_sha256
     return receipt
 
