@@ -318,6 +318,21 @@ def _assert_daemon_session_active_in_tx(
         )
 
 
+def _assert_run_not_revoked_in_tx(
+    conn: sqlite3.Connection,
+    run_id: str,
+) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is not None:
+        raise WorkflowLeaseError(
+            ERR_LEASE_REVOKED_OR_MISSING,
+            f"Run {run_id!r} has a durable revocation record in workflow_lease_revocations",
+        )
+
+
 def _flush_tombstones_in_tx(
     conn: sqlite3.Connection,
     tombstones: Sequence[tuple[str, dict[str, Any]]],
@@ -620,6 +635,7 @@ def make_engine_admit_fn(
         with engine.store.write_tx() as conn:
             engine.assert_store_not_degraded()
             _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
+            _assert_run_not_revoked_in_tx(conn, req.run_id)
             active_row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM workflow_runs
@@ -893,6 +909,13 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     def get_grant(self, run_id: str) -> WorkflowRunLeaseGrant | None:
         with self._lock:
             return self._grants.get(run_id)
+
+    def is_run_revoked(self, run_id: str) -> bool:
+        with self._lock:
+            if run_id in self._revoked_run_ids:
+                return True
+            grant = self._grants.get(run_id)
+            return grant is not None and grant.revoked
 
     def get_dispatch_receipt(self, request_id: str) -> SettledDispatchReceipt | None:
         with self._lock:
@@ -1294,11 +1317,18 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         receipt = self.get_dispatch_receipt(request_id)
         return invoke_status, (receipt.resumed_runs if receipt is not None else ())
 
-    def _begin_admission_slot(self, *, run_id: str | None = None) -> tuple[bool, str | None]:
+    def _begin_admission_slot(
+        self,
+        *,
+        run_id: str | None = None,
+        run_ids: Sequence[str] = (),
+    ) -> tuple[bool, str | None]:
         with self._lock:
             if self._shutdown_state != "running":
                 return False, ERR_DAEMON_SHUTTING_DOWN
             if run_id is not None and run_id in self._revoked_run_ids:
+                return False, ERR_LEASE_REVOKED_OR_MISSING
+            if any(rid in self._revoked_run_ids for rid in run_ids):
                 return False, ERR_LEASE_REVOKED_OR_MISSING
             self._in_flight_admissions += 1
             return True, None
@@ -1515,12 +1545,13 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         pending: _PendingResumeBatchProposal,
         ctx: _DispatchContext,
     ) -> oc_controller.Outcome:
-        allowed, refuse_code = self._begin_admission_slot()
+        selected_ids = tuple(entry.run_id for entry in pending.card.eligible_entries)
+        allowed, refuse_code = self._begin_admission_slot(run_ids=selected_ids)
         if not allowed:
             return self._record_definite_failure(
                 request_id,
                 error_code=refuse_code or ERR_DAEMON_SHUTTING_DOWN,
-                error_message="Resume batch refused because daemon is shutting down",
+                error_message="Resume batch refused due to shutdown or revocation",
             )
         try:
             if self._on_dispatch_before_commit is not None:
@@ -1531,7 +1562,6 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     error_code="DISPATCH_CONTEXT_MISSING",
                     error_message="Missing restart_controller or operator_session",
                 )
-            selected_ids = tuple(entry.run_id for entry in pending.card.eligible_entries)
             for rid in selected_ids:
                 if has_revocation_tombstone(self._store.state_dir, rid):
                     return self._record_definite_failure(
@@ -1567,8 +1597,13 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     resumed_runs=resumed_tuple,
                 )
                 self._settle_proposal_locked(request_id)
+                concurrently_revoked = {
+                    item.run_id for item in resumed_tuple if item.run_id in self._revoked_run_ids
+                }
             for receipt_item in resumed_tuple:
-                if has_revocation_tombstone(self._store.state_dir, receipt_item.run_id):
+                if receipt_item.run_id in concurrently_revoked or has_revocation_tombstone(
+                    self._store.state_dir, receipt_item.run_id
+                ):
                     self._enforce_post_commit_revocation(receipt_item.run_id, request_id)
             return oc_controller.Outcome.SUCCEEDED
         finally:
@@ -1766,6 +1801,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         try:
             incarnation = self.daemon_incarnation
             _assert_daemon_session_active_in_tx(txn, incarnation)
+            _assert_run_not_revoked_in_tx(txn, req.run_id)
             if has_revocation_tombstone(self._store.state_dir, req.run_id):
                 raise WorkflowLeaseError(
                     ERR_LEASE_REVOKED_OR_MISSING,
@@ -1853,8 +1889,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         txn: sqlite3.Connection,
         actor: Principal,
         req: WorkflowRunLeaseRequest,
-        *,
         now_us: int,
+        *,
         boottime_us: int | None = None,
         boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
@@ -2026,11 +2062,18 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             f"Revocation tombstone durability unproved for {run_id!r}: {err}",
         )
 
+    def _read_revocation_wall_us(self, *, run_id: str | None, reason: str) -> int:
+        try:
+            return self._clock.wall_us()
+        except Exception as exc:
+            if run_id is not None:
+                self._latch_unproved_revocation_and_raise(run_id=run_id, reason=reason, err=exc)
+            raise
+
     def revoke_lease(
         self,
         actor: Principal,
         run_id: str,
-        *,
         reason: str,
     ) -> WorkflowLeaseRevocation:
         validate_opaque_id(run_id, label="run_id")
@@ -2043,8 +2086,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._authorize_revocation_locked(actor, run_id)
             self._in_flight_revocations += 1
 
-        revoked_at_us = self._clock.wall_us()
         try:
+            revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             ok, err = self._persist_tombstone_bounded(
                 run_id=run_id,
                 revoked_by=actor.identifier,
@@ -2082,6 +2125,37 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         )
         return record
 
+    def _persist_and_fence_pending_run(
+        self,
+        *,
+        actor: Principal,
+        run_id: str,
+        reason: str,
+        revoked_at_us: int,
+    ) -> None:
+        ok, err = self._persist_tombstone_bounded(
+            run_id=run_id,
+            revoked_by=actor.identifier,
+            reason=reason,
+            revoked_at_us=revoked_at_us,
+        )
+        if not ok:
+            self._latch_unproved_revocation_and_raise(run_id=run_id, reason=reason, err=err)
+        with self._lock:
+            self._revoked_run_ids.add(run_id)
+            cur = self._grants.get(run_id)
+            if cur is not None:
+                self._grants[run_id] = replace(cur, revoked=True)
+            self._revocations.append(
+                WorkflowLeaseRevocation(
+                    run_id=run_id,
+                    grant_generation=cur.grant_generation if cur is not None else 0,
+                    revoked_by=actor.identifier,
+                    reason=reason,
+                    revoked_at_us=revoked_at_us,
+                )
+            )
+
     def revoke_pending_proposal(
         self,
         actor: Principal,
@@ -2096,37 +2170,26 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         with self._lock:
             if self._shutdown_state != "running":
                 raise WorkflowLeaseError(ERR_DAEMON_SHUTTING_DOWN, _MSG_DAEMON_SHUTTING_DOWN)
+
+        # Enforce Controller operator ownership and request existence BEFORE any tombstone or memory mutation.
+        self._controller.view(ctrl_operator, request_id)
+
+        with self._lock:
+            if self._shutdown_state != "running":
+                raise WorkflowLeaseError(ERR_DAEMON_SHUTTING_DOWN, _MSG_DAEMON_SHUTTING_DOWN)
             pending_lease = self._pending_by_req_id.get(request_id)
             run_id = pending_lease.req.run_id if pending_lease is not None else None
             self._in_flight_revocations += 1
 
-        revoked_at_us = self._clock.wall_us()
         try:
+            revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             if run_id is not None:
-                ok, err = self._persist_tombstone_bounded(
+                self._persist_and_fence_pending_run(
+                    actor=actor,
                     run_id=run_id,
-                    revoked_by=actor.identifier,
                     reason=reason,
                     revoked_at_us=revoked_at_us,
                 )
-                if not ok:
-                    self._latch_unproved_revocation_and_raise(
-                        run_id=run_id, reason=reason, err=err
-                    )
-                with self._lock:
-                    self._revoked_run_ids.add(run_id)
-                    cur = self._grants.get(run_id)
-                    if cur is not None:
-                        self._grants[run_id] = replace(cur, revoked=True)
-                    self._revocations.append(
-                        WorkflowLeaseRevocation(
-                            run_id=run_id,
-                            grant_generation=cur.grant_generation if cur is not None else 0,
-                            revoked_by=actor.identifier,
-                            reason=reason,
-                            revoked_at_us=revoked_at_us,
-                        )
-                    )
             status = self._controller.revoke(ctrl_operator, request_id)
             self.settle_proposal(request_id)
             return status
@@ -2161,11 +2224,20 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     )
                 )
 
-    def has_active_human_input_lease(self, instance_name: str) -> bool:
+    def has_active_human_input_lease(
+        self,
+        sandbox_addr: str,
+        incarnation_id: str = "",
+    ) -> bool:
         if self._human_input_lease_checker is None:
             return False
         try:
-            return bool(self._human_input_lease_checker(instance_name))
+            if incarnation_id:
+                try:
+                    return bool(self._human_input_lease_checker(sandbox_addr, incarnation_id))
+                except TypeError:
+                    return bool(self._human_input_lease_checker(sandbox_addr))
+            return bool(self._human_input_lease_checker(sandbox_addr))
         except Exception:
             return True
 
@@ -2214,10 +2286,14 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if settled is not None:
             return settled
 
-        if self._on_shutdown_committing is not None:
-            self._on_shutdown_committing()
-
         try:
+            if self._on_shutdown_committing is not None:
+                self._on_shutdown_committing()
+            if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):
+                raise WorkflowDegradedError(
+                    "STORE_DEGRADED_HALT",
+                    "Cannot mark clean_shutdown while .coord_degraded marker is present or unsafe",
+                )
             tombstones = scan_revocation_tombstones(self._store.state_dir)
             incarnation = self.daemon_incarnation
             with self._store.write_tx() as conn:
@@ -2240,11 +2316,16 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                         "DAEMON_SESSION_NOT_ACTIVE",
                         f"Expected active workflow_daemon_sessions row for {incarnation[:12]}...",
                     )
-        except BaseException:
+        except Exception:
             with self._lock:
                 self._shutdown_state = "aborted"
                 self._quiesce_cv.notify_all()
             return False
+        except BaseException:
+            with self._lock:
+                self._shutdown_state = "aborted"
+                self._quiesce_cv.notify_all()
+            raise
 
         with self._lock:
             self._shutdown_state = "committed"

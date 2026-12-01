@@ -2329,5 +2329,329 @@ def _capture_exc(fn, bucket: list[BaseException]) -> None:
         bucket.append(exc)
 
 
+class TestGate2ReviewRegressions(unittest.TestCase):
+    """Gate 4 old-red / new-green regressions for Gate 2 findings S-P1-1..G-P2-2 and S-P3-1."""
+
+    def test_sp1_1_unauthorized_revoke_pending_proposal_leaves_zero_side_effects(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                req, inputs = _make_lease_request(
+                    plan, run_id="run_sp1_1", instance_name="lane-sp1"
+                )
+                rec = port.propose_run_lease(
+                    _OP_DASH, req, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                mallory = Principal(Role.OPERATOR, "op_mallory", channel="dashboard_http")
+                with self.assertRaises(oc_controller.Denied):
+                    port.revoke_pending_proposal(mallory, rec.request_id, reason="forged_cancel")
+
+                # Zero tombstone on disk, zero in-memory revocation latch, and Alice can still approve!
+                tomb = store.state_dir / REVOCATIONS_DIR_NAME / "run_sp1_1.json"
+                self.assertFalse(tomb.exists())
+                self.assertFalse(port.is_run_revoked("run_sp1_1"))
+                v = ctrl.view(
+                    oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_ID),
+                    rec.request_id,
+                )
+                admit_fn = make_engine_admit_fn(
+                    engine,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    inputs=inputs,
+                    autonomy=plan.spec.autonomy,
+                    survives_restart=True,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=v.payload.revision,
+                    digest=v.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=admit_fn,
+                )
+                self.assertEqual(st.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant)
+                self.assertFalse(grant.revoked)
+            finally:
+                store.close()
+
+    def test_sp2_1_admit_and_mint_refuse_durable_sqlite_revocation_record(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_lease_revocations (
+                            run_id, revoked_by, reason, revoked_at_us
+                        ) VALUES ('run_sql_rev', ?, 'flushed_tombstone', ?)
+                        """,
+                        (_OP_ID, clk.wall_us()),
+                    )
+                st, grant = _approve_flow_a_run(
+                    port=port,
+                    ctrl=ctrl,
+                    engine=engine,
+                    plan=plan,
+                    run_id="run_sql_rev",
+                    instance_name="lane-sqlrev",
+                )
+                self.assertEqual(st.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant)
+                with store.read_conn() as conn:
+                    cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM workflow_runs").fetchone()["cnt"])
+                    self.assertEqual(cnt, 0)
+
+                # _mint_lease_common also refuses durable workflow_lease_revocations record
+                req, _ = _make_lease_request(plan, run_id="run_sql_rev", instance_name="lane-sqlrev")
+                confirm = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req.workflow_plan_digest,
+                    spec_digest=req.spec_digest,
+                    reachable_effects=req.reachable_effects,
+                    route_kind=req.route_kind,
+                    run_parameters_digest=req.run_parameters_digest,
+                    limits_digest=req.limits_digest,
+                    confirmed_by=_OP_ID,
+                    confirmed_at_us=clk.wall_us(),
+                )
+                with store.write_tx() as conn:
+                    with self.assertRaises(WorkflowLeaseError) as cm:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            req,
+                            display_confirmation=confirm,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                    self.assertEqual(cm.exception.code, ERR_LEASE_REVOKED_OR_MISSING)
+            finally:
+                store.close()
+
+    def test_sp2_1_resume_batch_refuses_in_memory_revoked_run_without_tombstone(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, staging, clk, port, ctrl, engine, _ = _build_env(root)
+            try:
+                _, g1 = _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_mem_rev", instance_name="lane-mrev",
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = 'running' WHERE run_id = ?",
+                        (g1.run_id,),
+                    )
+                self.assertTrue(port.shutdown_cleanly())
+                port2, ctrl2, _, restart2, _ = _start_restarted_daemon(store, staging, clk)
+                session = OperatorSession(session_id="sess_mrev", principal_id=_OP_ID)
+                card = restart2.build_resume_batch_card(session)
+                rec = port2.propose_resume_batch(_OP_DASH, card)
+                v = ctrl2.view(
+                    oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_ID),
+                    rec.request_id,
+                )
+                # Simulate in-memory revocation latch (e.g., EROFS fallback, no tombstone file on disk)
+                with port2._lock:
+                    port2._revoked_run_ids.add(g1.run_id)
+                st, resumed = port2.decide_and_invoke_resume_batch(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=v.payload.revision,
+                    digest=v.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    restart_controller=restart2,
+                    operator_session=session,
+                )
+                self.assertEqual(st.state, oc_controller.State.FAILED)
+                self.assertEqual(resumed, ())
+                with store.read_conn() as conn:
+                    row = conn.execute(
+                        "SELECT status FROM workflow_runs WHERE run_id = ?", (g1.run_id,)
+                    ).fetchone()
+                    self.assertEqual(str(row["status"]), "paused")
+            finally:
+                store.close()
+
+    def test_sp2_1_workflow_resume_enforces_clean_shutdown_and_durable_revocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, staging, clk, port, _, _, restart = _build_env(root)
+            try:
+                g_obs = _admit_observe_only_run(
+                    store, staging, port, clk,
+                    run_id="run_obs_res", instance_name="obs-res",
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE workflow_runs
+                           SET status = 'paused',
+                               pause_reasons_json = '["operator_paused"]',
+                               paused_at_us = ?
+                         WHERE run_id = ?
+                        """,
+                        (clk.wall_us(), g_obs.run_id),
+                    )
+                # Simulate vanished in-memory grant + durable revocation in SQLite
+                with port._lock:
+                    port._grants.pop(g_obs.run_id, None)
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_lease_revocations (
+                            run_id, revoked_by, reason, revoked_at_us
+                        ) VALUES (?, ?, 'revoked_durably', ?)
+                        """,
+                        (g_obs.run_id, _OP_ID, clk.wall_us()),
+                    )
+                with self.assertRaises(WorkflowLeaseError) as cm_rev:
+                    restart.workflow_resume(_OP_CLI, run_id=g_obs.run_id)
+                self.assertEqual(cm_rev.exception.code, ERR_LEASE_REVOKED_OR_MISSING)
+
+                # Separate paused observe_only run after clean_shutdown MUST be refused!
+                g_shut = _admit_observe_only_run(
+                    store, staging, port, clk,
+                    run_id="run_obs_shut", instance_name="obs-shut",
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE workflow_runs
+                           SET status = 'paused',
+                               pause_reasons_json = '["operator_paused"]',
+                               paused_at_us = ?
+                         WHERE run_id = ?
+                        """,
+                        (clk.wall_us(), g_shut.run_id),
+                    )
+                with port._lock:
+                    port._grants.pop(g_shut.run_id, None)
+                self.assertTrue(port.shutdown_cleanly())
+                with self.assertRaises(WorkflowLeaseError) as cm_shut:
+                    restart.workflow_resume(_OP_CLI, run_id=g_shut.run_id)
+                self.assertEqual(cm_shut.exception.code, ERR_DAEMON_SHUTTING_DOWN)
+            finally:
+                store.close()
+
+    def test_sp2_2_clock_error_in_revoke_does_not_leak_in_flight_and_arms_local_fence(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                _, g1 = _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_clk_err", instance_name="lane-clkerr",
+                )
+
+                class _BrokenClock:
+                    def wall_us(self) -> int:
+                        raise RuntimeError("clock read failed")
+
+                port._clock = _BrokenClock()
+                port._on_degraded_marker_write = lambda _r: False
+                with self.assertRaises(WorkflowDegradedError) as cm:
+                    port.revoke_lease(_OP_DASH, g1.run_id, reason="clock_failure")
+                self.assertEqual(cm.exception.code, ERR_REVOCATION_DURABILITY_UNPROVED)
+                # Local fence + unproved latch MUST be armed AND _in_flight_revocations MUST be 0!
+                self.assertTrue(port.is_run_revoked(g1.run_id))
+                self.assertTrue(port.unproved_revocation_latched)
+                self.assertEqual(port._in_flight_revocations, 0)
+                # shutdown_cleanly returns False immediately (not blocked until drain timeout!)
+                t0 = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                self.assertFalse(port.shutdown_cleanly(drain_timeout_ms=2000))
+                elapsed_ms = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - t0) / 1_000_000.0
+                self.assertLess(elapsed_ms, 200.0)
+            finally:
+                store.close()
+
+    def test_gp2_1_crash_recovery_retires_old_unclean_session_so_next_clean_boot_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, staging, clk, port1, _, _, _ = _build_env(root)
+            try:
+                # Daemon 1 crashes (never calls shutdown_cleanly)
+                g_crash = _admit_observe_only_run(
+                    store, staging, port1, clk,
+                    run_id="run_d1_crash", instance_name="obs-d1",
+                )
+                # Daemon 2 boots: fails closed for Daemon 1's run and retires inc_1 -> 'unclean_recovered'
+                port2, _, _, _, boot2 = _start_restarted_daemon(store, staging, clk)
+                self.assertEqual(boot2.auto_resumed_run_ids, ())
+                self.assertIn(g_crash.run_id, boot2.paused_run_ids)
+
+                # Daemon 2 admits a fresh observe_only run and shuts down CLEANLY
+                g_clean = _admit_observe_only_run(
+                    store, staging, port2, clk,
+                    run_id="run_d2_clean", instance_name="obs-d2",
+                )
+                self.assertTrue(port2.shutdown_cleanly())
+
+                # Daemon 3 boots after clean shutdown -> Daemon 2's observe_only run auto-resumes!
+                _, _, _, _, boot3 = _start_restarted_daemon(
+                    store, staging, clk, daemon_incarnation="d" * 64
+                )
+                self.assertIn(g_clean.run_id, boot3.auto_resumed_run_ids)
+                self.assertNotIn(g_crash.run_id, boot3.auto_resumed_run_ids)
+            finally:
+                store.close()
+
+    def test_gp2_2_and_sp3_1_protocol_positional_signatures_and_degraded_shutdown_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, _, clk, port, _, _, _ = _build_env(root)
+            try:
+                inputs = _sample_inputs("obs-pos")
+                req = WorkflowRunLeaseRequest(
+                    run_id="run_pos_1",
+                    workflow_id="builtin/health-observer",
+                    spec_digest="a" * 64,
+                    workflow_plan_digest="b" * 64,
+                    semantics_version=SEMANTICS_VERSION_WAVE1,
+                    route_kind="synthetic",
+                    instance_name="obs-pos",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    autonomy="observe_only",
+                    requested_target_scope=EffectiveTargetScope(target_selector="launched_targets"),
+                    run_parameters_digest=compute_run_parameters_digest(inputs),
+                    reachable_effects=OBSERVE_ONLY_ALLOWED_EFFECTS,
+                    lane_caps=LaneCaps(max_turns=0, max_review_rounds=0, max_spawns=0),
+                    max_decisions_spend_microusd=0,
+                    max_blind_check_spend_microusd=0,
+                    requested_ttl_us=60_000_000,
+                    inputs=inputs,
+                )
+                # Positional now_us per WorkflowLeasePort Protocol
+                with store.write_tx() as conn:
+                    grant = port.mint_auto_observer_lease(
+                        conn,
+                        _OP_CLI,
+                        req,
+                        clk.wall_us(),
+                        boottime_us=clk.boottime_us(),
+                        boot_id=clk.boot_id(),
+                    )
+                self.assertEqual(grant.run_id, "run_pos_1")
+                # Positional reason per WorkflowLeasePort Protocol
+                rev = port.revoke_lease(_OP_DASH, "run_pos_1", "positional_reason")
+                self.assertEqual(rev.reason, "positional_reason")
+                # 2-arg has_active_human_input_lease per Protocol
+                self.assertFalse(port.has_active_human_input_lease("127.0.0.1:9000", "inc_1"))
+
+                # S-P3-1: degraded marker blocks clean_shutdown
+                (store.state_dir / ".coord_degraded").write_text("degraded\n", encoding="utf-8")
+                self.assertFalse(port.shutdown_cleanly())
+                self.assertEqual(port.shutdown_state, "aborted")
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

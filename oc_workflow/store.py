@@ -695,7 +695,7 @@ _DDL_POST_AWAKEABLES_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS workflow_daemon_sessions (
         daemon_incarnation TEXT PRIMARY KEY CHECK (length(daemon_incarnation) = 64),
-        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')),
+        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown', 'unclean_recovered')),
         started_at_us      INTEGER NOT NULL CHECK (started_at_us >= 0),
         shutdown_at_us     INTEGER CHECK (shutdown_at_us IS NULL OR shutdown_at_us >= 0)
     ) STRICT
@@ -1423,7 +1423,7 @@ _WAVE1D_NEW_TABLES: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS workflow_daemon_sessions (
         daemon_incarnation TEXT PRIMARY KEY CHECK (length(daemon_incarnation) = 64),
-        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown')),
+        status             TEXT NOT NULL CHECK (status IN ('active', 'clean_shutdown', 'unclean_recovered')),
         started_at_us      INTEGER NOT NULL CHECK (started_at_us >= 0),
         shutdown_at_us     INTEGER CHECK (shutdown_at_us IS NULL OR shutdown_at_us >= 0)
     ) STRICT

@@ -70,6 +70,7 @@ from oc_workflow.staging import (
     StagingCleanupReport,
     WorkflowStagingManager,
     degraded_marker_present_or_unsafe,
+    has_revocation_tombstone,
     mark_store_degraded_best_effort,
     scan_revocation_tombstones,
     unlink_revocation_tombstones,
@@ -1367,6 +1368,16 @@ class WorkflowRestartController:
                 and unclean_row is not None
                 and int(unclean_row["cnt"]) > 0
             )
+            if unclean_prior:
+                conn.execute(
+                    """
+                    UPDATE workflow_daemon_sessions
+                       SET status = 'unclean_recovered',
+                           shutdown_at_us = ?
+                     WHERE status = 'active'
+                    """,
+                    (boot_now_us,),
+                )
             if self.require_clean_shutdown_guard and new_incarnation is not None:
                 conn.execute(
                     """
@@ -2557,6 +2568,27 @@ class WorkflowRestartController:
         )
         return receipts, resumed_rows
 
+    def _assert_run_not_revoked_for_resume_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+    ) -> None:
+        rev_row = conn.execute(
+            "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        is_revoked_fn = getattr(self.lease_port, "is_run_revoked", None)
+        port_revoked = callable(is_revoked_fn) and bool(is_revoked_fn(run_id))
+        if (
+            rev_row is not None
+            or port_revoked
+            or has_revocation_tombstone(self.store.state_dir, run_id)
+        ):
+            raise WorkflowLeaseError(
+                "LEASE_REVOKED_OR_MISSING",
+                f"Lease durably or locally revoked for run {run_id!r}",
+            )
+
     def _validate_batch_entry_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -2574,6 +2606,7 @@ class WorkflowRestartController:
                 ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
                 f"Run {entry.run_id!r} is no longer paused",
             )
+        self._assert_run_not_revoked_for_resume_in_tx(conn, entry.run_id)
         reasons = _parse_pause_reasons(str(run["pause_reasons_json"]))
         if reasons != {_REASON_LEASE_RECONFIRM} or _has_uncertain_steps_in_tx(
             conn, entry.run_id
@@ -2783,6 +2816,7 @@ class WorkflowRestartController:
         try:
             with self.store.write_tx() as conn:
                 self._require_not_degraded()
+                self._assert_session_active_in_tx(conn)
                 _, decision_now_us, decision_boot_after, decision_boot_id = read_clock_bracket(
                     self.clock
                 )
@@ -2790,6 +2824,7 @@ class WorkflowRestartController:
                 if run is None:
                     raise WorkflowSchemaError("UNKNOWN_RUN", f"Unknown run_id {run_id!r}")
                 reasons = self._check_workflow_resume_authority(actor, run)
+                self._assert_run_not_revoked_for_resume_in_tx(conn, run_id)
                 if (
                     persisted_lease_expiry_reason(
                         run,
