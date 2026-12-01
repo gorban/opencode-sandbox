@@ -130,7 +130,8 @@ def read_answer(read, session, challenge, model):
     parts = []
     size = 0
     route = {"session": session, "challenge": challenge, "model": model}
-    for _ in range(MAX_DELTAS + 1):
+    # Each pass returns, raises, or keeps one more delta, and at most MAX_DELTAS are kept.
+    while True:
         message = decode(read())
         if message.get("type") == "result":
             _exact(message, {"type": "result", **route, "stop": "end_turn", "tool_calls": 0})
@@ -141,4 +142,3 @@ def read_answer(read, session, challenge, model):
         require(size <= ANSWER_LIMIT and len(parts) < MAX_DELTAS)
         _exact(message, {"type": "delta", **route, "role": "assistant", "text": text})
         parts.append(text)
-    raise FixtureError("integrity_error")
