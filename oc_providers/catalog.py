@@ -1308,7 +1308,7 @@ def resolve_ordinary_observation_targets(
     """
     instances, defaults, _ = _validated_discovery_inputs(config, context, policy)
     narrowed = _narrow_discovery(instances, defaults, provider_filter, selection)
-    return tuple(DiscoveryTarget(kind, label) for kind, label in narrowed)
+    return tuple(DiscoveryTarget(instance.kind, instance.label) for instance in narrowed.values())
 
 
 def project_ordinary_discovery(
