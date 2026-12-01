@@ -568,6 +568,10 @@ class RegistrationTests(unittest.TestCase):
                         self.historical_catalog()
                 self.assertIs(raised.exception, interruption)
                 self.assertEqual(self.historical_catalog().models, (_FLASH,))
+        with patch.object(registration.os, "close", side_effect=close_with_error):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
 
     def test_historical_catalog_cleanup_preserves_first_interrupt(self):
         self.seed_historical_receipt()
@@ -581,7 +585,27 @@ class RegistrationTests(unittest.TestCase):
             with self.subTest(later_control=later_control):
                 self.assert_historical_catalog_cleanup_priority(SystemExit(1), later_control)
 
-    def assert_historical_catalog_cleanup_priority(self, first_control, later_control):
+    def test_historical_catalog_cleanup_preserves_control_from_the_read_body(self):
+        self.seed_historical_receipt()
+        for body_control, first, later in (
+            (KeyboardInterrupt(), SystemExit(2), KeyboardInterrupt()),
+            (SystemExit(1), KeyboardInterrupt(), SystemExit(2)),
+        ):
+            with self.subTest(body_control=type(body_control)):
+                self.assert_historical_catalog_cleanup_priority(
+                    first, later, body_error=body_control, body_context=OSError(errno.EIO, "synthetic read error"),
+                )
+
+    def test_historical_catalog_cleanup_keeps_read_error_as_control_cause(self):
+        self.seed_historical_receipt()
+        for first, later in ((KeyboardInterrupt(), SystemExit(1)), (SystemExit(1), KeyboardInterrupt())):
+            with self.subTest(first=type(first)):
+                self.assert_historical_catalog_cleanup_priority(
+                    first, later, body_error=OSError(errno.EIO, "synthetic read error"),
+                )
+
+    def assert_historical_catalog_cleanup_priority(self, first_control, later_control, *,
+                                                   body_error=None, body_context=None):
         real_open, real_close = os.open, os.close
         opened, closed = [], []
         failures = {1: first_control, 2: OSError(errno.EIO, "ordinary close failure")}
@@ -599,12 +623,28 @@ class RegistrationTests(unittest.TestCase):
             if failure := failures.get(len(closed)):
                 raise failure
 
-        with (patch.object(registration.os, "open", side_effect=remember_open),
+        def fail_read(_raw):
+            if body_context is None:
+                raise body_error
+            try:
+                raise body_context
+            except OSError:
+                raise body_error
+
+        with (ExitStack() as faults,
+              patch.object(registration.os, "open", side_effect=remember_open),
               patch.object(registration.os, "close", side_effect=interrupt_close)):
+            if body_error is not None:
+                faults.enter_context(patch.object(registration, "_decode", side_effect=fail_read))
             with self.assertRaises((KeyboardInterrupt, SystemExit)) as raised:
                 self.historical_catalog()
-        self.assertIs(raised.exception, first_control)
+        expected = body_error if isinstance(body_error, (KeyboardInterrupt, SystemExit)) else first_control
+        self.assertIs(raised.exception, expected)
         self.assertEqual(closed, list(reversed(opened)))
+        if isinstance(body_error, OSError):
+            self.assertIs(raised.exception.__cause__, body_error)
+        if body_context is not None:
+            self.assertIs(raised.exception.__context__, body_context)
 
     def test_wrong_generation_and_unstarted_cold_check_cannot_record_observation(self):
         enrollment, _ = self.enroll()

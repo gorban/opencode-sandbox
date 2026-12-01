@@ -1207,21 +1207,32 @@ class _HistoricalPins(ExitStack):
         except (KeyboardInterrupt, SystemExit) as interruption:
             if self._control is None:
                 self._control = interruption
+            raise
         except OSError as error:
             if self._close_error is None:
                 self._close_error = error
 
     def __exit__(self, exc_type, primary, traceback):
-        super().__exit__(exc_type, primary, traceback)
-        selected = primary
-        if self._control is not None and not isinstance(primary, (KeyboardInterrupt, SystemExit)):
-            selected = self._control
-        if selected is not None and self._close_error is not None:
-            selected.add_note("Google historical catalog descriptor cleanup is unavailable")
-        if selected is not None and selected is not primary:
+        try:
+            super().__exit__(exc_type, primary, traceback)
+        except (KeyboardInterrupt, SystemExit) as unwind:
+            # ExitStack attempted every close and may have raised a later interruption.
+            selected = primary if isinstance(primary, (KeyboardInterrupt, SystemExit)) else self._control
+            if selected is None:
+                raise
+            if self._close_error is not None:
+                selected.add_note("Google historical catalog descriptor cleanup is unavailable")
+            if selected is primary:
+                return False
+            if selected is unwind:
+                raise
+            if primary is not None:
+                raise selected from primary
             raise selected
-        if selected is None and self._close_error is not None:
-            raise self._close_error
+        if self._close_error is not None:
+            if primary is None:
+                raise self._close_error
+            primary.add_note("Google historical catalog descriptor cleanup is unavailable")
         return False
 
 
