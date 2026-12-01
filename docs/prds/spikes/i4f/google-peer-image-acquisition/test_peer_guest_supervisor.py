@@ -357,9 +357,11 @@ class GuestSupervisorTests(unittest.TestCase):
             created.extend(ends)
             return ends
 
-        with patch.object(supervisor.os, "pipe2", side_effect=allocate):
-            with self.assertRaisesRegex(OSError, "pipe allocation"):
-                self.deny()
+        with (
+            patch.object(supervisor.os, "pipe2", side_effect=allocate),
+            self.assertRaisesRegex(OSError, "pipe allocation"),
+        ):
+            self.deny()
         self.assertEqual(len(created), 2)
         for fd in created:
             with self.assertRaises(OSError):
@@ -374,7 +376,7 @@ class GuestSupervisorTests(unittest.TestCase):
             with self.subTest(verdict=verdict):
                 self.local.events.clear()
 
-                def verify(*args):
+                def verify(*args, verdict=verdict):
                     self.local.verify_listener(*args)
                     if isinstance(verdict, Exception):
                         raise verdict
@@ -399,10 +401,13 @@ class GuestSupervisorTests(unittest.TestCase):
         self.guest = self.local.adapter(verify_listener=verify)
         self.deny()
         deadline = self.local.deadline
-        with self.assertRaisesRegex(RuntimeError, "changed listener"):
-            with self.guest.pull_proxy(self.local.plan, deadline) as proxy:
-                self.assertEqual(proofs, [])
-                self.guest.execute(build_pull(self.local.plan, self.local.paths), deadline, stdout_limit=72)
+        pull = build_pull(self.local.plan, self.local.paths)
+        with (
+            self.assertRaisesRegex(RuntimeError, "changed listener"),
+            self.guest.pull_proxy(self.local.plan, deadline) as proxy,
+        ):
+            self.assertEqual(proofs, [])
+            self.guest.execute(pull, deadline, stdout_limit=72)
         self.assertEqual(len(proofs), 1)
         self.assertEqual(proofs[0].generation, proxy.generation)
         self.assertNotIn(("pull", "spawn"), self.local.events)
@@ -414,7 +419,7 @@ class GuestSupervisorTests(unittest.TestCase):
                 self.local.events.clear()
                 self.local.stopping = False
 
-                def verify(expected, custody, group, deadline):
+                def verify(expected, custody, group, deadline, *, failure=failure):
                     self.local.verify_listener(expected, custody, group, deadline)
                     if failure == "exit":
                         custody.finished = True
@@ -430,76 +435,79 @@ class GuestSupervisorTests(unittest.TestCase):
                 ])
 
     def test_plan_send_failure_after_partial_or_full_bytes_is_terminal(self):
-        write = os.write
-        close = os.close
         for full in (False, True):
             with self.subTest(full=full):
-                self.local.events.clear()
-                child_pipes = []
-                collected = []
-                written = []
-                custody_seen = []
-                stdin = []
+                self._check_plan_send_failure_is_terminal(full)
 
-                def role_io(**kwargs):
-                    stdin.append(kwargs["stdin_fd"])
-                    return RoleIO(**kwargs)
+    def _check_plan_send_failure_is_terminal(self, full):
+        write = os.write
+        close = os.close
+        self.local.events.clear()
+        child_pipes = []
+        collected = []
+        written = []
+        custody_seen = []
+        stdin = []
 
-                def spawn(_launch, *, stdio, custody, **_kwargs):
-                    custody_seen.append(custody)
-                    custody.child_stdio_consumed = True
-                    for fd in (stdio.stdin, stdio.stdout, stdio.stderr):
-                        child_pipes.append(os.dup(fd))
-                        close(fd)
-                    os.set_blocking(child_pipes[0], False)
+        def role_io(**kwargs):
+            stdin.append(kwargs["stdin_fd"])
+            return RoleIO(**kwargs)
 
-                def write_plan(fd, data):
-                    if fd != stdin[0]:
-                        return write(fd, data)
-                    written.append(bytes(data))
-                    if full:
-                        return write(fd, data)
-                    if len(written) == 1:
-                        return write(fd, data[:7])
-                    raise OSError(errno.EIO, "synthetic plan write failure")
+        def spawn(_launch, *, stdio, custody, **_kwargs):
+            custody_seen.append(custody)
+            custody.child_stdio_consumed = True
+            for fd in (stdio.stdin, stdio.stdout, stdio.stderr):
+                child_pipes.append(os.dup(fd))
+                close(fd)
+            os.set_blocking(child_pipes[0], False)
 
-                def close_plan(fd):
+        def write_plan(fd, data):
+            if fd != stdin[0]:
+                return write(fd, data)
+            written.append(bytes(data))
+            if full:
+                return write(fd, data)
+            if len(written) == 1:
+                return write(fd, data[:7])
+            raise OSError(errno.EIO, "synthetic plan write failure")
+
+        def close_plan(fd):
+            close(fd)
+            if full and stdin and fd == stdin[0]:
+                raise OSError(errno.EIO, "synthetic uncertainty after plan EOF")
+
+        def retire(custody, group, deadline, *, force):
+            self.assertIs(custody, custody_seen[0])
+            self.assertEqual(group, self.local.groups["deny"])
+            self.assertEqual(deadline, self.local.cleanup_deadline)
+            self.assertTrue(force)
+            try:
+                collected.append(os.read(child_pipes[0], len(self.local.plan_bytes) + 1))
+                self.assertEqual(os.read(child_pipes[0], 1), b"")
+            finally:
+                for fd in child_pipes:
                     close(fd)
-                    if full and stdin and fd == stdin[0]:
-                        raise OSError(errno.EIO, "synthetic uncertainty after plan EOF")
+            if full:
+                raise RuntimeError("synthetic retirement unproven; quarantine")
 
-                def retire(custody, group, deadline, *, force):
-                    self.assertIs(custody, custody_seen[0])
-                    self.assertEqual(group, self.local.groups["deny"])
-                    self.assertEqual(deadline, self.local.cleanup_deadline)
-                    self.assertTrue(force)
-                    try:
-                        collected.append(os.read(child_pipes[0], len(self.local.plan_bytes) + 1))
-                        self.assertEqual(os.read(child_pipes[0], 1), b"")
-                    finally:
-                        for fd in child_pipes:
-                            close(fd)
-                    if full:
-                        raise RuntimeError("synthetic retirement unproven; quarantine")
-
-                self.guest = self.local.adapter(retire_role=retire)
-                with (patch.object(supervisor, "RoleIO", side_effect=role_io),
-                      patch.object(supervisor, "spawn_held_role", side_effect=spawn),
-                      patch.object(supervisor.os, "write", side_effect=write_plan),
-                      patch.object(supervisor.os, "close", side_effect=close_plan)):
-                    if full:
-                        with self.assertRaisesRegex(RuntimeError, "quarantine"):
-                            self.deny()
-                    else:
-                        with self.assertRaises(RoleIOError):
-                            self.deny()
-                    with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
-                        self.deny()
-                self.assertEqual(len(custody_seen), 1)
-                self.assertEqual(len(written), 1 if full else 2)
-                expected = self.local.plan_bytes if full else self.local.plan_bytes[:7]
-                self.assertEqual(collected, [expected])
-                self.assertEqual(self.local.events, [])
+        self.guest = self.local.adapter(retire_role=retire)
+        with (patch.object(supervisor, "RoleIO", side_effect=role_io),
+              patch.object(supervisor, "spawn_held_role", side_effect=spawn),
+              patch.object(supervisor.os, "write", side_effect=write_plan),
+              patch.object(supervisor.os, "close", side_effect=close_plan)):
+            if full:
+                with self.assertRaisesRegex(RuntimeError, "quarantine"):
+                    self.deny()
+            else:
+                with self.assertRaises(RoleIOError):
+                    self.deny()
+            with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
+                self.deny()
+        self.assertEqual(len(custody_seen), 1)
+        self.assertEqual(len(written), 1 if full else 2)
+        expected = self.local.plan_bytes if full else self.local.plan_bytes[:7]
+        self.assertEqual(collected, [expected])
+        self.assertEqual(self.local.events, [])
 
     def test_valid_proxy_records_do_not_override_nonzero_exit(self):
         self.local.statuses["deny"] = 2
@@ -513,9 +521,12 @@ class GuestSupervisorTests(unittest.TestCase):
         self.local.nonempty.add("pull")
         self.deny()
         deadline = self.local.deadline
-        with self.assertRaisesRegex(RuntimeError, "descendants remain"):
-            with self.guest.pull_proxy(self.local.plan, deadline):
-                self.guest.execute(build_pull(self.local.plan, self.local.paths), deadline, stdout_limit=72)
+        pull = build_pull(self.local.plan, self.local.paths)
+        with (
+            self.assertRaisesRegex(RuntimeError, "descendants remain"),
+            self.guest.pull_proxy(self.local.plan, deadline),
+        ):
+            self.guest.execute(pull, deadline, stdout_limit=72)
         with self.assertRaisesRegex(supervisor.SupervisorError, "verified command quiescence"):
             self.guest.verify_command_quiescence(deadline)
         self.assertIn(("pull", "stdout"), self.local.events)
@@ -528,15 +539,17 @@ class GuestSupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
             self.guest.execute(pull, deadline, stdout_limit=72)
         self.deny()
-        with self.assertRaisesRegex(supervisor.SupervisorError, "without|operation order"):
-            with self.guest.pull_proxy(self.local.plan, deadline):
-                wrong = (replace(pull, env={}), replace(pull, argv=pull.argv + ("changed",)))
-                for command in wrong:
-                    with self.assertRaisesRegex(supervisor.SupervisorError, "did not match"):
-                        self.guest.execute(command, deadline, stdout_limit=72)
-                offline = build_save(self.local.paths, self.local.source["image_id"])
-                with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
-                    self.guest.execute(offline, deadline, stdout_limit=4096)
+        with (
+            self.assertRaisesRegex(supervisor.SupervisorError, "without|operation order"),
+            self.guest.pull_proxy(self.local.plan, deadline),
+        ):
+            wrong = (replace(pull, env={}), replace(pull, argv=pull.argv + ("changed",)))
+            for command in wrong:
+                with self.assertRaisesRegex(supervisor.SupervisorError, "did not match"):
+                    self.guest.execute(command, deadline, stdout_limit=72)
+            offline = build_save(self.local.paths, self.local.source["image_id"])
+            with self.assertRaisesRegex(supervisor.SupervisorError, "operation order"):
+                self.guest.execute(offline, deadline, stdout_limit=4096)
         self.assertNotIn("pull", self.local.launches)
 
     def test_on_spawn_failure_retirement_retains_custody_and_closes_owned_ends_once(self):
@@ -576,9 +589,11 @@ class GuestSupervisorTests(unittest.TestCase):
                     close(role)
                     raise KeyboardInterrupt()
 
-                with patch.object(_FakeIO, "close", close_then_interrupt):
-                    with self.assertRaises(type(primary)) as result:
-                        self.deny()
+                with (
+                    patch.object(_FakeIO, "close", close_then_interrupt),
+                    self.assertRaises(type(primary)) as result,
+                ):
+                    self.deny()
                 self.assertIs(result.exception, primary)
                 self.assertEqual(self.local.events[-2:], [
                     ("deny", "close-parent-stdio"), ("deny", "force-retire"),
@@ -596,9 +611,12 @@ class GuestSupervisorTests(unittest.TestCase):
             seen.append(fd)
             raise first if fd == writer else second
 
-        with patch.object(supervisor.os, "close", side_effect=close_then_interrupt):
-            with self.assertRaises(KeyboardInterrupt) as result:
-                supervisor._close_stdio((reader, writer), None, _FakeCustody(self.local))
+        custody = _FakeCustody(self.local)
+        with (
+            patch.object(supervisor.os, "close", side_effect=close_then_interrupt),
+            self.assertRaises(KeyboardInterrupt) as result,
+        ):
+            supervisor._close_stdio((reader, writer), None, custody)
         self.assertIs(result.exception, first)
         self.assertEqual(seen, [writer, reader])
         self.assertEqual(first.__notes__, ["Supervised role cleanup did not complete"])
@@ -622,7 +640,7 @@ class GuestSupervisorTests(unittest.TestCase):
                 self.local.events.clear()
 
                 @contextmanager
-                def foreign_control(_expectation, _deadline):
+                def foreign_control(_expectation, _deadline, *, witness=witness):
                     yield witness
 
                 self.guest = self.local.adapter(direct_control=foreign_control)
@@ -682,7 +700,7 @@ class GuestSupervisorTests(unittest.TestCase):
                 self.direct.side_effect = problem
 
                 @contextmanager
-                def context(*args):
+                def context(*args, replace_control=replace_control):
                     with self.local.direct_control(*args) as witness:
                         try:
                             yield witness
@@ -785,9 +803,11 @@ class DirectControlTests(unittest.TestCase):
 
     def test_positive_accept_from_foreign_peer_refuses_witness_and_closes_every_socket(self):
         self.listener.accept.side_effect = [(self.accepted, ("127.0.0.1", 49999))]
-        with self.assertRaisesRegex(supervisor.SupervisorError, "positive control endpoints"):
-            with self.context():
-                self.fail("Foreign accepted peer yielded a witness")
+        with (
+            self.assertRaisesRegex(supervisor.SupervisorError, "positive control endpoints"),
+            self.context(),
+        ):
+            self.fail("Foreign accepted peer yielded a witness")
         for mock in (self.listener, self.client, self.accepted):
             mock.close.assert_called_once()
 
@@ -797,9 +817,11 @@ class DirectControlTests(unittest.TestCase):
                 self.listener.getsockname.return_value = endpoint
                 self.constructor.side_effect = (self.listener, self.client)
                 self.constructor.reset_mock()
-                with self.assertRaisesRegex(supervisor.SupervisorError, "separate loopback port"):
-                    with self.context():
-                        self.fail("Invalid direct listener endpoint yielded a witness")
+                with (
+                    self.assertRaisesRegex(supervisor.SupervisorError, "separate loopback port"),
+                    self.context(),
+                ):
+                    self.fail("Invalid direct listener endpoint yielded a witness")
                 self.constructor.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
         self.client.connect.assert_not_called()
 
@@ -808,9 +830,8 @@ class DirectControlTests(unittest.TestCase):
             self.now = 2
 
         self.client.connect.side_effect = late
-        with self.assertRaisesRegex(supervisor.SupervisorError, "deadline"):
-            with self.context():
-                self.fail("Late positive connection yielded a witness")
+        with self.assertRaisesRegex(supervisor.SupervisorError, "deadline"), self.context():
+            self.fail("Late positive connection yielded a witness")
         self.listener.accept.assert_not_called()
         self.listener.close.assert_called_once()
         self.client.close.assert_called_once()
@@ -864,9 +885,8 @@ class DirectControlTests(unittest.TestCase):
             ("accepted", self.accepted, first), ("client", self.client, later),
             ("listener", self.listener, None),
         )
-        with masked, self.assertRaises(KeyboardInterrupt) as observed:
-            with self.context():
-                self.fail("Cleanup interruption yielded a witness")
+        with masked, self.assertRaises(KeyboardInterrupt) as observed, self.context():
+            self.fail("Cleanup interruption yielded a witness")
         self.assertIs(observed.exception, first)
         self.assertEqual(retired, [("accepted", True), ("client", True), ("listener", True)])
         self.assertEqual(mask, {signal.SIGUSR1})
@@ -877,9 +897,8 @@ class DirectControlTests(unittest.TestCase):
             ("accepted", self.accepted, None), ("client", self.client, None),
             ("listener", self.listener, late),
         )
-        with masked, self.assertRaises(SystemExit) as observed:
-            with self.context():
-                raise original
+        with masked, self.assertRaises(SystemExit) as observed, self.context():
+            raise original
         self.assertIs(observed.exception, original)
         self.assertEqual(retired, [("accepted", True), ("client", True), ("listener", True)])
         self.assertEqual(mask, {signal.SIGUSR1})
@@ -891,9 +910,8 @@ class DirectControlTests(unittest.TestCase):
             ("accepted", self.accepted, None), ("client", self.client, None),
             ("unexpected", unexpected, primary), ("listener", self.listener, None),
         )
-        with masked, self.assertRaises(KeyboardInterrupt) as observed:
-            with self.context() as control:
-                control.require_clear(self.deadline)
+        with masked, self.assertRaises(KeyboardInterrupt) as observed, self.context() as control:
+            control.require_clear(self.deadline)
         self.assertIs(observed.exception, primary)
         self.assertEqual(retired, [("accepted", True), ("client", True),
                                    ("unexpected", True), ("listener", True)])

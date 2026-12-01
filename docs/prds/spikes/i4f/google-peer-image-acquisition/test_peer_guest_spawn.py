@@ -190,7 +190,7 @@ class GuestSpawnTests(unittest.TestCase):
                 real_close = os.close
                 writer_masks = []
 
-                def observe_close(fd):
+                def observe_close(fd, *, scene=scene, writer_masks=writer_masks, real_close=real_close):
                     if fd == scene.writer:
                         writer_masks.append(set(scene.active_mask))
                     real_close(fd)
@@ -337,7 +337,7 @@ class GuestSpawnTests(unittest.TestCase):
                 self.custody = spawn.RoleCustody()
                 observations = []
 
-                def stop_sample():
+                def stop_sample(*, observations=observations, lapse_at=lapse_at, scene=scene):
                     observations.append(True)
                     if len(observations) == lapse_at:
                         scene.clock.return_value = 20
@@ -386,7 +386,7 @@ class GuestSpawnTests(unittest.TestCase):
                 self.custody = spawn.RoleCustody()
                 checked = []
 
-                def sample_pending():
+                def sample_pending(*, scene=scene, checked=checked, occurrence=occurrence):
                     self.assertEqual(scene.active_mask, {signal.SIGINT, signal.SIGTERM})
                     checked.append(True)
                     if len(checked) == 2:

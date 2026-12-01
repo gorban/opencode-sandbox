@@ -225,12 +225,16 @@ class OCIArchiveTests(unittest.TestCase):
         packed = gzip.compress(plain[:8]) + gzip.compress(plain[8:])
         raw, source = _fixture(plain=plain, packed=packed)
         self.assertEqual(self._verify(raw, source)["diff_ids"], [_digest(plain)])
-        with patch.object(peer_image_archive, "_MAX_GZIP_MEMBERS", 1):
-            with self.assertRaisesRegex(ArchiveError, "Too many OCI gzip members"):
-                self._verify(raw, source)
-        with patch.object(peer_image_archive, "_MAX_TOTAL_EXPANDED", 9):
-            with self.assertRaisesRegex(ArchiveError, "expansion exceeded"):
-                self._verify(raw, source)
+        with (
+            patch.object(peer_image_archive, "_MAX_GZIP_MEMBERS", 1),
+            self.assertRaisesRegex(ArchiveError, "Too many OCI gzip members"),
+        ):
+            self._verify(raw, source)
+        with (
+            patch.object(peer_image_archive, "_MAX_TOTAL_EXPANDED", 9),
+            self.assertRaisesRegex(ArchiveError, "expansion exceeded"),
+        ):
+            self._verify(raw, source)
 
     def test_damaged_gzip_is_refused_with_matching_archive_and_blob_pins(self):
         plain = b"synthetic layer bytes"
@@ -271,7 +275,9 @@ class OCIArchiveTests(unittest.TestCase):
                 path.write_bytes(raw)
                 path.chmod(0o600)
 
-                def replace_and_verify(*args):
+                def replace_and_verify(
+                    *args, replace_parent=replace_parent, root=root, private=private, path=path,
+                ):
                     if replace_parent:
                         private.rename(root / "prior")
                         private.mkdir(mode=0o700)
@@ -281,9 +287,11 @@ class OCIArchiveTests(unittest.TestCase):
                     path.chmod(0o600)
                     return verify_graph(*args)
 
-                with patch.object(peer_image_archive, "_verify_graph", side_effect=replace_and_verify):
-                    with self.assertRaisesRegex(ArchiveError, "changed during verification"):
-                        self._verify_path(path, raw, source)
+                with (
+                    patch.object(peer_image_archive, "_verify_graph", side_effect=replace_and_verify),
+                    self.assertRaisesRegex(ArchiveError, "changed during verification"),
+                ):
+                    self._verify_path(path, raw, source)
 
 
 if __name__ == "__main__":

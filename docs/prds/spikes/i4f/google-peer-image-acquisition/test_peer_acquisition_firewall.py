@@ -65,21 +65,18 @@ class AcquisitionFirewallTests(unittest.TestCase):
             {"proxy_port": 65536},
         )
         for pins in cases:
-            with self.subTest(pins=pins):
-                with self.assertRaises(ValueError):
-                    _render(**pins)
+            with self.subTest(pins=pins), self.assertRaises(ValueError):
+                _render(**pins)
 
     def test_rejects_invalid_loopback_pins(self):
         for pin in ("::1", "localhost", "0.0.0.0", "127.0.0.01", "127.0.0.1/32", "127.0.0.1\n", "1.1.1.1"):
-            with self.subTest(pin=pin):
-                with self.assertRaises(ValueError):
-                    _render(proxy_address=pin)
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                _render(proxy_address=pin)
 
     def test_rejects_unclosed_origin_sets(self):
         for pins in ((), ["1.1.1.1"], ("1.1.1.1",) * 129, ("1.1.1.1", "1.1.1.1")):
-            with self.subTest(pins=pins):
-                with self.assertRaises(ValueError):
-                    _render(origin_addresses=pins)
+            with self.subTest(pins=pins), self.assertRaises(ValueError):
+                _render(origin_addresses=pins)
 
     def test_rejects_nonpublic_or_noncanonical_origins(self):
         forbidden = (
@@ -88,9 +85,8 @@ class AcquisitionFirewallTests(unittest.TestCase):
             "2606:4700::1111%lo", "2606:4700:0:0:0:0:0:1111", "registry.example.org", "1.1.1.0/24", 1,
         )
         for pin in forbidden:
-            with self.subTest(pin=pin):
-                with self.assertRaises(ValueError):
-                    _render(origin_addresses=(pin,))
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                _render(origin_addresses=(pin,))
 
 
 if __name__ == "__main__":

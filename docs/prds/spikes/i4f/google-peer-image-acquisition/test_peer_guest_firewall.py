@@ -267,10 +267,12 @@ class GuestFirewallTests(unittest.TestCase):
             clock.return_value = self.deadline
             return result
 
-        with (patch.object(guest_firewall.time, "monotonic", clock),
-              patch.object(owner, method, finish_after_deadline)):
-            with self.assertRaisesRegex(GuestFirewallError, "deadline"):
-                action(self.deadline)
+        with (
+            patch.object(guest_firewall.time, "monotonic", clock),
+            patch.object(owner, method, finish_after_deadline),
+            self.assertRaisesRegex(GuestFirewallError, "deadline"),
+        ):
+            action(self.deadline)
 
     def test_install_never_publishes_policy_parsed_after_deadline(self):
         adapter = self.mk_adapter(self.absence, self.mutation, self.installed)

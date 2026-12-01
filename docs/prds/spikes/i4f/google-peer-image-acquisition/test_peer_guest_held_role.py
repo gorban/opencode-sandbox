@@ -38,16 +38,18 @@ class HeldRoleTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(os.fstat(fd), info))
 
     def test_refuses_invalid_pid_or_directory_identity_without_writing(self):
-        with _cgroup_files() as (_, fd, info):
-            with (patch.object(role.os, "waitid", return_value=None) as waitid,
-                  patch.object(role.os, "write") as written):
-                for pid in (0, -1, True, 2**31, "42"):
-                    with self.subTest(pid=pid), self.assertRaises(role.HeldRoleError):
-                        self.place(fd, info, child=pid)
-                waitid.assert_not_called()
-                with self.assertRaises(role.HeldRoleError):
-                    role.place_held_child(fd, info.st_dev, info.st_ino + 1, _CHILD)
-                written.assert_not_called()
+        with (
+            _cgroup_files() as (_, fd, info),
+            patch.object(role.os, "waitid", return_value=None) as waitid,
+            patch.object(role.os, "write") as written,
+        ):
+            for pid in (0, -1, True, 2**31, "42"):
+                with self.subTest(pid=pid), self.assertRaises(role.HeldRoleError):
+                    self.place(fd, info, child=pid)
+            waitid.assert_not_called()
+            with self.assertRaises(role.HeldRoleError):
+                role.place_held_child(fd, info.st_dev, info.st_ino + 1, _CHILD)
+            written.assert_not_called()
 
     def test_refuses_preexisting_members_or_populated_descendant_evidence(self):
         for events, procs in ((b"populated 1\n", b""), (b"populated 0\n", b"100\n")):
@@ -62,27 +64,32 @@ class HeldRoleTests(unittest.TestCase):
     def test_never_writes_for_unwaitable_or_exited_child(self):
         results = (ChildProcessError(errno.ECHILD, "synthetic child missing"), object())
         for evidence in results:
-            with self.subTest(evidence=evidence), _cgroup_files() as (_, fd, info):
-                with (patch.object(role.os, "waitid", side_effect=[None, evidence]),
-                      patch.object(role.os, "write") as written):
-                    with self.assertRaises(role.HeldRoleError):
-                        self.place(fd, info)
-                    written.assert_not_called()
+            with (
+                self.subTest(evidence=evidence),
+                _cgroup_files() as (_, fd, info),
+                patch.object(role.os, "waitid", side_effect=[None, evidence]),
+                patch.object(role.os, "write") as written,
+            ):
+                with self.assertRaises(role.HeldRoleError):
+                    self.place(fd, info)
+                written.assert_not_called()
 
     def test_short_or_failed_write_is_terminal_and_never_retried(self):
         write = os.write
         for error in (False, True):
             with self.subTest(error=error), _cgroup_files() as (group, fd, info):
-                def partial(target, raw):
+                def partial(target, raw, *, error=error):
                     count = write(target, raw[:2])
                     if error:
                         raise OSError(errno.EIO, "synthetic uncertain write")
                     return count
 
-                with (patch.object(role.os, "waitid", return_value=None),
-                      patch.object(role.os, "write", side_effect=partial) as written):
-                    with self.assertRaises(role.HeldRoleError):
-                        self.place(fd, info)
+                with (
+                    patch.object(role.os, "waitid", return_value=None),
+                    patch.object(role.os, "write", side_effect=partial) as written,
+                    self.assertRaises(role.HeldRoleError),
+                ):
+                    self.place(fd, info)
                 self.assertEqual(written.call_count, 1)
                 self.assertEqual((group / "cgroup.procs").read_bytes(), _MEMBER[:2])
 
@@ -94,31 +101,35 @@ class HeldRoleTests(unittest.TestCase):
             with self.subTest(membership=membership), _cgroup_files() as (_, fd, info):
                 readback = []
 
-                def assign(target, raw):
+                def assign(target, raw, *, membership=membership, readback=readback):
                     write(target, membership)
                     readback.append(target)
                     return len(raw)
 
-                def spy_pread(target, count, offset):
+                def spy_pread(target, count, offset, *, readback=readback):
                     if readback:
                         self.assertEqual(target, readback[0])
                         self.assertLessEqual(offset + count, len(_MEMBER) + 1)
                     return pread(target, count, offset)
 
-                with (patch.object(role.os, "waitid", return_value=None),
-                      patch.object(role.os, "write", side_effect=assign) as written,
-                      patch.object(role.os, "pread", side_effect=spy_pread)):
-                    with self.assertRaisesRegex(role.HeldRoleError, "Direct cgroup membership"):
-                        self.place(fd, info)
+                with (
+                    patch.object(role.os, "waitid", return_value=None),
+                    patch.object(role.os, "write", side_effect=assign) as written,
+                    patch.object(role.os, "pread", side_effect=spy_pread),
+                    self.assertRaisesRegex(role.HeldRoleError, "Direct cgroup membership"),
+                ):
+                    self.place(fd, info)
                 self.assertEqual(written.call_count, 1)
 
     def test_child_exit_after_write_refuses_release(self):
         write = os.write
         with _cgroup_files() as (group, fd, info):
-            with (patch.object(role.os, "waitid", side_effect=[None, None, object()]),
-                  patch.object(role.os, "write", wraps=write) as written):
-                with self.assertRaisesRegex(role.HeldRoleError, "child exited"):
-                    self.place(fd, info)
+            with (
+                patch.object(role.os, "waitid", side_effect=[None, None, object()]),
+                patch.object(role.os, "write", wraps=write) as written,
+                self.assertRaisesRegex(role.HeldRoleError, "child exited"),
+            ):
+                self.place(fd, info)
             self.assertEqual(written.call_count, 1)
             self.assertEqual((group / "cgroup.procs").read_bytes(), _MEMBER)
 
@@ -155,10 +166,12 @@ class HeldRoleTests(unittest.TestCase):
                 procs.write_bytes(raw)
                 return count
 
-            with (patch.object(role.os, "waitid", return_value=None),
-                  patch.object(role.os, "write", side_effect=write_then_replace) as written):
-                with self.assertRaises(role.HeldRoleError):
-                    self.place(fd, info)
+            with (
+                patch.object(role.os, "waitid", return_value=None),
+                patch.object(role.os, "write", side_effect=write_then_replace) as written,
+                self.assertRaises(role.HeldRoleError),
+            ):
+                self.place(fd, info)
             self.assertEqual(written.call_count, 1)
 
 

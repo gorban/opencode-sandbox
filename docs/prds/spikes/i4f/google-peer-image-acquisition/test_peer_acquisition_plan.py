@@ -135,23 +135,23 @@ class AcquisitionPlanTests(unittest.TestCase):
                  _record(proxy_address="::1"), _record(proxy_port=True), _record(acquisition_uid="33001"),
                  _record(origins={"registry.example": ["10.0.0.1"]}))
         for record in cases:
-            with self.subTest(record=record):
-                with self.assertRaises(AcquisitionPlanError):
-                    _load(_raw(record))
+            with self.subTest(record=record), self.assertRaises(AcquisitionPlanError):
+                _load(_raw(record))
 
     def test_rejects_repeated_json_keys_at_root_and_inside_origin_map(self):
         raw = _raw(_record())
         for duplicate in (raw[:-1] + b', "proxy_port": 32181}',
                           raw.replace(b'"origins": {', b'"origins": {"registry.example": ["1.1.1.1"],')):
-            with self.subTest(duplicate=duplicate):
-                with self.assertRaisesRegex(AcquisitionPlanError, "Repeated plan key"):
-                    _load(duplicate)
+            with (
+                self.subTest(duplicate=duplicate),
+                self.assertRaisesRegex(AcquisitionPlanError, "Repeated plan key"),
+            ):
+                _load(duplicate)
 
     def test_rejects_oversized_malformed_and_unsupported_json(self):
         for raw in (b"[", b"\xff", b"[" * 2000 + b"]" * 2000, b"[]", b"[NaN]", b"[1.5]", b" " * 16385):
-            with self.subTest(length=len(raw)):
-                with self.assertRaises(AcquisitionPlanError):
-                    _load(raw)
+            with self.subTest(length=len(raw)), self.assertRaises(AcquisitionPlanError):
+                _load(raw)
 
 
 if __name__ == "__main__":

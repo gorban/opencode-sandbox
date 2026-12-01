@@ -106,13 +106,12 @@ class RoleIOTests(unittest.TestCase):
         pin = hashlib.sha256(raw).hexdigest()
         with _pipes() as ends:
             parent_input = ends.parent_stdin
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                with _role(ends) as role:
-                    child = worker.submit(_read_all, ends.child_stdin)
-                    role.send_plan(raw, pin)
-                    self.assertEqual(child.result(timeout=2), raw)
-                    with self.assertRaises(OSError):
-                        os.fstat(parent_input)
+            with ThreadPoolExecutor(max_workers=1) as worker, _role(ends) as role:
+                child = worker.submit(_read_all, ends.child_stdin)
+                role.send_plan(raw, pin)
+                self.assertEqual(child.result(timeout=2), raw)
+                with self.assertRaises(OSError):
+                    os.fstat(parent_input)
 
     def test_wrong_plan_hash_or_size_closes_input_and_cannot_retry(self):
         for raw, pin in ((self.raw, "a" * 64), (b"x" * (_MAX_PLAN_SIZE + 1), "b" * 64)):
@@ -262,14 +261,14 @@ class RoleIOTests(unittest.TestCase):
                 if fd == owned[0]:
                     raise OSError("synthetic error after descriptor retirement")
 
-            with _role(ends) as role:
-                with (
-                    patch("signal.pthread_sigmask", side_effect=mask),
-                    patch("peer_guest_role_io.os.close", side_effect=close),
-                    self.assertRaises(KeyboardInterrupt) as observed,
-                ):
-                    with role:
-                        raise original
+            with (
+                _role(ends) as role,
+                patch("signal.pthread_sigmask", side_effect=mask),
+                patch("peer_guest_role_io.os.close", side_effect=close),
+                self.assertRaises(KeyboardInterrupt) as observed,
+                role,
+            ):
+                raise original
             self.assertIs(observed.exception, original)
             self.assertEqual(transitions, [signal.SIG_BLOCK, signal.SIG_SETMASK])
             self.assertEqual(retired, [(fd, True) for fd in owned])

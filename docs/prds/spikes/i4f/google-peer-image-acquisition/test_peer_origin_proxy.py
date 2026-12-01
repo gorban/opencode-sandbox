@@ -106,9 +106,11 @@ class OriginPolicyTests(unittest.TestCase):
         client.recv.return_value = (
             b"CONNECT auth.docker.io:443 HTTP/1.1\r\nHost: auth.docker.io:443\r\n\r\n"
         )
-        with patch("peer_origin_proxy.time.monotonic", side_effect=(0, 1, 5)):
-            with self.assertRaisesRegex(ProxyPolicyError, "total deadline"):
-                read_connect(client)
+        with (
+            patch("peer_origin_proxy.time.monotonic", side_effect=(0, 1, 5)),
+            self.assertRaisesRegex(ProxyPolicyError, "total deadline"),
+        ):
+            read_connect(client)
 
     def test_connect_header_reader_rejects_coalesced_payload(self):
         client = Mock()
@@ -161,9 +163,11 @@ class OriginPolicyTests(unittest.TestCase):
 
     def test_unvalidated_pins_are_refused_before_any_socket(self):
         origins = {"auth.docker.io": ("1.1.1.1", "127.0.0.1")}
-        with patch("peer_origin_proxy.socket.socket") as constructor:
-            with self.assertRaises(ProxyPolicyError):
-                connect_pinned("auth.docker.io", origins)
+        with (
+            patch("peer_origin_proxy.socket.socket") as constructor,
+            self.assertRaises(ProxyPolicyError),
+        ):
+            connect_pinned("auth.docker.io", origins)
         constructor.assert_not_called()
 
     def test_connect_closes_socket_on_interruption_and_late_success(self):
@@ -175,9 +179,11 @@ class OriginPolicyTests(unittest.TestCase):
             upstream.close.assert_called_once()
             upstream.reset_mock()
             upstream.connect.side_effect = None
-            with patch("peer_origin_proxy.time.monotonic", side_effect=(0, 1, 5)):
-                with self.assertRaisesRegex(ProxyPolicyError, "total deadline"):
-                    connect_pinned("auth.docker.io", self.origins)
+            with (
+                patch("peer_origin_proxy.time.monotonic", side_effect=(0, 1, 5)),
+                self.assertRaisesRegex(ProxyPolicyError, "total deadline"),
+            ):
+                connect_pinned("auth.docker.io", self.origins)
             upstream.close.assert_called_once()
 
     def test_one_opaque_tunnel_passes_bytes_and_half_closes(self):
@@ -238,19 +244,25 @@ class OriginPolicyTests(unittest.TestCase):
     def test_tunnel_total_deadline_precedes_idle_deadline(self):
         caller, proxy_client = socket.socketpair()
         proxy_upstream, remote = socket.socketpair()
-        with caller, proxy_client, proxy_upstream, remote:
-            with self.assertRaisesRegex(ProxyPolicyError, "total deadline"):
-                tunnel_opaque(proxy_client, proxy_upstream, total_seconds=0.01,
-                              idle_seconds=5)
+        with (
+            caller,
+            proxy_client,
+            proxy_upstream,
+            remote,
+            self.assertRaisesRegex(ProxyPolicyError, "total deadline"),
+        ):
+            tunnel_opaque(proxy_client, proxy_upstream, total_seconds=0.01, idle_seconds=5)
 
     def test_ready_payload_cannot_extend_total_deadline(self):
         caller, proxy_client = socket.socketpair()
         proxy_upstream, remote = socket.socketpair()
         with caller, proxy_client, proxy_upstream, remote:
             caller.sendall(b"bytes already ready")
-            with patch("peer_origin_proxy.time.monotonic", side_effect=(0, 0, 0, 1)):
-                with self.assertRaisesRegex(ProxyPolicyError, "total deadline"):
-                    tunnel_opaque(proxy_client, proxy_upstream, total_seconds=1)
+            with (
+                patch("peer_origin_proxy.time.monotonic", side_effect=(0, 0, 0, 1)),
+                self.assertRaisesRegex(ProxyPolicyError, "total deadline"),
+            ):
+                tunnel_opaque(proxy_client, proxy_upstream, total_seconds=1)
             remote.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 remote.recv(1)
@@ -312,20 +324,21 @@ class OriginPolicyTests(unittest.TestCase):
                 client.recv.side_effect = (b"request",)
                 upstream.recv.side_effect = BlockingIOError
                 upstream.send.side_effect = BlockingIOError
-                now = 0
+                clock = Mock(return_value=0)
                 events = iter((
                     (0, [(SimpleNamespace(fileobj=client), selectors.EVENT_READ)]),
                     (1, [(SimpleNamespace(fileobj=upstream), operation)]),
                     (2, [(SimpleNamespace(fileobj=upstream), operation)]),
                 ))
 
-                def select(_timeout):
-                    nonlocal now
-                    now, ready = next(events)
+                def select(_timeout, *, events=events, clock=clock):
+                    clock.return_value, ready = next(events)
                     return ready
 
-                with patch("peer_origin_proxy.time.monotonic", side_effect=lambda: now), \
-                        patch("peer_origin_proxy.selectors.DefaultSelector") as selector:
+                with (
+                    patch("peer_origin_proxy.time.monotonic", clock),
+                    patch("peer_origin_proxy.selectors.DefaultSelector") as selector,
+                ):
                     selector.return_value.__enter__.return_value.select.side_effect = select
                     with self.assertRaisesRegex(ProxyPolicyError, "idle deadline"):
                         tunnel_opaque(client, upstream, total_seconds=5, idle_seconds=2)
@@ -337,9 +350,11 @@ class OriginPolicyTests(unittest.TestCase):
             BlockingIOError,
         )
         upstream.close.side_effect = OSError("synthetic close error")
-        with patch("peer_origin_proxy.tunnel_opaque", return_value=(0, 0)):
-            with self.assertRaisesRegex(OSError, "synthetic close error"):
-                handle_one(client, self.origins, upstream_factory=lambda *_: upstream)
+        with (
+            patch("peer_origin_proxy.tunnel_opaque", return_value=(0, 0)),
+            self.assertRaisesRegex(OSError, "synthetic close error"),
+        ):
+            handle_one(client, self.origins, upstream_factory=lambda *_: upstream)
         upstream.close.assert_called_once()
         client.close.assert_called_once()
 

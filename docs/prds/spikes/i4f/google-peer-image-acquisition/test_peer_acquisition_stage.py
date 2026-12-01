@@ -170,23 +170,28 @@ class GuestStageHandoffTests(unittest.TestCase):
 
     def test_deadline_or_same_byte_archive_replacement_after_file_transfer_refuses_directory(self):
         for change in ("deadline", "archive"):
-            with self.subTest(change=change), _synthetic_stage() as (archive, raw, receipt):
-                with _simulated_root_custody(archive) as custody:
-                    def transfer_then_change(fd, uid, gid):
-                        custody.transfer(fd, uid, gid)
-                        if change == "deadline":
-                            custody.clock.return_value = 20
-                        else:
-                            archive.rename(archive.parent.parent / "old-archive")
-                            archive.write_bytes(raw)
-                            archive.chmod(0o600)
+            with (
+                self.subTest(change=change),
+                _synthetic_stage() as (archive, raw, receipt),
+                _simulated_root_custody(archive) as custody,
+            ):
+                def transfer_then_change(
+                    fd, uid, gid, *, custody=custody, change=change, archive=archive, raw=raw
+                ):
+                    custody.transfer(fd, uid, gid)
+                    if change == "deadline":
+                        custody.clock.return_value = 20
+                    else:
+                        archive.rename(archive.parent.parent / "old-archive")
+                        archive.write_bytes(raw)
+                        archive.chmod(0o600)
 
-                    custody.chown.side_effect = transfer_then_change
-                    with (patch.object(stage, "_finalize") as finalize, self.assertRaises(stage.StageError)):
-                        _guest_finalize(archive, receipt, custody)
-                    custody.chown.assert_called_once()
-                    finalize.assert_not_called()
-                    self.assert_no_receipts(archive)
+                custody.chown.side_effect = transfer_then_change
+                with (patch.object(stage, "_finalize") as finalize, self.assertRaises(stage.StageError)):
+                    _guest_finalize(archive, receipt, custody)
+                custody.chown.assert_called_once()
+                finalize.assert_not_called()
+                self.assert_no_receipts(archive)
 
     def test_same_byte_stage_replacement_after_stage_transfer_is_refused(self):
         with _synthetic_stage() as (archive, raw, receipt), _simulated_root_custody(archive) as custody:
@@ -280,9 +285,11 @@ class StageTests(unittest.TestCase):
 
     def test_invalid_archive_and_archive_size_fail_before_publication(self):
         with _synthetic_stage() as (archive, raw, source_receipt):
-            with patch.object(stage, "_MAX_ARCHIVE", len(raw) - 1):
-                with self.assertRaisesRegex(stage.StageError, "archive exceeds"):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage, "_MAX_ARCHIVE", len(raw) - 1),
+                self.assertRaisesRegex(stage.StageError, "archive exceeds"),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             archive.write_bytes(b"invalid OCI archive")
             with self.assertRaises(stage.StageError):
                 stage.finalize_stage(str(archive), source_receipt)
@@ -330,7 +337,9 @@ class StageTests(unittest.TestCase):
             with self.subTest(replace_stage=replace_stage), _synthetic_stage() as fixture:
                 archive, raw, source_receipt = fixture
 
-                def verify_then_replace(*args, **kwargs):
+                def verify_then_replace(
+                    *args, replace_stage=replace_stage, archive=archive, raw=raw, **kwargs
+                ):
                     report = verify(*args, **kwargs)
                     if replace_stage:
                         archive.parent.rename(archive.parent.with_name("prior-stage"))
@@ -341,9 +350,11 @@ class StageTests(unittest.TestCase):
                     archive.chmod(0o600)
                     return report
 
-                with patch.object(stage, "verify_archive", side_effect=verify_then_replace):
-                    with self.assertRaisesRegex(stage.StageError, "changed during finalization"):
-                        stage.finalize_stage(str(archive), source_receipt)
+                with (
+                    patch.object(stage, "verify_archive", side_effect=verify_then_replace),
+                    self.assertRaisesRegex(stage.StageError, "changed during finalization"),
+                ):
+                    stage.finalize_stage(str(archive), source_receipt)
                 self.assert_receipts_absent(archive)
 
     def test_partial_export_publication_is_preserved_for_inspection(self):
@@ -361,9 +372,11 @@ class StageTests(unittest.TestCase):
                     raise OSError(errno.ENOSPC, "synthetic disk full")
                 return write(fd, data)
 
-            with patch.object(stage.os, "write", side_effect=fail_export_after_prefix):
-                with self.assertRaises(stage.StageError):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage.os, "write", side_effect=fail_export_after_prefix),
+                self.assertRaises(stage.StageError),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             source = archive.with_name(stage.SOURCE_RECEIPT_NAME)
             export = archive.with_name(stage.EXPORT_RECEIPT_NAME)
             self.assertEqual(source.read_bytes(), source_receipt)
@@ -375,44 +388,51 @@ class StageTests(unittest.TestCase):
 
     def test_interruption_leaves_created_receipt_for_inspection(self):
         with _synthetic_stage() as (archive, _, source_receipt):
-            with patch.object(stage.os, "write", side_effect=KeyboardInterrupt):
-                with self.assertRaises(KeyboardInterrupt):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage.os, "write", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             source = archive.with_name(stage.SOURCE_RECEIPT_NAME)
             self.assertEqual(source.read_bytes(), b"")
             self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
             self.assertFalse(archive.with_name(stage.EXPORT_RECEIPT_NAME).exists())
 
     def test_interrupt_or_exit_survives_ordinary_close_failures_and_all_closes_run(self):
-        close = os.close
         for interruption in (KeyboardInterrupt(), SystemExit(42)):
             with self.subTest(interruption=type(interruption)), _synthetic_stage() as fixture:
-                archive, _, source_receipt = fixture
-                source = archive.with_name(stage.SOURCE_RECEIPT_NAME)
-                failed_closes = []
-                interrupting = False
+                self._check_interrupt_survives_close_failures(interruption, fixture)
 
-                def interrupt_write(*_args):
-                    nonlocal interrupting
-                    interrupting = True
-                    raise interruption
+    def _check_interrupt_survives_close_failures(self, interruption, fixture):
+        close = os.close
+        archive, _, source_receipt = fixture
+        source = archive.with_name(stage.SOURCE_RECEIPT_NAME)
+        failed_closes = []
+        interrupting = False
 
-                def close_then_fail(fd):
-                    identity = os.fstat(fd)
-                    close(fd)
-                    if interrupting:
-                        failed_closes.append(identity.st_ino)
-                        raise OSError(errno.EIO, "synthetic close failure")
+        def interrupt_write(*_args):
+            nonlocal interrupting
+            interrupting = True
+            raise interruption
 
-                with (patch.object(stage.os, "write", side_effect=interrupt_write),
-                      patch.object(stage.os, "close", side_effect=close_then_fail)):
-                    with self.assertRaises(type(interruption)) as result:
-                        stage.finalize_stage(str(archive), source_receipt)
-                self.assertIs(result.exception, interruption)
-                self.assertEqual(failed_closes, [source.stat().st_ino, archive.stat().st_ino,
-                                                 archive.parent.stat().st_ino])
-                self.assertEqual(len(interruption.__notes__), len(failed_closes))
-                self.assertFalse(archive.with_name(stage.EXPORT_RECEIPT_NAME).exists())
+        def close_then_fail(fd):
+            identity = os.fstat(fd)
+            close(fd)
+            if interrupting:
+                failed_closes.append(identity.st_ino)
+                raise OSError(errno.EIO, "synthetic close failure")
+
+        with (
+            patch.object(stage.os, "write", side_effect=interrupt_write),
+            patch.object(stage.os, "close", side_effect=close_then_fail),
+            self.assertRaises(type(interruption)) as result,
+        ):
+            stage.finalize_stage(str(archive), source_receipt)
+        self.assertIs(result.exception, interruption)
+        self.assertEqual(failed_closes, [source.stat().st_ino, archive.stat().st_ino,
+                                         archive.parent.stat().st_ino])
+        self.assertEqual(len(interruption.__notes__), len(failed_closes))
+        self.assertFalse(archive.with_name(stage.EXPORT_RECEIPT_NAME).exists())
 
     def test_nested_verifier_close_failure_also_preserves_interrupt(self):
         close = os.close
@@ -432,10 +452,12 @@ class StageTests(unittest.TestCase):
                     closed.append(fd)
                     raise OSError(errno.EIO, "synthetic close failure")
 
-            with (patch.object(image_archive, "_verify_graph", side_effect=interrupt_graph),
-                  patch.object(stage.os, "close", side_effect=close_then_fail)):
-                with self.assertRaises(KeyboardInterrupt) as result:
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(image_archive, "_verify_graph", side_effect=interrupt_graph),
+                patch.object(stage.os, "close", side_effect=close_then_fail),
+                self.assertRaises(KeyboardInterrupt) as result,
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             self.assertIs(result.exception, interruption)
             self.assertEqual(len(closed), 4)
             self.assertEqual(len(set(closed)), len(closed))
@@ -455,9 +477,11 @@ class StageTests(unittest.TestCase):
                     failed.append(fd)
                     raise OSError(errno.EIO, "synthetic close failure")
 
-            with patch.object(stage.os, "close", side_effect=close_then_fail_export):
-                with self.assertRaises(stage.StageError) as result:
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage.os, "close", side_effect=close_then_fail_export),
+                self.assertRaises(stage.StageError) as result,
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             self.assertEqual(len(failed), 1)
             self.assertEqual(result.exception.__cause__.errno, errno.EIO)
             self.assertTrue(export.exists())
@@ -480,10 +504,12 @@ class StageTests(unittest.TestCase):
                 if len(closed) == 1:
                     raise OSError(errno.EIO, "synthetic directory close failure")
 
-            with (patch.object(stage.os, "open", side_effect=open_and_record),
-                  patch.object(stage.os, "close", side_effect=close_then_fail_first)):
-                with self.assertRaises(stage.StageError):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage.os, "open", side_effect=open_and_record),
+                patch.object(stage.os, "close", side_effect=close_then_fail_first),
+                self.assertRaises(stage.StageError),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             self.assertEqual(len(opened), 2)
             self.assertEqual(closed, opened)
             self.assert_receipts_absent(archive)
@@ -498,9 +524,11 @@ class StageTests(unittest.TestCase):
                 source.write_bytes(b"unexpected existing receipt")
                 return report
 
-            with patch.object(stage, "verify_archive", side_effect=verify_then_create_source):
-                with self.assertRaises(stage.StageError):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage, "verify_archive", side_effect=verify_then_create_source),
+                self.assertRaises(stage.StageError),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
             self.assertEqual(source.read_bytes(), b"unexpected existing receipt")
             self.assertFalse(archive.with_name(stage.EXPORT_RECEIPT_NAME).exists())
 
@@ -516,9 +544,11 @@ class StageTests(unittest.TestCase):
                     source.write_bytes(source_receipt)
                     source.chmod(0o600)
 
-            with patch.object(stage.os, "fsync", side_effect=sync_then_replace_source):
-                with self.assertRaisesRegex(stage.StageError, "stage file changed"):
-                    stage.finalize_stage(str(archive), source_receipt)
+            with (
+                patch.object(stage.os, "fsync", side_effect=sync_then_replace_source),
+                self.assertRaisesRegex(stage.StageError, "stage file changed"),
+            ):
+                stage.finalize_stage(str(archive), source_receipt)
 
 
 if __name__ == "__main__":

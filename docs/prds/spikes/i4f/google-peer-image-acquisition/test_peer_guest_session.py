@@ -226,9 +226,11 @@ class GuestSessionTests(unittest.TestCase):
                 os.dup2(replacement, kwargs["dir_fd"])
             return current
 
-        with patch.object(os, "open", side_effect=replace_after_lookup):
-            with self.assertRaisesRegex(session.GuestSessionError, "held procfs"):
-                self.guest.run()
+        with (
+            patch.object(os, "open", side_effect=replace_after_lookup),
+            self.assertRaisesRegex(session.GuestSessionError, "held procfs"),
+        ):
+            self.guest.run()
         self.assertEqual(len(opened), 1)
         with self.assertRaises(OSError):
             os.fstat(opened[0])
@@ -254,11 +256,13 @@ class GuestSessionTests(unittest.TestCase):
             closed.append(fd)
             raise second
 
-        with (patch.object(os, "open", side_effect=read_namespace),
-              patch.object(session, "_namespace_identity", side_effect=compare_namespace),
-              patch.object(os, "close", side_effect=close_namespace)):
-            with self.assertRaises(KeyboardInterrupt) as result:
-                session._check_namespace(self.guest.pins)
+        with (
+            patch.object(os, "open", side_effect=read_namespace),
+            patch.object(session, "_namespace_identity", side_effect=compare_namespace),
+            patch.object(os, "close", side_effect=close_namespace),
+            self.assertRaises(KeyboardInterrupt) as result,
+        ):
+            session._check_namespace(self.guest.pins)
         self.assertIs(result.exception, first)
         self.assertEqual(len(opened), 1)
         self.assertEqual(closed, opened)
@@ -386,18 +390,22 @@ class GuestSessionTests(unittest.TestCase):
     def test_operation_deadline_at_final_cleanup_blocks_result(self):
         clock = Mock(return_value=self.guest.deadline - 1)
         self.guest.after_delete = lambda: setattr(clock, "return_value", self.guest.deadline)
-        with patch.object(session.time, "monotonic", clock):
-            with self.assertRaisesRegex(session.GuestSessionError, "deadline"):
-                self.guest.run()
+        with (
+            patch.object(session.time, "monotonic", clock),
+            self.assertRaisesRegex(session.GuestSessionError, "deadline"),
+        ):
+            self.guest.run()
         self.assertFalse(self.guest.table_live)
         self.assertEqual(self.guest.events[-2:], [("nft", "delete-handle"), ("nft", "list-tables")])
 
     def test_cleanup_deadline_during_independent_absence_blocks_result(self):
         clock = Mock(return_value=self.guest.deadline - 1)
         self.guest.after_delete = lambda: setattr(clock, "return_value", self.guest.cleanup_deadline)
-        with patch.object(session.time, "monotonic", clock):
-            with self.assertRaisesRegex(GuestFirewallError, "deadline"):
-                self.guest.run()
+        with (
+            patch.object(session.time, "monotonic", clock),
+            self.assertRaisesRegex(GuestFirewallError, "deadline"),
+        ):
+            self.guest.run()
         self.assertEqual(self.guest.events[-2:], [("nft", "delete-handle"), ("nft", "list-tables")])
 
     def test_stop_at_final_cleanup_blocks_result(self):

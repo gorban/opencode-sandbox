@@ -39,9 +39,11 @@ class QuiescenceTests(unittest.TestCase):
 
     def test_both_evidence_leaves_are_opened_relative_and_nofollow(self):
         open_file = os.open
-        with _cgroup_files() as (_, fd, info):
-            with patch.object(quiescence.os, "open", wraps=open_file) as observed:
-                _require_empty(fd, info)
+        with (
+            _cgroup_files() as (_, fd, info),
+            patch.object(quiescence.os, "open", wraps=open_file) as observed,
+        ):
+            _require_empty(fd, info)
         self.assertEqual([call.args[0] for call in observed.call_args_list],
                          ["cgroup.events", "cgroup.procs"])
         for call in observed.call_args_list:
@@ -56,9 +58,11 @@ class QuiescenceTests(unittest.TestCase):
                              (info.st_dev, info.st_ino + 1), (False, info.st_ino)):
                 with self.subTest(dev=dev, ino=ino), self.assertRaises(quiescence.QuiescenceError):
                     quiescence.require_empty_cgroup(fd, dev, ino)
-            with (group / "cgroup.events").open("rb") as stream:
-                with self.assertRaisesRegex(quiescence.QuiescenceError, "directory identity"):
-                    _require_empty(stream.fileno(), os.fstat(stream.fileno()))
+            with (
+                (group / "cgroup.events").open("rb") as stream,
+                self.assertRaisesRegex(quiescence.QuiescenceError, "directory identity"),
+            ):
+                _require_empty(stream.fileno(), os.fstat(stream.fileno()))
 
     def test_rejects_nonempty_and_malformed_event_schema(self):
         invalid = (
@@ -70,9 +74,12 @@ class QuiescenceTests(unittest.TestCase):
             b"populated 0\n" + b"x" * 65,
         )
         for events in invalid:
-            with self.subTest(events=events), _cgroup_files(events) as (_, fd, info):
-                with self.assertRaises(quiescence.QuiescenceError):
-                    _require_empty(fd, info)
+            with (
+                self.subTest(events=events),
+                _cgroup_files(events) as (_, fd, info),
+                self.assertRaises(quiescence.QuiescenceError),
+            ):
+                _require_empty(fd, info)
 
     def test_event_reads_accept_short_reads_and_stop_at_the_bound(self):
         pread = os.pread
@@ -83,18 +90,22 @@ class QuiescenceTests(unittest.TestCase):
             with patch.object(quiescence.os, "pread", side_effect=short_read):
                 _require_empty(fd, info)
         with _cgroup_files(events=b"x" * 1024) as (_, fd, info):
-            with patch.object(quiescence.os, "pread", wraps=pread) as observed:
-                with self.assertRaisesRegex(quiescence.QuiescenceError, "size bound"):
-                    _require_empty(fd, info)
+            with (
+                patch.object(quiescence.os, "pread", wraps=pread) as observed,
+                self.assertRaisesRegex(quiescence.QuiescenceError, "size bound"),
+            ):
+                _require_empty(fd, info)
             self.assertEqual(observed.call_count, 1)
             self.assertEqual(observed.call_args.args[1:], (65, 0))
 
     def test_nonempty_procs_is_read_with_one_byte_cap(self):
         read = os.read
         with _cgroup_files(procs=b"123\n") as (_, fd, info):
-            with patch.object(quiescence.os, "read", wraps=read) as observed:
-                with self.assertRaisesRegex(quiescence.QuiescenceError, "processes were still present"):
-                    _require_empty(fd, info)
+            with (
+                patch.object(quiescence.os, "read", wraps=read) as observed,
+                self.assertRaisesRegex(quiescence.QuiescenceError, "processes were still present"),
+            ):
+                _require_empty(fd, info)
             self.assertEqual(observed.call_count, 1)
             self.assertEqual(observed.call_args.args[1], 1)
 
@@ -120,9 +131,11 @@ class QuiescenceTests(unittest.TestCase):
                 events.write_bytes(b"populated 1\nfrozen 0\n")
                 return result
 
-            with patch.object(quiescence.os, "read", side_effect=read_then_populate):
-                with self.assertRaisesRegex(quiescence.QuiescenceError, "empty group"):
-                    _require_empty(fd, info)
+            with (
+                patch.object(quiescence.os, "read", side_effect=read_then_populate),
+                self.assertRaisesRegex(quiescence.QuiescenceError, "empty group"),
+            ):
+                _require_empty(fd, info)
 
     def test_same_byte_evidence_replacement_fails_identity_readback(self):
         read = os.read
@@ -130,22 +143,26 @@ class QuiescenceTests(unittest.TestCase):
             with self.subTest(leaf=name), _cgroup_files() as (group, fd, info):
                 leaf = group / name
 
-                def read_then_replace(*args):
+                def read_then_replace(*args, leaf=leaf):
                     result = read(*args)
                     original = leaf.with_name("previous")
                     leaf.rename(original)
                     leaf.write_bytes(original.read_bytes())
                     return result
 
-                with patch.object(quiescence.os, "read", side_effect=read_then_replace):
-                    with self.assertRaisesRegex(quiescence.QuiescenceError, "evidence file changed"):
-                        _require_empty(fd, info)
+                with (
+                    patch.object(quiescence.os, "read", side_effect=read_then_replace),
+                    self.assertRaisesRegex(quiescence.QuiescenceError, "evidence file changed"),
+                ):
+                    _require_empty(fd, info)
 
     def test_read_error_fails_and_retains_caller_descriptor(self):
         with _cgroup_files() as (_, fd, info):
-            with patch.object(quiescence.os, "pread", side_effect=OSError("synthetic read error")):
-                with self.assertRaisesRegex(quiescence.QuiescenceError, "Unable to establish"):
-                    _require_empty(fd, info)
+            with (
+                patch.object(quiescence.os, "pread", side_effect=OSError("synthetic read error")),
+                self.assertRaisesRegex(quiescence.QuiescenceError, "Unable to establish"),
+            ):
+                _require_empty(fd, info)
             self.assertTrue(os.path.samestat(os.fstat(fd), info))
 
 

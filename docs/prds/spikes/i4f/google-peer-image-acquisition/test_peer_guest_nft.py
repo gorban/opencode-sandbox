@@ -67,10 +67,12 @@ class NftPinsTests(unittest.TestCase):
         for variant in variants:
             with self.subTest(variant=tuple(variant)):
                 calls = self._binary_syscalls(**variant)
-                with (patch.object(nft, "os", calls),
-                      patch.object(nft.time, "monotonic", return_value=1)):
-                    with self.assertRaises(nft.GuestNftError):
-                        nft._verify_binary(_BINARY, _DEADLINE)
+                with (
+                    patch.object(nft, "os", calls),
+                    patch.object(nft.time, "monotonic", return_value=1),
+                    self.assertRaises(nft.GuestNftError),
+                ):
+                    nft._verify_binary(_BINARY, _DEADLINE)
                 self.assertEqual(calls.open.call_count, calls.close.call_count)
 
     def test_namespace_checks_held_and_running_task_independently(self):
@@ -251,7 +253,7 @@ class NftRunTests(unittest.TestCase):
                 self.process()
                 self.stopped = stopped_at == "before"
 
-                def preflight(*_args):
+                def preflight(*_args, stopped_at=stopped_at):
                     if stopped_at == "preflight":
                         self.stopped = True
 

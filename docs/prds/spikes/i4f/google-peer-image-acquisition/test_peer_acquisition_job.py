@@ -94,11 +94,13 @@ class AcquisitionJobTests(unittest.TestCase):
 
     def test_non_eof_stream_and_unsettled_or_oversized_stdout_are_refusals(self):
         stream = _FragmentedPlan(self.raw)
-        with patch.object(stream, "read", return_value=None):
-            with (patch.object(job.os, "fdopen", return_value=stream),
-                  patch.object(job, "run_command") as run,
-                  self.assertRaisesRegex(job.AcquisitionJobError, "EOF")):
-                job.run_job(_argv("pull", self.raw), custody=self.custody)
+        with (
+            patch.object(stream, "read", return_value=None),
+            patch.object(job.os, "fdopen", return_value=stream),
+            patch.object(job, "run_command") as run,
+            self.assertRaisesRegex(job.AcquisitionJobError, "EOF"),
+        ):
+            job.run_job(_argv("pull", self.raw), custody=self.custody)
         run.assert_not_called()
 
         for result, pending in ((b"x" * 73, False), ("text", False), (b"stdout", True)):

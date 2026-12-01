@@ -72,9 +72,11 @@ class AcquisitionExecTests(unittest.TestCase):
         with patch.object(execution.subprocess, "Popen", side_effect=AssertionError("spawn reached")):
             for env in (missing, {**_ENV, "PODMAN_NO_PAUSE_PROCESS": "0"}):
                 candidate = AcquisitionCommand(command.argv, MappingProxyType(env))
-                with self.subTest(value=env.get("PODMAN_NO_PAUSE_PROCESS")):
-                    with self.assertRaisesRegex(execution.AcquisitionExecError, "environment"):
-                        self.run_command(candidate, stdout_limit=0, timeout=3)
+                with (
+                    self.subTest(value=env.get("PODMAN_NO_PAUSE_PROCESS")),
+                    self.assertRaisesRegex(execution.AcquisitionExecError, "environment"),
+                ):
+                    self.run_command(candidate, stdout_limit=0, timeout=3)
 
     def test_output_limits_for_either_stream_and_explicit_zero_stdout(self):
         cases = ((1, 2, 1), (2, 128 * 1024 + 1, 0))

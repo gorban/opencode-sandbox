@@ -202,9 +202,11 @@ class BundleMaterializationTests(unittest.TestCase):
             manifest = _manifest(record)
             with self.assertRaisesRegex(bundles.BundleError, "root-owned private"):
                 bundles.materialize_bundle(fd, info.st_dev, info.st_ino + 1, manifest, archive, _sha(manifest))
-            with patch.object(bundles, "_trusted_uid", return_value=False):
-                with self.assertRaisesRegex(bundles.BundleError, "root-owned private"):
-                    _materialize(fd, info, record, archive)
+            with (
+                patch.object(bundles, "_trusted_uid", return_value=False),
+                self.assertRaisesRegex(bundles.BundleError, "root-owned private"),
+            ):
+                _materialize(fd, info, record, archive)
             stage.chmod(0o755)
             with self.assertRaisesRegex(bundles.BundleError, "root-owned private"):
                 _materialize(fd, info, record, archive)
@@ -235,9 +237,11 @@ class BundleMaterializationTests(unittest.TestCase):
                 existing.symlink_to(external)
                 return open_file(path, flags, mode, dir_fd=dir_fd)
 
-            with patch.object(bundles.os, "open", side_effect=insert_link_before_open):
-                with self.assertRaisesRegex(bundles.BundleError, "materialization failed"):
-                    _materialize(fd, info, record, archive)
+            with (
+                patch.object(bundles.os, "open", side_effect=insert_link_before_open),
+                self.assertRaisesRegex(bundles.BundleError, "materialization failed"),
+            ):
+                _materialize(fd, info, record, archive)
             self.assertTrue(existing.is_symlink())
             self.assertEqual(external.read_bytes(), b"unchanged")
 
@@ -253,9 +257,11 @@ class BundleMaterializationTests(unittest.TestCase):
                     raise OSError(errno.ENOSPC, "synthetic disk full")
                 return write(target, raw)
 
-            with patch.object(bundles.os, "write", side_effect=write_or_fail):
-                with self.assertRaisesRegex(bundles.BundleError, "materialization failed"):
-                    _materialize(fd, info, record, archive)
+            with (
+                patch.object(bundles.os, "write", side_effect=write_or_fail),
+                self.assertRaisesRegex(bundles.BundleError, "materialization failed"),
+            ):
+                _materialize(fd, info, record, archive)
             self.assertEqual({path.name for path in stage.iterdir()}, {first, second})
             self.assertEqual((stage / first).read_bytes(), files[first])
             self.assertEqual((stage / second).read_bytes(), b"")
@@ -275,9 +281,11 @@ class BundleMaterializationTests(unittest.TestCase):
                     original.write_bytes(files[first])
                     original.chmod(0o444)
 
-            with patch.object(bundles.os, "fsync", side_effect=sync_then_replace):
-                with self.assertRaisesRegex(bundles.BundleError, "identity changed before completion"):
-                    _materialize(fd, info, record, archive)
+            with (
+                patch.object(bundles.os, "fsync", side_effect=sync_then_replace),
+                self.assertRaisesRegex(bundles.BundleError, "identity changed before completion"),
+            ):
+                _materialize(fd, info, record, archive)
             self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
 
 

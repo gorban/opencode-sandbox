@@ -336,7 +336,7 @@ class OriginServerTests(unittest.TestCase):
         self.fork.return_value = 100
         for status in (125 << 8, 12 << 8, signal.SIGTERM):
             with self.subTest(status=status):
-                self.waitpid.side_effect = lambda pid, _: (pid, status)
+                self.waitpid.side_effect = lambda pid, _, *, status=status: (pid, status)
                 with self.assertRaisesRegex(server.OriginServerError, "Unaccounted"):
                     self.serve(max_accepted=1)
 
@@ -388,9 +388,11 @@ class WorkerTests(unittest.TestCase):
                     workers = {}
                     outcomes = Counter()
                     try:
-                        server._start_held_worker(listener, client, _ORIGINS, workers,
-                                                  lambda: expected == "parent_stopped",
-                                                  time.monotonic() + 2)
+                        server._start_held_worker(
+                            listener, client, _ORIGINS, workers,
+                            lambda *, expected=expected: expected == "parent_stopped",
+                            time.monotonic() + 2,
+                        )
                         client.close()
                         self.assertFalse(server._reap_until(workers, outcomes, time.monotonic() + 2))
                         self.assertFalse(workers)

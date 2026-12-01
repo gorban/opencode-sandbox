@@ -150,7 +150,7 @@ class ProxyEntryTests(unittest.TestCase):
             with self.subTest(status=expected):
                 self.pipe = RecordingPipe()
 
-                def serve(*_args, on_ready, **_kwargs):
+                def serve(*_args, on_ready, problem=problem, **_kwargs):
                     on_ready()
                     raise problem
 
@@ -186,7 +186,7 @@ class ProxyEntryTests(unittest.TestCase):
             with self.subTest(result=result):
                 self.pipe = RecordingPipe()
 
-                def serve(*_args, on_ready, **_kwargs):
+                def serve(*_args, on_ready, result=result, **_kwargs):
                     on_ready()
                     if result is None:
                         on_ready()
