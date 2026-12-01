@@ -457,10 +457,19 @@ class _EngineTestBase(unittest.TestCase):
                 """
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
-                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us
-                ) VALUES (?, ?, 'main', ?, ?, 'OPERATOR_ONLY', ?, ?, ?)
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us, item_id
+                ) VALUES (?, ?, 'main', ?, ?, 'OPERATOR_ONLY', ?, ?, ?, ?)
                 """,
-                (token_hash, run_id, gate_step_id, lane_seq, on_timeout, now_us, now_us + ttl_us),
+                (
+                    token_hash,
+                    run_id,
+                    gate_step_id,
+                    lane_seq,
+                    on_timeout,
+                    now_us,
+                    now_us + ttl_us,
+                    item_id,
+                ),
             )
             conn.execute(
                 """
@@ -479,13 +488,13 @@ class _EngineTestBase(unittest.TestCase):
                     priority_rank, owner_scope, source_kind, source_id, source_label,
                     lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
                     step_id, title, summary_md, actions_json, expected_lane_seq,
-                    spool_relpath, created_at_us, updated_at_us
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
                 ) VALUES (
                     ?, ?, ?, 'human_gate_async', 'normal',
                     50, 'operator', 'host_workflow_engine', ?, 'built-in',
                     1, ?, 'open', ?, 'main',
                     ?, 'Review PRD Gate', 'Review diff', '["approve","request_changes","reject"]', ?,
-                    'gates/item/manifest.json', ?, ?
+                    'gates/item/manifest.json', ?, ?, 'code_review', 'operator_only'
                 )
                 """,
                 (
@@ -1602,7 +1611,7 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     action_id="request_changes",
                     now_us=now_us,
                 )
-            self.assertEqual(ctx_act.exception.code, "GATE_ACTION_NOT_DECLARED")
+            self.assertEqual(ctx_act.exception.code, "INVALID_ACTION_FOR_REVISION")
 
         # Expired awakeable rejected with ERR_AWAKEABLE_EXPIRED
         with self.store.write_tx() as conn:
@@ -1902,10 +1911,28 @@ class TestGate2Regressions(_EngineTestBase):
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
                     allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
-                    paused_remaining_ttl_us
-                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                    paused_remaining_ttl_us, item_id
+                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?, 'gate_g1_susp')
                 """,
                 (tok_hash, run_res, dr.step_id, pause_us, pause_us + 10_000_000, 45_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                    priority_rank, owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
+                    step_id, title, summary_md, actions_json, expected_lane_seq,
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
+                ) VALUES (
+                    'gate_g1_susp', ?, ?, 'human_gate_async', 'normal',
+                    50, 'operator', 'host_workflow_engine', ?, 'built-in',
+                    1, ?, 'open', ?, 'main',
+                    ?, 'Gate', 'Summary', '[]', 1,
+                    'gates/gate_g1_susp', ?, ?, 'code_review', 'operator_only'
+                )
+                """,
+                ("a" * 64, "b" * 64, run_res, tok_hash, run_res, dr.step_id, pause_us, pause_us),
             )
             conn.execute(
                 """
@@ -2335,13 +2362,41 @@ class TestGate2Regressions(_EngineTestBase):
             )
             conn.execute(
                 """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, status, updated_at_us
+                ) VALUES (?, 'main.s99', 'main', 99, 'prd_human_review', 'await_human_gate',
+                          '["post_human_gate"]', 0, 'awaiting_gate', ?)
+                """,
+                (run_rc, pause_us),
+            )
+            conn.execute(
+                """
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
                     allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
-                    paused_remaining_ttl_us
-                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                    paused_remaining_ttl_us, item_id
+                ) VALUES (?, ?, 'main', 'main.s99', 99, 'OPERATOR_ONLY', 'fail', ?, ?, ?, 'gate_rec_comp')
                 """,
-                (tok_hash, run_rc, d1.step_id, pause_us, pause_us + 10_000_000, 30_000_000),
+                (tok_hash, run_rc, pause_us, pause_us + 10_000_000, 30_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                    priority_rank, owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
+                    step_id, title, summary_md, actions_json, expected_lane_seq,
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
+                ) VALUES (
+                    'gate_rec_comp', ?, ?, 'human_gate_async', 'normal',
+                    50, 'operator', 'host_workflow_engine', ?, 'built-in',
+                    1, ?, 'open', ?, 'main',
+                    'main.s99', 'Gate', 'Summary', '[]', 99,
+                    'gates/gate_rec_comp', ?, ?, 'code_review', 'operator_only'
+                )
+                """,
+                ("a" * 64, "b" * 64, run_rc, tok_hash, run_rc, pause_us, pause_us),
             )
             conn.execute(
                 """

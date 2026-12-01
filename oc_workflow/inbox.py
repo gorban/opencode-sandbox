@@ -15,11 +15,20 @@ import threading
 from typing import Any, Literal
 
 from oc_workflow.canonical import (
+    ANOMALY_LEAF_DIGEST_DOMAIN,
     RECEIPT_DIGEST_DOMAIN,
+    REPO_ID_RE,
+    REVIEW_PIN_V2_DOMAIN,
+    REVIEW_PIN_V2_REQUIRED_KEYS,
+    VALID_GATE_KINDS,
     canonical_json_bytes,
     canonical_json_str,
     check_no_control_or_bidi,
+    compute_content_digest,
+    compute_repinned_v2_if_valid_in_tx,
+    compute_review_pin_v2_sha256,
     domain_sha256,
+    map_allowed_resolver_role,
     require_strict_int,
     validate_daemon_incarnation,
     validate_hex_sha256,
@@ -32,16 +41,21 @@ from oc_workflow.errors import (
     ERR_CONTENT_TOO_LARGE_NO_APPROVE,
     ERR_EMPTY_DIFF_NO_CHANGES,
     ERR_EVIDENCE_NOT_VIEWED,
+    ERR_INTERNAL,
+    ERR_INVALID_ACTION_FOR_REVISION,
     ERR_RUN_PAUSED,
+    ERR_SNAPSHOT_INTEGRITY_FAILED,
     ERR_STALE_ITEM_REVISION,
     ERR_STEP_SUPERSEDED,
     ERR_TARGET_CHANGED,
     ERR_UNAUTHORIZED,
     GatePostError,
     InboxResolveError,
+    WorkflowError,
     WorkflowSchemaError,
     WorkspaceProbeError,
 )
+from oc_workflow.plan import require_snapshot_integrity
 from oc_workflow.ports import ClockPort, Principal, Role
 from oc_workflow.spool import (
     EVIDENCE_PAGE_BYTES,
@@ -55,17 +69,68 @@ from oc_workflow.spool import (
     open_gate_spool_fds,
     partition_utf8_pages,
     validate_gate_item_id,
+    validate_git_oid,
     verify_spool_unchanged_in_tx,
 )
 from oc_workflow.store import (
     WorkflowStore,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
+    detect_inbox_schema_mode,
     supersede_gate_in_tx,
 )
 
-REVIEW_PIN_V2_DOMAIN = "oc-n3-inbox-review-pin-v2:"
 GATE_DEDUPE_DOMAIN = "oc-inbox-gate-dedupe-v1:"
+
+ANOMALY_REASONS: frozenset[str] = frozenset(
+    {
+        "tampered_storage_class",
+        "malformed_pin_input",
+        "review_pin_mismatch",
+        "workflow_run_missing",
+        "policy_digest_mismatch",
+        "primary_artifact_missing",
+        "ambiguous_primary_artifact",
+        "artifact_digest_mismatch",
+        "malformed_item_metadata",
+    }
+)
+CLOSED_DB_INBOX_STATUSES: frozenset[str] = frozenset(
+    {"resolved", "auto_resolved", "superseded", "expired"}
+)
+VALID_DB_INBOX_STATUSES: frozenset[str] = CLOSED_DB_INBOX_STATUSES | frozenset({"open"})
+_PIN_COLUMNS: tuple[str, ...] = (
+    "expected_repo_id",
+    "expected_base_commit_sha",
+    "expected_commit_sha",
+    "expected_tree_oid",
+    "expected_artifact_digest",
+    "diff_digest",
+    "spool_relpath",
+)
+_STEP_ONE_BASE_COLS = (
+    "item_id, item_revision, content_digest, review_pin_v2_sha256, "
+    "kind, severity, priority_rank, owner_scope, source_kind, source_id, source_label, "
+    "lane_paused, awakeable_ref, status, "
+    "workflow_run_id, lane_key, step_id, target_addr, target_incarnation_id, thread_id, "
+    "title, summary_md, evidence_json, dedupe_key, "
+    "expected_lane_seq, expected_repo_id, expected_base_commit_sha, "
+    "expected_commit_sha, expected_tree_oid, diff_digest, expected_artifact_digest, "
+    "spool_relpath, auto_resolve_guard, snooze_until_us, "
+    "resolution_decision, resolution_note, resolved_by, "
+    "created_at_us, updated_at_us"
+)
+_STEP_ONE_WAVE1C_COLS = (
+    f"{_STEP_ONE_BASE_COLS}, gate_kind, audience_role, replacement_seq, supersedes_item_id"
+)
+_SQL_SELECT_ITEM_STEP_ONE_WAVE1C = (
+    f"SELECT {_STEP_ONE_WAVE1C_COLS} FROM human_inbox_items WHERE item_id = ?"
+)
+_SQL_SELECT_ITEM_STEP_ONE_WAVE1B = (
+    f"SELECT {_STEP_ONE_BASE_COLS} FROM human_inbox_items WHERE item_id = ?"
+)
+_SQL_SELECT_ACTIONS_JSON = "SELECT actions_json FROM human_inbox_items WHERE item_id = ?"
+_STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.s[1-9][0-9]{0,9}$")
 
 APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"approve", "mark_reviewed"})
 NON_APPROVING_GATE_ACTIONS: frozenset[str] = frozenset({"request_changes", "reject"})
@@ -99,7 +164,6 @@ MAX_LIST_LIMIT = 100
 MAX_SQLITE_INT64 = 9_223_372_036_854_775_807
 
 ERR_SESSION_FENCED = "SESSION_FENCED"
-ERR_INVALID_ACTION_FOR_REVISION = "INVALID_ACTION_FOR_REVISION"
 ERR_INVALID_NOTE = "INVALID_RESOLUTION_NOTE"
 
 _UTF8 = "utf-8"
@@ -152,30 +216,6 @@ _WIRE_TO_DB_STATUS: Mapping[str, str] = {
     "superseded": "superseded",
     "expired": "expired",
 }
-
-REVIEW_PIN_V2_REQUIRED_KEYS: frozenset[str] = frozenset(
-    {
-        "run_id",
-        "lane_key",
-        "step_id",
-        "spec_digest",
-        "workflow_plan_digest",
-        "item_id",
-        "item_revision",
-        "content_digest",
-        "expected_lane_seq",
-        "expected_repo_id",
-        "expected_base_commit_sha",
-        "expected_commit_sha",
-        "expected_tree_oid",
-        "diff_digest",
-        "expected_artifact_digest",
-        "total_pages",
-        "target_addr",
-        "target_incarnation_id",
-        "actions",
-    }
-)
 
 # Stage-1 linear-time stack FSM states for ECMA-48 / VT100 escape stripping.
 _ST_ESC = 1
@@ -311,7 +351,7 @@ class InboxSession:
 
 @dataclass(frozen=True, slots=True)
 class GatePostRequest:
-    """Input payload for posting a pinned Wave 1 human gate into human_inbox_items."""
+    """Input payload for posting a Wave 1 human gate into human_inbox_items."""
 
     run_id: str
     lane_key: str
@@ -322,13 +362,17 @@ class GatePostRequest:
     summary_md: str
     evidence: Mapping[str, Any]
     actions: tuple[str, ...]
-    spool: SpoolPinRecord
+    spool: SpoolPinRecord | None
     gate_ttl_us: int
     on_timeout: Literal["fail", "cancel", "escalate"] = "fail"
     owner_scope: str | None = None
     dedupe_key: str | None = None
     severity: Literal["low", "normal", "high", "critical"] = "high"
     priority_rank: int = 80
+    gate_kind: Literal["code_review", "decision"] = "code_review"
+    allowed_resolver_role: Literal["OPERATOR_ONLY", "HOST_INTERNAL"] = "OPERATOR_ONLY"
+    replacement_seq: int = 0
+    supersedes_item_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,7 +410,7 @@ class InboxArtifactPage:
 
 @dataclass(frozen=True, slots=True)
 class CodeReviewPinAssertion:
-    """Closed 9-field code_review display binding (zero optional pins, zero seq alias)."""
+    """Closed 9-field code_review normal-path display binding (zero optional pins, zero seq alias)."""
 
     displayed_item_revision: int
     displayed_content_digest: str
@@ -380,14 +424,46 @@ class CodeReviewPinAssertion:
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionPinAssertion:
+    """Closed 3-field decision-gate display binding."""
+
+    displayed_item_revision: int
+    displayed_content_digest: str
+    expected_lane_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class AnomalyPinAssertion:
+    """Closed anomaly-leaf display binding (binds revision, projected anomaly digest, and tag)."""
+
+    displayed_item_revision: int
+    displayed_content_digest: str
+    pin_state: Literal["anomaly"] = "anomaly"
+
+
+@dataclass(frozen=True, slots=True)
 class InboxResolveCommand:
     """Display-bound operator command submitted to resolve_item."""
 
     item_id: str
     owner_scope: str
     action_id: str
-    pins: CodeReviewPinAssertion
+    pins: CodeReviewPinAssertion | DecisionPinAssertion | AnomalyPinAssertion
     note: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PinClassification:
+    """Shared pin_state(conn, item_row) output for open code_review items."""
+
+    pin_state: Literal["normal", "anomaly"]
+    anomaly_reason: str | None
+    recomputed_content_digest: str | None
+    recomputed_pin_v2: str | None
+    spec_digest: str | None
+    workflow_plan_digest: str | None
+    evidence_obj: dict[str, Any] | None
+    actions_list: list[Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,6 +525,7 @@ class InboxListResult:
     items: tuple[dict[str, Any], ...]
     has_more: bool
     next_cursor: tuple[int, int, str] | None
+    inbox_unprojectable: int = 0
 
 
 @dataclass(slots=True)
@@ -539,85 +616,68 @@ def wire_status_to_db(wire_status: str) -> str:
     return mapped
 
 
+def principal_holds_audience(actor: object, audience_role: object) -> bool:
+    """Return True iff actor is authorized for contract audience_role (ruling 6.1)."""
+    if (
+        not isinstance(actor, Principal)
+        or type(audience_role) is not str
+        or audience_role != "operator_only"
+    ):
+        return False
+    return actor.role == Role.OPERATOR and actor.channel in _ALLOWED_OPERATOR_CHANNELS
+
+
 def compute_gate_dedupe_and_item_id(
     run_id: str,
     lane_key: str,
     step_id: str,
     expected_lane_seq: int,
+    *,
+    replacement_seq: int = 0,
 ) -> tuple[str, str]:
-    """Derive deterministic dedupe_key and gate_<24-hex> item_id for a lane step."""
+    """Derive deterministic dedupe_key and gate_<24-hex> item_id for a lane step (ruling 6.5)."""
     require_strict_int(expected_lane_seq, label="expected_lane_seq", min_value=1)
-    dedupe_key = domain_sha256(
-        GATE_DEDUPE_DOMAIN,
-        {
-            "expected_lane_seq": expected_lane_seq,
-            "lane_key": lane_key,
-            "run_id": run_id,
-            "step_id": step_id,
-        },
-    )
+    require_strict_int(replacement_seq, label="replacement_seq", min_value=0)
+    preimage: dict[str, Any] = {
+        "expected_lane_seq": expected_lane_seq,
+        "lane_key": lane_key,
+        "run_id": run_id,
+        "step_id": step_id,
+    }
+    if replacement_seq > 0:
+        preimage["replacement_seq"] = replacement_seq
+    dedupe_key = domain_sha256(GATE_DEDUPE_DOMAIN, preimage)
     return dedupe_key, f"gate_{dedupe_key[:24]}"
 
 
-def compute_content_digest(
+def compute_projected_anomaly_digest(
+    *,
+    item_id: str,
+    item_revision: int,
+    anomaly_reason: str,
     title: str,
     summary_md: str,
-    evidence: Mapping[str, Any] | str,
-    actions: Sequence[Mapping[str, Any]] | str,
+    severity: str,
+    source_label: str,
+    created_at_us: int,
+    updated_at_us: int,
+    actions: Sequence[Mapping[str, Any]],
 ) -> str:
-    """Compute canonical SHA-256 content_digest over displayed gate fields."""
-    evidence_json = evidence if type(evidence) is str else canonical_json_str(dict(evidence))
-    actions_json = actions if type(actions) is str else canonical_json_str(list(actions))
+    """Compute projected anomaly leaf digest under oc-n3-inbox-anomaly-leaf-v1: (ruling 6.3)."""
     payload = {
-        "actions_json": actions_json,
-        "evidence_json": evidence_json,
+        "actions": [dict(a) for a in actions],
+        "anomaly_reason": anomaly_reason,
+        "created_at_us": created_at_us,
+        "item_id": item_id,
+        "item_revision": item_revision,
+        "pin_state": "anomaly",
+        "severity": severity,
+        "source_label": source_label,
         "summary_md": summary_md,
         "title": title,
+        "updated_at_us": updated_at_us,
     }
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-
-
-def compute_review_pin_v2_sha256(pin_payload: Mapping[str, Any]) -> str:
-    """Compute domain-separated review_pin_v2_sha256 binding target & snapshot pins."""
-    if not isinstance(pin_payload, Mapping):
-        raise WorkflowSchemaError("INVALID_REVIEW_PIN", "pin_payload must be a mapping")
-    if "expected_workflow_seq" in pin_payload:
-        raise WorkflowSchemaError(
-            "UNSUPPORTED_PIN_ALIAS",
-            "expected_workflow_seq alias is forbidden; use expected_lane_seq",
-        )
-    keys = set(pin_payload.keys())
-    missing = sorted(REVIEW_PIN_V2_REQUIRED_KEYS - keys)
-    extra = sorted(keys - REVIEW_PIN_V2_REQUIRED_KEYS)
-    if missing or extra:
-        raise WorkflowSchemaError(
-            "INVALID_REVIEW_PIN",
-            f"pin_payload keys mismatch (missing={missing}, extra={extra})",
-        )
-    raw_actions = pin_payload["actions"]
-    actions_list = list(raw_actions) if isinstance(raw_actions, (list, tuple)) else raw_actions
-    normalized = {
-        "actions": actions_list,
-        "content_digest": pin_payload["content_digest"],
-        "diff_digest": pin_payload["diff_digest"],
-        "expected_artifact_digest": pin_payload["expected_artifact_digest"],
-        "expected_base_commit_sha": pin_payload["expected_base_commit_sha"],
-        "expected_commit_sha": pin_payload["expected_commit_sha"],
-        "expected_lane_seq": pin_payload["expected_lane_seq"],
-        "expected_repo_id": pin_payload["expected_repo_id"],
-        "expected_tree_oid": pin_payload["expected_tree_oid"],
-        "item_id": pin_payload["item_id"],
-        "item_revision": pin_payload["item_revision"],
-        "lane_key": pin_payload["lane_key"],
-        "run_id": pin_payload["run_id"],
-        "spec_digest": pin_payload["spec_digest"],
-        "step_id": pin_payload["step_id"],
-        "target_addr": pin_payload["target_addr"],
-        "target_incarnation_id": pin_payload["target_incarnation_id"],
-        "total_pages": pin_payload["total_pages"],
-        "workflow_plan_digest": pin_payload["workflow_plan_digest"],
-    }
-    return domain_sha256(REVIEW_PIN_V2_DOMAIN, normalized)
+    return domain_sha256(ANOMALY_LEAF_DIGEST_DOMAIN, payload)
 
 
 def _is_forbidden_note_char(ch: str) -> bool:
@@ -1160,55 +1220,422 @@ def _compute_row_pin_v2(
     )
 
 
-def _detect_row_pin_anomaly(
+def _decision_row_has_pins(row: Mapping[str, Any]) -> bool:
+    return any(row.get(col) is not None for col in _PIN_COLUMNS)
+
+
+def _derive_row_gate_kind(
     row: Mapping[str, Any],
-    recomputed_content: str,
-    evidence_obj: Mapping[str, Any] | None,
     *,
-    spec_digest: object = None,
-    workflow_plan_digest: object = None,
-) -> tuple[bool, str | None, str | None]:
-    if evidence_obj is None:
-        return True, "evidence_json_malformed", None
-    if bool(evidence_obj.get("pin_anomaly", False)):
-        return True, "marked_pin_anomaly", None
+    schema_mode: Literal["wave1c", "wave1b"],
+) -> str | None:
+    """Derive gate_kind from step-one item row alone (zero workflow_runs reads)."""
+    if schema_mode == "wave1b":
+        if (
+            str(row.get("kind")) == "human_gate_async"
+            and str(row.get("source_kind")) == _HOST_WORKFLOW_ENGINE
+            and int(row.get("lane_paused", 0)) == 1
+        ):
+            return "code_review"
+        return None
+    raw_kind = row.get("gate_kind")
+    if type(raw_kind) is not str or raw_kind not in VALID_GATE_KINDS:
+        return None
+    return raw_kind
+
+
+def read_item_step_one(
+    conn: sqlite3.Connection,
+    item_id: str,
+    *,
+    schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
+) -> dict[str, Any] | None:
+    """Step-one item-only read omitting actions_json and joining zero other tables."""
+    sql = (
+        _SQL_SELECT_ITEM_STEP_ONE_WAVE1C
+        if schema_mode == "wave1c"
+        else _SQL_SELECT_ITEM_STEP_ONE_WAVE1B
+    )
+    row = conn.execute(sql, (item_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _validate_stored_pin_inputs(row: Mapping[str, Any]) -> bool:
+    repo_id = row.get("expected_repo_id")
+    if type(repo_id) is not str or REPO_ID_RE.fullmatch(repo_id) is None:
+        return False
+    for col in ("expected_base_commit_sha", "expected_commit_sha", "expected_tree_oid"):
+        val = row.get(col)
+        if type(val) is not str:
+            return False
+        try:
+            validate_git_oid(val, label=col)
+        except WorkspaceProbeError:
+            return False
+    for col in ("diff_digest", "expected_artifact_digest"):
+        val = row.get(col)
+        if type(val) is not str:
+            return False
+        try:
+            validate_hex_sha256(val, label=col)
+        except WorkflowSchemaError:
+            return False
+    seq = row.get(_COL_EXPECTED_LANE_SEQ)
+    return type(seq) is int and seq >= 1
+
+
+def _anomaly_classification(
+    reason: str,
+    *,
+    recomputed_content: str | None = None,
+    recomputed_pin_v2: str | None = None,
+    spec_digest: Any = None,
+    plan_digest: Any = None,
+    evidence_obj: dict[str, Any] | None = None,
+    actions_list: list[Any] | None = None,
+) -> PinClassification:
+    return PinClassification(
+        pin_state="anomaly",
+        anomaly_reason=reason,
+        recomputed_content_digest=recomputed_content,
+        recomputed_pin_v2=recomputed_pin_v2,
+        spec_digest=str(spec_digest) if type(spec_digest) is str else None,
+        workflow_plan_digest=str(plan_digest) if type(plan_digest) is str else None,
+        evidence_obj=evidence_obj,
+        actions_list=actions_list,
+    )
+
+
+def classify_pin_state(
+    conn: sqlite3.Connection,
+    item_row: Mapping[str, Any],
+) -> PinClassification:
+    """Shared pin_state(conn, item_row) classifier for open code_review rows (ruling 6.4).
+
+    Reads actions_json ONLY as opaque bytes for stored digest recomputation, and reads
+    workflow_runs (run_id, workflow_id, workflow_plan_digest) + spec_digest (NEVER status).
+    """
+    item_id = str(item_row[_COL_ITEM_ID])
+    act_row = conn.execute(_SQL_SELECT_ACTIONS_JSON, (item_id,)).fetchone()
+    if act_row is None or type(act_row["actions_json"]) is not str:
+        return _anomaly_classification("malformed_item_metadata")
+    actions_json = str(act_row["actions_json"])
+    parsed_actions = _safe_parse_json_list(actions_json)
+    parsed_evidence = _safe_parse_json_object(item_row.get("evidence_json"))
+    recomputed_content = compute_content_digest(
+        str(item_row["title"]),
+        str(item_row["summary_md"]),
+        str(item_row["evidence_json"]),
+        actions_json,
+    )
+    if parsed_evidence is None or parsed_actions is None:
+        return _anomaly_classification(
+            "malformed_item_metadata",
+            recomputed_content=recomputed_content,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    if bool(parsed_evidence.get("pin_anomaly", False)):
+        return _anomaly_classification(
+            "review_pin_mismatch",
+            recomputed_content=recomputed_content,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    run_id = item_row.get("workflow_run_id")
+    run_row = (
+        conn.execute(
+            """
+            SELECT r.run_id, r.workflow_id, r.workflow_plan_digest, s.spec_digest
+              FROM workflow_runs r
+              LEFT JOIN workflow_spec_snapshots s
+                ON s.workflow_plan_digest = r.workflow_plan_digest
+             WHERE r.run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+        if type(run_id) is str
+        else None
+    )
+    if run_row is None:
+        return _anomaly_classification(
+            "workflow_run_missing",
+            recomputed_content=recomputed_content,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    return _classify_pin_v2_against_run(
+        item_row,
+        actions_json=actions_json,
+        recomputed_content=recomputed_content,
+        parsed_evidence=parsed_evidence,
+        parsed_actions=parsed_actions,
+        spec_digest=run_row["spec_digest"],
+        plan_digest=run_row["workflow_plan_digest"],
+    )
+
+
+def _classify_pin_v2_against_run(
+    item_row: Mapping[str, Any],
+    *,
+    actions_json: str,
+    recomputed_content: str,
+    parsed_evidence: dict[str, Any],
+    parsed_actions: list[Any],
+    spec_digest: Any,
+    plan_digest: Any,
+) -> PinClassification:
+    if not _validate_stored_pin_inputs(item_row):
+        return _anomaly_classification(
+            "malformed_pin_input",
+            recomputed_content=recomputed_content,
+            spec_digest=spec_digest,
+            plan_digest=plan_digest,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    if not _safe_str_equal(recomputed_content, item_row.get("content_digest")):
+        return _anomaly_classification(
+            "review_pin_mismatch",
+            recomputed_content=recomputed_content,
+            spec_digest=spec_digest,
+            plan_digest=plan_digest,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    row_with_actions = {**dict(item_row), "actions_json": actions_json}
     try:
         recomputed_pin_v2 = _compute_row_pin_v2(
-            row,
+            row_with_actions,
             recomputed_content,
-            evidence_obj,
+            parsed_evidence,
             spec_digest=spec_digest,
-            workflow_plan_digest=workflow_plan_digest,
+            workflow_plan_digest=plan_digest,
         )
     except (WorkflowSchemaError, KeyError, TypeError):
-        return True, "pin_payload_malformed", None
-    if not _safe_str_equal(recomputed_pin_v2, row["review_pin_v2_sha256"]):
-        return True, "review_pin_v2_mismatch", recomputed_pin_v2
-    return False, None, recomputed_pin_v2
+        return _anomaly_classification(
+            "malformed_pin_input",
+            recomputed_content=recomputed_content,
+            spec_digest=spec_digest,
+            plan_digest=plan_digest,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    if not _safe_str_equal(recomputed_pin_v2, item_row.get("review_pin_v2_sha256")):
+        return _anomaly_classification(
+            "review_pin_mismatch",
+            recomputed_content=recomputed_content,
+            recomputed_pin_v2=recomputed_pin_v2,
+            spec_digest=spec_digest,
+            plan_digest=plan_digest,
+            evidence_obj=parsed_evidence,
+            actions_list=parsed_actions,
+        )
+    return PinClassification(
+        pin_state="normal",
+        anomaly_reason=None,
+        recomputed_content_digest=recomputed_content,
+        recomputed_pin_v2=recomputed_pin_v2,
+        spec_digest=str(spec_digest) if type(spec_digest) is str else None,
+        workflow_plan_digest=str(plan_digest) if type(plan_digest) is str else None,
+        evidence_obj=parsed_evidence,
+        actions_list=parsed_actions,
+    )
 
 
-def _project_inbox_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    parsed_evidence = _safe_parse_json_object(row["evidence_json"])
-    parsed_actions = _safe_parse_json_list(row["actions_json"])
-    malformed_meta = parsed_evidence is None or parsed_actions is None
-    evidence_obj = parsed_evidence if parsed_evidence is not None else {}
-    actions_list = parsed_actions if parsed_actions is not None else []
-    recomputed_content = compute_content_digest(
-        str(row["title"]),
-        str(row["summary_md"]),
-        str(row["evidence_json"]),
-        str(row["actions_json"]),
+def derive_anomaly_actions(
+    conn: sqlite3.Connection,
+    item_row: Mapping[str, Any],
+    *,
+    workflow_plan_digest: str | None,
+) -> list[dict[str, Any]]:
+    """Derive anomaly leaf actions[] strictly from the step-one run's pinned plan & workflow_steps."""
+    run_id = item_row.get("workflow_run_id")
+    step_id = item_row.get("step_id")
+    if (
+        workflow_plan_digest is None
+        or type(run_id) is not str
+        or type(step_id) is not str
+        or _STEP_ID_RE.fullmatch(step_id) is None
+    ):
+        return []
+    run_row = conn.execute(
+        """
+        SELECT workflow_id, spec_digest, workflow_plan_digest, route_kind,
+               semantics_version, autonomy
+          FROM workflow_runs
+         WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if run_row is None:
+        return []
+    step_row = conn.execute(
+        "SELECT state_name FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+        (run_id, step_id),
+    ).fetchone()
+    if step_row is None or type(step_row["state_name"]) is not str:
+        return []
+    snap = conn.execute(
+        "SELECT plan_json FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
+        (workflow_plan_digest,),
+    ).fetchone()
+    if snap is None or type(snap["plan_json"]) is not str:
+        return []
+    try:
+        lock = require_snapshot_integrity(
+            str(snap["plan_json"]),
+            expected_plan_digest=str(run_row["workflow_plan_digest"]),
+            expected_spec_digest=str(run_row["spec_digest"]),
+            expected_workflow_id=str(run_row["workflow_id"]),
+            expected_route_kind=str(run_row["route_kind"]),
+            expected_semantics_version=str(run_row["semantics_version"]),
+            expected_autonomy=str(run_row["autonomy"]),
+        )
+    except WorkflowError:
+        return []
+    plan_body = lock.get("plan_body")
+    if not isinstance(plan_body, Mapping):
+        return []
+    state_name = str(step_row["state_name"])
+    states = {str(s.get("name")): s for s in plan_body.get("states", ()) if isinstance(s, Mapping)}
+    state_dict = states.get(state_name)
+    if (
+        state_dict is None
+        or str(state_dict.get("shape")) != "human_gate_async"
+        or "reject" not in state_dict.get("actions", ())
+    ):
+        return []
+    for tr in plan_body.get("transitions", ()):
+        if (
+            isinstance(tr, Mapping)
+            and str(tr.get("src")) == state_name
+            and str(tr.get("when")) == "gate_reject"
+        ):
+            dst_state = states.get(str(tr.get("dst")))
+            if (
+                dst_state is not None
+                and bool(dst_state.get("terminal"))
+                and str(dst_state.get("action")) == "terminal_reject"
+            ):
+                return [{"action_id": "reject", "kind": "reject", "label": None}]
+    return []
+
+
+def _project_sanitized_presentation(row: Mapping[str, Any]) -> tuple[str, str]:
+    title = _redact_sensitive_text(_scrub_single_line_text(str(row["title"])))
+    summary_md = _redact_sensitive_text(_scrub_multiline_text(str(row["summary_md"])))
+    return title, summary_md
+
+
+def _project_closed_code_review_row(
+    row: Mapping[str, Any],
+    *,
+    wire_status: str,
+    gate_kind: str,
+) -> dict[str, Any]:
+    title, summary_md = _project_sanitized_presentation(row)
+    return {
+        "item_id": str(row["item_id"]),
+        "item_revision": int(row["item_revision"]),
+        "status": wire_status,
+        "db_status": str(row["status"]),
+        "gate_kind": gate_kind,
+        "pin_state": "closed",
+        "kind": str(row["kind"]),
+        "severity": str(row["severity"]),
+        "priority_rank": int(row["priority_rank"]),
+        "owner_scope": str(row["owner_scope"]),
+        "source_kind": str(row["source_kind"]),
+        "source_id": str(row["source_id"]),
+        "source_label": str(row["source_label"]),
+        "lane_paused": bool(row["lane_paused"]),
+        "title": title,
+        "summary_md": summary_md,
+        "actions": [],
+        "content_digest": str(row["content_digest"]),
+        "pin_verified": False,
+        "pin_anomaly": False,
+        "anomaly_reason": None,
+        "review_ready": False,
+        "snooze_until_us": row["snooze_until_us"],
+        "created_at_us": int(row["created_at_us"]),
+        "updated_at_us": int(row["updated_at_us"]),
+    }
+
+
+def _project_anomaly_code_review_row(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    cls: PinClassification,
+    *,
+    wire_status: str,
+) -> dict[str, Any]:
+    title, summary_md = _project_sanitized_presentation(row)
+    actions = derive_anomaly_actions(
+        conn, row, workflow_plan_digest=cls.workflow_plan_digest
     )
-    content_ok = not malformed_meta and _safe_str_equal(recomputed_content, row["content_digest"])
-    pin_anomaly, anomaly_reason, _ = _detect_row_pin_anomaly(
-        row, recomputed_content, parsed_evidence
+    reason = cls.anomaly_reason or "review_pin_mismatch"
+    created_at_us = int(row["created_at_us"])
+    updated_at_us = int(row["updated_at_us"])
+    projected_digest = compute_projected_anomaly_digest(
+        item_id=str(row["item_id"]),
+        item_revision=int(row["item_revision"]),
+        anomaly_reason=reason,
+        title=title,
+        summary_md=summary_md,
+        severity=str(row["severity"]),
+        source_label=str(row["source_label"]),
+        created_at_us=created_at_us,
+        updated_at_us=updated_at_us,
+        actions=actions,
     )
+    return {
+        "item_id": str(row["item_id"]),
+        "item_revision": int(row["item_revision"]),
+        "status": wire_status,
+        "db_status": str(row["status"]),
+        "gate_kind": "code_review",
+        "pin_state": "anomaly",
+        "kind": str(row["kind"]),
+        "severity": str(row["severity"]),
+        "priority_rank": int(row["priority_rank"]),
+        "owner_scope": str(row["owner_scope"]),
+        "source_kind": str(row["source_kind"]),
+        "source_id": str(row["source_id"]),
+        "source_label": str(row["source_label"]),
+        "lane_paused": bool(row["lane_paused"]),
+        "title": title,
+        "summary_md": summary_md,
+        "actions": actions,
+        "content_digest": projected_digest,
+        "pin_verified": False,
+        "pin_anomaly": True,
+        "anomaly_reason": reason,
+        "review_ready": False,
+        "recovery_line": (
+            None
+            if actions
+            else "No dashboard action available; revoke run via attended CLI or await gate timeout."
+        ),
+        "snooze_until_us": row["snooze_until_us"],
+        "created_at_us": created_at_us,
+        "updated_at_us": updated_at_us,
+    }
+
+
+def _project_normal_code_review_row(
+    row: Mapping[str, Any],
+    cls: PinClassification,
+    *,
+    wire_status: str,
+) -> dict[str, Any]:
+    title, summary_md = _project_sanitized_presentation(row)
+    evidence_obj = cls.evidence_obj if cls.evidence_obj is not None else {}
+    actions_list = cls.actions_list if cls.actions_list is not None else []
     content_too_large = bool(evidence_obj.get("content_too_large", False))
-    wire_status = db_status_to_wire(str(row["status"]))
-    pin_verified = content_ok and not pin_anomaly
     review_ready = (
         wire_status == "pending"
-        and pin_verified
         and not content_too_large
         and bool(evidence_obj.get("review_ready", True))
     )
@@ -1217,6 +1644,8 @@ def _project_inbox_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "item_revision": int(row["item_revision"]),
         "status": wire_status,
         "db_status": str(row["status"]),
+        "gate_kind": "code_review",
+        "pin_state": "normal",
         "kind": str(row["kind"]),
         "severity": str(row["severity"]),
         "priority_rank": int(row["priority_rank"]),
@@ -1228,10 +1657,12 @@ def _project_inbox_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "workflow_run_id": row["workflow_run_id"],
         "lane_key": row["lane_key"],
         "step_id": row["step_id"],
+        "spec_digest": cls.spec_digest,
+        "workflow_plan_digest": cls.workflow_plan_digest,
         "target_addr": row["target_addr"],
         "target_incarnation_id": row["target_incarnation_id"],
-        "title": _redact_sensitive_text(_scrub_single_line_text(str(row["title"]))),
-        "summary_md": _redact_sensitive_text(_scrub_multiline_text(str(row["summary_md"]))),
+        "title": title,
+        "summary_md": summary_md,
         "evidence": _sanitize_evidence_value(evidence_obj),
         "actions": actions_list,
         "content_digest": str(row["content_digest"]),
@@ -1245,14 +1676,90 @@ def _project_inbox_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "expected_artifact_digest": row["expected_artifact_digest"],
         "spool_relpath": row["spool_relpath"],
         "content_too_large": content_too_large,
-        "pin_verified": pin_verified,
-        "pin_anomaly": pin_anomaly,
-        "anomaly_reason": anomaly_reason,
+        "pin_verified": True,
+        "pin_anomaly": False,
+        "anomaly_reason": None,
         "review_ready": review_ready,
         "snooze_until_us": row["snooze_until_us"],
         "created_at_us": int(row["created_at_us"]),
         "updated_at_us": int(row["updated_at_us"]),
     }
+
+
+def _project_decision_or_advisory_row(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    *,
+    wire_status: str,
+    gate_kind: str | None,
+) -> dict[str, Any] | None:
+    if gate_kind == "decision" and _decision_row_has_pins(row):
+        return None
+    title, summary_md = _project_sanitized_presentation(row)
+    parsed_evidence = _safe_parse_json_object(row.get("evidence_json"))
+    evidence_obj = parsed_evidence if parsed_evidence is not None else {}
+    actions_list: list[Any] = []
+    if str(row["status"]) == "open":
+        act_row = conn.execute(_SQL_SELECT_ACTIONS_JSON, (str(row["item_id"]),)).fetchone()
+        if act_row is not None:
+            parsed = _safe_parse_json_list(act_row["actions_json"])
+            if parsed is not None:
+                actions_list = parsed
+    return {
+        "item_id": str(row["item_id"]),
+        "item_revision": int(row["item_revision"]),
+        "status": wire_status,
+        "db_status": str(row["status"]),
+        "gate_kind": gate_kind,
+        "kind": str(row["kind"]),
+        "severity": str(row["severity"]),
+        "priority_rank": int(row["priority_rank"]),
+        "owner_scope": str(row["owner_scope"]),
+        "source_kind": str(row["source_kind"]),
+        "source_id": str(row["source_id"]),
+        "source_label": str(row["source_label"]),
+        "lane_paused": bool(row["lane_paused"]),
+        "workflow_run_id": row["workflow_run_id"],
+        "lane_key": row["lane_key"],
+        "step_id": row["step_id"],
+        "expected_lane_seq": row["expected_lane_seq"],
+        "title": title,
+        "summary_md": summary_md,
+        "evidence": _sanitize_evidence_value(evidence_obj),
+        "actions": actions_list,
+        "content_digest": str(row["content_digest"]),
+        "snooze_until_us": row["snooze_until_us"],
+        "created_at_us": int(row["created_at_us"]),
+        "updated_at_us": int(row["updated_at_us"]),
+    }
+
+
+def project_inbox_row_in_conn(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    *,
+    schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
+) -> dict[str, Any] | None:
+    """Project a step-one inbox row into its canonical 3-branch DTO, or None if unprojectable."""
+    raw_status = row.get("status")
+    if type(raw_status) is not str or raw_status not in VALID_DB_INBOX_STATUSES:
+        return None
+    wire_status = db_status_to_wire(raw_status)
+    gate_kind = _derive_row_gate_kind(row, schema_mode=schema_mode)
+    if str(row.get("kind")) == "human_gate_async" and gate_kind is None:
+        return None
+    if gate_kind == "code_review":
+        if raw_status in CLOSED_DB_INBOX_STATUSES:
+            return _project_closed_code_review_row(
+                row, wire_status=wire_status, gate_kind="code_review"
+            )
+        cls = classify_pin_state(conn, row)
+        if cls.pin_state == "anomaly":
+            return _project_anomaly_code_review_row(conn, row, cls, wire_status=wire_status)
+        return _project_normal_code_review_row(row, cls, wire_status=wire_status)
+    return _project_decision_or_advisory_row(
+        conn, row, wire_status=wire_status, gate_kind=gate_kind
+    )
 
 
 def _close_fds(*fds: int) -> None:
@@ -1314,6 +1821,21 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
     require_strict_int(req.expected_lane_seq, label="expected_lane_seq", min_value=1)
     require_strict_int(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
     require_strict_int(req.priority_rank, label="priority_rank", min_value=0, max_value=100)
+    require_strict_int(req.replacement_seq, label="replacement_seq", min_value=0)
+    if (req.replacement_seq == 0 and req.supersedes_item_id is not None) or (
+        req.replacement_seq > 0 and req.supersedes_item_id is None
+    ):
+        raise GatePostError(
+            "INVALID_REPLACEMENT_CHAIN",
+            "replacement_seq > 0 requires supersedes_item_id and replacement_seq == 0 requires None",
+        )
+    if req.gate_kind not in VALID_GATE_KINDS:
+        raise GatePostError("INVALID_GATE_KIND", f"Unsupported gate_kind: {req.gate_kind!r}")
+    if map_allowed_resolver_role(req.allowed_resolver_role) is None:
+        raise GatePostError(
+            "INVALID_RESOLVER_ROLE",
+            f"Unsupported allowed_resolver_role: {req.allowed_resolver_role!r}",
+        )
     try:
         validate_gate_item_id(req.item_id)
     except WorkspaceProbeError as exc:
@@ -1323,7 +1845,18 @@ def _validate_gate_post_request(req: GatePostRequest, now_us: int) -> tuple[bool
     if req.severity not in _VALID_SEVERITIES:
         raise GatePostError("INVALID_SEVERITY", f"Unsupported severity: {req.severity!r}")
     _validate_gate_post_text_and_actions(req)
+
+    if req.gate_kind == "decision":
+        if req.spool is not None:
+            raise GatePostError("DECISION_GATE_FORBIDS_SPOOL", "decision gate must not carry spool")
+        evidence_json = canonical_json_str({**dict(req.evidence), "review_ready": True})
+        if len(evidence_json.encode(_UTF8)) > MAX_EVIDENCE_BYTES:
+            raise GatePostError("GATE_EVIDENCE_EXCEEDS_BOUND", "Gate evidence exceeds 32 KiB bound")
+        return False, req.actions, evidence_json
+
     spool = req.spool
+    if spool is None:
+        raise GatePostError("CODE_REVIEW_REQUIRES_SPOOL", "code_review gate requires spool")
     content_too_large = _validate_gate_post_spool(spool)
     effective_actions = tuple(
         action
@@ -1378,24 +1911,27 @@ def _build_list_items_query(
     db_status: str | None,
     parsed_cursor: tuple[int, int, str] | None,
     limit: int,
+    *,
+    schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
 ) -> tuple[str, tuple[Any, ...]]:
-    where_clauses = ["i.owner_scope = ?"]
+    """Build list query selecting step-one columns only (NEVER selecting actions_json)."""
+    where_clauses = ["owner_scope = ?"]
     params: list[Any] = [owner_scope]
     if db_status is not None:
-        where_clauses.append("i.status = ?")
+        where_clauses.append("status = ?")
         params.append(db_status)
     if parsed_cursor is not None:
         c_prio, c_seq, c_id = parsed_cursor
         where_clauses.append(
             """(
-                i.priority_rank < ?
+                priority_rank < ?
                 OR (
-                    i.priority_rank = ?
+                    priority_rank = ?
                     AND (
-                        COALESCE(i.expected_lane_seq, 9223372036854775807) > ?
+                        COALESCE(expected_lane_seq, 9223372036854775807) > ?
                         OR (
-                            COALESCE(i.expected_lane_seq, 9223372036854775807) = ?
-                            AND i.item_id > ?
+                            COALESCE(expected_lane_seq, 9223372036854775807) = ?
+                            AND item_id > ?
                         )
                     )
                 )
@@ -1403,34 +1939,17 @@ def _build_list_items_query(
         )
         params.extend((c_prio, c_prio, c_seq, c_seq, c_id))
     params.append(limit + 1)
+    cols = _STEP_ONE_WAVE1C_COLS if schema_mode == "wave1c" else _STEP_ONE_BASE_COLS
     sql = (
-        "SELECT i.*, r.workflow_plan_digest AS run_workflow_plan_digest, "
-        "       s.spec_digest AS run_spec_digest "
-        "  FROM human_inbox_items i "
-        "  LEFT JOIN workflow_runs r ON r.run_id = i.workflow_run_id "
-        "  LEFT JOIN workflow_spec_snapshots s "
-        "    ON s.workflow_plan_digest = r.workflow_plan_digest "
+        f"SELECT {cols} "
+        "  FROM human_inbox_items "
         f" WHERE {' AND '.join(where_clauses)} "
-        " ORDER BY i.priority_rank DESC, "
-        "          COALESCE(i.expected_lane_seq, 9223372036854775807) ASC, "
-        "          i.item_id ASC "
+        " ORDER BY priority_rank DESC, "
+        "          COALESCE(expected_lane_seq, 9223372036854775807) ASC, "
+        "          item_id ASC "
         " LIMIT ?"
     )
     return sql, tuple(params)
-
-
-def _resolve_target_lane_seq(
-    item: Mapping[str, Any],
-    cmd: InboxResolveCommand,
-    *,
-    anomaly_non_approving: bool,
-) -> int:
-    if not anomaly_non_approving:
-        return cmd.pins.expected_lane_seq
-    raw_seq = item[_COL_EXPECTED_LANE_SEQ]
-    if type(raw_seq) is not int or raw_seq < 1:
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "malformed_expected_lane_seq")
-    return raw_seq
 
 
 def _validate_resolve_command(cmd: InboxResolveCommand) -> None:
@@ -1442,21 +1961,33 @@ def _validate_resolve_command(cmd: InboxResolveCommand) -> None:
     if type(cmd.action_id) is not str or not cmd.action_id:
         raise InboxResolveError(ERR_INVALID_ACTION_FOR_REVISION, "action_id must be non-empty str")
     pins = cmd.pins
-    if not isinstance(pins, CodeReviewPinAssertion):
-        raise InboxResolveError(ERR_TARGET_CHANGED, "pins must be CodeReviewPinAssertion")
-    require_strict_int(pins.displayed_item_revision, label="displayed_item_revision", min_value=1)
-    require_strict_int(pins.expected_lane_seq, label="expected_lane_seq", min_value=1)
-    str_pin_fields = (
-        pins.displayed_content_digest,
-        pins.expected_repo_id,
-        pins.expected_base_commit_sha,
-        pins.expected_commit_sha,
-        pins.expected_tree_oid,
-        pins.expected_artifact_digest,
-        pins.review_pin_v2_sha256,
-    )
-    if any(type(val) is not str for val in str_pin_fields):
-        raise InboxResolveError(ERR_TARGET_CHANGED, "Pin assertion fields must be strings")
+    if isinstance(pins, CodeReviewPinAssertion):
+        require_strict_int(pins.displayed_item_revision, label="displayed_item_revision", min_value=1)
+        require_strict_int(pins.expected_lane_seq, label="expected_lane_seq", min_value=1)
+        str_pin_fields = (
+            pins.displayed_content_digest,
+            pins.expected_repo_id,
+            pins.expected_base_commit_sha,
+            pins.expected_commit_sha,
+            pins.expected_tree_oid,
+            pins.expected_artifact_digest,
+            pins.review_pin_v2_sha256,
+        )
+        if any(type(val) is not str for val in str_pin_fields):
+            raise InboxResolveError(ERR_TARGET_CHANGED, "Pin assertion fields must be strings")
+        return
+    if isinstance(pins, DecisionPinAssertion):
+        require_strict_int(pins.displayed_item_revision, label="displayed_item_revision", min_value=1)
+        require_strict_int(pins.expected_lane_seq, label="expected_lane_seq", min_value=1)
+        if type(pins.displayed_content_digest) is not str:
+            raise InboxResolveError(ERR_TARGET_CHANGED, "displayed_content_digest must be str")
+        return
+    if isinstance(pins, AnomalyPinAssertion):
+        require_strict_int(pins.displayed_item_revision, label="displayed_item_revision", min_value=1)
+        if type(pins.displayed_content_digest) is not str or pins.pin_state != "anomaly":
+            raise InboxResolveError(ERR_TARGET_CHANGED, "Invalid anomaly assertion")
+        return
+    raise InboxResolveError(ERR_TARGET_CHANGED, "Unsupported resolve pin assertion type")
 
 
 def _build_observed_pins(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1474,66 +2005,264 @@ def _build_observed_pins(item: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _check_run_eligible_in_tx(
+@dataclass(frozen=True, slots=True)
+class _ClassifiedResolveTarget:
+    schema_mode: Literal["wave1c", "wave1b"]
+    item: dict[str, Any]
+    gate_kind: str
+    is_anomaly: bool
+    canonical_action: str
+    classification: PinClassification | None
+
+
+def _map_stateless_action(action_id: str, *, is_anomaly: bool) -> str:
+    """Stateless fixed-table action-kind check (ruling 6.4 step 3; never reads actions_json)."""
+    if action_id in APPROVING_GATE_ACTIONS:
+        canonical = "approve"
+    elif action_id == "request_changes":
+        canonical = "request_changes"
+    elif action_id == "reject":
+        canonical = "reject"
+    else:
+        raise _ResolveReject(ERR_INVALID_ACTION_FOR_REVISION, "unknown_action_id")
+    if is_anomaly and canonical != "reject":
+        raise _ResolveReject(ERR_INVALID_ACTION_FOR_REVISION, "anomaly_accepts_reject_only")
+    return canonical
+
+
+def _check_closed_status_exit(item: Mapping[str, Any]) -> None:
+    """Closed-status exit strictly BEFORE pin_state (zero workflow_runs reads)."""
+    status = str(item["status"])
+    if status == "open":
+        return
+    if status == "superseded":
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "item_superseded")
+    if status == "expired":
+        raise _ResolveReject(ERR_AWAKEABLE_EXPIRED, "item_expired")
+    raise _ResolveReject(ERR_STALE_ITEM_REVISION, f"item_status_{status}")
+
+
+def _check_awakeable_rows_1_to_3_in_tx(
     conn: sqlite3.Connection,
-    run_id: str,
+    *,
+    actor: Principal,
+    item: Mapping[str, Any],
+    schema_mode: Literal["wave1c", "wave1b"],
+    is_anomaly: bool,
     decision_now_us: int,
 ) -> dict[str, Any]:
+    """Ruling 6.7 rows 1-3: origin binding + audience (row 1), state (row 2), expiry (row 3)."""
+    awakeable_ref = item.get("awakeable_ref")
+    if type(awakeable_ref) is not str or not awakeable_ref:
+        raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_ref_missing")
+    awk = conn.execute(
+        "SELECT * FROM workflow_awakeables WHERE token_hash = ?",
+        (awakeable_ref,),
+    ).fetchone()
+    if awk is None:
+        raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_missing")
+    mapped_audience = map_allowed_resolver_role(awk.get("allowed_resolver_role"))
+    if not principal_holds_audience(actor, mapped_audience):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_audience_denied")
+    if schema_mode == "wave1c" and not _safe_str_equal(awk.get("item_id"), item["item_id"]):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_origin_mismatch")
+    if not is_anomaly:
+        if (
+            not _safe_str_equal(awk.get("run_id"), item.get("workflow_run_id"))
+            or not _safe_str_equal(awk.get("lane_key"), item.get("lane_key"))
+            or not _safe_str_equal(awk.get("step_id"), item.get("step_id"))
+        ):
+            raise _ResolveReject(ERR_UNAUTHORIZED, "awakeable_item_coordinate_mismatch")
+    if awk["consumed_at_us"] is not None or awk["invalidated_at_us"] is not None:
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "awakeable_inactive_or_invalidated")
+    if decision_now_us >= int(awk["expires_at_us"]):
+        raise _ResolveReject(ERR_AWAKEABLE_EXPIRED, "ttl_elapsed")
+    return dict(awk)
+
+
+def _check_rows_4_to_5_in_tx(conn: sqlite3.Connection, aw: Mapping[str, Any]) -> None:
+    """Ruling 6.7 rows 4-5 for Section 1 pre-spool gating (run exists, run not paused)."""
     run = conn.execute(
-        """
-        SELECT r.run_id, r.status, r.pause_reasons_json,
-               r.workflow_plan_digest, r.lease_expires_at_us, s.spec_digest
-          FROM workflow_runs r
-          JOIN workflow_spec_snapshots s ON s.workflow_plan_digest = r.workflow_plan_digest
-         WHERE r.run_id = ?
-        """,
-        (run_id,),
+        "SELECT status, pause_reasons_json FROM workflow_runs WHERE run_id = ?",
+        (str(aw["run_id"]),),
     ).fetchone()
     if run is None:
         raise _ResolveReject(ERR_STEP_SUPERSEDED, "run_missing")
     if str(run["status"]) == "paused" or str(run["pause_reasons_json"]) != _EMPTY_JSON_ARRAY:
         raise _ResolveReject(ERR_RUN_PAUSED, "run_paused")
-    if str(run["status"]) != "running":
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "run_not_running")
-    if int(run["lease_expires_at_us"]) <= decision_now_us:
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "lease_expired")
-    return dict(run)
 
 
-def _check_item_status_and_content(
+def _classify_and_authorize_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    actor: Principal,
+    cmd: InboxResolveCommand,
+) -> _ClassifiedResolveTarget:
+    """Execute schema selector -> authority -> gate_kind -> closed exit -> pin_state -> action check."""
+    schema_mode = detect_inbox_schema_mode(conn)
+    if schema_mode == "invalid":
+        raise _ResolveReject(ERR_INTERNAL, "invalid_inbox_schema")
+    if schema_mode == "wave1b" and not principal_holds_audience(actor, "operator_only"):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "interim_operator_required")
+
+    item = read_item_step_one(conn, cmd.item_id, schema_mode=schema_mode)
+    if item is None or not _safe_str_equal(item["owner_scope"], cmd.owner_scope):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "item_missing_or_unauthorized")
+    if schema_mode == "wave1c" and not principal_holds_audience(actor, item.get("audience_role")):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "item_audience_denied")
+
+    gate_kind = _derive_row_gate_kind(item, schema_mode=schema_mode)
+    if gate_kind is None:
+        raise _ResolveReject(ERR_UNAUTHORIZED, "not_resolvable_gate")
+    if gate_kind == "decision" and _decision_row_has_pins(item):
+        raise _ResolveReject(ERR_UNAUTHORIZED, "decision_row_has_pins")
+
+    if isinstance(cmd.pins, DecisionPinAssertion):
+        if gate_kind != "decision":
+            raise _ResolveReject(ERR_TARGET_CHANGED, "gate_kind_shape_mismatch")
+    elif gate_kind != "code_review":
+        raise _ResolveReject(ERR_TARGET_CHANGED, "gate_kind_shape_mismatch")
+
+    _check_closed_status_exit(item)
+
+    classification: PinClassification | None = None
+    is_anomaly = False
+    if gate_kind == "code_review":
+        classification = classify_pin_state(conn, item)
+        frame_tag = "anomaly" if isinstance(cmd.pins, AnomalyPinAssertion) else "normal"
+        if classification.pin_state != frame_tag:
+            raise _ResolveReject(ERR_TARGET_CHANGED, "pin_state_tag_mismatch")
+        is_anomaly = classification.pin_state == "anomaly"
+
+    canonical_action = _map_stateless_action(cmd.action_id, is_anomaly=is_anomaly)
+    if schema_mode == "wave1b" and is_anomaly:
+        raise _ResolveReject(ERR_UNAUTHORIZED, "interim_anomaly_reject_refused")
+
+    return _ClassifiedResolveTarget(
+        schema_mode=schema_mode,
+        item=item,
+        gate_kind=gate_kind,
+        is_anomaly=is_anomaly,
+        canonical_action=canonical_action,
+        classification=classification,
+    )
+
+
+def _check_anomaly_click_binding_in_tx(
+    conn: sqlite3.Connection,
+    target: _ClassifiedResolveTarget,
+    cmd: InboxResolveCommand,
+    *,
+    live_rev: int,
+) -> str:
+    cls = target.classification
+    if cls is None or not isinstance(cmd.pins, AnomalyPinAssertion):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "invalid_anomaly_binding")
+    item = target.item
+    title, summary_md = _project_sanitized_presentation(item)
+    actions = derive_anomaly_actions(conn, item, workflow_plan_digest=cls.workflow_plan_digest)
+    reason = cls.anomaly_reason or "review_pin_mismatch"
+    projected_digest = compute_projected_anomaly_digest(
+        item_id=str(item["item_id"]),
+        item_revision=live_rev,
+        anomaly_reason=reason,
+        title=title,
+        summary_md=summary_md,
+        severity=str(item["severity"]),
+        source_label=str(item["source_label"]),
+        created_at_us=int(item["created_at_us"]),
+        updated_at_us=int(item["updated_at_us"]),
+        actions=actions,
+    )
+    if cmd.pins.displayed_item_revision != live_rev or not _safe_str_equal(
+        cmd.pins.displayed_content_digest, projected_digest
+    ):
+        raise _ResolveReject(ERR_STALE_ITEM_REVISION, "anomaly_revision_or_digest_mismatch")
+    return projected_digest
+
+
+def _check_decision_click_binding_in_tx(
+    conn: sqlite3.Connection,
     item: Mapping[str, Any],
     cmd: InboxResolveCommand,
-) -> tuple[str, dict[str, Any], str]:
-    status = str(item["status"])
-    if status == "superseded":
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "item_superseded")
-    if status == "expired":
-        raise _ResolveReject(ERR_AWAKEABLE_EXPIRED, "item_expired")
+    *,
+    live_rev: int,
+) -> str:
+    if not isinstance(cmd.pins, DecisionPinAssertion):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "invalid_decision_binding")
+    act_row = conn.execute(_SQL_SELECT_ACTIONS_JSON, (str(item["item_id"]),)).fetchone()
+    if act_row is None or type(act_row["actions_json"]) is not str:
+        raise _ResolveReject(ERR_STALE_ITEM_REVISION, "actions_json_missing")
     recomputed_content = compute_content_digest(
         str(item["title"]),
         str(item["summary_md"]),
         str(item["evidence_json"]),
-        str(item["actions_json"]),
+        str(act_row["actions_json"]),
     )
     if (
-        status != "open"
-        or int(item["item_revision"]) != cmd.pins.displayed_item_revision
+        cmd.pins.displayed_item_revision != live_rev
         or not _safe_str_equal(recomputed_content, item["content_digest"])
         or not _safe_str_equal(recomputed_content, cmd.pins.displayed_content_digest)
     ):
+        raise _ResolveReject(ERR_STALE_ITEM_REVISION, "decision_revision_or_digest_mismatch")
+    if (
+        item[_COL_EXPECTED_LANE_SEQ] is None
+        or int(item[_COL_EXPECTED_LANE_SEQ]) != cmd.pins.expected_lane_seq
+    ):
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "decision_lane_seq_mismatch")
+    return recomputed_content
+
+
+def _check_code_review_click_binding_in_tx(
+    target: _ClassifiedResolveTarget,
+    cmd: InboxResolveCommand,
+    *,
+    live_rev: int,
+) -> str:
+    item = target.item
+    cls = target.classification
+    if (
+        cls is None
+        or not isinstance(cmd.pins, CodeReviewPinAssertion)
+        or cls.recomputed_content_digest is None
+    ):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "invalid_code_review_binding")
+    if (
+        cmd.pins.displayed_item_revision != live_rev
+        or not _safe_str_equal(cmd.pins.displayed_content_digest, cls.recomputed_content_digest)
+    ):
         raise _ResolveReject(ERR_STALE_ITEM_REVISION, "revision_or_content_mismatch")
-    evidence_obj = _safe_parse_json_object(item["evidence_json"])
-    if evidence_obj is None:
-        raise _ResolveReject(ERR_STALE_ITEM_REVISION, "evidence_json_malformed")
-    if cmd.action_id in APPROVING_GATE_ACTIONS and bool(evidence_obj.get("content_too_large", False)):
-        raise _ResolveReject(ERR_CONTENT_TOO_LARGE_NO_APPROVE, "artifact_exceeds_approvable_bound")
-    canonical_action = "approve" if cmd.action_id == "mark_reviewed" else cmd.action_id
-    allowed_ids = set(_extract_action_ids(str(item["actions_json"]))) & set(
-        WAVE1_HOST_GATE_ACTIONS.keys()
+    if (
+        item[_COL_EXPECTED_LANE_SEQ] is None
+        or int(item[_COL_EXPECTED_LANE_SEQ]) != cmd.pins.expected_lane_seq
+    ):
+        raise _ResolveReject(ERR_STEP_SUPERSEDED, "lane_seq_mismatch")
+    pin_checks = (
+        _safe_str_equal(cmd.pins.expected_repo_id, item["expected_repo_id"]),
+        _safe_str_equal(cmd.pins.expected_base_commit_sha, item["expected_base_commit_sha"]),
+        _safe_str_equal(cmd.pins.expected_commit_sha, item["expected_commit_sha"]),
+        _safe_str_equal(cmd.pins.expected_tree_oid, item["expected_tree_oid"]),
+        _safe_str_equal(cmd.pins.expected_artifact_digest, item["expected_artifact_digest"]),
+        cls.recomputed_pin_v2 is not None
+        and _safe_str_equal(cmd.pins.review_pin_v2_sha256, cls.recomputed_pin_v2),
     )
-    if canonical_action not in allowed_ids:
-        raise _ResolveReject(ERR_INVALID_ACTION_FOR_REVISION, "action_not_in_revision")
-    return recomputed_content, evidence_obj, canonical_action
+    if not all(pin_checks):
+        raise _ResolveReject(ERR_TARGET_CHANGED, "echoed_pin_mismatch")
+    return cls.recomputed_content_digest
+
+
+def _check_click_binding_in_tx(
+    conn: sqlite3.Connection,
+    target: _ClassifiedResolveTarget,
+    cmd: InboxResolveCommand,
+) -> str:
+    """Verify click's bound revision/digest/seq/pins (ruling 6.4 step 4). Returns verified digest."""
+    live_rev = int(target.item["item_revision"])
+    if target.is_anomaly:
+        return _check_anomaly_click_binding_in_tx(conn, target, cmd, live_rev=live_rev)
+    if target.gate_kind == "decision":
+        return _check_decision_click_binding_in_tx(conn, target.item, cmd, live_rev=live_rev)
+    return _check_code_review_click_binding_in_tx(target, cmd, live_rev=live_rev)
 
 
 def _check_lane_pins_in_tx(
@@ -1561,69 +2290,6 @@ def _check_lane_pins_in_tx(
     )
     if any(not _safe_str_equal(live_val, item_val) for live_val, item_val in pin_pairs):
         raise _ResolveReject(ERR_TARGET_CHANGED, "lane_pin_drifted")
-
-
-def _check_awakeable_in_tx(
-    conn: sqlite3.Connection,
-    item: Mapping[str, Any],
-    *,
-    expected_lane_seq: int,
-    decision_now_us: int,
-) -> dict[str, Any]:
-    awk = conn.execute(
-        "SELECT * FROM workflow_awakeables WHERE token_hash = ?",
-        (str(item["awakeable_ref"]),),
-    ).fetchone()
-    if (
-        awk is None
-        or str(awk["allowed_resolver_role"]) != _OPERATOR_ONLY
-        or awk["consumed_at_us"] is not None
-        or awk["invalidated_at_us"] is not None
-        or str(awk["run_id"]) != str(item["workflow_run_id"])
-        or str(awk["lane_key"]) != str(item["lane_key"])
-        or str(awk["step_id"]) != str(item["step_id"])
-        or int(awk[_COL_EXPECTED_LANE_SEQ]) != expected_lane_seq
-    ):
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "awakeable_inactive_or_invalidated")
-    if decision_now_us >= int(awk["expires_at_us"]):
-        raise _ResolveReject(ERR_AWAKEABLE_EXPIRED, "ttl_elapsed")
-    return dict(awk)
-
-
-def _check_lane_and_awakeable_in_tx(
-    conn: sqlite3.Connection,
-    item: Mapping[str, Any],
-    *,
-    expected_lane_seq: int,
-    decision_now_us: int,
-    anomaly_non_approving: bool = False,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    lane = conn.execute(
-        """
-        SELECT active_step_id, lane_seq, status, awaiting_awakeable_ref,
-               target_addr, target_incarnation_id,
-               pinned_repo_id, pinned_base_commit_sha, pinned_commit_sha,
-               pinned_tree_oid, pinned_artifact_digest, spool_relpath
-          FROM workflow_lane_state
-         WHERE run_id = ? AND lane_key = ?
-        """,
-        (str(item["workflow_run_id"]), str(item["lane_key"])),
-    ).fetchone()
-    if (
-        lane is None
-        or str(lane["status"]) != "lane_paused"
-        or str(lane["active_step_id"]) != str(item["step_id"])
-        or int(lane["lane_seq"]) != expected_lane_seq
-        or lane["awaiting_awakeable_ref"] != item["awakeable_ref"]
-        or int(item[_COL_EXPECTED_LANE_SEQ]) != expected_lane_seq
-    ):
-        raise _ResolveReject(ERR_STEP_SUPERSEDED, "lane_position_mismatch")
-    lane_dict = dict(lane)
-    _check_lane_pins_in_tx(lane_dict, item, anomaly_non_approving=anomaly_non_approving)
-    awk_dict = _check_awakeable_in_tx(
-        conn, item, expected_lane_seq=expected_lane_seq, decision_now_us=decision_now_us
-    )
-    return lane_dict, awk_dict
 
 
 def _verify_spool_relpath_in_tx(
@@ -1891,7 +2557,11 @@ class HumanInboxService:
         dedupe_key = req.dedupe_key
         if dedupe_key is None:
             dedupe_key, _ = compute_gate_dedupe_and_item_id(
-                req.run_id, req.lane_key, req.step_id, req.expected_lane_seq
+                req.run_id,
+                req.lane_key,
+                req.step_id,
+                req.expected_lane_seq,
+                replacement_seq=req.replacement_seq,
             )
         replay = self._check_post_gate_replay_in_tx(
             conn,
@@ -1939,10 +2609,11 @@ class HumanInboxService:
         ).fetchone()
         if existing is None:
             return None
+        expected_artifact = req.spool.artifact_digest if req.spool is not None else None
         if (
             str(lane["status"]) != "lane_paused"
             or lane["awaiting_awakeable_ref"] != existing["awakeable_ref"]
-            or not _safe_str_equal(existing["expected_artifact_digest"], req.spool.artifact_digest)
+            or not _safe_nullable_str_equal(existing["expected_artifact_digest"], expected_artifact)
         ):
             raise GatePostError("REPLAY_STATE_OR_DIGEST_DRIFT", "Open gate replay drifted")
         return PostedGateItem(
@@ -1953,39 +2624,52 @@ class HumanInboxService:
             review_pin_v2_sha256=str(existing["review_pin_v2_sha256"]),
             actions=_extract_action_ids(str(existing["actions_json"])),
             content_too_large=content_too_large,
-            total_pages=req.spool.total_pages,
+            total_pages=req.spool.total_pages if req.spool is not None else 0,
             idempotent_replay=True,
             invalidated_item_ids=(),
         )
 
-    def _insert_fresh_gate_in_tx(
-        self,
+    @staticmethod
+    def _insert_gate_awakeable_row_in_tx(
         conn: sqlite3.Connection,
         *,
+        schema_mode: str,
+        token_hash: str,
         req: GatePostRequest,
-        run: Mapping[str, Any],
-        lane: Mapping[str, Any],
-        owner_scope: str,
-        dedupe_key: str,
-        content_too_large: bool,
-        effective_actions: tuple[str, ...],
-        evidence_json: str,
         now_us: int,
-    ) -> PostedGateItem:
-        if str(lane["status"]) != "active" or lane["awaiting_awakeable_ref"] is not None:
-            raise GatePostError("LANE_NOT_ACTIVE", "Lane is not active for fresh gate posting")
-        caps = json.loads(str(run["lease_caps_json"]))
-        max_open = int(caps.get("max_open_inbox_items", 16))
-        open_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
-            (req.run_id,),
-        ).fetchone()
-        if open_row is not None and int(open_row["cnt"]) >= max_open:
-            raise GatePostError("MAX_OPEN_INBOX_ITEMS_EXCEEDED", "Open inbox item cap exceeded")
-
-        token_hash = hashlib.sha256(secrets.token_hex(32).encode("ascii")).hexdigest()
-        expires_at_us = now_us + req.gate_ttl_us
+        expires_at_us: int,
+    ) -> None:
         spool = req.spool
+        base_params = (
+            token_hash,
+            req.run_id,
+            req.lane_key,
+            req.step_id,
+            req.expected_lane_seq,
+            req.allowed_resolver_role,
+            spool.repo_id if spool is not None else None,
+            spool.base_commit_sha if spool is not None else None,
+            spool.commit_sha if spool is not None else None,
+            spool.tree_oid if spool is not None else None,
+            spool.artifact_digest if spool is not None else None,
+            req.on_timeout,
+            now_us,
+            expires_at_us,
+        )
+        if schema_mode == "wave1c":
+            conn.execute(
+                """
+                INSERT INTO workflow_awakeables (
+                    token_hash, run_id, lane_key, step_id, expected_lane_seq, allowed_resolver_role,
+                    expected_repo_id, expected_base_commit_sha, expected_commit_sha, expected_tree_oid,
+                    expected_artifact_digest, on_timeout, created_at_us, expires_at_us,
+                    escalated_at_us, paused_remaining_ttl_us, consumed_at_us, invalidated_at_us,
+                    item_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)
+                """,
+                (*base_params, req.item_id),
+            )
+            return
         conn.execute(
             """
             INSERT INTO workflow_awakeables (
@@ -1995,27 +2679,22 @@ class HumanInboxService:
                 escalated_at_us, paused_remaining_ttl_us, consumed_at_us, invalidated_at_us
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)
             """,
-            (
-                token_hash,
-                req.run_id,
-                req.lane_key,
-                req.step_id,
-                req.expected_lane_seq,
-                _OPERATOR_ONLY,
-                spool.repo_id,
-                spool.base_commit_sha,
-                spool.commit_sha,
-                spool.tree_oid,
-                spool.artifact_digest,
-                req.on_timeout,
-                now_us,
-                expires_at_us,
-            ),
+            base_params,
         )
-        declared_actions = [dict(WAVE1_HOST_GATE_ACTIONS[a]) for a in effective_actions]
-        actions_json = canonical_json_str(declared_actions)
-        content_digest = compute_content_digest(req.title, req.summary_md, evidence_json, actions_json)
-        review_pin_v2 = compute_review_pin_v2_sha256(
+
+    @staticmethod
+    def _compute_initial_gate_pin_v2(
+        *,
+        req: GatePostRequest,
+        run: Mapping[str, Any],
+        lane: Mapping[str, Any],
+        effective_actions: tuple[str, ...],
+        content_digest: str,
+    ) -> str:
+        spool = req.spool
+        if req.gate_kind != "code_review" or spool is None:
+            return ""
+        return compute_review_pin_v2_sha256(
             {
                 "actions": list(effective_actions),
                 "content_digest": content_digest,
@@ -2038,6 +2717,52 @@ class HumanInboxService:
                 "workflow_plan_digest": str(run["workflow_plan_digest"]),
             }
         )
+
+    @staticmethod
+    def _insert_gate_inbox_row_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        schema_mode: str,
+        req: GatePostRequest,
+        common_item_params: tuple[Any, ...],
+        audience_role: str,
+    ) -> None:
+        if schema_mode == "wave1c":
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, item_revision, content_digest, review_pin_v2_sha256,
+                    kind, severity, priority_rank,
+                    owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status,
+                    workflow_run_id, lane_key, step_id, target_addr, target_incarnation_id, thread_id,
+                    title, summary_md, evidence_json, actions_json, dedupe_key,
+                    expected_lane_seq, expected_repo_id, expected_base_commit_sha,
+                    expected_commit_sha, expected_tree_oid, diff_digest, expected_artifact_digest,
+                    spool_relpath, auto_resolve_guard, snooze_until_us, created_at_us, updated_at_us,
+                    gate_kind, audience_role, replacement_seq, supersedes_item_id
+                ) VALUES (
+                    ?, 1, ?, ?,
+                    'human_gate_async', ?, ?,
+                    ?, ?, ?, ?,
+                    1, ?, 'open',
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, NULL, NULL, ?, ?,
+                    ?, ?, ?, ?
+                )
+                """,
+                (
+                    *common_item_params,
+                    req.gate_kind,
+                    audience_role,
+                    req.replacement_seq,
+                    req.supersedes_item_id,
+                ),
+            )
+            return
         conn.execute(
             """
             INSERT INTO human_inbox_items (
@@ -2062,29 +2787,64 @@ class HumanInboxService:
                 ?, NULL, NULL, ?, ?
             )
             """,
+            common_item_params,
+        )
+
+    def _insert_fresh_gate_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        req: GatePostRequest,
+        run: Mapping[str, Any],
+        lane: Mapping[str, Any],
+        owner_scope: str,
+        dedupe_key: str,
+        content_too_large: bool,
+        effective_actions: tuple[str, ...],
+        evidence_json: str,
+        now_us: int,
+    ) -> PostedGateItem:
+        if str(lane["status"]) != "active" or lane["awaiting_awakeable_ref"] is not None:
+            raise GatePostError("LANE_NOT_ACTIVE", "Lane is not active for fresh gate posting")
+        schema_mode = detect_inbox_schema_mode(conn)
+        if schema_mode == "invalid":
+            raise GatePostError(ERR_INTERNAL, "Invalid inbox schema")
+        caps = json.loads(str(run["lease_caps_json"]))
+        max_open = int(caps.get("max_open_inbox_items", 16))
+        open_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
+            (req.run_id,),
+        ).fetchone()
+        if open_row is not None and int(open_row["cnt"]) >= max_open:
+            raise GatePostError("MAX_OPEN_INBOX_ITEMS_EXCEEDED", "Open inbox item cap exceeded")
+
+        token_hash = hashlib.sha256(secrets.token_hex(32).encode("ascii")).hexdigest()
+        expires_at_us = now_us + req.gate_ttl_us
+        spool = req.spool
+        audience_role = map_allowed_resolver_role(req.allowed_resolver_role)
+        if audience_role is None:
+            raise GatePostError("INVALID_RESOLVER_ROLE", "Unsupported allowed_resolver_role")
+
+        self._insert_gate_awakeable_row_in_tx(
+            conn,
+            schema_mode=schema_mode,
+            token_hash=token_hash,
+            req=req,
+            now_us=now_us,
+            expires_at_us=expires_at_us,
+        )
+        declared_actions = [dict(WAVE1_HOST_GATE_ACTIONS[a]) for a in effective_actions]
+        actions_json = canonical_json_str(declared_actions)
+        content_digest = compute_content_digest(req.title, req.summary_md, evidence_json, actions_json)
+        review_pin_v2 = self._compute_initial_gate_pin_v2(
+            req=req,
+            run=run,
+            lane=lane,
+            effective_actions=effective_actions,
+            content_digest=content_digest,
+        )
+        spool_vals = (
             (
-                req.item_id,
-                content_digest,
-                review_pin_v2,
-                req.severity,
-                req.priority_rank,
-                owner_scope,
-                _HOST_WORKFLOW_ENGINE,
-                req.run_id,
-                str(run["source_provenance"]),
-                token_hash,
-                req.run_id,
-                req.lane_key,
-                req.step_id,
-                lane["target_addr"],
-                lane["target_incarnation_id"],
-                req.evidence.get("thread_id"),
-                req.title,
-                req.summary_md,
-                evidence_json,
-                actions_json,
-                dedupe_key,
-                req.expected_lane_seq,
                 spool.repo_id,
                 spool.base_commit_sha,
                 spool.commit_sha,
@@ -2092,9 +2852,43 @@ class HumanInboxService:
                 spool.diff_digest,
                 spool.artifact_digest,
                 spool.spool_relpath,
-                now_us,
-                now_us,
-            ),
+            )
+            if spool is not None
+            else (None, None, None, None, None, None, None)
+        )
+        common_item_params = (
+            req.item_id,
+            content_digest,
+            review_pin_v2,
+            req.severity,
+            req.priority_rank,
+            owner_scope,
+            _HOST_WORKFLOW_ENGINE,
+            req.run_id,
+            str(run["source_provenance"]),
+            token_hash,
+            req.run_id,
+            req.lane_key,
+            req.step_id,
+            lane["target_addr"],
+            lane["target_incarnation_id"],
+            req.evidence.get("thread_id"),
+            req.title,
+            req.summary_md,
+            evidence_json,
+            actions_json,
+            dedupe_key,
+            req.expected_lane_seq,
+            *spool_vals,
+            now_us,
+            now_us,
+        )
+        self._insert_gate_inbox_row_in_tx(
+            conn,
+            schema_mode=schema_mode,
+            req=req,
+            common_item_params=common_item_params,
+            audience_role=audience_role,
         )
         lane_cur = conn.execute(
             """
@@ -2112,12 +2906,12 @@ class HumanInboxService:
             """,
             (
                 token_hash,
-                spool.repo_id,
-                spool.base_commit_sha,
-                spool.commit_sha,
-                spool.tree_oid,
-                spool.artifact_digest,
-                spool.spool_relpath,
+                spool.repo_id if spool is not None else None,
+                spool.base_commit_sha if spool is not None else None,
+                spool.commit_sha if spool is not None else None,
+                spool.tree_oid if spool is not None else None,
+                spool.artifact_digest if spool is not None else None,
+                spool.spool_relpath if spool is not None else None,
                 now_us,
                 req.run_id,
                 req.lane_key,
@@ -2149,7 +2943,9 @@ class HumanInboxService:
                 "actions": list(effective_actions),
                 "awakeable_ref": token_hash,
                 "content_too_large": content_too_large,
+                "gate_kind": req.gate_kind,
                 "item_id": req.item_id,
+                "replacement_seq": req.replacement_seq,
                 "review_pin_v2_sha256": review_pin_v2,
             },
             now_us=now_us,
@@ -2163,8 +2959,10 @@ class HumanInboxService:
             detail={
                 "awakeable_ref": token_hash,
                 "content_too_large": content_too_large,
+                "gate_kind": req.gate_kind,
                 "item_id": req.item_id,
                 "lane_key": req.lane_key,
+                "replacement_seq": req.replacement_seq,
                 "run_id": req.run_id,
                 "step_id": req.step_id,
             },
@@ -2178,7 +2976,7 @@ class HumanInboxService:
             review_pin_v2_sha256=review_pin_v2,
             actions=effective_actions,
             content_too_large=content_too_large,
-            total_pages=spool.total_pages,
+            total_pages=spool.total_pages if spool is not None else 0,
             idempotent_replay=False,
             invalidated_item_ids=(req.item_id,),
         )
@@ -2234,8 +3032,10 @@ class HumanInboxService:
             require_strict_int(expected_inbox_seq, label="expected_inbox_seq", min_value=0)
         parsed_cursor = _validate_list_cursor(cursor)
         db_status = wire_status_to_db(status_filter) if status_filter is not None else None
-        sql, params = _build_list_items_query(owner_scope, db_status, parsed_cursor, limit)
         with self._store.read_conn() as conn:
+            schema_mode = detect_inbox_schema_mode(conn)
+            if schema_mode == "invalid":
+                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
             seq_row = conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()
             snapshot_seq = int(seq_row["last_seq"]) if seq_row is not None else 0
             if expected_inbox_seq is not None and snapshot_seq != expected_inbox_seq:
@@ -2243,10 +3043,26 @@ class HumanInboxService:
                     ERR_CURSOR_SNAPSHOT_CHANGED,
                     "Inbox sequence changed since cursor snapshot",
                 )
+            sql, params = _build_list_items_query(
+                owner_scope, db_status, parsed_cursor, limit, schema_mode=schema_mode
+            )
             rows = conn.execute(sql, params).fetchall()
-        has_more = len(rows) > limit
-        page_rows = rows[:limit]
-        projected = tuple(_project_inbox_row(r) for r in page_rows)
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            projected_list: list[dict[str, Any]] = []
+            unprojectable_count = 0
+            for raw_row in page_rows:
+                if (
+                    schema_mode == "wave1c"
+                    and raw_row.get("audience_role") is not None
+                    and not principal_holds_audience(actor, raw_row.get("audience_role"))
+                ):
+                    continue
+                proj = project_inbox_row_in_conn(conn, raw_row, schema_mode=schema_mode)
+                if proj is None:
+                    unprojectable_count += 1
+                    continue
+                projected_list.append(proj)
         next_cursor: tuple[int, int, str] | None = None
         if has_more and page_rows:
             last_row = page_rows[-1]
@@ -2258,9 +3074,10 @@ class HumanInboxService:
             next_cursor = (int(last_row["priority_rank"]), last_seq, str(last_row[_COL_ITEM_ID]))
         return InboxListResult(
             snapshot_seq=snapshot_seq,
-            items=projected,
+            items=tuple(projected_list),
             has_more=has_more,
             next_cursor=next_cursor,
+            inbox_unprojectable=unprojectable_count,
         )
 
     def get_item(
@@ -2276,10 +3093,22 @@ class HumanInboxService:
         if type(owner_scope) is not str or not owner_scope.strip():
             raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_OWNER_SCOPE_REQUIRED)
         with self._store.read_conn() as conn:
-            row = conn.execute(_SQL_SELECT_ITEM_WITH_RUN, (item_id,)).fetchone()
-        if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
+            schema_mode = detect_inbox_schema_mode(conn)
+            if schema_mode == "invalid":
+                raise InboxResolveError(ERR_INTERNAL, "Invalid inbox schema")
+            row = read_item_step_one(conn, item_id, schema_mode=schema_mode)
+            if row is None or not _safe_str_equal(row["owner_scope"], owner_scope):
+                raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
+            if (
+                schema_mode == "wave1c"
+                and row.get("audience_role") is not None
+                and not principal_holds_audience(actor, row.get("audience_role"))
+            ):
+                raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
+            projected = project_inbox_row_in_conn(conn, row, schema_mode=schema_mode)
+        if projected is None:
             raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
-        return _project_inbox_row(row)
+        return projected
 
     def read_artifact_page(
         self,
@@ -2442,29 +3271,50 @@ class HumanInboxService:
                 total_pages=total_pages,
             )
 
-    def _precheck_spool_outside_tx(self, cmd: InboxResolveCommand) -> _SpoolPrecheck | None:
+    def _section1_precheck_under_mutex(
+        self,
+        *,
+        actor: Principal,
+        session: InboxSession,
+        cmd: InboxResolveCommand,
+    ) -> tuple[bool, str | None, int]:
+        """Section 1 under mutex: schema/authority/session/shape/closed/pin_state/action/rev/rows 1-5."""
+        self._engine.assert_store_not_degraded()
+        decision_now_us = self._clock.wall_us()
         with self._store.read_conn() as conn:
-            row = conn.execute(_SQL_SELECT_ITEM_WITH_RUN, (cmd.item_id,)).fetchone()
-        if row is None or not _safe_str_equal(row["owner_scope"], cmd.owner_scope):
-            return None
-        if row["workflow_run_id"] is None or row["spool_relpath"] is None:
-            return None
-        evidence_obj = _safe_parse_json_object(row["evidence_json"])
-        recomputed_content = compute_content_digest(
-            str(row["title"]),
-            str(row["summary_md"]),
-            str(row["evidence_json"]),
-            str(row["actions_json"]),
-        )
-        is_anomaly, _, _ = _detect_row_pin_anomaly(row, recomputed_content, evidence_obj)
-        if is_anomaly and cmd.action_id in NON_APPROVING_GATE_ACTIONS:
-            return None
+            schema_mode = detect_inbox_schema_mode(conn)
+            if schema_mode == "invalid":
+                raise _ResolveReject(ERR_INTERNAL, "invalid_inbox_schema")
+            if not principal_holds_audience(actor, "operator_only"):
+                raise _ResolveReject(ERR_UNAUTHORIZED, "operator_role_or_channel_required")
+            if not self._check_session_active(actor, session):
+                raise _ResolveReject(ERR_SESSION_FENCED, "pre_txn_fence")
+            target = _classify_and_authorize_in_tx(conn, actor=actor, cmd=cmd)
+            if target.gate_kind != "code_review" or target.is_anomaly:
+                return False, None, decision_now_us
+            if cmd.pins.displayed_item_revision != int(target.item["item_revision"]):
+                raise _ResolveReject(ERR_STALE_ITEM_REVISION, "section1_revision_mismatch")
+            aw = _check_awakeable_rows_1_to_3_in_tx(
+                conn,
+                actor=actor,
+                item=target.item,
+                schema_mode=target.schema_mode,
+                is_anomaly=False,
+                decision_now_us=decision_now_us,
+            )
+            _check_rows_4_to_5_in_tx(conn, aw)
+            run_id = target.item.get("workflow_run_id")
+            return True, (str(run_id) if type(run_id) is str else None), decision_now_us
+
+    def _hash_spool_outside_mutex(self, run_id: str | None, item_id: str) -> _SpoolPrecheck | None:
+        if not run_id:
+            return _SpoolPrecheck(gates_fd=-1, item_fd=-1, stamp=None, error_code="SPOOL_MISSING")
         gates_fd = item_fd = -1
         try:
             gates_fd, item_fd = open_gate_spool_fds(
                 self._state_root,
-                str(row["workflow_run_id"]),
-                cmd.item_id,
+                run_id,
+                item_id,
                 expected_uid=self._expected_uid,
             )
             stamp = compute_spool_artifact_digest(item_fd, expected_uid=self._expected_uid)
@@ -2489,13 +3339,14 @@ class HumanInboxService:
         detail_code: str,
         now_us: int,
     ) -> None:
-        if self._engine.is_store_degraded():
+        if reason_code == ERR_INTERNAL or self._engine.is_store_degraded():
             return
         audit_session_id = (
             session.session_audit_id or session.session_id
             if isinstance(session, InboxSession)
             else _INVALID_SESSION_AUDIT_ID
         )
+        actor_id = actor.identifier if isinstance(actor, Principal) else "<invalid_actor>"
         if not self._reject_limiter.allow((audit_session_id, cmd.item_id, reason_code), now_us):
             return
         with self._store.write_tx() as conn:
@@ -2503,7 +3354,7 @@ class HumanInboxService:
                 return
             append_audit_log_in_tx(
                 conn,
-                actor=actor.identifier,
+                actor=actor_id,
                 action="inbox_resolve_rejected",
                 target=f"{_TARGET_INBOX_ITEM_PREFIX}{cmd.item_id}",
                 outcome=reason_code,
@@ -2512,7 +3363,7 @@ class HumanInboxService:
                     "detail_code": detail_code,
                     "displayed_item_revision": cmd.pins.displayed_item_revision,
                     "item_id": cmd.item_id,
-                    "operator_principal": actor.identifier,
+                    "operator_principal": actor_id,
                     "operator_session_audit_id": audit_session_id,
                     "reason_code": reason_code,
                     "resolution_note_digest": note_digest,
@@ -2525,35 +3376,31 @@ class HumanInboxService:
         actor: Principal,
         session: InboxSession,
         cmd: InboxResolveCommand,
+        *,
+        on_commit_in_tx: Callable[[sqlite3.Connection, InboxResolveResult], None] | None = None,
     ) -> InboxResolveResult:
         """Atomically verify pins, spool, coverage, and commit display-bound gate resolution."""
-        _require_operator_actor(actor)
+        if not isinstance(actor, Principal):
+            raise InboxResolveError(ERR_UNAUTHORIZED, "Principal required")
+        validate_opaque_id(actor.identifier, label="actor.identifier")
         _validate_resolve_command(cmd)
         note_clean = validate_resolution_note(cmd.note)
         note_digest = hashlib.sha256(note_clean.encode(_UTF8)).hexdigest() if note_clean else None
         self._engine.assert_store_not_degraded()
 
-        if not self._check_session_active(actor, session):
-            self._record_rejected_audit(
-                actor=actor,
-                session=session,
-                cmd=cmd,
-                note_digest=note_digest,
-                reason_code=ERR_SESSION_FENCED,
-                detail_code="pre_txn_fence",
-                now_us=self._clock.wall_us(),
-            )
-            raise InboxResolveError(ERR_SESSION_FENCED, "pre_txn_fence")
-
-        precheck = self._precheck_spool_outside_tx(cmd)
         decision_now_us: int | None = None
         rejection: _ResolveReject | None = None
         result: InboxResolveResult | None = None
-        try:
-            with self._decision_mutex:
-                try:
-                    if not self._check_session_active(actor, session):
-                        raise _ResolveReject(ERR_SESSION_FENCED, "post_precheck_fence")
+        precheck: _SpoolPrecheck | None = None
+        needs_spool = False
+        spool_run_id: str | None = None
+
+        with self._decision_mutex:
+            try:
+                needs_spool, spool_run_id, decision_now_us = self._section1_precheck_under_mutex(
+                    actor=actor, session=session, cmd=cmd
+                )
+                if not needs_spool:
                     with self._store.write_tx() as conn:
                         decision_now_us = self._clock.wall_us()
                         result = self._resolve_item_in_tx(
@@ -2563,14 +3410,39 @@ class HumanInboxService:
                             cmd=cmd,
                             note_clean=note_clean,
                             note_digest=note_digest,
-                            precheck=precheck,
+                            precheck=None,
                             decision_now_us=decision_now_us,
+                            on_commit_in_tx=on_commit_in_tx,
                         )
                     self.ledger.evict_item(cmd.item_id)
-                except _ResolveReject as rej:
-                    rejection = rej
-        finally:
-            _close_spool_precheck(precheck)
+            except _ResolveReject as rej:
+                rejection = rej
+
+        if rejection is None and needs_spool:
+            precheck = self._hash_spool_outside_mutex(spool_run_id, cmd.item_id)
+            try:
+                with self._decision_mutex:
+                    try:
+                        if not self._check_session_active(actor, session):
+                            raise _ResolveReject(ERR_SESSION_FENCED, "post_precheck_fence")
+                        with self._store.write_tx() as conn:
+                            decision_now_us = self._clock.wall_us()
+                            result = self._resolve_item_in_tx(
+                                conn,
+                                actor=actor,
+                                session=session,
+                                cmd=cmd,
+                                note_clean=note_clean,
+                                note_digest=note_digest,
+                                precheck=precheck,
+                                decision_now_us=decision_now_us,
+                                on_commit_in_tx=on_commit_in_tx,
+                            )
+                        self.ledger.evict_item(cmd.item_id)
+                    except _ResolveReject as rej:
+                        rejection = rej
+            finally:
+                _close_spool_precheck(precheck)
 
         if rejection is not None:
             self._record_rejected_audit(
@@ -2598,79 +3470,105 @@ class HumanInboxService:
         note_digest: str | None,
         precheck: _SpoolPrecheck | None,
         decision_now_us: int,
+        on_commit_in_tx: Callable[[sqlite3.Connection, InboxResolveResult], None] | None = None,
     ) -> InboxResolveResult:
         self._engine.assert_store_not_degraded()
         if not self._check_session_active(actor, session):
             raise _ResolveReject(ERR_SESSION_FENCED, "in_txn_fence")
-        item = conn.execute(_SQL_SELECT_ITEM, (cmd.item_id,)).fetchone()
-        if item is None or not _safe_str_equal(item["owner_scope"], cmd.owner_scope):
-            raise _ResolveReject(ERR_UNAUTHORIZED, "item_missing_or_unauthorized")
-        if (
-            int(item["lane_paused"]) != 1
-            or str(item["source_kind"]) != _HOST_WORKFLOW_ENGINE
-            or item["awakeable_ref"] is None
-        ):
-            raise _ResolveReject(ERR_STEP_SUPERSEDED, "not_host_workflow_gate")
-        if str(item["status"]) == "resolved":
-            raise _ResolveReject(ERR_STALE_ITEM_REVISION, "item_already_resolved")
-        if str(item["status"]) == "expired":
-            raise _ResolveReject(ERR_AWAKEABLE_EXPIRED, "item_expired")
+        target = _classify_and_authorize_in_tx(conn, actor=actor, cmd=cmd)
+        verified_digest = _check_click_binding_in_tx(conn, target, cmd)
 
-        run = _check_run_eligible_in_tx(conn, str(item["workflow_run_id"]), decision_now_us)
-        recomputed_content, evidence_obj, canonical_action = _check_item_status_and_content(
-            item, cmd
-        )
-        is_anomaly, _, recomputed_pin_v2 = _detect_row_pin_anomaly(
-            item,
-            recomputed_content,
-            evidence_obj,
-            spec_digest=run["spec_digest"],
-            workflow_plan_digest=run["workflow_plan_digest"],
-        )
-        anomaly_non_approving = is_anomaly and canonical_action in NON_APPROVING_GATE_ACTIONS
-        target_lane_seq = _resolve_target_lane_seq(
-            item, cmd, anomaly_non_approving=anomaly_non_approving
-        )
-        lane, awk = _check_lane_and_awakeable_in_tx(
+        # Ruling 6.7 rows 1-3 (awakeable origin, audience, state, expiry)
+        awk = _check_awakeable_rows_1_to_3_in_tx(
             conn,
-            item,
-            expected_lane_seq=target_lane_seq,
+            actor=actor,
+            item=target.item,
+            schema_mode=target.schema_mode,
+            is_anomaly=target.is_anomaly,
             decision_now_us=decision_now_us,
-            anomaly_non_approving=anomaly_non_approving,
         )
-        snapshot_pin, observed_pins = self._verify_resolve_pins_and_coverage(
-            _PinVerifySpec(
-                item=item,
-                lane=lane,
-                awk=awk,
-                session=session,
-                cmd=cmd,
-                canonical_action=canonical_action,
-                anomaly_non_approving=anomaly_non_approving,
-                is_anomaly=is_anomaly,
-                recomputed_pin_v2=recomputed_pin_v2,
-                evidence_obj=evidence_obj,
-                precheck=precheck,
+        # Ruling 6.7 rows 4-8 (run exists, not paused, running, full lease, lane/step match)
+        try:
+            run, lane, step = self._engine.verify_gate_run_lease_and_lane_in_tx(
+                conn,
+                aw=awk,
+                awakeable_token_hash=str(awk["token_hash"]),
+                now_us=decision_now_us,
             )
-        )
-        return self._commit_resolved_gate_in_tx(
+        except WorkflowError as exc:
+            raise _ResolveReject(exc.code, exc.detail or exc.code) from exc
+
+        snapshot_pin: GateSnapshotPin | None = None
+        observed_pins: dict[str, Any] | None = None
+        if target.is_anomaly:
+            observed_pins = _build_observed_pins(target.item)
+        elif target.gate_kind == "code_review":
+            _check_lane_pins_in_tx(lane, target.item, anomaly_non_approving=False)
+            cls = target.classification
+            if cls is None or cls.recomputed_pin_v2 is None or cls.evidence_obj is None:
+                raise _ResolveReject(ERR_TARGET_CHANGED, "pin_classification_missing")
+            snapshot_pin, observed_pins = self._verify_resolve_pins_and_coverage(
+                _PinVerifySpec(
+                    item=target.item,
+                    lane=lane,
+                    awk=awk,
+                    session=session,
+                    cmd=cmd,
+                    canonical_action=target.canonical_action,
+                    anomaly_non_approving=False,
+                    is_anomaly=False,
+                    recomputed_pin_v2=cls.recomputed_pin_v2,
+                    evidence_obj=cls.evidence_obj,
+                    precheck=precheck,
+                )
+            )
+
+        # Ruling 6.7 rows 9-10 + Ruling 6.8 (snapshot integrity, plan-derived gate_kind,
+        # verified GateSnapshotPin for approving action on require_commit_pin, action/edge)
+        try:
+            self._engine.verify_gate_plan_and_state_in_tx(
+                conn,
+                run=run,
+                step=step,
+                action_id=target.canonical_action,
+                expected_gate_kind=target.gate_kind,
+                verified_snapshot_pin=(snapshot_pin is not None),
+            )
+        except WorkflowError as exc:
+            raise _ResolveReject(exc.code, exc.detail or exc.code) from exc
+
+        snap_row = conn.execute(
+            "SELECT spec_digest FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
+            (str(run["workflow_plan_digest"]),),
+        ).fetchone()
+        if snap_row is None:
+            raise _ResolveReject(ERR_SNAPSHOT_INTEGRITY_FAILED, "snapshot_missing")
+        run_with_spec = {**run, "spec_digest": str(snap_row["spec_digest"])}
+
+        res = self._commit_resolved_gate_in_tx(
             conn,
             _ResolveCommitSpec(
                 actor=actor,
                 session=session,
-                item=item,
-                run=run,
+                item=target.item,
+                run=run_with_spec,
                 cmd=cmd,
-                canonical_action=canonical_action,
-                target_lane_seq=target_lane_seq,
+                canonical_action=target.canonical_action,
+                target_lane_seq=int(awk[_COL_EXPECTED_LANE_SEQ]),
                 note_clean=note_clean,
                 note_digest=note_digest,
                 snapshot_pin=snapshot_pin,
                 observed_pins=observed_pins,
-                anomaly_non_approving=anomaly_non_approving,
+                anomaly_non_approving=target.is_anomaly,
                 decision_now_us=decision_now_us,
             ),
+            awk=awk,
+            gate_kind=target.gate_kind,
+            verified_content_digest=verified_digest,
         )
+        if on_commit_in_tx is not None:
+            on_commit_in_tx(conn, res)
+        return res
 
     def _verify_resolve_pins_and_coverage(
         self,
@@ -2694,7 +3592,11 @@ class HumanInboxService:
             diff_size = stamp.file_stats[_BASE_DIFF_NAME][2]
             if diff_size <= 0:
                 raise _ResolveReject(ERR_TARGET_CHANGED, "empty_diff_no_changes")
-            if diff_size > MAX_DASHBOARD_ARTIFACT_BYTES or stamp.total_pages > MAX_APPROVABLE_PAGES:
+            if (
+                bool(spec.evidence_obj.get("content_too_large", False))
+                or diff_size > MAX_DASHBOARD_ARTIFACT_BYTES
+                or stamp.total_pages > MAX_APPROVABLE_PAGES
+            ):
                 raise _ResolveReject(
                     ERR_CONTENT_TOO_LARGE_NO_APPROVE, "spool_exceeds_approvable_bound"
                 )
@@ -2713,9 +3615,19 @@ class HumanInboxService:
         self,
         conn: sqlite3.Connection,
         spec: _ResolveCommitSpec,
+        *,
+        awk: Mapping[str, Any],
+        gate_kind: str,
+        verified_content_digest: str,
     ) -> InboxResolveResult:
         item = spec.item
         cmd = spec.cmd
+        aw_token_hash = str(awk["token_hash"])
+        aw_run_id = str(awk["run_id"])
+        aw_lane_key = str(awk["lane_key"])
+        aw_step_id = str(awk["step_id"])
+        aw_lane_seq = int(awk[_COL_EXPECTED_LANE_SEQ])
+
         awk_cur = conn.execute(
             """
             UPDATE workflow_awakeables
@@ -2726,16 +3638,26 @@ class HumanInboxService:
                AND invalidated_at_us IS NULL
                AND expires_at_us > ?
             """,
-            (spec.decision_now_us, str(item["awakeable_ref"]), _OPERATOR_ONLY, spec.decision_now_us),
+            (spec.decision_now_us, aw_token_hash, str(awk["allowed_resolver_role"]), spec.decision_now_us),
         )
         if awk_cur.rowcount != 1:
             raise _ResolveReject(ERR_STEP_SUPERSEDED, "awakeable_race")
+
+        old_rev = int(item["item_revision"])
+        new_rev = old_rev + 1
+        full_item_row = conn.execute(_SQL_SELECT_ITEM, (cmd.item_id,)).fetchone()
+        new_pin = (
+            compute_repinned_v2_if_valid_in_tx(conn, dict(full_item_row), new_item_revision=new_rev)
+            if full_item_row is not None
+            else str(item["review_pin_v2_sha256"])
+        )
         item_cur = conn.execute(
             """
             UPDATE human_inbox_items
                SET status = 'resolved',
                    snooze_until_us = NULL,
-                   item_revision = item_revision + 1,
+                   item_revision = ?,
+                   review_pin_v2_sha256 = ?,
                    resolution_decision = ?,
                    resolution_note = ?,
                    resolved_by = ?,
@@ -2743,12 +3665,14 @@ class HumanInboxService:
              WHERE item_id = ? AND item_revision = ? AND status = 'open'
             """,
             (
+                new_rev,
+                new_pin,
                 spec.canonical_action,
                 spec.note_clean,
                 spec.actor.identifier,
                 spec.decision_now_us,
                 cmd.item_id,
-                int(item["item_revision"]),
+                old_rev,
             ),
         )
         if item_cur.rowcount != 1:
@@ -2768,25 +3692,27 @@ class HumanInboxService:
                 "verified_tree_oid": spec.snapshot_pin.tree_oid,
             }
         verified_pin_v2: str | None = (
-            None if spec.anomaly_non_approving else str(item["review_pin_v2_sha256"])
+            None
+            if spec.anomaly_non_approving or gate_kind != "code_review"
+            else str(item["review_pin_v2_sha256"])
         )
         receipt_payload: dict[str, Any] = {
             "action_id": spec.canonical_action,
-            "awakeable_token_hash": str(item["awakeable_ref"]),
+            "awakeable_token_hash": aw_token_hash,
             "decided_at_us": spec.decision_now_us,
-            "expected_lane_seq": spec.target_lane_seq,
+            "expected_lane_seq": aw_lane_seq,
             "item_id": cmd.item_id,
-            "lane_key": str(item["lane_key"]),
+            "lane_key": aw_lane_key,
             "operator_principal": spec.actor.identifier,
             "operator_session_audit_id": audit_session_id,
             "pin_anomaly_recovery": spec.anomaly_non_approving,
             "resolution_note_digest": spec.note_digest,
             "spec_digest": str(spec.run["spec_digest"]),
-            "step_id": str(item["step_id"]),
-            "verified_content_digest": str(item["content_digest"]),
-            "verified_item_revision": int(item["item_revision"]),
+            "step_id": aw_step_id,
+            "verified_content_digest": verified_content_digest,
+            "verified_item_revision": old_rev,
             "verified_review_pin_v2_sha256": verified_pin_v2,
-            "workflow_run_id": str(item["workflow_run_id"]),
+            "workflow_run_id": aw_run_id,
         }
         if verified_pins_dict is not None:
             receipt_payload.update(verified_pins_dict)
@@ -2805,10 +3731,10 @@ class HumanInboxService:
         )
         append_workflow_event_in_tx(
             conn,
-            run_id=str(item["workflow_run_id"]),
+            run_id=aw_run_id,
             event_type="human_inbox_resolved",
-            lane_key=str(item["lane_key"]),
-            step_id=str(item["step_id"]),
+            lane_key=aw_lane_key,
+            step_id=aw_step_id,
             payload={
                 "action_id": spec.canonical_action,
                 "item_id": cmd.item_id,
@@ -2819,26 +3745,28 @@ class HumanInboxService:
         )
         transition = self._engine.consume_gate_in_tx(
             conn,
-            run_id=str(item["workflow_run_id"]),
-            lane_key=str(item["lane_key"]),
-            step_id=str(item["step_id"]),
-            awakeable_token_hash=str(item["awakeable_ref"]),
+            run_id=aw_run_id,
+            lane_key=aw_lane_key,
+            step_id=aw_step_id,
+            awakeable_token_hash=aw_token_hash,
             action_id=spec.canonical_action,
             now_us=spec.decision_now_us,
             receipt_digest=receipt_digest,
+            expected_gate_kind=gate_kind,
+            verified_snapshot_pin=(spec.snapshot_pin is not None),
         )
         receipt = HumanDecisionReceipt(
             receipt_digest=receipt_digest,
             audit_entry_hash=audit_entry_hash,
             item_id=cmd.item_id,
-            verified_item_revision=int(item["item_revision"]),
-            verified_content_digest=str(item["content_digest"]),
+            verified_item_revision=old_rev,
+            verified_content_digest=verified_content_digest,
             verified_review_pin_v2_sha256=verified_pin_v2,
-            workflow_run_id=str(item["workflow_run_id"]),
-            lane_key=str(item["lane_key"]),
-            step_id=str(item["step_id"]),
-            expected_lane_seq=spec.target_lane_seq,
-            awakeable_token_hash=str(item["awakeable_ref"]),
+            workflow_run_id=aw_run_id,
+            lane_key=aw_lane_key,
+            step_id=aw_step_id,
+            expected_lane_seq=aw_lane_seq,
+            awakeable_token_hash=aw_token_hash,
             action_id=spec.canonical_action,
             operator_principal=spec.actor.identifier,
             operator_session_audit_id=audit_session_id,
@@ -2850,7 +3778,7 @@ class HumanInboxService:
         )
         return InboxResolveResult(
             item_id=cmd.item_id,
-            new_item_revision=int(item["item_revision"]) + 1,
+            new_item_revision=new_rev,
             action_id=spec.canonical_action,
             receipt=receipt,
             snapshot_pin=spec.snapshot_pin,

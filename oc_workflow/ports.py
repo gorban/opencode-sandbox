@@ -192,6 +192,7 @@ class WorkflowRunLeaseRequest:
     is_resume_batch: bool = False
     resume_from_run_id: str | None = None
     limits_digest: str | None = None
+    run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +276,8 @@ class WorkflowResumeBatchEntry:
     remaining_limits_json: str
     reserved_grant_generation: int
     fresh_lease_expires_at_us: int
+    instance_name: str = ""
+    reachable_effects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,6 +461,7 @@ class InMemoryWorkflowLeasePort:
         self._daemon_incarnation = validate_daemon_incarnation(daemon_incarnation)
         self._snapshot_seq = 0
         self._proposals: dict[str, tuple[Principal, WorkflowRunLeaseRequest]] = {}
+        self._pending_instance_proposals: dict[str, str] = {}
         self._grants: dict[str, WorkflowRunLeaseGrant] = {}
         self._revocations: list[WorkflowLeaseRevocation] = []
         self._human_input_leases: set[tuple[str, str]] = set()
@@ -518,6 +522,17 @@ class InMemoryWorkflowLeasePort:
         self._grants[spec.run_id] = grant
         return grant
 
+    def settle_proposal(self, request_id: str) -> None:
+        """Mark a pending run-lease proposal decided/expired so its instance_name is released."""
+        existing = self._proposals.pop(request_id, None)
+        if existing is not None:
+            _, req = existing
+            if self._pending_instance_proposals.get(req.instance_name) == request_id:
+                del self._pending_instance_proposals[req.instance_name]
+
+    def has_pending_proposal_for_instance(self, instance_name: str) -> bool:
+        return instance_name in self._pending_instance_proposals
+
     def propose_run_lease(
         self,
         actor: Principal,
@@ -529,9 +544,31 @@ class InMemoryWorkflowLeasePort:
         validate_hex_sha256(expected_workflow_plan_digest, label="expected_workflow_plan_digest")
         if not _digest_matches(req.workflow_plan_digest, expected_workflow_plan_digest):
             raise WorkflowLeaseError("PLAN_DIGEST_MISMATCH", "proposal digest mismatch")
+        existing_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if existing_req_id is not None:
+            existing_pair = self._proposals.get(existing_req_id)
+            if existing_pair is not None:
+                prev_actor, prev_req = existing_pair
+                same_start = (
+                    prev_actor.identifier == actor.identifier
+                    and prev_req.workflow_id == req.workflow_id
+                    and _digest_matches(prev_req.workflow_plan_digest, req.workflow_plan_digest)
+                    and _digest_matches(prev_req.run_parameters_digest, req.run_parameters_digest)
+                )
+                if same_start:
+                    return WorkflowLeaseProposalReceipt(
+                        request_id=existing_req_id,
+                        workflow_plan_digest=prev_req.workflow_plan_digest,
+                        snapshot_seq=self._snapshot_seq,
+                    )
+                raise WorkflowLeaseError(
+                    "START_ALREADY_PENDING",
+                    f"A start proposal is already pending for instance_name={req.instance_name!r}",
+                )
         self._snapshot_seq += 1
         request_id = f"wfprop_{secrets.token_hex(16)}"
         self._proposals[request_id] = (actor, req)
+        self._pending_instance_proposals[req.instance_name] = request_id
         return WorkflowLeaseProposalReceipt(
             request_id=request_id,
             workflow_plan_digest=req.workflow_plan_digest,

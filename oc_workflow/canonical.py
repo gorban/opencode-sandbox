@@ -1,10 +1,12 @@
 """Canonical JSON serialization, domain-separated hashing, and strict input validation."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
+import hmac
 import json
 import math
 import re
+import sqlite3
 from typing import Any
 
 from oc_workflow.errors import WorkflowSchemaError
@@ -16,17 +18,50 @@ RESUME_CARD_DIGEST_DOMAIN = "oc-wf-resume-batch-v1:"
 WORKFLOW_EVENT_HASH_DOMAIN = "oc-wf-event-v1:"
 INBOX_ARTIFACT_DIGEST_DOMAIN = "oc-inbox-artifact-v1:"
 RECEIPT_DIGEST_DOMAIN = "oc-n3-human-decision-receipt-v1:"
+REVIEW_PIN_V2_DOMAIN = "oc-n3-inbox-review-pin-v2:"
+ANOMALY_LEAF_DIGEST_DOMAIN = "oc-n3-inbox-anomaly-leaf-v1:"
 AUDIT_GENESIS_HASH = "0" * 64
+
+REVIEW_PIN_V2_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "run_id",
+        "lane_key",
+        "step_id",
+        "spec_digest",
+        "workflow_plan_digest",
+        "item_id",
+        "item_revision",
+        "content_digest",
+        "expected_lane_seq",
+        "expected_repo_id",
+        "expected_base_commit_sha",
+        "expected_commit_sha",
+        "expected_tree_oid",
+        "diff_digest",
+        "expected_artifact_digest",
+        "total_pages",
+        "target_addr",
+        "target_incarnation_id",
+        "actions",
+    }
+)
 
 FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 INSTANCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 BUILTIN_ID_RE = re.compile(r"^builtin/[a-z0-9][a-z0-9-]{0,63}$")
 USER_ID_RE = re.compile(r"^user/[a-z0-9][a-z0-9-]{0,63}$")
+
+ALLOWED_RESOLVER_ROLE_TO_AUDIENCE: Mapping[str, str] = {
+    "OPERATOR_ONLY": "operator_only",
+    "HOST_INTERNAL": "host_internal",
+}
+VALID_GATE_KINDS: frozenset[str] = frozenset({"code_review", "decision"})
+VALID_AUDIENCE_ROLES: frozenset[str] = frozenset({"operator_only", "host_internal"})
 
 MAX_TASK_TITLE_BYTES = 200
 MAX_TASK_BRIEF_BYTES = 8192
@@ -236,3 +271,186 @@ def canonical_run_parameters(raw: Mapping[str, Any]) -> dict[str, str]:
 def compute_run_parameters_digest(raw: Mapping[str, Any]) -> str:
     """Compute unified domain-separated SHA-256 over canonical Wave 1 run_parameters."""
     return domain_sha256(RUN_PARAMS_DIGEST_DOMAIN, canonical_run_parameters(raw))
+
+
+def map_allowed_resolver_role(raw: object) -> str | None:
+    """Map stored uppercase workflow_awakeables.allowed_resolver_role 1:1 to contract audience_role.
+
+    Single host helper (ruling 6.1): unknown, missing, or NULL returns None (fail-closed UNAUTHORIZED).
+    """
+    if type(raw) is not str:
+        return None
+    return ALLOWED_RESOLVER_ROLE_TO_AUDIENCE.get(raw)
+
+
+def _const_str_equal(left: object, right: object) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
+    return hmac.compare_digest(
+        left.encode("utf-8", "surrogatepass"),
+        right.encode("utf-8", "surrogatepass"),
+    )
+
+
+def compute_content_digest(
+    title: str,
+    summary_md: str,
+    evidence: Mapping[str, Any] | str,
+    actions: Sequence[Mapping[str, Any]] | str,
+) -> str:
+    """Compute canonical SHA-256 content_digest over stored gate fields (ruling 6.3)."""
+    evidence_json = evidence if type(evidence) is str else canonical_json_str(dict(evidence))
+    actions_json = actions if type(actions) is str else canonical_json_str(list(actions))
+    payload = {
+        "actions_json": actions_json,
+        "evidence_json": evidence_json,
+        "summary_md": summary_md,
+        "title": title,
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def compute_review_pin_v2_sha256(pin_payload: Mapping[str, Any]) -> str:
+    """Compute domain-separated review_pin_v2_sha256 binding target & snapshot pins."""
+    if not isinstance(pin_payload, Mapping):
+        raise WorkflowSchemaError("INVALID_REVIEW_PIN", "pin_payload must be a mapping")
+    if "expected_workflow_seq" in pin_payload:
+        raise WorkflowSchemaError(
+            "UNSUPPORTED_PIN_ALIAS",
+            "expected_workflow_seq alias is forbidden; use expected_lane_seq",
+        )
+    keys = set(pin_payload.keys())
+    missing = sorted(REVIEW_PIN_V2_REQUIRED_KEYS - keys)
+    extra = sorted(keys - REVIEW_PIN_V2_REQUIRED_KEYS)
+    if missing or extra:
+        raise WorkflowSchemaError(
+            "INVALID_REVIEW_PIN",
+            f"pin_payload keys mismatch (missing={missing}, extra={extra})",
+        )
+    raw_actions = pin_payload["actions"]
+    actions_list = list(raw_actions) if isinstance(raw_actions, (list, tuple)) else raw_actions
+    normalized = {key: pin_payload[key] for key in REVIEW_PIN_V2_REQUIRED_KEYS}
+    normalized["actions"] = actions_list
+    return domain_sha256(REVIEW_PIN_V2_DOMAIN, normalized)
+
+
+def _extract_action_ids_strict(actions_json: object) -> list[str] | None:
+    if type(actions_json) is not str:
+        return None
+    try:
+        parsed = json.loads(actions_json)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    out: list[str] = []
+    for entry in parsed:
+        if not isinstance(entry, Mapping) or type(entry.get("action_id")) is not str:
+            return None
+        out.append(str(entry["action_id"]))
+    return out
+
+
+def _parse_json_dict_strict(raw: object) -> dict[str, Any] | None:
+    if type(raw) is not str:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _build_pin_payload_for_row(
+    row: Mapping[str, Any],
+    *,
+    item_revision: int,
+    content_digest: str,
+    actions: list[str],
+    total_pages: Any,
+    spec_digest: Any,
+    workflow_plan_digest: Any,
+) -> dict[str, Any]:
+    return {
+        "actions": actions,
+        "content_digest": content_digest,
+        "diff_digest": row["diff_digest"],
+        "expected_artifact_digest": row["expected_artifact_digest"],
+        "expected_base_commit_sha": row["expected_base_commit_sha"],
+        "expected_commit_sha": row["expected_commit_sha"],
+        "expected_lane_seq": row["expected_lane_seq"],
+        "expected_repo_id": row["expected_repo_id"],
+        "expected_tree_oid": row["expected_tree_oid"],
+        "item_id": row["item_id"],
+        "item_revision": item_revision,
+        "lane_key": row["lane_key"],
+        "run_id": row["workflow_run_id"],
+        "spec_digest": spec_digest,
+        "step_id": row["step_id"],
+        "target_addr": row["target_addr"],
+        "target_incarnation_id": row["target_incarnation_id"],
+        "total_pages": total_pages,
+        "workflow_plan_digest": workflow_plan_digest,
+    }
+
+
+def compute_repinned_v2_if_valid_in_tx(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    *,
+    new_item_revision: int,
+) -> str:
+    """Recompute review_pin_v2_sha256 for new_item_revision ONLY if old pin fully verifies.
+
+    Leaves decision gates, non-gate advisories, and already-tampered code_review rows unchanged
+    so a pre-existing pin or content tamper is never laundered across a revision increment.
+    """
+    existing_pin = str(row["review_pin_v2_sha256"])
+    if row.get("gate_kind") != "code_review":
+        return existing_pin
+    evidence_obj = _parse_json_dict_strict(row.get("evidence_json"))
+    action_ids = _extract_action_ids_strict(row.get("actions_json"))
+    if evidence_obj is None or action_ids is None or bool(evidence_obj.get("pin_anomaly", False)):
+        return existing_pin
+    repo_id = row.get("expected_repo_id")
+    if type(repo_id) is not str or REPO_ID_RE.fullmatch(repo_id) is None:
+        return existing_pin
+    recomputed_content = compute_content_digest(
+        str(row["title"]),
+        str(row["summary_md"]),
+        str(row["evidence_json"]),
+        str(row["actions_json"]),
+    )
+    if not _const_str_equal(recomputed_content, row.get("content_digest")):
+        return existing_pin
+    run_id = row.get("workflow_run_id")
+    if type(run_id) is not str:
+        return existing_pin
+    run_row = conn.execute(
+        """
+        SELECT r.workflow_plan_digest, s.spec_digest
+          FROM workflow_runs r
+          JOIN workflow_spec_snapshots s ON s.workflow_plan_digest = r.workflow_plan_digest
+         WHERE r.run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if run_row is None:
+        return existing_pin
+    old_payload = _build_pin_payload_for_row(
+        row,
+        item_revision=int(row["item_revision"]),
+        content_digest=recomputed_content,
+        actions=action_ids,
+        total_pages=evidence_obj.get("total_pages"),
+        spec_digest=run_row["spec_digest"],
+        workflow_plan_digest=run_row["workflow_plan_digest"],
+    )
+    try:
+        old_pin = compute_review_pin_v2_sha256(old_payload)
+    except (WorkflowSchemaError, KeyError, TypeError):
+        return existing_pin
+    if not _const_str_equal(old_pin, existing_pin):
+        return existing_pin
+    new_payload = {**old_payload, "item_revision": new_item_revision}
+    return compute_review_pin_v2_sha256(new_payload)

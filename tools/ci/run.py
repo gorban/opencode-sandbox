@@ -213,6 +213,7 @@ SUITES = (
     discover('Workflow built-in pipeline and synthetic routes', 'test_oc_workflow_builtin_pipeline.py'),
     discover('Workflow hardened workspace probe and spool', 'test_oc_workflow_probe.py'),
     discover('Workflow Tier-B Human Inbox resolve and coverage', 'test_oc_workflow_inbox.py'),
+    discover('Workflow Wave 1C rulings, migration, GC, and wire adapter', 'test_oc_workflow_wave1c.py'),
 )
 
 SHELL_FILES = (
@@ -334,6 +335,7 @@ PYTHON_FILES = (
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/canonical.py',
+    'oc_workflow/dashboard_adapter.py',
     'oc_workflow/engine.py',
     'oc_workflow/errors.py',
     'oc_workflow/inbox.py',
@@ -407,6 +409,7 @@ PYTHON_FILES = (
     'tests/test_oc_workflow_schema_plan.py',
     'tests/test_oc_workflow_staging.py',
     'tests/test_oc_workflow_store.py',
+    'tests/test_oc_workflow_wave1c.py',
     'tests/test_openai_canary.py',
     'tests/test_prepared_provider_route.py',
     'tests/test_openai_cli.py',

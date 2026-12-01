@@ -139,6 +139,14 @@ action = "terminal_complete"
 effects = ["terminal_complete"]
 
 [[states]]
+name = "rejected"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_reject"
+effects = ["terminal_reject"]
+
+[[states]]
 name = "failed"
 shape = "deterministic"
 initial = false
@@ -180,7 +188,7 @@ on_exhausted_dst = "failed"
 
 [[transitions]]
 src = "prd_human_review"
-dst = "failed"
+dst = "rejected"
 when = "gate_reject"
 
 [[transitions]]
@@ -561,10 +569,10 @@ class TestWorkflowRestartOptionA(unittest.TestCase):
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
                     allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
-                    paused_remaining_ttl_us
-                ) VALUES (?, ?, 'main', 'gate_1', 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                    paused_remaining_ttl_us, item_id
+                ) VALUES (?, ?, 'main', 'gate_1', 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?, ?)
                 """,
-                (token_hash, run_id, now_us, now_us + ttl_us, paused_remaining_ttl_us),
+                (token_hash, run_id, now_us, now_us + ttl_us, paused_remaining_ttl_us, item_id),
             )
             conn.execute(
                 """
@@ -581,12 +589,14 @@ class TestWorkflowRestartOptionA(unittest.TestCase):
                     kind, severity, priority_rank, owner_scope, source_kind, source_id,
                     source_label, lane_paused, awakeable_ref, status, workflow_run_id,
                     lane_key, step_id, title, summary_md, evidence_json, actions_json,
-                    expected_lane_seq, spool_relpath, created_at_us, updated_at_us
+                    expected_lane_seq, spool_relpath, created_at_us, updated_at_us,
+                    gate_kind, audience_role
                 ) VALUES (
                     ?, 1, ?, ?, 'human_gate_async', 'normal', 50, 'operator',
                     'host_workflow_engine', ?, 'built-in', 1, ?, 'open', ?,
                     'main', 'gate_1', 'Review PR', 'Please review.', '{}',
-                    '["approve","request_changes","reject"]', 1, 'spool/review.md', ?, ?
+                    '["approve","request_changes","reject"]', 1, 'spool/review.md', ?, ?,
+                    'code_review', 'operator_only'
                 )
                 """,
                 (

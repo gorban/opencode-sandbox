@@ -938,10 +938,10 @@ def _parse_human_gate_state(
         table.get("require_commit_pin"),
         label=f"state.{name}.require_commit_pin",
     )
-    if require_commit_pin and not (set(actions) & NON_APPROVING_GATE_ACTIONS):
+    if require_commit_pin and "reject" not in actions:
         raise WorkflowSchemaError(
             ERR_GATE_MISSING_NON_APPROVING_ACTION,
-            f"state {name!r}: require_commit_pin=true requires 'request_changes' or 'reject'",
+            f"state {name!r}: require_commit_pin=true (code_review) requires 'reject' action (ruling 6.6)",
         )
     effects = _validate_state_effects(
         table.get("effects"), allowed=frozenset({"post_human_gate"}), state_name=name
@@ -1164,6 +1164,32 @@ def _assert_total_when_coverage(
             )
 
 
+def _assert_code_review_gate_reject_terminals(
+    states: tuple[StateSpecWave1, ...],
+    state_map: Mapping[str, StateSpecWave1],
+    transitions: tuple[TransitionSpecWave1, ...],
+) -> None:
+    """Enforce ruling 6.6: every code_review gate's gate_reject targets a terminal_reject state."""
+    reject_targets: dict[str, TransitionSpecWave1] = {
+        tr.src: tr for tr in transitions if tr.when == "gate_reject"
+    }
+    for state in states:
+        if state.shape != "human_gate_async" or not state.require_commit_pin:
+            continue
+        tr = reject_targets.get(state.name)
+        if tr is None or tr.max_iterations is not None:
+            raise WorkflowSchemaError(
+                ERR_GATE_MISSING_NON_APPROVING_ACTION,
+                f"state {state.name!r}: code_review gate requires direct gate_reject transition (ruling 6.6)",
+            )
+        dst = state_map[tr.dst]
+        if not dst.terminal or dst.action != "terminal_reject":
+            raise WorkflowSchemaError(
+                ERR_GATE_MISSING_NON_APPROVING_ACTION,
+                f"state {state.name!r}: gate_reject must target a terminal_reject state (got {dst.name!r})",
+            )
+
+
 def _bfs_reachable(start_nodes: set[str], adjacency: Mapping[str, set[str]]) -> set[str]:
     visited = set(start_nodes)
     queue: deque[str] = deque(sorted(start_nodes))
@@ -1358,6 +1384,7 @@ def parse_and_validate_workflow_toml_wave1(
     transitions = _parse_transitions(raw.get("transitions"), state_map)
 
     _assert_total_when_coverage(states, transitions)
+    _assert_code_review_gate_reject_terminals(states, state_map, transitions)
     reachable_names = _validate_reachability(states, transitions)
     dag_adj = _build_dag_adjacency(states, transitions)
     _assert_dag_acyclic_kahn(states, dag_adj)

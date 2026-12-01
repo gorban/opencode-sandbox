@@ -1,0 +1,1857 @@
+"""Comprehensive Wave 1C tests: §3.6 rulings 6.1-6.8, migration, schema selector, GC, and wire adapter."""
+
+from collections.abc import Mapping
+import copy
+from dataclasses import replace
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from typing import Any
+import unittest
+
+import oc_workflow.inbox as inbox_mod
+from oc_workflow.builtin_pipeline import (
+    build_wave1_synthetic_catalog,
+    compile_builtin_prd_delivery_pipeline,
+)
+from oc_workflow.canonical import (
+    ANOMALY_LEAF_DIGEST_DOMAIN,
+    PLAN_DIGEST_DOMAIN,
+    REPO_ID_RE,
+    canonical_json_str,
+    compute_content_digest,
+    compute_review_pin_v2_sha256,
+    compute_run_parameters_digest,
+    domain_sha256,
+    map_allowed_resolver_role,
+    validate_run_parameters_wave1,
+)
+from oc_workflow.dashboard_adapter import (
+    DashboardWireAdapter,
+    DashboardWireError,
+    ERR_CAPACITY_EXCEEDED,
+    ERR_DIGEST_MISMATCH,
+    ERR_OP_DISABLED,
+    ERR_START_ALREADY_PENDING,
+    ERR_START_INPUTS_INVALID,
+    derive_start_run_id,
+    map_error_to_wire_code,
+    resume_batch_card_to_wire,
+)
+from oc_workflow.engine import WorkflowEngine
+from oc_workflow.errors import (
+    ERR_AWAKEABLE_EXPIRED,
+    ERR_CARD_SUPERSEDED,
+    ERR_GATE_MISSING_NON_APPROVING_ACTION,
+    ERR_INTERNAL,
+    ERR_INVALID_ACTION_FOR_REVISION,
+    ERR_RUN_PAUSED,
+    ERR_SNAPSHOT_INTEGRITY_FAILED,
+    ERR_STALE_ITEM_REVISION,
+    ERR_STEP_SUPERSEDED,
+    ERR_TARGET_CHANGED,
+    ERR_UNAUTHORIZED,
+    InboxResolveError,
+    WorkflowSchemaError,
+    WorkflowStaleError,
+    WorkflowStoreError,
+)
+from oc_workflow.inbox import (
+    AnomalyPinAssertion,
+    CodeReviewPinAssertion,
+    DecisionPinAssertion,
+    GatePostRequest,
+    HumanInboxService,
+    InboxResolveCommand,
+    InboxSession,
+    classify_pin_state,
+    compute_gate_dedupe_and_item_id,
+    principal_holds_audience,
+)
+from oc_workflow.plan import CompiledWorkflowPlan, compile_workflow_plan_wave1
+from oc_workflow.ports import (
+    FakeClock,
+    InMemoryWorkflowLeasePort,
+    OperatorDisplayConfirmation,
+    OperatorSession,
+    Principal,
+    Role,
+)
+from oc_workflow.restart import WorkflowRestartController
+from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
+from oc_workflow.spool import (
+    ProbeSnapshotResult,
+    VerifyEvidence,
+    cleanup_orphan_gate_spools,
+    publish_gate_spool,
+)
+from oc_workflow.staging import WorkflowStagingManager
+from oc_workflow.store import (
+    detect_inbox_schema_mode,
+    migrate_wave1b_to_wave1c,
+    open_workflow_store,
+    supersede_gate_in_tx,
+    verify_sqlite_schema_hygiene,
+)
+
+BASE_SHA = "a" * 40
+COMMIT_SHA = "b" * 40
+TREE_OID = "c" * 40
+INC_A = "1" * 64
+INC_B = "2" * 64
+REPO_ID = "oc-sandbox"
+
+DECISION_WORKFLOW_TOML = """
+schema_version = 1
+kind = "workflow@1"
+id = "builtin/decision-test"
+mode = "statechart"
+description = "Wave 1C decision gate test workflow"
+autonomy = "nudge_bounded"
+orchestrator_skill = "builtin/prd-delivery-pipeline-guide"
+survives_restart = true
+
+[scope]
+allow_remote_workers = false
+target_selector = "bound_targets"
+bound_targets = ["inst-dec-ok"]
+
+[limits]
+tick_interval_s = 15
+max_open_inbox_items = 4
+defer_nudge_during_human_lease = true
+wake_grace_after_host_sleep_s = 120
+max_decisions_calls_per_hour = 0
+max_decisions_spend_usd = 0
+max_blind_check_spend_usd = 0
+fleet_max_concurrent_checks = 0
+fleet_max_checks_per_hour = 0
+fleet_audit_checks_per_hour = 0
+max_nudges_per_target_per_hour = 0
+max_total_nudges_per_run = 0
+
+[[states]]
+name = "decide"
+shape = "human_gate_async"
+initial = true
+terminal = false
+ttl_s = 3600
+on_timeout = "cancel"
+actions = ["approve", "reject"]
+require_commit_pin = false
+effects = ["post_human_gate"]
+
+[[states]]
+name = "done"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_complete"
+effects = ["terminal_complete"]
+
+[[states]]
+name = "cancelled"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_cancel"
+effects = ["terminal_cancel"]
+
+[[states]]
+name = "rejected"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_reject"
+effects = ["terminal_reject"]
+
+[[transitions]]
+src = "decide"
+dst = "done"
+when = "gate_approve"
+
+[[transitions]]
+src = "decide"
+dst = "rejected"
+when = "gate_reject"
+
+[[transitions]]
+src = "decide"
+dst = "cancelled"
+when = "gate_timeout_cancel"
+"""
+
+
+def _make_params(instance_name: str = "inst-w1c", repo_id: str = REPO_ID) -> dict[str, str]:
+    return {
+        "instance_name": instance_name,
+        "repo_id": repo_id,
+        "base_commit_sha": BASE_SHA,
+        "task_title": "Wave 1C test task",
+        "task_brief_md": "Verify Wave 1C rulings 6.1-6.8.",
+    }
+
+
+def _snapshot_core_tables(conn: sqlite3.Connection) -> dict[str, list[tuple[Any, ...]]]:
+    tables = (
+        "workflow_runs",
+        "workflow_lane_state",
+        "workflow_steps",
+        "human_inbox_items",
+        "workflow_awakeables",
+        "workflow_event_log",
+    )
+    snap: dict[str, list[tuple[Any, ...]]] = {}
+    for tbl in tables:
+        rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+        snap[tbl] = [tuple(r.values()) for r in rows]
+    receipt_rows = conn.execute(
+        "SELECT id, actor, action, target, outcome, detail_json, prev_hash, entry_hash "
+        "FROM audit_log WHERE action != 'inbox_resolve_rejected' ORDER BY id ASC"
+    ).fetchall()
+    snap["audit_log_non_reject"] = [tuple(r.values()) for r in receipt_rows]
+    return snap
+
+
+class _Wave1CHarness:
+    """Self-contained Wave 1C test harness with store, engine, inbox, restart, and adapter."""
+
+    def __init__(self, tmp_dir: str, *, schema_mode: str = "wave1c") -> None:
+        self.root = Path(tmp_dir)
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.clock = FakeClock()
+        self.store = open_workflow_store(
+            self.state_dir, schema_mode=schema_mode, now_us=self.clock.wall_us()  # type: ignore[arg-type]
+        )
+        self.staging = WorkflowStagingManager(self.state_dir)
+        self.lease_port = InMemoryWorkflowLeasePort(INC_A)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=INC_A,
+            boot_barrier_completed=True,
+        )
+        self.inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_dir,
+            daemon_incarnation=INC_A,
+        )
+        self.restart = WorkflowRestartController(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            degraded_port=None,
+        )
+        self.plan = compile_builtin_prd_delivery_pipeline()
+        self.skill_bytes = self.plan.skill_bytes
+        self.adapter = DashboardWireAdapter(
+            store=self.store,
+            engine=self.engine,
+            inbox=self.inbox,
+            restart=self.restart,
+            plans={self.plan.workflow_id: self.plan},
+        )
+        self.operator_cli = Principal(
+            identifier="op-cli-1",
+            role=Role.OPERATOR,
+            channel="local_cli_attended",
+            session_id="sess-cli-1",
+        )
+        self.operator_dash = Principal(
+            identifier="op-dash-1",
+            role=Role.OPERATOR,
+            channel="dashboard_http",
+            session_id="sess-dash-1",
+        )
+        self.orchestrator = Principal(
+            identifier="orch-1",
+            role=Role.ORCHESTRATOR,
+            channel="orchestrator_uds",
+            session_id="sess-orch-1",
+        )
+        self.session = InboxSession(
+            session_id="sess-dash-1",
+            principal_id="op-dash-1",
+            daemon_incarnation=INC_A,
+            session_generation=1,
+            session_audit_id="audit-sess-1",
+        )
+        self.op_session = OperatorSession(
+            principal_id="op-dash-1",
+            session_id="sess-dash-1",
+            role=Role.OPERATOR,
+        )
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _display_conf(self, plan: CompiledWorkflowPlan, params: Mapping[str, str]) -> OperatorDisplayConfirmation:
+        return OperatorDisplayConfirmation(
+            workflow_plan_digest=plan.workflow_plan_digest,
+            spec_digest=plan.spec_digest,
+            reachable_effects=plan.reachable_effects,
+            route_kind=plan.route_kind,
+            limits_digest=hashlib.sha256(
+                canonical_json_str(plan.limits_snapshot).encode("utf-8")
+            ).hexdigest(),
+            run_parameters_digest=compute_run_parameters_digest(params),
+            confirmed_by=self.operator_cli.identifier,
+            confirmed_at_us=self.clock.wall_us(),
+        )
+
+    def start_run_at_gate(
+        self,
+        *,
+        instance_name: str = "inst-w1c",
+        allowed_resolver_role: str = "OPERATOR_ONLY",
+        owner_scope: str | None = None,
+    ) -> tuple[str, str, int, Any, Any]:
+        params = _make_params(instance_name=instance_name)
+        run_id = self.engine.admit_run_operator_cli(
+            self.operator_cli,
+            plan=self.plan,
+            skill_bytes=self.skill_bytes,
+            run_parameters=params,
+            requested_ttl_us=3_600_000_000,
+            display_confirmation=self._display_conf(self.plan, params),
+        )
+        d1 = self.engine.schedule_next_step(run_id=run_id)
+        assert d1 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d1.step_id,
+            lease_epoch=d1.lease_epoch,
+            grant_generation=d1.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d2 = self.engine.schedule_next_step(run_id=run_id)
+        assert d2 is not None
+        tr2 = self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d2.step_id,
+            lease_epoch=d2.lease_epoch,
+            grant_generation=d2.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr2.next_step_id is not None
+        gate_step_id = tr2.next_step_id
+        with self.store.read_conn() as conn:
+            lane_row = conn.execute(
+                "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+            assert lane_row is not None
+            lane_seq = int(lane_row["lane_seq"])
+        dedupe, item_id = compute_gate_dedupe_and_item_id(run_id, "main", gate_step_id, lane_seq)
+        diff_bytes = b"diff --git a/x.py b/x.py\n+ok\n"
+        spool = publish_gate_spool(
+            state_root=self.state_dir,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=REPO_ID,
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha=BASE_SHA,
+                commit_sha=COMMIT_SHA,
+                tree_oid=TREE_OID,
+                diff_bytes=diff_bytes,
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha=BASE_SHA,
+                candidate_commit_sha=COMMIT_SHA,
+                candidate_tree_oid=TREE_OID,
+                output_excerpt="ok",
+            ),
+        )
+        posted = self.inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=lane_seq,
+                item_id=item_id,
+                title="Review PR changes",
+                summary_md="Verify diff carefully.",
+                evidence={"summary": "verify passed"},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=owner_scope or f"run:{run_id}",
+                dedupe_key=dedupe,
+                allowed_resolver_role=allowed_resolver_role,  # type: ignore[arg-type]
+            )
+        )
+        return run_id, gate_step_id, lane_seq, spool, posted
+
+    def build_normal_pins(self, run_id: str, item_id: str) -> CodeReviewPinAssertion:
+        view = self.inbox.get_item(
+            self.operator_dash, owner_scope=f"run:{run_id}", item_id=item_id
+        )
+        return CodeReviewPinAssertion(
+            displayed_item_revision=int(view["item_revision"]),
+            displayed_content_digest=str(view["content_digest"]),
+            expected_lane_seq=int(view["expected_lane_seq"]),
+            expected_repo_id=str(view["expected_repo_id"]),
+            expected_base_commit_sha=str(view["expected_base_commit_sha"]),
+            expected_commit_sha=str(view["expected_commit_sha"]),
+            expected_tree_oid=str(view["expected_tree_oid"]),
+            expected_artifact_digest=str(view["expected_artifact_digest"]),
+            review_pin_v2_sha256=str(view["review_pin_v2_sha256"]),
+        )
+
+
+class TestWave1CRulingsAndMigration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.h = _Wave1CHarness(self._td.name)
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self._td.cleanup()
+
+    def test_ruling_6_1_resolver_role_mapping_and_audience_authority(self) -> None:
+        self.assertEqual(map_allowed_resolver_role("OPERATOR_ONLY"), "operator_only")
+        self.assertEqual(map_allowed_resolver_role("HOST_INTERNAL"), "host_internal")
+        for bad in (None, "", "operator_only", "ORCHESTRATOR_SUBTREE", "UNKNOWN", 123):
+            self.assertIsNone(map_allowed_resolver_role(bad))
+        self.assertTrue(principal_holds_audience(self.h.operator_dash, "operator_only"))
+        self.assertTrue(principal_holds_audience(self.h.operator_cli, "operator_only"))
+        self.assertFalse(principal_holds_audience(self.h.operator_dash, "host_internal"))
+        self.assertFalse(principal_holds_audience(self.h.orchestrator, "operator_only"))
+        self.assertFalse(principal_holds_audience(self.h.operator_dash, None))
+
+        # HOST_INTERNAL gate refused UNAUTHORIZED in get_item and resolve_item
+        run_id, _, lane_seq, spool, posted = self.h.start_run_at_gate(
+            instance_name="inst-host-int", allowed_resolver_role="HOST_INTERNAL"
+        )
+        with self.assertRaises(InboxResolveError) as ctx_get:
+            self.h.inbox.get_item(
+                self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+            )
+        self.assertEqual(ctx_get.exception.code, ERR_UNAUTHORIZED)
+        with self.assertRaises(InboxResolveError) as ctx_res:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="reject",
+                    pins=CodeReviewPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=posted.content_digest,
+                        expected_lane_seq=lane_seq,
+                        expected_repo_id=REPO_ID,
+                        expected_base_commit_sha=BASE_SHA,
+                        expected_commit_sha=COMMIT_SHA,
+                        expected_tree_oid=TREE_OID,
+                        expected_artifact_digest=spool.artifact_digest,
+                        review_pin_v2_sha256=posted.review_pin_v2_sha256,
+                    ),
+                ),
+            )
+        self.assertEqual(ctx_res.exception.code, ERR_UNAUTHORIZED)
+
+    def test_ruling_6_2_triggers_and_zero_read_authorizer_before_authority_and_shape(self) -> None:
+        run_id, _, _, _, posted = self.h.start_run_at_gate(instance_name="inst-r62")
+        # Immutability triggers on gate_kind, audience_role, and workflow_awakeables.item_id
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET gate_kind = 'decision' WHERE item_id = ?",
+                    (posted.item_id,),
+                )
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET audience_role = 'host_internal' WHERE item_id = ?",
+                    (posted.item_id,),
+                )
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_awakeables SET item_id = NULL WHERE token_hash = ?",
+                    (posted.awakeable_ref,),
+                )
+
+        # SQLite set_authorizer: zero workflow_runs and zero actions_json reads on shape mismatch & closed exit!
+        reads: list[tuple[str, str]] = []
+
+        def _auth(action: int, arg1: Any, arg2: Any, _db: Any, _trig: Any) -> int:
+            if action == sqlite3.SQLITE_READ:
+                reads.append((str(arg1), str(arg2)))
+            return sqlite3.SQLITE_OK
+
+        self.h.store.conn.set_authorizer(_auth)
+        try:
+            # 1. Decision-shaped frame against code_review row -> TARGET_CHANGED with zero workflow_runs/actions_json reads
+            reads.clear()
+            with self.assertRaises(InboxResolveError) as ctx_shape:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=posted.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id="approve",
+                        pins=DecisionPinAssertion(
+                            displayed_item_revision=1,
+                            displayed_content_digest=posted.content_digest,
+                            expected_lane_seq=3,
+                        ),
+                    ),
+                )
+            self.assertEqual(ctx_shape.exception.code, ERR_TARGET_CHANGED)
+            self.assertFalse(any(t == "workflow_runs" for t, _ in reads))
+            self.assertFalse(any(t == "workflow_awakeables" for t, _ in reads))
+            self.assertFalse(any(c == "actions_json" for _, c in reads))
+
+            # 2. Closed item (superseded) -> STEP_SUPERSEDED with zero workflow_runs/actions_json reads
+            with self.h.store.write_tx() as conn:
+                supersede_gate_in_tx(
+                    conn,
+                    run_id=run_id,
+                    awakeable_ref=posted.awakeable_ref,
+                    new_status="superseded",
+                    reason="test_sup",
+                    now_us=self.h.clock.wall_us(),
+                )
+            reads.clear()
+            with self.assertRaises(InboxResolveError) as ctx_sup:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=posted.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id="reject",
+                        pins=AnomalyPinAssertion(
+                            displayed_item_revision=2,
+                            displayed_content_digest="0" * 64,
+                        ),
+                    ),
+                )
+            self.assertEqual(ctx_sup.exception.code, ERR_STEP_SUPERSEDED)
+            self.assertFalse(any(t == "workflow_runs" for t, _ in reads))
+            self.assertFalse(any(c == "actions_json" for _, c in reads))
+
+            # 3. Closed-leaf projection (inbox.get and inbox.list) reads zero workflow_runs and zero actions_json!
+            reads.clear()
+            closed_view = self.h.inbox.get_item(
+                self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+            )
+            self.assertEqual(closed_view["pin_state"], "closed")
+            self.assertFalse(closed_view["pin_anomaly"])
+            self.assertFalse(closed_view["pin_verified"])
+            self.assertEqual(closed_view["actions"], [])
+            self.assertNotIn("expected_repo_id", closed_view)
+            self.assertFalse(any(t == "workflow_runs" for t, _ in reads))
+            self.assertFalse(any(c == "actions_json" for _, c in reads))
+
+            reads.clear()
+            listed = self.h.inbox.list_items(
+                self.h.operator_dash, owner_scope=f"run:{run_id}"
+            )
+            self.assertEqual(len(listed.items), 1)
+            self.assertEqual(listed.items[0]["pin_state"], "closed")
+            self.assertFalse(any(c == "actions_json" for _, c in reads))
+        finally:
+            self.h.store.conn.set_authorizer(None)
+
+    def test_ruling_6_3_actions_only_tamper_negative_control_and_anomaly_digest(self) -> None:
+        run_id, _, _, _, posted = self.h.start_run_at_gate(instance_name="inst-r63")
+        normal_pins = self.h.build_normal_pins(run_id, posted.item_id)
+
+        # Mutate ONLY actions_json (attacker removes reject or adds bogus action)
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET actions_json = '[]' WHERE item_id = ?",
+                (posted.item_id,),
+            )
+
+        view = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+        )
+        self.assertEqual(view["pin_state"], "anomaly")
+        self.assertEqual(view["anomaly_reason"], "review_pin_mismatch")
+        self.assertEqual(view["actions"], [{"action_id": "reject", "kind": "reject", "label": None}])
+        # Projected anomaly digest MUST differ from stored content_digest!
+        self.assertNotEqual(view["content_digest"], posted.content_digest)
+
+        # Normal-tagged click -> TARGET_CHANGED (tag mismatch)
+        with self.assertRaises(InboxResolveError) as ctx_norm:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="approve",
+                    pins=normal_pins,
+                ),
+            )
+        self.assertEqual(ctx_norm.exception.code, ERR_TARGET_CHANGED)
+
+        # Anomaly-tagged approve/request_changes -> INVALID_ACTION_FOR_REVISION
+        anom_pins = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(view["content_digest"]),
+        )
+        for forbidden in ("approve", "mark_reviewed", "request_changes"):
+            with self.assertRaises(InboxResolveError) as ctx_forb:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=posted.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id=forbidden,
+                        pins=anom_pins,
+                    ),
+                )
+            self.assertEqual(ctx_forb.exception.code, ERR_INVALID_ACTION_FOR_REVISION)
+
+        # Stale projected anomaly digest -> STALE_ITEM_REVISION
+        with self.assertRaises(InboxResolveError) as ctx_stale:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="reject",
+                    pins=AnomalyPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=posted.content_digest,
+                    ),
+                ),
+            )
+        self.assertEqual(ctx_stale.exception.code, ERR_STALE_ITEM_REVISION)
+
+        # Anomaly-tagged reject with projected anomaly digest -> succeeds & settles 'cancelled'
+        res = self.h.inbox.resolve_item(
+            self.h.operator_dash,
+            self.h.session,
+            InboxResolveCommand(
+                item_id=posted.item_id,
+                owner_scope=f"run:{run_id}",
+                action_id="reject",
+                pins=anom_pins,
+            ),
+        )
+        self.assertEqual(res.transition.run_status, "cancelled")
+
+        # Second click with a new key after anomaly reject -> STALE_ITEM_REVISION
+        with self.assertRaises(InboxResolveError) as ctx_second:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="reject",
+                    pins=anom_pins,
+                ),
+            )
+        self.assertEqual(ctx_second.exception.code, ERR_STALE_ITEM_REVISION)
+
+    def test_ruling_6_5_replacement_identity_and_advisory_squatting_test(self) -> None:
+        # replacement_seq == 0 matches exact Wave 1B dedupe/item_id; > 0 produces distinct id
+        d0, id0 = compute_gate_dedupe_and_item_id("run1", "main", "main.s3", 3)
+        d0_explicit, id0_explicit = compute_gate_dedupe_and_item_id(
+            "run1", "main", "main.s3", 3, replacement_seq=0
+        )
+        d1, id1 = compute_gate_dedupe_and_item_id("run1", "main", "main.s3", 3, replacement_seq=1)
+        self.assertEqual((d0, id0), (d0_explicit, id0_explicit))
+        self.assertNotEqual(d0, d1)
+        self.assertNotEqual(id0, id1)
+
+        # Squatting test (extends V10): open & resolved advisories/escalations naming the exact
+        # (workflow_run_id, lane_key, step_id) MUST NOT block post_gate, nor does host gate block them!
+        params = _make_params(instance_name="inst-squat")
+        run_id = self.h.engine.admit_run_operator_cli(
+            self.h.operator_cli,
+            plan=self.h.plan,
+            skill_bytes=self.h.skill_bytes,
+            run_parameters=params,
+            requested_ttl_us=3_600_000_000,
+            display_confirmation=self.h._display_conf(self.h.plan, params),
+        )
+        d1_step = self.h.engine.schedule_next_step(run_id=run_id)
+        assert d1_step is not None
+        self.h.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d1_step.step_id,
+            lease_epoch=d1_step.lease_epoch,
+            grant_generation=d1_step.grant_generation,
+            outcome_code="lane_completed",
+        )
+        d2_step = self.h.engine.schedule_next_step(run_id=run_id)
+        assert d2_step is not None
+        tr2 = self.h.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=d2_step.step_id,
+            lease_epoch=d2_step.lease_epoch,
+            grant_generation=d2_step.grant_generation,
+            outcome_code="verify_passed",
+        )
+        assert tr2.next_step_id is not None
+        gate_step_id = tr2.next_step_id
+        now_us = self.h.clock.wall_us()
+
+        # Seed open & resolved orchestrator_advisory and supervision_escalation at gate_step_id
+        with self.h.store.write_tx() as conn:
+            for idx, (src_kind, kind, st) in enumerate(
+                [
+                    ("orchestrator_advisory", "advisory", "open"),
+                    ("orchestrator_advisory", "advisory", "resolved"),
+                    ("supervision_escalation", "stuck_lane_escalation", "open"),
+                    ("supervision_escalation", "stuck_lane_escalation", "resolved"),
+                ]
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO human_inbox_items (
+                        item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                        priority_rank, owner_scope, source_kind, source_id, source_label,
+                        lane_paused, awakeable_ref, status, workflow_run_id, lane_key, step_id,
+                        title, summary_md, actions_json, created_at_us, updated_at_us,
+                        gate_kind, audience_role, replacement_seq, supersedes_item_id
+                    ) VALUES (?, ?, '', ?, 'normal', 40, ?, ?, 'orch', 'proposed-by-o',
+                              0, NULL, ?, ?, 'main', ?, 'Note', 'Body', '[]', ?, ?,
+                              NULL, NULL, 0, NULL)
+                    """,
+                    (
+                        f"adv_{idx}",
+                        "a" * 64,
+                        kind,
+                        f"run:{run_id}",
+                        src_kind,
+                        st,
+                        run_id,
+                        gate_step_id,
+                        now_us,
+                        now_us,
+                    ),
+                )
+
+        # Now post_gate MUST succeed cleanly at that exact step!
+        dedupe, item_id = compute_gate_dedupe_and_item_id(run_id, "main", gate_step_id, 3)
+        spool = publish_gate_spool(
+            state_root=self.h.state_dir,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id=REPO_ID,
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha=BASE_SHA,
+                commit_sha=COMMIT_SHA,
+                tree_oid=TREE_OID,
+                diff_bytes=b"diff --git a/a b/a\n+1\n",
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha=BASE_SHA,
+                candidate_commit_sha=COMMIT_SHA,
+                candidate_tree_oid=TREE_OID,
+                output_excerpt="ok",
+            ),
+        )
+        posted = self.h.inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=gate_step_id,
+                expected_lane_seq=3,
+                item_id=item_id,
+                title="Gate",
+                summary_md="Summary",
+                evidence={},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=f"run:{run_id}",
+                dedupe_key=dedupe,
+            )
+        )
+        self.assertEqual(posted.item_id, item_id)
+
+        # Posting another advisory while host gate is open ALSO succeeds
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                    priority_rank, owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status, workflow_run_id, lane_key, step_id,
+                    title, summary_md, actions_json, created_at_us, updated_at_us,
+                    gate_kind, audience_role, replacement_seq, supersedes_item_id
+                ) VALUES ('adv_after', ?, '', 'advisory', 'normal', 40, ?, 'orchestrator_advisory',
+                          'orch', 'proposed-by-o', 0, NULL, 'open', ?, 'main', ?, 'After',
+                          'Body', '[]', ?, ?, NULL, NULL, 0, NULL)
+                """,
+                ("a" * 64, f"run:{run_id}", run_id, gate_step_id, now_us, now_us),
+            )
+
+    def test_ruling_6_6_compiler_requires_reject_and_terminal_reject(self) -> None:
+        base_toml = """
+schema_version = 1
+kind = "workflow@1"
+id = "builtin/r66-test"
+mode = "statechart"
+description = "r66"
+autonomy = "nudge_bounded"
+orchestrator_skill = "builtin/prd-delivery-pipeline-guide"
+survives_restart = true
+[scope]
+allow_remote_workers = false
+target_selector = "bound_targets"
+bound_targets = ["inst-dec-ok"]
+[limits]
+tick_interval_s = 15
+max_open_inbox_items = 4
+defer_nudge_during_human_lease = true
+wake_grace_after_host_sleep_s = 120
+max_decisions_calls_per_hour = 0
+max_decisions_spend_usd = 0
+max_blind_check_spend_usd = 0
+fleet_max_concurrent_checks = 0
+fleet_max_checks_per_hour = 0
+fleet_audit_checks_per_hour = 0
+max_nudges_per_target_per_hour = 0
+max_total_nudges_per_run = 0
+[[states]]
+name = "review"
+shape = "human_gate_async"
+initial = true
+terminal = false
+ttl_s = 3600
+on_timeout = "fail"
+actions = ["approve", "request_changes"]
+require_commit_pin = true
+effects = ["post_human_gate"]
+[[states]]
+name = "done"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_complete"
+effects = ["terminal_complete"]
+[[states]]
+name = "failed"
+shape = "deterministic"
+initial = false
+terminal = true
+action = "terminal_fail"
+effects = ["terminal_fail"]
+[[transitions]]
+src = "review"
+dst = "done"
+when = "gate_approve"
+[[transitions]]
+src = "review"
+dst = "review"
+when = "gate_request_changes"
+max_iterations = 1
+on_exhausted_dst = "failed"
+[[transitions]]
+src = "review"
+dst = "failed"
+when = "gate_timeout_fail"
+"""
+        with self.assertRaises(WorkflowSchemaError) as ctx1:
+            parse_and_validate_workflow_toml_wave1(base_toml, workflow_id="builtin/r66-test", is_builtin=True)
+        self.assertEqual(ctx1.exception.code, ERR_GATE_MISSING_NON_APPROVING_ACTION)
+
+        # Adding reject pointing to terminal_fail (not terminal_reject) is ALSO refused!
+        bad_dst = base_toml.replace(
+            'actions = ["approve", "request_changes"]',
+            'actions = ["approve", "request_changes", "reject"]',
+        ) + '\n[[transitions]]\nsrc = "review"\ndst = "failed"\nwhen = "gate_reject"\n'
+        with self.assertRaises(WorkflowSchemaError) as ctx2:
+            parse_and_validate_workflow_toml_wave1(bad_dst, workflow_id="builtin/r66-test", is_builtin=True)
+        self.assertEqual(ctx2.exception.code, ERR_GATE_MISSING_NON_APPROVING_ACTION)
+
+    def test_ruling_6_7_origin_mismatch_swap_with_foreign_keys_on(self) -> None:
+        run_a, _, _, _, posted_a = self.h.start_run_at_gate(instance_name="inst-swap-a")
+        run_b, _, _, _, posted_b = self.h.start_run_at_gate(instance_name="inst-swap-b")
+
+        # Swap A->b and B->a using temporary consumed awakeable c with PRAGMA foreign_keys = ON!
+        tok_c = "9" * 64
+        now_us = self.h.clock.wall_us()
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_awakeables (
+                    token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
+                    consumed_at_us, item_id
+                ) VALUES (?, ?, 'main', 'main.s3', 3, 'OPERATOR_ONLY', 'fail', ?, ?, 1, NULL)
+                """,
+                (tok_c, run_a, now_us, now_us + 3_600_000_000),
+            )
+            conn.execute(
+                "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                (tok_c, posted_a.item_id),
+            )
+            conn.execute(
+                "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                (posted_a.awakeable_ref, posted_b.item_id),
+            )
+            conn.execute(
+                "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                (posted_b.awakeable_ref, posted_a.item_id),
+            )
+            conn.execute("DELETE FROM workflow_awakeables WHERE token_hash = ?", (tok_c,))
+            fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+            self.assertEqual(fk_rows, [])
+
+        # Also corrupt A into anomaly so we test anomaly reject reaching row 1 origin binding!
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, posted_a.item_id),
+            )
+        view_a = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{run_a}", item_id=posted_a.item_id
+        )
+        before = _snapshot_core_tables(self.h.store.conn)
+        with self.assertRaises(InboxResolveError) as ctx:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted_a.item_id,
+                    owner_scope=f"run:{run_a}",
+                    action_id="reject",
+                    pins=AnomalyPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=str(view_a["content_digest"]),
+                    ),
+                ),
+            )
+        self.assertEqual(ctx.exception.code, ERR_UNAUTHORIZED)
+        after = _snapshot_core_tables(self.h.store.conn)
+        self.assertEqual(before, after)
+
+    def test_ruling_6_7_ten_row_atomic_refusal_matrix_and_row7_per_field(self) -> None:
+        def _make_anomaly_gate(inst: str) -> tuple[str, Any, AnomalyPinAssertion]:
+            run_id, _, _, _, posted = self.h.start_run_at_gate(instance_name=inst)
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                    ("0" * 64, posted.item_id),
+                )
+            view = self.h.inbox.get_item(
+                self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+            )
+            return (
+                run_id,
+                posted,
+                AnomalyPinAssertion(
+                    displayed_item_revision=1,
+                    displayed_content_digest=str(view["content_digest"]),
+                ),
+            )
+
+        def _assert_refused_zero_mutation(
+            run_id: str, posted: Any, pins: AnomalyPinAssertion, expected_code: str
+        ) -> None:
+            before = _snapshot_core_tables(self.h.store.conn)
+            with self.assertRaises(InboxResolveError) as ctx:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=posted.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id="reject",
+                        pins=pins,
+                    ),
+                )
+            self.assertEqual(ctx.exception.code, expected_code)
+            self.assertEqual(before, _snapshot_core_tables(self.h.store.conn))
+
+        # Row 1 (with damaged snapshot too -> UNAUTHORIZED wins over snapshot integrity!)
+        r1, p1, _ = _make_anomaly_gate("inst-row1")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_awakeables SET allowed_resolver_role = 'HOST_INTERNAL' WHERE token_hash = ?",
+                (p1.awakeable_ref,),
+            )
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                (self.h.plan.workflow_plan_digest,),
+            )
+        # Re-read view after damaging snapshot so click-binding passes and reaches Section 2 Row 1!
+        v1 = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{r1}", item_id=p1.item_id
+        )
+        a1 = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(v1["content_digest"]),
+        )
+        _assert_refused_zero_mutation(r1, p1, a1, ERR_UNAUTHORIZED)
+        # Restore snapshot for subsequent rows
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (canonical_json_str(self.h.plan.to_lock_dict()), self.h.plan.workflow_plan_digest),
+            )
+
+        # Row 2: awakeable already consumed -> STEP_SUPERSEDED
+        r2, p2, a2 = _make_anomaly_gate("inst-row2")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_awakeables SET consumed_at_us = 1 WHERE token_hash = ?",
+                (p2.awakeable_ref,),
+            )
+        _assert_refused_zero_mutation(r2, p2, a2, ERR_STEP_SUPERSEDED)
+
+        # Row 3: awakeable expired -> AWAKEABLE_EXPIRED
+        r3, p3, a3 = _make_anomaly_gate("inst-row3")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_awakeables SET expires_at_us = 1 WHERE token_hash = ?",
+                (p3.awakeable_ref,),
+            )
+        _assert_refused_zero_mutation(r3, p3, a3, ERR_AWAKEABLE_EXPIRED)
+
+        # Row 5: run paused -> RUN_PAUSED
+        r5, p5, a5 = _make_anomaly_gate("inst-row5")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' WHERE run_id = ?",
+                (r5,),
+            )
+        _assert_refused_zero_mutation(r5, p5, a5, ERR_RUN_PAUSED)
+
+        # Row 6: run already terminal -> STEP_SUPERSEDED
+        r6, p6, a6 = _make_anomaly_gate("inst-row6")
+        with self.h.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET status = 'completed' WHERE run_id = ?", (r6,))
+        _assert_refused_zero_mutation(r6, p6, a6, ERR_STEP_SUPERSEDED)
+
+        # Row 7: one case per bound lease field!
+        r7, p7, a7 = _make_anomaly_gate("inst-row7")
+        orig_grant = self.h.lease_port.get_grant(r7)
+        assert orig_grant is not None
+        for mut_name, mut_grant in (
+            ("expired", replace(orig_grant, expires_at_us=1)),
+            ("grant_generation", replace(orig_grant, grant_generation=orig_grant.grant_generation + 99)),
+            ("workflow_plan_digest", replace(orig_grant, workflow_plan_digest="f" * 64)),
+            ("spec_digest", replace(orig_grant, spec_digest="e" * 64)),
+            ("route_kind", replace(orig_grant, route_kind="live")),
+            ("semantics_version", replace(orig_grant, semantics_version="wave99")),
+            ("instance_name", replace(orig_grant, instance_name="other-inst")),
+            ("run_parameters_digest", replace(orig_grant, run_parameters_digest="d" * 64)),
+        ):
+            self.h.lease_port._grants[r7] = mut_grant
+            try:
+                _assert_refused_zero_mutation(r7, p7, a7, ERR_STEP_SUPERSEDED)
+            finally:
+                self.h.lease_port._grants[r7] = orig_grant
+
+        # Row 8: step_kind mutated away from await_human_gate -> STEP_SUPERSEDED
+        r8, p8, a8 = _make_anomaly_gate("inst-row8")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET step_kind = 'execute', status = 'pending' "
+                "WHERE run_id = ? AND step_id = 'main.s3'",
+                (r8,),
+            )
+        _assert_refused_zero_mutation(r8, p8, a8, ERR_STEP_SUPERSEDED)
+
+        # Row 9: damaged plan snapshot -> SNAPSHOT_INTEGRITY_FAILED (wire: INTERNAL)
+        r9, p9, a9 = _make_anomaly_gate("inst-row9")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                (self.h.plan.workflow_plan_digest,),
+            )
+        # Re-read view because damaged snapshot makes anomaly actions=[] (digest changes)
+        v9 = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{r9}", item_id=p9.item_id
+        )
+        self.assertEqual(v9["actions"], [])
+        self.assertIsNotNone(v9["recovery_line"])
+        a9_noplan = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=str(v9["content_digest"]),
+        )
+        _assert_refused_zero_mutation(r9, p9, a9_noplan, ERR_SNAPSHOT_INTEGRITY_FAILED)
+        self.assertEqual(map_error_to_wire_code(ERR_SNAPSHOT_INTEGRITY_FAILED), ERR_INTERNAL)
+
+    def test_ruling_6_8_corrupted_gate_kind_downgrade_and_decision_gate_lifecycle(self) -> None:
+        # 1. Corrupted gate_kind='decision' on a code_review row with pins -> unprojectable/UNAUTHORIZED
+        run_id, _, lane_seq, _, posted = self.h.start_run_at_gate(instance_name="inst-r68-corrupt")
+        orig_trig_row = self.h.store.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_human_inbox_items_immutable_gate_kind'"
+        ).fetchone()
+        assert orig_trig_row is not None
+        orig_trig_sql = str(orig_trig_row["sql"])
+        self.h.store.conn.execute("PRAGMA ignore_check_constraints = ON")
+        self.h.store.conn.execute("DROP TRIGGER trg_human_inbox_items_immutable_gate_kind")
+        try:
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE human_inbox_items SET gate_kind = 'decision' WHERE item_id = ?",
+                    (posted.item_id,),
+                )
+        finally:
+            self.h.store.conn.execute("PRAGMA ignore_check_constraints = OFF")
+            self.h.store.conn.execute(orig_trig_sql)
+        with self.assertRaises(InboxResolveError) as ctx_g:
+            self.h.inbox.get_item(
+                self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+            )
+        self.assertEqual(ctx_g.exception.code, ERR_UNAUTHORIZED)
+        listed = self.h.inbox.list_items(self.h.operator_dash, owner_scope=f"run:{run_id}")
+        self.assertEqual(len(listed.items), 0)
+        self.assertEqual(listed.inbox_unprojectable, 1)
+
+        with self.assertRaises(InboxResolveError) as ctx_res:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="approve",
+                    pins=DecisionPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=posted.content_digest,
+                        expected_lane_seq=lane_seq,
+                    ),
+                ),
+            )
+        self.assertEqual(ctx_res.exception.code, ERR_UNAUTHORIZED)
+
+        # 2. Clear all 7 pin columns too -> passes layer 2, caught at apply by plan-derived gate_kind (TARGET_CHANGED)!
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET expected_repo_id = NULL,
+                       expected_base_commit_sha = NULL,
+                       expected_commit_sha = NULL,
+                       expected_tree_oid = NULL,
+                       expected_artifact_digest = NULL,
+                       diff_digest = NULL,
+                       spool_relpath = NULL
+                 WHERE item_id = ?
+                """,
+                (posted.item_id,),
+            )
+        with self.assertRaises(InboxResolveError) as ctx_plan:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=posted.item_id,
+                    owner_scope=f"run:{run_id}",
+                    action_id="approve",
+                    pins=DecisionPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=posted.content_digest,
+                        expected_lane_seq=lane_seq,
+                    ),
+                ),
+            )
+        self.assertEqual(ctx_plan.exception.code, ERR_TARGET_CHANGED)
+
+        # 3. Genuine Wave 1C decision gate (require_commit_pin=false): post_gate + resolve ok!
+        dec_spec = parse_and_validate_workflow_toml_wave1(
+            DECISION_WORKFLOW_TOML, workflow_id="builtin/decision-test", is_builtin=True
+        )
+        dec_plan = compile_workflow_plan_wave1(
+            dec_spec,
+            skill_bytes=self.h.skill_bytes,
+            model_catalog=build_wave1_synthetic_catalog(),
+        )
+        params = _make_params(instance_name="inst-dec-ok")
+        dec_run_id = self.h.engine.admit_run_operator_cli(
+            self.h.operator_cli,
+            plan=dec_plan,
+            skill_bytes=self.h.skill_bytes,
+            run_parameters=params,
+            requested_ttl_us=3_600_000_000,
+            display_confirmation=self.h._display_conf(dec_plan, params),
+        )
+        dedupe, item_id = compute_gate_dedupe_and_item_id(dec_run_id, "main", "main.s1", 1)
+        posted_dec = self.h.inbox.post_gate(
+            GatePostRequest(
+                run_id=dec_run_id,
+                lane_key="main",
+                step_id="main.s1",
+                expected_lane_seq=1,
+                item_id=item_id,
+                title="Proceed with deployment?",
+                summary_md="No commit pin required.",
+                evidence={},
+                actions=("approve", "reject"),
+                spool=None,
+                gate_ttl_us=3_600_000_000,
+                owner_scope=f"run:{dec_run_id}",
+                dedupe_key=dedupe,
+                gate_kind="decision",
+            )
+        )
+        dec_res = self.h.inbox.resolve_item(
+            self.h.operator_dash,
+            self.h.session,
+            InboxResolveCommand(
+                item_id=posted_dec.item_id,
+                owner_scope=f"run:{dec_run_id}",
+                action_id="approve",
+                pins=DecisionPinAssertion(
+                    displayed_item_revision=1,
+                    displayed_content_digest=posted_dec.content_digest,
+                    expected_lane_seq=1,
+                ),
+            ),
+        )
+        self.assertEqual(dec_res.transition.run_status, "completed")
+        self.assertIsNone(dec_res.snapshot_pin)
+
+    def test_wave1b_to_wave1c_migration_origin_swap_and_unverified_terminal_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            h1b = _Wave1CHarness(td, schema_mode="wave1b")
+            try:
+                self.assertEqual(detect_inbox_schema_mode(h1b.store.conn), "wave1b")
+                r_a, _, _, _, p_a = h1b.start_run_at_gate(instance_name="inst-mig-a")
+                r_b, _, _, _, p_b = h1b.start_run_at_gate(instance_name="inst-mig-b")
+
+                # Interim Wave 1B mode refuses anomaly reject UNAUTHORIZED
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                        ("0" * 64, p_a.item_id),
+                    )
+                v_a = h1b.inbox.get_item(
+                    h1b.operator_dash, owner_scope=f"run:{r_a}", item_id=p_a.item_id
+                )
+                with self.assertRaises(InboxResolveError) as ctx_interim:
+                    h1b.inbox.resolve_item(
+                        h1b.operator_dash,
+                        h1b.session,
+                        InboxResolveCommand(
+                            item_id=p_a.item_id,
+                            owner_scope=f"run:{r_a}",
+                            action_id="reject",
+                            pins=AnomalyPinAssertion(
+                                displayed_item_revision=1,
+                                displayed_content_digest=str(v_a["content_digest"]),
+                            ),
+                        ),
+                    )
+                self.assertEqual(ctx_interim.exception.code, ERR_UNAUTHORIZED)
+                # Restore p_a pin
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                        (p_a.review_pin_v2_sha256, p_a.item_id),
+                    )
+
+                # Swap open awakeable_ref between A and B -> migration MUST refuse and name both runs,
+                # leaving PRAGMA foreign_keys == 1!
+                tok_c = "8" * 64
+                now_us = h1b.clock.wall_us()
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_awakeables (
+                            token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                            allowed_resolver_role, on_timeout, created_at_us, expires_at_us, consumed_at_us
+                        ) VALUES (?, ?, 'main', 'main.s3', 3, 'OPERATOR_ONLY', 'fail', ?, ?, 1)
+                        """,
+                        (tok_c, r_a, now_us, now_us + 3_600_000_000),
+                    )
+                    conn.execute(
+                        "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                        (tok_c, p_a.item_id),
+                    )
+                    conn.execute(
+                        "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                        (p_a.awakeable_ref, p_b.item_id),
+                    )
+                    conn.execute(
+                        "UPDATE human_inbox_items SET awakeable_ref = ? WHERE item_id = ?",
+                        (p_b.awakeable_ref, p_a.item_id),
+                    )
+                    conn.execute("DELETE FROM workflow_awakeables WHERE token_hash = ?", (tok_c,))
+
+                with self.assertRaises(WorkflowStoreError) as ctx_mig_fail:
+                    migrate_wave1b_to_wave1c(h1b.store.conn)
+                self.assertEqual(ctx_mig_fail.exception.code, "MIGRATION_UNVERIFIED_OPEN_AWAKEABLE")
+                self.assertIn(r_a, ctx_mig_fail.exception.detail)
+                self.assertIn(r_b, ctx_mig_fail.exception.detail)
+                fk_after_fail = h1b.store.conn.execute("PRAGMA foreign_keys").fetchone()
+                self.assertEqual(next(iter(fk_after_fail.values())), 1)
+
+                # Consume both swapped awakeables -> migration succeeds with item_id=NULL and
+                # fail-closed audience_role='host_internal' (NEVER granting operator_only from unverified association!)
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_awakeables SET consumed_at_us = ? WHERE token_hash IN (?, ?)",
+                        (now_us, p_a.awakeable_ref, p_b.awakeable_ref),
+                    )
+                    conn.execute(
+                        "UPDATE human_inbox_items SET status = 'resolved' WHERE item_id IN (?, ?)",
+                        (p_a.item_id, p_b.item_id),
+                    )
+                res = migrate_wave1b_to_wave1c(h1b.store.conn)
+                self.assertTrue(res.migrated)
+                self.assertEqual(res.awakeables_unverified_terminal, 2)
+                self.assertEqual(detect_inbox_schema_mode(h1b.store.conn), "wave1c")
+                verify_sqlite_schema_hygiene(h1b.store.conn)
+                fk_after_ok = h1b.store.conn.execute("PRAGMA foreign_keys").fetchone()
+                self.assertEqual(next(iter(fk_after_ok.values())), 1)
+                self.assertEqual(h1b.store.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+                for item_id in (p_a.item_id, p_b.item_id):
+                    row = h1b.store.conn.execute(
+                        "SELECT audience_role FROM human_inbox_items WHERE item_id = ?", (item_id,)
+                    ).fetchone()
+                    self.assertEqual(row["audience_role"], "host_internal")
+                for tok in (p_a.awakeable_ref, p_b.awakeable_ref):
+                    aw = h1b.store.conn.execute(
+                        "SELECT item_id FROM workflow_awakeables WHERE token_hash = ?", (tok,)
+                    ).fetchone()
+                    self.assertIsNone(aw["item_id"])
+            finally:
+                h1b.close()
+
+    def test_schema_selector_rejects_extra_index_trigger_or_comment_tamper(self) -> None:
+        self.assertEqual(detect_inbox_schema_mode(self.h.store.conn), "wave1c")
+        # Extra index on human_inbox_items -> invalid -> INTERNAL
+        self.h.store.conn.execute(
+            "CREATE INDEX idx_extra_rogue ON human_inbox_items (created_at_us)"
+        )
+        self.assertEqual(detect_inbox_schema_mode(self.h.store.conn), "invalid")
+        with self.assertRaises(InboxResolveError) as ctx_int:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id="gate_missing",
+                    owner_scope="run:none",
+                    action_id="reject",
+                    pins=AnomalyPinAssertion(
+                        displayed_item_revision=1, displayed_content_digest="0" * 64
+                    ),
+                ),
+            )
+        self.assertEqual(ctx_int.exception.code, ERR_INTERNAL)
+
+    def test_repin_on_revision_bump_never_launders_preexisting_tamper(self) -> None:
+        # 1. Valid code_review row: supersede bumps revision 1->2 and re-pins review_pin_v2_sha256
+        r1, _, _, _, p1 = self.h.start_run_at_gate(instance_name="inst-repin-ok")
+        with self.h.store.write_tx() as conn:
+            supersede_gate_in_tx(
+                conn,
+                run_id=r1,
+                awakeable_ref=p1.awakeable_ref,
+                new_status="superseded",
+                reason="test_repin",
+                now_us=self.h.clock.wall_us(),
+            )
+            row1 = conn.execute(
+                "SELECT item_revision, review_pin_v2_sha256 FROM human_inbox_items WHERE item_id = ?",
+                (p1.item_id,),
+            ).fetchone()
+        self.assertEqual(int(row1["item_revision"]), 2)
+        self.assertNotEqual(str(row1["review_pin_v2_sha256"]), p1.review_pin_v2_sha256)
+
+        # 2. Tampered row: supersede bumps revision 1->2 but leaves tampered review_pin_v2_sha256 UNCHANGED!
+        r2, _, _, _, p2 = self.h.start_run_at_gate(instance_name="inst-repin-tamper")
+        corrupt_pin = "f" * 64
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                (corrupt_pin, p2.item_id),
+            )
+            supersede_gate_in_tx(
+                conn,
+                run_id=r2,
+                awakeable_ref=p2.awakeable_ref,
+                new_status="superseded",
+                reason="test_no_launder",
+                now_us=self.h.clock.wall_us(),
+            )
+            row2 = conn.execute(
+                "SELECT item_revision, review_pin_v2_sha256 FROM human_inbox_items WHERE item_id = ?",
+                (p2.item_id,),
+            ).fetchone()
+        self.assertEqual(int(row2["item_revision"]), 2)
+        self.assertEqual(str(row2["review_pin_v2_sha256"]), corrupt_pin)
+
+    def test_prdn_repo_id_lowercase_and_held_apart_reread_and_orphan_spool_gc(self) -> None:
+        # 1. prdn-repo-id-lowercase
+        self.assertIsNone(REPO_ID_RE.fullmatch("Oc-Sandbox"))
+        with self.assertRaises(WorkflowSchemaError):
+            validate_run_parameters_wave1(_make_params(repo_id="Oc-Sandbox"))
+        # Stored uppercase repo_id classifies as malformed_pin_input
+        r_uc, _, _, _, p_uc = self.h.start_run_at_gate(instance_name="inst-upper-repo")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET expected_repo_id = 'Oc-Sandbox' WHERE item_id = ?",
+                (p_uc.item_id,),
+            )
+            row = conn.execute(
+                "SELECT * FROM human_inbox_items WHERE item_id = ?", (p_uc.item_id,)
+            ).fetchone()
+            cls = classify_pin_state(conn, row)
+        self.assertEqual(cls.pin_state, "anomaly")
+        self.assertEqual(cls.anomaly_reason, "malformed_pin_input")
+        # Mark r_uc terminal so part 2 tests only r_elig + r_held
+        with self.h.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET status = 'failed' WHERE run_id = ?", (r_uc,))
+
+        # 2. Resume card reachable_effects + instance_name + held-apart CARD_SUPERSEDED re-read
+        # Plus boot-exclusive orphan gate-spool GC!
+        r_elig, _, _, _, _ = self.h.start_run_at_gate(instance_name="inst-res-elig")
+        r_held, _, _, _, _ = self.h.start_run_at_gate(instance_name="inst-res-held")
+
+        orphan_tmp = self.h.state_dir / "inbox-spool" / r_elig / "gates" / ".tmp-abcdef1234567890"
+        orphan_tmp.mkdir(parents=True, mode=0o700)
+        (orphan_tmp / "leftover").write_bytes(b"junk")
+        orphan_run_dir = self.h.state_dir / "inbox-spool" / "wfrun_dead0000"
+        orphan_run_dir.mkdir(mode=0o700)
+        os.chmod(orphan_run_dir, 0o700)
+        orphan_gates_dir = orphan_run_dir / "gates"
+        orphan_gates_dir.mkdir(mode=0o700)
+        os.chmod(orphan_gates_dir, 0o700)
+        orphan_run_gate = orphan_gates_dir / "gate_000000000000000000000000"
+        orphan_run_gate.mkdir(mode=0o700)
+        (orphan_run_gate / "manifest.json").write_bytes(b"{}")
+        os.chmod(orphan_run_gate, 0o500)
+
+        boot_res = self.h.restart.boot_workflow_engine()
+        self.assertEqual(boot_res.mode, "ready")
+        self.assertFalse(orphan_tmp.exists())
+        self.assertFalse(orphan_run_gate.exists())
+        self.assertIn("wfrun_dead0000", boot_res.spool_cleanup_report.removed_orphan_runs)
+        # Live open gate spool for r_elig MUST still exist!
+        self.assertTrue((self.h.state_dir / "inbox-spool" / r_elig / "gates").exists())
+
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET pause_reasons_json = '[\"lease_reconfirm_required\", \"operator_paused\"]' "
+                "WHERE run_id = ?",
+                (r_held,),
+            )
+        card = self.h.restart.build_resume_batch_card(self.h.op_session)
+        self.assertEqual(len(card.eligible_entries), 1)
+        self.assertEqual(card.eligible_entries[0].instance_name, "inst-res-elig")
+        self.assertEqual(
+            set(card.eligible_entries[0].reachable_effects),
+            set(self.h.plan.reachable_effects),
+        )
+        wire_card = resume_batch_card_to_wire(card)
+        self.assertEqual(wire_card["eligible_entries"][0]["instance_name"], "inst-res-elig")
+        self.assertEqual(len(card.excluded_runs_with_reasons), 1)
+        self.assertEqual(card.excluded_runs_with_reasons[0].run_id, r_held)
+
+        # Mutate held-apart run's state_version -> approve_resume_batch MUST refuse CARD_SUPERSEDED!
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET state_version = state_version + 1 WHERE run_id = ?",
+                (r_held,),
+            )
+        with self.assertRaises(WorkflowStaleError) as ctx_held:
+            self.h.restart.approve_resume_batch(
+                self.h.op_session,
+                card_id=card.card_id,
+                card_digest=card.card_digest,
+                selected_run_ids=[r_elig],
+            )
+        self.assertEqual(ctx_held.exception.code, ERR_CARD_SUPERSEDED)
+
+    def test_dashboard_wire_adapter_workflow_start_and_inbox_resolve_in_tx(self) -> None:
+        # 1. START_INPUTS_INVALID with field/reason for uppercase repo_id
+        with self.assertRaises(DashboardWireError) as ctx_uc:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs=_make_params(instance_name="inst-wire-1", repo_id="Bad-Repo"),
+                op_id="op_start_1",
+            )
+        self.assertEqual(ctx_uc.exception.code, ERR_START_INPUTS_INVALID)
+        self.assertEqual(ctx_uc.exception.field, "repo_id")
+        self.assertEqual(ctx_uc.exception.to_wire_dict()["field"], "repo_id")
+
+        # 2. user/ workflow -> OP_DISABLED; stale digest -> DIGEST_MISMATCH
+        with self.assertRaises(DashboardWireError) as ctx_user:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id="user/custom",
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs=_make_params(instance_name="inst-wire-2"),
+                op_id="op_start_2",
+            )
+        self.assertEqual(ctx_user.exception.code, ERR_OP_DISABLED)
+
+        with self.assertRaises(DashboardWireError) as ctx_dig:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest="0" * 64,
+                inputs=_make_params(instance_name="inst-wire-2"),
+                op_id="op_start_2",
+            )
+        self.assertEqual(ctx_dig.exception.code, ERR_DIGEST_MISMATCH)
+
+        # 3. Valid start -> proposes without inserting any workflow_runs row; different brief on same instance -> START_ALREADY_PENDING
+        out = self.h.adapter.workflow_start(
+            self.h.operator_dash,
+            workflow_id=self.h.plan.workflow_id,
+            expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+            inputs=_make_params(instance_name="inst-wire-ok"),
+            op_id="op_start_ok",
+        )
+        req_id = out["data"]["request_id"]
+        self.assertEqual(
+            out["data"]["invalidates"], [{"key": req_id, "topic": "approvals"}]
+        )
+        run_id_derived = derive_start_run_id("op_start_ok")
+        with self.h.store.read_conn() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM workflow_runs WHERE run_id = ?", (run_id_derived,)).fetchone()
+            )
+        with self.assertRaises(DashboardWireError) as ctx_dup:
+            self.h.adapter.workflow_start(
+                self.h.operator_dash,
+                workflow_id=self.h.plan.workflow_id,
+                expected_workflow_plan_digest=self.h.plan.workflow_plan_digest,
+                inputs={**_make_params(instance_name="inst-wire-ok"), "task_brief_md": "Different brief"},
+                op_id="op_start_dup",
+            )
+        self.assertEqual(ctx_dup.exception.code, ERR_START_ALREADY_PENDING)
+
+        # 4. Wire inbox_resolve executes on_commit_in_tx inside the same SQLite transaction
+        run_id, _, lane_seq, spool, posted = self.h.start_run_at_gate(instance_name="inst-wire-res")
+        pins = self.h.build_normal_pins(run_id, posted.item_id)
+        committed_hooks: list[tuple[bool, str]] = []
+
+        def _hook(conn: sqlite3.Connection, res: Any) -> None:
+            committed_hooks.append((conn.in_transaction, res.item_id))
+
+        wire_res = self.h.adapter.inbox_resolve(
+            self.h.operator_dash,
+            self.h.session,
+            {
+                "action_id": "reject",
+                "displayed_content_digest": pins.displayed_content_digest,
+                "displayed_item_revision": pins.displayed_item_revision,
+                "expected_artifact_digest": pins.expected_artifact_digest,
+                "expected_base_commit_sha": pins.expected_base_commit_sha,
+                "expected_commit_sha": pins.expected_commit_sha,
+                "expected_lane_seq": lane_seq,
+                "expected_repo_id": pins.expected_repo_id,
+                "expected_tree_oid": pins.expected_tree_oid,
+                "gate_kind": "code_review",
+                "item_id": posted.item_id,
+                "owner_scope": f"run:{run_id}",
+                "pin_state": "normal",
+                "review_pin_v2_sha256": pins.review_pin_v2_sha256,
+            },
+            on_commit_in_tx=_hook,
+        )
+        self.assertEqual(wire_res["action_id"], "reject")
+        self.assertEqual(committed_hooks, [(True, posted.item_id)])
+
+    def test_ruling_6_7_row4_missing_run_and_row10_pre66_plan_and_normal_matrix(self) -> None:
+        # 1. Row 4: missing run_row beats Row 9 (damaged snapshot) -> STEP_SUPERSEDED with 0 mutation
+        r4, _, _, _, p4 = self.h.start_run_at_gate(instance_name="inst-row4")
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, p4.item_id),
+            )
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                (self.h.plan.workflow_plan_digest,),
+            )
+        # Delete workflow_runs row BEFORE get_item so anomaly_reason='run_not_found' digest matches
+        self.h.store.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.h.store.write_tx() as conn:
+                conn.execute("DELETE FROM workflow_runs WHERE run_id = ?", (r4,))
+        finally:
+            self.h.store.conn.execute("PRAGMA foreign_keys = ON")
+        v4 = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{r4}", item_id=p4.item_id
+        )
+        self.assertEqual(v4["actions"], [])
+        self.assertEqual(v4["anomaly_reason"], "workflow_run_missing")
+        before4 = _snapshot_core_tables(self.h.store.conn)
+        with self.assertRaises(InboxResolveError) as ctx4:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=p4.item_id,
+                    owner_scope=f"run:{r4}",
+                    action_id="reject",
+                    pins=AnomalyPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=str(v4["content_digest"]),
+                    ),
+                ),
+            )
+        self.assertEqual(ctx4.exception.code, ERR_STEP_SUPERSEDED)
+        self.assertEqual(before4, _snapshot_core_tables(self.h.store.conn))
+        # Restore snapshot for subsequent checks
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (canonical_json_str(self.h.plan.to_lock_dict()), self.h.plan.workflow_plan_digest),
+            )
+
+        # 2. Row 10: pre-6.6 plan snapshot lacking reject on the gate -> actions=[], resolve refuses INVALID_ACTION_FOR_REVISION
+        r10, _, _, _, p10 = self.h.start_run_at_gate(instance_name="inst-row10")
+        lock_copy = copy.deepcopy(self.h.plan.to_lock_dict())
+        for st in lock_copy["plan_body"]["states"]:
+            if st["name"] == "prd_human_review":
+                st["actions"] = ["approve", "request_changes"]
+        lock_copy["plan_body"]["transitions"] = [
+            tr
+            for tr in lock_copy["plan_body"]["transitions"]
+            if not (tr["src"] == "prd_human_review" and tr["when"] == "gate_reject")
+        ]
+        new_plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, lock_copy["plan_body"])
+        lock_copy["workflow_plan_digest"] = new_plan_digest
+        new_plan_json = canonical_json_str(lock_copy)
+        with self.h.store.write_tx() as conn:
+            orig_snap = conn.execute(
+                "SELECT * FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
+                (self.h.plan.workflow_plan_digest,),
+            ).fetchone()
+            assert orig_snap is not None
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance,
+                    plan_json, created_at_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_plan_digest,
+                    self.h.plan.spec_digest,
+                    self.h.plan.workflow_id,
+                    orig_snap["workflow_rev"],
+                    self.h.plan.semantics_version,
+                    self.h.plan.route_kind,
+                    orig_snap["source_provenance"],
+                    new_plan_json,
+                    self.h.clock.wall_us(),
+                ),
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = ?",
+                (new_plan_digest, r10),
+            )
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                ("0" * 64, p10.item_id),
+            )
+        grant10 = self.h.lease_port.get_grant(r10)
+        assert grant10 is not None
+        self.h.lease_port._grants[r10] = replace(grant10, workflow_plan_digest=new_plan_digest)
+        v10 = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{r10}", item_id=p10.item_id
+        )
+        self.assertEqual(v10["actions"], [])
+        before10 = _snapshot_core_tables(self.h.store.conn)
+        with self.assertRaises(InboxResolveError) as ctx10:
+            self.h.inbox.resolve_item(
+                self.h.operator_dash,
+                self.h.session,
+                InboxResolveCommand(
+                    item_id=p10.item_id,
+                    owner_scope=f"run:{r10}",
+                    action_id="reject",
+                    pins=AnomalyPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=str(v10["content_digest"]),
+                    ),
+                ),
+            )
+        self.assertEqual(ctx10.exception.code, ERR_INVALID_ACTION_FOR_REVISION)
+        self.assertEqual(before10, _snapshot_core_tables(self.h.store.conn))
+
+        # 3. Normal-path matrix across approve / request_changes / reject (rows 1, 2, 3, 5)
+        for action_id in ("approve", "request_changes", "reject"):
+            rn, _, _, _, pn = self.h.start_run_at_gate(
+                instance_name=f"inst-norm-{action_id.replace('_', '-')}"
+            )
+            pins_n = self.h.build_normal_pins(rn, pn.item_id)
+            with self.h.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' "
+                    "WHERE run_id = ?",
+                    (rn,),
+                )
+            with self.assertRaises(InboxResolveError) as ctx_p:
+                self.h.inbox.resolve_item(
+                    self.h.operator_dash,
+                    self.h.session,
+                    InboxResolveCommand(
+                        item_id=pn.item_id,
+                        owner_scope=f"run:{rn}",
+                        action_id=action_id,
+                        pins=pins_n,
+                    ),
+                )
+            self.assertEqual(ctx_p.exception.code, ERR_RUN_PAUSED)
+
+    def test_interim_wave1b_normal_path_awakeable_auth_and_order_before_paused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            h1b = _Wave1CHarness(td, schema_mode="wave1b")
+            try:
+                # 1. HOST_INTERNAL awakeable + paused run -> Row 1 UNAUTHORIZED wins over RUN_PAUSED with 0 spool hash
+                r1, _, _, _, p1 = h1b.start_run_at_gate(instance_name="inst-1b-host")
+                pins1 = h1b.build_normal_pins(r1, p1.item_id)
+                with h1b.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_awakeables SET allowed_resolver_role = 'HOST_INTERNAL' WHERE token_hash = ?",
+                        (p1.awakeable_ref,),
+                    )
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' "
+                        "WHERE run_id = ?",
+                        (r1,),
+                    )
+                spool_calls: list[str] = []
+                orig_hash = h1b.inbox._hash_spool_outside_mutex
+                try:
+                    def _spy(*args: Any, **kwargs: Any) -> Any:
+                        spool_calls.append("hashed")
+                        return orig_hash(*args, **kwargs)
+
+                    h1b.inbox._hash_spool_outside_mutex = _spy  # type: ignore[method-assign]
+                    with self.assertRaises(InboxResolveError) as ctx1:
+                        h1b.inbox.resolve_item(
+                            h1b.operator_dash,
+                            h1b.session,
+                            InboxResolveCommand(
+                                item_id=p1.item_id,
+                                owner_scope=f"run:{r1}",
+                                action_id="approve",
+                                pins=pins1,
+                            ),
+                        )
+                    self.assertEqual(ctx1.exception.code, ERR_UNAUTHORIZED)
+                    self.assertEqual(spool_calls, [])
+                finally:
+                    h1b.inbox._hash_spool_outside_mutex = orig_hash  # type: ignore[method-assign]
+
+                # 2. Missing awakeable on Wave 1B normal path -> UNAUTHORIZED
+                r2, _, _, _, p2 = h1b.start_run_at_gate(instance_name="inst-1b-miss")
+                pins2 = h1b.build_normal_pins(r2, p2.item_id)
+                h1b.store.conn.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    with h1b.store.write_tx() as conn:
+                        conn.execute(
+                            "DELETE FROM workflow_awakeables WHERE token_hash = ?",
+                            (p2.awakeable_ref,),
+                        )
+                finally:
+                    h1b.store.conn.execute("PRAGMA foreign_keys = ON")
+                with self.assertRaises(InboxResolveError) as ctx2:
+                    h1b.inbox.resolve_item(
+                        h1b.operator_dash,
+                        h1b.session,
+                        InboxResolveCommand(
+                            item_id=p2.item_id,
+                            owner_scope=f"run:{r2}",
+                            action_id="approve",
+                            pins=pins2,
+                        ),
+                    )
+                self.assertEqual(ctx2.exception.code, ERR_UNAUTHORIZED)
+            finally:
+                h1b.close()
+
+    def test_repin_on_resolve_and_escalate_keeps_v2_pin_valid(self) -> None:
+        # 1. Resolve bumps item_revision -> 2 and keeps review_pin_v2_sha256 valid for rev 2
+        r1, _, _, sp1, p1 = self.h.start_run_at_gate(instance_name="inst-repin-res")
+        pins1 = self.h.build_normal_pins(r1, p1.item_id)
+        old_pin1 = pins1.review_pin_v2_sha256
+        self.h.inbox.read_artifact_page(
+            self.h.operator_dash,
+            self.h.session,
+            owner_scope=f"run:{r1}",
+            item_id=p1.item_id,
+            blob_sha256=sp1.diff_digest,
+            cursor=0,
+        )
+        self.h.inbox.resolve_item(
+            self.h.operator_dash,
+            self.h.session,
+            InboxResolveCommand(
+                item_id=p1.item_id,
+                owner_scope=f"run:{r1}",
+                action_id="approve",
+                pins=pins1,
+            ),
+        )
+        with self.h.store.read_conn() as conn:
+            row1 = conn.execute(
+                "SELECT * FROM human_inbox_items WHERE item_id = ?", (p1.item_id,)
+            ).fetchone()
+            assert row1 is not None
+            self.assertEqual(int(row1["item_revision"]), 2)
+            self.assertNotEqual(str(row1["review_pin_v2_sha256"]), old_pin1)
+            self.assertEqual(classify_pin_state(conn, row1).pin_state, "normal")
+
+        # 2. Timeout escalate bumps item_revision -> 2 and re-pins cleanly
+        r2, _, _, _, p2 = self.h.start_run_at_gate(instance_name="inst-repin-esc")
+        old_pin2 = self.h.build_normal_pins(r2, p2.item_id).review_pin_v2_sha256
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_awakeables SET expires_at_us = ? WHERE token_hash = ?",
+                (self.h.clock.wall_us() - 1, p2.awakeable_ref),
+            )
+        self.h.clock.advance_us(10)
+        with self.h.store.write_tx() as conn:
+            run_row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (r2,)).fetchone()
+            awk_row = conn.execute(
+                "SELECT * FROM workflow_awakeables WHERE token_hash = ?", (p2.awakeable_ref,)
+            ).fetchone()
+            step_row = conn.execute(
+                "SELECT * FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                (r2, str(awk_row["step_id"])),
+            ).fetchone()
+            assert run_row is not None and awk_row is not None and step_row is not None
+            self.h.engine._escalate_awakeable_in_tx(
+                conn,
+                run=run_row,
+                aw=awk_row,
+                step=step_row,
+                now_us=self.h.clock.wall_us(),
+            )
+        with self.h.store.read_conn() as conn:
+            row2 = conn.execute(
+                "SELECT * FROM human_inbox_items WHERE item_id = ?", (p2.item_id,)
+            ).fetchone()
+            assert row2 is not None
+            self.assertEqual(int(row2["item_revision"]), 2)
+            self.assertNotEqual(str(row2["review_pin_v2_sha256"]), old_pin2)
+            self.assertEqual(classify_pin_state(conn, row2).pin_state, "normal")
+
+
+if __name__ == "__main__":
+    unittest.main()

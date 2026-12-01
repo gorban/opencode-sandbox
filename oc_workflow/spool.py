@@ -993,3 +993,153 @@ def prepare_gate_spool(
         verify_evidence_digest=str(expected_manifest[_KEY_VERIFY_DIGEST]),
         diff_too_large_for_dashboard=diff_too_large,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanSpoolCleanupReport:
+    """Summary of boot-exclusive orphan $STATE/inbox-spool/ cleanup."""
+
+    removed_tmp_dirs: tuple[str, ...] = ()
+    removed_orphan_items: tuple[str, ...] = ()
+    removed_orphan_runs: tuple[str, ...] = ()
+
+
+def _listdir_fd_fresh(dir_fd: int) -> list[str]:
+    """Reopen '.' via O_NOFOLLOW before os.listdir so Btrfs/tmpfs dir offsets start at 0."""
+    dup_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        return sorted(os.listdir(dup_fd))
+    finally:
+        os.close(dup_fd)
+
+
+def _remove_immutable_gate_dir(gates_fd: int, item_name: str, *, expected_uid: int) -> bool:
+    """Safely chmod 0o700 + unlink files + rmdir a published 0o500 gate spool dir."""
+    try:
+        item_fd = open_verified_dir_fd(gates_fd, item_name, expected_uid=expected_uid)
+    except (WorkspaceProbeError, OSError):
+        return False
+    try:
+        os.fchmod(item_fd, 0o700)
+        for entry in _listdir_fd_fresh(item_fd):
+            st = os.lstat(entry, dir_fd=item_fd)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(entry, dir_fd=item_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(item_fd)
+    try:
+        os.rmdir(item_name, dir_fd=gates_fd)
+        return True
+    except OSError:
+        return False
+
+
+def _sweep_run_gates_dir(
+    gates_fd: int,
+    *,
+    run_name: str,
+    run_is_live: bool,
+    open_gate_item_ids: frozenset[str],
+    expected_uid: int,
+    removed_tmp: list[str],
+    removed_items: list[str],
+) -> None:
+    for entry in _listdir_fd_fresh(gates_fd):
+        if _is_valid_stage_dir_name(entry):
+            cleanup_stage_dir(gates_fd, entry)
+            removed_tmp.append(f"{run_name}/{entry}")
+            continue
+        if not run_is_live or entry not in open_gate_item_ids:
+            if _remove_immutable_gate_dir(gates_fd, entry, expected_uid=expected_uid):
+                removed_items.append(f"{run_name}/{entry}")
+
+
+def _try_rmdir(parent_fd: int, name: str) -> bool:
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_single_run_spool_dir(
+    spool_fd: int,
+    *,
+    run_name: str,
+    run_is_live: bool,
+    open_gate_item_ids: frozenset[str],
+    expected_uid: int,
+    removed_tmp: list[str],
+    removed_items: list[str],
+    removed_runs: list[str],
+) -> None:
+    try:
+        validate_safe_slug(run_name, label=_KEY_RUN_ID)
+        run_fd = open_verified_dir_fd(spool_fd, run_name, expected_uid=expected_uid)
+    except WorkspaceProbeError:
+        return
+    try:
+        try:
+            gates_fd = open_verified_dir_fd(run_fd, _GATES_DIRNAME, expected_uid=expected_uid)
+        except WorkspaceProbeError:
+            gates_fd = -1
+        if gates_fd >= 0:
+            try:
+                _sweep_run_gates_dir(
+                    gates_fd,
+                    run_name=run_name,
+                    run_is_live=run_is_live,
+                    open_gate_item_ids=open_gate_item_ids,
+                    expected_uid=expected_uid,
+                    removed_tmp=removed_tmp,
+                    removed_items=removed_items,
+                )
+            finally:
+                os.close(gates_fd)
+            if not run_is_live:
+                _try_rmdir(run_fd, _GATES_DIRNAME)
+    finally:
+        os.close(run_fd)
+    if not run_is_live and _try_rmdir(spool_fd, run_name):
+        removed_runs.append(run_name)
+
+
+def cleanup_orphan_gate_spools(
+    state_root: Path,
+    *,
+    live_run_ids: frozenset[str],
+    open_gate_item_ids: frozenset[str],
+    expected_uid: int | None = None,
+) -> OrphanSpoolCleanupReport:
+    """Boot-exclusive GC sweeping stale .tmp-* dirs and orphan closed-gate spools."""
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    root_fd = open_trusted_dir_nofollow(state_root, max_mode_mask=0o077)
+    removed_tmp: list[str] = []
+    removed_items: list[str] = []
+    removed_runs: list[str] = []
+    spool_fd = -1
+    try:
+        try:
+            spool_fd = open_verified_dir_fd(root_fd, _INBOX_SPOOL_DIRNAME, expected_uid=uid)
+        except WorkspaceProbeError:
+            return OrphanSpoolCleanupReport()
+        for run_name in _listdir_fd_fresh(spool_fd):
+            _cleanup_single_run_spool_dir(
+                spool_fd,
+                run_name=run_name,
+                run_is_live=run_name in live_run_ids,
+                open_gate_item_ids=open_gate_item_ids,
+                expected_uid=uid,
+                removed_tmp=removed_tmp,
+                removed_items=removed_items,
+                removed_runs=removed_runs,
+            )
+    finally:
+        _close_fds(spool_fd, root_fd)
+    return OrphanSpoolCleanupReport(
+        removed_tmp_dirs=tuple(removed_tmp),
+        removed_orphan_items=tuple(removed_items),
+        removed_orphan_runs=tuple(removed_runs),
+    )
