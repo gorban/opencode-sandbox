@@ -298,6 +298,10 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Ordinary GPT and Gemini launch
 
+- [ ] Review the [shared Google relay startup contract](spikes/i4f/google-local-relay/STARTUP_GATE1.md)
+  before implementing held start, identity binding, strict readiness, and one-turn activation.
+  This design covers synthetic prepared turns only; physical custody, public launch and live
+  subscription inference remain open.
 - [ ] Obtain Gate 1 security and general review of the
   [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
   One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
