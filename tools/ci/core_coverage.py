@@ -74,9 +74,9 @@ def statement_free(source, name):
                         and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str))
 
 
-def read_bounded(path, name, budget):
-    """Read a regular file without following a link, refusing more than `budget` bytes."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+def read_bounded(item, name, budget, directory):
+    """Read a regular file in an open directory, without following a link, refusing more than `budget` bytes."""
+    descriptor = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
     with os.fdopen(descriptor, 'rb') as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise ValueError(f'Measured path {name} is not a regular file')
@@ -90,43 +90,60 @@ def _raise(error):
     raise error
 
 
-def package_sources(root, package):
-    """Every `.py` file under one measured package, in a stable order, after the link checks.
+class Inventory:
+    """One entry and byte budget shared by every measured package."""
 
-    Yields nothing for a package that does not exist. Refuses a linked or non-directory package,
-    any link or special file inside it, and more than INVENTORY_ENTRY_LIMIT entries.
+    def __init__(self):
+        self.entries = self.bytes = 0
+
+    def count(self, entries):
+        self.entries += entries
+        if self.entries > INVENTORY_ENTRY_LIMIT:
+            raise ValueError('Measured packages exceed the inventory entry limit')
+
+    def read(self, item, name, directory):
+        source = read_bounded(item, name, INVENTORY_BYTE_LIMIT - self.bytes, directory)
+        self.bytes += len(source)
+        return source
+
+
+def package_sources(root, package, inventory):
+    """Yield `(name, source)` for every `.py` file under one measured package, in a stable order.
+
+    The walk holds each directory open and checks and reads its entries through that descriptor,
+    so a parent swapped for a link cannot redirect a read. It yields nothing for a package that
+    does not exist, and refuses a linked or non-directory package, any link or special file
+    inside it, and an inventory beyond the shared limits.
     """
     top = root / package
     if top.is_symlink() or (top.exists() and not top.is_dir()):
         raise ValueError(f'Measured package {package} is not a directory')
     if not top.exists():
         return
-    entries = 0
-    for directory, folders, files in os.walk(top, onerror=_raise, followlinks=False):
+    for directory, folders, files, descriptor in os.fwalk(top, onerror=_raise, follow_symlinks=False):
         folders.sort()
-        entries += len(folders) + len(files)
-        if entries > INVENTORY_ENTRY_LIMIT:
-            raise ValueError('Measured packages exceed the inventory entry limit')
-        paths = [Path(directory, item) for item in (*folders, *files)]
-        unsafe = [path for path in paths if path.is_symlink() or not (path.is_dir() or path.is_file())]
-        if unsafe:
-            raise ValueError(f'Measured path {unsafe[0].relative_to(root).as_posix()} is not a regular file')
-        yield from (Path(directory, item) for item in sorted(files) if item.endswith('.py'))
+        inventory.count(len(folders) + len(files))
+        for item in (*folders, *files):
+            mode = os.stat(item, dir_fd=descriptor, follow_symlinks=False).st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError(f'Measured path {Path(directory, item).relative_to(root).as_posix()} '
+                                 'is not a regular file')
+        for item in sorted(name for name in files if name.endswith('.py')):
+            name = Path(directory, item).relative_to(root).as_posix()
+            yield name, inventory.read(item, name, descriptor)
 
 
 def measured_files(root):
     """The files a report must hold: those with coverable lines, and the statement-free ones.
 
     Refuses a link anywhere in a measured package, including the package itself, and an inventory
-    beyond the fixed entry and byte limits. A package that does not exist contributes no file.
+    beyond the fixed entry and byte limits, which all packages share. A package that does not
+    exist contributes no file.
     """
     required, empty = set(CORES), set()
-    size = 0
+    inventory = Inventory()
     for package in PACKAGES:
-        for path in package_sources(root, package):
-            name = path.relative_to(root).as_posix()
-            source = read_bounded(path, name, INVENTORY_BYTE_LIMIT - size)
-            size += len(source)
+        for name, source in package_sources(root, package, inventory):
             (empty if statement_free(source, name) else required).add(name)
     return required, empty
 

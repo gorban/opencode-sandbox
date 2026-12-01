@@ -441,8 +441,10 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     root core must still have its own branch data (PR #229 review, P2).
   - The inventory of measured files refuses a link anywhere in a measured package, including a
     linked package directory, and anything but regular files and directories. It stops at 5,000
-    entries or 32 MB. The consumer's checkout is already a bounded regular-file tree, but
-    `coverage_check.py` reads an ordinary checkout (PR #229 review, P3).
+    entries or 32 MB, one budget shared by all measured packages. It holds each directory open
+    and checks and reads its entries through that descriptor, so a parent swapped mid-walk cannot
+    redirect a read. The consumer's checkout is already a bounded regular-file tree, but
+    `coverage_check.py` reads an ordinary checkout (PR #229 review, P3s).
   - Two lines of unreachable code were restructured, not excluded: the trailing `raise` in
     `fixture_protocol.read_answer` and the `parent is None` check in
     `PinnedProfile.verify_directory`. A contract test rejects `pragma: no cover` in measured files.

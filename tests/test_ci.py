@@ -126,6 +126,52 @@ class CoverageTests(unittest.TestCase):
                 patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True):
             self.assertEqual(core_coverage.measured_files(Path(directory)), (set(core_coverage.CORES), set()))
 
+    def test_inventory_limits_are_shared_by_all_measured_packages(self):
+        # PR #229 re-review: the entry limit is one budget across packages, not one per package.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'one': (), 'two': ()}, clear=True), \
+                patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 6):
+            root = Path(directory)
+            for package in ('one', 'two'):
+                (root / package).mkdir()
+                for index in range(4):
+                    (root / package / f'm{index}.py').write_text('x = 1\n')
+            with self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.measured_files(root)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'one': (), 'two': ()}, clear=True), \
+                patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 10):
+            root = Path(directory)
+            for package in ('one', 'two'):
+                (root / package).mkdir()
+                (root / package / 'm.py').write_text('x = 1\n')
+            with self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.measured_files(root)
+
+    def test_inventory_reads_each_file_through_its_open_directory(self):
+        # PR #229 re-review: no read resolves a parent path again after the walk checked it.
+        opened = []
+        real_open = os.open
+
+        def record(path, flags, *args, dir_fd=None, **kwargs):
+            if dir_fd is not None or str(path).endswith('.py'):
+                opened.append((str(path), dir_fd, flags))
+            return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage.os, 'open', side_effect=record):
+            root = Path(directory)
+            self.package_tree(root)
+            core_coverage.measured_files(root)
+        reads = [(path, fd) for path, fd, flags in opened if path.endswith('.py')]
+        self.assertEqual(sorted(path for path, _fd in reads),
+                         ['__init__.py', 'code.py', 'deep.py', 'empty.py'])
+        for path, fd, flags in opened:
+            if path.endswith('.py'):
+                self.assertIsInstance(fd, int)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+
     def test_byte_limit_applies_before_a_large_file_is_read_whole(self):
         # PR #229 re-review: read at most the remaining budget plus one byte, never the whole file.
         with tempfile.TemporaryDirectory() as directory, \
