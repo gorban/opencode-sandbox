@@ -21,13 +21,19 @@ TASK_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
 ANALYSIS_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
 SKEW = timedelta(seconds=10)
 METRICS = 'lines_to_cover,uncovered_lines,conditions_to_cover,uncovered_conditions'
+# The CI consumer sets a read-only Actions token here. The host publisher leaves it unset.
+GITHUB_TOKEN = None
 
 
 def download(url, limit, *, mode='api'):
     tooling = Path(__file__).resolve().parent
+    payload = None
+    if mode == 'api' and GITHUB_TOKEN and urlsplit(url).netloc == 'api.github.com':
+        mode, payload = 'github', GITHUB_TOKEN.encode('ascii') + b'\n'
     status, body, diagnostic = capture(
         [sys.executable, '-IB', str(tooling / 'sonar_http.py'), url, str(limit), mode],
         cwd=tooling, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=12, limit=limit + 8,
+        payload=payload,
     )
     if status == 1 and re.fullmatch(rb'[345]\d{2}\n', diagnostic):
         raise HTTPError(url, int(diagnostic), 'Publisher API request failed', None, None)
@@ -146,21 +152,63 @@ def verify_metrics(revision, expected, required):
     return verified
 
 
-def gate_for(revision, analysis_id, expected_gate):
+def new_lines_to_cover(revision):
+    """Sonar's count of new coverable lines on a PR. Sonar omits the measure when there are none."""
+    result = sonar('measures/component', component=PROJECT, metricKeys='new_lines_to_cover',
+                   pullRequest=revision.number)['component']
+    measure = next((m for m in result['measures'] if m['metric'] == 'new_lines_to_cover'), None)
+    if measure is None:
+        return 0
+    value = measure.get('period', {}).get('value')
+    if value is None:
+        periods = measure.get('periods') or [{}]
+        value = periods[0].get('value')
+    if value is None or not re.fullmatch(r'\d{1,9}', value):
+        raise PublishError('Sonar reported an invalid count of new lines to cover')
+    return int(value)
+
+
+def gate_for(revision, analysis_id, expected_gate, coverable=None):
+    """Check the gate. With `coverable` (the CI consumer's own count), also check Sonar's count."""
     gate = sonar('qualitygates/project_status', analysisId=analysis_id)['projectStatus']
     if gate['status'] != expected_gate:
         raise PublishError('Published gate does not match the scanner result')
-    if revision.number is not None:
-        condition = next((c for c in gate['conditions'] if c['metricKey'] == 'new_coverage'), None)
-        if (gate.get('ignoredConditions') or not condition or condition.get('errorThreshold') != '100'
-                or condition.get('comparator') != 'LT' or condition['status'] not in ('OK', 'ERROR')):
-            raise PublishError('PR coverage condition is absent, waived or uncomputed')
-        value = Decimal(condition['actualValue'])
-        if (not value.is_finite() or not 0 <= value <= 100
-                or (value == 100) != (condition['status'] == 'OK')
-                or (expected_gate == 'OK' and value != 100)):
-            raise PublishError('Computed PR coverage does not match the native gate result')
+    if revision.number is None:
+        return gate
+    condition = next((c for c in gate['conditions'] if c['metricKey'] == 'new_coverage'), None)
+    if coverable is not None and nothing_to_cover(revision, gate, condition, coverable):
+        return gate
+    computed_coverage(gate, condition, expected_gate)
     return gate
+
+
+def reviewed_condition(condition):
+    return condition.get('errorThreshold') == '100' and condition.get('comparator') == 'LT'
+
+
+def nothing_to_cover(revision, gate, condition, coverable):
+    """True when the PR has no new coverable lines and Sonar agrees, so no value is expected."""
+    if gate.get('ignoredConditions'):
+        raise PublishError('Sonar ignored a quality gate condition')
+    if new_lines_to_cover(revision) != coverable:
+        raise PublishError('Sonar and the consumer disagree on new lines to cover')
+    if coverable or (condition is not None and 'actualValue' in condition):
+        return False
+    # Sonar leaves the condition out, or reports it without a value.
+    if condition is not None and (not reviewed_condition(condition) or condition['status'] != 'OK'):
+        raise PublishError('PR coverage condition is not the reviewed policy')
+    return True
+
+
+def computed_coverage(gate, condition, expected_gate):
+    if (gate.get('ignoredConditions') or not condition or not reviewed_condition(condition)
+            or condition['status'] not in ('OK', 'ERROR') or 'actualValue' not in condition):
+        raise PublishError('PR coverage condition is absent, waived or uncomputed')
+    value = Decimal(condition['actualValue'])
+    if (not value.is_finite() or not 0 <= value <= 100
+            or (value == 100) != (condition['status'] == 'OK')
+            or (expected_gate == 'OK' and value != 100)):
+        raise PublishError('Computed PR coverage does not match the native gate result')
 
 
 def check_context(check, revision):
@@ -201,7 +249,7 @@ def wait_for_check(revision, gate, since, previous_id):
     raise PublishError('A fresh native GitHub check was not observed on the approved revision')
 
 
-def confirm(revision, output, since, counts, required, previous_check_id):
+def confirm(revision, output, since, counts, required, previous_check_id, coverable=None):
     if len(output) != 2 or output[0] not in ('OK', 'ERROR') or not TASK_ID.fullmatch(output[1]):
         raise PublishError('Scanner did not emit a valid task receipt')
     gate, task = output
@@ -210,7 +258,7 @@ def confirm(revision, output, since, counts, required, previous_check_id):
         raise PublishError('Sonar did not expose the completed scanner task for verification')
     analysis_id, executed = observed
     identity = analysis_identity(revision, analysis_id, since, executed)
-    result = gate_for(revision, analysis_id, gate)
+    result = gate_for(revision, analysis_id, gate, coverable)
     matched = verify_metrics(revision, counts, required)
     check = wait_for_check(revision, gate, since, previous_check_id) if revision.number else None
     now = task_snapshot(revision, task, since)
