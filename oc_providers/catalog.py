@@ -1277,6 +1277,40 @@ def _discovery_suggestion(
     return sources[0], DiscoverySuggestionStatus.SELECTED
 
 
+def _validated_discovery_inputs(
+    config: DiscoveryConfig,
+    context: DiscoveryContext,
+    policy: DiscoveryPolicy,
+) -> tuple[
+    dict[tuple[ProviderId, str], DiscoveryInstance],
+    dict[ProviderId, str],
+    dict[tuple[ProviderId, str], RouteRule],
+]:
+    _require_discovery(type(context) is DiscoveryContext)
+    instances = _discovery_instances(config, context)
+    defaults = _discovery_defaults(config.provider_defaults, instances)
+    rules = _discovery_rules(policy, context, instances)
+    return instances, defaults, rules
+
+
+def resolve_ordinary_observation_targets(
+    *,
+    config: DiscoveryConfig,
+    context: DiscoveryContext,
+    policy: DiscoveryPolicy,
+    provider_filter: str = "",
+    selection: PersistedSelection | None = None,
+) -> tuple[DiscoveryTarget, ...]:
+    """Return model-free scopes to observe for this evaluation in configured order.
+
+    Each scope identifies required evidence only. Eligibility is evaluated by
+    the projector using the same inputs and the corresponding observations.
+    """
+    instances, defaults, _ = _validated_discovery_inputs(config, context, policy)
+    narrowed = _narrow_discovery(instances, defaults, provider_filter, selection)
+    return tuple(DiscoveryTarget(instance.kind, instance.label) for instance in narrowed.values())
+
+
 def project_ordinary_discovery(
     *,
     config: DiscoveryConfig,
@@ -1288,10 +1322,7 @@ def project_ordinary_discovery(
     saved_row: DiscoveryTarget | None = None,
 ) -> DiscoveryCatalog:
     """Project an inert catalog from coherent synthetic evidence, with no I/O or dispatch authority."""
-    _require_discovery(type(context) is DiscoveryContext)
-    instances = _discovery_instances(config, context)
-    defaults = _discovery_defaults(config.provider_defaults, instances)
-    rules = _discovery_rules(policy, context, instances)
+    instances, defaults, rules = _validated_discovery_inputs(config, context, policy)
     _validate_discovery_target(saved_row)
     narrowed = _narrow_discovery(instances, defaults, provider_filter, selection)
     by_scope = _discovery_observations(observations, narrowed, context)
