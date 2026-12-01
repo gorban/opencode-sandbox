@@ -114,4 +114,5 @@ Sonar settings.
 | PR has no Sonar check | Producer failed, fork run awaiting approval, or the run was skipped because the head or `main` moved | Fix tests, approve, or update the branch or re-run the producer |
 | "No verified K1-A baseline for main" | The `main` consumer failed or has not finished | Re-run the `main` producer, then re-run the PR's producer |
 | Authentication failure | Token expired or revoked | The owner rotates `SONAR_TOKEN` in the environment |
+| "Git tree contains an unsupported file mode or path", or "exceeds size limits" | The tree has a path or size the consumer refuses. The repository-tree test in `tests/test_sonar_ci.py` should have failed on the PR that added it | Roll back the switch if it is on. Rename the path, or change the bounds in `tools/ci/sonar_checkout.py` in a reviewed PR |
 | "Automatic Analysis is still enabled" | Variable on, automatic analysis on | Finish or roll back the switch |

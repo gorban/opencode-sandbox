@@ -317,6 +317,19 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   SHA and imported counters for each. If any case fails, roll back
   within the same window: unset the variable and turn automatic analysis back on. Re-run the
   producer on PRs that were open before the switch.
+  - First attempt, 2026-12-01 (PR #209 merged as `483f3ad`): failed on the first `main` run
+    and was rolled back within about two minutes. The consumer's tree check
+    (`sonar_checkout.parse_tree`) rejected `main` at `370d940`. A web-UI spike had added SvelteKit
+    route folders named `[section]`, and brackets were not allowed in a path. `main` had also
+    grown to 16.6 MB, over the 16 MB tree limit, so a second check would have failed next.
+    `validate` failed before any scan, so nothing reached Sonar and the token step never ran.
+    Every open PR kept its green check from automatic analysis.
+  - The fix (`sonar-ci-bracket-paths`) allows `[`, `]` and `=` in path components and raises
+    the bounds to 10,000 files and 64 MB, with a 4 MB listing cap. `.`, `..`, `.git`, links,
+    submodules, control characters, backslashes and wildcards stay rejected. A contract test now
+    runs `parse_tree` over the repository's own tree, so a PR that would break the consumer
+    fails its own tests. A dry run of the real checkout passed for `main` at `370d940`
+    (718 files) and for PR #211.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
@@ -679,6 +692,7 @@ scanner in its container, as with the publisher.
 | Scanner, network or Sonar error | Fails. A partial task is not confirmed | Re-run |
 | Token expired or revoked | Fails at authentication. The token is not printed | The owner rotates the Environment secret |
 | Green check left over after `main` advances | Not blocked while the merge-time gate is deferred. The `main` analysis after the merge shows any failure | Fix on `main`. Revisit (b) or (c) |
+| A path or size the tree check refuses ("Git tree contains an unsupported file mode or path", or "exceeds size limits") | `validate` fails before any scan | Roll back if it happens during the switch. The repository-tree contract test should catch it on the PR that adds the path |
 | Rootless Podman cannot run on `ubuntu-24.04` | Fails at qualification. The cutover stays blocked | Fix it, or design and review another scanner path |
 | Cutover qualification fails | The owner unsets the variable and turns automatic analysis back on in the same window | Fix, then re-review |
 
