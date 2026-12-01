@@ -350,7 +350,14 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   - `main`'s gate is `ERROR` under both methods. Automatic analysis already counted 1 new
     issue (a C const cast). The scanner adds 3 S3415 issues in spike scripts, and 97.2%
     coverage on new code, because the new-code definition is "previous version" and no
-    version was ever set. PR gates use only the PR's own changes, so this does not block PRs.
+    version was ever set. PR gates use only the PR's own changes.
+  - The PR #217 review found that a red `main` gate still blocked every PR. `scan` exited 1 for
+    any gate other than `OK`, so the receipt upload (GitHub's default `success()` condition)
+    was skipped, and PR runs accept only successful `main` runs. Now a verified `main` analysis
+    exits 0 and keeps its receipt whatever its gate says, with a warning naming the gate. The
+    receipt proves which analysis is `main`'s latest and what it imported, not that it passed.
+    Sonar's own check on the `main` commit still shows the failing gate. A PR's gate still
+    decides its run.
 - [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
@@ -708,6 +715,7 @@ scanner in its container, as with the publisher.
 | Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
 | Automatic analysis on, or the gate policy changed | Fails before the scanner | The owner restores the reviewed settings |
 | Small-change ignoring on (`ignoredConditions`) | Fails after the scan, so the check is not accepted | The owner turns the setting off |
+| `main`'s own gate is `ERROR` | The `main` run succeeds, keeps its baseline and warns. Sonar's check on the `main` commit shows the failure | Fix `main`'s issues or coverage. PRs are not blocked |
 | No newer App 12526 check after the scan, or one that disagrees with the gate | Fails | Re-run |
 | Documentation-only PR, or no new coverable lines | Published. The coverage condition is accepted without a value only if both counts are 0 | None needed |
 | Scanner, network or Sonar error | Fails. A partial task is not confirmed | Re-run |

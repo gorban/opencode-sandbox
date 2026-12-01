@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -517,6 +518,43 @@ class TrustedMeasurementTest(unittest.TestCase):
         self.assertEqual(seen['inputs'], ['coverage.xml', 'sonar-project.properties'])
         args = confirm.call_args.args
         self.assertEqual((args[4], args[5], args[6]), ({'oc_controller.py'}, 5, 2))
+
+    def scan_with_gate(self, gate, main):
+        with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main',
+                                      head_repository={'full_name': checkout.REPOSITORY})
+                         if main else None) as root:
+            os.environ['SONAR_TOKEN'] = 'secret-value'
+            opts = self.scan_setup(root)
+            if main:
+                ci.write_json(opts.input / 'receipt.json', receipt(
+                    event='push', head=MAIN, pr=None, branch='main', repository=checkout.REPOSITORY,
+                    merge_base=MAIN, new_coverable=None,
+                    report_sha256=sha256((opts.input / 'report.xml').read_bytes()).hexdigest()))
+            outcome = {'gate': gate, 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': 'now',
+                       'measures': {'oc_controller.py': CORE_COUNTS}}
+            with patch.object(ci.sandbox, 'private_store', self.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=[gate, 'T' * 12]), \
+                    patch.object(ci, 'admitted'), patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(cloud, 'native_check_id', return_value=5), \
+                    patch.object(cloud, 'confirm', return_value=outcome), \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                status = ci.scan(opts)
+            kept = opts.output / 'baseline.json'
+            return status, outputs(root), json.loads(kept.read_text()) if kept.exists() else None, stdout.getvalue()
+
+    def test_failing_main_gate_still_keeps_the_baseline(self):
+        # PR #217 review: main's gate was ERROR, and a failed scan step skipped the baseline upload,
+        # so no PR could ever find a baseline. The run must succeed once the analysis is verified.
+        status, out, kept, printed = self.scan_with_gate('ERROR', main=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(out, {'baseline': 'written'})
+        self.assertEqual((kept['main'], kept['analysis']), (MAIN, 'A' * 12))
+        self.assertIn('::warning::Main quality gate is ERROR', printed)
+        self.assertEqual(self.scan_with_gate('OK', main=True)[:2], (0, {'baseline': 'written'}))
+
+    def test_failing_pr_gate_still_fails_the_run_and_keeps_no_baseline(self):
+        status, out, kept, _ = self.scan_with_gate('ERROR', main=False)
+        self.assertEqual((status, out, kept), (1, {}, None))
 
     def test_moved_revision_skips_without_scanning(self):
         with actions_env() as root:

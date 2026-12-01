@@ -268,6 +268,20 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('retention-days: 90', upload)
         self.assertNotIn('sonar-baseline', '\n'.join(self.consumer_jobs['validate']))
 
+    def test_baseline_upload_depends_only_on_a_successful_main_scan(self):
+        # PR #217 review: the upload runs under GitHub's default success() condition, and PR runs
+        # look only for successful main runs. So the main scan step must exit 0 once the analysis
+        # is verified, whatever main's gate says (tests/test_sonar_ci.py covers that exit status).
+        scan = '\n'.join(self.consumer_jobs['scan'])
+        upload = scan[scan.rindex('- if:'):]
+        self.assertEqual(stripped([upload.splitlines()[0]]), [
+            "- if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
+        self.assertNotIn('continue-on-error', scan)
+        self.assertNotIn('always()', scan)
+        lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()
+        self.assertIn("&branch=main&status=success&head_sha={base}", lookup)
+        self.assertIn("item['conclusion'] != 'success'", lookup)
+
     def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
         for name, text in (('producer', self.producer_text), ('consumer', self.consumer_text)):
             with self.subTest(workflow=name):

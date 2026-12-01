@@ -365,6 +365,13 @@ def scan(opts):
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})
         output('baseline', 'written')
+        # The baseline proves which analysis is main's latest and what it imported, not that
+        # main's gate passed. A failing main gate must not stop every PR from publishing; Sonar's
+        # own check on the main commit still shows it.
+        if outcome['gate'] != 'OK':
+            print(f"::warning::Main quality gate is {outcome['gate']}. Coverage was published and the "
+                  'baseline kept. See the Sonar check on this commit.')
+        return 0
     return int(outcome['gate'] != 'OK')
 
 
