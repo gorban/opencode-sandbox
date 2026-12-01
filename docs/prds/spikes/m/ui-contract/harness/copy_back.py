@@ -1,6 +1,9 @@
 """Host-side copy-back for the contract harness writers.
 
-Run as `python3 -I -B copy_back.py fixtures|schema OUT_DIR REPO_DIR`.
+Run as `python3 -I -B copy_back.py fixtures|schema` with the writer's output
+directory (OUT_DIR) as the working directory. The repository target is
+derived from this script's own location, never from an argument: the
+fixtures directory, or the contract schema directory.
 
 OUT_DIR was writable by third-party code inside a container, so it is
 hostile. Before reading anything, the whole tree is normalised and checked
@@ -19,8 +22,10 @@ write, and files are written through random temporary names. File and
 directory modes follow the caller's umask; run.sh sets 022.
 """
 
+import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import stat
@@ -36,6 +41,10 @@ MANIFEST_FILE = "manifest.json"
 MAX_FILE_BYTES = 4 << 20
 MAX_TOTAL_BYTES = 64 << 20
 MAX_ENTRIES = 4096
+# This file sits at docs/prds/spikes/m/ui-contract/harness/ in the repository.
+REPO_ROOT = Path(__file__).resolve().parents[6]
+FIXTURES_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "fixtures")
+SCHEMA_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "contract" / "schema")
 
 
 def fail(message):
@@ -43,30 +52,36 @@ def fail(message):
     sys.exit(1)
 
 
+def check_output_file(path, entry):
+    if entry.st_nlink != 1:
+        fail(f"output file has more than one link: {path!r}")
+    if entry.st_size > MAX_FILE_BYTES:
+        fail(f"output file is larger than {MAX_FILE_BYTES} bytes: {path!r}")
+    os.chmod(path, 0o600)
+
+
+def open_directory(directory):
+    """Check DIRECTORY is a real directory, make it owner-readable, and list it."""
+    if not stat.S_ISDIR(os.lstat(directory).st_mode):
+        fail(f"not a directory: {directory!r}")
+    os.chmod(directory, 0o700)
+    return [os.path.join(directory, name) for name in os.listdir(directory)]
+
+
 def normalise(top):
     """Refuse anything but regular files and directories below TOP, and make every entry owner-accessible."""
     pending = [top]
     seen = 0
     while pending:
-        directory = pending.pop()
-        info = os.lstat(directory)
-        if not stat.S_ISDIR(info.st_mode):
-            fail(f"not a directory: {directory!r}")
-        os.chmod(directory, 0o700)
-        for name in os.listdir(directory):
+        for path in open_directory(pending.pop()):
             seen += 1
             if seen > MAX_ENTRIES:
                 fail(f"output holds more than {MAX_ENTRIES} entries")
-            path = os.path.join(directory, name)
             entry = os.lstat(path)
             if stat.S_ISDIR(entry.st_mode):
                 pending.append(path)
             elif stat.S_ISREG(entry.st_mode):
-                if entry.st_nlink != 1:
-                    fail(f"output file has more than one link: {path!r}")
-                if entry.st_size > MAX_FILE_BYTES:
-                    fail(f"output file is larger than {MAX_FILE_BYTES} bytes: {path!r}")
-                os.chmod(path, 0o600)
+                check_output_file(path, entry)
             else:
                 fail(f"output holds a non-regular entry: {path!r}")
 
@@ -197,15 +212,51 @@ def copy_schema(out_dir, repo_dir):
         write_if_changed(safe_target(repo_dir, name), data)
 
 
-def main(argv):
-    if len(argv) != 4 or argv[1] not in ("fixtures", "schema"):
-        fail("usage: copy_back.py fixtures|schema OUT_DIR REPO_DIR")
-    mode, out_dir, repo_dir = argv[1], argv[2], argv[3]
+def copy_back(fixtures, out_dir, repo_dir):
+    """Check OUT_DIR, then copy its expected outputs into REPO_DIR (fixtures, or schema if not FIXTURES)."""
     normalise(out_dir)
-    if mode == "fixtures":
+    if fixtures:
         copy_fixtures(out_dir, repo_dir)
     else:
         copy_schema(out_dir, repo_dir)
+
+
+def require_stage_output():
+    """Refuse to start unless the working directory is the out/ directory of a live run.sh stage.
+
+    normalise() rewrites modes, so it must never run anywhere else. A live stage holds an
+    exclusive flock on its .lock for the whole run, so a hand-made or dead stage is refused.
+    """
+    here = os.getcwd()
+    stage = os.path.dirname(here)
+    if os.path.basename(here) != "out" or not os.path.basename(stage).startswith("stage."):
+        fail("run from a run.sh stage's out/ directory")
+    lock = os.path.join(stage, ".lock")
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        fail("run from a run.sh stage's out/ directory")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            fail("run from a run.sh stage's out/ directory")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        fail("the stage is not held by a running run.sh")
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("fixtures", "schema"):
+        fail("usage: copy_back.py fixtures|schema, run from the writer's output directory")
+    require_stage_output()
+    if argv[1] == "fixtures":
+        copy_back(True, os.curdir, FIXTURES_DIR)
+    else:
+        copy_back(False, os.curdir, SCHEMA_DIR)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,18 @@
 Run: python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_copy_back.py
 
 Each case builds a hostile output tree, as a writer container could, in a
-scratch directory, then runs copy_back.py the way run.sh does and checks both
-the verdict and that nothing outside the expected outputs changed.
+scratch directory, then calls copy_back() on it with a scratch repository
+directory, and checks both the verdict and that nothing outside the expected
+outputs changed. The command line targets the checkout the script sits in, so
+command-line tests run a copy of the script placed in a scratch checkout and
+never the real one: a regression run against older code, which lacks the
+guards under test, cannot touch the real fixtures.
 """
 
+import contextlib
+import fcntl
+import io
+import shutil
 import json
 import os
 import stat
@@ -17,6 +25,17 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("copy_back.py")
+sys.path.insert(0, str(SCRIPT.parent))
+try:
+    import copy_back  # noqa: E402
+finally:
+    sys.path.pop(0)
+
+
+def current_umask():
+    restrictive = os.umask(0o077)
+    os.umask(restrictive)
+    return restrictive
 
 
 def snapshot(root):
@@ -65,38 +84,120 @@ class CopyBackTest(unittest.TestCase):
         (root / "manifest.json").write_text(json.dumps({"files": {rel: {} for rel in files}}) + "\n")
 
     def run_copy_back(self, mode="fixtures"):
-        def umask():
-            os.umask(0o022)
-
-        return subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT), mode, str(self.out), str(self.repo)],
-            capture_output=True, text=True, timeout=60, preexec_fn=umask, check=False)
+        """Return (exit status, stderr) of copy_back() on the scratch directories."""
+        stderr = io.StringIO()
+        status = 0
+        with contextlib.redirect_stderr(stderr):
+            try:
+                copy_back.copy_back(mode == "fixtures", str(self.out), str(self.repo))
+            except SystemExit as exc:
+                status = exc.code
+        return status, stderr.getvalue()
 
     def assert_refused(self, message, mode="fixtures"):
         repo_before, outside_before = snapshot(self.repo), snapshot(self.outside)
-        result = self.run_copy_back(mode)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn(message, result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
+        status, stderr = self.run_copy_back(mode)
+        self.assertNotEqual(status, 0, stderr)
+        self.assertIn(message, stderr)
         self.assertEqual(snapshot(self.repo), repo_before)
         self.assertEqual(snapshot(self.outside), outside_before)
 
-    def test_copies_listed_files_and_deletes_unlisted_ones(self):
-        result = self.run_copy_back()
+    def scratch_checkout(self):
+        """Copy copy_back.py into a scratch checkout, so its derived targets are scratch too."""
+        root = Path(self.scratch.name) / "checkout"
+        harness = root / "docs" / "prds" / "spikes" / "m" / "ui-contract" / "harness"
+        harness.mkdir(parents=True)
+        shutil.copy2(SCRIPT, harness / "copy_back.py")
+        fixtures = root / "apps" / "dashboard" / "src" / "lib" / "fixtures"
+        shutil.copytree(self.repo, fixtures)
+        return harness / "copy_back.py", fixtures
+
+    @staticmethod
+    def run_cli(script, cwd, *args):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(script), *args], cwd=cwd,
+            capture_output=True, text=True, timeout=60, check=False)
+
+    def make_stage(self):
+        stage = Path(self.scratch.name) / "stage.test"
+        stage.mkdir()
+        shutil.copytree(self.out, stage / "out")
+        (stage / ".lock").touch()
+        return stage
+
+    def test_the_command_line_refuses_any_other_usage(self):
+        script, fixtures = self.scratch_checkout()
+        before = snapshot(fixtures)
+        for args in ([], ["bogus"], ["fixtures", str(self.out)], ["schema", "extra"]):
+            with self.subTest(args=args):
+                result = self.run_cli(script, self.out, *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("usage: copy_back.py", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(snapshot(fixtures), before)
+
+    def test_the_command_line_targets_its_own_checkout(self):
+        script, fixtures = self.scratch_checkout()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import copy_back; "
+             "print(copy_back.FIXTURES_DIR); print(copy_back.SCHEMA_DIR)", str(script.parent)],
+            capture_output=True, text=True, timeout=60, check=True)
+        schema = fixtures.parent / "contract" / "schema"
+        self.assertEqual(result.stdout.splitlines(), [str(fixtures), str(schema)])
+
+    def test_the_command_line_copies_from_a_live_stage(self):
+        script, fixtures = self.scratch_checkout()
+        stage = self.make_stage()
+        with open(stage / ".lock", "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_cli(script, stage / "out", "fixtures")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
+        self.assertFalse((fixtures / "crew" / "old.json").exists())
+
+    def test_the_command_line_refuses_a_dead_or_fake_stage(self):
+        script, fixtures = self.scratch_checkout()
+        before = snapshot(fixtures)
+        stage = self.make_stage()
+        tool = stage / "out" / "tool.sh"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        cases = {
+            "unlocked stage": (stage / "out", "not held by a running run.sh"),
+            "no stage parent": (self.out, "stage's out/ directory"),
+            "repository": (self.repo, "stage's out/ directory"),
+            "below out": (stage / "out" / "crew", "stage's out/ directory"),
+        }
+        for label, (cwd, message) in cases.items():
+            with self.subTest(case=label):
+                result = self.run_cli(script, cwd, "fixtures")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+        (stage / ".lock").unlink()
+        (stage / ".lock").symlink_to(self.outside / "a.json")
+        result = self.run_cli(script, stage / "out", "fixtures")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stage's out/ directory", result.stderr)
+        self.assertEqual(stat.S_IMODE(tool.stat().st_mode), 0o755)
+        self.assertEqual(snapshot(fixtures), before)
+
+    def test_copies_listed_files_and_deletes_unlisted_ones(self):
+        status, stderr = self.run_copy_back()
+        self.assertEqual(status, 0, stderr)
         self.assertEqual((self.repo / "crew" / "a.json").read_text(), '{"ok": 1}\n')
         self.assertFalse((self.repo / "crew" / "old.json").exists())
         self.assertEqual((self.repo / "conformance" / "c.json").read_text(), '{"hand": 1}\n')
         self.assertEqual(json.loads((self.repo / "manifest.json").read_text()), {"files": {"crew/a.json": {}}})
-        self.assertEqual(stat.S_IMODE((self.repo / "crew" / "a.json").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((self.repo / "crew" / "a.json").stat().st_mode), 0o666 & ~current_umask())
 
     def test_new_directories_follow_the_umask(self):
         (self.out / "events").mkdir()
         (self.out / "events" / "e.json").write_text("{}\n")
         self.manifest(self.out, ["crew/a.json", "events/e.json"])
-        result = self.run_copy_back()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(stat.S_IMODE((self.repo / "events").stat().st_mode), 0o755)
+        status, stderr = self.run_copy_back()
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stat.S_IMODE((self.repo / "events").stat().st_mode), 0o777 & ~current_umask())
 
     def test_refuses_a_symlinked_directory(self):
         (self.out / "crew" / "a.json").unlink()
@@ -187,11 +288,6 @@ class CopyBackTest(unittest.TestCase):
         self.assert_refused("not a regular file")
 
     def test_an_existing_temporary_name_is_refused_and_left_alone(self):
-        sys.path.insert(0, str(SCRIPT.parent))
-        try:
-            import copy_back
-        finally:
-            sys.path.pop(0)
         target = self.repo / "crew" / "a.json"
         squatter = self.repo / "crew" / "a.json.0000000000000000.copy-back.tmp"
         squatter.write_text("someone else's\n")
@@ -208,8 +304,8 @@ class CopyBackTest(unittest.TestCase):
     def test_schema_mode_copies_only_the_index_and_digest(self):
         for name in ("index.json", "DIGEST", "common.schema.json"):
             (self.out / name).write_text(f"{name}\n")
-        result = self.run_copy_back("schema")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        status, stderr = self.run_copy_back("schema")
+        self.assertEqual(status, 0, stderr)
         self.assertEqual((self.repo / "DIGEST").read_text(), "DIGEST\n")
         self.assertEqual((self.repo / "index.json").read_text(), "index.json\n")
         self.assertFalse((self.repo / "common.schema.json").exists())

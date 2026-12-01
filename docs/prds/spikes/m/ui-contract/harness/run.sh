@@ -34,18 +34,22 @@ rel_harness=docs/prds/spikes/m/ui-contract/harness
 rel_lib=apps/dashboard/src/lib
 image='docker.io/library/node:24-alpine@sha256:61cf3202592df80f42ff3a595636e97039b351d1bd2a1c475f897f328e4870ed'
 cache=${OC_UIC_CACHE:-$HOME/.cache/oc-ui-contract-harness}
-[ -f "$here/package-lock.json" ] || { echo "run.sh: package-lock.json is required" >&2; exit 2; }
+[[ -f "$here/package-lock.json" ]] || { echo "run.sh: package-lock.json is required" >&2; exit 2; }
 install -d -m 0700 "$cache" "$cache/node_modules"
 lockhash=$(sha256sum "$here/package-lock.json" | cut -c1-64)
 name="oc-uic-harness-$$-$RANDOM"
-remove_dir() { chmod -R u+rwX -- "$1" 2>/dev/null || true; rm -rf -- "$1" 2>/dev/null || true; }
+remove_dir() {
+  local dir=$1
+  chmod -R u+rwX -- "$dir" 2>/dev/null || true
+  rm -rf -- "$dir" 2>/dev/null || true
+}
 # Remove staging directories left by killed runs. A live run holds a flock on
 # its stage's .lock file, which works across PID namespaces.
 for old in "$cache"/stage.*; do
-  if [ ! -d "$old" ] || [ -L "$old" ]; then continue; fi
-  if [ -f "$old/.lock" ]; then
+  if [[ ! -d "$old" || -L "$old" ]]; then continue; fi
+  if [[ -f "$old/.lock" ]]; then
     flock -n "$old/.lock" true 2>/dev/null && remove_dir "$old"
-  elif [ -n "$(find "$old" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
+  elif [[ -n "$(find "$old" -maxdepth 0 -mmin +1440 2>/dev/null)" ]]; then
     remove_dir "$old"
   fi
 done
@@ -67,16 +71,28 @@ stage_tree() {
 
 # Make a writable copy of one staged directory for a writer to fill.
 stage_out() {
+  local rel=$1
   install -d -m 0700 "$stage/out"
-  rsync -r --times --no-links "$stage/tree/$1/" "$stage/out/"
+  rsync -r --times --no-links "$stage/tree/$rel/" "$stage/out/"
+}
+
+# Copy a writer's checked outputs back into the checkout (see copy_back.py).
+# It runs from inside the output directory and derives its target itself.
+copy_back() {
+  local mode=$1
+  (cd "$stage/out" && umask 022 && python3 -I -B "$here/copy_back.py" "$mode")
 }
 
 # run NETWORK TREE_MODE NODE_MODULES_MODE [extra podman args...] -- command...
 run() {
   local net=$1 tree=$2 nm=$3; shift 3
-  local extra=()
-  while [ "$1" != -- ]; do extra+=("$1"); shift; done
-  shift
+  local extra=() arg found=0
+  while (($#)); do
+    arg=$1; shift
+    if [[ $arg == -- ]]; then found=1; break; fi
+    extra+=("$arg")
+  done
+  ((found)) || { echo "run.sh: internal error: run() needs -- before the command" >&2; exit 2; }
   podman run --rm --name "$name" --network="$net" --http-proxy=false --userns=keep-id \
     --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 --memory=4g \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g --tmpfs /h:rw,nosuid,nodev,noexec,size=256m \
@@ -96,8 +112,8 @@ install_deps() {
 }
 
 cmd=${1:-test}; shift || true
-if [ "$cmd" = install ]; then install_deps; exit 0; fi
-if [ ! -f "$cache/lockhash" ] || [ "$(cat "$cache/lockhash")" != "$lockhash" ]; then
+if [[ $cmd == install ]]; then install_deps; exit 0; fi
+if [[ ! -f "$cache/lockhash" || "$(cat "$cache/lockhash")" != "$lockhash" ]]; then
   echo "run.sh: dependencies are missing or stale; run '$0 install' first" >&2; exit 2
 fi
 stage_tree
@@ -109,19 +125,19 @@ case $cmd in
   typecheck) run none ro,Z O -- node /work/node_modules/typescript/bin/tsc -p ./tsconfig.json "$@" ;;
   exec) run none ro,Z O -- "$@" ;;
   write-fixtures)
-    [ $# -eq 0 ] || { echo "run.sh: write-fixtures takes no arguments" >&2; exit 2; }
+    (($# == 0)) || { echo "run.sh: write-fixtures takes no arguments" >&2; exit 2; }
     stage_out "$rel_lib/fixtures"
     run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/fixtures:rw,Z" -- \
       node "/work/repo/$rel_lib/fixtures/generate/main.mjs"
-    (umask 022 && python3 -I -B "$here/copy_back.py" fixtures "$stage/out" "$repo/$rel_lib/fixtures") ;;
+    copy_back fixtures ;;
   write-schema-index)
-    if [ $# -eq 1 ] && [ "$1" = --check ]; then
+    if (($# == 1)) && [[ $1 == --check ]]; then
       run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts" --check
-    elif [ $# -eq 0 ]; then
+    elif (($# == 0)); then
       stage_out "$rel_lib/contract/schema"
       run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/contract/schema:rw,Z" -- \
         "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts"
-      (umask 022 && python3 -I -B "$here/copy_back.py" schema "$stage/out" "$repo/$rel_lib/contract/schema")
+      copy_back schema
     else
       echo "run.sh: write-schema-index takes no arguments or exactly --check" >&2; exit 2
     fi ;;

@@ -7,7 +7,8 @@ const rel = lib.replace(/^\/work\//, '');
 
 export default defineConfig({
   root: '/work',
-  cacheDir: '/tmp/vite-cache',
+  // HOME (/h) is the run's private tmpfs inside the container.
+  cacheDir: '/h/vite-cache',
   test: {
     dir: lib,
     include: ['**/contract/**/*.spec.ts', '**/fixtures/**/*.spec.ts'],
@@ -19,7 +20,7 @@ export default defineConfig({
       include: [`${rel}contract/**/*.ts`, `${rel}fixtures/**/*.ts`],
       exclude: ['**/*.spec.ts', '**/contract/generated/**'],
       thresholds: { lines: 100, branches: 100, functions: 100, statements: 100 },
-      reportsDirectory: '/tmp/coverage'
+      reportsDirectory: '/h/coverage'
     }
   }
 });
