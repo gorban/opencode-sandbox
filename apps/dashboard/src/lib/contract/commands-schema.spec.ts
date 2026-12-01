@@ -715,7 +715,7 @@ describe('workflow.start (DP-55)', () => {
       expect(d.minLength, n).toBeUndefined();
     }
     // 1.3 (228): x-oc-max-bytes on the two text fields. Whether the three ASCII identifier defs carry it
-    // too is S1's choice and reported, so it is not asserted here.
+    // too is the shared defs' choice and recorded, so it is not asserted here.
     expect(common.$defs.start_task_title['x-oc-max-bytes']).toBe(200);
     expect(common.$defs.start_task_brief['x-oc-max-bytes']).toBe(8192);
   });
@@ -869,7 +869,7 @@ describe('portable subset', () => {
     }
   });
 
-  it('references shared defs only by their exact S1 names, none of them duplicated locally', () => {
+  it('references shared defs only by their exact common names, none of them duplicated locally', () => {
     const shared = (file: string): string[] =>
       [...new Set(nodes.filter(({ node }) => typeof node.$ref === 'string' && node.$ref.startsWith(file))
         .map(({ node }) => node.$ref.split('/').pop() as string))].sort();

@@ -156,9 +156,10 @@ every finding before reporting it.
    invalidate key equal to `request_id`, the `repo_id` first-character rule on `expected_repo_id`,
    and refusing `-0` (Ajv accepts it).
 
-### Answers received from a host-side reviewer (AGY), pending adoption
+### Answers from the host-side reciprocal review, pending adoption
 
-These come from AGY's reciprocal review of `c2183a9`. They are recorded here, not yet applied.
+These come from the host-side reciprocal review of `c2183a9`. They are recorded here, not yet
+applied.
 
 1. **Compact separators:** confirmed. The host spikes already serialise wire frames with
    `separators=(",", ":")` and `ensure_ascii=False`. `oc_controller.Payload.digest()` stays at
@@ -198,7 +199,7 @@ These come from AGY's reciprocal review of `c2183a9`. They are recorded here, no
 ### For the Tauri lane
 
 1. The number tokens `-01`, `1.5e`, `1.5e+`, `1.5.2` and `1e5.2` have two defects. `serde_json`
-   rejects them while lexing (`parse.syntax`, per AGY), and TypeScript and Python say
+   rejects them while lexing (`parse.syntax`, per the reciprocal review), and TypeScript and Python say
    `parse.number`. They stay out of the shared corpus. A lone surrogate followed by a syntax
    error in a later string is the same kind of case.
 2. Compare `fixtures/host/hello-vectors.json` with an independent computation.

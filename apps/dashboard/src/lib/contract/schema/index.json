@@ -26,7 +26,7 @@
     {
       "path": "queries.schema.json",
       "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
-      "sha256": "81d2c34571ef02bc9aec1adddc64a7894e9f2af44373a3c2b1ae8558d19fe8e2"
+      "sha256": "2766ede76e1cb948f62408c32ba6dab3c528ce506cd4a19cb7bbaebc400b3c20"
     },
     {
       "path": "surface.schema.json",

@@ -14,7 +14,7 @@ const BASE = 'https://oc-sandbox.invalid/contract/oc.dashboard/1/';
 const SAFE = 9007199254740991;
 const MINE = ['common', 'envelope', 'queries', 'events', 'surface'].map((n) => `${n}.schema.json`);
 const read = (name: string): Json => JSON.parse(readFileSync(new URL(`./schema/${name}`, import.meta.url), 'utf8'));
-const ALL = [...MINE, 'commands.schema.json']; // commands.schema.json is stream S2's: compiled and size-checked here, audited by its own spec
+const ALL = [...MINE, 'commands.schema.json']; // commands.schema.json is compiled and size-checked here, and audited by its own spec
 const files: Record<string, Json> = Object.fromEntries(ALL.map((n) => [n, read(n)]));
 const index: Json = read('index.json');
 const ANNOTATIONS = Object.keys(index.annotations);
@@ -1441,7 +1441,7 @@ describe('authority flags and source subsets (4.1)', () => {
     for (const [, n, d] of enums())
       if (/(_kind|_code)$|^topic$/.test(n) && !NOT_AUTHORITY.has(n)) expect(d['x-oc-authority'], `${n} is a kind or code enum`).toBe(true);
   });
-  it('matches the oc_controller State vocabulary for approval_status and the S2 subset (conflict check)', () => {
+  it('matches the oc_controller State vocabulary for approval_status and the commands subset (conflict check)', () => {
     const states = ['pending', 'approved', 'eligible_retry', 'rejected', 'stale', 'expired', 'succeeded', 'failed', 'uncertain'];
     expect(qdefs['approval_status']!.enum).toEqual(states);
     const decide = files['commands.schema.json'].$defs.approval_decide_status.enum as string[];
