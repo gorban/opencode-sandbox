@@ -6,10 +6,20 @@ Until then there is no `package.json` to run tests with, so this directory holds
 It is never shipped. When the base is seeded, the lane asks the foundation lane for these
 dev dependencies and deletes this directory in the same change.
 
-`run.sh` runs Node in a pinned `node:24-alpine` Podman container with an empty `HOME`, so the
-host's npm configuration is never read. Dependencies are installed with `--ignore-scripts` into a
-cache outside the repository (`$OC_UIC_CACHE`, default `~/.cache/oc-ui-contract-harness`). Only
-the install has network access. Tests, coverage and type checks run with `--network=none`.
+`run.sh` runs Node in a digest-pinned `node:24-alpine` Podman container. Tests execute
+third-party code, so the container is kept to a minimum:
+
+- **Repository:** mounted read-only, with SELinux labelling disabled for the container rather than
+  relabelling the checkout.
+- **Dependency cache:** mounted as an overlay, so anything written there is discarded.
+- **Container:** `HOME` and `/tmp` are tmpfs, the root filesystem is read-only, every capability
+  is dropped, and `no-new-privileges` is set.
+- **Install:** `npm ci --ignore-scripts` of the committed lockfile into a cache outside the
+  repository (`$OC_UIC_CACHE`, default `~/.cache/oc-ui-contract-harness`). It is the only step
+  with network access, and the host's npm configuration is never read.
+
+Only two commands write to the repository, and each mounts just its own directory read-write:
+`write-fixtures` (the fixture generator) and `write-schema-index` (`index.json` and `DIGEST`).
 
 ```bash
 docs/prds/spikes/m/ui-contract/harness/run.sh test                 # all specs
@@ -18,7 +28,10 @@ docs/prds/spikes/m/ui-contract/harness/run.sh cover                # 100% line, 
 docs/prds/spikes/m/ui-contract/harness/run.sh cover contract/parse \
   --coverage.include='repo/apps/dashboard/src/lib/contract/parse.ts'
 docs/prds/spikes/m/ui-contract/harness/run.sh typecheck
-docs/prds/spikes/m/ui-contract/harness/run.sh exec node /work/node_modules/tsx/dist/cli.mjs <script>
+docs/prds/spikes/m/ui-contract/harness/run.sh exec <command>      # read-only, no network
+docs/prds/spikes/m/ui-contract/harness/run.sh write-fixtures       # regenerate apps/dashboard/src/lib/fixtures
+docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index   # regenerate index.json and DIGEST
+docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index --check
 ```
 
 Inside the container the repository is at `/work/repo` and dependencies at `/work/node_modules`.
