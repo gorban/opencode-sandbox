@@ -307,6 +307,10 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Ordinary GPT and Gemini launch
 
+- [ ] Review the [shared Google relay startup contract](spikes/i4f/google-local-relay/STARTUP_GATE1.md)
+  before implementing held start, identity binding, strict readiness, and one-turn activation.
+  This design covers synthetic prepared turns only; physical custody, public launch and live
+  subscription inference remain open.
 - [ ] Review the inert Google provider-local relay construction staged by
   PR #210 under its
   [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
