@@ -36,6 +36,10 @@ components for an isolated Fedora guest.
   proxy retirement, local inspect and export, and stage verification. The
   supervisor verifies that all owned command processes have exited before the
   transaction interprets their output.
+- `peer_acquisition_quiescence.py` reads an already held cgroup v2 directory
+  after admission has closed. It brackets an empty process census with two
+  recursive population checks. The supervisor owns the cgroup binding and
+  prevents migration or reuse.
 
 Run the offline tests from the repository root.
 
