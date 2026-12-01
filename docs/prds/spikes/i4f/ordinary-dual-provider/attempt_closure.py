@@ -1828,12 +1828,16 @@ def _live_stock_control(common, observed, role, readback, label):
              and not readback.has_socket_mount and not readback.has_control_fd, "stock-control")
 
 
-def _dynamic_custody(policy, batch, stock_role, timeline, client):
+def _dynamic_custody(policy, batch, stock_role, relay_role, timeline, client):
     capture = policy.common.capture
     dynamic, custody = policy.control, batch.custody
     _require((custody.epoch, custody.window, custody.producer)
              == (policy.common.epoch, policy.common.window, dynamic.producer), "unix-custody")
     _live_stock_control(policy.common, batch.common, stock_role, custody.stock, dynamic.stock_label)
+    # The held listener proves the owner's view. Each readback also needs a live relay mount view.
+    relay_lifetime = relay_role.lifetime
+    _require(all(relay_lifetime.first < readback.at < relay_lifetime.last
+                 for readback in (custody.before, custody.during, custody.before_unlink)), "unix-path-time")
     _require(timeline.control_accept is not None, "unix-inventory")
     listener, = timeline.owners(dynamic.listener.socket)
     tcp_accept = batch.common.capture.accepted
@@ -1919,7 +1923,7 @@ def _reconcile_dynamic(policy, batch):
     resolved, calls = _flow_evidence(observed, common, roles, timeline, offsets, batch.connect)
     client = _unix_attempt(batch.connect, calls[batch.connect.site.invocation], capture, timeline, roles, offsets)
     _dynamic_socket_scope(policy, observed, timeline)
-    _dynamic_custody(policy, batch, roles[stock], timeline, client)
+    _dynamic_custody(policy, batch, roles[stock], roles[capture.relay], timeline, client)
     projections = _prepared(observed, common, stock, roles, timeline, resolved, offsets, dynamic=True)
     _require(max(low for low, _ in offsets) <= min(high for _, high in offsets), "clock")
     return AttemptClosureV2(

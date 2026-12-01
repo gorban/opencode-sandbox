@@ -1380,6 +1380,30 @@ class DynamicAttemptClosureTests(unittest.TestCase):
                 self.refuses("stock-control-time", policy=policy,
                              batch=replace(batch, custody=replace(custody, stock=readback)))
 
+    def test_path_readback_requires_relay_start_strictly_before_observation(self):
+        common = self.policy.common
+        stock, relay, owner = common.roles
+        before = self.batch.custody.before.at
+        def with_relay_start(start):
+            live_relay = replace(relay, lifetime=replace(relay.lifetime, first=start))
+            return replace(self.policy, common=replace(common, roles=(stock, live_relay, owner)))
+
+        for start in (before + 1, before):
+            with self.subTest(relay_start=start):
+                self.refuses("unix-path-time", policy=with_relay_start(start))
+        result = closure.reconcile_dynamic_prepared(with_relay_start(before - 1), self.batch)
+        self.assertEqual(result.attempts.count, 3)
+
+    def test_later_mount_readbacks_remain_inside_relay_lifetime(self):
+        custody = self.batch.custody
+        last = self.policy.common.roles[1].lifetime.last
+        for name in ("during", "before_unlink"):
+            for at in (last, last + 1):
+                with self.subTest(readback=name, at=at):
+                    readback = replace(getattr(custody, name), at=at)
+                    batch = replace(self.batch, custody=replace(custody, **{name: readback}))
+                    self.refuses("unix-path-time", batch=batch)
+
     def test_accept_setup_retirement_and_peer_time_bounds(self):
         custody = self.batch.custody
         attempt = self.batch.connect
