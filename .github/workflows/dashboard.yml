@@ -1,0 +1,568 @@
+name: oc-sandbox dashboard
+
+# Gate 1 workflow for the Node dashboard lane (apps/dashboard). It runs on the merge commit of every
+# pull request, never on push and never with a paths filter, so the check cannot sit pending.
+# THIS WORKFLOW IS ADVISORY. On pull_request the workflow file comes from the merge commit, so a pull
+# request that edits this file or tools/dashboard/** controls what runs here; the judges below and
+# workflow-pin are lines of the file they would protect. The control is dashboard-trusted.yml, a
+# pull_request_target job that runs the judges of the base commit over the head's git objects and
+# cannot be edited away by the pull request it judges. Review of the diff protects edits to this file.
+# Judges run from the BASE checkout against the head's git objects. Code from the head runs only after
+# every judge, and package code runs only in containers with no network.
+# gate.py holds this file to tools/dashboard/dashboard.yml.template (SHAs masked).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      HEAD: ${{ github.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Check out the merge commit into head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the base commit into base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Assert the merge commit and its first parent
+        run: |
+          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" && "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
+      - name: Judge agent-config from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py agent-config --repo head --rev "$HEAD"
+      - name: Judge agent-config from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py agent-config --repo head --rev "$HEAD"
+      - name: Judge exact-pins from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py exact-pins --repo head --rev "$HEAD"
+      - name: Judge exact-pins from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py exact-pins --repo head --rev "$HEAD"
+      - name: Judge workflow-pin from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD"
+      - name: Judge workflow-pin from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD"
+      - name: Judge register from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py register --repo head --rev "$HEAD"
+      - name: Judge register from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py register --repo head --rev "$HEAD"
+      - name: Judge svelte-docs from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Judge svelte-docs from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Judge plan from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
+      - name: Judge plan from head in the bootstrap pull request
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
+        run: |
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
+      - name: Record the plan in the summary and in a private file
+        run: |
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then src=head; fi
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY" --output "$RUNNER_TEMP/plan.env"
+      - name: Copy the lock review inputs out of the git objects
+        run: |
+          dir="$RUNNER_TEMP/lock-files"
+          mkdir -p "$dir/head" "$dir/base"
+          for name in package.json package-lock.json package-lock.review.json; do
+            if git -C head cat-file -e "$HEAD:apps/dashboard/$name" 2>/dev/null; then
+              git -C head cat-file blob "$HEAD:apps/dashboard/$name" > "$dir/head/$name"
+            fi
+            if git -C base cat-file -e "$BASE:apps/dashboard/$name" 2>/dev/null; then
+              git -C base cat-file blob "$BASE:apps/dashboard/$name" > "$dir/base/$name"
+            fi
+          done
+          git -C head cat-file blob "$HEAD:tools/dashboard/review-policy.json" > "$dir/head/review-policy.json"
+          if git -C base cat-file -e "$BASE:tools/dashboard/review-policy.json" 2>/dev/null; then
+            git -C base cat-file blob "$BASE:tools/dashboard/review-policy.json" > "$dir/base/review-policy.json"
+          fi
+      - name: Review the lock offline with the base reviewer
+        run: |
+          today="$(date -u +%F)"
+          dir="$RUNNER_TEMP/lock-files"
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            printf 'Bootstrap pull request: the head reviewer judges itself\n'
+            src=head
+          fi
+          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          /usr/bin/python3 -I -B "$src/tools/dashboard/lock_review.py" --offline --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$(pick base/review-policy.json)" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
+      - name: Review the lock online with the base reviewer when the dependencies changed
+        run: |
+          if ! grep -qx 't_dep=true' "$RUNNER_TEMP/plan.env"; then
+            printf 'Dependencies unchanged: no online review\n'
+            exit 0
+          fi
+          today="$(date -u +%F)"
+          dir="$RUNNER_TEMP/lock-files"
+          src=base
+          policy="$dir/base/review-policy.json"
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            printf 'Bootstrap pull request: the head reviewer judges itself\n'
+            src=head
+            policy="$dir/head/review-policy.json"
+          fi
+          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          /usr/bin/python3 -I -B "$src/tools/dashboard/lock_review.py" --online --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$policy" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
+      - name: Review the lock with the head reviewer when the reviewer or the policy changed
+        run: |
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            printf 'Bootstrap pull request: the head reviewer already ran as the only reviewer\n'
+            exit 0
+          fi
+          script_changed=no
+          policy_changed=no
+          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/lock_review.py")" != "$(git -C base rev-parse "$BASE:tools/dashboard/lock_review.py" 2>/dev/null || printf none)" ]; then script_changed=yes; fi
+          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/review-policy.json")" != "$(git -C base rev-parse "$BASE:tools/dashboard/review-policy.json" 2>/dev/null || printf none)" ]; then policy_changed=yes; fi
+          if [ "$script_changed" = no ] && [ "$policy_changed" = no ]; then
+            printf 'Reviewer and policy unchanged\n'
+            exit 0
+          fi
+          today="$(date -u +%F)"
+          dir="$RUNNER_TEMP/lock-files"
+          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          /usr/bin/python3 -I -B head/tools/dashboard/lock_review.py --offline --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$(pick base/review-policy.json)" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
+          if [ "$script_changed" = yes ] && grep -qx 't_dep=true' "$RUNNER_TEMP/plan.env"; then
+            /usr/bin/python3 -I -B head/tools/dashboard/lock_review.py --online --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$dir/base/review-policy.json" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
+          fi
+      - name: Validate the toolchain pins from the head
+        run: |
+          cd head
+          flag=''
+          if git diff --raw --quiet --no-ext-diff --no-textconv "$BASE" "$HEAD" -- tools/dashboard apps/dashboard; then
+            printf 'This pull request touches neither tools/dashboard nor apps/dashboard: a moved tools/ci pin is a notice\n'
+            flag='--ci-pin-notice'
+          fi
+          /usr/bin/python3 -I -B tools/dashboard/toolchain.py validate $flag
+      - name: Run the dashboard tool tests from the head
+        run: |
+          cd head
+          /usr/bin/python3 -I -B -m unittest discover -s tools/dashboard/tests -t .
+
+  toolchain-changed:
+    # Not required, and not listed in the aggregator. A red mark means a person reads the toolchain diff.
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      HEAD: ${{ github.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Check out the merge commit into head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the base commit into base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Report each toolchain change separately
+        run: |
+          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
+          status=0
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$BASE" --rev "$HEAD" || status=$?
+          else
+            printf 'Base has no dashboard.yml, so this is the bootstrap pull request and head gate.py judges itself\n'
+            /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$BASE" --rev "$HEAD" || status=$?
+          fi
+          if [ "$status" -ne 0 ]; then
+            printf 'A toolchain change was found: the judgments of the checks job are advisory until a person has read the toolchain diff\n'
+          fi
+          exit "$status"
+
+  policy-changed:
+    # Not required, and not listed in the aggregator. A red mark means the review policy was widened (a licence,
+    # a registry key or an exception): a person reads the policy diff before this merges. Its one run line is the
+    # whole job (gate.py holds it to that), so it carries no merge-commit assertion of its own: the gate job it
+    # needs asserted the same two checkouts of the same event.
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      HEAD: ${{ github.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Check out the merge commit into head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the base commit into base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Report a widened review policy
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$BASE" --rev "$HEAD"
+
+  checks:
+    # needs gate for ordering only. The plan is recomputed from base on this runner, and nothing in
+    # this job reads an output of the gate job or of a step.
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      HEAD: ${{ github.sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Check out the merge commit into head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the base commit into base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Judge plan from base
+        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
+      - name: Assert the merge commit and write the plan to a private file
+        run: |
+          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" && "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            printf 'Base has no dashboard.yml, so this is the bootstrap pull request and head gate.py computes the plan\n'
+            src=head
+          fi
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$BASE" --rev "$HEAD" --output "$RUNNER_TEMP/plan.env"
+      - name: Build the userspace image
+        run: |
+          src=head
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            if [ "$(git -C base rev-parse HEAD:tools/dashboard/images 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images")" ] && [ "$(git -C base rev-parse HEAD:tools/dashboard/images.lock 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images.lock")" ]; then
+              src=base
+            fi
+          fi
+          if [ "$src" = head ]; then
+            printf 'The image files come from the head (the base lacks them or they differ): the toolchain-changed job reports it\n'
+          fi
+          build_line="$(/usr/bin/python3 -I -B "$src/tools/dashboard/images.py" build-args userspace)"
+          read -r -a build_args <<< "$build_line"
+          mkdir "$RUNNER_TEMP/image-context" "$RUNNER_TEMP/record"
+          timeout --signal=KILL 1200 docker build --file "$src/tools/dashboard/images/Containerfile.userspace" --tag dashboard-userspace:ci "${build_args[@]}" "$RUNNER_TEMP/image-context"
+          docker images --no-trunc --quiet dashboard-userspace:ci
+          timeout --signal=KILL 120 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=64m --pids-limit 64 --memory 256m --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/record:/out" dashboard-userspace:ci /bin/cp /usr/share/oc-dashboard/build-record /out/build-record
+          /usr/bin/python3 -I -B "$src/tools/dashboard/images.py" check-record userspace "$RUNNER_TEMP/record/build-record"
+      - name: Provision the pinned Node
+        run: |
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            src=head
+          fi
+          for name in toolchain.py mise.toml mise.lock; do
+            if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/$name")" != "$(git -C base rev-parse "HEAD:tools/dashboard/$name" 2>/dev/null || printf none)" ]; then
+              src=head
+            fi
+          done
+          if [ "$src" = head ]; then
+            printf 'The head toolchain files differ from the base: the judgments of this job are advisory, read the toolchain diff\n'
+          fi
+          printf '%s\n' "$src" > "$RUNNER_TEMP/toolchain-source"
+          node_want="$(sed -n "s/^[N]ODE_VERSION = '\([0-9][0-9.]*\)'$/\1/p" "$src/tools/dashboard/toolchain.py")"
+          [[ -n "$node_want" ]]
+          timeout --signal=KILL 600 /usr/bin/python3 -I -B "$src/tools/dashboard/toolchain.py" provision node --github-path --into "$RUNNER_TEMP/toolchain/installs/node/$node_want"
+      - name: Assert the provisioned Node and npm
+        run: |
+          src="$(cat "$RUNNER_TEMP/toolchain-source")"
+          node_want="$(sed -n "s/^[N]ODE_VERSION = '\([0-9][0-9.]*\)'$/\1/p" "$src/tools/dashboard/toolchain.py")"
+          npm_want="$(sed -n "s/^NPM_VERSION = '\([0-9][0-9.]*\)'$/\1/p" "$src/tools/dashboard/toolchain.py")"
+          [[ -n "$node_want" && -n "$npm_want" ]]
+          node_path="$(command -v node)"
+          npm_path="$(command -v npm)"
+          case "$node_path" in "$RUNNER_TEMP"/*) ;; *) printf 'node is not under RUNNER_TEMP: %s\n' "$node_path"; exit 1 ;; esac
+          case "$npm_path" in "$RUNNER_TEMP"/*) ;; *) printf 'npm is not under RUNNER_TEMP: %s\n' "$npm_path"; exit 1 ;; esac
+          [[ "$(node --version)" == "v$node_want" ]]
+          [[ "$(npm --version)" == "$npm_want" ]]
+          if env | grep -q -E '^(NODE_|npm_config_)'; then
+            printf 'A NODE_ or npm_config_ variable is set in the job environment\n'
+            exit 1
+          fi
+          tool_dir="$(dirname "$(dirname "$node_path")")"
+          [[ "$tool_dir" == "$RUNNER_TEMP/toolchain/installs/node/$node_want" && -x "$tool_dir/bin/node" ]]
+          ln -s "$tool_dir" "$RUNNER_TEMP/node"
+          ln -s "$tool_dir" "$RUNNER_TEMP/node-rcheck"
+          mkdir "$RUNNER_TEMP/pins"
+          printf '%s\n' "$node_want" > "$RUNNER_TEMP/pins/node"
+          printf '%s\n' "$npm_want" > "$RUNNER_TEMP/pins/npm"
+          cat > "$RUNNER_TEMP/pins/check-versions.js" <<'JS'
+          const fs = require("fs");
+          const want = fs.readFileSync("/pins/node", "utf8").trim();
+          const npmWant = fs.readFileSync("/pins/npm", "utf8").trim();
+          const npmHave = JSON.parse(fs.readFileSync("/opt/node/lib/node_modules/npm/package.json", "utf8")).version;
+          if (process.version !== "v" + want || npmHave !== npmWant) {
+            console.error("node " + process.version + " and npm " + npmHave + " are not the pins v" + want + " and " + npmWant);
+            process.exit(1);
+          }
+          console.log("node " + process.version + " and npm " + npmHave);
+          JS
+          : > "$RUNNER_TEMP/npmrc-user"
+          : > "$RUNNER_TEMP/npmrc-global"
+          printf 'Node v%s and npm %s under %s\n' "$node_want" "$npm_want" "$tool_dir"
+      - name: Re-resolve the lock with the base toolchain and run the dependency tree check
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: |
+          if ! grep -qx 't_dep=true' "$RUNNER_TEMP/plan.env"; then
+            printf 'The dependencies are unchanged: no resolution check\n'
+            exit 0
+          fi
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            src=head
+          fi
+          bump=no
+          if grep -qx 'node_bump=true' "$RUNNER_TEMP/plan.env"; then
+            printf 'Node or npm bump: the resolution check runs with the base toolchain\n'
+            base_node_want="$(sed -n "s/^[N]ODE_VERSION = '\([0-9][0-9.]*\)'$/\1/p" base/tools/dashboard/toolchain.py)"
+            base_npm_want="$(sed -n "s/^NPM_VERSION = '\([0-9][0-9.]*\)'$/\1/p" base/tools/dashboard/toolchain.py)"
+            [[ -n "$base_node_want" && -n "$base_npm_want" ]]
+            base_tool_dir="$RUNNER_TEMP/toolchain-base/installs/node/$base_node_want"
+            timeout --signal=KILL 600 /usr/bin/python3 -I -B base/tools/dashboard/toolchain.py provision node --into "$base_tool_dir"
+            [[ -x "$base_tool_dir/bin/node" ]]
+            [[ "$("$base_tool_dir/bin/node" "$base_tool_dir/bin/npm" --version)" == "$base_npm_want" ]]
+            ln -sfn "$base_tool_dir" "$RUNNER_TEMP/node-rcheck"
+            bump=yes
+          fi
+          stamp_values="$(git -C head cat-file blob "$HEAD:apps/dashboard/package-lock.review.json" | /usr/bin/python3 -I -B -c 'import json, re, sys; stamp = json.load(sys.stdin); before = stamp["before"]; names = stamp["exclude_values"]; assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00Z", before) and all(re.fullmatch(r"(@[a-z0-9._~-]+/)?[a-z0-9._~-]+", name) for name in names); print("\n".join([before] + names))')"
+          mapfile -t stamp_lines <<< "$stamp_values"
+          before="${stamp_lines[0]}"
+          mkdir -p "$RUNNER_TEMP/rcheck/resolve" "$RUNNER_TEMP/rcheck/candidate"
+          for name in package.json .npmrc package-lock.json; do
+            git -C head cat-file blob "$HEAD:apps/dashboard/$name" > "$RUNNER_TEMP/rcheck/resolve/$name"
+            git -C head cat-file blob "$HEAD:apps/dashboard/$name" > "$RUNNER_TEMP/rcheck/candidate/$name"
+          done
+          # The values of the stamp (validated above) reach npm as lines appended to the scratch copy of .npmrc, so that the
+          # docker lines below are fixed text. The project .npmrc outranks the user and global files, and a later line wins.
+          # After both appends, the python line compares the two scratch files with the bytes expected (the head's file, then the lines of the
+          # stamp). That holds the structure of the appends (a changed or added printf, or another target file, fails it). It builds the
+          # expected bytes from the same values, so it does not judge them: the validator above is what stops a CR, a newline, an equals sign
+          # or any other bad character in a value, so that no value can add another key.
+          {
+            printf '\n'
+            printf 'before=%s\n' "$before"
+            for name in "${stamp_lines[@]:1}"; do
+              printf 'min-release-age-exclude[]=%s\n' "$name"
+            done
+            if [ "$bump" = yes ]; then
+              printf 'engine-strict=false\n'
+            fi
+          } >> "$RUNNER_TEMP/rcheck/resolve/.npmrc"
+          if [ "$bump" = yes ]; then
+            printf '\nengine-strict=false\n' >> "$RUNNER_TEMP/rcheck/candidate/.npmrc"
+          fi
+          git -C head cat-file blob "$HEAD:apps/dashboard/.npmrc" | /usr/bin/python3 -I -B -c 'import sys; root, bump, before = sys.argv[1:4]; names = sys.argv[4:]; orig = sys.stdin.buffer.read(); tail = b"engine-strict=false\n" if bump == "yes" else b""; resolve = orig + b"\nbefore=" + before.encode() + b"\n" + b"".join(b"min-release-age-exclude[]=" + n.encode() + b"\n" for n in names) + tail; candidate = orig + (b"\n" + tail if tail else b""); sys.exit(None if open(root + "/resolve/.npmrc", "rb").read() == resolve and open(root + "/candidate/.npmrc", "rb").read() == candidate else "the scratch .npmrc is not the expected bytes")' "$RUNNER_TEMP/rcheck" "$bump" "$before" "${stamp_lines[@]:1}"
+          resolve() {
+            timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node-rcheck:/opt/node:ro" -v "$RUNNER_TEMP/rcheck:/work" -v "$RUNNER_TEMP/npmrc-user:/npmrc/user:ro" -v "$RUNNER_TEMP/npmrc-global:/npmrc/global:ro" -w /work/resolve -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home -e npm_config_cache=/tmp/npm-cache -e npm_config_userconfig=/npmrc/user -e npm_config_globalconfig=/npmrc/global -e npm_config_registry=https://registry.npmjs.org/ -e npm_config_ignore_scripts=true -e npm_config_replace_registry_host=never dashboard-userspace:ci npm install --package-lock-only --workspaces=false --ignore-scripts --no-audit --no-fund
+          }
+          tree_check() {
+            timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node-rcheck:/opt/node:ro" -v "$RUNNER_TEMP/rcheck:/work" -v "$RUNNER_TEMP/npmrc-user:/npmrc/user:ro" -v "$RUNNER_TEMP/npmrc-global:/npmrc/global:ro" -w /work/candidate -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home -e npm_config_cache=/tmp/npm-cache -e npm_config_userconfig=/npmrc/user -e npm_config_globalconfig=/npmrc/global -e npm_config_registry=https://registry.npmjs.org/ -e npm_config_ignore_scripts=true -e npm_config_replace_registry_host=never dashboard-userspace:ci npm ls --all --package-lock-only --workspaces=false
+          }
+          resolve
+          ls_status=0
+          tree_check || ls_status=$?
+          /usr/bin/python3 -I -B "$src/tools/dashboard/lock_review.py" --r-check --ci --lock "$RUNNER_TEMP/rcheck/candidate/package-lock.json" --reresolved "$RUNNER_TEMP/rcheck/resolve/package-lock.json" --ls-status "$ls_status"
+      - name: Install into a scratch directory and verify the tree
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: |
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            src=head
+          fi
+          mkdir "$RUNNER_TEMP/inst"
+          for name in package.json .npmrc package-lock.json; do
+            git -C head cat-file blob "$HEAD:apps/dashboard/$name" > "$RUNNER_TEMP/inst/$name"
+          done
+          install_tree() {
+            timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/inst:/work" -v "$RUNNER_TEMP/npmrc-user:/npmrc/user:ro" -v "$RUNNER_TEMP/npmrc-global:/npmrc/global:ro" -w /work -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home -e npm_config_cache=/tmp/npm-cache -e npm_config_userconfig=/npmrc/user -e npm_config_globalconfig=/npmrc/global -e npm_config_registry=https://registry.npmjs.org/ -e npm_config_ignore_scripts=true -e npm_config_replace_registry_host=never dashboard-userspace:ci npm ci --workspaces=false --ignore-scripts --no-audit --no-fund
+          }
+          audit_signatures() {
+            timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/inst:/work" -v "$RUNNER_TEMP/npmrc-user:/npmrc/user:ro" -v "$RUNNER_TEMP/npmrc-global:/npmrc/global:ro" -w /work -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home -e npm_config_cache=/tmp/npm-cache -e npm_config_userconfig=/npmrc/user -e npm_config_globalconfig=/npmrc/global -e npm_config_registry=https://registry.npmjs.org/ -e npm_config_ignore_scripts=true -e npm_config_replace_registry_host=never dashboard-userspace:ci npm audit signatures --workspaces=false
+          }
+          install_tree
+          git -C head cat-file blob "$HEAD:apps/dashboard/package-lock.json" | cmp - "$RUNNER_TEMP/inst/package-lock.json"
+          git -C head cat-file blob "$HEAD:apps/dashboard/package.json" | cmp - "$RUNNER_TEMP/inst/package.json"
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" tree-inventory --root "$RUNNER_TEMP/inst" --lock "$RUNNER_TEMP/inst/package-lock.json" --manifest-out "$RUNNER_TEMP/inventory.json"
+          audit_status=0
+          audit_signatures > "$RUNNER_TEMP/audit.txt" || audit_status=$?
+          cat "$RUNNER_TEMP/audit.txt"
+          /usr/bin/python3 -I -B - "$audit_status" "$RUNNER_TEMP/audit.txt" "$RUNNER_TEMP/inventory.json" <<'PYEOF'
+          import json
+          import re
+          import sys
+          status, audit_path, inventory_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+          text = open(audit_path, encoding="utf-8", errors="replace").read()
+          manifest = json.load(open(inventory_path, encoding="utf-8"))
+          package_json = re.compile(r"node_modules/(?:@[^/]+/[^/]+|[^/@][^/]*)(?:/node_modules/(?:@[^/]+/[^/]+|[^/@][^/]*))*/package\.json")
+          installed = sum(1 for e in manifest["entries"] if e.get("type") == "file" and package_json.fullmatch(e["path"]))
+          audited = re.search(r"audited ([0-9]+) packages?", text)
+          verified = re.search(r"([0-9]+) packages? ha(?:s|ve) verified registry signatures", text)
+          problems = []
+          if status != 0:
+              problems.append("the audit exited %d" % status)
+          if not audited or int(audited.group(1)) != installed:
+              problems.append("the audited count is not the %d installed packages" % installed)
+          if not verified or not audited or verified.group(1) != audited.group(1):
+              problems.append("the verified count is not the audited count")
+          if re.search(r"invalid|missing registry signature", text):
+              problems.append("invalid or missing signatures were reported")
+          if problems:
+              print("FAIL signatures: " + "; ".join(problems))
+              sys.exit(1)
+          print("OK %d installed packages audited and verified" % installed)
+          PYEOF
+      - name: Assemble the application copy outside the checkout
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: |
+          src=base
+          if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
+            src=head
+          fi
+          app="$RUNNER_TEMP/app"
+          mkdir "$app"
+          git -C head archive --format=tar "$HEAD:apps/dashboard" | /usr/bin/python3 -I -B -c 'import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode="r|").extractall(sys.argv[1], filter="data")' "$app"
+          tar --create --file - --directory "$RUNNER_TEMP/inst" node_modules | tar --extract --file - --directory "$app" --no-same-owner
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" tree-inventory --root "$app" --lock "$RUNNER_TEMP/inst/package-lock.json" --manifest-out "$RUNNER_TEMP/inventory-copy.json"
+          cmp "$RUNNER_TEMP/inventory.json" "$RUNNER_TEMP/inventory-copy.json"
+          (cd "$app" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/manifest"
+          printf 'Application copy assembled, %s files hashed\n' "$(wc -l < "$RUNNER_TEMP/manifest")"
+      - name: Write the extra-files check and the list of paths of the copy
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: |
+          # The copy is complete here and no container has touched it. entries lists every path of it (files,
+          # directories, links, dot-files); the manifest lists the regular files only, because sha256sum can
+          # hold nothing else. The script below runs later in a read-only container with no network.
+          (cd "$RUNNER_TEMP/app" && find . -mindepth 1 | LC_ALL=C sort) > "$RUNNER_TEMP/pins/entries"
+          cat > "$RUNNER_TEMP/pins/extra-files.sh" <<'SH'
+          # Fails when /app holds a path that /pins/entries does not list. Outputs of the package-code steps
+          # (.svelte-kit and the tool caches under node_modules) are the only paths left out.
+          set -eu
+          export LC_ALL=C
+          app=${EXTRA_FILES_APP:-/app}
+          pins=${EXTRA_FILES_PINS:-/pins}
+          manifest=${EXTRA_FILES_MANIFEST:-/manifest}
+          tmp=${EXTRA_FILES_TMP:-/tmp}
+          cd "$app"
+          list() { find . -mindepth 1 \( -path ./.svelte-kit -o -path ./node_modules/.vite -o -path ./node_modules/.vite-temp -o -path ./node_modules/.cache \) -prune -o -print"${1:-}"; }
+          list > "$tmp/actual.raw"
+          list 0 > "$tmp/actual.nul"
+          lines=$(wc -l < "$tmp/actual.raw")
+          nuls=$(tr -cd '\000' < "$tmp/actual.nul" | wc -c)
+          [ "$lines" -eq "$nuls" ] || { echo 'a path of the copy holds a newline'; exit 1; }
+          sort "$tmp/actual.raw" > "$tmp/actual"
+          sort "$pins/entries" > "$tmp/expected"
+          [ -s "$tmp/expected" ] && [ -s "$tmp/actual" ] || { echo 'empty path list'; exit 1; }
+          cut -c67- "$manifest" | sort > "$tmp/files"
+          [ -s "$tmp/files" ] || { echo 'empty manifest'; exit 1; }
+          missing=$(comm -13 "$tmp/expected" "$tmp/files")
+          [ -z "$missing" ] || { echo 'manifest paths that are not entries:'; echo "$missing" | head -n 20; exit 1; }
+          extra=$(comm -13 "$tmp/expected" "$tmp/actual")
+          [ -z "$extra" ] || { echo 'paths added to the copy:'; echo "$extra" | head -n 20; exit 1; }
+          echo 'the copy holds no path outside the list'
+          SH
+      - name: Check Node and npm inside the image
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 120 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=64m --pids-limit 256 --memory 512m --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/pins:/pins:ro" -e PATH=/opt/node/bin:/usr/bin:/bin dashboard-userspace:ci /opt/node/bin/node /pins/check-versions.js
+      - name: Package code svelte-kit sync with no network
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/app:/app" -w /app -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home dashboard-userspace:ci node_modules/.bin/svelte-kit sync
+      - name: Package code lint with no network
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/app:/app" -w /app -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home dashboard-userspace:ci npm run lint --workspaces=false
+      - name: Package code type check with no network
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 600 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/app:/app" -w /app -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home dashboard-userspace:ci npm run check --workspaces=false
+      - name: Package code server tests with no network
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 900 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g --pids-limit 1024 --memory 4g --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/node:/opt/node:ro" -v "$RUNNER_TEMP/app:/app" -w /app -e PATH=/opt/node/bin:/usr/bin:/bin -e HOME=/tmp/home dashboard-userspace:ci node_modules/.bin/vitest run --project server
+      - name: Hygiene check of the application copy in a read-only container
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 300 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=64m --pids-limit 256 --memory 512m --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/app:/app:ro" -v "$RUNNER_TEMP/manifest:/manifest:ro" -w /app dashboard-userspace:ci /usr/bin/sha256sum --check --quiet /manifest
+      - name: Check that the copy holds no path outside the list
+        if: ${{ hashFiles('head/apps/dashboard/package.json') != '' }}
+        run: timeout --signal=KILL 300 docker run --rm --label dashboard-run=$GITHUB_RUN_ID --network=none --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=64m --pids-limit 256 --memory 512m --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/app:/app:ro" -v "$RUNNER_TEMP/manifest:/manifest:ro" -v "$RUNNER_TEMP/pins:/pins:ro" dashboard-userspace:ci /bin/sh /pins/extra-files.sh
+      - name: Remove the containers of this run
+        if: always()
+        run: /usr/bin/docker ps -aq --filter label=dashboard-run=$GITHUB_RUN_ID | /usr/bin/xargs -r /usr/bin/docker rm -f
+
+  required:
+    name: oc-sandbox dashboard / required
+    needs: [gate, checks]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require the gate and checks jobs to succeed
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+        run: |
+          printf 'Gate %s, checks %s\n' "$GATE_RESULT" "$CHECKS_RESULT"
+          [[ "$GATE_RESULT" == success && "$CHECKS_RESULT" == success ]]

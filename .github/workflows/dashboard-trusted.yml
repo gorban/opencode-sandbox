@@ -1,0 +1,73 @@
+name: oc-sandbox dashboard-trusted
+
+# Option D: THIS JOB IS THE CONTROL. It is a read-only pull_request_target job. The judge is main at the
+# commit of this run (github.sha, the tip of main when the run starts); the pull request head is fetched
+# as git objects only and test-merged into that commit with data-only git (merge-tree and commit-tree: no
+# work tree, no index, no checkout). Every judge reads that merge commit, so the tree judged is the tree
+# that would land, by the judges of main as it is now. A conflict, unrelated histories or a missing
+# object stops the step and the job fails. Nothing from the pull request is checked out, archived, built,
+# installed or sourced, and no title, body, branch name or file name reaches a script: the only
+# pull-request values are the head SHA and the number, passed through env.
+# dashboard.yml runs similar judges on pull_request, where the pull request supplies the workflow file,
+# so that one is advisory. This one cannot be edited away by the pull request it judges.
+# "Require branches to be up to date" is off (deferred): a green run is stale when main moves after it.
+# Before merging, start a new run if main moved: close and reopen the pull request (a re-run of the
+# same run keeps the old github.sha). The README merge checklist says so.
+# The repository's Actions policies allow pull_request_target for this one file only, and every other
+# event for every other workflow. No secret exists here. GitHub gives the job a read-only token (the job
+# permissions are contents: read) and only actions/checkout uses it, to fetch main; it is not persisted
+# and no run step receives it. gate.py makes no api.github.com request here: workflow-pin runs without its
+# tag lookup (--no-tag-lookup), and dashboard.yml keeps that lookup.
+# This file is held to tools/dashboard/dashboard-trusted.yml.template by `gate.py workflow-pin`,
+# and gate.py also checks its shape and its exact run lines.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  required:
+    name: oc-sandbox dashboard-trusted / required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: oc-sandbox-dashboard-trusted-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_ATTR_NOSYSTEM: '1'
+      GIT_NO_REPLACE_OBJECTS: '1'
+      GIT_AUTHOR_NAME: dashboard-trusted
+      GIT_AUTHOR_EMAIL: dashboard-trusted@invalid
+      GIT_COMMITTER_NAME: dashboard-trusted
+      GIT_COMMITTER_EMAIL: dashboard-trusted@invalid
+      MAIN_SHA: ${{ github.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out main at the commit of this run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test-merge the head into main as objects and judge the merge
+        run: |
+          test "$(git rev-parse HEAD)" = "$MAIN_SHA"
+          git fetch --no-tags --no-recurse-submodules origin "pull/$PR_NUMBER/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"
+          MERGE_TREE="$(git merge-tree --write-tree --no-messages "$MAIN_SHA" "$PR_HEAD_SHA")"
+          MERGE_SHA="$(git commit-tree "$MERGE_TREE" -p "$MAIN_SHA" -p "$PR_HEAD_SHA" -m test-merge)"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config --rev "$MERGE_SHA"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py exact-pins --rev "$MERGE_SHA"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py workflow-pin --rev "$MERGE_SHA" --no-tag-lookup
+          /usr/bin/python3 -I -B tools/dashboard/gate.py register --rev "$MERGE_SHA"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py svelte-docs --base-rev "$MAIN_SHA" --rev "$MERGE_SHA" --summary "$GITHUB_STEP_SUMMARY"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py plan --base-rev "$MAIN_SHA" --rev "$MERGE_SHA"
+          /usr/bin/python3 -I -B tools/dashboard/gate.py lock-review --base-rev "$MAIN_SHA" --rev "$MERGE_SHA"

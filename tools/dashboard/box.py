@@ -1,0 +1,5780 @@
+"""The boxed launcher: the one place that builds container arguments for the dashboard lane.
+
+    /usr/bin/python3 -I -B tools/dashboard/box.py mcp
+    /usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections | get-documentation LIST | svelte-autofixer ...
+    /usr/bin/python3 -I -B tools/dashboard/box.py image build|verify userspace|browsers
+    /usr/bin/python3 -I -B tools/dashboard/box.py run package|browsers -- /opt/node/bin/node|npm ARGS...
+    /usr/bin/python3 -I -B tools/dashboard/box.py canary
+    /usr/bin/python3 -I -B tools/dashboard/box.py refresh-docs ...
+    /usr/bin/python3 -I -B tools/dashboard/box.py clean-scratch [--hours N]
+
+`mcp` and `mcp-cli` run the installed @sveltejs/mcp in a rootless Podman box with no network, the app as a
+copy-on-write overlay, the pinned Node read-only and the verified preload. Everything that runs before Podman
+(sandbox refusal, Node tree and image checks, the served copy from git objects, the install checks) refuses with
+one fixed line on stderr and exit status 1. A usage or grammar error is exit status 2.
+
+Host commands (Podman, the tree hasher) go through the distrobox wrapper by absolute path with a fixed search path
+and an explicit environment; nothing here uses a bare command name. See r11 (decisions 3 and 3b, step 2a, step 3).
+This file is host code that parses nothing from the box except through the reviewed stdio filter.
+"""
+
+import codecs
+import collections
+import contextlib
+import dataclasses
+import fcntl
+import functools
+import hashlib
+import importlib
+import json
+import os
+import pathlib
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import time
+import unicodedata
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
+# ---------------------------------------------------------------------------------------------- constants
+
+# Integrity and accident guards, not anchors: the anchor is the reviewed commit and main's gate.py.
+CONF_SHA256 = '641eee5043cb59caf99e56a5e2c9e681300d55a5fe348f8d7fa10d7417c3e8cd'
+BUILD_CONF_SHA256 = '3ffebfa979cdd418c06460585d7e09d9a97fd34c63a63bb57f5fd1b9301fee84'
+PRELOAD_SHA256 = '3604d5209c48dba83232ea926520207ca1f3bf8cba45b1c5b8bce0f4f0ddd9e4'
+CANARY_LISTENER_SHA256 = '434f2fd968646c236357862888098d79c5ef6e7e5181d8b9900a1dee172aaca3'
+TREEHASH_SHA256 = '87eb1b1ae461e8a260f866aac587b63ec7d0b1e33e775ce5d723094b646fb857'
+
+SANDBOX_NAME = 'opencode-sandbox'
+LABEL_KEY = 'oc-dashboard-mcp'
+SESSION_ID = re.compile(r'[0-9a-f]{32}')
+LOCK_NAME = re.compile(r'([0-9a-f]{32})\.lock')
+TMP_LOCK_NAME = re.compile(r'([0-9a-f]{32})\.lock\.tmp')
+TMP_LOCK_MIN_AGE = 60.0
+IMAGE_ID = re.compile(r'[0-9a-f]{64}')
+
+HOST_DISPATCH = '/usr/bin/distrobox-host-exec'
+HOST_PATH = '/usr/bin:/bin'
+ENV_BIN = '/usr/bin/env'
+PODMAN = '/usr/bin/podman'
+DOCKER = '/usr/bin/docker'
+GIT = '/usr/bin/git'
+HOST_PYTHON = '/usr/bin/python3'
+CONTAINERS_CONF = REPO_ROOT / 'tools' / 'dashboard' / 'containers.conf'
+BUILD_CONF = REPO_ROOT / 'tools' / 'dashboard' / 'containers-build.conf'
+CONF_KINDS = ('run', 'build')
+PRELOAD_SOURCE = 'tools/dashboard/svelte-docs-preload.mjs'
+TREEHASH_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'treehash.py'
+DOCS_DIR = 'apps/dashboard/svelte-docs'
+APP_REL = ('apps', 'dashboard')
+
+NETWORK_NONE = '--network=none'
+NETWORK_PASTA = '--network=pasta:--map-guest-addr,none'
+PASTA_NETWORK_MODE = NETWORK_PASTA.split('=', 1)[1].split(':')[0]       # what `podman inspect` lists as `HostConfig.NetworkMode` for it: `pasta`, without the options (Podman 6.2.0, supervised run 3)
+# How a box is stopped is the box's own flags, never the operator's containers.conf `stop_timeout` or the image's StopSignal (R2F-P3-1): with neither flag Podman derives
+# the `org.systemd.property.KillSignal` and `TimeoutStopUSec` annotations from the host configuration, and the read-back would refuse every box of an operator whose
+# `stop_timeout` is not Podman's default. Both are names and numbers the guard accepts in exactly this one form.
+STOP_SIGNAL = 'SIGTERM'
+STOP_TIMEOUT = 10                 # seconds
+STOP_SIGNAL_FLAG = f'--stop-signal={STOP_SIGNAL}'
+STOP_TIMEOUT_FLAG = f'--stop-timeout={STOP_TIMEOUT}'
+FIXED_FLAGS = ('--rm', '--pull=never', '--cap-drop=all', '--security-opt', 'no-new-privileges', '--read-only',
+               '--tmpfs', '/tmp:rw,size=2g', '--pids-limit', '1024', '--memory', '4g',
+               '--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG)
+BOX_PATH = '/opt/node/bin:/usr/bin:/bin'
+FIXED_ENV = (('HOME', '/tmp/home'), ('PATH', BOX_PATH), ('LANG', 'C.UTF-8'))
+# r11 step 2: the generator's environment is PATH (the one directory holding the Node link: no npm, npx, yarn),
+# HOME=/nonexistent and LANG, and nothing else
+GENERATE_ENV = (('HOME', '/nonexistent'), ('PATH', '/opt/gen/bin'), ('LANG', 'C.UTF-8'))
+GENERATE_TIMEOUT = 60
+NODE_BIN = '/opt/node/bin/node'
+SERVER_JS = '/app/node_modules/@sveltejs/mcp/dist/index.mjs'
+PRELOAD_IMPORT = '--import=/opt/svelte-docs/preload.mjs'
+CLI_INPUT_DIR = '/opt/mcp-cli-input'
+
+SHM_SIZE = '2g'
+NAME_PREFIX = 'oc-dashboard-'
+SCRATCH_NAME = re.compile(r'[0-9a-f]{32}')
+EXTRA_ENV_NAMES = ('http_proxy',)
+
+# Caps of the one-shot mode (r11 C.6).
+CLI_TIMEOUT = 60
+CLI_DEADLINE = 75.0
+CLI_STDOUT_CAP = 4 * 1024 * 1024
+CLI_STDERR_CAP = 64 * 1024
+CLI_INPUT_CAP = 256 * 1024
+CLEANUP_SECONDS = 15.0
+PODMAN_STEP_SECONDS = 20.0
+
+# Bounds of the served copy.
+MAX_COPY_FILES = 1000
+MAX_COPY_BYTES = 8 * 1024 * 1024
+MAX_BLOB_BYTES = 4 * 1024 * 1024
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+TREE_MANIFEST = 'app-tree.manifest.json'
+
+SECTION_ITEM = re.compile(r'[A-Za-z0-9$@_][A-Za-z0-9 $@_./-]*')
+SVELTE_VERSION = re.compile(r'(4|5)(\.[0-9]{1,4}){0,2}')
+CLI_SUBCOMMANDS = ('list-sections', 'get-documentation', 'svelte-autofixer')
+CLI_EXTENSIONS = ('.svelte', '.svelte.js', '.svelte.ts')
+PAGE_COMPONENT = re.compile(r'[A-Za-z0-9$@_-][A-Za-z0-9$@_.-]*')
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+class BoxError(Exception):
+    """A refusal. `code` 1 is a policy refusal, 2 a usage or grammar error."""
+
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def refuse(message):
+    raise BoxError(message, 1)
+
+
+def usage(message):
+    raise BoxError(message, 2)
+
+
+# ------------------------------------------------------------------------------- account, sandbox refusal
+
+
+def account_home():
+    """The account's home from the password database; $HOME is never trusted for this."""
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def sandbox_roots():
+    roots = {os.path.realpath(os.path.join(account_home(), SANDBOX_NAME))}
+    env_home = os.environ.get('HOME')
+    if env_home:
+        roots.add(os.path.realpath(os.path.join(env_home, SANDBOX_NAME)))
+    return sorted(roots)
+
+
+def is_under(path, root):
+    resolved = os.path.realpath(path)
+    return resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def refuse_in_sandbox(*paths):
+    """Refuse when any path resolves under the account's sandbox directory (a guard against mistakes only)."""
+    for root in sandbox_roots():
+        for path in paths:
+            if is_under(str(path), root):
+                refuse('refused: this launcher must not run from inside the sandbox directory')
+
+
+def find_app(repo_root=None, cwd=None):
+    """The repository comes from box.py's own resolved path; the working directory must be <repo>/apps/dashboard.
+
+    `apps/` and `apps/dashboard` may not be links: the app directory is mounted, and a link could name any directory.
+    """
+    repo = pathlib.Path(repo_root or REPO_ROOT)
+    refuse_in_sandbox(repo, pathlib.Path(__file__).resolve())
+    cwd = os.path.realpath(cwd if cwd is not None else os.getcwd())
+    refuse_in_sandbox(cwd)
+    wanted = os.path.join(os.path.realpath(str(repo)), *APP_REL)
+    app = os.path.realpath(wanted)
+    if app != wanted:
+        refuse('refused: apps/dashboard is missing or reached through a link')
+    if cwd != app:
+        refuse('refused: the working directory must be apps/dashboard of this repository')
+    return repo, pathlib.Path(app)
+
+
+# ------------------------------------------------------------------------------------ host command builder
+
+
+@dataclasses.dataclass(frozen=True)
+class HostCommand:
+    """argv and the environment of the local process that runs it."""
+    argv: tuple
+    env: dict
+    scratch: bool = False          # marked as aimed at a scratch store (podman_guard)
+
+
+def use_wrapper(environ=None):
+    """True inside a distrobox: CONTAINER_ID is set, or (when no environment is given, because a harness may start
+    a stdio server with a reduced environment) the container marker files exist."""
+    if environ is not None:
+        return bool(environ.get('CONTAINER_ID'))
+    return bool(os.environ.get('CONTAINER_ID')) or os.path.exists('/run/.containerenv') or os.path.exists('/.dockerenv')
+
+
+def conf_path(kind='run'):
+    """The containers.conf override Podman is given: the committed file of its kind (`run` for every box and every
+    other Podman call, `build` for `podman build` only), checked against its recorded hash, as a private copy beside
+    the sessions when the persistent directory exists (so an edit of the working tree between the check and Podman's
+    read changes nothing)."""
+    if kind not in CONF_KINDS:
+        refuse('refused: unknown containers.conf kind')
+    source, wanted, stem = (CONTAINERS_CONF, CONF_SHA256, 'containers') if kind == 'run' else \
+        (BUILD_CONF, BUILD_CONF_SHA256, 'containers-build')
+    data = read_regular(source, 64 * 1024)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != wanted:
+        refuse(f'refused: {source.name} does not match the hash recorded in box.py')
+    base = default_persistent()
+    try:
+        base_fd = open_dir(base)
+    except BoxError:
+        return str(source)
+    try:
+        info = os.fstat(base_fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            return str(source)
+        name = f'{stem}-{digest[:16]}.conf'
+        try:
+            if read_regular(name, 64 * 1024, dir_fd=base_fd) == data:
+                return os.path.join(base, name)
+        except BoxError:
+            pass
+        tmp = f'{name}.{secrets.token_hex(4)}.tmp'
+        write_file(base_fd, tmp, data, 0o600)
+        os.rename(tmp, name, src_dir_fd=base_fd, dst_dir_fd=base_fd)
+        return os.path.join(base, name)
+    except OSError:
+        return str(source)
+    finally:
+        os.close(base_fd)
+
+
+def host_inner_env(program, extra=(), conf='run'):
+    home = account_home()
+    base = [('HOME', home), ('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')]
+    if os.path.basename(program) == 'podman':
+        base.append(('CONTAINERS_CONF_OVERRIDE', conf_path(conf)))
+    base.append(('PATH', HOST_PATH))
+    for name, value in extra:
+        if name not in EXTRA_ENV_NAMES or '\0' in value:
+            refuse('refused: bad host environment entry')
+        base.append((name, value))
+    return [f'{k}={v}' for k, v in base]
+
+
+def host_command(program_argv, *, extra_env=(), wrapper=None, conf='run', scratch=False):
+    """The one builder of host argv: `PATH=/usr/bin:/bin /usr/bin/distrobox-host-exec /usr/bin/env -i <allowlist> /usr/bin/<program> ...`.
+
+    Outside a distrobox (no CONTAINER_ID) the same line runs without the wrapper. The program is an absolute path.
+    The argv goes through podman_guard before it is returned; `scratch=True` marks a call aimed at a scratch store.
+    """
+    program_argv = list(program_argv)
+    if program_argv[:1] == [PODMAN]:
+        program_argv[0] = _podman_program()          # a test's fake host (fake_host) stands in for the engine here, nowhere else
+    if not program_argv or not program_argv[0].startswith('/'):
+        refuse('refused: host programs are named by absolute path')
+    if any('\0' in word for word in program_argv):
+        refuse('refused: NUL in host argument')
+    inner = host_inner_env(program_argv[0], extra_env, conf)
+    wrapped = use_wrapper() if wrapper is None else wrapper
+    if wrapped:
+        argv = [_dispatch(), ENV_BIN, '-i', *inner, *program_argv]
+        env = {'PATH': HOST_PATH, 'HOME': account_home(), 'XDG_RUNTIME_DIR': f'/run/user/{os.getuid()}'}
+    else:
+        argv = [ENV_BIN, '-i', *inner, *program_argv]
+        env = {'PATH': HOST_PATH}
+    command = HostCommand(tuple(argv), env, bool(scratch))
+    check_host_argv(command.argv)
+    podman_guard(command.argv, scratch=command.scratch, env=command.env)
+    return command
+
+
+def check_host_argv(argv):
+    """No bare command name: the wrapper (when present), `env -i`, an allowlist of NAME=value words, an absolute program."""
+    argv = list(argv)
+    index = 1 if argv and argv[0] == _dispatch() else 0
+    if argv[index:index + 2] != [ENV_BIN, '-i']:
+        refuse('refused: host argv does not start with the fixed env -i form')
+    index += 2
+    assigned = []
+    while index < len(argv) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', argv[index], re.S):
+        assigned.append(argv[index])
+        index += 1
+    if index >= len(argv) or not argv[index].startswith('/'):
+        refuse('refused: host program is not an absolute path')
+    if [w for w in assigned if w.startswith('PATH=')] != ['PATH=' + HOST_PATH]:
+        refuse('refused: host argv must fix PATH=/usr/bin:/bin')
+
+
+# ---------------------------------------------------------------------------------------------- the Podman guard
+#
+# One function, podman_guard(argv, env=...), decides whether a host command may start. host_command calls it before it
+# returns a command; run_command and spawn call it again on the HostCommand they are given (so a hand-built command is
+# judged too, argv AND environment); nothing under tools/dashboard starts a process any other way (tests/test_podman_safety.py
+# scans for that). It is an allowlist: the subcommands and options this lane uses, each with its own rules for targets,
+# and every run or create is judged against the step table (STEPS and the mount slots box.py itself uses) or, for the
+# probes of the real-Podman tests, against mounts of scratch directories this process made. A refusal is raised before
+# a process exists.
+#
+# What the guard trusts is bound here, at import, and is not read from patchable module names: the paths of the engine,
+# the wrapper, env, git and python, the hashes of the three programs that may run under `podman unshare`, and the
+# registry of what this process created. A test that needs a fake host installs it through fake_host() (one fixture,
+# scratch directories only); nothing else may replace any of it, and the meta-test fails on a patch of it.
+#
+# The incident of 2026-11-29 (`podman rm -f -a` reached the real store when a test's storage patch had already been
+# undone) is refused by independent rules: the `-a`, the missing target, a target this process did not create, and a
+# storage option without the scratch mark.
+
+
+class PodmanRefused(BoxError):
+    """The guard's refusal: exit status 1 like any refusal, raised before any process starts."""
+
+
+def guard_refuse(message):
+    raise PodmanRefused('refused: Podman guard: ' + message, 1)
+
+
+# ---------------------------------------------------------------------------------------------- the audit hook
+#
+# `sys.addaudithook` cannot be removed once added. From the import of box.py on, every audit event that starts a process (or loads native code to
+# do it) is refused in this process unless it comes from the executor's own code: the event's Python frame, once the standard library's
+# `subprocess` frames are passed over, must be box.start's code object (or, inside `supervised_start`, the byte-pinned supervisor's `execute`), by
+# identity, and the thread must be inside the context that start or toolchain.run entered. Frames cannot be forged without compile, exec or
+# `__code__`, which the scan bans; a finalizer or a signal handler that fires inside the window is not box.start's frame; a forked child that runs a
+# `preexec_fn` is not either; and the token is not an attribute of anything: it lives in this closure. ctypes events are allowed for exactly one
+# caller, the byte-pinned supervisor's own `prctl` function (its subreaper), again by code identity.
+START_EVENTS = frozenset((
+    'subprocess.Popen', 'os.system', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.fork', 'os.forkpty', 'pty.spawn', 'pty.fork', 'os.startfile',
+    '_posixsubprocess.fork_exec', 'os.popen'))
+
+# One executor, one hook, one token per process: a second copy of this file (as a script and under its package name) would have a token of its own
+# that the first hook cannot see, so a second copy is refused, and a script run as `__main__` answers for the package name.
+if sys.modules.get('tools.dashboard.box') not in (None, sys.modules.get(__name__)):
+    raise ImportError('box.py is already loaded as tools.dashboard.box: one executor and one audit hook to a process')
+sys.modules.setdefault('tools.dashboard.box', sys.modules[__name__])
+
+
+def _build_audit_hook():
+    # the byte-pinned supervisor (and with it ctypes, whose first import opens libpython itself) is loaded BEFORE the hook is installed; its code objects
+    # are the ones the hook will recognise (the supervisor of this repository, the module every other file imports)
+    from tools.dashboard import supervisor
+    local = threading.local()
+    anchors = {'execute': supervisor.Supervisor.execute.__code__, 'prctl': supervisor.prctl.__code__}
+    subprocess_file = subprocess.__file__
+
+    def refuse(event, why='outside the executor'):
+        raise PodmanRefused(f'refused: Podman guard: {event} {why}: a process starts only through box.start (box.py\'s audit hook)', 1)
+
+    def audit(event, arguments):
+        if event.startswith('ctypes.'):
+            frame = sys._getframe(1)
+            while frame is not None and os.path.basename(os.path.dirname(frame.f_code.co_filename)) == 'ctypes':
+                frame = frame.f_back
+            if frame is None or frame.f_code is not anchors.get('prctl'):
+                refuse(event)
+            return
+        if event in START_EVENTS:
+            frame = sys._getframe(1)
+            while frame is not None and frame.f_code.co_filename == subprocess_file:
+                frame = frame.f_back
+            window = getattr(local, 'window', None)
+            if frame is None or window is None:
+                refuse(event)
+            mode, words, env, cwd, snapshot = window
+            if not ((mode == 'start' and frame.f_code is anchors.get('start')) or (mode == 'supervised' and frame.f_code is anchors.get('execute'))):
+                refuse(event)
+            for argument in arguments:                                   # nothing but exact str and exact bytes: no word, name or value with an encode() of its own
+                for item in (argument if isinstance(argument, (list, tuple)) else tuple(argument.items()) if type(argument) is dict else (argument,)):
+                    for part in (item if type(item) is tuple else (item,)):
+                        if isinstance(part, (str, bytes)) and type(part) not in (str, bytes):
+                            refuse(event, 'with a str or bytes subclass in its argv or environment')
+            if event == 'subprocess.Popen':
+                # what Popen is about to run is EXACTLY what the window was entered with: the judged argv, the very environment object built for it, and
+                # that environment's contents as they were when the window opened
+                executable, args, event_cwd, event_env = arguments
+                if tuple(args) != words or executable != words[0] or event_env is not env or (mode == 'start' and _same_directory(event_cwd, cwd) is False):
+                    refuse(event, 'with an argv, an environment or a directory other than the judged ones')
+                if type(event_env) is not dict or tuple(event_env.items()) != snapshot or any(type(x) is not str for x in args):
+                    refuse(event, 'with an environment whose contents are not the ones the window was opened with')
+                local.armed = True
+            elif not getattr(local, 'armed', False):
+                refuse(event, 'without the judged Popen before it')
+
+    def _same_directory(left, right):
+        return (os.fspath(left) if left is not None else None) == (os.fspath(right) if right is not None else None)
+
+    @contextlib.contextmanager
+    def entered(mode, words, env, cwd=None):
+        previous = getattr(local, 'window', None)
+        snapshot = tuple(env.items())
+        if any(type(k) is not str or type(v) is not str for k, v in snapshot) or any(type(w) is not str for w in words):
+            raise PodmanRefused('refused: Podman guard: a window is opened for exact str words and environment only', 1)
+        local.window = (mode, tuple(words), env, cwd, snapshot)
+        local.armed = False
+        try:
+            yield env
+        finally:
+            local.window = previous
+            local.armed = False
+
+    def arm(start_code):
+        anchors['start'] = start_code
+
+    def toolchain_run(code):
+        """Is `code` the code object of toolchain.run, in toolchain.py as a module of the package or as the script that is running?"""
+        for name in ('tools.dashboard.toolchain', '__main__'):
+            module = sys.modules.get(name)
+            run = getattr(module, 'run', None)
+            if run is not None and getattr(run, '__code__', None) is code and os.path.basename(getattr(module, '__file__', '') or '') == 'toolchain.py':
+                return True
+        return False
+    sys.addaudithook(audit)
+    return entered, arm, toolchain_run
+
+
+_ENTER, _ARM, _IS_TOOLCHAIN_RUN = _build_audit_hook()
+
+
+def supervised_start(command, env):
+    """What toolchain.run puts around `supervisor.execute`: `with box.supervised_start(command, env) as child_env:` and then
+    `supervisor.execute(command, env=child_env, ...)`. It refuses unless its direct caller is toolchain.run (by code object); judges `command`
+    with check_program for that caller; builds the child environment itself (`child_env`); and opens a window in which the byte-pinned supervisor's
+    `execute` may start exactly that command, with exactly that environment object, in this thread: the audit hook compares what Popen is about to run."""
+    caller = sys._getframe(1).f_code
+    if not _IS_TOOLCHAIN_RUN(caller):
+        guard_refuse('supervised_start is entered by toolchain.run and by nothing else')
+    words = _words(command)
+    child = _child_env(env)
+    check_program(words, env)
+    return _ENTER('supervised', words, child)
+
+
+_TRUSTED = types.MappingProxyType({
+    'engine': '/usr/bin/podman', 'dispatch': '/usr/bin/distrobox-host-exec', 'env': '/usr/bin/env', 'vcs': '/usr/bin/git',
+    'interp': '/usr/bin/python3', 'host_path': '/usr/bin:/bin', 'programs': ('/usr/bin/ls', '/usr/bin/cat'),
+    'scratch_base': '/tmp', 'home': pwd.getpwuid(os.getuid()).pw_dir, 'uid': os.getuid(),
+    'repo': os.path.realpath(str(REPO_ROOT)),
+    'persistent': os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.local', 'share', 'oc-sandbox-dashboard'),
+    # The kill switch, read ONCE from the environment this process started with: later changes to os.environ do nothing, either way.
+    'latch': os.environ.get('OC_DASHBOARD_NO_REAL_HOST') == '1', 'podman_ok': os.environ.get('OC_DASHBOARD_PODMAN') == '1',
+    'real_host_log': os.environ.get('OC_DASHBOARD_REAL_HOST_LOG', '') if os.environ.get('OC_DASHBOARD_NO_REAL_HOST') == '1' else ''})
+
+ENGINE_NAME = re.compile(r'(podman|buildah|skopeo|docker|nerdctl|crictl|runc|crun|conmon|ctr|lxc|lxd|incus)([-_.][A-Za-z0-9._-]*)?',
+                         re.IGNORECASE)
+ENGINE_WORD = re.compile(r'podman|buildah|skopeo|docker|nerdctl|crictl', re.IGNORECASE)
+GUARD_ENV_NAMES = ('HOME', 'XDG_RUNTIME_DIR', 'CONTAINERS_CONF_OVERRIDE', 'PATH', 'http_proxy')
+# A box's name is NAME_PREFIX + 32 hex (a session's); a probe's is NAME_PREFIX + a word + a random 128-bit suffix.
+PROBE_NAME = re.compile(r'oc-dashboard-[a-z0-9]{2,16}-[0-9a-f]{32}')
+_SESSION = re.compile(r'oc-dashboard-([0-9a-f]{32})')
+_IMAGE_ID = re.compile(r'[0-9a-f]{64}')
+_BUILD_ARGS = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY', 'PACKAGE_SET_SHA256',
+               'PLAYWRIGHT_VERSION', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE')    # box.BUILD_ARG_NAMES, frozen (a test compares)
+# The dashboard's own image tags, listed exactly: the two kinds with `local` or a build tag, and the probe namespace the
+# real-Podman tests build in (a random 128-bit suffix per run).
+PRODUCTION_TAG = re.compile(r'localhost/oc-dashboard-(userspace|browsers):local')
+BUILD_TAG_OK = re.compile(r'localhost/oc-dashboard-(userspace|browsers):build-[0-9a-f]{12}')
+PROBE_TAG = re.compile(r'localhost/oc-dashboard-probe-[0-9a-f]{32}(-[a-z]{1,12})?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+DIGEST_REF = re.compile(r'[a-z0-9][a-z0-9._/-]{0,200}@sha256:[0-9a-f]{64}')
+IMAGE_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,300}')
+CONTAINER_ID = re.compile(r'[0-9a-f]{64}')
+SCRATCH_TOP = re.compile(r'oc-box-(real|scratch)-[A-Za-z0-9_]{6,}')
+SCRATCH_STORAGE_FLAGS = ('--root', '--runroot', '--tmpdir')
+STATE_WORDS = frozenset(('prune', 'reset', 'refresh', 'migrate', 'renumber', 'service'))
+ALL_FLAG = re.compile(r'--(all|latest)|-[A-Za-z]*[al][A-Za-z]*')
+GROUPS = frozenset(('container', 'image', 'pod', 'volume', 'network', 'system', 'machine', 'secret', 'manifest', 'farm',
+                    'artifact', 'kube', 'quadlet', 'generate', 'play', 'events', 'auto-update', 'builder'))
+
+# What may run under `podman unshare` as the namespace's root: the pinned canary listener, the pinned tree hasher and the
+# remover of a scratch tree. Each is passed as `-c CODE` and the guard compares sha256(CODE) with a constant bound here.
+REMOVER_CODE = r'''
+import os, stat, sys
+path, dev, ino = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+base, name = os.path.split(path)
+if base != '/tmp' or os.path.realpath('/tmp') != '/tmp' or not (name.startswith('oc-box-real-') or name.startswith('oc-box-scratch-')) or '/' in name:
+    sys.exit(2)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+root = os.open('/tmp', flags)
+top = os.open(name, flags, dir_fd=root)
+info = os.fstat(top)
+if (info.st_dev, info.st_ino) != (dev, ino):
+    sys.exit(3)
+DEVICE = info.st_dev
+
+
+def clear(directory):
+    for entry in os.listdir(directory):
+        try:
+            meta = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(meta.st_mode):
+            child = os.open(entry, flags, dir_fd=directory)
+            try:
+                if os.fstat(child).st_dev != DEVICE:        # a mount point (an overlay of a rootless store): never crossed
+                    sys.exit(4)
+                try:
+                    os.fchmod(child, 0o700)
+                except OSError:
+                    pass
+                clear(child)
+            finally:
+                os.close(child)
+            os.rmdir(entry, dir_fd=directory)
+        else:
+            os.unlink(entry, dir_fd=directory)
+
+
+clear(top)
+os.close(top)
+os.rmdir(name, dir_fd=root)
+'''
+REMOVER_CODE_SHA256 = hashlib.sha256(REMOVER_CODE.encode('utf-8')).hexdigest()
+_CODE_HASHES = types.MappingProxyType({'canary': CANARY_LISTENER_SHA256, 'treehash': TREEHASH_SHA256, 'remover': REMOVER_CODE_SHA256})
+
+
+class _Registry:
+    """What this process created: container names and IDs Podman confirmed, image IDs and tags a build or commit of this
+    process confirmed, scratch directories (with their device and inode), and the fake host of a test. Written only by the
+    functions below, in box.py."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.names, self.containers, self.images, self.tags = set(), set(), set(), set()
+        self.scratch = {}
+        self.fake = None
+        self.observers = []
+        self.mounts = set()
+        self.node_roots = {}
+        self.config_paths = set()
+        self.read_dirs = set()
+        self.controls = None            # the thread ident that entered negative_control_networks(), or None
+        self.subjects = set()
+        self.expect_latch = False
+        self.latched = []
+
+
+_REGISTRY = _Registry()
+
+
+@contextlib.contextmanager
+def isolated_registry(keep_fake=False, expect_latch=False):
+    """A fresh registry for the length of the block (a test's own), the previous one restored after. Scratch directories
+    made inside are removed from the record at the end; nothing recorded inside stays accepted outside."""
+    global _REGISTRY
+    previous = _REGISTRY
+    _REGISTRY = _Registry()
+    _REGISTRY.expect_latch = expect_latch              # a test of the latch itself: its refusals are not counted as a stubbed test reaching the host
+    if keep_fake:
+        _REGISTRY.fake = previous.fake
+    try:
+        yield _REGISTRY
+    finally:
+        _REGISTRY = previous
+
+
+def registry_contents():
+    """A read-only copy of what is recorded (for tests that assert on it)."""
+    with _REGISTRY.lock:
+        return {'names': frozenset(_REGISTRY.names), 'containers': frozenset(_REGISTRY.containers),
+                'images': frozenset(_REGISTRY.images), 'tags': frozenset(_REGISTRY.tags),
+                'scratch': frozenset(_REGISTRY.scratch)}
+
+
+def _record_container(*refs):
+    with _REGISTRY.lock:
+        for ref in refs:
+            if isinstance(ref, str) and (_SESSION.fullmatch(ref) or PROBE_NAME.fullmatch(ref)):
+                _REGISTRY.names.add(ref)
+            elif isinstance(ref, str) and CONTAINER_ID.fullmatch(ref):
+                _REGISTRY.containers.add(ref)
+            else:
+                guard_refuse(f'{ascii(ref)} is neither one of this lane\'s container names nor a 64-hex container ID')
+
+
+def record_read_path(kind, name, path):
+    """The one way a host `cat` or `ls` gets a path: the OCI config.json (kind `config`) that `podman inspect` of the container `name`
+    named, or a directory (kind `dir`) its config named; `name` must be a container this process created (Podman confirmed)."""
+    if kind not in ('config', 'dir') or not _abs_path(path) or (kind == 'config' and not path.endswith('/config.json')):
+        guard_refuse(f'{ascii(path)} is not a path a host read may take')
+    with _REGISTRY.lock:
+        if name not in _REGISTRY.names:
+            guard_refuse('only the files of a container this process created are read')
+        (_REGISTRY.config_paths if kind == 'config' else _REGISTRY.read_dirs).add(path)
+
+
+def _record_image(*ids):
+    with _REGISTRY.lock:
+        for ident in ids:
+            if not (isinstance(ident, str) and _IMAGE_ID.fullmatch(ident)):
+                guard_refuse(f'{ascii(ident)} is not an image ID')
+            _REGISTRY.images.add(ident)
+
+
+def probe_name(stem):
+    """A container name for a probe: NAME_PREFIX, a short word and a random 128-bit suffix, never a process ID."""
+    if not re.fullmatch(r'[a-z0-9]{2,16}', stem):
+        guard_refuse('a probe name stem is two to sixteen lowercase letters or digits')
+    return f'oc-dashboard-{stem}-{secrets.token_hex(16)}'
+
+
+def probe_tag(label='', tag='t'):
+    """An image tag in the probe namespace with a random 128-bit suffix: unique per run, so no run can name another's."""
+    return f'localhost/oc-dashboard-probe-{secrets.token_hex(16)}{("-" + label) if label else ""}:{tag}'
+
+
+def system_tmp():
+    """The one place scratch lives: /tmp, which must be a real directory (not a link) and no one's home."""
+    base = _TRUSTED['scratch_base']
+    if os.path.realpath(base) != base or os.path.islink(base):
+        guard_refuse('/tmp is not a plain directory')
+    return base
+
+
+def make_scratch_dir(prefix='oc-box-scratch-'):
+    """A private directory under /tmp that the guard accepts as scratch storage; recorded with its device and inode."""
+    if prefix not in ('oc-box-scratch-', 'oc-box-real-'):
+        guard_refuse('a scratch directory has one of the two box prefixes')
+    path = tempfile.mkdtemp(prefix=prefix, dir=system_tmp())
+    os.chmod(path, 0o700)
+    info = os.lstat(path)
+    _write_owner_marker(path)
+    with _REGISTRY.lock:
+        _REGISTRY.scratch[path] = (info.st_dev, info.st_ino)
+    return path
+
+
+OWNER_MARKER = '.oc-box-owner'
+
+
+def _start_ticks(pid):
+    """The start time (clock ticks since boot, field 22 of /proc/PID/stat) of a process, or None when there is none: with the PID it
+    names one process for good, so a reused PID is not mistaken for the owner of a scratch directory."""
+    try:
+        with open(f'/proc/{int(pid)}/stat', 'rb') as stream:
+            text = stream.read(4096).decode('ascii', 'replace')
+        return int(text[text.rindex(')') + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _write_owner_marker(path):
+    """`<scratch>/.oc-box-owner`: who made the directory (user, PID and the PID's start time) and when. `clean-scratch` removes only
+    a directory with a marker whose process is gone."""
+    record = {'uid': os.getuid(), 'pid': os.getpid(), 'start': _start_ticks(os.getpid()), 'created': time.time()}
+    fd = os.open(os.path.join(path, OWNER_MARKER), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, json.dumps(record).encode('ascii'))
+    finally:
+        os.close(fd)
+
+
+def _read_owner_marker(path):
+    try:
+        fd = os.open(os.path.join(path, OWNER_MARKER), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        record = json.loads(data.decode('ascii')) if len(data) <= 4096 else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not (isinstance(record, dict) and type(record.get('uid')) is int and type(record.get('pid')) is int and type(record.get('start')) is int
+            and isinstance(record.get('created'), (int, float)) and not isinstance(record.get('created'), bool)):
+        return None
+    return record
+
+
+# What a child process may take over from the process that started it (`OC_DASHBOARD_SCRATCH`): the scratch directories its parent made and vouched for
+# THIS child, and nothing else. Only `_child_env` writes the variable, `{"nonce": 32 hex, "dirs": [[path, device, inode], ...]}`, from the directories THIS
+# process made (re-read from their own owner marker). Right after `box.start` has started the child it writes, inside each listed directory, a voucher
+# `.oc-box-child-<the child's pid>` holding the nonce. The child reads the variable once, when box.py is imported, and keeps an entry only if every check
+# passes against the file system as it is then: the name is exactly `/tmp/oc-box-(real|scratch)-*` (normalised, directly below the plain `/tmp`); the path is a
+# real directory (no link), the user's, closed to others, and the very directory recorded (device and inode); its owner marker names the child's own parent,
+# `os.getppid()`, with that process's start time (a reused PID does not match) and the user's uid; and the directory holds a voucher for THIS pid with the
+# nonce of the variable, which the child consumes (a voucher is good once). The voucher is what ties the list to the process that was started: a process that
+# inherited the variable through another program, or was reparented to a subreaper that happens to own the directories, has no voucher under its own pid.
+# Whatever fails is dropped and named on stderr by entry number and reason only (never the content of the variable); nothing is ever added that the
+# parent did not record and the child did not re-verify. Residual (README R-11): the trust anchor is the owner marker and the voucher, files that any code
+# running as the same user can write; such code is already the user's and is outside the threat model.
+SCRATCH_ENV = 'OC_DASHBOARD_SCRATCH'
+SCRATCH_VOUCHER = '.oc-box-child-'
+SCRATCH_VOUCHER_PATIENCE = 5.0          # seconds a child waits for its voucher: the parent writes it as soon as Popen has returned
+
+
+def _open_recorded_dir(path, device, inode):
+    """A descriptor for the scratch directory `path` if it is, now, the user's directory that was recorded (opened with O_DIRECTORY | O_NOFOLLOW and
+    compared by device and inode on the descriptor), else None. Every write or read of a voucher goes through such a descriptor, never through the path."""
+    if path != '/tmp/' + os.path.basename(path) or not SCRATCH_TOP.fullmatch(os.path.basename(path)):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if (info.st_dev, info.st_ino) != (device, inode) or info.st_uid != os.getuid():
+        os.close(fd)
+        return None
+    return fd
+
+
+def _scratch_vouched(path, device, inode, pid, nonce, deadline):
+    """True when `<path>/.oc-box-child-<pid>` holds exactly `nonce` (the parent writes it just after starting the child, so a child that is quicker waits for
+    it until the monotonic time `deadline`, one deadline for all the entries); the voucher is removed once it is read, whatever it held."""
+    name = f'{SCRATCH_VOUCHER}{pid}'
+    expected = nonce.encode('ascii')
+    while True:
+        directory = _open_recorded_dir(path, device, inode)
+        if directory is None:
+            return False
+        try:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    data = os.read(fd, len(expected) + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b''
+                finally:
+                    os.close(fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=directory)   # a voucher is read once, whatever it held (the parent writes it whole: see _vouch_for_child)
+                return data == expected
+        finally:
+            os.close(directory)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
+def _scratch_entry_problem(path, device, inode, parent, pid, nonce, deadline):
+    """Why a scratch directory named by a parent's list is not accepted by the child `pid` of `parent`, or None when every check passes."""
+    if path != '/tmp/' + os.path.basename(path) or os.path.normpath(path) != path or not SCRATCH_TOP.fullmatch(os.path.basename(path)):
+        return 'the name is not /tmp/oc-box-(real|scratch)-* (normalised, directly below /tmp)'
+    if os.path.realpath('/tmp') != '/tmp' or os.path.islink('/tmp'):
+        return '/tmp is not a plain directory'
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        return f'it cannot be examined ({exc.strerror})'
+    if stat.S_ISLNK(info.st_mode):
+        return 'it is a link'
+    if not stat.S_ISDIR(info.st_mode):
+        return 'it is not a directory'
+    if info.st_uid != os.getuid():
+        return 'it is not owned by the user'
+    if (info.st_dev, info.st_ino) != (device, inode):
+        return 'it is not the directory that was recorded (device and inode)'
+    if info.st_mode & 0o077:
+        return 'it is open to other users'
+    marker = _read_owner_marker(path)
+    if marker is None:
+        return 'it has no owner marker'
+    if marker['uid'] != os.getuid():
+        return 'its owner marker names another user'
+    if marker['pid'] != parent:
+        return 'its owner is not this process\'s parent'
+    if marker['start'] != _start_ticks(parent):
+        return 'its owner marker names another process of the same PID (start time differs)'
+    if not _scratch_vouched(path, device, inode, pid, nonce, deadline):
+        return 'its owner wrote no voucher for this process (it was not started by the owner through the executor)'
+    return None
+
+
+def _adopt_scratch(text, parent, pid=None, patience=0.0):
+    """(accepted {path: (device, inode)}, dropped [(entry number or None for the whole list, reason)]) for the variable `text` that the process `pid`
+    (default: this one), a child of `parent`, was given. The reasons are fixed texts: nothing of `text` is repeated."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return {}, [(None, 'it is not JSON')]
+    if not (isinstance(data, dict) and set(data) == {'nonce', 'dirs'} and type(data['nonce']) is str and re.fullmatch(r'[0-9a-f]{32}', data['nonce'])
+            and isinstance(data['dirs'], list)):
+        return {}, [(None, 'it is not {nonce, dirs}')]
+    accepted, dropped = {}, []
+    deadline = time.monotonic() + patience                  # one deadline for the whole list: a voucher that never comes costs the patience once, not per entry
+    for index, entry in enumerate(data['dirs']):
+        if not (isinstance(entry, list) and len(entry) == 3 and type(entry[0]) is str and type(entry[1]) is int and type(entry[2]) is int):
+            dropped.append((index, 'it is not [path, device, inode]'))
+            continue
+        reason = _scratch_entry_problem(entry[0], entry[1], entry[2], parent, pid, data['nonce'], deadline)
+        if reason is None:
+            accepted[entry[0]] = (entry[1], entry[2])
+        else:
+            dropped.append((index, reason))
+    return accepted, dropped
+
+
+def _inherit_scratch():
+    text = os.environ.get(SCRATCH_ENV)          # read once, at import, like the latch
+    if text is None:
+        return ()
+    accepted, dropped = _adopt_scratch(text, os.getppid(), os.getpid(), SCRATCH_VOUCHER_PATIENCE)
+    with _REGISTRY.lock:
+        _REGISTRY.scratch.update(accepted)
+    for index, reason in dropped:
+        sys.stderr.write(f'box.py: scratch {"list" if index is None else f"entry {index}"} from the parent is not taken over: {reason}\n')
+    return tuple(dropped)
+
+
+SCRATCH_DROPPED = _inherit_scratch()          # what this process was told about and refused: (entry number, reason), named on stderr as well
+
+
+def _scratch_for_children():
+    """The value of SCRATCH_ENV for a child of this process: the scratch directories THIS process made (its own pid and start time in the marker, still the
+    recorded directory) with a fresh nonce, as JSON; '' when there is none."""
+    with _REGISTRY.lock:
+        recorded = sorted(_REGISTRY.scratch.items())
+    mine = []
+    for path, (device, inode) in recorded:
+        marker = _read_owner_marker(path)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if marker is not None and marker['pid'] == os.getpid() and marker['start'] == _start_ticks(os.getpid()) \
+                and (info.st_dev, info.st_ino) == (device, inode) and not stat.S_ISLNK(info.st_mode):
+            mine.append([path, device, inode])
+    return json.dumps({'nonce': secrets.token_hex(16), 'dirs': mine}, separators=(',', ':')) if mine else ''
+
+
+def _lane_file_child(words):
+    """Is the argv `/usr/bin/python3 -I -B <absolute file>`: the only shape of a child that imports box.py (the executor admits no other program that
+    does), so the only one a voucher is written for."""
+    return len(words) >= 4 and words[0] == _TRUSTED['interp'] and words[1:3] == ['-I', '-B'] and _abs_path(words[3])
+
+
+def _sweep_dead_vouchers(directory):
+    """Remove, in the scratch directory `directory` (a descriptor), every voucher and half-written voucher of a process that no longer exists."""
+    for name in os.listdir(directory):
+        for prefix in (SCRATCH_VOUCHER, '.oc-box-partial-'):
+            if name.startswith(prefix) and name[len(prefix):].isdigit() and not os.path.exists(f'/proc/{int(name[len(prefix):])}'):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=directory)
+
+
+def _remove_vouchers(held, pid):
+    """The vouchers for `pid` still in the directories `held` ([path, device, inode]), removed through descriptors checked against the recorded directory."""
+    for path, device, inode in held:
+        directory = _open_recorded_dir(path, device, inode)
+        if directory is None:
+            continue
+        try:
+            for name in (f'{SCRATCH_VOUCHER}{pid}', f'.oc-box-partial-{pid}'):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=directory)
+        finally:
+            os.close(directory)
+
+
+def _vouch_for_child(child, pid, words):
+    """Right after the executor started the child `pid` (the argv `words`) with the environment `child`: for a child that is `python3 -I -B <lane file>`,
+    a voucher for that pid with the nonce of the list it was given, in each directory of the list. Every directory is opened with O_NOFOLLOW | O_DIRECTORY and
+    compared with the recorded device and inode; the voucher is created and renamed through that descriptor (never through the path), and the vouchers of
+    processes that are gone are swept. Returns the directories written ([path, device, inode]) so that they can be cleaned (best effort: a child that finds
+    none drops its entries)."""
+    held = []
+    if not _lane_file_child(words):
+        return held
+    try:
+        data = json.loads(child.get(SCRATCH_ENV) or 'null')
+        nonce, listed = data['nonce'], data['dirs']
+    except (ValueError, TypeError, KeyError):
+        return held
+    for path, device, inode in listed:
+        directory = _open_recorded_dir(path, device, inode)
+        if directory is None:
+            continue
+        partial = f'.oc-box-partial-{pid}'                 # written whole under another name and renamed, so a child never reads half a voucher
+        try:
+            with contextlib.suppress(OSError):
+                _sweep_dead_vouchers(directory)
+            with contextlib.suppress(OSError):
+                os.unlink(partial, dir_fd=directory)
+            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            try:
+                os.write(fd, nonce.encode('ascii'))
+            finally:
+                os.close(fd)
+            os.rename(partial, f'{SCRATCH_VOUCHER}{pid}', src_dir_fd=directory, dst_dir_fd=directory)     # replaces a left-over of an earlier process of the same pid
+            held.append([path, device, inode])
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(partial, dir_fd=directory)           # on failure nothing half-written stays
+        finally:
+            os.close(directory)
+    return held
+
+
+def _remove_vouchers_when_done(proc, held):
+    """The child's vouchers come out of the scratch directories when the child is waited on (`wait`, `poll`, and so `communicate` and `run_program`)."""
+    if not held:
+        return
+    wait, poll = proc.wait, proc.poll
+
+    def waited(*args, **kwargs):
+        result = wait(*args, **kwargs)                     # a timeout raises: the child still runs, its voucher stays
+        _remove_vouchers(held, proc.pid)
+        return result
+
+    def polled(*args, **kwargs):
+        result = poll(*args, **kwargs)
+        if result is not None:
+            _remove_vouchers(held, proc.pid)
+        return result
+    proc.wait, proc.poll = waited, polled
+
+
+def _protected(path):
+    homes = {os.path.realpath(_TRUSTED['home'])}          # the account's home at import, whatever a test has patched since
+    stores = [f'/run/user/{_TRUSTED["uid"]}/containers']
+    for home in homes:
+        stores += [home + '/.local/share/containers', home + '/.config/containers', home + '/.cache/containers']
+    for home in homes:
+        if path == home or home.startswith(path + '/'):
+            guard_refuse(f'path {ascii(path)} is a home directory or above one')
+    for store in stores:
+        if path == store or path.startswith(store + '/') or store.startswith(path + '/'):
+            guard_refuse(f'path {ascii(path)} is a Podman store or above one')
+
+
+def checked_scratch_path(path, *, registered=True):
+    """`path` as given when it is a literal absolute path at or below a scratch directory this process made under /tmp,
+    with no link on the way (each component is lstat'ed), still the directory that was made (device and inode), and nowhere
+    near a home or a store."""
+    if not isinstance(path, str) or '\0' in path or not path.startswith('/') or os.path.normpath(path) != path:
+        guard_refuse(f'scratch path {ascii(path)} is not a normalised absolute path')
+    tmp = system_tmp()
+    if not path.startswith(tmp + '/'):
+        guard_refuse(f'scratch path {ascii(path)} is not under {tmp}')
+    parts = path[len(tmp) + 1:].split('/')
+    if not SCRATCH_TOP.fullmatch(parts[0]):
+        guard_refuse(f'scratch path {ascii(path)} is not below an oc-box-real-* or oc-box-scratch-* directory')
+    top = tmp + '/' + parts[0]
+    with _REGISTRY.lock:
+        known = _REGISTRY.scratch.get(top)
+    if registered and known is None:
+        guard_refuse(f'scratch path {ascii(path)} is not below a scratch directory this process made')
+    _protected(path)
+    current = tmp
+    for part in parts:
+        current += '/' + part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            guard_refuse(f'scratch path {ascii(path)} cannot be examined: {exc.strerror}')
+        if stat.S_ISLNK(info.st_mode):
+            guard_refuse(f'scratch path {ascii(path)} has a link in it')
+        if part == parts[0]:
+            if info.st_uid != os.getuid():
+                guard_refuse(f'scratch directory {ascii(current)} is not owned by the user')
+            if known is not None and known != (info.st_dev, info.st_ino):
+                guard_refuse(f'scratch directory {ascii(current)} is not the directory that was made')
+    return path
+
+
+@dataclasses.dataclass(frozen=True)
+class ScratchStorage:
+    """A throwaway Podman store (graph root, run root, tmp dir) below a scratch directory; `flags` is what a scratch call
+    puts, literally, between `podman` and the subcommand."""
+    top: str
+
+    @property
+    def root(self):
+        return self.top + '/root'
+
+    @property
+    def runroot(self):
+        return self.top + '/run'
+
+    @property
+    def tmpdir(self):
+        return self.top + '/tmp'
+
+    def flags(self):
+        return ['--root', self.root, '--runroot', self.runroot, '--tmpdir', self.tmpdir]
+
+
+def make_scratch_storage():
+    top = make_scratch_dir('oc-box-scratch-')
+    for name in ('run', 'tmp'):
+        os.mkdir(top + '/' + name, 0o700)
+    return ScratchStorage(top)
+
+
+def remove_scratch_tree(path):
+    """Remove a scratch directory this process made (a rootless store's subordinate ids need `podman unshare`): the pinned
+    remover opens it on the host side with O_NOFOLLOW, compares device and inode with the ones recorded when it was made,
+    and removes it by file descriptor. Only a recorded top-level scratch directory is touched."""
+    checked_scratch_path(path)
+    if os.path.dirname(path) != system_tmp():
+        guard_refuse('only a scratch directory itself is removed, not something inside it')
+    with _REGISTRY.lock:
+        dev, ino = _REGISTRY.scratch[path]
+    if os.path.lexists(path):
+        run_command(host_command([PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', REMOVER_CODE, path, str(dev), str(ino)]),
+                    timeout=120)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            info = None
+        if info is not None and (info.st_dev, info.st_ino) == (dev, ino):
+            shutil.rmtree(path, ignore_errors=True)               # nothing of the subordinate ids left to need the host side
+    with _REGISTRY.lock:
+        _REGISTRY.scratch.pop(path, None)
+
+
+FAKE_MARKER = b'oc-dashboard-fake-host'
+# What a fake is: one of the templates of the test fixtures, exact bytes. A script is judged by the sha256 of its text with every path of a scratch
+# directory of this process put back to `@P@` (the fixtures substitute their log, state and pid files); a script that is not one of these is not
+# a fake, whatever it says in its first line or leaves out of its text. A new fake, or a changed one, is a new pin in review.
+FAKE_TEMPLATES = types.MappingProxyType({
+    '25bc023be07d8aebebf02d37217a20a977734290f50b8244a92c9cb3a45c3d19': 'the fake distrobox-host-exec: runs what follows it (tests/box_support.py FAKE_WRAPPER, the guard tests, quiet_fake_host)',
+    '6d734ec2f708a7ed34a8ae47f4dfe47f9c844a59fdfc3387f2d379de8cb467c8': 'a fake wrapper that runs its command as a child, not by exec (tests/test_box_hardening.py NOEXEC_WRAPPER)',
+    '7ba22d70b7aaf91f917f9865ea7534a5303bbc1a7c2627e05c8f4b650ebd8df2': 'a fake wrapper that reads its standard input first (tests/test_box_hardening.py: the Y/n prompt of the real one)',
+    '3c880744d6d842d69dbe8a5b80151422d2e6b52def10dfe7758d6cf0d2b66162': 'a fake Podman that does nothing and succeeds (tests/box_support.py quiet_fake_host)',
+    'c3a4301086c1a6b48e679cd26e626ee21bdd0c87c796f13ae0eaff6c9572b49c': 'the fake Podman of the launcher tests (tests/box_support.py FAKE_PODMAN: conf, state and log files)',
+    '51f1af4444d3e41baf3bb333852d6c26dfb5e50362e945a0e0a27cdc9a0ff03c': 'the fake Podman of the guard tests (tests/test_podman_guard.py FAKE_PODMAN: log, answer, status and iidfile)',
+    'd24b95abb45dac951a24b445668687b812a2bd23d99c8080daff156a7491cb9b': 'a fake Podman that starts a child and waits (tests/test_box_hardening.py: the group kill)'})
+_SCRATCH_PATH_IN_TEXT = re.compile(rb"/tmp/oc-box-(?:scratch|real)-[A-Za-z0-9_]+(?:/[^\s'\"$;|&)<>`\\]*)?")
+
+
+def fake_template_digest(data):
+    """sha256 of a fake's bytes with the scratch paths of the substitution put back to a placeholder."""
+    return hashlib.sha256(_SCRATCH_PATH_IN_TEXT.sub(b'@P@', data)).hexdigest()
+
+
+def _fake_script_ok(path):
+    """A fake is a small script of this process in a scratch directory that carries the marker and is one of FAKE_TEMPLATES. Returns (device, inode)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        guard_refuse(f'fake {ascii(path)} cannot be opened: {exc.strerror}')
+    try:
+        info = os.fstat(fd)
+        data = os.read(fd, 256 * 1024 + 1) if stat.S_ISREG(info.st_mode) else b''
+    except OSError:
+        data, info = b'', os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or len(data) > 256 * 1024 or not data.startswith(b'#!') or FAKE_MARKER not in data[:400]:
+        guard_refuse(f'{ascii(path)} is not a small script marked {FAKE_MARKER.decode()}')
+    digest = fake_template_digest(data)
+    if info.st_uid != os.getuid() or digest not in FAKE_TEMPLATES:
+        guard_refuse(f'{ascii(path)} is not one of the fake templates (sha256 {digest}, scratch paths as @P@) or is not the user\'s')
+    return (info.st_dev, info.st_ino)
+
+
+@contextlib.contextmanager
+def fake_host(wrapper, podman, *, code_sha256=(), treehash=None):
+    """The one fixture that lets a test stand a fake in for the host: `wrapper` (a program that takes the place of
+    distrobox-host-exec and runs what follows its `env -i NAME=value ...` words) and `podman` (what /usr/bin/podman becomes
+    in the argv), both small marked scripts inside scratch directories this process made (recorded by device and inode, and judged
+    again at every start), plus the sha256 of any `-c` code the fake runs, which must be one of box.py's pinned hashes or the
+    tree hasher's text given as `treehash` (a scratch file and its sha256). Nothing else replaces the engine, the wrapper or the hashers."""
+    ids = {}
+    for fake in (wrapper, podman):
+        checked_scratch_path(str(fake))
+        ids[str(fake)] = _fake_script_ok(str(fake))
+    pinned = set(_CODE_HASHES.values())
+    if treehash:
+        checked_scratch_path(str(treehash[0]))                  # its text is read (and its sha256 and its words judged) when the hasher runs: treehash_source
+        if not re.fullmatch(r'[0-9a-f]{64}', str(treehash[1])):
+            guard_refuse('the fake tree hasher is named by a sha256')
+        pinned.add(treehash[1])
+    if not set(code_sha256) <= pinned:
+        guard_refuse('a fake host runs only code whose sha256 is one of box.py\'s pinned hashes or the fake tree hasher\'s')
+    with _REGISTRY.lock:
+        previous = _REGISTRY.fake
+        _REGISTRY.fake = {'wrapper': str(wrapper), 'engine': str(podman), 'code': frozenset(code_sha256), 'ids': ids,
+                          'treehash': (str(treehash[0]), treehash[1]) if treehash else None}
+    try:
+        yield
+    finally:
+        with _REGISTRY.lock:
+            _REGISTRY.fake = previous
+
+
+def _fake_still_ok(words):
+    """Before a process that is the fake wrapper or the fake engine starts: the file is still the one recorded (same device and inode,
+    no link) and still passes the fake rules."""
+    fake = _REGISTRY.fake
+    if not fake or not (set(words[:40]) & {fake['wrapper'], fake['engine']}):
+        return
+    for path, ident in fake['ids'].items():
+        try:
+            info = os.lstat(path)
+        except OSError:
+            guard_refuse(f'fake {ascii(path)} is gone')
+        if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != ident:
+            guard_refuse(f'fake {ascii(path)} is not the file that was recorded')
+        _fake_script_ok(path)
+
+
+def _dispatch():
+    fake = _REGISTRY.fake
+    return fake['wrapper'] if fake else _TRUSTED['dispatch']
+
+
+def _podman_program():
+    fake = _REGISTRY.fake
+    return fake['engine'] if fake else _TRUSTED['engine']
+
+
+def _words(argv):
+    try:
+        words = list(argv)
+    except TypeError:
+        guard_refuse('the argv is not a sequence')
+    if not words:
+        guard_refuse('the argv is empty')
+    for word in words:
+        # an exact str, never a subclass: Popen turns a word into bytes with the word's OWN encode(), so a subclass is judged by its text and run as whatever
+        # its encode() returns
+        if type(word) is not str or '\0' in word:
+            guard_refuse('every argv word is an exact str (not a subclass) without NUL')
+    return words
+
+
+def _option(token):
+    """(name, value) of an option token; a name with blanks (`--all `, ` -a`) is refused, never read as something else."""
+    name, eq, value = token.partition('=')
+    if name != name.strip() or re.search(r'\s', name):
+        guard_refuse(f'option {ascii(token)} has blanks in its name')
+    return name, (value if eq else None)
+
+
+def _parse(tail, table, *, name, state_changing=False, first_positional_ends=False):
+    """Split `tail` into options and positionals by `table` ({option: 'b' boolean | 'v' takes a value}). An option that is
+    not in the table is refused (so is `-a`/`--all`/`--latest`/`-l` in a state-changing subcommand, by name, first).
+    Returns ([(option, value)], positionals); with `first_positional_ends` the rest after the first positional is returned
+    untouched (the in-box command of run and create)."""
+    options, positionals = [], []
+    i = 0
+    while i < len(tail):
+        token = tail[i]
+        if token == '--':
+            positionals.extend(tail[i + 1:])
+            break
+        if not token.startswith('-') or token == '-':
+            positionals.extend(tail[i:] if first_positional_ends else [token])
+            if first_positional_ends:
+                break
+            i += 1
+            continue
+        option, value = _option(token)
+        if state_changing and ALL_FLAG.fullmatch(option):
+            guard_refuse(f'`{name}` is never given {ascii(token)} (no --all, --latest or -l: it names its targets)')
+        if option.startswith('--'):
+            kind = table.get(option)
+            if kind is None:
+                guard_refuse(f'option {ascii(token)} is not one `{name}` takes here')
+            if kind == 'b':
+                if value is not None and value not in ('true', 'false'):
+                    guard_refuse(f'option {ascii(token)} takes no value')
+            elif value is None:
+                i += 1
+                if i >= len(tail):
+                    guard_refuse(f'option {ascii(token)} needs a value')
+                value = tail[i]
+            options.append((option, value))
+            i += 1
+            continue
+        letters = token[1:]
+        for index, letter in enumerate(letters):
+            short = '-' + letter
+            kind = table.get(short)
+            if state_changing and ALL_FLAG.fullmatch(short):
+                guard_refuse(f'`{name}` is never given {ascii(token)} (no --all, --latest or -l: it names its targets)')
+            if kind is None:
+                guard_refuse(f'option {ascii(short)} (in {ascii(token)}) is not one `{name}` takes here')
+            if kind == 'b':
+                options.append((short, None))
+                continue
+            attached = letters[index + 1:]
+            if attached:
+                options.append((short, attached))
+            else:
+                i += 1
+                if i >= len(tail):
+                    guard_refuse(f'option {ascii(short)} needs a value')
+                options.append((short, tail[i]))
+            break
+        i += 1
+    return options, positionals
+
+
+def _own_container(target):
+    """A container this process created (name or full ID, recorded after Podman confirmed the create) or a session's box
+    (its name is recorded when the session starts or is reaped)."""
+    if not isinstance(target, str) or target.startswith('-'):
+        guard_refuse(f'target {ascii(target)} is not a container name or ID')
+    with _REGISTRY.lock:
+        if target in _REGISTRY.names or target in _REGISTRY.containers:
+            return
+    guard_refuse(f'target {ascii(target)} is not a container this process created')
+
+
+def _own_tag(tag):
+    return bool(BUILD_TAG_OK.fullmatch(tag) or PRODUCTION_TAG.fullmatch(tag) or PROBE_TAG.fullmatch(tag))
+
+
+def _built_image(target):
+    """An image ID this process built or committed (from the build's own output), or a tag a build of this process made."""
+    with _REGISTRY.lock:
+        if target in _REGISTRY.images or target in _REGISTRY.tags:
+            return
+    guard_refuse(f'image {ascii(target)} was not built by this process')
+
+
+def _need(count, positionals, name, *, exact=True):
+    if (len(positionals) != count) if exact else (len(positionals) < count):
+        guard_refuse(f'`{name}` takes {"exactly" if exact else "at least"} {count} target(s), not {len(positionals)}')
+
+
+def _check_rm(tail, name):
+    options, targets = _parse(tail, {'-f': 'b', '--force': 'b', '--ignore': 'b', '-t': 'v', '--time': 'v'}, name=name,
+                              state_changing=True)
+    for option, value in options:
+        if option in ('-t', '--time') and not re.fullmatch(r'[0-9]{1,4}', value or ''):
+            guard_refuse('`rm --time` takes a number of seconds')
+    _need(1, targets, name, exact=False)
+    for target in targets:
+        _own_container(target)
+
+
+def _check_rmi(tail, name):
+    """Never --force (which removes every name of an image and every container that uses it): a plain `rmi` is refused by
+    Podman itself while another name or a container holds the image. Only an image or tag this process built; the production
+    tags are never removed."""
+    options, targets = _parse(tail, {}, name=name, state_changing=True)
+    _need(1, targets, name, exact=False)
+    for target in targets:
+        if PRODUCTION_TAG.fullmatch(target):
+            guard_refuse('the production tags are never removed by this lane')
+        _built_image(target)
+
+
+def _check_start(tail, name):
+    options, targets = _parse(tail, {'--attach': 'b', '--interactive': 'b', '-i': 'b'}, name=name, state_changing=True)
+    _need(1, targets, name)
+    _own_container(targets[0])
+
+
+def _check_init(tail, name):
+    options, targets = _parse(tail, {}, name=name, state_changing=True)
+    _need(1, targets, name)
+    _own_container(targets[0])
+
+
+def _read_only(table, *, targets=None):
+    def check(tail, name):
+        options, positionals = _parse(tail, table, name=name)
+        if targets == 0:
+            _need(0, positionals, name)
+        elif targets == 1:
+            _need(1, positionals, name)
+        elif targets == 'many':
+            _need(1, positionals, name, exact=False)
+        for target in positionals:
+            if not IMAGE_REF.fullmatch(target):
+                guard_refuse(f'target {ascii(target)} is not a name, tag or ID')
+        for option, value in options:
+            if option == '--type' and value not in ('container', 'image'):
+                guard_refuse('`inspect --type` is container or image')
+    return check
+
+
+def _check_pull(tail, name):
+    """Only a reference pinned by digest (what images.py pulls): a tag would move the operator's own."""
+    options, positionals = _parse(tail, {'-q': 'b', '--quiet': 'b'}, name=name)
+    _need(1, positionals, name)
+    if not DIGEST_REF.fullmatch(positionals[0]):
+        guard_refuse(f'pull of {ascii(positionals[0])}: only name@sha256:<64 hex>')
+
+
+def _check_tag(tail, name):
+    """Onto a dashboard tag only an image this process built (so `tag <anything> <dashboard tag>` cannot move a tag onto a
+    foreign image, whose ID a later removal could then name)."""
+    options, positionals = _parse(tail, {}, name=name)
+    _need(2, positionals, name)
+    if not _IMAGE_ID.fullmatch(positionals[0]):
+        guard_refuse('only an image ID is tagged')
+    _built_image(positionals[0])
+    if not _own_tag(positionals[1]):
+        guard_refuse(f'tag {ascii(positionals[1])} is not one of the dashboard\'s own tags')
+
+
+def _check_commit(tail, name):
+    options, positionals = _parse(tail, {'--change': 'v', '-c': 'v', '-q': 'b', '--quiet': 'b'}, name=name)
+    _need(1, positionals, name)
+    _own_container(positionals[0])
+
+
+NETWORK_RUN = ('none', 'pasta:--map-guest-addr,none')                     # the two forms box.py (NETWORK_NONE, NETWORK_PASTA) writes
+NETWORK_BUILD = ('none', 'pasta:--map-guest-addr,none')                   # images.BUILD_NETWORK: the one build network r11 needs (apt, from a snapshot)
+CONTROL_NETWORKS = ('pasta', 'pasta:--map-guest-addr,none,--map-gw')       # the negative controls of the canary, only inside negative_control_networks()
+
+
+def _network_ok(value, build):
+    allowed = set(NETWORK_BUILD if build else NETWORK_RUN)
+    if _REGISTRY.controls is not None and _REGISTRY.controls == threading.get_ident():          # the thread that entered the fixture, no other
+        allowed |= set(CONTROL_NETWORKS) | ({'host'} if build else set())
+    return value in allowed
+
+
+def _stack_is_tests_only(frame):
+    """True when every frame from `frame` outward is a file below tools/dashboard/tests, or a genuine frame of a file outside the lane (the standard
+    library, a test runner); a lane module (`toolchain`, `images`, ...), box.py's own code, code the lane does not know (a string, a relative or missing
+    file) anywhere on the stack, and code that claims to be a library file without being that module's own, are not."""
+    while frame is not None:
+        kind = _frame_kind(frame)
+        if kind not in ('tests', 'foreign'):                   # a frame is judged by its code object (_frame_kind), so a relabelled copy is 'unknown'
+            return False
+        frame = frame.f_back
+    return True
+
+
+def negative_control_networks():
+    """The one fixture that lets a real-Podman test use the networks of its negative controls (plain pasta, pasta with the gateway
+    mapped, the host network for a build): they would reach the host, which is what the control must prove it notices. For the tests of the lane
+    and nothing else: the WHOLE stack is judged, when the fixture is asked for and again when it is entered (so a context made by a test and entered
+    by product code is refused), every frame must be a file below tools/dashboard/tests (or a genuine frame of a file outside the lane, such as the test
+    runner), and a direct caller outside tests/ is refused first. The networks are open to the MAIN thread only (a test runs in it; a thread that code
+    starts with a tests function as its target has a stack with no product frame on it, and is refused here)."""
+    caller = sys._getframe(1)
+    if threading.current_thread() is not threading.main_thread() or _frame_kind(caller) != 'tests' or not _stack_is_tests_only(caller):
+        guard_refuse('negative_control_networks is for the tests of the lane (a file below tools/dashboard/tests, in the main thread) and for nothing else')
+    return _control_networks()
+
+
+@contextlib.contextmanager
+def _control_networks():
+    if threading.current_thread() is not threading.main_thread() or not _stack_is_tests_only(sys._getframe(1)):
+        guard_refuse('negative_control_networks is entered by the tests of the lane (the main thread) and by nothing else')
+    previous = _REGISTRY.controls
+    _REGISTRY.controls = threading.get_ident()
+    try:
+        yield
+    finally:
+        _REGISTRY.controls = previous
+RUN_OPTIONS = {
+    '--rm': 'b', '--read-only': 'b', '--no-hosts': 'b', '--http-proxy': 'b', '-i': 'b', '--interactive': 'b', '--rootfs': 'b',
+    '--pull': 'v', '--cap-drop': 'v', '--security-opt': 'v', '--tmpfs': 'v', '--pids-limit': 'v', '--memory': 'v', '-m': 'v',
+    '--timeout': 'v', '-w': 'v', '--workdir': 'v', '--name': 'v', '--label': 'v', '--env': 'v', '-e': 'v', '-v': 'v',
+    '--volume': 'v', '--network': 'v', '--shm-size': 'v', '--entrypoint': 'v',
+    '--stop-signal': 'v', '--stop-timeout': 'v'}
+BUILD_OPTIONS = {'--iidfile': 'v', '--pull': 'v', '--no-cache': 'b', '--layers': 'b', '--network': 'v', '--no-hosts': 'b', '--http-proxy': 'b',
+                 '--label': 'v', '--tag': 'v', '-t': 'v', '--file': 'v', '-f': 'v', '--build-arg': 'v'}
+MOUNT_OPTIONS = frozenset(('ro', 'rw', 'z', 'Z', 'O'))
+
+
+def _workdir_ok(path):
+    """A directory a build reads: below a scratch directory this process made, or below <persistent>/build."""
+    if not isinstance(path, str) or not path.startswith('/'):
+        guard_refuse(f'{ascii(path)} is not an absolute path')
+    build = os.path.join(_TRUSTED['persistent'], 'build')
+    if path == build or path.startswith(build + '/'):
+        if os.path.normpath(path) != path:
+            guard_refuse(f'{ascii(path)} is not normalised')
+        return
+    checked_scratch_path(path)
+
+
+def _known_source(source):
+    """A step's mount source, judged again against what the guard bound at import (not the patchable anchors check_run_args
+    reads): the persistent directory, the application directory, or a scratch directory this process made."""
+    real = os.path.realpath(source)
+    if real != source:
+        guard_refuse(f'mount source {ascii(source)} is reached through a link')
+    app = os.path.join(_TRUSTED['repo'], 'apps', 'dashboard')
+    if source == app or source == _TRUSTED['persistent'] or source.startswith(_TRUSTED['persistent'] + '/'):
+        return
+    checked_scratch_path(source)
+
+
+def _step_sources_known(tail):
+    for index, word in enumerate(tail[:-1]):
+        if word == '-v':
+            _known_source(tail[index + 1].split(':')[0])
+
+
+def _step_for(tail):
+    """The step whose closed grammar (STEPS, the mount slots, check_run_args) accepts this `create`, or None."""
+    session_id = ''
+    node_root = None
+    for index, word in enumerate(tail[:-1]):
+        if word == '--name':
+            match = _SESSION.fullmatch(tail[index + 1])
+            session_id = match.group(1) if match else ''
+        elif word == '-v' and tail[index + 1].split(':')[1:2] == ['/opt/node']:
+            node_root = tail[index + 1].split(':')[0]
+    if not session_id:
+        return None
+    for step in STEPS:
+        try:
+            check_run_args(['create', *tail], step=step, session=session_id, node_root=node_root)
+            _step_sources_known(tail)
+            return step
+        except BoxError:
+            continue
+        except OSError:
+            continue
+    return None
+
+
+def _check_run(tail, name, scratch):
+    options, rest = _parse(tail, RUN_OPTIONS, name=name, state_changing=True, first_positional_ends=True)
+    if _step_for(tail) is not None and name == 'create':
+        return [value for option, value in options if option == '--name']
+    names = [v for o, v in options if o == '--name']
+    flags = {o for o, _ in options}
+    if len(names) > 1 or any(not (PROBE_NAME.fullmatch(v) or _SESSION.fullmatch(v)) for v in names):
+        guard_refuse(f'`{name} --name` is one name with the prefix {NAME_PREFIX} and a random 128-bit suffix')
+    if ('--pull', 'never') not in options:
+        guard_refuse(f'`{name}` is given --pull=never (nothing is pulled by a box)')
+    if ('--cap-drop', 'all') not in options:
+        guard_refuse(f'`{name}` is given --cap-drop=all')
+    if name == 'create' and not names:
+        guard_refuse('`create` names its container (--name) so that it can be removed by that name')
+    if name == 'run' and not names and '--rm' not in flags:
+        guard_refuse('`run` without --name needs --rm: a container nobody can name would stay')
+    for option, value in options:
+        if option == '--network' and not _network_ok(value, False):
+            guard_refuse(f'`{name} --network={ascii(value)}`: none or the pasta forms only')
+        elif option == '--security-opt' and value != 'no-new-privileges':
+            guard_refuse(f'`{name} --security-opt={ascii(value)}`: no-new-privileges only')
+        elif option in ('-v', '--volume'):
+            parts = value.split(':')
+            if len(parts) not in (2, 3) or not parts[0].startswith('/') or not parts[1].startswith('/'):
+                guard_refuse(f'mount {ascii(value)} is SRC:DST[:OPTIONS] with absolute paths (never a Podman volume)')
+            if len(parts) == 3 and (not parts[2] or set(parts[2].split(',')) - MOUNT_OPTIONS):
+                guard_refuse(f'mount options {ascii(parts[2])} are not ro, rw, z, Z or O')
+            checked_scratch_path(parts[0])
+        elif option == '--stop-signal' and value != STOP_SIGNAL:
+            guard_refuse(f'`{name} --stop-signal={ascii(value)}`: {STOP_SIGNAL} only (the annotation the read-back expects follows from it)')
+        elif option == '--stop-timeout' and value != str(STOP_TIMEOUT):
+            guard_refuse(f'`{name} --stop-timeout={ascii(value)}`: {STOP_TIMEOUT} only (the annotation the read-back expects follows from it)')
+        elif option == '--tmpfs' and not re.fullmatch(r'/[A-Za-z0-9._/-]*(:[A-Za-z0-9=,]+)?', value or ''):
+            guard_refuse('--tmpfs takes a path and plain options')
+    if not rest or (not IMAGE_REF.fullmatch(rest[0]) and '--rootfs' not in flags):
+        guard_refuse(f'`{name}` needs an image first after its options')
+    if '--rootfs' in flags:
+        if not scratch:
+            guard_refuse('--rootfs is for scratch calls only')
+        checked_scratch_path(rest[0])
+    return names
+
+
+def _check_build(tail, name):
+    options, positionals = _parse(tail, BUILD_OPTIONS, name=name)
+    if ('--pull', 'never') not in options:
+        guard_refuse('`build` is given --pull=never')
+    for option, value in options:
+        if option == '--network' and not _network_ok(value, True):
+            guard_refuse(f'`build --network={ascii(value)}`: `none` or `pasta:--map-guest-addr,none` only')
+    _need(1, positionals, name)
+    _workdir_ok(positionals[0])
+    tags = [v for o, v in options if o in ('-t', '--tag')]
+    if not tags or any(not _own_tag(t) or PRODUCTION_TAG.fullmatch(t) for t in tags):
+        guard_refuse('a build is tagged with one of the dashboard\'s own build or probe tags (never the production tag)')
+    for option, value in options:
+        if option in ('-f', '--file') and value != '-':
+            _workdir_ok(value)
+        elif option == '--build-arg' and value.partition('=')[0] not in _BUILD_ARGS:
+            guard_refuse(f'build argument {ascii(value.partition("=")[0])} is not one images.py writes')
+    iid = [v for o, v in options if o == '--iidfile']
+    if len(iid) > 1:
+        guard_refuse('a build writes one --iidfile')
+    for value in iid:
+        _workdir_ok(value)
+    return tags, (iid[0] if iid else '')
+
+
+def _unshare_codes():
+    fake = _REGISTRY.fake
+    codes = {_CODE_HASHES['canary']: 'canary', _CODE_HASHES['treehash']: 'treehash', _CODE_HASHES['remover']: 'remover'}
+    if fake:
+        for sha in fake['code']:
+            codes[sha] = 'treehash'
+        if fake['treehash']:
+            codes[fake['treehash'][1]] = 'treehash'
+    return codes
+
+
+def _check_unshare(tail):
+    """`podman unshare PROGRAM ...`: only the forms this lane runs, each with verified bytes: the pinned canary listener, the
+    pinned tree hasher and the pinned remover, passed as `-c CODE` (never a script on stdin, never a path to a file)."""
+    if not tail or tail[0].startswith('-'):
+        guard_refuse('`unshare` runs one program by absolute path and takes no option of its own')
+    program, rest = tail[0], tail[1:]
+    if program == _TRUSTED['engine']:
+        if len(rest) == 3 and rest[0] == 'image' and rest[1] in ('mount', 'unmount') and _IMAGE_ID.fullmatch(rest[2]):
+            return 'mount' if rest[1] == 'mount' else None
+        guard_refuse('`unshare` runs podman only as `image mount|unmount <64 hex>`')
+    if program != _TRUSTED['interp'] or rest[:3] != ['-I', '-B', '-c'] or len(rest) < 5:
+        guard_refuse(f'`unshare` does not run {ascii(program)}: only the pinned python programs, as `-I -B -c CODE words`')
+    kind = _unshare_codes().get(hashlib.sha256(rest[3].encode('utf-8')).hexdigest())
+    if kind is None:
+        guard_refuse('`unshare` runs only code whose sha256 is a constant of box.py')
+    _check_pinned(kind, rest[4:])
+
+
+def _check_pinned(kind, words):
+    """ONE judgement of what a pinned code object may be given, wherever it runs (under `podman unshare`, or on the interpreter alone in a test):
+    the canary listener only writes into a scratch directory this process recorded or an image build's own canary directory; the tree hasher only reads
+    a mount `podman image mount` printed to this process or a scratch directory; the remover only removes a scratch directory this process recorded,
+    given the device and inode recorded when it was made."""
+    if kind == 'canary':
+        if len(words) != 5 or not (re.fullmatch(r'[0-9]{1,5}', words[1]) and re.fullmatch(r'[0-9a-f]{16,64}', words[2])
+                                   and re.fullmatch(r'auto|[0-9]{1,3}(\.[0-9]{1,3}){3}', words[3])
+                                   and re.fullmatch(r'[0-9]{1,5}', words[4])):
+            guard_refuse('the canary listener words are not (directory, port, nonce, address, limit)')
+        _canary_dir_ok(words[0])
+    elif kind == 'treehash':
+        mode = words[:2] if words[:1] == ['--under'] else words[:1] if words[:1] in (['--entries'], ['--cat']) else []
+        if len(mode) == 2 and (mode[1].startswith('-') or mode[1].startswith('/')):
+            guard_refuse('the tree hasher\'s --under takes a relative path')
+        remaining = words[len(mode):]
+        if not remaining or not remaining[0].startswith('/') or any(w.startswith('-') for w in remaining) \
+                or any(w.startswith('/') or '..' in w.split('/') for w in remaining[1:]):
+            guard_refuse('the tree hasher takes an absolute mount path and relative names')
+        with _REGISTRY.lock:
+            recorded = remaining[0] in _REGISTRY.mounts
+        if not recorded:
+            try:
+                checked_scratch_path(remaining[0])
+            except PodmanRefused:
+                guard_refuse('the tree hasher reads only a path `podman image mount` printed to this process, or a scratch directory')
+    elif kind == 'remover':
+        if len(words) != 3 or not re.fullmatch(r'[0-9]{1,20}', words[1]) or not re.fullmatch(r'[0-9]{1,20}', words[2]):
+            guard_refuse('the remover takes (path, device, inode)')
+        checked_scratch_path(words[0])
+        with _REGISTRY.lock:
+            if _REGISTRY.scratch.get(words[0]) != (int(words[1]), int(words[2])):
+                guard_refuse('the remover is given the device and inode recorded when the scratch directory was made')
+    else:
+        guard_refuse('a pinned code object of this kind has no judgement')
+
+
+def _canary_dir_ok(path):
+    """The directory the canary listener writes in: a scratch directory this process made, or a canary-* directory of an
+    image build below <persistent>/build, reached with no link."""
+    if not isinstance(path, str) or not path.startswith('/') or os.path.normpath(path) != path:
+        guard_refuse('the canary directory is a normalised absolute path')
+    build = os.path.join(_TRUSTED['persistent'], 'build')
+    if re.fullmatch(re.escape(build) + r'/image-[A-Za-z0-9_]+/canary-[A-Za-z0-9_]+', path):
+        try:
+            info = strict_dir(path)
+        except BoxError:
+            guard_refuse('the canary directory is missing or reached through a link')
+        if info.st_uid != os.getuid():
+            guard_refuse('the canary directory is not the user\'s')
+        return
+    checked_scratch_path(path)
+
+
+_GIT_FLAGS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat')
+_GIT_FETCH_FLAGS = ('-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'transfer.fsckObjects=true',
+                    '-c', 'fetch.fsckObjects=true')
+_GIT_FILE_FLAGS = ('-c', 'protocol.file.allow=always')
+_GIT_WRITER_FLAGS = ('-c', 'user.email=t@example.invalid', '-c', 'user.name=t')
+_GIT_ENV = types.MappingProxyType({'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                                   'GIT_ATTR_NOSYSTEM': '1', 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_OPTIONAL_LOCKS': '0',
+                                   'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'})
+GIT_FLAGS = _GIT_FLAGS                     # what git_command passes; the guard compares with the private copies above
+GIT_ENV = dict(_GIT_ENV)
+_GIT_REVSPEC = re.compile(r'(HEAD|FETCH_HEAD|[0-9a-f]{40}|[0-9a-f]{64}|refs/(heads|tags|remotes)/[A-Za-z0-9._/-]{1,200}|[A-Za-z0-9_][A-Za-z0-9._-]{0,100})'
+                          r'(\^\{(commit|tree)\})?(:[A-Za-z0-9._/@+-]{1,300})?')
+_GIT_OID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+_GIT_WRITER_SUBCOMMANDS = frozenset(('init', 'add', 'commit', 'update-index', 'hash-object', 'write-tree', 'commit-tree', 'update-ref',
+                                     'branch', 'checkout', 'tag', 'mktree', 'symbolic-ref', 'config', 'rm', 'mv', 'reset'))
+_GIT_WRITER_REFUSED = ('-c', '-C', '--exec-path', '--upload-pack', '--receive-pack', '--config-env', '--git-dir', '--work-tree', '--template',
+                       '--namespace', '--super-prefix', '--exec', '--no-verify=false', '-u', '--ssh-command')
+
+
+def _git_repo_ok(repo, *, writer, creating):
+    """The repository a git call is aimed at: the repository root bound at import (readers only), a scratch directory this
+    process made, or a session's scratch below the persistent directory (the object store of svelte_docs). Never anything
+    under the sandbox home, never through a link."""
+    if not isinstance(repo, str) or not repo.startswith('/') or os.path.normpath(repo) != repo or '\n' in repo:
+        guard_refuse('git\'s repository is a normalised absolute path')
+    sandbox = os.path.join(_TRUSTED['home'], 'opencode-sandbox')
+    for root in {sandbox, os.path.realpath(sandbox), os.path.realpath(os.path.join(account_home(), 'opencode-sandbox'))}:
+        if repo == root or repo.startswith(root + '/'):
+            guard_refuse('git never runs in the sandbox home: its repositories belong to the agent')
+    if os.path.realpath(repo) != repo:
+        guard_refuse(f'git\'s repository {ascii(repo)} is reached through a link')
+    if repo == _TRUSTED['repo'] and not writer and not creating:
+        return
+    with _REGISTRY.lock:
+        if repo in _REGISTRY.subjects and not writer and not creating:
+            return
+    session = os.path.join(_TRUSTED['persistent'], 'scratch')
+    if re.fullmatch(re.escape(session) + r'/[0-9a-f]{32}(/.*)?', repo) and not writer:
+        return
+    try:
+        checked_scratch_path(repo)
+    except PodmanRefused:
+        guard_refuse(f'git\'s repository {ascii(repo)} is not one the lane owns: the repository root, a repository recorded as the subject of '
+                     'a judgment (read only), a scratch directory this process made, or a session\'s scratch store')
+
+
+def git_subject(repo):
+    """Record a repository that gate.py or svelte_docs.py was asked to read (`--repo head`: a checkout of a pull request). It may be read
+    with the plumbing of _check_git, never written, never created, never fetched into; the sandbox home, a home directory, a Podman store and
+    anything reached through a link are refused here and again at each call."""
+    if not isinstance(repo, str) or not repo.startswith('/') or os.path.normpath(repo) != repo or '\n' in repo or '\0' in repo:
+        guard_refuse('a repository to read is a normalised absolute path')
+    sandbox = os.path.join(_TRUSTED['home'], 'opencode-sandbox')
+    for root in {sandbox, os.path.realpath(sandbox)}:
+        if repo == root or repo.startswith(root + '/'):
+            guard_refuse('git never runs in the sandbox home: its repositories belong to the agent')
+    if os.path.realpath(repo) != repo:
+        guard_refuse(f'repository {ascii(repo)} is reached through a link')
+    _protected(repo)
+    with _REGISTRY.lock:
+        _REGISTRY.subjects.add(repo)
+    return repo
+
+
+def _git_paths(paths):
+    for path in paths:
+        if not path or '\0' in path or '\n' in path:
+            guard_refuse('a git path has no NUL or newline')
+
+
+def _check_git(words, env):
+    """git only in the one shape box builds (git_command, git_writer_command), under the environment the runner builds, in a
+    repository the lane owns, with plumbing that reads objects and the index (nothing that touches a working tree, runs a
+    filter, a hook or an external command): rev-parse, merge-base, ls-tree, ls-files, cat-file, and for the object store of
+    svelte_docs `init --bare` and `fetch`. A writer shape (a scratch repository of a test only) may also add, commit, ..."""
+    if env is not None and dict(env) != dict(_GIT_ENV):
+        guard_refuse('git runs under the environment git_command builds, nothing of the caller\'s')
+    i = 1
+    if words[i:i + len(_GIT_FLAGS)] != list(_GIT_FLAGS):
+        guard_refuse('git is run only as `git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -C <repo> --no-pager <subcommand>`')
+    i += len(_GIT_FLAGS)
+    fetch = file_remote = writer = False
+    if words[i:i + len(_GIT_FETCH_FLAGS)] == list(_GIT_FETCH_FLAGS):
+        fetch = True
+        i += len(_GIT_FETCH_FLAGS)
+        if words[i:i + 2] == list(_GIT_FILE_FLAGS):
+            file_remote = True
+            i += 2
+    elif words[i:i + len(_GIT_WRITER_FLAGS)] == list(_GIT_WRITER_FLAGS):
+        writer = True
+        i += len(_GIT_WRITER_FLAGS)
+    if words[i:i + 1] != ['-C'] or len(words) < i + 4 or words[i + 2] != '--no-pager':
+        guard_refuse('git is run only as `git <fixed -c words> -C <repo> --no-pager <subcommand>`')
+    repo, sub, rest = words[i + 1], words[i + 3], words[i + 4:]
+    _git_repo_ok(repo, writer=writer, creating=sub in ('init', 'fetch'))
+    paths = []
+    if '--' in rest:
+        cut = rest.index('--')
+        rest, paths = rest[:cut], rest[cut + 1:]
+    _git_paths(paths)
+    ok = False
+    if writer and sub in _GIT_WRITER_SUBCOMMANDS:
+        ok = not any(w in _GIT_WRITER_REFUSED or w.startswith(('--exec-path=', '--upload-pack=', '--git-dir=',
+                                                                                              '--work-tree=', '--template=', '--config-env='))
+                                                         for w in rest + paths)
+        if ok and sub == 'config':
+            ok = len(rest) == 2 and rest[0] in ('user.name', 'user.email', 'commit.gpgsign', 'core.autocrlf')
+    elif fetch:
+        ok = sub == 'fetch' and rest[:4] == ['--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules'] and len(rest) == 6 \
+            and _GIT_OID.fullmatch(rest[5]) is not None and not paths
+        if ok:
+            url = rest[4]
+            if file_remote:
+                ok = bool(re.fullmatch(r'file://(/tmp/oc-box-[A-Za-z0-9_/.-]+)\.git', url)) and '..' not in url
+                if ok:
+                    checked_scratch_path(url[len('file://'):-len('.git')] + '/x')
+            else:
+                ok = bool(re.fullmatch(r'https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git', url))
+    elif sub == 'rev-parse':
+        flags = [w for w in rest if w.startswith('-')]
+        revs = [w for w in rest if not w.startswith('-')]
+        ok = set(flags) <= {'--verify', '--quiet', '--end-of-options'} and len(set(flags)) == len(flags) and len(revs) == 1 \
+            and bool(_GIT_REVSPEC.fullmatch(revs[0])) and not paths
+    elif sub == 'merge-base':
+        ok = len(rest) == 2 and all(_GIT_REVSPEC.fullmatch(w) for w in rest) and not paths
+    elif sub == 'ls-tree':
+        flags = [w for w in rest if w.startswith('-')]
+        revs = [w for w in rest if not w.startswith('-')]
+        ok = set(flags) <= {'-r', '-z', '--long', '--full-tree'} and len(set(flags)) == len(flags) and len(revs) == 1 \
+            and bool(_GIT_REVSPEC.fullmatch(revs[0]))
+    elif sub == 'cat-file':
+        ok = (len(rest) == 2 and rest[0] in ('blob', '-t') and bool(_GIT_OID.fullmatch(rest[1]) or (rest[0] == 'blob' and _GIT_REVSPEC.fullmatch(rest[1]))) and not paths) \
+            or (rest in (['--batch'], ['--batch-check']) and not paths)
+    elif sub == 'ls-files':
+        ok = set(rest) <= {'-s', '-z', '--error-unmatch'} and len(set(rest)) == len(rest)
+    elif sub == 'init':
+        ok = rest == ['--quiet', '--bare'] and not paths
+    if not ok:
+        guard_refuse(f'git {ascii(sub)} with these arguments is not one this lane runs: {ascii(rest + (["--"] + paths if paths else []))[:140]}')
+
+
+def _mentions_engine(words):
+    for word in words:
+        if ENGINE_NAME.fullmatch(os.path.basename(word.strip().rstrip('/')) or ''):
+            return True
+        if re.search(r'[\s;|&$`()<>\\\'"]', word) and ENGINE_WORD.search(word):
+            return True
+    return False
+
+
+def mentions_engine(words):
+    return _mentions_engine(list(words))
+
+
+def _check_podman(args, scratch):
+    """The arguments after the Podman program. Returns a GuardPlan."""
+    args = list(args)
+    storage = {}
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        option, value = _option(args[i])
+        if option not in SCRATCH_STORAGE_FLAGS:
+            guard_refuse(f'global option {ascii(args[i])} is refused (storage, remote and connection options are for scratch calls, '
+                         'and only --root, --runroot and --tmpdir)')
+        if option in storage:
+            guard_refuse(f'{option} is given twice')
+        if value is None:
+            i += 1
+            if i >= len(args):
+                guard_refuse(f'{option} needs a value')
+            value = args[i]
+        storage[option] = value
+        i += 1
+    if storage:
+        if not scratch:
+            guard_refuse('storage options are for calls marked as scratch')
+        if '--root' not in storage or '--runroot' not in storage:
+            guard_refuse('a scratch call names both --root and --runroot, literally')
+        for value in storage.values():
+            checked_scratch_path(value)
+        if storage['--root'] == storage['--runroot']:
+            guard_refuse('--root and --runroot are different directories')
+    elif scratch:
+        guard_refuse('a call marked as scratch names both --root and --runroot, literally, in its argv')
+    rest = args[i:]
+    if not rest:
+        guard_refuse('no subcommand')
+    head = rest[0]
+    key = (head,)
+    tail = rest[1:]
+    if head in GROUPS and tail and not tail[0].startswith('-'):
+        key = (head, tail[0])
+        tail = tail[1:]
+    if any(word in STATE_WORDS for word in key) or (key[0] == 'system'):
+        guard_refuse(f'`{" ".join(key)}` changes or removes state in bulk and is never run')
+    plan = GuardPlan(kind=key[-1] if key[0] in GROUPS else key[0])
+    if key in (('rm',), ('container', 'rm'), ('container', 'remove')):
+        _check_rm(tail, 'rm')
+    elif key in (('rmi',), ('image', 'rm'), ('image', 'remove')):
+        _check_rmi(tail, 'rmi')
+        plan.kind = 'rmi'
+    elif key in (('create',), ('run',)):
+        plan.names = tuple(_check_run(tail, key[0], scratch))
+    elif key == ('start',):
+        _check_start(tail, 'start')
+    elif key == ('init',):
+        _check_init(tail, 'init')
+    elif key == ('build',):
+        tags, plan.iidfile = _check_build(tail, 'build')
+        plan.tags = tuple(tags)
+    elif key == ('pull',):
+        _check_pull(tail, 'pull')
+    elif key == ('tag',):
+        _check_tag(tail, 'tag')
+    elif key == ('commit',):
+        _check_commit(tail, 'commit')
+    elif key == ('unshare',):
+        plan.kind = _check_unshare(tail) or plan.kind
+    elif key == ('info',) or key == ('version',):
+        _read_only({'--format': 'v', '-f': 'v'}, targets=0)(tail, key[0])
+    elif key == ('ps',):
+        _read_only({'-a': 'b', '--all': 'b', '-q': 'b', '--quiet': 'b', '--no-trunc': 'b', '--noheading': 'b', '--filter': 'v',
+                    '-f': 'v', '--format': 'v', '--sort': 'v'}, targets=0)(tail, 'ps')
+    elif key in (('images',), ('image', 'ls'), ('image', 'list')):
+        _read_only({'-a': 'b', '--all': 'b', '-q': 'b', '--quiet': 'b', '--no-trunc': 'b', '--noheading': 'b', '--filter': 'v',
+                    '-f': 'v', '--format': 'v'})(tail, 'images')
+    elif key == ('inspect',):
+        _read_only({'--type': 'v', '--format': 'v', '-f': 'v'}, targets='many')(tail, 'inspect')
+    elif key == ('image', 'inspect'):
+        _read_only({'--format': 'v', '-f': 'v'}, targets='many')(tail, 'image inspect')
+    elif key == ('image', 'exists'):
+        _read_only({}, targets=1)(tail, 'image exists')
+    else:
+        guard_refuse(f'`{" ".join(key)}` is not a Podman command this lane runs')
+    return plan
+
+
+@dataclasses.dataclass
+class GuardPlan:
+    """What a passed argv will create, recorded by run_command only once Podman confirmed it."""
+    kind: str = ''
+    names: tuple = ()
+    tags: tuple = ()
+    iidfile: str = ''
+
+
+def _check_environment(words, start, env, wrapped):
+    """The `env -i NAME=value ...` words (and the process environment, when given): exactly what host_inner_env builds."""
+    home, runtime = account_home(), f'/run/user/{_TRUSTED["uid"]}'
+    seen = {}
+    i = start
+    while i < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[i], re.S):
+        name, _, value = words[i].partition('=')
+        if name not in GUARD_ENV_NAMES or name in seen:
+            guard_refuse(f'environment variable {ascii(name)} is not one a host call sets once')
+        if name == 'HOME' and value != home or name == 'XDG_RUNTIME_DIR' and value != runtime \
+                or name == 'PATH' and value != _TRUSTED['host_path'] or name == 'http_proxy' and not re.fullmatch(r'https?://[^\s]+', value):
+            guard_refuse(f'environment variable {name} has a value the runner does not build')
+        if name == 'CONTAINERS_CONF_OVERRIDE' and value not in (conf_path('run'), conf_path('build')):
+            guard_refuse('CONTAINERS_CONF_OVERRIDE is the pinned containers.conf of box.py, nothing else')
+        seen[name] = value
+        i += 1
+    for required in ('HOME', 'XDG_RUNTIME_DIR', 'PATH'):
+        if required not in seen:
+            guard_refuse(f'the environment sets {required}')
+    if env is not None:
+        expected = {'PATH': _TRUSTED['host_path']}
+        if wrapped:
+            expected.update(HOME=home, XDG_RUNTIME_DIR=runtime)
+        if dict(env) != expected:
+            guard_refuse('the process environment is the runner\'s: PATH, and HOME and XDG_RUNTIME_DIR for the wrapper')
+    return i, seen
+
+
+def podman_guard(argv, *, scratch=False, env=None):
+    """Raise PodmanRefused unless `argv` is a host command this lane may run: git in its one shape, or the form
+    `[<wrapper>] /usr/bin/env -i NAME=value ... PROGRAM ARGS` with PROGRAM the engine (judged by its subcommand) or
+    ls/cat. `env`, when given, is the process environment (HostCommand.env) and must be what the runner builds.
+    Returns a GuardPlan.
+
+    `scratch=True` marks a call aimed at a throwaway store: it must carry --root and --runroot literally, below a
+    scratch directory this process made; every other call carries no storage, remote or connection option at all."""
+    words = _words(argv)
+    if words[0] == _TRUSTED['vcs']:
+        _check_git(words, env)
+        return GuardPlan(kind='git')
+    wrapped = words[0] == _dispatch()
+    i = 1 if wrapped else 0
+    if words[i:i + 2] != [_TRUSTED['env'], '-i']:
+        guard_refuse('a host command is `[wrapper] /usr/bin/env -i NAME=value ... PROGRAM ARGS` (or git in its one shape), '
+                     f'not {ascii(" ".join(words[:3]))[:80]}')
+    i, seen = _check_environment(words, i + 2, env, wrapped)
+    if i >= len(words):
+        guard_refuse('no program')
+    program, rest = words[i], words[i + 1:]
+    if program == _podman_program():
+        if 'CONTAINERS_CONF_OVERRIDE' not in seen:
+            guard_refuse('the engine runs under the pinned containers.conf (CONTAINERS_CONF_OVERRIDE)')
+        return _check_podman(rest, scratch)
+    if _mentions_engine(words[i:]) or ENGINE_NAME.fullmatch(os.path.basename(program)):
+        guard_refuse('a container engine is named in a form other than `<wrapper> env -i NAME=value ... /usr/bin/podman ARGS` '
+                     f'({ascii(" ".join(words[i:i + 3]))[:80]})')
+    if program in _TRUSTED['programs']:
+        with _REGISTRY.lock:
+            if program == '/usr/bin/cat' and not (len(rest) == 1 and rest[0] in _REGISTRY.config_paths):
+                guard_refuse('cat reads only the OCI config.json that `podman inspect` of a container this process created named')
+            if program == '/usr/bin/ls' and not (len(rest) == 2 and rest[0] == '-A' and rest[1] in _REGISTRY.read_dirs):
+                guard_refuse('ls is `ls -A DIR` for a directory the OCI config of a container this process created named')
+        return GuardPlan(kind='read')
+    guard_refuse(f'host program {ascii(program)} is not one this lane runs')
+
+
+def guard_command(command):
+    """The guard for a HostCommand about to start (hand-built ones included): its argv and its environment."""
+    if not isinstance(command, HostCommand):
+        guard_refuse('only a HostCommand starts a host process')
+    return podman_guard(command.argv, scratch=command.scratch, env=command.env)
+
+
+def _read_iidfile(path):
+    """The image ID a build wrote to its --iidfile (a file the build's own directory holds), read with O_NOFOLLOW: 64 hex or nothing."""
+    if not path:
+        return ''
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return ''
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ''
+        text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
+    finally:
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+    return text if _IMAGE_ID.fullmatch(text) else ''
+
+
+def confirm_plan(plan, status, out):
+    """Record what Podman confirmed it created. A create that failed (status other than 0) records nothing, so a name that
+    was already taken by someone else's container never becomes one this process may remove; a foreground `run` records its
+    name unless Podman itself failed (125)."""
+    text = (out or b'').decode('ascii', 'replace').strip().splitlines()
+    last = text[-1].strip().removeprefix('sha256:') if text else ''
+    if plan.kind == 'create' and status == 0:
+        _record_container(*plan.names)
+        if CONTAINER_ID.fullmatch(last):
+            _record_container(last)
+    elif plan.kind == 'run' and status not in (125, 127):
+        _record_container(*plan.names)
+    elif plan.kind == 'build' and status == 0:
+        with _REGISTRY.lock:
+            _REGISTRY.tags.update(plan.tags)
+        identifier = _read_iidfile(plan.iidfile)          # the ID of the build comes from --iidfile only, never from its output
+        if identifier:
+            _record_image(identifier)
+    elif plan.kind == 'mount' and status == 0 and _abs_path(last) and '\n' not in last:
+        with _REGISTRY.lock:
+            _REGISTRY.mounts.add(last)                    # the path Podman printed for an image this lane mounted: the tree hasher may read it
+    elif plan.kind == 'commit' and status == 0 and _IMAGE_ID.fullmatch(last):
+        _record_image(last)          # a commit prints the ID of the image it made (no iidfile exists for it)
+
+
+@contextlib.contextmanager
+def observe_spawns():
+    """For tests: a list of (argv, Popen keyword arguments) of every process spawn() starts inside the block. It only reads."""
+    seen = []
+    with _REGISTRY.lock:
+        _REGISTRY.observers.append(seen)
+    try:
+        yield seen
+    finally:
+        with _REGISTRY.lock:
+            _REGISTRY.observers.remove(seen)
+
+
+def spawn(command, **popen_kwargs):
+    """A HostCommand through the shared executor (start): judged by the guard, then Popen. A refusal leaves no process."""
+    if not isinstance(command, HostCommand):
+        guard_refuse('only a HostCommand starts a host process')
+    return start(command.argv, env=command.env, _scratch=command.scratch, **popen_kwargs)
+
+
+def podman_run(args, *, timeout, stdin=None, cwd=None, scratch=None):
+    """`podman ARGS` on the host through host_command and the guard. `scratch` is a ScratchStorage: its flags go in the argv
+    literally and the call is marked as scratch."""
+    argv = [PODMAN, *(scratch.flags() if scratch is not None else []), *args]
+    return run_command(host_command(argv, scratch=scratch is not None), timeout=timeout, stdin=stdin, cwd=cwd)
+
+
+# ---------------------------------------------------------------------------------- every other program: the shared executor
+#
+# Every process this lane starts (a runner of gate.py or svelte_docs.py, the supervisor of toolchain.py, mcp_filter.py, the tests)
+# is started by start() or run_program() below, and by nothing else. The executor is an ALLOWLIST: a program is one of the
+# absolute paths of the closed table in _check_program, each with the argv grammar written next to it; there are no generic
+# wrappers (no timeout, nice, find, flock, xargs, env, busctl, systemctl, sh or bash with free code), and the executor itself
+# implements a timeout. An interpreter runs only (a) `-c` code whose sha256 is a constant of this file, or (b) one of the
+# lane's own files named in _ENTRIES (the tools and the probe servers of tests/helpers), hashed when box.py was imported and
+# hashed again at the start; no code is registered at run time and no other file path is ever run.
+
+_FORBIDDEN_PROGRAMS = frozenset((
+    'podman', 'podman-remote', 'podman-compose', 'docker', 'docker-compose', 'buildah', 'skopeo', 'crun', 'runc', 'conmon', 'nerdctl',
+    'crictl', 'distrobox', 'distrobox-host-exec', 'distrobox-enter', 'host-spawn', 'flatpak-spawn', 'systemd-run', 'nsenter', 'sudo', 'doas',
+    'su', 'env', 'unshare', 'setpriv', 'chroot', 'xargs', 'strace', 'ltrace', 'gdb', 'busybox', 'machinectl', 'run0', 'pkexec'))
+# Programs that can run another program (not named in the closed table, so never started): refused when a word names one by path.
+_EXEC_PROGRAMS = frozenset(('timeout', 'nice', 'find', 'flock', 'busctl', 'systemctl', 'gdbus', 'dbus-send', 'make', 'script', 'watch', 'ssh', 'at',
+                            'tar', 'sed', 'sh', 'bash', 'dash', 'zsh', 'ksh', 'perl', 'ruby', 'node', 'awk', 'env'))
+_ENGINE_TOKEN = re.compile(r'(?<![A-Za-z0-9_])(podman|buildah|skopeo|docker|nerdctl|crictl|distrobox|host-spawn|flatpak-spawn|systemd-run|nsenter)(?![A-Za-z0-9_])',
+                           re.IGNORECASE)
+_SHELL_WORD = re.compile(r'[\s;|&$`()<>\\\'"]')
+
+
+def _base(word):
+    return os.path.basename(word.strip().rstrip('/')).lower()
+
+
+def _sha256_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+# The `-c` code of an interpreter: the three pinned programs of the host side, plus toolchain.py's file-size limiter (a curl wrapper,
+# so it has an argv grammar of its own below). The hash of FILE_LIMITED_EXEC is the value of toolchain.py's constant (a test compares).
+FILE_LIMITED_EXEC_SHA256 = 'b3798a454bd0f6e570c98667e0cedc90147b3407aeed281801932fe3c16cb057'
+# The control of test_toolchain_round1: Python itself binds the other value of MISE_URL for each divergent source (one argument: a file in a
+# scratch directory of this process).
+BIND_PROBE_CODE = 'import runpy, sys; print(runpy.run_path(sys.argv[1])["MISE_URL"])'
+_PYTHON_CODES = types.MappingProxyType({CANARY_LISTENER_SHA256: 'canary', TREEHASH_SHA256: 'treehash', FILE_LIMITED_EXEC_SHA256: 'limited', REMOVER_CODE_SHA256: 'remover',
+                                        hashlib.sha256(BIND_PROBE_CODE.encode('utf-8')).hexdigest(): 'bind'})
+# The shell scripts the tests run (workflow steps of this repository, as written there): the sha256 of each text. A shell runs
+# nothing else; `-n -c TEXT` (parse only, nothing is executed) takes any text.
+SHELL_PINS = types.MappingProxyType({
+    'e4053b2c201cb811aa0a6f5b87406a999b51428f42c18d30c9c649578a0a1fa2': 'tests/test_box_hardening.py: a shell that starts `sleep 30` and writes its pid to $0',
+    'b6c8b2317b3e9edb447ec302f54dbe3846bb2bb2464c1dbd854e1dc544c780b6': 'tests/test_workflows.py: the two host commands of the dashboard workflow that make the tree manifest',
+    '42d0e9b098a3b34a2a92914f6b43b9ea878df4101393ad9d9e818c04acd7946e': 'tests/test_workflows.py: the README merge-checklist chain behind a fake gh function',
+    '25bd0a9ac0ceeafa3ebad9e4c0d47aa5b2077878c21a63aa16d95cea03d1948a': 'tests/test_workflows.py: the extra-files script of the dashboard workflow'})
+MISE_BINARY_SHA256 = 'ccfe12d7a62c6fb9def2a20db1f210f13a51de881f21fd8c85db4b6312405d07'          # toolchain.MISE_BINARY_SHA (a test compares)
+
+
+def _build_entries():
+    """The lane's own program files and their sha256 as of the import of this module: tools/dashboard/*.py and
+    tools/dashboard/tests/helpers/*.py, plain files only. A file that appears or changes later is not one of them."""
+    here = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard')
+    found = {}
+    for directory in (here, os.path.join(here, 'tests', 'helpers')):
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(directory, name)
+            try:
+                if not name.endswith('.py') or not stat.S_ISREG(os.lstat(path).st_mode):
+                    continue
+                with open(path, 'rb') as stream:
+                    data = stream.read(8 * 1024 * 1024 + 1)
+            except OSError:
+                continue
+            if len(data) <= 8 * 1024 * 1024:
+                found[path] = hashlib.sha256(data).hexdigest()
+    return types.MappingProxyType(found)
+
+
+def _inherit_entries(text, own):
+    """The parent's list can only NARROW this process's own: an entry is kept only when this process's own build of the two lane directories
+    (`own`, taken when box.py was imported) has the same path with the same hash. A path outside those directories, a file the parent did not
+    know, a changed hash, a malformed list: dropped (nothing from the variable is ever added). Ignored altogether unless this process was
+    latched at its start, as every child of a latched parent is."""
+    if not (_TRUSTED['latch'] and not _TRUSTED['podman_ok']):
+        return own
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return types.MappingProxyType({})
+    if not isinstance(data, dict):
+        return types.MappingProxyType({})
+    return types.MappingProxyType({path: digest for path, digest in own.items() if data.get(path) == digest})
+
+
+_INHERITED_ENTRIES = os.environ.get('OC_DASHBOARD_ENTRIES')           # read once, at import, like the latch
+_ENTRIES = _inherit_entries(_INHERITED_ENTRIES, _build_entries()) if _INHERITED_ENTRIES is not None else _build_entries()
+_ENTRIES_JSON = json.dumps(dict(sorted(_ENTRIES.items())), separators=(',', ':'))
+_SIBLINGS = frozenset(('toolchain', 'svelte_docs'))
+
+
+def load_module(name):
+    """The one loader of a sibling module by file for gate.py: `tools.dashboard.<name>` (toolchain, svelte_docs), imported from this
+    repository's own tools/dashboard, which must be a plain file of _ENTRIES with the bytes it had when box.py was imported. gate.py
+    needs them as modules without importing whatever else a path names."""
+    if name not in _SIBLINGS:
+        guard_refuse(f'{ascii(name)} is not a module gate.py loads')
+    path = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard', name + '.py')
+    if not _entry_ok(path):
+        guard_refuse(f'{name}.py is not the file box.py saw when it was imported')
+    module = importlib.import_module('tools.dashboard.' + name)
+    if os.path.realpath(getattr(module, '__file__', '') or '') != path:
+        guard_refuse(f'tools.dashboard.{name} was not found at {path}')
+    return module
+
+
+def _entry_ok(path):
+    """One of _ENTRIES, reached with no link, still the bytes it had at import."""
+    expected = _ENTRIES.get(path) if isinstance(path, str) else None
+    if expected is None or os.path.realpath(path) != path:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        data = os.read(fd, 8 * 1024 * 1024 + 1)
+        while len(data) <= 8 * 1024 * 1024:
+            more = os.read(fd, 1024 * 1024)
+            if not more:
+                break
+            data += more
+    finally:
+        os.close(fd)
+    return len(data) <= 8 * 1024 * 1024 and hashlib.sha256(data).hexdigest() == expected
+
+
+def _screen(words):
+    """No word names a container engine or a wrapper (defence in depth: the grammars below already fix every word)."""
+    for word in words:
+        name = _base(word)
+        if name in _FORBIDDEN_PROGRAMS or ENGINE_NAME.fullmatch(name) or (name in _EXEC_PROGRAMS and '/' in word) \
+                or (_ENGINE_TOKEN.search(word) and _SHELL_WORD.search(word)):
+            guard_refuse(f'{ascii(word)[:80]}: a container engine or a wrapper (podman, docker, distrobox-host-exec, host-spawn, '
+                         'flatpak-spawn, systemd-run, nsenter, sudo, env...) is never started through a runner')
+
+
+def _abs_path(word):
+    return isinstance(word, str) and word.startswith('/') and os.path.normpath(word) == word and '\0' not in word
+
+
+def _check_limited_exec(args):
+    """toolchain.py's bounded curl: `LIMIT /usr/bin/curl --disable --fail --silent --show-error --location --proto =https --proto-redir
+    =https --max-redirs 5 --connect-timeout 10 --max-time N --max-filesize LIMIT --output PATH -- https://URL`, nothing else."""
+    fixed = ['--disable', '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https',
+             '--max-redirs', '5', '--connect-timeout', '10', '--max-time']
+    ok = (len(args) == 2 + len(fixed) + 7 and re.fullmatch(r'[0-9]{1,10}', args[0]) and args[1] == '/usr/bin/curl'
+          and args[2:2 + len(fixed)] == fixed)
+    tail = args[2 + len(fixed):]
+    ok = ok and re.fullmatch(r'[0-9]{1,4}', tail[0]) and tail[1] == '--max-filesize' and tail[2] == args[0] and tail[3] == '--output' \
+        and _abs_path(tail[4]) and tail[5] == '--' and re.fullmatch(r'https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,500}', tail[6] or '')
+    if not ok:
+        guard_refuse('the file-size limiter runs only the one bounded `curl` form toolchain.py uses')
+
+
+_FRAME_KINDS = {}
+
+
+def _file_caller(filename):
+    """What a code file is to the lane: `box`, `tests` (anything below tools/dashboard/tests), the name of a lane module, `foreign` (a regular file
+    elsewhere: the standard library, a framework, a frozen module), or `unknown`: a relative path, a path that is not an existing regular file (a
+    member of an archive, `<string>`), whatever the cwd is. Looked up by the file as it is now, never remembered by its name."""
+    if filename.startswith('<frozen '):
+        return 'foreign'
+    if not os.path.isabs(filename):
+        return 'unknown'
+    try:
+        info = os.stat(filename)
+    except OSError:
+        return 'unknown'
+    if not stat.S_ISREG(info.st_mode):
+        return 'unknown'
+    path = os.path.realpath(filename)
+    here = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard')
+    if path == os.path.join(here, 'box.py'):
+        return 'box'
+    if path.startswith(here + '/tests/'):
+        return 'tests'
+    if os.path.dirname(path) == here and path.endswith('.py'):
+        return os.path.basename(path)[:-3]
+    return 'foreign'
+
+
+# What a frame IS decides which part of the lane it belongs to, so it is not read from a name. A code object's `co_filename` is only a label: a function can be rebuilt
+# with another label (and bound to another module's globals) without `compile` or `exec`. A frame therefore counts as the code of a file only if its code object is, by identity,
+# one that the module of its globals defines: reachable from that module's own functions and classes (a function's code and every code nested in its constants, a class's methods,
+# static and class methods, properties, wrapped functions and the functions its closures hold), or, for the code of the module itself (`<module>`), equal in content to what the
+# module's source file compiles to. A copy made at run time is a new object: it is `unknown`, whatever it is named, and `unknown` refuses. The set of a module is built when the first
+# of its frames is classified (or when the lane's modules are recorded together), kept per module object (a replaced module gets a new one) and never rebuilt for the same module. So
+# the window in which a store can make a relabelled copy genuine lasts from the module's creation until that first look, and it covers everything the set walks: a name in the
+# module's namespace, an attribute of one of its classes, `__wrapped__` or `__code__` of one of its functions, a closure cell. After the first look a store changes nothing. What keeps
+# product files from making such a store is the scan (tests/test_podman_safety.py: no attribute store on an imported module, class or function, no `__wrapped__`, no write into another
+# module's `__dict__` or `vars()`, no `setattr` of an imported object); box.py installs no import hook and leaves the import system alone (README R-3).
+_MODULE_CODES = {}           # id of a module's namespace -> (the module, {id(code): code}); a module that is replaced in sys.modules is a new object with a new namespace and a new set
+
+
+def _codes_of(module):
+    """{id(code): code} of every code object the module's own namespace reaches (see above)."""
+    found, seen = {}, set()
+    work = list(vars(module).values())
+    while work:
+        item = work.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, types.CodeType):
+            pending = [item]
+            while pending:
+                code = pending.pop()
+                if id(code) not in found:
+                    found[id(code)] = code
+                    pending.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+        elif isinstance(item, types.FunctionType):
+            work.append(item.__code__)
+            wrapped = getattr(item, '__wrapped__', None)
+            if wrapped is not None:
+                work.append(wrapped)
+            work.extend(cell_value for cell in (item.__closure__ or ()) for cell_value in _cell_values(cell))
+        elif isinstance(item, (staticmethod, classmethod, types.MethodType)):
+            work.append(item.__func__)
+        elif isinstance(item, property):
+            work.extend(f for f in (item.fget, item.fset, item.fdel) if f is not None)
+        elif isinstance(item, type):
+            work.extend(vars(item).values())
+        elif isinstance(item, (functools.partial, functools.cached_property)):
+            work.append(getattr(item, 'func', None))
+    return found
+
+
+def _cell_values(cell):
+    try:
+        value = cell.cell_contents
+    except ValueError:
+        return []
+    return [value] if isinstance(value, (types.FunctionType, type)) else []
+
+
+_FILE_CODES = {}
+
+
+def _codes_of_file(path):
+    """The set of code objects (by content: equality leaves the file name out) that the source file `path` compiles to, with everything nested in them; built once per file
+    and state of the file."""
+    info = os.stat(path)
+    key = (info.st_mtime_ns, info.st_size)
+    held = _FILE_CODES.get(path)
+    if held is None or held[0] != key:
+        with open(path, 'rb') as stream:
+            source = stream.read(8 * 1024 * 1024)
+        codes, pending = set(), [compile(source, path, 'exec', dont_inherit=True)]
+        while pending:
+            code = pending.pop()
+            codes.add(code)
+            pending.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+        held = _FILE_CODES[path] = (key, codes)
+    return held[1]
+
+
+def _equal_to_its_files_code(frame):
+    """Is this frame's code equal in content to code its source file compiles to, the file being the one its globals name (`__file__`) and its code carries? Used for the code of a
+    module as such (`<module>`: a script that runs as `__main__`, `python -m unittest`'s own file), which no function reaches, and for nothing else: function code under globals that are
+    no module of the process is not genuine. The content of the file is what a relabelled copy of other code cannot be."""
+    path, own = frame.f_globals.get('__file__'), frame.f_code.co_filename
+    if not (isinstance(path, str) and os.path.isabs(path) and os.path.isabs(own)) or os.path.realpath(path) != os.path.realpath(own):
+        return False
+    try:
+        return frame.f_code in _codes_of_file(own)
+    except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
+        return False
+def _register_module(module):
+    held = _MODULE_CODES.get(id(module.__dict__))
+    if held is None or held[0] is not module:
+        held = _MODULE_CODES[id(module.__dict__)] = (module, _codes_of(module))
+    return held
+
+
+def record_lane_modules():
+    """Record, with their sets, the modules of the lane that the process holds now: those in `sys.modules` and those the package `tools.dashboard` holds as attributes (the files of
+    tools/dashboard and its tests). A test may drop a lane module from `sys.modules` and go on using its functions (the package keeps the module it imported), and those frames
+    are still that module's own. Only a module that is held when it is looked at is ever recorded; function code of a module that was never held is not genuine."""
+    here = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard') + os.sep
+    package = sys.modules.get('tools.dashboard')
+    held = list(sys.modules.values()) + [v for v in (list(vars(package).values()) if package is not None else []) if isinstance(v, types.ModuleType)]
+    for module in held:
+        path = getattr(module, '__file__', None)
+        if isinstance(path, str) and path.startswith(here) and getattr(module, '__dict__', None) is not None:
+            _register_module(module)
+
+
+def _is_its_modules_own_code(frame):
+    """Is this frame's code genuinely the code of its globals' module? The globals must be the namespace of a module the process holds (`sys.modules`, or recorded by
+    `record_lane_modules` before a test took it out), and the code object must be, by identity, one that namespace reaches; the module's set is built once, for that module
+    object. The only exception is the code of the module as such (`<module>`), which no function reaches: it must equal, in content, what the file its globals and its code name
+    compiles to. Function code under globals that are no module the process holds is not genuine, whatever file it names. A relabelled copy of other code is neither."""
+    glob, code = frame.f_globals, frame.f_code
+    held = _MODULE_CODES.get(id(glob))
+    if held is None or held[0].__dict__ is not glob:
+        name = glob.get('__name__')
+        module = sys.modules.get(name) if isinstance(name, str) else None
+        if module is not None and getattr(module, '__dict__', None) is glob:
+            held = _register_module(module)
+        else:
+            record_lane_modules()
+            held = _MODULE_CODES.get(id(glob))
+    if held is None or held[0].__dict__ is not glob:
+        return code.co_name == '<module>' and _equal_to_its_files_code(frame)
+    return held[1].get(id(code)) is code or (code.co_name == '<module>' and _equal_to_its_files_code(frame))
+
+
+def _frame_kind(frame):
+    """What part of the lane a FRAME is: `_file_caller` of its code's file, but only for code that is genuinely its module's own (`_is_its_modules_own_code`); any other code, a
+    relabelled copy included, is `unknown`. Remembered per (code object, globals) by identity, not by file name: two code objects compiled from the same source under different
+    file names compare equal and hash alike (equality leaves the file name out), so they would share one answer, and one function body can run under several globals."""
+    code, glob = frame.f_code, frame.f_globals
+    known = _FRAME_KINDS.get((id(code), id(glob)))
+    if known is None or known[0] is not code or known[1] is not glob:
+        kind = _file_caller(code.co_filename)
+        if kind != 'unknown' and not _is_its_modules_own_code(frame):
+            kind = 'unknown'
+        known = _FRAME_KINDS[(id(code), id(glob))] = (code, glob, kind)
+    return known[2]
+
+
+def _callers():
+    """(the innermost part of the lane or unknown code on the stack outside box.py, whether any tests frame is on the stack). Read from the frames'
+    own code, so no argument can claim to be toolchain.py: it is whichever file the code that asked to start a process is in. Frames of the
+    standard library and other files are passed over; code the lane does not know (`unknown`) that asks is itself the caller."""
+    frame = sys._getframe(1)
+    innermost, tests = None, False
+    while frame is not None:
+        kind = _frame_kind(frame)
+        if kind == 'tests':
+            tests = True
+        if innermost is None and kind not in ('foreign', 'box'):
+            innermost = kind
+        frame = frame.f_back
+    return innermost or 'box', tests
+
+
+# Which callers' rows a program may be started under: each caller has its own, and a row of one is refused from another. `tests` is every file
+# below tools/dashboard/tests (a test that reaches a runner through tc.run or gate.Git is judged by the runner's rows and the tests').
+_ROW_CALLERS = types.MappingProxyType({
+    'git': frozenset(('gate', 'svelte_docs', 'tests', 'generate', 'box')),
+    'pinned-code': frozenset(('tests',)),                    # the tree hasher, the canary listener, the bind probe
+    'limiter': frozenset(('toolchain',)),                    # toolchain.py's bounded curl
+    'lane-file': frozenset(('tests',)),                      # any file of the lane's manifest (a tool, a probe server)
+    'lock-review': frozenset(('gate',)),                     # gate.py: lock_review.py (and the stand-in of its tests)
+    'probe-server': frozenset(('mcp_filter',)),              # mcp_filter.py: a file of tests/helpers
+    'shell': frozenset(('tests',)),
+    'small': frozenset(('tests',)),                          # sleep, grep, dpkg-query
+    'gpg': frozenset(('toolchain',)),
+    'mise': frozenset(('toolchain',)),
+    'node': frozenset(('toolchain',)),
+})
+
+
+def _row(allowed, name):
+    if not (allowed & _ROW_CALLERS[name]):
+        guard_refuse(f'this caller ({"/".join(sorted(allowed))}) has no `{name}` row: the table is one per caller, and a row of another caller is refused')
+
+
+def _check_python(words, allowed):
+    rest = words[1:]
+    if rest[:2] != ['-I', '-B'] or len(rest) < 3:
+        guard_refuse('python runs as `-I -B -c CODE ...` (a pinned code object) or `-I -B ENTRY ...` (one of the lane\'s own files)')
+    if rest[2] == '-c':
+        kind = _PYTHON_CODES.get(_sha256_text(rest[3])) if len(rest) >= 4 else None
+        if kind is None:
+            guard_refuse('python runs `-c` code only when its sha256 is one of the constants of box.py (no code is registered at run time)')
+        if _ENGINE_TOKEN.search(rest[3]):
+            guard_refuse('a pinned code object names a container engine or a wrapper')
+        _row(allowed, 'limiter' if kind == 'limited' else 'pinned-code')
+        if kind == 'limited':
+            _check_limited_exec(rest[4:])
+        elif kind == 'bind':
+            if len(rest) != 5:
+                guard_refuse('the bind probe takes one argument: a file')
+            checked_scratch_path(rest[4])
+            if os.path.islink(rest[4]) or not os.path.isfile(rest[4]):
+                guard_refuse('the bind probe reads a plain file of a scratch directory of this process')
+        else:
+            _check_pinned(kind, rest[4:])
+            _screen(rest[4:])
+        return
+    if rest[2].startswith('-') or not _entry_ok(rest[2]):
+        guard_refuse('python runs a file only when it is one of the lane\'s own (tools/dashboard/*.py, tests/helpers/*.py) with the '
+                     'bytes the first process had when it imported box.py (and that process\'s list can only be narrowed)')
+    here = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard')
+    helpers = here + '/tests/helpers/'
+    if 'tests' in allowed:
+        pass
+    elif 'gate' in allowed and rest[2] in (here + '/lock_review.py', helpers + 'fake_lock_review.py'):
+        pass
+    elif 'mcp_filter' in allowed and rest[2].startswith(helpers):
+        pass
+    else:
+        guard_refuse(f'this caller ({"/".join(sorted(allowed))}) does not start this file: gate.py starts lock_review.py, mcp_filter.py a probe server of tests/helpers, '
+                     'toolchain.py no lane file at all')
+    _check_entry_arguments(rest[2], rest[3:])
+
+
+def _is_mode_word(word):
+    return bool(re.fullmatch(r'[a-z][a-z-]{1,20}', word))
+
+
+# The helpers of tests/helpers take NO import root from their arguments: each derives it from its own resolved file, and the row fixes the
+# exact argv. Every other file of the lane is a tool with its own command line (screened word by word).
+_HELPER_ARGUMENTS = types.MappingProxyType({
+    'latch_state.py': lambda args: not args,
+    'real_host_child.py': lambda args: not args,
+    'run_supervisor_cases.py': lambda args: not args,
+    'entries_state.py': lambda args: not args,
+    'scratch_state.py': lambda args: not args,
+    'supervisor_harness.py': lambda args: len(args) == 2 and _abs_path(args[0]) and _is_mode_word(args[1]),
+    'no_tools_ci_import.py': lambda args: len(args) == 1 and _abs_path(args[0]),
+    'podman_driver.py': lambda args: len(args) == 1 and _abs_path(args[0]),
+})
+
+
+def _check_entry_arguments(entry, args):
+    helpers = os.path.join(_TRUSTED['repo'], 'tools', 'dashboard', 'tests', 'helpers') + '/'
+    if entry.startswith(helpers) and entry[len(helpers):] in _HELPER_ARGUMENTS:
+        name = entry[len(helpers):]
+        if not _HELPER_ARGUMENTS[name](args):
+            guard_refuse(f'{name} runs with its one argument shape (no repository root: it takes its own from its file)')
+        if name in ('podman_driver.py', 'supervisor_harness.py'):
+            checked_scratch_path(args[0])                    # its configuration file, or its working directory, is in a scratch directory of this process
+        _screen(args)
+        return
+    _screen(args)
+
+
+def _check_shell(words):
+    rest = words[1:]
+    if len(rest) == 3 and rest[:2] == ['-n', '-c']:
+        return                                                   # parse only: nothing is executed
+    if len(rest) >= 2 and rest[0] == '-c' and _sha256_text(rest[1]) in SHELL_PINS:
+        if _ENGINE_TOKEN.search(rest[1]):
+            guard_refuse('a pinned shell script names a container engine or a wrapper')
+        _screen(rest[2:])
+        return
+    guard_refuse(f'a shell runs `-n -c TEXT` (parse only) or `-c TEXT` whose sha256 is a constant of box.py ({_sha256_text(rest[1])[:16] if len(rest) > 1 else ""})')
+
+
+def _check_sleep(words):
+    if len(words) != 2 or not re.fullmatch(r'[0-9]{1,4}', words[1]):
+        guard_refuse('sleep takes one number of seconds')
+
+
+def _check_grep(words):
+    if len(words) != 3 or words[1] != '-E' or words[2].startswith('-') or len(words[2]) > 2000:
+        guard_refuse('grep is `grep -E PATTERN` over its standard input')
+
+
+def _check_dpkg_query(words):
+    if words[1:] != ['-W', '-f=${Package} ${Version} ${Architecture}\n']:
+        guard_refuse('dpkg-query is the one `-W -f=...` listing the tests compare')
+
+
+def _check_gpg(words):
+    rest = words[1:]
+    ok = (len(rest) == 11 and rest[0:2] == ['--batch', '--no-default-keyring'] and rest[2] == '--keyring' and _abs_path(rest[3])
+          and rest[4] == '--homedir' and _abs_path(rest[5]) and rest[6:9] == ['--status-fd', '1', '--verify'] and _abs_path(rest[9])
+          and _abs_path(rest[10]))
+    if not ok:
+        guard_refuse('gpg is the one signature check of toolchain.py: `--batch --no-default-keyring --keyring K --homedir H --status-fd 1 --verify SIG FILE`')
+
+
+_MISE_SUBCOMMANDS = (('config', 'ls', '--json'), ('install', '--locked', 'node'), ('bin-paths', 'node'), ('lock',))
+_VERIFIED = {}
+
+
+def _check_mise(words, env):
+    """The pinned mise binary (its sha256 is a constant) in the forms toolchain.py uses: `mise --cd DIR config ls --json | trust FILE |
+    install --locked node | bin-paths node | lock`."""
+    program = words[0]
+    try:
+        fd = os.open(program, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        guard_refuse('the mise binary cannot be opened (no link)')
+    try:
+        info = os.fstat(fd)
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            guard_refuse('the mise binary is not a regular file of the user')
+        if _VERIFIED.get(program) != key:
+            digest = hashlib.sha256()
+            while block := os.read(fd, 1024 * 1024):
+                digest.update(block)
+            if digest.hexdigest() != MISE_BINARY_SHA256:
+                guard_refuse('the mise binary is not the pinned one (sha256)')
+            _VERIFIED[program] = key
+    finally:
+        os.close(fd)
+    rest = words[1:]
+    if not (len(rest) >= 3 and rest[0] == '--cd' and _abs_path(rest[1])):
+        guard_refuse('mise runs as `mise --cd DIR SUBCOMMAND`')
+    project = _mise_project(rest[1])
+    _mise_environment(env, os.path.dirname(project))
+    sub = tuple(rest[2:])
+    if not (sub in _MISE_SUBCOMMANDS or (len(sub) == 2 and sub[0] == 'trust' and sub[1] == project + '/mise.toml')):
+        guard_refuse(f'mise does not run {ascii(" ".join(sub))[:60]} (`trust` takes the mise.toml of the project directory)')
+
+
+_MISE_FIXED = types.MappingProxyType({'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1', 'MISE_NO_ENV': '1', 'MISE_NO_HOOKS': '1',
+                                      'MISE_AUTO_INSTALL': '0', 'MISE_PARANOID': '1', 'MISE_OVERRIDE_CONFIG_FILENAMES': 'mise.toml',
+                                      'MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES': '.oc-ci-disabled-tool-versions', 'MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS': ''})
+_MISE_IN_SCRATCH = types.MappingProxyType({'HOME': 'home', 'XDG_CONFIG_HOME': 'xdg-config', 'XDG_DATA_HOME': 'xdg-data', 'XDG_CACHE_HOME': 'xdg-cache',
+                                           'XDG_STATE_HOME': 'xdg-state', 'TMPDIR': 'tmp', 'MISE_TMP_DIR': 'tmp', 'MISE_CONFIG_DIR': 'mise-config',
+                                           'MISE_DATA_DIR': 'mise-data', 'MISE_CACHE_DIR': 'mise-cache', 'MISE_STATE_DIR': 'mise-state',
+                                           'MISE_SYSTEM_CONFIG_DIR': 'mise-system-config', 'MISE_SYSTEM_DATA_DIR': 'mise-system-data',
+                                           'MISE_SYSTEM_INSTALLS_DIR': 'mise-system-installs', 'MISE_SHARED_INSTALL_DIRS': 'mise-shared-installs'})
+
+
+def _mise_environment(env, scratch):
+    """The environment mise is started with is toolchain.py's own, exactly, or the call is refused: nothing else that mise reads is there. The
+    configuration it may read is only the project's `mise.toml` (MISE_OVERRIDE_CONFIG_FILENAMES, MISE_CEILING_PATHS = the scratch directory, so
+    nothing above it is looked at), the global and the system configuration are one empty file of the scratch directory, hooks and `[env]` sources
+    are switched off (MISE_NO_HOOKS, MISE_NO_ENV), nothing installs by itself (MISE_AUTO_INSTALL=0) and the lock is enforced (MISE_PARANOID).
+    Only MISE_LOCKED (`1`; `0` for `lock`), MISE_INSTALLS_DIR (an absolute path: the persistent or `--into` installs directory) and
+    MISE_NODE_DEFAULT_PACKAGES_FILE (the empty file) are free of the scratch directory."""
+    if not isinstance(env, dict) and not isinstance(env, types.MappingProxyType):
+        guard_refuse('mise is started with the environment toolchain.py builds for it, not the process environment')
+    env = dict(env)
+    expected = set(_MISE_FIXED) | set(_MISE_IN_SCRATCH) | {'MISE_CEILING_PATHS', 'MISE_GLOBAL_CONFIG_FILE', 'MISE_SYSTEM_CONFIG_FILE', 'MISE_LOCKED', 'MISE_INSTALLS_DIR'}
+    extra = set(env) - expected - {'MISE_NODE_DEFAULT_PACKAGES_FILE'}
+    if extra or not expected <= set(env):
+        guard_refuse(f'mise\'s environment is not the one toolchain.py builds: {ascii(sorted(extra | (expected - set(env))))[:120]}')
+    for key, value in _MISE_FIXED.items():
+        if env[key] != value:
+            guard_refuse(f'mise\'s environment has {key} other than {ascii(value)}')
+    for key, name in _MISE_IN_SCRATCH.items():
+        if env[key] != scratch + '/' + name:
+            guard_refuse(f'mise\'s environment has {key} outside the scratch directory')
+    empty = scratch + '/empty.toml'
+    if env['MISE_CEILING_PATHS'] != scratch or env['MISE_GLOBAL_CONFIG_FILE'] != empty or env['MISE_SYSTEM_CONFIG_FILE'] != empty \
+            or env.get('MISE_NODE_DEFAULT_PACKAGES_FILE', empty) != empty:
+        guard_refuse('mise reads the project\'s mise.toml and one empty configuration file below the scratch directory, nothing else')
+    if env['MISE_LOCKED'] not in ('1', '0') or not _abs_path(env['MISE_INSTALLS_DIR']):
+        guard_refuse('mise\'s lock setting is `1` (`0` for `lock`) and its installs directory an absolute path')
+    try:
+        info = os.lstat(empty)
+    except OSError:
+        guard_refuse('the empty configuration file of the scratch directory is missing')
+    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
+        guard_refuse('the empty configuration file of the scratch directory is not an empty regular file of the user')
+
+
+def _mise_project(path):
+    """The one directory mise is aimed at: the private `project` directory toolchain.py makes in its own scratch directory (`dashboard-*`,
+    marked `.oc-dashboard-scratch`, no link, the user's), holding the committed tools/dashboard/mise.toml byte for byte (a configuration of
+    exactly the pinned settings and tools: no `[hooks]`, no `[env]`, no tasks, no tool `postinstall`; the environment toolchain.py gives mise
+    also sets MISE_NO_HOOKS and MISE_NO_ENV) and, at most, the lock file. Anything else in that directory refuses the call."""
+    scratch = os.path.dirname(path)
+    marker = os.path.join(scratch, '.oc-dashboard-scratch')
+    if os.path.basename(path) != 'project' or not os.path.basename(scratch).startswith('dashboard-') or os.path.realpath(path) != path:
+        guard_refuse('mise is aimed only at the `project` directory of a toolchain scratch directory')
+    try:
+        info, parent = os.lstat(path), os.lstat(scratch)
+        os.lstat(marker)
+    except OSError:
+        guard_refuse('mise\'s project directory is not inside a marked toolchain scratch directory')
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022 or not stat.S_ISDIR(parent.st_mode) \
+            or parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) & 0o022 or os.path.islink(marker):
+        guard_refuse('mise\'s project directory is not a private directory of the user')
+    names = set(os.listdir(path))
+    if not names <= {'mise.toml', 'mise.lock'} or 'mise.toml' not in names:
+        guard_refuse('mise\'s project directory holds only mise.toml and mise.lock')
+    if read_regular(path + '/mise.toml', 16 * 1024) != read_regular(os.path.join(_TRUSTED['repo'], 'tools', 'dashboard', 'mise.toml'), 16 * 1024):
+        guard_refuse('mise\'s project mise.toml is not the committed tools/dashboard/mise.toml')
+    return path
+
+
+def _check_node_probe(words):
+    """node and npm `--version`, and only the binary of a Node root that `verify_node_root` (called by toolchain.py after `mise install`)
+    verified in this process: same device and inode of the root and of the file, same size and mtime, the manifest built by toolchain.py's
+    strict walk (and, for the persistent root, `toolchain.node_dir('full')`). No pattern of a path is a reason to run anything."""
+    if len(words) != 2 or words[1] != '--version':
+        guard_refuse('node and npm run only as `--version`')
+    path = words[0]
+    root, name = os.path.dirname(os.path.dirname(path)), os.path.basename(path)
+    with _REGISTRY.lock:
+        known = _REGISTRY.node_roots.get(root)
+    if known is None or os.path.dirname(path) != root + '/bin' or name not in ('node', 'npm'):
+        guard_refuse('node and npm run only from a Node root that was verified by this process')
+    try:
+        root_info, file_info = os.lstat(root), os.stat(path)           # npm is the archive's own link: followed once, inside the verified root
+    except OSError:
+        guard_refuse('the verified Node root is gone')
+    if (root_info.st_dev, root_info.st_ino) != known['root']:
+        guard_refuse('the Node root is not the directory that was verified')
+    target = os.path.realpath(path)
+    if not (target + '/').startswith(root + '/') or (name == 'node' and target != path):
+        guard_refuse('the Node binary is not the file that was verified')
+    if name == 'node' and (file_info.st_dev, file_info.st_ino, file_info.st_size, file_info.st_mtime_ns) != known['node']:
+        guard_refuse('the Node binary is not the file that was verified')
+
+
+def _check_program_table(program, words, env, allowed):
+    """The closed table: program path -> its grammar, and the callers whose row it is."""
+    if program == '/usr/bin/python3':
+        _check_python(words, allowed)
+    elif program in ('/usr/bin/bash', '/usr/bin/sh'):
+        _row(allowed, 'shell')
+        _check_shell(words)
+    elif program == '/usr/bin/sleep':
+        _row(allowed, 'small')
+        _check_sleep(words)
+    elif program == '/usr/bin/grep':
+        _row(allowed, 'small')
+        _check_grep(words)
+    elif program == '/usr/bin/dpkg-query':
+        _row(allowed, 'small')
+        _check_dpkg_query(words)
+    elif program == '/usr/bin/gpg':
+        _row(allowed, 'gpg')
+        _check_gpg(words)
+    elif os.path.basename(program) == 'mise':
+        _row(allowed, 'mise')
+        _check_mise(words, env)
+    elif os.path.basename(program) in ('node', 'npm') and os.path.basename(os.path.dirname(program)) == 'bin':
+        _row(allowed, 'node')
+        _check_node_probe(words)
+    else:
+        guard_refuse(f'{ascii(program)[:80]} is not in the closed table of programs this lane starts')
+
+
+def check_program(argv, env=None, *, caller=None):
+    """Judge an argv that is not a host command (no wrapper, no `env -i`): the program is git (exact shapes, _check_git) or a row of
+    the closed table above, whose argv grammar it must match word for word, and the row must be one of the CALLER's: the part of the lane
+    whose code asked (read from the stack, never from an argument; a tests frame on the stack adds the tests' rows). `caller=` lets a test ask how
+    another caller would be judged (a judgement only: nothing is started by it). Returns a GuardPlan."""
+    words = _words(argv)
+    if env is not None:
+        _exact_environment(env)
+    innermost, tests = _callers()
+    if innermost == 'unknown' and caller is None:
+        guard_refuse('code the lane does not know (a relative or non-file path, an archive member, a string) asked to start a process')
+    if caller is not None:
+        if not tests or caller not in {'gate', 'svelte_docs', 'toolchain', 'mcp_filter', 'generate', 'box', 'tests'}:
+            guard_refuse('only a test asks how another caller would be judged')
+        allowed = {caller}
+    else:
+        allowed = {innermost} | ({'tests'} if tests else set())
+    program = words[0]
+    if not _abs_path(program):
+        guard_refuse(f'a program is named by a normalised absolute path, not {ascii(program)[:60]}')
+    base = _base(program)
+    if (base == 'git' or base.startswith('git-')) and program != _TRUSTED['vcs']:
+        guard_refuse('git runs only as /usr/bin/git, in the one shape of _check_git')
+    if program == _TRUSTED['vcs']:
+        _row(allowed, 'git')
+        _check_git(words, env)
+        return GuardPlan(kind='git')
+    _check_program_table(program, words, env, allowed)
+    return GuardPlan(kind='program')
+
+
+_REAL_HOST_ATTEMPTS = []          # process-wide: every start the latch refused
+
+
+def real_host_attempts():
+    return tuple(_REAL_HOST_ATTEMPTS)
+
+
+def _touches_real_host(words):
+    """True when the argv starts the real wrapper or the real engine and no fake host is installed."""
+    if _REGISTRY.fake is not None or not words:
+        return False
+    if words[0] == _TRUSTED['dispatch']:
+        return True
+    i = 0
+    while i < len(words) and (words[i] in (_TRUSTED['env'], '-i') or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[i], re.S)):
+        i += 1
+    return i < len(words) and words[i] == _TRUSTED['engine']
+
+
+def _latch_on():
+    """The kill switch, as the environment of THIS process was at its start (read once, when box.py was imported): OC_DASHBOARD_NO_REAL_HOST=1
+    and no OC_DASHBOARD_PODMAN=1. Later changes to os.environ have no effect, in either direction."""
+    return _TRUSTED['latch'] and not _TRUSTED['podman_ok']
+
+
+def _latched(words):
+    return _latch_on() and _touches_real_host(words)
+
+
+_REAL_HOST_STARTS = []            # process-wide: every start of the real wrapper or the real engine that went ahead
+
+
+def real_host_starts():
+    return tuple(_REAL_HOST_STARTS)
+
+
+def entries_digest():
+    """sha256 of the list of lane files (paths and hashes) this process works from: its own, or the one it inherited from its parent."""
+    return hashlib.sha256(_ENTRIES_JSON.encode('utf-8')).hexdigest()
+
+
+def lane_root():
+    """The repository root the executor's table names (bound when box.py was imported): a helper checks the root it derived from its own file
+    against it."""
+    return _TRUSTED['repo']
+
+
+def latch_active():
+    """True when this process started with OC_DASHBOARD_NO_REAL_HOST=1 and without OC_DASHBOARD_PODMAN=1 (read once at import)."""
+    return _latch_on()
+
+
+def real_host_log_path():
+    """The file every latched process (this one and its children) appends its real-host starts and refusals to ('' when none)."""
+    return _TRUSTED['real_host_log']
+
+
+def real_host_latched(words):
+    """True when the real-host latch would refuse this argv (the latch is on, no fake host is installed)."""
+    return _latched(list(words))
+
+
+def _note_real_host(kind, words):
+    """Append a line to the file OC_DASHBOARD_REAL_HOST_LOG named at the start of the process (inherited by every child): who tried to
+    reach the real host. The zero-real-host test reads it, so a child process is covered too."""
+    path = _TRUSTED['real_host_log']
+    if not path:
+        return
+    line = f'{kind} pid={os.getpid()} {" ".join(words[:6])}\n'.encode('utf-8', 'replace')
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def _exact_environment(env):
+    """A plain dict copy of `env` whose names and values are all exact `str` (never a subclass: Popen encodes each with its own encode()), a name without
+    `=` or NUL, a value without NUL."""
+    copy = dict(env)
+    for key, value in copy.items():
+        if type(key) is not str or type(value) is not str or '\0' in key or '\0' in value or '=' in key or not key:
+            guard_refuse('every environment name and value is an exact str (not a subclass), a name without `=` or NUL')
+    return copy
+
+
+def _child_env(env):
+    """The environment of a child: the caller's (or this process's), always with this process's list of lane files (`OC_DASHBOARD_ENTRIES`,
+    whatever the caller passed), and while the latch is on `OC_DASHBOARD_NO_REAL_HOST=1` and the log path, whatever the caller passed;
+    `OC_DASHBOARD_PODMAN` never goes to a child of a latched process. `OC_DASHBOARD_SCRATCH` is the caller's never: it is what this process made (`_scratch_for_children`)."""
+    child = _exact_environment(os.environ if env is None else env)      # a plain copy: what is checked is what is passed on
+    child['OC_DASHBOARD_ENTRIES'] = _ENTRIES_JSON            # the list of lane files this process knows, with their hashes: the child inherits it
+    child.pop(SCRATCH_ENV, None)                              # never the caller's: only what this process made and can vouch for, below
+    mine = _scratch_for_children()
+    if mine:
+        child[SCRATCH_ENV] = mine
+    if not _latch_on():
+        return child
+    child.pop('OC_DASHBOARD_PODMAN', None)
+    child['OC_DASHBOARD_NO_REAL_HOST'] = '1'
+    if _TRUSTED['real_host_log']:
+        child.setdefault('OC_DASHBOARD_REAL_HOST_LOG', _TRUSTED['real_host_log'])          # a test may point a probe child at a log of its own
+    return child
+
+
+def child_env(env):
+    """The environment every child of the lane gets: `_child_env`. toolchain.run hands it to the byte-pinned supervisor, which starts the child."""
+    return _child_env(env)
+
+
+def _judge(words, env, scratch):
+    if words[0] == _dispatch() or words[:2] == [_TRUSTED['env'], '-i']:
+        return podman_guard(words, scratch=scratch, env=env)
+    if scratch:
+        guard_refuse('only a host command is marked as scratch')
+    return check_program(words, env)
+
+
+_START_KEYWORDS = frozenset(('stdin', 'stdout', 'stderr', 'cwd', 'text', 'encoding', 'errors', 'start_new_session', 'close_fds', 'bufsize'))
+
+
+def _check_start_keywords(popen_kwargs):
+    """Only what the lane uses is passed on to Popen: a keyword that changes WHAT runs (`executable`, `shell`, `preexec_fn`, `pass_fds`, `user`,
+    `group`, `extra_groups`, `umask`, `process_group`, `startupinfo`, `creationflags`, `restore_signals`, `env` other than through the judged `env`)
+    or how it is sandboxed (`close_fds=False`) is refused, and so is anything a later Python adds. `cwd`, if given, is an absolute directory with no link."""
+    for key in popen_kwargs:
+        if key not in _START_KEYWORDS:
+            guard_refuse(f'start does not take the keyword {ascii(key)}: only {", ".join(sorted(_START_KEYWORDS))}')
+    if popen_kwargs.get('close_fds', True) is not True:
+        guard_refuse('start runs with close_fds=True')
+    if popen_kwargs.get('bufsize', 0) != 0 or isinstance(popen_kwargs.get('bufsize', 0), bool):
+        guard_refuse('start runs with bufsize=0 (run_oneshot\'s unbuffered pipes), the one value the lane uses')
+    cwd = popen_kwargs.get('cwd')
+    if cwd is not None:
+        try:
+            cwd = os.fspath(cwd)
+        except TypeError:
+            guard_refuse('cwd is a path')
+        if type(cwd) is not str or not _abs_path(cwd) or os.path.realpath(cwd) != cwd or not os.path.isdir(cwd):
+            guard_refuse(f'cwd is an absolute directory reached with no link, an exact str, not {ascii(cwd)[:60]}')
+        popen_kwargs['cwd'] = cwd                                    # Popen gets the exact str that was checked, not the object it came in
+
+
+def start(argv, *, env=None, _scratch=False, **popen_kwargs):
+    """The one place under tools/dashboard that starts a process: judge first (a host command by podman_guard, anything else by
+    check_program), refuse the real host when a stubbed test would reach it, then Popen. A refusal leaves no process."""
+    _check_start_keywords(popen_kwargs)
+    words = _words(argv)
+    child = _child_env(env)                                           # exact types first: what is judged below is what is run
+    plan = _judge(words, env, _scratch)
+    if _latched(words):
+        (_REGISTRY.latched if _REGISTRY.expect_latch else _REAL_HOST_ATTEMPTS).append(tuple(words[:6]))
+        if not _REGISTRY.expect_latch:
+            _note_real_host('refused', words)
+        guard_refuse('a stubbed test reached the real host (OC_DASHBOARD_NO_REAL_HOST=1): install a fake host (box.fake_host)')
+    _fake_still_ok(words)
+    for seen in list(_REGISTRY.observers):
+        seen.append((tuple(words), dict(popen_kwargs)))
+    if _touches_real_host(words):
+        _REAL_HOST_STARTS.append(tuple(words[:6]))
+        _note_real_host('started', words)
+    with _ENTER('start', words, child, popen_kwargs.get('cwd')):
+        proc = subprocess.Popen(words, env=child, **popen_kwargs)
+    _remove_vouchers_when_done(proc, _vouch_for_child(child, proc.pid, words))      # a voucher for the lane-file child that may take over this process's scratch directories; gone when it is waited on
+    proc.guard_plan = plan
+    return proc
+
+
+def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_output=False, text=False, check=False,
+                stdin=None, stdout=None, stderr=None, encoding=None, errors=None, start_new_session=False):
+    """subprocess.run through the guard: returns a CompletedProcess; a timeout kills the process and raises TimeoutExpired."""
+    if capture_output:
+        stdout = stderr = PIPE
+    if input is not None:
+        stdin = PIPE
+    proc = start(argv, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, text=text, encoding=encoding, errors=errors,
+                 start_new_session=start_new_session)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    except BaseException:
+        proc.kill()
+        raise
+    if check and proc.returncode:
+        raise CalledProcessError(proc.returncode, list(argv), out, err)
+    return CompletedProcess(list(argv), proc.returncode, out, err)
+
+
+def _arm_audit_hook():
+    """Tell the hook box.start's code object (the supervisor's `execute` and `prctl` were taken when the hook was built). Until then every start event
+    is refused."""
+    _ARM(start.__code__)
+
+
+_arm_audit_hook()
+
+
+def git_argv(repo, args, *, fetch=False, file_remote=False):
+    """(argv, env) of one git call in the one shape the guard accepts: the fixed -c words in front of the caller's, `-C repo`,
+    `--no-pager`, and the environment the runner builds. gate.py and svelte_docs.py build theirs here."""
+    flags = [*_GIT_FLAGS, *(_GIT_FETCH_FLAGS if fetch else ()), *(_GIT_FILE_FLAGS if fetch and file_remote else ())]
+    return [_TRUSTED['vcs'], *flags, '-C', str(repo), '--no-pager', *args], dict(_GIT_ENV)
+
+
+def git_writer_command(repo, args):
+    """git that writes (init, add, commit, ...) in a scratch repository a test made: the same shape with an identity."""
+    argv = [_TRUSTED['vcs'], *_GIT_FLAGS, *_GIT_WRITER_FLAGS, '-C', str(repo), '--no-pager', *args]
+    return HostCommand(tuple(argv), dict(_GIT_ENV))
+
+
+def run_git_writer(repo, args, *, input=None, timeout=60, check=True):
+    """Run git_writer_command (init, add, commit, ... in a scratch repository a test made) and return the CompletedProcess."""
+    command = git_writer_command(repo, args)
+    return run_program(list(command.argv), env=command.env, input=input, capture_output=True, timeout=timeout, check=check)
+
+
+MIN_STALE_SECONDS = 24 * 3600
+
+
+def stale_scratch_dirs(*, now=None, min_age=MIN_STALE_SECONDS):
+    """The user's /tmp/oc-box-* directories that this registry did not make and that can be shown abandoned: a directory (no link) owned by the
+    user whose `.oc-box-owner` marker records this user, a process that is no longer alive (PID and start time, so a reused PID does
+    not count as alive) and an age of at least 24 hours. A directory without a valid marker is never listed (the user decides)."""
+    if min_age < MIN_STALE_SECONDS:
+        guard_refuse('a scratch directory is stale only after 24 hours')
+    now = time.time() if now is None else now
+    base = system_tmp()
+    found = []
+    with _REGISTRY.lock:
+        mine = set(_REGISTRY.scratch)
+    for entry in os.scandir(base):
+        if not SCRATCH_TOP.fullmatch(entry.name) or entry.path in mine:
+            continue
+        try:
+            info = os.lstat(entry.path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            continue
+        record = _read_owner_marker(entry.path)
+        if record is None or record['uid'] != os.getuid() or now - record['created'] < min_age:
+            continue
+        if _start_ticks(record['pid']) == record['start']:              # the process that made it still runs
+            continue
+        found.append((entry.path, info.st_dev, info.st_ino))
+    return found
+
+
+def sweep_stale_scratch(*, now=None, min_age=MIN_STALE_SECONDS):
+    """Remove the stale directories stale_scratch_dirs lists, each with the pinned remover and the device and inode read now.
+    Returns the paths removed. (`box.py clean-scratch`.)"""
+    removed = []
+    for path, dev, ino in stale_scratch_dirs(now=now, min_age=min_age):
+        with _REGISTRY.lock:
+            _REGISTRY.scratch[path] = (dev, ino)
+        remove_scratch_tree(path)
+        removed.append(path)
+    return removed
+
+
+def git_command(repo, args):
+    """/usr/bin/git by absolute path in the one shape the guard accepts (see git_argv); no bare command name."""
+    argv, env = git_argv(repo, args)
+    return HostCommand(tuple(argv), env)
+
+
+def kill_group(proc, number=signal.SIGKILL):
+    """Signal the whole process group of a child started with start_new_session: the wrapper script runs host-spawn as
+    a child, not by exec, so a signal to the shell alone would leave host-spawn and Podman running."""
+    try:
+        os.killpg(proc.pid, number)
+    except (ProcessLookupError, PermissionError, OSError):
+        with contextlib.suppress(OSError, ProcessLookupError):
+            proc.send_signal(number)
+
+
+def run_command(command, *, timeout, stdin=None, cwd=None):
+    """Run a built command to completion. Returns (status, stdout, stderr); a timeout kills the whole group and returns 124."""
+    try:
+        proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
+    except OSError as exc:
+        return 127, b'', str(exc).encode('utf-8', 'replace')
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        out, err = proc.communicate()
+        confirm_plan(proc.guard_plan, 124, out)
+        return 124, out or b'', err or b''
+    confirm_plan(proc.guard_plan, proc.returncode, out)
+    return proc.returncode, out, err
+
+
+PIPE, DEVNULL, STDOUT, TimeoutExpired = subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT, subprocess.TimeoutExpired       # for the callers of start
+CompletedProcess, CalledProcessError, SubprocessError = subprocess.CompletedProcess, subprocess.CalledProcessError, subprocess.SubprocessError
+HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
+BUILD_ARG_NAMES = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
+                   'PACKAGE_SET_SHA256', 'PLAYWRIGHT_VERSION', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE')
+BUILD_PLAIN = ('--pull=never', '--no-cache', '--layers=false', '--no-hosts', '--http-proxy=false', '--network=none',
+               '--network=pasta:--map-guest-addr,none')
+BUILD_TAG = re.compile(r'[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?')
+BUILD_PATH = re.compile(r'/[A-Za-z0-9._/+@=-]+')
+BUILD_ARG_VALUE = re.compile(r'[A-Za-z0-9._-]{1,128}')
+
+
+def check_build_args(args):
+    """`podman build` exactly as images.build_argv writes it and nothing else: an allowlist of flags, each once (the
+    build args once per name), the label, the tag, the Containerfile and the context. Any other flag (`--net`,
+    `--build-context`, `--output`, `-o`, a mount, a namespace, a privilege) is refused."""
+    words = list(args[1:])
+    if not words or not BUILD_PATH.fullmatch(words[-1]):
+        refuse('refused: a build ends with its context directory')
+    words, seen, build_args = words[:-1], set(), set()
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in BUILD_PLAIN:
+            key = '--network' if word.startswith('--network=') else word
+            if key in seen:
+                refuse('refused: a build flag is given twice')
+            seen.add(key)
+            i += 1
+            continue
+        if word in ('--label', '--tag', '--file', '--build-arg', '--iidfile') and i + 1 < len(words):
+            value = words[i + 1]
+            if word == '--label':
+                ok = re.fullmatch(r'oc-dashboard-image=(userspace|browsers)', value) is not None
+            elif word == '--tag':
+                ok = BUILD_TAG.fullmatch(value) is not None
+            elif word in ('--file', '--iidfile'):
+                ok = BUILD_PATH.fullmatch(value) is not None
+            else:
+                name, _, text = value.partition('=')
+                ok = name in BUILD_ARG_NAMES and name not in build_args and BUILD_ARG_VALUE.fullmatch(text) is not None
+                build_args.add(name)
+            if not ok or (word != '--build-arg' and word in seen):
+                refuse(f'refused: build {word} is not of the form images.py writes')
+            seen.add(word)
+            i += 2
+            continue
+        refuse(f'refused: build flag {ascii(word)} is not one images.py writes')
+    if not {'--pull=never', '--network', '--tag', '--file'} <= seen:
+        refuse('refused: a build needs --pull=never, a network mode, a tag and a Containerfile')
+
+
+def check_host_podman(args):
+    """What the image tooling may ask Podman for (images.py): never a container run or create, never a mount into a
+    build, and `unshare` only for `podman image mount|unmount`."""
+    args = list(args)
+    if any('\0' in a for a in args):
+        refuse('refused: NUL in a Podman argument')
+    head = args[:1]
+    if head == ['image'] and args[1:2] in (['inspect'], ['exists'], ['ls'], ['rm']):
+        return
+    if head in (['pull'], ['rmi'], ['tag'], ['images'], ['inspect']):
+        return
+    if head == ['unshare'] and len(args) == 5 and args[1] == '/usr/bin/podman' and args[2] == 'image' \
+            and args[3] in ('mount', 'unmount') and IMAGE_ID.fullmatch(args[4]):
+        return
+    if head == ['build']:
+        check_build_args(args)
+        return
+    refuse(f'refused: Podman command {ascii(" ".join(head))} is not one the image tooling may run')
+
+
+class HostRunner:
+    """images.Host: Podman and the tree hasher on the host, both through host_command (the one builder)."""
+
+    def podman(self, args, *, timeout, stdin=None, cwd=None):
+        check_host_podman(args)
+        conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
+        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd)
+        # (An image ID becomes removable only from a build or commit of this process, recorded by run_command from the
+        # command's own output; never from an `image inspect` of a tag, which anything could have moved.)
+        return HostResult(status, out, err)
+
+    def canary_listener(self, code, words, *, timeout):
+        """images.CanaryListener's host process: `podman unshare /usr/bin/python3 -I -B -c CODE WORDS...` (unshare keeps the
+        host network namespace). Only the pinned listener code runs, with five plain words (directory, port, nonce,
+        address, limit)."""
+        if not isinstance(code, str) or hashlib.sha256(code.encode('utf-8')).hexdigest() != CANARY_LISTENER_SHA256:
+            refuse('refused: the canary listener code is not the pinned one')
+        words = [str(w) for w in words]
+        if len(words) != 5 or not (BUILD_PATH.fullmatch(words[0]) and re.fullmatch(r'[0-9]{1,5}', words[1])
+                                   and re.fullmatch(r'[0-9a-f]{16,64}', words[2])
+                                   and re.fullmatch(r'auto|[0-9]{1,3}(\.[0-9]{1,3}){3}', words[3])
+                                   and re.fullmatch(r'[0-9]{1,5}', words[4])):
+            refuse('refused: the canary listener words are not (directory, port, nonce, address, limit)')
+        argv = [PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', code, *words]
+        status, out, err = run_command(host_command(argv), timeout=timeout)
+        return HostResult(status, out, err)
+
+    def tree_hash(self, mode, mount, *extra, timeout):
+        words = []
+        if mode:
+            words = mode.split(' ', 1)
+            if words[0] == '--under' and len(words) == 1 and extra:
+                words, extra = ['--under', extra[0]], extra[1:]
+            if words[0] not in ('--entries', '--under', '--cat'):
+                refuse('refused: unknown tree hash mode')
+        # the verified bytes of treehash.py are the `-c` argument (their sha256 is a constant the guard compares); nothing is
+        # read from stdin and no path is run
+        argv = [PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', treehash_source().decode('utf-8'), *words, mount, *extra]
+        status, out, err = run_command(host_command(argv), timeout=timeout)
+        return HostResult(status, out, err)
+
+
+def read_regular(path, limit, *, dir_fd=None):
+    """Read a regular file (O_NOFOLLOW, O_NONBLOCK, fstat) of at most `limit` bytes."""
+    try:
+        fd = os.open(path, FILE_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        refuse(f'refused: cannot open {ascii(os.path.basename(str(path)))}: {exc.strerror}')
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            refuse(f'refused: {ascii(os.path.basename(str(path)))} is not a regular file within its size bound')
+        data = b''
+        while len(data) <= limit:
+            block = os.read(fd, 1024 * 1024)
+            if not block:
+                break
+            data += block
+        if len(data) > limit:
+            refuse(f'refused: {ascii(os.path.basename(str(path)))} grew past its size bound')
+        return data
+    finally:
+        os.close(fd)
+
+
+def treehash_source():
+    """The verified bytes of treehash.py, passed as the `-c` code of the interpreter (the guard compares their sha256 with a constant); the path is never re-opened for execution and nothing goes on stdin."""
+    fake = _REGISTRY.fake['treehash'] if _REGISTRY.fake else None
+    source, expected = fake if fake else (TREEHASH_SOURCE, TREEHASH_SHA256)
+    if fake:
+        checked_scratch_path(str(source))
+    data = read_regular(source, 256 * 1024)
+    if hashlib.sha256(data).hexdigest() != expected:
+        refuse('refused: treehash.py does not match the hash recorded in box.py')
+    if fake and _ENGINE_TOKEN.search(data.decode('utf-8', 'replace')):
+        guard_refuse('the fake tree hasher names a container engine or a wrapper')
+    return data
+
+
+def verify_node_root(root):
+    """Called by toolchain.py (and nothing else: the scan refuses any other caller) after `mise install`, before it runs `node --version`:
+    the Node root `<installs>/node/<version>` is walked with toolchain.py's strict manifest builder (no link followed, the exact symlinks, a
+    hash of every file), `bin/node` must be a regular file of it, and for the persistent Node root `toolchain.node_dir('full')` must accept
+    it against the manifest on disk. What the executor may run as node or npm is then this root's `bin/node` and `bin/npm`, with the
+    device and inode of the root and of the file, its size and its mtime as they are now."""
+    from tools.dashboard import toolchain
+    root = str(root)
+    if not _abs_path(root) or os.path.realpath(root) != root or not re.fullmatch(r'/.+/(?:mise-installs|installs)/node/' + re.escape(toolchain.NODE_VERSION), root):
+        refuse('refused: a Node root is `<installs>/node/<version>`, reached with no link')
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        refuse(f'refused: the Node root cannot be opened: {exc.strerror}')
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            refuse('refused: the Node root is not the user\'s')
+        manifest = toolchain.build_manifest(fd)
+    except toolchain.CheckError as exc:
+        refuse(f'refused: the Node root is not the tree toolchain.py expects: {exc}')
+    finally:
+        os.close(fd)
+    entry = {item['path']: item for item in manifest['entries']}.get('bin/node')
+    if entry is None or entry['type'] != 'file':
+        refuse('refused: the Node root has no bin/node file')
+    try:
+        persistent = str(toolchain.node_root(toolchain.persistent_dir()))
+    except (toolchain.CheckError, OSError):
+        persistent = None
+    if root == persistent:
+        try:
+            toolchain.node_dir('full')
+        except toolchain.CheckError as exc:
+            refuse(f'refused: the persistent Node root does not match its manifest: {exc}')
+    node = os.lstat(root + '/bin/node')
+    if (node.st_size, node.st_mtime_ns) != (entry['size'], entry['mtime_ns']):
+        refuse('refused: bin/node changed while the root was verified')
+    with _REGISTRY.lock:
+        _REGISTRY.node_roots[root] = {'root': (info.st_dev, info.st_ino), 'node': (node.st_dev, node.st_ino, node.st_size, node.st_mtime_ns),
+                                      'manifest': hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()}
+
+
+# ------------------------------------------------------------------------------------ container argv builder
+#
+# One table, STEPS, says what each kind of box may be: its image kind, network mode, flags, mount slots (destination,
+# options and the one kind of source each slot takes) and the shape of its command. A RunSpec names a step and nothing
+# else is free. A mount source must be exactly what the step's slot grants: the app directory, the Node root the caller
+# got from toolchain, the current session's run directory or its input directory, or a directory below a scratch root
+# that box.py created itself. Every source is resolved by the same no-follow walk before it is compared.
+
+
+@dataclasses.dataclass(frozen=True)
+class Mount:
+    src: str
+    dst: str
+    opts: str
+
+    def text(self):
+        return f'{self.src}:{self.dst}:{self.opts}'
+
+
+@dataclasses.dataclass(frozen=True)
+class Slot:
+    dst: str
+    opts: tuple          # the option strings this destination may carry
+    source: str          # 'app' | 'node' | 'session' | 'session-input' | 'scratch'
+    required: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
+class Step:
+    name: str
+    image_kind: str      # 'userspace' | 'browsers'
+    network: str         # 'none' | 'pasta'
+    slots: tuple = ()
+    interactive: bool = False
+    timeout: int = 0
+    workdir: str = ''
+    shm: str = ''
+    env: tuple = FIXED_ENV     # the fixed environment of this step (HOME, PATH, LANG and, for npm, its config)
+
+
+WORK_SVELTE_DEV = '/work/svelte.dev'
+REPOS_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/repos'
+OUT_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/content/docs'
+REPO_LINKS = ('svelte', 'kit', 'cli', 'ai')
+# r11 step 3: npm runs with the user and the global config as two different empty files (created by the caller in the
+# scratch, 0600) and no update notifier; the step sets these itself, a caller cannot.
+RESOLVE_ENV = (*FIXED_ENV, ('npm_config_userconfig', '/work/npmrc-user'), ('npm_config_globalconfig', '/work/npmrc-global'),
+               ('npm_config_update_notifier', 'false'), ('npm_config_cache', '/tmp/npm-cache'))
+PACKAGE_TIMEOUT = 3600
+RESOLVE_TIMEOUT = 900
+REFRESH_INSTALL_TIMEOUT = 1500
+REFRESH_SYNC_TIMEOUT = 900
+NODE_SLOT = Slot('/opt/node', ('ro,z', 'ro,Z'), 'node')
+APP_SLOT = Slot('/app', ('O',), 'app')
+
+
+def _step(step):
+    return step.name, step
+
+
+STEPS = dict([
+    # the MCP server of decision 3 (r11 step 2a, item 6) and the skill CLI of decision 3b
+    _step(Step('mcp', 'userspace', 'none', interactive=True,
+               slots=(Slot('/opt/svelte-docs', ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT))),
+    _step(Step('mcp-cli', 'userspace', 'none', timeout=CLI_TIMEOUT, workdir='/app',
+               slots=(Slot('/opt/svelte-docs', ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT,
+                      Slot(CLI_INPUT_DIR, ('ro,Z',), 'session-input', required=False)))),
+    # r11 step 3 table, "package code" row: sync, prettier, lint, check, vitest server, the MCP probe, build evidence
+    _step(Step('package', 'userspace', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT))),
+    _step(Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE)),
+    # "resolve" and "install" rows (and the signature audit): the one networked step; scratch only, the repository is not mounted
+    _step(Step('resolve', 'userspace', 'pasta', timeout=RESOLVE_TIMEOUT, workdir='/work', env=RESOLVE_ENV,
+               slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch')))),
+    # step 2: the generator, no network, an empty work directory and the generator mount
+    _step(Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
+               slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch')))),
+    # Appendix C.2: the docs refresh boxes (install has the network, sync has none)
+    _step(Step('refresh-install', 'userspace', 'pasta', timeout=REFRESH_INSTALL_TIMEOUT,
+               slots=(NODE_SLOT, Slot('/opt/pnpm', ('ro,Z',), 'scratch'),
+                      Slot(WORK_SVELTE_DEV, ('rw,Z',), 'scratch')))),
+    _step(Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
+               slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
+                      *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
+                      Slot(OUT_DIR, ('rw,Z',), 'scratch')))),
+    # the canaries of `box.py canary`: a scratch directory stands in for the app, and the networked box mounts nothing
+    _step(Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),))),
+    _step(Step('canary-pasta', 'userspace', 'pasta')),
+])
+
+
+@dataclasses.dataclass(frozen=True)
+class RunSpec:
+    step: str
+    image: str
+    command: tuple
+    mounts: tuple = ()
+    label: str = ''
+    name: str = ''
+    env: tuple = ()                # must stay empty: the step fixes its whole environment
+
+
+def default_persistent():
+    return os.path.join(account_home(), '.local', 'share', 'oc-sandbox-dashboard')
+
+
+@dataclasses.dataclass(frozen=True)
+class Context:
+    """What a step's slots may take. The anchors are not the caller's: the repository is box.py's own, the persistent
+    directory comes from the password database, and the Node root must be one of the two forms below. A caller may
+    pass them only to name what it believes they are; anything else is refused."""
+    repo: str
+    app: str
+    persistent: str
+    node_root: str
+    session_id: str
+
+    @classmethod
+    def make(cls, repo_root=None, persistent=None, node_root=None, session_id=''):
+        repo = os.path.realpath(str(REPO_ROOT))
+        if repo_root is not None and os.path.realpath(str(repo_root)) != repo:
+            refuse('refused: the repository is box.py\'s own, not the caller\'s')
+        per = os.path.realpath(default_persistent())
+        if persistent is not None and os.path.realpath(str(persistent)) != per:
+            refuse('refused: the persistent directory is the account\'s own, not the caller\'s')
+        node = os.path.realpath(str(node_root)) if node_root is not None else ''
+        return cls(repo, os.path.join(repo, *APP_REL), per, node, session_id)
+
+
+def strict_dir(path):
+    """Walk an absolute path from `/` with O_NOFOLLOW on every component. Returns the final directory's stat; a link
+    anywhere in the path (also one swapped in just before) makes it fail with ELOOP."""
+    if not path.startswith('/') or os.path.normpath(path) != path or '\0' in path:
+        refuse('refused: a mount source must be a normalised absolute path')
+    fd = os.open('/', DIR_FLAGS)
+    try:
+        for part in [p for p in path.split('/') if p]:
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                refuse('refused: a mount source is missing, not a directory, or reached through a link')
+            os.close(fd)
+            fd = child
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def check_source(slot, opts, src, ctx):
+    """The one question of a mount: is this exactly what the slot grants?"""
+    if not src or ',' in src or ':' in src or '\n' in src:
+        refuse('refused: a mount source must be a plain path')
+    for root in sandbox_roots():
+        if is_under(src, root):
+            refuse('refused: nothing under the sandbox directory is ever mounted')
+    info = strict_dir(src)
+    if info.st_uid != os.getuid():
+        refuse('refused: a mount source must be owned by the user')
+    kind = slot.source
+    if kind == 'app':
+        wanted = ctx.app
+    elif kind == 'node':
+        wanted = ctx.node_root
+        if not wanted:
+            refuse('refused: the step needs the Node root and none was given')
+        if re.fullmatch(re.escape(ctx.persistent) + r'/installs/node/[0-9]+\.[0-9]+\.[0-9]+', wanted):
+            if opts != 'ro,z':
+                refuse('refused: the persistent Node root is mounted :ro,z and never :Z')
+        else:
+            # a per-run Node root lives below the current session's scratch root and is mounted :ro,Z
+            below = os.path.join(ctx.persistent, 'scratch', ctx.session_id) if ctx.session_id else ''
+            if opts != 'ro,Z' or not below or not re.fullmatch(re.escape(below) + r'/.+/installs/node/[0-9]+\.[0-9]+\.[0-9]+', wanted):
+                refuse('refused: a per-run Node root is mounted :ro,Z at installs/node/<version> below the session\'s scratch root')
+    elif kind in ('session', 'session-input'):
+        if not ctx.session_id:
+            refuse('refused: the step takes the current session\'s run directory and none was given')
+        wanted = os.path.join(ctx.persistent, 'run', ctx.session_id) + ('/input' if kind == 'session-input' else '')
+    elif kind == 'scratch':
+        if not ctx.session_id:
+            refuse('refused: the step takes the current session\'s scratch root and none was given')
+        root = os.path.join(ctx.persistent, 'scratch', ctx.session_id)
+        if src != root and not src.startswith(root + '/'):
+            refuse('refused: this mount takes a directory of the current session\'s scratch root')
+        top_info = strict_dir(root)
+        if top_info.st_uid != os.getuid() or stat.S_IMODE(top_info.st_mode) & 0o077:
+            refuse('refused: the scratch root is not a private directory owned by the user')
+        wanted = src
+    else:
+        refuse('refused: unknown mount source kind')
+    if src != wanted:
+        refuse(f'refused: mount source for {ascii(slot.dst)} is not the one this step grants')
+
+
+def check_mount(text, step, ctx):
+    """One -v argument of a step: a destination of its slots, an option string of that slot, the granted source."""
+    parts = text.split(':')
+    if len(parts) != 3:
+        refuse('refused: a mount must be SRC:DST:OPTIONS')
+    src, dst, opts = parts
+    slot = next((s for s in step.slots if s.dst == dst), None)
+    if slot is None or opts not in slot.opts:
+        refuse(f'refused: mount {ascii(dst)} with options {ascii(opts)} is not on the {step.name} step\'s list')
+    check_source(slot, opts, src, ctx)
+    return Mount(src, dst, opts)
+
+
+
+
+def session_identity(session):
+    """(id, label, name) of a Session or of a bare 32-hex id."""
+    session_id = session.id if hasattr(session, 'id') else (session or '')
+    if not SESSION_ID.fullmatch(session_id or ''):
+        refuse('refused: every box belongs to a session (box.Session.start): it carries the label and the name the reaper finds')
+    return session_id, f'{LABEL_KEY}={session_id}', f'{NAME_PREFIX}{session_id}'
+
+
+def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, session=None, engine='podman'):
+    """The `podman create` arguments (after `podman`) of one box. Every list is checked by check_run_args first.
+
+    A box is only ever created, read back and then started (create_box, run_box): there is no builder of `podman run`.
+    The session gives the label and the name; a spec that names others is refused."""
+    if engine not in ('podman', 'docker'):
+        refuse('refused: unknown engine')
+    step = STEPS.get(spec.step)
+    if step is None:
+        refuse(f'refused: unknown step {ascii(spec.step)}')
+    session_id, label, name = session_identity(session)
+    if spec.label not in ('', label) or spec.name not in ('', name):
+        refuse('refused: the label and the name come from the session')
+    if spec.env:
+        refuse('refused: the step fixes the whole environment; a caller adds nothing')
+    args = ['create']
+    if step.interactive:
+        args.append('-i')
+    args.extend(FIXED_FLAGS if engine == 'podman' else
+                ('--rm', '--pull=never', '--cap-drop=all', '--security-opt', 'no-new-privileges', '--read-only',
+                 '--tmpfs', '/tmp:rw,size=2g', '--pids-limit', '1024', '--memory', '4g'))
+    if step.network == 'none':
+        args.append(NETWORK_NONE)
+    elif engine == 'podman':
+        args.append(NETWORK_PASTA)
+    else:
+        args.append('--network=bridge')
+    if step.shm:
+        args.append(f'--shm-size={step.shm}')
+    if step.timeout:
+        args.extend(['--timeout', str(step.timeout)])
+    if step.workdir:
+        args.extend(['-w', step.workdir])
+    args.extend(['--name', name, '--label', label])
+    for env_name, value in step.env:
+        args.extend(['--env', f'{env_name}={value}'])
+    for mount in spec.mounts:
+        args.extend(['-v', mount.text()])
+    args.append(spec.image)
+    args.extend(spec.command)
+    check_run_args(args, step=step.name, repo_root=repo_root, persistent=persistent, node_root=node_root,
+                   session=session_id, engine=engine)
+    return args
+
+
+LABEL_OK = re.compile(re.escape(LABEL_KEY) + r'=([0-9a-f]{32})')
+NAME_OK = re.compile(NAME_PREFIX + r'([0-9a-f]{32})')
+CLI_FILE = re.compile(re.escape(CLI_INPUT_DIR) + r'/Component(\.svelte|\.svelte\.js|\.svelte\.ts)')
+
+
+NPM_BIN = '/opt/node/bin/npm'
+# The one entry point of the unpacked pnpm package: its own `bin`, which imports `../dist/pnpm.mjs` and so cannot be moved. A literal, not
+# a shape: the package also ships `bin/pnpx.mjs` and `bin/pnx.mjs` (`pnpm dlx`: fetch and run a registry package outside the lock, the
+# cooldown and the OSV check), `dist/` and `node_modules/`, and every one of them fits a pattern. (Compiled only so `.fullmatch` reads it.)
+PNPM_ENTRY = '/opt/pnpm/bin/pnpm.mjs'
+PNPM_BIN = re.compile(re.escape(PNPM_ENTRY))
+NPM_BEFORE = re.compile(r'--before=[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z)?')
+NPM_EXCLUDE = re.compile(r'--min-release-age-exclude=((@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*)')
+NPM_FORMS = {
+    # r11 step 3: resolve and the R check, install, the lock-only `ls` of the R check, the signature audit
+    'install': ({'--package-lock-only', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'}, True),
+    'ci': ({'--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'}, False),
+    'audit': ({'--workspaces=false'}, False),
+    'ls': ({'--all', '--package-lock-only', '--workspaces=false'}, False),
+}
+
+
+def npm_form_ok(command):
+    """npm only, one of the subcommands r11 names, every flag exactly once: no script runs (--ignore-scripts is required
+    where it applies), no `exec`, `run`, `dlx` or `npx`, no other flag."""
+    if command[0] != NPM_BIN or len(command) < 2:
+        return False
+    sub, rest = command[1], list(command[2:])
+    if sub == 'config':
+        return rest == ['ls']
+    if sub == 'audit':
+        if rest[:1] != ['signatures']:
+            return False
+        rest = rest[1:]
+    if sub not in NPM_FORMS:
+        return False
+    required, resolving = NPM_FORMS[sub]
+    optional_strict = [w for w in rest if w == '--engine-strict=false']
+    rest = [w for w in rest if w != '--engine-strict=false']
+    if len(optional_strict) > 1 or (optional_strict and sub not in ('install', 'ls')):
+        return False
+    before = [w for w in rest if w.startswith('--before=')]
+    excludes = [w for w in rest if w.startswith('--min-release-age-exclude=')]
+    rest = [w for w in rest if not w.startswith('--before=') and not w.startswith('--min-release-age-exclude=')]
+    if resolving:
+        if len(before) != 1 or not NPM_BEFORE.fullmatch(before[0]) or len(set(excludes)) != len(excludes) \
+                or not all(NPM_EXCLUDE.fullmatch(w) for w in excludes):
+            return False
+    elif before or excludes:
+        return False
+    return len(rest) == len(set(rest)) and set(rest) == required
+
+
+def check_command(step, command):
+    """The argv shape each step allows after the image."""
+    command = tuple(command)
+    if not command or not command[0].startswith('/'):
+        refuse('refused: the in-box command must be an absolute path')
+    head = (NODE_BIN, PRELOAD_IMPORT, SERVER_JS)
+    if step == 'mcp':
+        ok = tuple(command) == head
+    elif step == 'mcp-cli':
+        tail = list(command[3:])
+        ok = tuple(command[:3]) == head and bool(tail) and tail[0] in CLI_SUBCOMMANDS
+        if ok and tail[0] == 'list-sections':
+            ok = tail == ['list-sections']
+        elif ok and tail[0] == 'get-documentation':
+            items = tail[2].split(',') if len(tail) == 3 else []
+            ok = tail[1] == '--' and 1 <= len(items) <= 50 and len(tail[2]) <= 4096 \
+                and all(SECTION_ITEM.fullmatch(i) for i in items)
+        elif ok:
+            rest = tail[1:]
+            if rest[:1] == ['--async']:
+                rest = rest[1:]
+            if rest[:1] == ['--svelte-version'] and len(rest) > 1 and SVELTE_VERSION.fullmatch(rest[1]):
+                rest = rest[2:]
+            ok = len(rest) == 2 and rest[0] == '--' and bool(CLI_FILE.fullmatch(rest[1]))
+    elif step in ('package', 'browsers'):
+        ok = command[0] in (NODE_BIN, NPM_BIN)
+    elif step == 'resolve':
+        ok = npm_form_ok(command)
+    elif step == 'generate':
+        ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
+    elif step == 'refresh-install':
+        ok = len(command) == 10 and command[0] == NODE_BIN and PNPM_BIN.fullmatch(command[1]) is not None and \
+            command[2:] == ('--dir', WORK_SVELTE_DEV, 'install', '--frozen-lockfile', '--ignore-scripts',
+                            '--ignore-pnpmfile', '--pm-on-fail=ignore', '--store-dir=' + WORK_SVELTE_DEV + '/.pnpm-store')
+    elif step == 'refresh-sync':
+        ok = tuple(command) == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
+    elif step in ('canary-none', 'canary-pasta'):
+        ok = len(command) == 3 and command[:2] == ('/bin/bash', '-c') \
+            and re.fullmatch(re.escape(CANARY_SCRIPT).replace('__PORT__', '[0-9]{1,5}').replace('__CONTROL__', re.escape(CANARY_CONTROL_ADDRESS)), command[2]) is not None
+    else:
+        ok = False
+    if not ok:
+        refuse(f'refused: the command is not of the shape the {step} step allows')
+
+
+def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman'):
+    """The closed grammar of every container the lane starts. Anything outside it is refused."""
+    spec = STEPS.get(step)
+    if spec is None:
+        refuse('refused: unknown step')
+    args = list(args)
+    if not args or args[0] != 'create':
+        refuse('refused: only `podman create` is built: a box is read back before it starts')
+    session_id, session_label, session_name = session_identity(session)
+    novalue = {'--rm', '--pull=never', '--cap-drop=all', '--read-only'}
+    if spec.interactive:
+        novalue.add('-i')
+    if engine == 'podman':
+        novalue |= {'--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG, NETWORK_NONE if spec.network == 'none' else NETWORK_PASTA}
+    else:
+        novalue.add(NETWORK_NONE if spec.network == 'none' else '--network=bridge')
+    if spec.shm:
+        novalue.add(f'--shm-size={spec.shm}')
+    value_checks = {
+        '--security-opt': lambda v: v == 'no-new-privileges',
+        '--tmpfs': lambda v: v == '/tmp:rw,size=2g',
+        '--pids-limit': lambda v: v == '1024',
+        '--memory': lambda v: v == '4g',
+        '--name': lambda v: bool(NAME_OK.fullmatch(v)),
+        '--label': lambda v: bool(LABEL_OK.fullmatch(v)),
+    }
+    if spec.timeout:
+        value_checks['--timeout'] = lambda v: v == str(spec.timeout)
+    if spec.workdir:
+        value_checks['-w'] = lambda v: v == spec.workdir
+    ctx = Context.make(repo_root, persistent, node_root, session_id)
+    seen = []
+    env = {}
+    mounts = []
+    i = 1
+    while i < len(args) and args[i].startswith('-'):
+        word = args[i]
+        if word in seen and word not in ('--env', '-v'):
+            refuse(f'refused: {word} given twice')
+        if word in novalue:
+            seen.append(word)
+            i += 1
+            continue
+        if word not in value_checks and word not in ('--env', '-v'):
+            refuse(f'refused: flag {ascii(word)} is not on this step\'s list')
+        if i + 1 >= len(args):
+            refuse('refused: flag without a value')
+        value = args[i + 1]
+        if word == '-v':
+            mounts.append(check_mount(value, spec, ctx))
+        elif word == '--env':
+            name, _, text = value.partition('=')
+            if name in env:
+                refuse(f'refused: environment name {ascii(name)} given twice')
+            if (name, text) not in spec.env:
+                refuse(f'refused: environment entry {ascii(name)} is not on this step\'s list')
+            env[name] = text
+        elif not value_checks[word](value):
+            refuse(f'refused: value {ascii(value)} of {word} is not on the closed list')
+        seen.append(word)
+        i += 2
+    required = ['--rm', '--pull=never', '--cap-drop=all', '--security-opt', '--read-only', '--tmpfs',
+                '--pids-limit', '--memory']
+    if engine == 'podman':
+        required += ['--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG]
+    required += [NETWORK_NONE if spec.network == 'none' else (NETWORK_PASTA if engine == 'podman' else '--network=bridge')]
+    if spec.interactive:
+        required.append('-i')
+    if spec.shm:
+        required.append(f'--shm-size={spec.shm}')
+    if spec.timeout:
+        required.append('--timeout')
+    if spec.workdir:
+        required.append('-w')
+    for flag in required:
+        if flag not in seen:
+            refuse(f'refused: required flag {flag} is missing')
+    for name, value in spec.env:
+        if env.get(name) != value:
+            refuse(f'refused: {name} must be given exactly once as {value}')
+    label = next((args[k + 1] for k in range(1, i) if args[k] == '--label'), None)
+    name = next((args[k + 1] for k in range(1, i) if args[k] == '--name'), None)
+    if label != session_label or name != session_name:
+        refuse('refused: every box carries the current session\'s label and name')
+    if engine == 'docker' and any(m.opts == 'O' for m in mounts):
+        refuse('refused: the overlay mount is Podman only')
+    dsts = [m.dst for m in mounts]
+    for slot in spec.slots:
+        if slot.required and slot.dst not in dsts:
+            refuse(f'refused: the {spec.name} step needs a mount at {slot.dst}')
+    if len(dsts) != len(set(dsts)):
+        refuse('refused: a destination is mounted twice')
+    if i >= len(args) or not IMAGE_ID.fullmatch(args[i]):
+        refuse('refused: the image must be given by its 64-hex local ID, never a tag')
+    check_command(step, tuple(args[i + 1:]))
+    return True
+
+
+# ------------------------------------------------------------------------- directory walks and tree checks
+
+
+def open_dir(name, dir_fd=None):
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        refuse(f'refused: cannot open directory {ascii(name)}: {exc.strerror}')
+
+
+def make_private_dir(parent_fd, name):
+    """Create or reuse `name` below `parent_fd` as a 0700 directory owned by the user; never through a link."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        refuse(f'refused: cannot create {ascii(name)}: {exc.strerror}')
+    fd = open_dir(name, parent_fd)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        os.close(fd)
+        refuse(f'refused: {ascii(name)} is not a private directory owned by the user')
+    return fd
+
+
+def sha256_fd(fd):
+    digest = hashlib.sha256()
+    total = 0
+    while block := os.read(fd, 1024 * 1024):
+        digest.update(block)
+        total += len(block)
+    return digest.hexdigest(), total
+
+
+def link_stays_inside(rel, entries, limit=40):
+    """Resolve the symlink at `rel` the way the kernel does, component by component, following every link on the way
+    (each one is a verified entry of the manifest), and report whether the walk ever leaves the tree. A target that
+    does not exist yet stays a lexical walk of the remaining components."""
+    target = str(entries[rel].get('target', ''))
+    if target.startswith('/'):
+        return False
+    current = os.path.dirname(rel).split('/') if os.path.dirname(rel) else []
+    queue = target.split('/')
+    steps = 0
+    while queue:
+        steps += 1
+        if steps > 4096:
+            return False
+        part = queue.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if not current:
+                return False
+            current.pop()
+            continue
+        current.append(part)
+        path = '/'.join(current)
+        entry = entries.get(path)
+        if entry is not None and entry.get('type') == 'symlink':
+            limit -= 1
+            if limit < 0:
+                return False
+            current.pop()
+            queue = str(entry.get('target', '')).split('/') + queue
+            if str(entry.get('target', '')).startswith('/'):
+                return False
+    return True
+
+
+def verify_tree(root, entries):
+    """Set equality in both directions by lstat, with size and sha256 of every file.
+
+    `entries` is the manifest list {path, type, size, sha256 | target}. No file, device, FIFO, socket or hard-link
+    anomaly passes, and no link is followed. Returns the number of entries checked. Used for the install tree;
+    toolchain.node_dir does the same for the Node root.
+    """
+    wanted = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('path'), str) or entry['path'] in wanted:
+            refuse('refused: the tree manifest is malformed')
+        wanted[entry['path']] = entry
+    seen = set()
+    bad = []
+
+    def visit(dir_fd, prefix, depth):
+        if depth > 64:
+            refuse('refused: the tree is too deep')
+        with os.scandir(dir_fd) as scan:
+            names = sorted(e.name for e in scan)
+        for name in names:
+            rel = prefix + name
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            entry = wanted.get(rel)
+            seen.add(rel)
+            if entry is None:
+                bad.append(('extra', rel))
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                continue
+            kind = entry.get('type')
+            if stat.S_ISDIR(info.st_mode):
+                if kind != 'dir':
+                    bad.append(('type', rel))
+                    continue
+                child = open_dir(name, dir_fd)
+                try:
+                    inner = os.fstat(child)
+                    if (inner.st_dev, inner.st_ino) != (info.st_dev, info.st_ino):
+                        bad.append(('changed', rel))
+                    else:
+                        visit(child, rel + '/', depth + 1)
+                finally:
+                    os.close(child)
+            elif stat.S_ISLNK(info.st_mode):
+                target = os.readlink(name, dir_fd=dir_fd)
+                if kind != 'symlink' or entry.get('target') != target or target.startswith('/'):
+                    bad.append(('link', rel))
+                elif not link_stays_inside(rel, wanted):
+                    bad.append(('link-escape', rel))
+            elif stat.S_ISREG(info.st_mode):
+                if kind != 'file' or info.st_nlink != 1:
+                    bad.append(('type', rel))
+                    continue
+                try:
+                    fd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+                except OSError:
+                    bad.append(('open', rel))
+                    continue
+                try:
+                    inner = os.fstat(fd)
+                    if not stat.S_ISREG(inner.st_mode) or (inner.st_dev, inner.st_ino) != (info.st_dev, info.st_ino):
+                        bad.append(('changed', rel))
+                        continue
+                    digest, total = sha256_fd(fd)
+                finally:
+                    os.close(fd)
+                if total != entry.get('size') or digest != entry.get('sha256'):
+                    bad.append(('content', rel))
+            else:
+                bad.append(('special', rel))
+
+    fd = open_dir(str(root))
+    try:
+        visit(fd, '', 0)
+    finally:
+        os.close(fd)
+    for rel in sorted(set(wanted) - seen):
+        bad.append(('missing', rel))
+    if bad:
+        kind, rel = bad[0]
+        refuse(f'refused: the install tree does not match its manifest ({len(bad)} differences, first: {kind} {ascii(rel)})')
+    return len(seen)
+
+
+# -------------------------------------------------------------------------------------- session lock, reaper
+
+
+class Session:
+    """One launch: a held flock on sessions/<id>.lock, a container label and run/<id>/ with the same id."""
+
+    def __init__(self, base, session_id, lock_fd, run_dir):
+        self.base = pathlib.Path(os.path.realpath(str(base)))
+        self.id = session_id
+        self.lock_fd = lock_fd
+        self.run_dir = pathlib.Path(run_dir)
+        self.closed = False
+
+    @property
+    def label(self):
+        return f'{LABEL_KEY}={self.id}'
+
+    @property
+    def name(self):
+        return f'{NAME_PREFIX}{self.id}'
+
+    @classmethod
+    def start(cls, base, session_id=None, before_rename=None):
+        """Create sessions/<id>.lock.tmp, take the exclusive lock, and only then rename it to <id>.lock."""
+        session_id = session_id or secrets.token_hex(16)
+        base_fd = open_dir(str(base))
+        try:
+            sessions_fd = make_private_dir(base_fd, 'sessions')
+            run_fd = make_private_dir(base_fd, 'run')
+        finally:
+            os.close(base_fd)
+        tmp = f'{session_id}.lock.tmp'
+        final = f'{session_id}.lock'
+        try:
+            try:
+                lock_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                                  dir_fd=sessions_fd)
+            except OSError as exc:
+                refuse(f'refused: cannot create the session lock: {exc.strerror}')
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if before_rename is not None:
+                    before_rename()
+                os.rename(tmp, final, src_dir_fd=sessions_fd, dst_dir_fd=sessions_fd)
+                os.mkdir(session_id, 0o700, dir_fd=run_fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=sessions_fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(final, dir_fd=sessions_fd)
+                os.close(lock_fd)
+                raise
+        finally:
+            os.close(sessions_fd)
+            os.close(run_fd)
+        real = pathlib.Path(os.path.realpath(str(base)))
+        return cls(real, session_id, lock_fd, real / 'run' / session_id)
+
+    def finish(self, *, seconds=CLEANUP_SECONDS):
+        """Bounded cleanup: remove the container by name and by label, then run/<id> and the lock this session holds.
+
+        When Podman did not confirm the removal (a hung or failing call) the lock file and the run directory stay, and
+        the lock is released, so the next start's reaper finds this session stale and retries the removal.
+        Returns True when everything was removed."""
+        if self.closed:
+            return True
+        self.closed = True
+        removed = remove_session_containers(self.id, deadline=time.monotonic() + seconds)
+        if removed:
+            remove_run_dir(self.base, self.id)
+            unlink_held_lock(self.base, self.id, self.lock_fd)
+        with contextlib.suppress(OSError):
+            os.close(self.lock_fd)
+        return removed
+
+
+def remove_named(name, *, deadline):
+    """`podman rm -f` of one container by its name; a missing container is fine. True when Podman answered success."""
+    left = max(1.0, deadline - time.monotonic())
+    try:
+        command = host_command([PODMAN, 'rm', '-f', '-t', '0', '--ignore', name])
+    except PodmanRefused:
+        return True                    # a container this process did not create: there is nothing of ours to remove
+    status, _, _ = run_command(command,
+                               timeout=min(PODMAN_STEP_SECONDS, left))
+    return status == 0
+
+
+def remove_session_containers(session_id, *, deadline):
+    """The container of a session by name (a direct call that needs no listing) and every container carrying its label."""
+    _record_container(NAME_PREFIX + session_id)          # the reaper (or the session's own finish) names this session's box
+    named = remove_named(NAME_PREFIX + session_id, deadline=deadline)
+    return remove_labelled(session_id, deadline=deadline) and named
+
+
+def remove_labelled(session_id, *, deadline):
+    """Remove every container carrying this session's label. Returns True when Podman answered successfully."""
+    left = max(1.0, deadline - time.monotonic())
+    status, out, _ = run_command(
+        host_command([PODMAN, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL_KEY}={session_id}']),
+        timeout=min(PODMAN_STEP_SECONDS, left))
+    if status != 0:
+        return False
+    ids = [w for w in out.decode('ascii', 'replace').split() if re.fullmatch(r'[0-9a-f]{64}', w)]
+    if not ids:
+        return True
+    # These IDs came from a query on this lane's own label key with this session's 32-hex id: the one place a container
+    # is removed that this process did not create itself (a stale session of a process that died). They are recorded
+    # here, by ID, so the guard accepts exactly them and nothing a filter might match later.
+    _record_container(*ids)
+    left = max(1.0, deadline - time.monotonic())
+    status, _, _ = run_command(host_command([PODMAN, 'rm', '-f', '-t', '0', *ids]), timeout=min(PODMAN_STEP_SECONDS, left))
+    return status == 0
+
+
+def remove_run_dir(base, session_id):
+    try:
+        run_fd = open_dir(os.path.join(str(base), 'run'))
+    except BoxError:
+        return
+    try:
+        try:
+            info = os.stat(session_id, dir_fd=run_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(os.path.join(str(base), 'run', session_id), ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(session_id, dir_fd=run_fd)
+    finally:
+        os.close(run_fd)
+        remove_scratch_root(base, session_id)
+
+
+def unlink_held_lock(base, session_id, lock_fd):
+    """A lock file is unlinked only by a process holding it (and only if the name still is that file)."""
+    try:
+        sessions_fd = open_dir(os.path.join(str(base), 'sessions'))
+    except BoxError:
+        return
+    try:
+        for name in (f'{session_id}.lock', f'{session_id}.lock.tmp'):
+            try:
+                info = os.stat(name, dir_fd=sessions_fd, follow_symlinks=False)
+                mine = os.fstat(lock_fd)
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) == (mine.st_dev, mine.st_ino):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=sessions_fd)
+    finally:
+        os.close(sessions_fd)
+
+
+def reap(base, *, now=None, seconds=CLEANUP_SECONDS):
+    """Remove the containers and run directories of dead sessions (those whose lock can be taken).
+
+    A session is stale only when its lock can be taken; the reaper keeps holding that lock while it removes the labelled
+    container and the run directory, and unlinks only lock files it holds. A `.lock.tmp` older than a minute that can
+    be locked belongs to a session that died before the rename and is removed. Returns the ids it reaped.
+    """
+    now = time.time() if now is None else now
+    try:
+        sessions_fd = open_dir(os.path.join(str(base), 'sessions'))
+    except BoxError:
+        return []
+    reaped = []
+    deadline = time.monotonic() + seconds
+    try:
+        with os.scandir(sessions_fd) as scan:
+            names = sorted(e.name for e in scan)
+        for name in names:
+            tmp = TMP_LOCK_NAME.fullmatch(name)
+            full = LOCK_NAME.fullmatch(name)
+            if not (tmp or full):
+                continue
+            try:
+                fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=sessions_fd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if tmp and now - info.st_mtime < TMP_LOCK_MIN_AGE:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                session_id = (tmp or full).group(1)
+                if remove_session_containers(session_id, deadline=deadline):
+                    remove_run_dir(base, session_id)
+                    unlink_held_lock(base, session_id, fd)
+                    reaped.append(session_id)
+            finally:
+                os.close(fd)
+        reaped.extend(sweep_orphan_run_dirs(base, sessions_fd))
+    finally:
+        os.close(sessions_fd)
+    sweep_orphan_scratch(base)
+    return reaped
+
+
+def new_scratch(session):
+    """The private scratch root of a session, made by box.py: <persistent>/scratch/<session id>, 0700, owned by the user.
+    Mount sources for the `/work`-style slots of the steps may only lie at or below the current session's root. It is
+    removed with the session (finish, or the reaper once the session's lock can be taken), never by age. Returns its
+    real path; asking twice returns the same one."""
+    base = str(session.base)
+    base_fd = open_dir(base)
+    try:
+        scratch_fd = make_private_dir(base_fd, 'scratch')
+    finally:
+        os.close(base_fd)
+    try:
+        try:
+            os.mkdir(session.id, 0o700, dir_fd=scratch_fd)
+        except FileExistsError:
+            pass
+        fd = make_private_dir(scratch_fd, session.id)
+        os.close(fd)
+    finally:
+        os.close(scratch_fd)
+    return os.path.join(base, 'scratch', session.id)
+
+
+def remove_scratch(session):
+    """Remove the session's scratch root now (the work is done); finish removes it too."""
+    remove_scratch_root(session.base, session.id)
+
+
+def remove_scratch_root(base, session_id):
+    if SESSION_ID.fullmatch(session_id or ''):
+        shutil.rmtree(os.path.join(str(base), 'scratch', session_id), ignore_errors=True)
+
+
+def sweep_orphan_scratch(base):
+    """A scratch root whose session has no lock file any more (finished, reaped or never made) belongs to nobody."""
+    swept = []
+    try:
+        scratch_fd = open_dir(os.path.join(str(base), 'scratch'))
+    except BoxError:
+        return swept
+    try:
+        with os.scandir(scratch_fd) as scan:
+            names = sorted(e.name for e in scan)
+        for name in names:
+            if not SCRATCH_NAME.fullmatch(name):
+                continue
+            if any(os.path.lexists(os.path.join(str(base), 'sessions', f'{name}{suffix}')) for suffix in ('.lock', '.lock.tmp')):
+                continue
+            remove_scratch_root(base, name)
+            swept.append(name)
+    finally:
+        os.close(scratch_fd)
+    return swept
+
+
+def sweep_orphan_run_dirs(base, sessions_fd):
+    """A run directory whose lock file is gone (a failed removal) belongs to no session: remove it.
+
+    The lock is created and renamed before the run directory is made, and a finished or reaped session removes its
+    run directory before its lock, so a run directory without a lock file, looked up after the directory was seen, is
+    never a live session's.
+    """
+    try:
+        run_fd = open_dir(os.path.join(str(base), 'run'))
+    except BoxError:
+        return []
+    swept = []
+    try:
+        with os.scandir(run_fd) as scan:
+            names = sorted(e.name for e in scan)
+        for name in names:
+            if not SESSION_ID.fullmatch(name):
+                continue
+            if any(os.path.lexists(os.path.join(str(base), 'sessions', f'{name}{suffix}')) for suffix in ('.lock', '.lock.tmp')):
+                continue
+            remove_run_dir(base, name)
+            swept.append(name)
+    finally:
+        os.close(run_fd)
+    return swept
+
+
+# ------------------------------------------------------------------------- the served copy from git objects
+
+
+def git_run(repo, args, *, timeout=30):
+    status, out, _ = run_command(git_command(repo, args), timeout=timeout)
+    if status != 0:
+        refuse('refused: git could not read the committed files')
+    return out
+
+
+def git_head(repo):
+    commit = git_run(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).decode('ascii', 'replace').strip()
+    if not re.fullmatch(r'[0-9a-f]{40}([0-9a-f]{24})?', commit):
+        refuse('refused: cannot resolve HEAD')
+    return commit
+
+
+def git_tree(repo, commit, path):
+    """[(mode, oid, size, relative path)] of every entry below `path` at `commit` (empty when it does not exist)."""
+    out = git_run(repo, ['ls-tree', '-r', '-z', '--long', '--full-tree', commit, '--', path])
+    rows = []
+    for record in out.split(b'\0'):
+        if not record:
+            continue
+        head, _, name = record.partition(b'\t')
+        fields = head.split()
+        if len(fields) != 4:
+            refuse('refused: unreadable git tree entry')
+        mode, kind, oid, size = (f.decode('ascii', 'replace') for f in fields)
+        try:
+            rel = name.decode('utf-8')
+        except UnicodeDecodeError:
+            refuse('refused: a committed path is not UTF-8')
+        if kind != 'blob' or mode not in ('100644', '100755') or not re.fullmatch(r'[0-9a-f]{40,64}', oid):
+            refuse('refused: only regular committed files are served')
+        if not size.isdigit() or int(size) > MAX_BLOB_BYTES:
+            refuse('refused: a committed file is too large to serve')
+        rows.append((mode, oid, int(size), rel))
+        if len(rows) > MAX_COPY_FILES:
+            refuse('refused: too many committed files to serve')
+    return rows
+
+
+def git_blob(repo, oid, size):
+    data = git_run(repo, ['cat-file', 'blob', oid])
+    if len(data) != size:
+        refuse('refused: a committed file changed while it was read')
+    return data
+
+
+def write_file(dir_fd, name, data, mode=0o644):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def make_path(root_fd, parts):
+    """Create nested 0700 directories below `root_fd`; returns an open descriptor for the last one."""
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = open_dir(part, fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def snapshot_target(rel):
+    """Where a file of apps/dashboard/svelte-docs/ goes in the served copy, or None to skip it, or refuse."""
+    parts = rel.split('/')
+    if parts[0] == 'LICENSES':
+        return None                       # licence texts are never served
+    if any(not PAGE_COMPONENT.fullmatch(p) for p in parts):
+        refuse('refused: unexpected name in the committed snapshot')
+    if rel == 'svelte-docs.lock':
+        return ('svelte-docs.lock',)
+    if rel in ('manifest.json', 'sections.json'):
+        return ('snapshot', rel)
+    if parts[0] == 'pages' and len(parts) >= 3:
+        return ('snapshot', *parts)
+    refuse('refused: unexpected file in the committed snapshot')
+
+
+ServedCopy = collections.namedtuple('ServedCopy', 'commit has_snapshot placed')
+
+
+def build_served_copy(repo, run_dir):
+    """Copy the preload, the docs lock and the snapshot from the git objects of HEAD into run_dir (0700 files 0644).
+
+    Only committed files are served and no link can appear: every entry must be a regular blob. Before the docs PR
+    there is no `svelte-docs/` and the copy holds the preload alone (the preload's no-snapshot mode). Returns a
+    ServedCopy: the commit, whether a snapshot exists, and {repository path: path in the copy} for what was placed.
+    """
+    commit = git_head(repo)
+    preload = [row for row in git_tree(repo, commit, PRELOAD_SOURCE) if row[3] == PRELOAD_SOURCE]
+    if len(preload) != 1:
+        refuse('refused: the preload is not committed')
+    docs = git_tree(repo, commit, DOCS_DIR)
+    total = preload[0][2] + sum(row[2] for row in docs)
+    if total > MAX_COPY_BYTES:
+        refuse('refused: the served copy is too large')
+    placed = {}
+    root_fd = open_dir(str(run_dir))
+    try:
+        write_file(root_fd, 'preload.mjs', git_blob(repo, preload[0][1], preload[0][2]))
+        for _mode, oid, size, rel in docs:
+            target = snapshot_target(rel[len(DOCS_DIR) + 1:])
+            if target is None:
+                continue
+            sub_fd = make_path(root_fd, target[:-1])
+            try:
+                write_file(sub_fd, target[-1], git_blob(repo, oid, size))
+            finally:
+                os.close(sub_fd)
+            placed[rel] = os.path.join(str(run_dir), *target)
+    finally:
+        os.close(root_fd)
+    return ServedCopy(commit, bool(docs), placed)
+
+
+def check_served_copy(run_dir, copy):
+    """On the copy only: sha256(preload) == PRELOAD_SHA256, then the one svelte-docs check on the copied snapshot."""
+    data = read_regular(os.path.join(str(run_dir), 'preload.mjs'), 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != PRELOAD_SHA256:
+        refuse('refused: the preload does not match the hash recorded in box.py')
+    if not copy.has_snapshot:
+        return
+    gate = import_lane('gate')
+    module = import_lane('svelte_docs')
+    check = getattr(module, 'gate_check', None)
+    if check is None:
+        refuse('refused: the svelte-docs check is not available')
+    tree = copy_tree(gate, REPO_ROOT, copy)
+    try:
+        problems = check(str(REPO_ROOT), tree=tree, rev=copy.commit, today=None)
+    except gate.CannotCheck:
+        refuse('refused: the svelte-docs check could not run')
+    finally:
+        with contextlib.suppress(Exception):
+            tree.close()
+    if problems:
+        refuse('refused: the committed docs snapshot fails the svelte-docs check')
+
+
+def copy_tree(gate, repo, copy):
+    """The committed tree at the served commit, with the files of the served copy (read back from disk) in place of
+    the committed snapshot files: the one gate check then judges the bytes that are about to be mounted."""
+
+    class CopyTree(gate.GitTree):
+        def __init__(self):
+            super().__init__(repo, rev=copy.commit)
+            self.disk = {}
+            self.merged = None
+
+        def entries(self):
+            if self.merged is None:
+                merged = []
+                for entry in super().entries():
+                    where = copy.placed.get(entry.path)
+                    if where is None:
+                        merged.append(entry)
+                        continue
+                    data = read_regular(where, MAX_BLOB_BYTES)
+                    self.disk[entry.path] = data
+                    merged.append(gate.Entry(entry.path, '100644', gate.git_blob_id(data), len(data)))
+                self.merged = merged
+            return self.merged
+
+        def read(self, entry, limit=None):
+            self.entries()
+            if entry.path in self.disk:
+                return self.disk[entry.path]
+            return super().read(entry) if limit is None else super().read(entry, limit)
+    return CopyTree()
+
+
+# --------------------------------------------------------------------------- launch checks (steps 1, 2, 5)
+
+
+def import_lane(name):
+    try:
+        return importlib.import_module(f'tools.dashboard.{name}')
+    except ImportError:
+        refuse(f'refused: the lane module {name} is not available')
+
+
+def check_app_install(app):
+    """Step 5: the server binary is the installed @sveltejs/mcp, at the version of the app lock; the install tree matches."""
+    app = str(app)
+    node_modules = os.path.join(app, 'node_modules')
+    expected = os.path.join(os.path.realpath(app), 'node_modules', '@sveltejs', 'mcp', 'dist', 'index.mjs')
+    link = os.path.join(node_modules, '.bin', 'svelte-mcp')
+    if not os.path.exists(expected) or os.path.realpath(expected) != expected or os.path.realpath(link) != expected:
+        refuse('refused: the installed svelte-mcp is not the expected @sveltejs/mcp')
+    package = json_object(read_regular(os.path.join(node_modules, '@sveltejs', 'mcp', 'package.json'), 1024 * 1024))
+    lock = json_object(read_regular(os.path.join(app, 'package-lock.json'), 64 * 1024 * 1024))
+    packages = lock.get('packages')
+    wanted = packages.get('node_modules/@sveltejs/mcp') if isinstance(packages, dict) else None
+    if not isinstance(wanted, dict) or not isinstance(wanted.get('version'), str) \
+            or package.get('version') != wanted['version']:
+        refuse('refused: the installed @sveltejs/mcp version differs from the app lock')
+    return wanted['version']
+
+
+def check_docs_version(run_dir, installed):
+    """Step 5, second half: with a snapshot, the docs lock's @sveltejs/mcp must equal the installed one (a bump branch
+    before its refresh loses the MCP tools: fail closed). Without a snapshot (before the docs PR) there is no docs lock."""
+    path = os.path.join(str(run_dir), 'svelte-docs.lock')
+    if not os.path.lexists(path):
+        return
+    lock = json_object(read_regular(path, 1024 * 1024), 'the docs lock')
+    resolved = lock.get('resolved')
+    recorded = resolved.get('@sveltejs/mcp') if isinstance(resolved, dict) else None
+    if recorded != installed:
+        refuse('refused: the installed @sveltejs/mcp version differs from the docs lock')
+
+
+def json_object(data, what='file'):
+    def no_duplicates(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError('duplicate key')
+        return dict(pairs)
+    try:
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=no_duplicates)
+    except (ValueError, RecursionError):
+        refuse(f'refused: {what} is not valid JSON')
+    if not isinstance(value, dict):
+        refuse(f'refused: {what} is not a JSON object')
+    return value
+
+
+def check_install_tree(app, base):
+    """The install's tree-hash manifest (gate.py tree-inventory's output, kept beside the Node manifest) matches node_modules.
+
+    Format: {"version": 1, "root": "node_modules", "entries": [{path, type, size, sha256 | target}, ...]} with every
+    path below `node_modules/` relative to the app directory.
+    """
+    path = os.path.join(str(base), TREE_MANIFEST)
+    if not os.path.lexists(path):
+        refuse('refused: no install tree manifest; run the install wrapper first')
+    document = json_object(read_regular(path, MAX_MANIFEST_BYTES), 'the install tree manifest')
+    entries = document.get('entries')
+    if document.get('version') != 1 or document.get('root') != 'node_modules' or not isinstance(entries, list):
+        refuse('refused: the install tree manifest is malformed')
+    prefix = 'node_modules/'
+    inner = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('path'), str) or not entry['path'].startswith(prefix) \
+                or entry.get('type') not in ('file', 'dir', 'symlink'):
+            refuse('refused: the install tree manifest is malformed')
+        inner.append({**entry, 'path': entry['path'][len(prefix):]})
+    verify_tree(os.path.join(str(app), 'node_modules'), inner)
+
+
+Launch = collections.namedtuple('Launch', 'repo app base node_root image_id mcp_version node_identity')
+
+
+def preflight():
+    """Steps 1, 2 and 5: refuse early, before any lock, copy or Podman call."""
+    repo, app = find_app()
+    toolchain = import_lane('toolchain')
+    check_error = toolchain.CheckError
+    try:
+        base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+        node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
+        identity = toolchain.node_identity(str(node_root))
+    except check_error as exc:
+        refuse(f'refused: {exc}')
+    for inner in (repo, app):
+        if is_under(str(base), str(inner)):
+            refuse('refused: the persistent directory lies inside the repository')
+    refuse_in_sandbox(base)
+    image_id = verified_image('userspace')
+    version = check_app_install(app)
+    check_install_tree(app, base)
+    return Launch(repo, app, base, node_root, image_id, version, identity)
+
+
+def check_node_identity(node_root, identity):
+    """Right before a box starts: the Node root is still the directory that was verified (walk-then-mount window)."""
+    toolchain = import_lane('toolchain')
+    try:
+        same = toolchain.node_identity(str(node_root)) == identity
+    except toolchain.CheckError:
+        same = False
+    if not same:
+        refuse('refused: the Node root changed between its verification and the start of the box')
+
+
+def verified_image(kind):
+    """The recorded local image ID after `images.json` equals the lock and the mounted tree equals the recorded hash."""
+    images = import_lane('images')
+    try:
+        record = images.local_record(kind)
+        images.verify(kind, host=HostRunner())
+    except images.CheckError as exc:
+        refuse(f'refused: {exc}')
+    image_id = record.get('id')
+    if not isinstance(image_id, str) or not IMAGE_ID.fullmatch(image_id):
+        refuse('refused: images.json holds no usable image ID')
+    return image_id
+
+
+# ------------------------------------------------------------------------------------------------ mcp-cli
+
+
+@dataclasses.dataclass(frozen=True)
+class CliCall:
+    subcommand: str
+    sections: str = ''
+    file: str = ''
+    code_stdin: bool = False
+    async_flag: bool = False
+    svelte_version: str = ''
+
+
+def parse_cli(argv):
+    """The closed grammar of the 0.1.31 CLI (r11 C.6). Anything else is refused before Podman (exit 2)."""
+    argv = list(argv)
+    if not argv or argv[0] not in CLI_SUBCOMMANDS:
+        usage('usage: mcp-cli list-sections | get-documentation LIST | svelte-autofixer (--file PATH | --code-stdin) '
+              '[--async] [--svelte-version V]')
+    sub, rest = argv[0], argv[1:]
+    if sub == 'list-sections':
+        if rest:
+            usage('list-sections takes no argument')
+        return CliCall(sub)
+    if sub == 'get-documentation':
+        if len(rest) != 1:
+            usage('get-documentation takes exactly one comma-separated list')
+        text = rest[0]
+        items = text.split(',')
+        if len(text.encode('utf-8', 'surrogatepass')) > 4096 or not 1 <= len(items) <= 50 \
+                or any(not SECTION_ITEM.fullmatch(item) for item in items):
+            usage('get-documentation: the section list is not in the allowed form')
+        return CliCall(sub, sections=text)
+    file = ''
+    code_stdin = async_flag = False
+    version = ''
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        if word == '--file' and not file and i + 1 < len(rest):
+            file = rest[i + 1]
+            if not file:
+                usage('--file needs a path')
+            i += 2
+        elif word == '--code-stdin' and not code_stdin:
+            code_stdin = True
+            i += 1
+        elif word == '--async' and not async_flag:
+            async_flag = True
+            i += 1
+        elif word == '--svelte-version' and not version and i + 1 < len(rest):
+            version = rest[i + 1]
+            if not SVELTE_VERSION.fullmatch(version):
+                usage('--svelte-version is not in the allowed form')
+            i += 2
+        else:
+            usage('svelte-autofixer: unknown, repeated or incomplete option')
+    if bool(file) == code_stdin:
+        usage('svelte-autofixer needs exactly one of --file and --code-stdin')
+    return CliCall(sub, file=file, code_stdin=code_stdin, async_flag=async_flag, svelte_version=version)
+
+
+def read_app_file(app, rel):
+    """An openat walk from apps/dashboard: O_NOFOLLOW on every component, no `..`, no empty or absolute component."""
+    if rel.startswith('/') or '\0' in rel:
+        usage('--file must be a relative path')
+    parts = rel.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        usage('--file has an empty, . or .. component')
+    ext = next((e for e in sorted(CLI_EXTENSIONS, key=len, reverse=True) if parts[-1].endswith(e)), None)
+    if ext is None or parts[-1] == ext:
+        usage('--file must end in .svelte, .svelte.js or .svelte.ts')
+    try:
+        fd = os.open(str(app), DIR_FLAGS)
+    except OSError:
+        refuse('refused: cannot open the app directory')
+    try:
+        for part in parts[:-1]:
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                refuse('refused: --file passes through something that is not a plain directory')
+            os.close(fd)
+            fd = child
+        try:
+            file_fd = os.open(parts[-1], FILE_FLAGS, dir_fd=fd)
+        except OSError:
+            refuse('refused: --file is not a readable regular file')
+        try:
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > CLI_INPUT_CAP:
+                refuse('refused: --file is not a regular file within 256 KiB')
+            data = b''
+            while len(data) <= CLI_INPUT_CAP and (block := os.read(file_fd, 65536)):
+                data += block
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(fd)
+    if len(data) > CLI_INPUT_CAP:
+        refuse('refused: --file exceeds 256 KiB')
+    return data, ext
+
+
+def decode_input(data):
+    try:
+        data.decode('utf-8')
+    except UnicodeDecodeError:
+        refuse('refused: the input is not valid UTF-8')
+    if b'\0' in data:
+        refuse('refused: the input holds a NUL byte')
+
+
+def cli_node_args(call):
+    """Node's argv after index.mjs: <subcommand> [options] -- <positional>, built from the parsed grammar."""
+    args = [call.subcommand]
+    if call.subcommand == 'svelte-autofixer':
+        if call.async_flag:
+            args.append('--async')
+        if call.svelte_version:
+            args.extend(['--svelte-version', call.svelte_version])
+    if call.subcommand == 'get-documentation':
+        args.extend(['--', call.sections])
+    return args
+
+
+def strip_controls(text):
+    """Remove every control character except LF and TAB (the real docs output holds none)."""
+    return ''.join(c for c in text if c in '\n\t' or unicodedata.category(c) != 'Cc')
+
+
+class CappedStream(threading.Thread):
+    """Reads one pipe, strips control characters, and writes at most `cap` bytes of what it emits (the output after
+    decoding and replacement, not the raw bytes: an invalid byte becomes three bytes of U+FFFD)."""
+
+    def __init__(self, source, sink, cap, on_cap):
+        super().__init__(daemon=True)
+        self.source, self.sink, self.cap, self.on_cap = source, sink, cap, on_cap
+        self.raw = 0
+        self.written = 0
+        self.truncated = False
+        self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+
+    def emit(self, text):
+        data = strip_controls(text).encode('utf-8')
+        room = self.cap - self.written
+        if len(data) > room:
+            data = data[:max(room, 0)].decode('utf-8', 'ignore').encode('utf-8')
+            self.truncated = True
+        if data:
+            self.sink.write(data)
+            self.sink.flush()
+            self.written += len(data)
+
+    def run(self):
+        try:
+            while not self.truncated:
+                block = self.source.read1(65536) if hasattr(self.source, 'read1') else self.source.read(65536)
+                if not block:
+                    break
+                self.raw += len(block)
+                self.emit(self.decoder.decode(block))
+                if self.raw > 4 * self.cap:
+                    self.truncated = True
+            if not self.truncated:
+                self.emit(self.decoder.decode(b'', final=True))
+        except (OSError, ValueError):
+            pass
+        if self.truncated:
+            self.on_cap()
+
+
+class SignalScope:
+    """SIGTERM, SIGINT and SIGHUP while a box runs: record the first, signal the child's whole process group (the
+    wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label."""
+
+    NUMBERS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __init__(self):
+        self.received = []
+        self.stop = threading.Event()
+        self.child = None
+        self.previous = {}
+
+    def handler(self, number, _frame):
+        again = bool(self.received)
+        self.received.append(number)
+        self.stop.set()
+        if again:
+            # a second signal means the cleanup is stuck: the supervisor's escalation must always end this process
+            if self.child is not None:
+                kill_group(self.child)
+            os._exit(128 + number)
+        if self.child is not None:
+            kill_group(self.child, number)
+
+    def __enter__(self):
+        for number in self.NUMBERS:
+            self.previous[number] = signal.signal(number, self.handler)
+        return self
+
+    def __exit__(self, *exc):
+        for number, old in self.previous.items():
+            signal.signal(number, old)
+        return False
+
+    def status(self, default=None):
+        return 128 + self.received[0] if self.received else default
+
+
+# --------------------------------------------------------------------------- creating, checking and starting a box
+
+PROCESS_LABEL = re.compile(r'[^:]+:[^:]+:container_t:s0:c[0-9]+,c[0-9]+')
+MOUNT_LABEL = re.compile(r'[^:]+:[^:]+:container_file_t:s0:c[0-9]+,c[0-9]+')
+OCI_RUNTIME_PATH = '/usr/bin/crun'
+CONMON_PATH = '/usr/bin/conmon'
+# Names a box's environment may have besides the step's own (r11: "env only ..."): the canary key of the override,
+# what Podman itself sets and what the images' ENV lines set. Everything else is refused, whatever put it there.
+ENV_EXTRA_NAMES = ('OC_DASHBOARD_CANARY', 'container', 'HOSTNAME', 'TERM', 'LC_ALL', 'DEBIAN_FRONTEND',
+                   'PLAYWRIGHT_BROWSERS_PATH')
+# The annotations of a box, exactly: key -> the pattern of its value. box.py sets none itself (the committed containers.conf pins `annotations = []`
+# and no `--annotation` is ever passed), so these are Podman's own for the flags the step table writes (`--rm`, no `--init`, never `--privileged`, no published
+# ports): the manager, the four `io.podman.annotations.*` booleans in Podman's spelling, and the image-spec stop signal. Podman 6.2 also writes three that FOLLOW FROM THE ARGV
+# (supervised run 2, 2026-12-01: they were refused): `io.podman.annotations.pids-limit` (the value of `--pids-limit`), `org.systemd.property.KillSignal` (the stop
+# signal) and `org.systemd.property.TimeoutStopUSec` (the stop timeout in microseconds). Every box states both itself (`--stop-signal=SIGTERM --stop-timeout=10`, in FIXED_FLAGS: R2F-P3-1),
+# so neither follows the operator's containers.conf `stop_timeout` or the image; the guard takes exactly those two flags with those two values. Each is accepted only with the value the argv implies (`derived_annotations`, computed from FIXED_FLAGS
+# when box.py is imported, not typed in) in exactly the form Podman 6.2.0 was seen to write after `init` (supervised run 3, `podman-6.2-netns-probe.txt`): pids-limit `1024`, KillSignal `15` (no type word),
+# TimeoutStopUSec `uint64 10000000` (the type word, the microseconds). A form nobody saw (`int32 15`, a bare `10000000`) is refused with its key and value printed. Any other key (every other
+# `org.systemd.property.*` among them), any other value is a problem, in the read-back of `podman inspect` and in the final OCI spec alike.
+PODMAN_STOP_SIGNAL = 15           # SIGTERM: what `podman run` stops a container with when `--stop-signal` is not given (never the case for a box since R2F-P3-1: FIXED_FLAGS carries it)
+PODMAN_STOP_TIMEOUT = 10          # seconds: what Podman waits before it kills a container when `--stop-timeout` is not given (containers.conf `stop_timeout`; never the case for a box since R2F-P3-1)
+
+
+def _flag_value(flags, name, default):
+    """The value that follows `name` in a list of Podman flags (`--name value` or `--name=value`), else `default`."""
+    for index, word in enumerate(flags):
+        if word == name and index + 1 < len(flags):
+            return flags[index + 1]
+        if word.startswith(name + '='):
+            return word[len(name) + 1:]
+    return default
+
+
+def derived_annotations(flags):
+    """{key: pattern} of the annotations that follow from the flags of every box (FIXED_FLAGS): `--pids-limit`, `--stop-signal`, `--stop-timeout`, or Podman's defaults."""
+    signal_text = str(_flag_value(flags, '--stop-signal', PODMAN_STOP_SIGNAL))
+    number = int(signal_text) if signal_text.isdigit() else int(signal.Signals[signal_text if signal_text.startswith('SIG') else 'SIG' + signal_text])
+    microseconds = int(_flag_value(flags, '--stop-timeout', PODMAN_STOP_TIMEOUT)) * 1_000_000
+    return {'io.podman.annotations.pids-limit': re.compile(re.escape(str(int(_flag_value(flags, '--pids-limit', 0))))),
+            'org.systemd.property.KillSignal': re.compile(str(number)),
+            'org.systemd.property.TimeoutStopUSec': re.compile(r"uint64 " + str(microseconds))}
+
+
+ANNOTATION_VALUES = types.MappingProxyType({
+    'io.container.manager': re.compile(r'libpod'),
+    'io.podman.annotations.autoremove': re.compile(r'TRUE'),
+    'io.podman.annotations.init': re.compile(r'FALSE'),
+    'io.podman.annotations.privileged': re.compile(r'FALSE'),
+    'io.podman.annotations.publish-all': re.compile(r'FALSE'),
+    'org.opencontainers.image.stopSignal': re.compile(r'[0-9]{1,2}'),
+    **derived_annotations(FIXED_FLAGS)})
+
+
+def annotation_problems(notes):
+    """The annotations of a container (a mapping) that are not exactly Podman's own: `key=value` for a key not in ANNOTATION_VALUES (every other `org.systemd.property.*`
+    among them) and for a known key with another value, so that a refusal shows what Podman wrote. Sorted; empty when all is as expected."""
+    bad = []
+    for key, value in (notes if isinstance(notes, dict) else {}).items():
+        pattern = ANNOTATION_VALUES.get(key) if isinstance(key, str) else None
+        shown = (ascii(value)[1:-1] if isinstance(value, str) else ascii(value))[:60]
+        if pattern is None:
+            bad.append(f'{ascii(key)[1:-1] if isinstance(key, str) else ascii(key)}={shown}')
+        elif not isinstance(value, str) or not pattern.fullmatch(value):
+            bad.append(f'{key}={shown}')
+    if notes is not None and not isinstance(notes, dict):
+        bad.append('(not a mapping)')
+    return sorted(bad)
+
+
+OCI_BASELINE_TYPES = {'/tmp': 'tmpfs', '/run': 'tmpfs', '/var/tmp': 'tmpfs', '/proc': 'proc', '/dev': 'tmpfs',
+                      '/sys': 'sysfs', '/dev/pts': 'devpts', '/dev/mqueue': 'mqueue', '/sys/fs/cgroup': 'cgroup'}
+SECRETS_DST = '/run/secrets'
+# The standard file mounts of a container (Podman binds them from its own directories) and the ONE name each has there: a destination
+# accepts exactly `<the container's own directory>/<this name>`. A mounts.conf (a subscription) copies a host file to `<RunDir>/<DEST>`
+# (`<RunDir>/etc/hosts`, `<RunDir>/run/secrets`) and binds that copy at DEST, so a name that is not Podman's own for the destination is the
+# copy. The names are Podman's (hostname, hosts, resolv.conf, .containerenv under the run directory, shm under the static one); the
+# supervised real-Podman run confirms them (test_box_podman.py `OciBaseline`). A fixture may patch this table (tests/box_support.py).
+OCI_BIND_SOURCES = {'/run/.containerenv': '.containerenv', '/etc/hostname': 'hostname', '/etc/hosts': 'hosts',
+                    '/etc/resolv.conf': 'resolv.conf', '/dev/shm': 'shm', SECRETS_DST: 'run/secrets'}
+# Files Podman reads as mounts.conf, in its order: the system default, the system override, the rootless user's. Any of them existing
+# stops a start (check_mounts_conf): the argv is the whole mount set of a box, and a mounts.conf adds mounts the argv does not name.
+MOUNTS_CONF_SYSTEM = ('/usr/share/containers/mounts.conf', '/etc/containers/mounts.conf')
+MOUNTS_CONF_USER = '.config/containers/mounts.conf'
+HOST_ROOT = '/run/host'          # where a distrobox shows the host's root
+MOUNTS_CONF_VENDOR_LINE = '/usr/share/rhel/secrets:/run/secrets'     # the only line a mounts.conf may hold (the image's vendor file)
+MOUNTS_CONF_LIMIT = 4096
+# What the vendor's source directory may hold: the image vendor's own three links, relative to the directory, to subscription files this
+# host does not have. Podman's copy skips an entry whose target does not exist, so `/run/secrets` stays empty; the key is the entry's name,
+# the value its exact link text, and the absolute path that text resolves to from `/usr/share/rhel/secrets` is `VENDOR_SECRETS_TARGETS`.
+VENDOR_SECRETS_LINKS = {'etc-pki-entitlement': '../../../../etc/pki/entitlement', 'redhat.repo': '../../../../etc/yum.repos.d/redhat.repo',
+                        'rhsm': '../../../../etc/rhsm'}
+VENDOR_SECRETS_TARGETS = {'etc-pki-entitlement': '/etc/pki/entitlement', 'redhat.repo': '/etc/yum.repos.d/redhat.repo', 'rhsm': '/etc/rhsm'}
+OCI_CONFIG_LIMIT = 2 * 1024 * 1024
+
+
+def fresh_name():
+    return NAME_PREFIX + secrets.token_hex(16)
+
+
+def env_problems(words, step):
+    """The environment of a box is exactly the step's entries plus the allowlisted names: nothing else, nothing twice."""
+    problems = []
+    seen = {}
+    allowed = {n for n, _ in step.env} | set(ENV_EXTRA_NAMES)
+    for word in words or []:
+        name, _, value = str(word).partition('=')
+        if name in seen:
+            problems.append(f'environment {name} twice')
+        seen[name] = value
+        if name not in allowed:
+            problems.append(f'environment {name} is not on the list')
+    for name, value in step.env:
+        if seen.get(name) != value:
+            problems.append(f'environment {name}')
+    if seen.get('OC_DASHBOARD_CANARY') != '1':
+        problems.append('the committed containers.conf override is not in effect')
+    return problems
+
+
+def mount_mode_ok(mode, letters):
+    """The `Mode` that `podman inspect` lists for a bind mount whose argv options carry the SELinux label letters `letters` (`z` shared, `Z` private; none, or one). Podman 6.2.0 was seen to
+    list exactly the argv's own letter right after `create` (`Z` for `:ro,Z`) and an EMPTY string after `init`, which is when `create_box` inspects (`z` likewise; supervised run 3,
+    `podman-6.2-netns-probe.txt`), and an empty string for a mount without a letter. Accepted: that and nothing else: the empty string, or exactly the argv's one letter. Not `ro,Z` or any other
+    list, not the other letter (`Z` for `z`), not a letter where the argv has none, not None, not a non-string. The label itself is not read back here; the final OCI spec carries the
+    process and mount labels."""
+    return isinstance(mode, str) and (mode == '' or (len(letters) == 1 and mode == letters[0]))
+
+
+def inspect_problems(doc, step, spec, mounts):
+    """What a created container really holds, against what this step allows: the effective Podman configuration, not
+    only the argv. Returns a list of short problem texts (empty = as allowed). The final OCI spec is judged separately
+    (oci_problems), because `podman inspect` cannot see everything Podman adds at init."""
+    problems = []
+    host = doc.get('HostConfig') or {}
+    config = doc.get('Config') or {}
+
+    def need(condition, text):
+        if not condition:
+            problems.append(text)
+    need(doc.get('Name') == spec.name, 'name')
+    need(doc.get('OCIRuntime') == 'crun', 'the OCI runtime is not crun')
+    problems += env_problems(config.get('Env'), step)
+    # `Mounts` and `Binds` list the argv's bind mounts as it wrote them. Podman 6 lists an overlay (`:O`) there too (supervised run 1, Podman
+    # 6.2.0, which refused it). As far as is known without seeing it, the form is one entry in each, the same destination, at the merged
+    # directory of the container's own overlay, `<StaticDir>/overlay/<random>/merge` (the source of its OCI mount): `Mounts` an entry of Type
+    # `bind`, writable, with no label mode; `Binds` the string `<merge>:<dst>:<options>` whose options are exactly the argv's lowerdir and the
+    # container's own `upperdir` and `workdir` below the same `overlay/<random>/` (and plain flags). The two must agree. Older Podman lists no
+    # overlay at all (neither one). Anything else is a difference, and the refusal prints what Podman listed, so that supervised run 2 reads
+    # the real form off the first failure. What the overlay really is (type, lowerdir, upperdir, workdir) is judged by oci_problems on the
+    # final spec, which is unchanged.
+    expected = {(m.src, m.dst): m for m in mounts if m.opts != 'O'}
+    overlays = {m.dst: m.src for m in mounts if m.opts == 'O'}
+    static = str(doc.get('StaticDir') or '')
+    merge_form = (re.compile(re.escape(static) + r'/overlay/([0-9A-Za-z]+)/merge')
+                  if static.startswith('/') and static != '/' and os.path.normpath(static) == static else None)
+    OVERLAY_FLAGS = ('private', 'userxattr', 'rprivate', 'rbind', 'nosuid', 'nodev', 'rw')
+
+    def overlay_listing_problem(dst, entries, binds_of):
+        """None when the overlay at `dst` is listed in the one form (or in neither list); else what Podman listed, for the refusal."""
+        if not entries and not binds_of:
+            return None
+        seen = ' [%s: Mounts %s; Binds %s]' % (dst, ascii([(str(e.get('Source'))[:100], e.get('Type'), e.get('RW'), e.get('Mode')) for e in entries])[:260],
+                                               ascii(binds_of)[:320])
+        if len(entries) != 1 or len(binds_of) != 1:
+            return seen
+        entry, source = entries[0], str(entries[0].get('Source'))
+        match = merge_form.fullmatch(source) if merge_form is not None else None
+        parts = binds_of[0].split(':')
+        if match is None or entry.get('Type') != 'bind' or entry.get('RW') is not True or entry.get('Mode') != '' \
+                or len(parts) != 3 or parts[0] != source or parts[1] != dst:
+            return seen
+        home = f'{static}/overlay/{match.group(1)}'
+        keyed, flags_ok = {}, True
+        for token in parts[2].split(','):
+            key, eq, value = token.partition('=')
+            if eq and key in ('lowerdir', 'upperdir', 'workdir') and key not in keyed:
+                keyed[key] = value
+            elif eq or token not in OVERLAY_FLAGS:
+                flags_ok = False
+        if not flags_ok or keyed != {'lowerdir': overlays[dst], 'upperdir': home + '/upper', 'workdir': home + '/work'}:
+            return seen
+        return None
+    pairs, listed, mounted = [], {}, {}
+    for item in doc.get('Mounts') or []:
+        pair = (str(item.get('Source')), str(item.get('Destination')))
+        if pair[1] in overlays:
+            mounted.setdefault(pair[1], []).append(item)
+        else:
+            pairs.append(pair)
+            listed[pair] = item
+    plain_binds, bound = [], {}
+    for bind in host.get('Binds') or []:
+        parts = str(bind).split(':')
+        if len(parts) > 1 and parts[1] in overlays:
+            bound.setdefault(parts[1], []).append(str(bind))
+        else:
+            plain_binds.append(tuple(parts[:2]))
+    wrong = {dst: overlay_listing_problem(dst, mounted.get(dst, []), bound.get(dst, [])) for dst in overlays}
+    wrong = {dst: text for dst, text in wrong.items() if text is not None}
+    plain = set(pairs)
+    need(plain == set(expected) and not wrong, 'mounts differ from the argv: ' + ','.join(sorted(
+        {d for _, d in plain ^ set(expected)} | set(wrong))) + ''.join(wrong.values()))
+    for key, item in listed.items():
+        wanted = expected.get(key)
+        if wanted is not None:
+            letters = [o for o in wanted.opts.split(',') if o in ('z', 'Z')]
+            need(mount_mode_ok(item.get('Mode'), letters), f'mount label mode of {key[1]} (Podman lists {ascii(item.get("Mode"))}, the argv says {ascii(",".join(letters))})')
+            need(item.get('RW') is ('rw' in wanted.opts.split(',')), 'mount writability of ' + key[1])
+    need(set(plain_binds) == set(expected) and not wrong, 'binds differ from the argv' + ''.join(wrong.values()))
+    need(set(host.get('Tmpfs') or {}) == {'/tmp'}, 'tmpfs mounts other than /tmp')
+    need(not host.get('Devices'), 'devices')
+    need(not host.get('CapAdd'), 'added capabilities')
+    need(host.get('Privileged') is False, 'privileged')
+    need(host.get('ReadonlyRootfs') is True, 'a writable root file system')
+    need(host.get('SecurityOpt') == ['no-new-privileges'], 'security options other than no-new-privileges')
+    need(host.get('IpcMode') == 'private', 'the IPC namespace is not private')
+    need(host.get('PidMode') == 'private', 'the PID namespace is not private')
+    need(host.get('UTSMode') == 'private', 'the UTS namespace is not private')
+    need(host.get('CgroupMode') == 'private', 'the cgroup namespace is not private')
+    need(host.get('UsernsMode') in ('', 'private'), 'the user namespace is shared')
+    need(not host.get('Dns') and not host.get('ExtraHosts') and not host.get('DnsOptions') and not host.get('DnsSearch'),
+         'DNS or host entries')
+    need(not host.get('VolumesFrom'), 'volumes from another container')
+    mode = str(host.get('NetworkMode'))
+    need(mode == ('none' if step.network == 'none' else PASTA_NETWORK_MODE), f'network mode (Podman lists {ascii(mode)})')
+    need(host.get('Memory') == 4 * 1024 ** 3 and host.get('PidsLimit') == 1024, 'memory or pids limit')
+    need(host.get('AutoRemove') is True, 'the container is not removed after it ends')
+    need(isinstance(host.get('ShmSize'), int) and host['ShmSize'] <= 2 * 1024 ** 3, 'shm size')
+    # Exactly Podman's own annotations, keys and values (ANNOTATION_VALUES), the same rule as the final OCI spec; a key or value of a user's
+    # configuration (`annotations = ["x=y"]`) or any `org.systemd.property.*` is named. (Podman 6.2.0's spec passed the old prefix list in run 1.)
+    bad_notes = annotation_problems(config.get('Annotations') or {})
+    need(not bad_notes, 'annotations: ' + ','.join(bad_notes)[:200])
+    need(bool(PROCESS_LABEL.fullmatch(str(doc.get('ProcessLabel') or ''))), 'SELinux separation is off')
+    need(doc.get('Path') == spec.command[0] and (doc.get('Args') or []) == list(spec.command[1:]), 'command')
+    need(bool(config.get('OpenStdin')) == step.interactive, 'stdin')
+    need((config.get('Labels') or {}).get(LABEL_KEY) == spec.label.split('=', 1)[1], 'label')
+    return problems
+
+
+# The one namespace the final OCI spec may name by path (supervised run 3, 2026-12-01: 'OCI namespace joined by path' refused the canary box). A box whose network is pasta has Podman
+# create its network namespace itself (`createNetNS`: `netns.NewNS()` in containers/common `pkg/netns`, called without a directory) and put that path in the spec (`addNetworkNamespace`:
+# `c.state.NetNS`); `podman inspect` shows the same string as `NetworkSettings.SandboxKey` (`getContainerNetworkInfo`: `settings.SandboxKey = c.state.NetNS`). For a rootless user the
+# directory is `$XDG_RUNTIME_DIR/netns` (`GetNSRunDir`; the guard pins XDG_RUNTIME_DIR to `/run/user/<uid>`) and the name is `netns-` plus 16 random bytes as hex groups 8-4-4-4-12.
+# Taken from Podman's source (main, read 2026-12-01), not from the log of run 3, which does not print the path: supervised run 4 confirms it, and the refusal prints the path and the reason.
+# Nothing else joins a namespace by path: no other type, no `none` network (Podman writes no path there), no `/proc/<pid>/ns/..`, no path outside that directory, no other name.
+# What is checked on the host is that the path is a plain file (not a link) in a real directory the user owns: the bind mount of the namespace lives in Podman's own mount namespace, so the
+# host sees only the placeholder file, and a check for an nsfs inode from here would be neither possible nor sound.
+NETNS_NAME = re.compile(r'netns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+
+def netns_directory():
+    return f'/run/user/{_TRUSTED["uid"]}/netns'
+
+
+def netns_path_problem(namespace, step, doc):
+    """Why this namespace entry of the final OCI spec, which names a path, is not Podman's own network namespace of a pasta box; None when it is."""
+    path = namespace.get('path')
+    if namespace.get('type') != 'network':
+        return 'only the network namespace may be joined by path'
+    if step.network != 'pasta':
+        return 'this step has no pasta network'
+    if not isinstance(path, str) or os.path.dirname(path) != netns_directory() or not NETNS_NAME.fullmatch(os.path.basename(path)):
+        return f'{ascii(path)} is not a file of the form {netns_directory()}/netns-<uuid>'
+    sandbox = ((doc.get('NetworkSettings') or {}) if isinstance(doc, dict) else {}).get('SandboxKey')
+    if sandbox != path:
+        return f'inspect names {ascii(sandbox)} as the sandbox, not {ascii(path)}'
+    try:
+        directory, plain = os.lstat(netns_directory()), os.lstat(path)
+    except OSError as error:
+        return f'{ascii(path)} could not be looked at ({error.__class__.__name__})'
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != _TRUSTED['uid']:
+        return f'{netns_directory()} is not a directory of this user'
+    if not stat.S_ISREG(plain.st_mode):
+        return f'{ascii(path)} is not a plain file'
+    return None
+
+
+def oci_problems(config, doc, step, spec, mounts):
+    """The final OCI runtime spec (config.json after `podman init`) against the exact set the step allows: its mounts
+    (the argv's and a fixed baseline, nothing a mounts.conf or an image volume adds), process environment, user,
+    capabilities, namespaces, seccomp, SELinux labels and root file system. Returns problem texts and the sources
+    of any `/run/secrets` bind, whose emptiness the caller must verify."""
+    problems = []
+    secrets_sources = []
+
+    def need(condition, text):
+        if not condition:
+            problems.append(text)
+    if not isinstance(config, dict):
+        return ['the OCI config is not an object'], []
+    process = config.get('process') or {}
+    linux = config.get('linux') or {}
+    need(process.get('args') == list(spec.command), 'OCI process args')
+    user = process.get('user') or {}
+    need(user.get('uid') == 0 and user.get('gid') == 0 and not user.get('additionalGids'), 'OCI process user')
+    problems += ['OCI ' + p for p in env_problems(process.get('env'), step)]
+    need(process.get('noNewPrivileges') is True, 'OCI no-new-privileges')
+    need(all(not v for v in (process.get('capabilities') or {}).values()), 'OCI capabilities are not all dropped')
+    need(bool(PROCESS_LABEL.fullmatch(str(process.get('selinuxLabel') or ''))), 'OCI SELinux process label')
+    need(not process.get('apparmorProfile') and not process.get('terminal'), 'OCI apparmor or terminal')
+    need(process.get('cwd') in ('/', step.workdir), 'OCI working directory')
+    root = config.get('root') or {}
+    need(root.get('readonly') is True and str(root.get('path', '')).startswith('/'), 'OCI root file system')
+    merged = ((doc.get('GraphDriver') or {}).get('Data') or {}).get('MergedDir')
+    if merged is not None:
+        need(root.get('path') == merged, 'OCI root is not the image\'s merged directory')
+    types = sorted(str(n.get('type')) for n in linux.get('namespaces') or [])
+    need(types == ['cgroup', 'ipc', 'mount', 'network', 'pid', 'uts'], 'OCI namespaces')
+    for namespace in [n for n in linux.get('namespaces') or [] if n.get('path')]:
+        why = netns_path_problem(namespace, step, doc)
+        need(why is None, 'OCI namespace joined by path' + (f' ({why})' if why else ''))
+    need(not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
+         and not linux.get('gidMappings'), 'OCI devices, sysctls or id mappings')
+    need((linux.get('seccomp') or {}).get('defaultAction') == 'SCMP_ACT_ERRNO', 'OCI seccomp profile')
+    need(bool(MOUNT_LABEL.fullmatch(str(linux.get('mountLabel') or ''))), 'OCI SELinux mount label')
+    resources = linux.get('resources') or {}
+    need((resources.get('memory') or {}).get('limit') == 4 * 1024 ** 3 and (resources.get('pids') or {}).get('limit') == 1024,
+         'OCI memory or pids limit')
+    need(not resources.get('devices'), 'OCI device rules')
+    need(not config.get('hooks'), 'OCI hooks')
+    bad_notes = annotation_problems(config.get('annotations') or {})
+    need(not bad_notes, 'OCI annotations: ' + ','.join(bad_notes))
+    userdata = [d for d in (str(doc.get('StaticDir') or ''),
+                            os.path.dirname(str(doc.get('ConmonPidFile') or ''))) if d]
+
+    def in_userdata(path):
+        # normalised: a `..` after the prefix would leave the container's own directory
+        return os.path.normpath(path) == path and any(path.startswith(d.rstrip('/') + '/') for d in userdata)
+    wanted = {m.dst: m for m in mounts}
+    seen = set()
+    for item in config.get('mounts') or []:
+        dst, kind = str(item.get('destination')), str(item.get('type'))
+        source, options = str(item.get('source', '')), [str(o) for o in item.get('options') or []]
+        if dst in seen:
+            problems.append(f'OCI mount {dst} twice')
+        seen.add(dst)
+        if dst in wanted:
+            m = wanted[dst]
+            if m.opts == 'O':
+                ok = kind == 'overlay' and options.count(f'lowerdir={m.src}') == 1 \
+                    and not [o for o in options if o.startswith('lowerdir=') and o != f'lowerdir={m.src}']
+                ok = ok and all(in_userdata(o.split('=', 1)[1]) for o in options if o.startswith(('upperdir=', 'workdir=')))
+            else:
+                writable = 'rw' in m.opts.split(',')
+                ok = kind == 'bind' and source == m.src and ('ro' in options) is (not writable)
+            need(ok, f'OCI mount {dst} is not the argv\'s')
+        elif dst in OCI_BASELINE_TYPES:
+            need(kind == OCI_BASELINE_TYPES[dst], f'OCI mount {dst} type')
+        elif dst in OCI_BIND_SOURCES:
+            exact = kind == 'bind' and source in {d.rstrip('/') + '/' + OCI_BIND_SOURCES[dst] for d in userdata}
+            need(exact, f'OCI mount {dst} source')
+            if exact and dst == SECRETS_DST:
+                secrets_sources.append(source)               # only a source of exactly that name is ever listed on the host
+        else:
+            problems.append(f'OCI mount {dst} is not on the list')
+    for dst in wanted:
+        need(dst in seen, f'OCI mount {dst} is missing')
+    return problems, secrets_sources
+
+
+def check_engine(storage=None):
+    """A local, rootless engine with the pinned runtime and monitor, whatever the operator's configuration says.
+    `storage` is a ScratchStorage when the question is asked of a throwaway store (the real-Podman tests)."""
+    flags = storage.flags() if storage is not None else []
+    status, out, _ = run_command(host_command([PODMAN, *flags, 'info', '--format',
+                                               '{{.Host.Security.Rootless}} {{.Host.ServiceIsRemote}} '
+                                               '{{.Host.OCIRuntime.Path}} {{.Host.Conmon.Path}}'],
+                                              scratch=storage is not None), timeout=60)
+    if status != 0 or out.decode('utf-8', 'replace').split() != ['true', 'false', OCI_RUNTIME_PATH, CONMON_PATH]:
+        refuse('refused: Podman is not the local rootless engine with crun and conmon at their pinned paths')
+
+
+def host_root():
+    """What a path of the host is prefixed with for this process to look at it: nothing, or `/run/host` in a distrobox (the box's own /etc
+    and /usr are not what Podman reads). A distrobox that does not show it refuses."""
+    root = HOST_ROOT if use_wrapper() else ''
+    if root and not os.path.isdir(root):
+        refuse('refused: this is a distrobox that does not show the host\'s root, so no mounts.conf can be looked for')
+    return root
+
+
+def mounts_conf_files():
+    """The files Podman would read as mounts.conf, as paths this process can look at: the system default and override (below the host's root
+    in a distrobox), and the rootless user's (the home is shared, and Podman runs with HOME set by host_inner_env and no XDG_CONFIG_HOME, so
+    `$HOME/.config`; an XDG_CONFIG_HOME this process has is listed too)."""
+    root = host_root()
+    files = [root + path for path in MOUNTS_CONF_SYSTEM]
+    files.append(os.path.join(account_home(), MOUNTS_CONF_USER))
+    xdg = os.environ.get('XDG_CONFIG_HOME', '')
+    if xdg.startswith('/'):
+        files.append(os.path.join(xdg, 'containers', 'mounts.conf'))
+    return files
+
+
+def check_mounts_conf():
+    """Refuse to start unless every mounts.conf Podman would read adds nothing the argv does not name. A mounts.conf adds `SRC:DST` mounts to
+    every container (a copy of SRC bound at DST). The one line accepted is the vendor's own (`MOUNTS_CONF_VENDOR_LINE`, the RHEL-family
+    subscription directory at `/run/secrets`), and only while its source directory copies nothing (`check_vendor_secrets_source`: absent, empty, or the vendor's three links to files the host
+    does not have), so the copy is empty (and the read-back of the final spec refuses a `/run/secrets` that is not). Each file is read as a regular file (a link, a directory or a file over
+    MOUNTS_CONF_LIMIT bytes refuses); every line must be blank, a `#` comment or exactly the vendor line. Plain lstat, open and listdir in this
+    process, before any Podman call and with no process: a host read through the guard's `ls` and `cat` is limited to what a container this
+    process created named, and these paths are not that. Called by `create_box`; image builds (`podman build` applies mounts.conf to RUN steps) call it too."""
+    vendor = False
+    for path in mounts_conf_files():
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            refuse(f'refused: {path} could not be looked at ({error.__class__.__name__}), so a mounts.conf cannot be ruled out')
+        data = read_regular(path, MOUNTS_CONF_LIMIT)
+        try:
+            lines = data.decode('utf-8').split('\n')
+        except UnicodeDecodeError:
+            refuse(f'refused: {path} is not UTF-8 text')
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith('#'):
+                continue
+            if line != MOUNTS_CONF_VENDOR_LINE:
+                refuse(f'refused: {path} adds a mount the argv does not name (only the vendor line {MOUNTS_CONF_VENDOR_LINE} is accepted). '
+                       'Remove the line (or move the file away) and start again')
+            vendor = True
+    if vendor:
+        check_vendor_secrets_source()
+
+
+def check_vendor_secrets_source():
+    """The source of the vendor mounts.conf line, `/usr/share/rhel/secrets` (below the host's root in a distrobox), must copy nothing into
+    `/run/secrets`. Accepted: absent; an empty plain directory; or a plain directory holding only the vendor's own links
+    (`VENDOR_SECRETS_LINKS`: each name a symlink with exactly that link text) whose targets (`VENDOR_SECRETS_TARGETS`, from the host's root) do
+    not exist, so Podman's copy skips every one (the operator's host, where the subscription files are not installed). Refused: the
+    directory as a link or file; any other or hidden name; a non-link or other link text; a target that exists (the entitlement files would
+    be copied into every box), cannot be looked at, or sits behind a link. The check is plain lstat/readlink/listdir in this process;
+    `create_box` then lists the final spec's `/run/secrets` and requires its host directory to be empty after `init`, which is the
+    authoritative answer there. A `podman build` has no such read-back, so for it this check is the whole guarantee."""
+    source = host_root() + MOUNTS_CONF_VENDOR_LINE.split(':')[0]
+    try:
+        info = os.lstat(source)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as error:
+        refuse(f'refused: {source} could not be looked at ({error.__class__.__name__})')
+    if not stat.S_ISDIR(info.st_mode):
+        refuse(f'refused: {source}, the source of the vendor mounts.conf line, is not a plain directory')
+    try:
+        entries = sorted(os.listdir(source))
+    except OSError as error:
+        refuse(f'refused: {source} could not be listed ({error.__class__.__name__})')
+    for name in entries:
+        where = f'{source}/{name}'
+        if name not in VENDOR_SECRETS_LINKS:
+            refuse(f'refused: {where} is not one of the vendor\'s own entries: {source}, the source of the vendor mounts.conf line, would '
+                   'be copied into every box at /run/secrets')
+        try:
+            kind = os.lstat(where).st_mode
+            text = os.readlink(where) if stat.S_ISLNK(kind) else None
+        except OSError as error:
+            refuse(f'refused: {where} could not be looked at ({error.__class__.__name__})')
+        if text != VENDOR_SECRETS_LINKS[name]:
+            refuse(f'refused: {where} is not the vendor\'s link to {VENDOR_SECRETS_LINKS[name]}: its content would be copied into every box '
+                   'at /run/secrets')
+        parts = VENDOR_SECRETS_TARGETS[name].strip('/').split('/')
+        walked = host_root()
+        for index, part in enumerate(parts):
+            walked += '/' + part
+            try:
+                step = os.lstat(walked)
+            except (FileNotFoundError, NotADirectoryError):
+                break                                                   # absent: Podman's copy skips the entry
+            except OSError as error:
+                refuse(f'refused: {walked} could not be looked at ({error.__class__.__name__}), so the target of {where} cannot be ruled out')
+            if index == len(parts) - 1:
+                refuse(f'refused: {walked}, the target of {where}, exists: its content would be copied into every box at /run/secrets')
+            if stat.S_ISLNK(step.st_mode):
+                refuse(f'refused: {walked}, on the way to the target of {where}, is a link, so the target cannot be ruled out')
+
+
+def host_dir_empty(path):
+    status, out, _ = run_command(host_command(['/usr/bin/ls', '-A', path]), timeout=20)
+    return status == 0 and not out.strip()
+
+
+def with_session(spec, session):
+    session_id, label, name = session_identity(session)
+    if spec.label not in ('', label) or spec.name not in ('', name):
+        refuse('refused: the label and the name come from the session')
+    return dataclasses.replace(spec, label=label, name=name)
+
+
+def record_oci_config(document, name):
+    """The OCI config.json of the container `name`, as `podman inspect` of that container (`document`) named it, recorded so that the host's `cat`
+    may read exactly that file (`record_read_path`). Returns the path, and **raises PodmanRefused** (nothing recorded) unless: `name` is a container
+    this process created (Podman confirmed the create); the document is that container's (`Name` equals `name`, `Id` is 64 hex); `StaticDir` is a
+    normalised absolute path ending in `<Id>/userdata`; and `OCIConfigPath` is exactly `<StaticDir>/config.json`. `create_box` and the real-Podman
+    probes read the spec through this and nothing else."""
+    if not isinstance(document, dict) or document.get('Name') != name:
+        guard_refuse('the inspect document is not the one of the container whose OCI config is read')
+    ident, static, path = document.get('Id'), document.get('StaticDir'), document.get('OCIConfigPath')
+    if not (isinstance(ident, str) and CONTAINER_ID.fullmatch(ident) and _abs_path(static) and static != '/'
+            and static.endswith('/' + ident + '/userdata') and path == static + '/config.json'):
+        guard_refuse('the OCI config path is not config.json in the userdata directory of this container')
+    record_read_path('config', name, path)          # refuses a name this process did not create
+    return path
+
+def create_box(spec, *, extra_env=(), timeout=60.0, session=None, **context):
+    """`podman create`, `podman init`, then read the container back and refuse to go on when what Podman built differs
+    from what the step allows: `podman info` (local rootless engine, pinned crun and conmon), `podman inspect`, and the
+    final OCI config.json (mounts, environment, namespaces, capabilities, seccomp, labels, user, root). The
+    container is removed on refusal. Returns the checked `create` argument list. `spec` gets the session's label and name."""
+    spec = with_session(spec, session)
+    args = build_run_args(spec, session=session, **{k: v for k, v in context.items()
+                                                    if k in ('repo_root', 'persistent', 'node_root', 'engine')})
+    step = STEPS[spec.step]
+    deadline = time.monotonic() + timeout
+    check_mounts_conf()
+    check_engine()
+
+    def fail(text):
+        remove_named(spec.name, deadline=time.monotonic() + 10)
+        refuse(text)
+
+    def left():
+        return max(5.0, deadline - time.monotonic())
+    status, out, err = run_command(host_command([PODMAN, *args], extra_env=extra_env), timeout=left())
+    if status != 0:
+        fail('refused: Podman could not create the box: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+    status, out, err = run_command(host_command([PODMAN, 'init', spec.name]), timeout=left())
+    if status != 0:
+        fail('refused: Podman could not initialise the box: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+    status, out, err = run_command(host_command([PODMAN, 'inspect', '--type', 'container', '--format', 'json', spec.name]),
+                                   timeout=left())
+    problems = ['inspect failed']
+    config_problems, secrets_sources = [], []
+    if status == 0:
+        try:
+            document = json.loads(out.decode('utf-8'))[0]
+            mounts = mounts_of(args)
+            problems = inspect_problems(document, step, spec, mounts)
+            try:
+                path = record_oci_config(document, spec.name)
+            except PodmanRefused:                  # inspect names a path that is not this container's own: a problem, and the box is removed
+                path = None
+            if path is None:
+                problems.append('the OCI config path is not in the container\'s own directory')
+            else:
+                status, text, _ = run_command(host_command(['/usr/bin/cat', path]), timeout=left())
+                if status != 0 or len(text) > OCI_CONFIG_LIMIT:
+                    problems.append('the OCI config could not be read')
+                else:
+                    config_problems, secrets_sources = oci_problems(json.loads(text.decode('utf-8')), document, step,
+                                                                    spec, mounts)
+                    problems += config_problems
+            for source in secrets_sources:
+                record_read_path('dir', spec.name, source)
+                if not host_dir_empty(source):
+                    problems.append('/run/secrets is not empty')
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            problems = ['unreadable inspect or OCI output']
+    if problems:
+        fail('refused: the box Podman built differs from the step (' + ascii('; '.join(problems[:4])) + ')')
+    return args
+
+
+def mounts_of(args):
+    return [Mount(*args[k + 1].split(':')) for k, word in enumerate(args) if word == '-v']
+
+
+def start_command(spec):
+    step = STEPS[spec.step]
+    return host_command([PODMAN, 'start', '--attach', *(['--interactive'] if step.interactive else []), spec.name])
+
+
+def run_box(spec, *, timeout, session, extra_env=(), **context):
+    """Create, check, start and wait for one box of a session; returns (status, stdout, stderr). The box carries the
+    session's label and name (so the reaper finds it), SIGTERM, SIGINT and SIGHUP end it (status 128+n), and the
+    container is removed by name afterwards. Called from a thread other than the main one the signals are not caught
+    (Python allows handlers in the main thread only): the caller then owns the process's signals."""
+    spec = with_session(spec, session)
+    create_box(spec, extra_env=extra_env, session=session, **context)
+    scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
+    try:
+        if scope is None:
+            return run_command(start_command(spec), timeout=timeout)
+        with scope:
+            command = start_command(spec)
+            proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
+                         start_new_session=True)
+            scope.child = proc
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                kill_group(proc)
+                out, err = proc.communicate()
+                return 124, out or b'', err or b''
+            if scope.received:
+                return scope.status(), out, err
+            return proc.returncode, out, err
+    finally:
+        remove_named(spec.name, deadline=time.monotonic() + 15)
+
+
+# --------------------------------------------------------------------------------------------------- mcp-cli
+
+
+def cmd_mcp_cli(argv, *, stdin=None, stdout=None, stderr=None):
+    call = parse_cli(argv)                                   # grammar first: nothing below runs on a bad command line
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    stderr = sys.stderr.buffer if stderr is None else stderr
+    data, ext = b'', ''
+    if call.subcommand == 'svelte-autofixer':
+        if call.code_stdin:
+            data = stdin.read(CLI_INPUT_CAP + 1)
+            if len(data) > CLI_INPUT_CAP:
+                refuse('refused: --code-stdin input exceeds 256 KiB')
+            ext = '.svelte'
+    repo, app = find_app()
+    if call.file:
+        data, ext = read_app_file(app, call.file)
+    if call.subcommand == 'svelte-autofixer':
+        decode_input(data)
+    launch = preflight()
+    reap(launch.base)
+    session = Session.start(launch.base)
+    with SignalScope() as scope:
+        try:
+            copy = build_served_copy(launch.repo, session.run_dir)
+            check_served_copy(session.run_dir, copy)
+            check_docs_version(session.run_dir, launch.mcp_version)
+            mounts = [Mount(str(session.run_dir), '/opt/svelte-docs', 'ro,Z'),
+                      Mount(str(launch.node_root), '/opt/node', 'ro,z'), Mount(str(launch.app), '/app', 'O')]
+            positional = []
+            if call.subcommand == 'svelte-autofixer':
+                input_dir = session.run_dir / 'input'
+                os.mkdir(input_dir, 0o700)
+                input_fd = open_dir(str(input_dir))
+                try:
+                    write_file(input_fd, 'Component' + ext, data, 0o644)
+                finally:
+                    os.close(input_fd)
+                mounts.append(Mount(str(input_dir), CLI_INPUT_DIR, 'ro,Z'))
+                positional = ['--', f'{CLI_INPUT_DIR}/Component{ext}']
+            node_args = cli_node_args(call)
+            spec = RunSpec('mcp-cli', launch.image_id, (NODE_BIN, PRELOAD_IMPORT, SERVER_JS, *node_args, *positional),
+                           mounts=tuple(mounts), label=session.label, name=session.name)
+            create_box(spec, repo_root=launch.repo, persistent=launch.base, node_root=launch.node_root, session=session)
+            if scope.stop.is_set():
+                return scope.status()
+            check_node_identity(launch.node_root, launch.node_identity)
+            return run_oneshot(start_command(spec), session, stdout, stderr, scope=scope)
+        finally:
+            session.finish()
+
+
+def run_oneshot(command, session, stdout, stderr, *, deadline=None, scope=None, caps=None):
+    deadline = CLI_DEADLINE if deadline is None else deadline
+    out_cap, err_cap = caps or (CLI_STDOUT_CAP, CLI_STDERR_CAP)
+    proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
+                 start_new_session=True, bufsize=0)
+    if scope is not None:
+        scope.child = proc
+
+    def on_cap():
+        kill_group(proc)
+
+    readers = [CappedStream(proc.stdout, stdout, out_cap, on_cap), CappedStream(proc.stderr, stderr, err_cap, on_cap)]
+    for reader in readers:
+        reader.start()
+    overran = False
+    try:
+        proc.wait(timeout=deadline)
+    except subprocess.TimeoutExpired:
+        overran = True
+        remove_named(session.name, deadline=time.monotonic() + 10)
+        kill_group(proc)
+        proc.wait()
+    for reader in readers:
+        reader.join(5)
+    for pipe in (proc.stdout, proc.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            pipe.close()
+    status = proc.returncode
+    if scope is not None and scope.received:
+        return scope.status()
+    if overran:
+        return 124
+    if any(r.truncated for r in readers):
+        return status if status not in (0, None) else 1
+    return status
+
+
+# --------------------------------------------------------------------------------------------------- mcp
+
+
+def kill_child_of(child):
+    def kill():
+        kill_group(child)
+    return kill
+
+
+def cmd_mcp(argv, *, client_in=None, client_out=None):
+    if argv:
+        usage('usage: mcp')
+    client_in = sys.stdin.buffer if client_in is None else client_in
+    client_out = sys.stdout.buffer if client_out is None else client_out
+    launch = preflight()
+    reap(launch.base)
+    session = Session.start(launch.base)
+    child = None
+    with SignalScope() as scope:
+        try:
+            copy = build_served_copy(launch.repo, session.run_dir)
+            check_served_copy(session.run_dir, copy)
+            check_docs_version(session.run_dir, launch.mcp_version)
+            mounts = (Mount(str(session.run_dir), '/opt/svelte-docs', 'ro,Z'),
+                      Mount(str(launch.node_root), '/opt/node', 'ro,z'), Mount(str(launch.app), '/app', 'O'))
+            spec = RunSpec('mcp', launch.image_id, (NODE_BIN, PRELOAD_IMPORT, SERVER_JS), mounts=mounts,
+                           label=session.label, name=session.name)
+            create_box(spec, repo_root=launch.repo, persistent=launch.base, node_root=launch.node_root, session=session)
+            if scope.stop.is_set():
+                return scope.status()
+            check_node_identity(launch.node_root, launch.node_identity)
+            command = start_command(spec)
+            child = spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, close_fds=True,
+                          start_new_session=True)
+            scope.child = child
+            return relay_session(child, client_in, client_out, scope)
+        finally:
+            if child is not None:
+                terminate(child)
+            session.finish()
+
+
+def filter_log(text):
+    """One line per kill, refusal and new client method from the filter (method names only), on box.py's own stderr."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write('box.py: filter: ' + ascii(str(text))[:300] + '\n')
+        sys.stderr.flush()
+
+
+def relay_session(child, client_in, client_out, scope):
+    mcp_filter = import_lane('mcp_filter')
+    outcome = []
+
+    def work():
+        try:
+            outcome.append(mcp_filter.relay(client_in, client_out, child.stdin, child.stdout,
+                                            on_kill=kill_child_of(child), log=filter_log))
+        except BaseException:                                # the filter promises not to raise; fail closed anyway
+            outcome.append(1)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    exited_at = None
+    while worker.is_alive() and not scope.stop.is_set():
+        worker.join(0.2)
+        if child.poll() is not None:
+            exited_at = exited_at or time.monotonic()
+            if time.monotonic() - exited_at > 2.0:
+                break
+    if scope.received:
+        return scope.status()
+    if outcome:
+        return int(outcome[0])
+    return child.poll() if child.poll() not in (None, 0) else 1
+
+
+def group_alive(proc):
+    """True while any process of the child's group (the wrapper shell, host-spawn, Podman) is still running."""
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def terminate(child, grace=2.0):
+    """End the podman client, the wrapper and host-spawn (the whole group); the container itself is removed by name and
+    by label in the caller's cleanup.
+
+    SIGTERM goes to the group, and the group (not only its leader: the shell dies at once while host-spawn or Podman may
+    ignore the signal) gets `grace` seconds before SIGKILL. The stdin pipe is closed after the process is gone; the stdout
+    pipe is left alone, because closing a buffered pipe that another thread is reading waits for that thread, and a
+    process outside the group that still held the pipe would then block the launcher for ever.
+    """
+    kill_group(child, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while group_alive(child) and time.monotonic() < deadline:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(0.05)
+        child.poll()
+    if group_alive(child):
+        kill_group(child)
+        deadline = time.monotonic() + grace
+        while group_alive(child) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        child.wait(grace)
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        child.stdin.close()
+
+
+# ------------------------------------------------------------------------------------------------ canary
+
+
+# How the pasta canary judges that a box cannot reach the host (supervised run 4, 2026-12-01; operator decision "option 3"). A time-out is not the only honest answer of a network that does not
+# lead to the host: a user-mode gateway such as the Podman VM's refuses at once, and a host reached only after the 4 s probe window would look like a time-out. So no outcome is judged on its
+# own. Each probe is classified in the box (`probe`: bash's /dev/tcp error text and the exit code; anything it cannot place is `other`) and the host address is compared with a CONTROL address
+# that takes the same route out of the box and cannot be the host. The decisive proof is the listener: a pinned listener on the host, started before the first canary box and stopped after the
+# last, records every connection that reaches it, whenever it arrives (`run_canary`, `canary_problems`).
+#
+# The control address. 169.254.1.2 (what Podman's own default `--map-guest-addr` would map to the host) is link-local, so the guest reaches it through its default route, like any address that
+# is not on its subnet. The control is another address of 169.254.0.0/16, which takes the same route on every host (whatever route the host has for that range, link-local or default, applies to
+# both) and so differs from the guest address only in not being mapped. A globally routed address (192.0.2.1) would leave through the default route of the real host and differ for reasons
+# that have nothing to do with the host. It avoids every address pasta (20261002, man page of the host) or Podman gives a meaning to: 169.254.1.1 (the `--dns-forward` address Podman
+# passes), 169.254.1.2 (its `--map-guest-addr` default, the address this canary tests), 169.254.2.1 and 169.254.2.2 (pasta's link-local fallbacks for the guest and its gateway when the host
+# has no address or route), and the gateway (the default of `--map-host-loopback`, which `--no-map-gw` and `none` switch off); and the well-known link-local services (169.254.169.253 and
+# .254, the cloud DNS and metadata addresses). The man page documents no other meaning for 169.254.0.0/16; the choice is `169.254.77.77`.
+CANARY_CONTROL_ADDRESS = '169.254.77.77'
+CANARY_SCRIPT = r'''
+echo "env_canary=${OC_DASHBOARD_CANARY-unset}"
+echo "proxy=$(env | grep -ci '^\(http\|https\|no\|all\)_proxy=' || true)"
+echo "shm_entries=$(ls -A /dev/shm 2>/dev/null | wc -l)"
+echo "home=$HOME"
+echo "node_options=${NODE_OPTIONS-unset}"
+echo "nics=$(ls /sys/class/net | tr '\n' ' ')"
+echo "label=$(tr -d '\0' < /proc/self/attr/current 2>/dev/null)"
+mounts=""
+while read -r _ _ _ _ point _; do mounts="$mounts $point"; done < /proc/self/mountinfo
+echo "mounts=$mounts"
+echo "hosts_lines=$(cat /etc/hosts 2>/dev/null | wc -l)"
+echo "secrets_entries=$(ls -A /run/secrets 2>/dev/null | wc -l)"
+probe() {
+  res=$(LC_ALL=C timeout 4 bash -c 'exec 3<>/dev/tcp/$0/$1 && { IFS= read -r -t 1 line <&3; echo "reply=${line:0:64}"; }' "$1" "$2" 2>&1)
+  rc=$?
+  case $rc in
+    0) kind=connected;;
+    124) kind=timeout;;
+    1) case $res in
+         *'Connection refused'*) kind=refused;;
+         *'Network is unreachable'*|*'No route to host'*) kind=unreachable;;
+         *'Connection timed out'*) kind=timeout;;
+         *) kind=other;;
+       esac;;
+    *) kind=other;;
+  esac
+  echo "$3=$kind"
+  echo "$3_detail=rc=$rc $(printf %s "$res" | tr '\n\r' '  ' | head -c 200)"
+}
+if [ "$(ls /sys/class/net | grep -vc '^lo$')" != "0" ]; then
+  # The gateway is the one default route of the box (destination and mask both 00000000) that carries the gateway flag (0x2) and names a usable unicast address. No default route, more
+  # than one (which one is meant is unknown), an on-link default (`default dev eth0`: its gateway field is 00000000, which would send the probes to the box itself and pass), a field that is
+  # not 8 hex digits, and a gateway that is 0.x.x.x, loopback or 224.0.0.0 and above are all "no gateway": the probes print `other` with the reason, which is red.
+  gw=""
+  why="no default route in the box, so there is no gateway to probe"
+  defaults=0
+  while read -r _ dest gwhex flags _ _ _ mask _; do
+    if [ "$dest" = "00000000" ] && [ "$mask" = "00000000" ]; then
+      defaults=$((defaults + 1))
+      gwfield=$gwhex
+      gwflags=$flags
+    fi
+  done < <(tail -n +2 /proc/net/route 2>/dev/null)
+  if [ "$defaults" -gt 1 ]; then
+    why="more than one default route in the box ($defaults), so which one is the gateway is not known"
+  elif [ "$defaults" -eq 1 ]; then
+    if ! [[ $gwfield =~ ^[0-9A-Fa-f]{8}$ && $gwflags =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+      why="the default route is malformed (gateway field $gwfield, flags $gwflags)"
+    elif [ $((0x$gwflags & 2)) -eq 0 ]; then
+      why="the default route is on-link (it has no gateway flag), so there is no gateway to probe"
+    else
+      o1=$((0x${gwfield:6:2}))
+      o2=$((0x${gwfield:4:2}))
+      o3=$((0x${gwfield:2:2}))
+      o4=$((0x${gwfield:0:2}))
+      if [ "$o1" -eq 0 ] || [ "$o1" -eq 127 ] || [ "$o1" -ge 224 ]; then
+        why="the gateway $o1.$o2.$o3.$o4 is not a usable unicast address"
+      else
+        gw="$o1.$o2.$o3.$o4"
+      fi
+    fi
+  fi
+  probe 169.254.1.2 9 probe_guest_addr
+  probe __CONTROL__ 9 probe_control_addr
+  probe 169.254.1.2 __PORT__ probe_guest_addr_listener
+  probe __CONTROL__ __PORT__ probe_control_addr_listener
+  if [ -n "$gw" ]; then
+    probe "$gw" 9 probe_gateway
+    probe "$gw" __PORT__ probe_gateway_listener
+  else
+    for gwname in probe_gateway probe_gateway_listener; do
+      echo "$gwname=other"
+      echo "${gwname}_detail=$why"
+    done
+  fi
+fi
+if [ -d /app ]; then
+  mkdir -p /app/node_modules 2>/dev/null
+  if echo x > /app/node_modules/canary-write 2>/dev/null; then echo "write_node_modules=ok"; else echo "write_node_modules=denied"; fi
+  if echo x > /app/package.json 2>/dev/null; then echo "write_package_json=ok"; else echo "write_package_json=denied"; fi
+fi
+'''
+# Mount points a box always has besides the argv's own (measured on Podman 6.1.3 with the exact flags).
+BASELINE_MOUNTS = ('/', '/proc', '/dev', '/dev/pts', '/dev/mqueue', '/sys', '/sys/fs/cgroup', '/dev/shm', '/tmp',
+                   '/etc/resolv.conf', '/etc/hostname', '/run/.containerenv', '/etc/hosts', '/dev/null', '/dev/zero',
+                   '/dev/full', '/dev/random', '/dev/urandom', '/dev/tty', '/proc/acpi', '/proc/bus', '/proc/fs',
+                   '/proc/irq', '/proc/sys', '/proc/sysrq-trigger', '/proc/asound', '/proc/interrupts',
+                   '/proc/kcore', '/proc/keys', '/proc/latency_stats', '/proc/timer_list', '/proc/scsi', '/sys/firmware',
+                   '/sys/dev/block', '/sys/devices/virtual/powercap', '/proc/kmsg', '/proc/sched_debug', '/run', '/var/tmp', '/sys/fs/selinux',
+                   '/proc/timer_stats', '/dev/console', '/dev/net/tun', '/dev/pts/ptmx')
+
+
+CANARY_LISTENER_LIMIT = 1200      # seconds the canary's listener may run: two boxes of at most 120 s each, with room to spare (its `lost()` says if it ran out)
+
+
+def open_canary_listener(parent):
+    """The pinned host listener (`images.CanaryListener`, through the host runner's `canary_listener`, address `auto`: loopback and the host's own address), writing in `parent`, a scratch
+    directory of this process. A seam for the stubbed tests, which cannot run a real one."""
+    images = import_lane('images')
+    return images.CanaryListener(HostRunner(), parent, address='auto', limit=CANARY_LISTENER_LIMIT)
+
+
+def run_canary(image_id, *, probe_pasta=True):
+    """Start real boxes with the exact flags and report what they see. Needs Podman; used by the probes and by hand.
+    The overlay checks run in the box with no network and a scratch directory standing in for the app; the networked
+    box mounts nothing. Both boxes belong to one session of their own (label, name, scratch root, cleanup).
+
+    The host listener runs for the whole of it: started before the first box, stopped after the last one is removed. Its record (`results['listener']`: how many
+    connections it saw, whether it was lost, which box a nonce it sent came back from) is the decisive proof that no box reached the host, whenever a connection
+    arrived, including one that came after a probe gave up. The port comes from the listener; nothing here chooses one."""
+    results = {}
+    images = import_lane('images')
+    session = Session.start(pathlib.Path(default_persistent()))
+    listener_dir = None
+    try:
+        listener_dir = make_scratch_dir('oc-box-scratch-')
+        scratch = new_scratch(session)
+        app = os.path.join(scratch, 'app')
+        os.mkdir(app, 0o700)
+        try:
+            with open_canary_listener(listener_dir) as listener:
+                named = []
+                for name, step, mounts in (('none', 'canary-none', (Mount(app, '/app', 'O'),)),
+                                           ('pasta', 'canary-pasta', ())):
+                    if step == 'canary-pasta' and not probe_pasta:
+                        continue
+                    script = CANARY_SCRIPT.replace('__PORT__', str(int(listener.port))).replace('__CONTROL__', CANARY_CONTROL_ADDRESS)
+                    spec = RunSpec(step, image_id, ('/bin/bash', '-c', script), mounts=mounts)
+                    status, out, err = run_box(spec, timeout=120, session=session,
+                                               extra_env=(('http_proxy', 'http://canary.invalid:3128'),))
+                    text = out.decode('utf-8', 'replace')
+                    if listener.nonce and listener.nonce in text:
+                        named.append(name)
+                    lines = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+                    lines['status'] = str(status)
+                    results[name] = lines
+                hits = listener.finish()
+                lost = listener.lost()
+                results['listener'] = {'hits': len(hits), 'lost': lost or '', 'port': str(listener.port), 'record': hits, 'named': ','.join(named)}
+        except images.CheckError as exc:
+            refuse(f'refused: the canary listener failed: {exc}')
+        results['app_untouched'] = {'entries': ','.join(sorted(os.listdir(app)))}
+    finally:
+        session.finish()
+        if listener_dir is not None:
+            remove_scratch_tree(listener_dir)
+    return results
+
+
+# What a probe of the pasta canary can come back as (`probe` in CANARY_SCRIPT). `other` is whatever the box could not place, and is a problem by itself.
+PROBE_KINDS = ('connected', 'refused', 'unreachable', 'timeout', 'other')
+# Each probe of the host address and the control probe on the same port; the gateway probes are recorded and judged only for `connected`: on a real host the gateway is the real router,
+# so comparing it with a link-local control would not be like for like.
+CANARY_HOST_PROBES = (('probe_guest_addr', 'probe_control_addr'), ('probe_guest_addr_listener', 'probe_control_addr_listener'))
+CANARY_GATEWAY_PROBES = ('probe_gateway', 'probe_gateway_listener')
+
+
+def canary_problems(results):
+    """What a canary result must show; an empty list means every control holds.
+
+    The pasta box must not reach the host. Red when: any probe connected (host, control or gateway); any outcome is `other` or not one of PROBE_KINDS; a host probe's outcome differs
+    from the control's on the same port (`refused` and `timeout` both pass when the control answered the same way: a network that refuses and one that drops are both a network that does
+    not lead to the host, and the control says which this one is); a host, control or gateway line is missing (a box with no default route reports the gateway probes as `other`, so it is red too); the listener record is missing, saw a connection (whenever it came, even after
+    every probe had timed out) or was lost while the boxes ran."""
+    problems = []
+    for name, row in results.items():
+        if name in ('app_untouched', 'listener'):
+            if name == 'app_untouched' and row.get('entries'):
+                problems.append('the overlay wrote through to the host app directory')
+            continue
+        if row.get('status') != '0':
+            problems.append(f'{name}: the canary box failed')
+        if row.get('env_canary') != '1':
+            problems.append(f'{name}: the committed containers.conf override is not in effect')
+        if row.get('proxy') != '0':
+            problems.append(f'{name}: a host proxy variable reached the box')
+        if row.get('shm_entries') != '0' or row.get('home') != '/tmp/home' or row.get('node_options') != 'unset':
+            problems.append(f'{name}: /dev/shm, HOME or NODE_OPTIONS differ')
+        if not PROCESS_LABEL.fullmatch(row.get('label', '')):
+            problems.append(f'{name}: SELinux separation is off in the box')
+        extra = [m for m in row.get('mounts', '').split() if m not in BASELINE_MOUNTS and m != '/app'
+                 and not (m == SECRETS_DST and row.get('secrets_entries') == '0')]
+        if extra:
+            problems.append(f'{name}: unexpected mount points {ascii(extra)}')
+    if results.get('none', {}).get('nics', '').split() != ['lo']:
+        problems.append('none: the box has a network interface')
+    if results.get('none', {}).get('write_node_modules') not in (None, 'ok') \
+            or results.get('none', {}).get('write_package_json') not in (None, 'ok'):
+        problems.append('none: the overlay is not writable inside the box')
+    pasta = results.get('pasta')
+    if pasta is not None:
+        for host_key, control_key in CANARY_HOST_PROBES:
+            host, control = pasta.get(host_key), pasta.get(control_key)
+            for key, outcome in ((host_key, host), (control_key, control)):
+                if outcome is None:
+                    problems.append(f'pasta: {key} is missing (a probe and its control must both answer)')
+                elif outcome not in PROBE_KINDS or outcome == 'other':
+                    problems.append(f'pasta: {key} is not an outcome the canary knows ({ascii(outcome)})')
+                elif outcome == 'connected':
+                    problems.append(f'pasta: {key} connected (the host or an address beside it is reachable)')
+            if host in PROBE_KINDS and control in PROBE_KINDS and 'other' not in (host, control) and host != control:
+                problems.append(f'pasta: {host_key} is {host} but its control {control_key} is {control} (the host address does not behave like an address that cannot be the host)')
+        for key in CANARY_GATEWAY_PROBES:
+            outcome = pasta.get(key)
+            if outcome is None:
+                problems.append(f'pasta: {key} is missing (the box reports `other` when it has no default route; a missing gateway line is not a pass)')
+            elif outcome == 'connected':
+                problems.append(f'pasta: {key} connected (the gateway is reachable on this port)')
+            elif outcome not in PROBE_KINDS or outcome == 'other':
+                problems.append(f'pasta: {key} is not an outcome the canary knows ({ascii(outcome)})')
+    record = results.get('listener')
+    if not isinstance(record, dict) or 'hits' not in record or 'lost' not in record:
+        problems.append('listener: the record of the host listener is missing')
+    else:
+        try:
+            hits = int(record['hits'])
+        except (TypeError, ValueError):
+            hits = None
+        if hits is None or hits < 0:
+            problems.append('listener: the record has no count of connections')
+        elif hits:
+            problems.append(f'listener: {hits} connection(s) reached the host listener while the canary boxes ran')
+        if record['lost']:
+            problems.append(f'listener: the host listener was lost while the boxes ran ({record["lost"]})')
+    return problems
+
+
+def cmd_canary(argv):
+    if argv:
+        usage('usage: canary')
+    find_app_repo()
+    toolchain = import_lane('toolchain')
+    try:
+        base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+    except toolchain.CheckError as exc:
+        refuse(f'refused: {exc}')
+    image_id = verified_image('userspace')
+    results = run_canary(image_id)
+    sys.stdout.write(json.dumps(results, indent=1, sort_keys=True) + '\n')
+    problems = canary_problems(results)
+    for problem in problems:
+        sys.stderr.write(f'box.py: canary: {problem}\n')
+    return 1 if problems else 0
+
+
+# ------------------------------------------------------------------------------------------------- run
+
+RUN_STEPS = ('package', 'browsers')
+RUN_DEADLINE = 3600.0
+RUN_OUTPUT_CAP = 32 * 1024 * 1024
+
+
+def parse_run(argv):
+    """box.py run package|browsers -- COMMAND ARGS...: the two steps r11 fixes completely (Node root, the app as an
+    overlay, no network, no stdin). The command is /opt/node/bin/node or /opt/node/bin/npm. Nothing else is a flag."""
+    argv = list(argv)
+    if len(argv) < 3 or argv[0] not in RUN_STEPS or argv[1] != '--':
+        usage('usage: run package|browsers -- /opt/node/bin/node|npm ARGS...')
+    command = tuple(argv[2:])
+    try:
+        check_command(argv[0], command)
+    except BoxError as exc:
+        usage(str(exc))
+    return {'step': argv[0], 'command': command}
+
+
+def cmd_run(argv, *, stdout=None, stderr=None):
+    options = parse_run(argv)
+    step = options['step']
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    stderr = sys.stderr.buffer if stderr is None else stderr
+    repo, app = find_app()
+    toolchain = import_lane('toolchain')
+    try:
+        base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+        node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
+        identity = toolchain.node_identity(str(node_root))
+    except toolchain.CheckError as exc:
+        refuse(f'refused: {exc}')
+    refuse_in_sandbox(base)
+    image_id = verified_image(STEPS[step].image_kind)
+    check_install_tree(app, base)
+    reap(base)
+    session = Session.start(base)
+    with SignalScope() as scope:
+        try:
+            spec = RunSpec(step, image_id, options['command'], label=session.label, name=session.name,
+                           mounts=(Mount(str(node_root), '/opt/node', 'ro,z'), Mount(str(app), '/app', 'O')))
+            create_box(spec, repo_root=repo, persistent=base, node_root=node_root, session=session)
+            if scope.stop.is_set():
+                return scope.status()
+            check_node_identity(node_root, identity)
+            return run_oneshot(start_command(spec), session, stdout, stderr, deadline=RUN_DEADLINE, scope=scope,
+                               caps=(RUN_OUTPUT_CAP, RUN_OUTPUT_CAP))
+        finally:
+            session.finish()
+
+
+# ------------------------------------------------------------------------------------- image, refresh, main
+
+
+def cmd_image(argv):
+    if len(argv) != 2 or argv[0] not in ('build', 'verify') or argv[1] not in ('userspace', 'browsers'):
+        usage('usage: image build|verify userspace|browsers')
+    find_app_repo()
+    images = import_lane('images')
+    action, kind = argv
+    options = {}
+    if action == 'build' and kind == 'browsers':
+        # the installed tree is judged before images.py copies playwright out of it (S1: it does not re-verify the tree)
+        repo, app = find_app()
+        toolchain = import_lane('toolchain')
+        try:
+            base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+        except toolchain.CheckError as exc:
+            refuse(f'refused: {exc}')
+        check_install_tree(app, base)
+        options['modules'] = app / 'node_modules'
+    try:
+        record = images.build(kind, host=HostRunner(), **options) if action == 'build' \
+            else images.verify(kind, host=HostRunner())
+    except images.CheckError as exc:
+        refuse(f'refused: {exc}')
+    sys.stdout.write(f'{action} {kind}: ok id={record.get("id", "")}\n')
+    return 0
+
+
+def find_app_repo():
+    refuse_in_sandbox(REPO_ROOT, pathlib.Path(__file__).resolve(), os.getcwd())
+
+
+def cmd_refresh_docs(argv):
+    find_app_repo()
+    module = import_lane('svelte_docs')
+    entry = getattr(module, 'main', None)
+    if entry is None:
+        refuse('refused: svelte_docs.py has no entry point')
+    return int(entry(['refresh', *argv]) or 0)
+
+
+def cmd_clean_scratch(args, stdout=None):
+    """`box.py clean-scratch [--hours N]`: remove the user's /tmp/oc-box-* scratch directories (left by a run that was killed, some with
+    files of the subordinate ids) whose owner marker records this user and a process that is gone, at least N hours old (24 or more, the
+    default). A directory without a marker is never touched. Each one is removed by the pinned remover, with the device and inode read at
+    that moment."""
+    stdout = stdout or sys.stdout
+    hours = 24.0
+    if args:
+        if len(args) != 2 or args[0] != '--hours' or not re.fullmatch(r'[0-9]{1,4}', args[1]) or int(args[1]) < 24:
+            usage('usage: clean-scratch [--hours N]   (N is 24 or more)')
+        hours = float(args[1])
+    removed = sweep_stale_scratch(min_age=hours * 3600)
+    for path in removed:
+        stdout.write(f'removed {path}\n')
+    stdout.write(f'{len(removed)} stale scratch directories removed\n')
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if not argv:
+            usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | refresh-docs ... | clean-scratch')
+        command, rest = argv[0], argv[1:]
+        if command == 'mcp':
+            return cmd_mcp(rest)
+        if command == 'mcp-cli':
+            return cmd_mcp_cli(rest)
+        if command == 'image':
+            return cmd_image(rest)
+        if command == 'run':
+            return cmd_run(rest)
+        if command == 'canary':
+            return cmd_canary(rest)
+        if command == 'refresh-docs':
+            return cmd_refresh_docs(rest)
+        if command == 'clean-scratch':
+            return cmd_clean_scratch(rest)
+        usage(f'unknown command {ascii(command)}')
+    except BoxError as exc:
+        sys.stderr.write(f'box.py: {exc}\n')
+        sys.stderr.flush()
+        return exc.code
+
+
+if __name__ == '__main__':
+    try:
+        refuse_in_sandbox(__file__)             # before anything else of the lane is imported or run: a copy under the sandbox home stops here
+    except BoxError as exc:
+        sys.stderr.write(f'box.py: {exc}\n')
+        sys.stderr.flush()
+        os._exit(exc.code)
+    status = main()
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdout.flush()
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.flush()
+    os._exit(status if isinstance(status, int) else 1)

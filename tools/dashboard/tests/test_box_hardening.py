@@ -1,0 +1,411 @@
+"""box.py fix round 1, part 2: process groups and kills, signals in every mode, the output cap, the API surfaces and the
+real interfaces of the other streams' modules (no stand-ins)."""
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import signal
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+from tools.dashboard import box
+from tools.dashboard.tests import box_support as support
+from tools.dashboard.tests.box_support import BoundedTestCase
+from tools.dashboard.tests.box_support import IMAGE, Scratch, mcp_spec
+from tools.dashboard.tests.test_box import refused
+from tools.dashboard.tests.test_box_launch import mcp_run, start_mcp_cli
+
+SLEEPING_PODMAN = '#!/bin/sh\n# oc-dashboard-fake-host\nsleep 30 & echo $! > @PID@; wait\n'          # a Podman that starts a child and waits
+STDIN_WRAPPER = '#!/bin/sh\n# oc-dashboard-fake-host\nread answer < /dev/stdin; echo "[$answer]" >> @MARKER@\nexec "$@"\n'
+NOEXEC_WRAPPER = '#!/bin/sh\n# oc-dashboard-fake-host\n"$@"\nexit $?\n'          # like distrobox-host-exec: the command is a child of the shell
+
+
+def alive(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as handle:
+            return handle.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+def wait_dead(pid, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and alive(pid):
+        time.sleep(0.05)
+    return not alive(pid)
+
+
+SLEEPER = 'sleep 30 & echo $! > "$0"; wait'          # a shell script pinned by its sha256 in box.SHELL_PINS (the pid file is $0)
+
+
+class ProcessGroups(BoundedTestCase):
+    """P3-3: a signal or a kill reaches the whole group (the wrapper shell, host-spawn, Podman), not the shell alone."""
+
+    def spawn(self, directory):
+        pidfile = os.path.join(directory, 'pid')
+        proc = box.start(['/usr/bin/sh', '-c', SLEEPER, pidfile], start_new_session=True,
+                                stdin=box.DEVNULL, stdout=box.DEVNULL, stderr=box.DEVNULL)
+        deadline = time.monotonic() + 5
+        while not os.path.exists(pidfile) or not open(pidfile).read().strip():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        grandchild = int(open(pidfile).read())
+        self.addCleanup(lambda: os.kill(grandchild, signal.SIGKILL) if alive(grandchild) else None)
+        return proc, grandchild
+
+    def test_kill_group_reaches_the_grandchild(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, grandchild = self.spawn(d)
+            box.kill_group(proc, signal.SIGKILL)
+            proc.wait(5)
+            self.assertTrue(wait_dead(grandchild))
+
+    def test_terminate_ends_the_whole_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, grandchild = self.spawn(d)
+            box.terminate(proc, grace=2.0)
+            self.assertTrue(wait_dead(grandchild))
+
+    def test_the_filters_on_kill_kills_the_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, grandchild = self.spawn(d)
+            box.kill_child_of(proc)()
+            self.assertTrue(wait_dead(grandchild))
+            proc.wait(5)
+
+    def test_a_timed_out_host_command_is_killed_with_its_children(self):
+        with box.isolated_registry():
+            top = box.make_scratch_dir('oc-box-scratch-')
+            self.addCleanup(shutil.rmtree, top, True)
+            pidfile = os.path.join(top, 'pid')
+            # the fake host (one fixture, scratch directories only): a wrapper that runs what follows its env words, and a
+            # script standing in for Podman that starts a child and waits
+            program, wrapper = os.path.join(top, 'podman'), os.path.join(top, 'distrobox-host-exec')
+            with open(program, 'w') as stream:
+                stream.write(SLEEPING_PODMAN.replace('@PID@', pidfile))
+            with open(wrapper, 'w') as stream:
+                stream.write('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n')
+            os.chmod(program, 0o755)
+            os.chmod(wrapper, 0o755)
+            with box.fake_host(wrapper, program):
+                command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
+                status, _, _ = box.run_command(command, timeout=1.0)
+            self.assertEqual(status, 124)
+            grandchild = int(open(pidfile).read())
+            self.assertTrue(wait_dead(grandchild))
+
+    def test_mcp_through_a_wrapper_that_does_not_exec_leaves_no_podman_behind(self):
+        for conf in ({'hang': True}, {'hang': True, 'ignore_term': True}):
+            with Scratch() as s:
+                s.ready()
+                s.wrapper.write_text(NOEXEC_WRAPPER)
+                read_end, write_end = os.pipe()
+                client_in = os.fdopen(read_end, 'rb')
+                timer = threading.Timer(1.5, os.kill, (os.getpid(), signal.SIGTERM))
+                timer.start()
+                try:
+                    status, _ = mcp_run(s, client_in, conf=conf)
+                finally:
+                    timer.cancel()
+                    os.close(write_end)
+                    client_in.close()
+                self.assertEqual(status, 128 + signal.SIGTERM)
+                pids = [row['pid'] for row in s.starts()]
+                self.assertTrue(pids)
+                for pid in pids:
+                    self.assertTrue(wait_dead(pid), f'the fake Podman {pid} outlived box.py ({conf})')
+
+    def test_a_relay_kill_ends_podman_not_only_the_shell(self):
+        with Scratch() as s:
+            s.ready()
+            s.wrapper.write_text(NOEXEC_WRAPPER)
+
+            def relay(client_in, client_out, server_in, server_out, on_kill=None, log=None):
+                time.sleep(0.5)
+                on_kill()
+                return 3
+            s.mcp_filter.relay = relay
+            status, _ = mcp_run(s, io.BytesIO(b''), conf={'hang': True})
+            self.assertEqual(status, 3)
+            for row in s.starts():
+                self.assertTrue(wait_dead(row['pid']))
+            self.assertEqual(s.containers(), {})
+
+    def test_the_container_is_removed_by_name_even_when_listing_fails(self):
+        with Scratch() as s:
+            session = box.Session.start(s.base)
+            s.add_container(session)
+            s.set_conf({'ps_status': 1})
+            self.assertFalse(session.finish())
+            self.assertEqual(s.containers(), {})                       # gone by name
+            rm = [c for c in s.calls() if c['args'][:1] == ['rm']]
+            self.assertEqual(rm[0]['args'][-1], session.name)
+
+
+class Signals(BoundedTestCase):
+    """P3-2: SIGTERM, SIGINT and SIGHUP end mcp-cli and run as they end mcp."""
+
+    def setUp(self):
+        self.s = Scratch().__enter__()
+        self.addCleanup(self.s.__exit__, None, None, None)
+        self.s.ready()
+        self.s.wrapper.write_text(NOEXEC_WRAPPER)
+
+    def signal_after(self, number, call):
+        timer = threading.Timer(1.5, os.kill, (os.getpid(), number))
+        timer.start()
+        try:
+            return call()
+        finally:
+            timer.cancel()
+
+    def check_clean(self):
+        self.assertEqual(self.s.containers(), {})
+        self.assertEqual(os.listdir(self.s.base / 'sessions'), [])
+        self.assertEqual(os.listdir(self.s.base / 'run'), [])
+        for row in self.s.starts():
+            self.assertTrue(wait_dead(row['pid']))
+
+    def test_mcp_cli_sigterm_sighup_and_sigint(self):
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            before = {n: signal.getsignal(n) for n in box.SignalScope.NUMBERS}
+            status, _, _ = self.signal_after(number, lambda: start_mcp_cli(self.s, ['list-sections'], sleep=60))
+            self.assertEqual(status, 128 + number)
+            self.check_clean()
+            self.assertEqual({n: signal.getsignal(n) for n in box.SignalScope.NUMBERS}, before)
+
+    def test_run_sigterm_sighup_and_sigint(self):
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.s.set_conf({'sleep': 60})
+            status = self.signal_after(number, lambda: box.cmd_run(['package', '--', '/opt/node/bin/node'],
+                                                                   stdout=io.BytesIO(), stderr=io.BytesIO()))
+            self.assertEqual(status, 128 + number)
+            self.check_clean()
+
+    def test_a_signal_during_the_create_does_not_start_the_box(self):
+        scope = box.SignalScope()
+        with scope:
+            scope.handler(signal.SIGTERM, None)
+            self.assertTrue(scope.stop.is_set())
+            self.assertEqual(scope.status(), 128 + signal.SIGTERM)
+
+
+class OutputCap(BoundedTestCase):
+    """P3-1: the cap counts what is written, after decoding and replacement."""
+
+    def stream(self, data, cap):
+        sink, hits = io.BytesIO(), []
+        reader = box.CappedStream(io.BytesIO(data), sink, cap, lambda: hits.append(1))
+        reader.run()
+        return sink.getvalue(), reader, hits
+
+    def test_invalid_bytes_replaced_by_three_bytes_still_fit_the_cap(self):
+        out, reader, hits = self.stream(b'\xff' * 1000, 100)
+        self.assertLessEqual(len(out), 100)
+        self.assertTrue(reader.truncated)
+        self.assertEqual(hits, [1])
+        out.decode('utf-8')
+
+    def test_a_cut_never_splits_a_character(self):
+        for cap, expected in ((4, 'éé'), (3, 'é'), (1, ''), (0, '')):
+            out, reader, _ = self.stream('ééé'.encode(), cap)
+            self.assertEqual(out.decode('utf-8'), expected)
+            self.assertTrue(reader.truncated)
+
+    def test_output_that_fits_is_not_truncated(self):
+        out, reader, hits = self.stream(b'hello\nworld\n', 100)
+        self.assertEqual((out, reader.truncated, hits), (b'hello\nworld\n', False, []))
+
+    def test_endless_stripped_input_is_bounded_by_the_raw_cap_too(self):
+        out, reader, _ = self.stream(b'\x07' * 1000, 10)
+        self.assertEqual(out, b'')
+        self.assertTrue(reader.truncated)
+
+    def test_end_to_end_4_mib_of_invalid_bytes(self):
+        with Scratch() as s:
+            s.ready()
+            status, out, _ = start_mcp_cli(s, ['list-sections'], stdout_repeat={'hex': 'ff' * 1024, 'times': 1500})
+            self.assertLessEqual(len(out), box.CLI_STDOUT_CAP)
+            self.assertNotEqual(status, 0)
+            out.decode('utf-8')
+
+
+class ApiSurfaces(BoundedTestCase):
+    """P3-6 and P3-12."""
+
+    def setUp(self):
+        self.s = Scratch().__enter__()
+        self.addCleanup(self.s.__exit__, None, None, None)
+
+    def test_extra_env_names_are_an_allowlist(self):
+        box.host_command([box.PODMAN, 'ps'], extra_env=(('http_proxy', 'http://x'),))
+        for name in ('CONTAINERS_CONF_OVERRIDE', 'CONTAINERS_CONF', 'HOME', 'PATH', 'LD_PRELOAD', 'XDG_RUNTIME_DIR',
+                     'DOCKER_HOST', 'CONTAINERS_STORAGE_CONF', 'a b', ''):
+            refused(self, box.host_command, [box.PODMAN, 'ps'], extra_env=((name, '/tmp/x'),))
+
+    def test_the_host_podman_runner_refuses_boxes_and_free_mounts(self):
+        host = box.HostRunner()
+        for args in (['run', '--privileged', '--network=host', '-v', '/:/host:rw', 'x'], ['create', 'x'], ['exec', 'x', 'sh'],
+                     ['start', 'x'], ['volume', 'create'], ['system', 'reset'], ['kill', 'x'], ['cp', 'a', 'b'], ['save', 'x'],
+                     ['container', 'run', 'x'], ['image', 'build', '.'], ['unshare', '/bin/sh'], ['unshare', '/usr/bin/podman', 'run', 'x'],
+                     ['unshare', '/usr/bin/podman', 'image', 'mount', 'latest'], ['image'], [], ['--root=/x', 'ps']):
+            with self.subTest(args=args):
+                refused(self, host.podman, args, timeout=5)
+        self.assertEqual(self.s.calls(), [])
+        for args in (['build', '-v', '/:/h', '.'], ['build', '--volume=/:/h', '.'], ['build', '--mount=type=bind,src=/,dst=/h', '.'],
+                     ['build', '--network=host', '.'], ['build', '--security-opt', 'seccomp=unconfined', '.'],
+                     ['build', '--cap-add=all', '.'], ['build', '--userns=host', '.'], ['build', '--secret=id=x', '.'],
+                     ['build', '--device=/dev/fuse', '.'], ['build', '--ipc=host', '.'], ['build', '-v/:/h', '.']):
+            with self.subTest(args=args):
+                refused(self, host.podman, args, timeout=5)
+        self.assertEqual(self.s.calls(), [])
+
+    def test_the_host_podman_runner_allows_what_images_py_asks_for(self):
+        with support.restored_lane_modules():
+            # The real `images`, imported here: the Scratch of setUp has put a stand-in in sys.modules, and restored_lane_modules has set that stand-in as the package's
+            # attribute, which `from tools.dashboard import images` reads first. Take both away, so that the import system imports the module from its file whatever
+            # test ran before (run-1 fix round 7: this file passes when it runs alone). Both are put back when the block ends.
+            from tools import dashboard
+            for name in ('images', 'toolchain'):
+                sys.modules.pop(f'tools.dashboard.{name}', None)
+            delattr(dashboard, 'images')
+            delattr(dashboard, 'toolchain')
+            from tools.dashboard import images
+            self.assertTrue(hasattr(images, 'build_argv'))
+        host = box.HostRunner()
+        tag = 'localhost/oc-dashboard-userspace:local'
+        build_tag = 'localhost/oc-dashboard-userspace:build-' + 'a' * 12
+        work = os.path.join(box.default_persistent(), 'build', 'image-abc')
+        os.makedirs(os.path.dirname(work), exist_ok=True)         # the build writes its --iidfile here
+        build = images.build_argv('userspace', containerfile=work + '.Containerfile', context=work + '/context', tag=build_tag, canary=None,
+                                  iidfile=work + '.iid')
+        # the build's own output (its last line, the image ID) is what makes the ID one this process may tag and remove
+        calls = [['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], build,
+                 ['image', 'inspect', '--format', '{{.Id}}', build_tag], ['tag', IMAGE, tag], ['rmi', build_tag],
+                 ['unshare', '/usr/bin/podman', 'image', 'mount', IMAGE], ['unshare', '/usr/bin/podman', 'image', 'unmount', IMAGE],
+                 ['image', 'inspect', '--format', '{{json .Config}}', IMAGE], ['rmi', IMAGE]]
+        for args in calls:
+            with self.subTest(args=args[:2]):
+                self.assertEqual(host.podman(args, timeout=10).status, 0)
+        for args in (['tag', 'e' * 64, tag], ['rmi', 'e' * 64], ['rmi', '--force', IMAGE], ['rmi', tag], ['rmi', 'localhost/devbox:latest']):
+            with self.subTest(refused=args):
+                refused(self, host.podman, args, timeout=5)
+
+    def test_the_tree_hasher_modes_are_a_closed_list(self):
+        host = box.HostRunner()
+        self.s.make_repo()
+        for mode in ('--exec', '--root /', '-x', 'bogus'):
+            refused(self, host.tree_hash, mode, '/mnt/x', timeout=5)
+        self.assertEqual(self.s.calls(), [])
+
+    def test_no_subprocess_stdin_is_inherited(self):
+        """distrobox-host-exec reads a Y/n answer from stdin to install host-spawn: every host process gets /dev/null or a pipe."""
+        self.s.ready()
+        with box.observe_spawns() as spawned:
+            start_mcp_cli(self.s, ['list-sections'])
+            box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO())
+            box.run_command(box.host_command([box.PODMAN, 'ps']), timeout=10)
+        seen = [kwargs.get('stdin') for _argv, kwargs in spawned]
+        self.assertTrue(seen)
+        self.assertEqual([x for x in seen if x not in (box.DEVNULL, box.PIPE)], [])
+
+    def test_the_start_of_a_one_shot_box_has_stdin_from_devnull(self):
+        self.s.ready()
+        with box.observe_spawns() as spawned:
+            start_mcp_cli(self.s, ['list-sections'])
+            box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO())
+        starts = [kwargs.get('stdin') for argv, kwargs in spawned if 'start' in list(argv)]
+        self.assertEqual(starts, [box.DEVNULL, box.DEVNULL])
+
+    def test_the_wrapper_cannot_ask_to_install_host_spawn(self):
+        """The one-shot start would hang on or answer the wrapper's prompt if stdin were a terminal: a fake wrapper that reads stdin sees EOF."""
+        self.s.ready()
+        marker = self.s.root / 'stdin-seen'
+        self.s.wrapper.write_text(STDIN_WRAPPER.replace('@MARKER@', str(marker)))
+        start_mcp_cli(self.s, ['list-sections'])
+        self.assertEqual(set(marker.read_text().split()), {'[]'})
+
+
+class RealModules(BoundedTestCase):
+    """The other streams' real modules with no stand-ins: their interfaces as they are today."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='oc-box-real-mod-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(os.path.realpath(self.tmp.name))
+        (self.root / 'home').mkdir()
+        pw = types.SimpleNamespace(pw_dir=str(self.root / 'home'))
+        self.patches = [mock.patch.object(box.pwd, 'getpwuid', lambda uid: pw)]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        # The pop is for this test only: the same module object goes back into sys.modules afterwards. A pop that is never undone leaves
+        # sys.modules['tools.dashboard.toolchain'] a different module from the one every other test file imported at its top, and the executor
+        # (which accepts a supervised run only from that module's own `run`) then refuses the others' toolchain runs.
+        self.enterContext(support.restored_lane_modules())
+        sys.modules.pop('tools.dashboard.toolchain', None)
+
+    def test_the_names_box_py_uses_exist(self):
+        from tools.dashboard import images, mcp_filter, svelte_docs, toolchain
+        for module, names in ((toolchain, ('persistent_dir', 'node_dir', 'CheckError', 'NODE_VERSION')),
+                              (images, ('local_record', 'verify', 'build', 'CheckError', 'build_argv')),
+                              (mcp_filter, ('relay',)), (svelte_docs, ('gate_check', 'main'))):
+            for name in names:
+                self.assertTrue(hasattr(module, name), f'{module.__name__}.{name}')
+        import inspect
+        self.assertEqual(list(inspect.signature(mcp_filter.relay).parameters)[:6],
+                         ['client_in', 'client_out', 'server_in', 'server_out', 'on_kill', 'log'])
+        self.assertLessEqual({'tree', 'rev', 'today'}, set(inspect.signature(svelte_docs.gate_check).parameters))
+        self.assertTrue(issubclass(images.CheckError, RuntimeError))
+        self.assertIs(images.CheckError, toolchain.CheckError)
+
+    def test_an_absent_persistent_directory_is_refused_with_the_provision_command(self):
+        os.chdir('/')
+        repo = self.root / 'repo'
+        (repo / 'apps' / 'dashboard').mkdir(parents=True)
+        previous = os.getcwd()
+        os.chdir(repo / 'apps' / 'dashboard')
+        self.addCleanup(os.chdir, previous)
+        with mock.patch.object(box, 'REPO_ROOT', repo):
+            message = refused(self, box.preflight)
+        self.assertIn('provision', message)
+
+    def test_a_missing_images_json_names_the_build_command(self):
+        toolchain = box.import_lane('toolchain')
+        base = self.root / 'home' / '.local' / 'share' / 'oc-sandbox-dashboard'
+        base.mkdir(parents=True, mode=0o700)
+        (base / toolchain.PERSISTENT_MARKER).write_text('x')
+        os.chmod(base, 0o700)
+        message = refused(self, box.verified_image, 'userspace')
+        self.assertIn('box.py image build userspace', message)
+
+    def test_the_real_svelte_docs_check_rejects_a_junk_snapshot_through_box_py(self):
+        with Scratch() as s, support.restored_lane_modules():               # the pops below are undone when the test ends
+            sys.modules.pop('tools.dashboard.svelte_docs', None)
+            sys.modules.pop('tools.dashboard.gate', None)
+            s.ready(snapshot={'svelte-docs.lock': b'{}', 'manifest.json': b'{}', 'sections.json': b'{}',
+                              'pages/docs/svelte/a.txt': b'x\n'})
+            sys.modules.pop('tools.dashboard.svelte_docs', None)
+            run = s.base / 'run' / ('4' * 32)
+            run.mkdir(mode=0o700)
+            copy = box.build_served_copy(s.repo, run)
+            message = refused(self, box.check_served_copy, run, copy)
+            self.assertIn('svelte-docs check', message)
+
+    def test_the_real_filter_and_gate_check_agree_with_the_call_shapes(self):
+        from tools.dashboard import svelte_docs
+        with Scratch() as s:
+            s.make_repo()
+            self.assertEqual(svelte_docs.gate_check(str(s.repo), rev='HEAD', today=None), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
