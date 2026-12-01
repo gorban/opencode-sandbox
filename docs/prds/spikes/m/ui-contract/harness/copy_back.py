@@ -31,6 +31,7 @@ FIXTURE_DIRS = {"commands", "crew", "design", "events", "host", "hostile", "mini
 FIXTURE_ROOT_FILES = {"auth-file.schema.json", "clock.json", "fixture-file.schema.json", "merge-map.json", "schema-gaps.json"}
 # Tool configuration names that must never land in the repository, in any directory.
 TOOL_CONFIG = re.compile(r"(package|package-lock|tsconfig|jsconfig|biome|deno|vite|vitest|eslint|prettier|babel|turbo|lerna|nx|renovate)([._-].*)?\.json\Z")
+MANIFEST_FILE = "manifest.json"
 MAX_FILE_BYTES = 4 << 20
 MAX_TOTAL_BYTES = 64 << 20
 MAX_ENTRIES = 4096
@@ -70,7 +71,7 @@ def normalise(top):
 
 
 def read_regular(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -99,8 +100,18 @@ def check_name(rel):
     return rel
 
 
+def read_output(out_dir, rel):
+    try:
+        return read_regular(os.path.join(out_dir, rel))
+    except FileNotFoundError:
+        fail(f"output file is missing: {rel!r}")
+
+
 def listed(manifest_bytes):
-    manifest = json.loads(manifest_bytes)
+    try:
+        manifest = json.loads(manifest_bytes)
+    except ValueError:
+        fail("manifest.json is not valid JSON")
     files = manifest.get("files") if isinstance(manifest, dict) else None
     if not isinstance(files, dict):
         fail("manifest.json has no files object")
@@ -117,7 +128,7 @@ def safe_target(repo_dir, rel, create=False):
             info = os.lstat(path)
         except FileNotFoundError:
             if create:
-                os.mkdir(path, 0o755)
+                os.mkdir(path)
             continue
         if not stat.S_ISDIR(info.st_mode):
             fail(f"repository path component is not a directory: {path!r}")
@@ -136,31 +147,30 @@ def write_if_changed(target, data):
             return
     except FileNotFoundError:
         pass
+    # Exclusive create refuses any existing entry, a symlink included. The mode
+    # follows the caller's umask, which run.sh sets to 022.
     temporary = f"{target}.{secrets.token_hex(8)}.copy-back.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fchmod(fd, 0o644)
+        with open(temporary, "xb") as handle:
+            handle.write(data)
     except BaseException:
-        os.close(fd)
-        os.unlink(temporary)
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
         raise
-    os.close(fd)
     os.replace(temporary, target)
 
 
 def copy_fixtures(out_dir, repo_dir):
-    new_manifest = read_regular(os.path.join(out_dir, "manifest.json"))
+    new_manifest = read_output(out_dir, MANIFEST_FILE)
     new_files = listed(new_manifest)
+    repo_manifest = safe_target(repo_dir, MANIFEST_FILE)
     try:
-        old_files = listed(read_regular(os.path.join(repo_dir, "manifest.json")))
+        old_files = listed(read_regular(repo_manifest))
     except FileNotFoundError:
         old_files = set()
     contents, total = {}, len(new_manifest)
     for rel in sorted(new_files):
-        contents[rel] = read_regular(os.path.join(out_dir, rel))
+        contents[rel] = read_output(out_dir, rel)
         total += len(contents[rel])
         if total > MAX_TOTAL_BYTES:
             fail(f"output is larger than {MAX_TOTAL_BYTES} bytes in total")
@@ -174,11 +184,11 @@ def copy_fixtures(out_dir, repo_dir):
             os.unlink(target)
         except FileNotFoundError:
             pass
-    write_if_changed(os.path.join(repo_dir, "manifest.json"), new_manifest)
+    write_if_changed(repo_manifest, new_manifest)
 
 
 def copy_schema(out_dir, repo_dir):
-    contents = {name: read_regular(os.path.join(out_dir, name)) for name in ("index.json", "DIGEST")}
+    contents = {name: read_output(out_dir, name) for name in ("index.json", "DIGEST")}
     for name in contents:
         safe_target(repo_dir, name)
     for name, data in contents.items():

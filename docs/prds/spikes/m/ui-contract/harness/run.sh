@@ -42,7 +42,7 @@ remove_dir() { chmod -R u+rwX -- "$1" 2>/dev/null || true; rm -rf -- "$1" 2>/dev
 # Remove staging directories left by killed runs. A live run holds a flock on
 # its stage's .lock file, which works across PID namespaces.
 for old in "$cache"/stage.*; do
-  [ -d "$old" ] && [ ! -L "$old" ] || continue
+  if [ ! -d "$old" ] || [ -L "$old" ]; then continue; fi
   if [ -f "$old/.lock" ]; then
     flock -n "$old/.lock" true 2>/dev/null && remove_dir "$old"
   elif [ -n "$(find "$old" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
@@ -113,7 +113,7 @@ case $cmd in
     stage_out "$rel_lib/fixtures"
     run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/fixtures:rw,Z" -- \
       node "/work/repo/$rel_lib/fixtures/generate/main.mjs"
-    python3 -I -B "$here/copy_back.py" fixtures "$stage/out" "$repo/$rel_lib/fixtures" ;;
+    (umask 022 && python3 -I -B "$here/copy_back.py" fixtures "$stage/out" "$repo/$rel_lib/fixtures") ;;
   write-schema-index)
     if [ $# -eq 1 ] && [ "$1" = --check ]; then
       run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts" --check
@@ -121,7 +121,7 @@ case $cmd in
       stage_out "$rel_lib/contract/schema"
       run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/contract/schema:rw,Z" -- \
         "${tsx[@]}" "/work/repo/$rel_lib/contract/schema-index.cli.ts"
-      python3 -I -B "$here/copy_back.py" schema "$stage/out" "$repo/$rel_lib/contract/schema"
+      (umask 022 && python3 -I -B "$here/copy_back.py" schema "$stage/out" "$repo/$rel_lib/contract/schema")
     else
       echo "run.sh: write-schema-index takes no arguments or exactly --check" >&2; exit 2
     fi ;;

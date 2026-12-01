@@ -46,6 +46,19 @@ read-write in its place, so the container cannot replace any ancestor. After the
 Stale staging directories from killed runs are found by `flock` on each stage's lock file and
 removed at start.
 
+`test_copy_back.py` holds adversarial tests for the copy-back. Run it with:
+
+```bash
+python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_copy_back.py
+```
+
+Known limits:
+
+- The writable output directory has no size quota. Third-party code in `write-schema-index` could
+  fill the cache filesystem until the run ends; `copy_back.py` still refuses oversized output.
+- Hosted CI does not run this harness or `test_copy_back.py`, because the harness is draft-only and
+  is removed when the foundation lane owns `package.json`.
+
 ```bash
 docs/prds/spikes/m/ui-contract/harness/run.sh install              # once, and after a lockfile change
 docs/prds/spikes/m/ui-contract/harness/run.sh test                 # all specs
