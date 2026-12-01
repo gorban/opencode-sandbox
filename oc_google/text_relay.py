@@ -20,6 +20,7 @@ _RELAY_SOURCE = "relay.py"
 _SESSION_SOURCE = "session_relay.py"
 _GOOGLE_ENTRY_SOURCE = "google_relay_entry.py"
 _READY_RECORD = "google-relay.ready"
+_FAILED_RECORD = "google-relay.failed"
 _SESSION_ENTRY = "/source/session_relay.py"
 _SOURCE_NAMES = (_RELAY_SOURCE, _SESSION_SOURCE, _GOOGLE_ENTRY_SOURCE)
 _JOB_NAMES = {"source", "provider", "grant", "proof"}
@@ -108,9 +109,21 @@ class _Custody:
                 raise GoogleRelayConstructionError("retained source changed")
 
     def close(self):
-        for descriptor, _identity in reversed(self._held):
-            os.close(descriptor)
+        descriptors = [descriptor for descriptor, _identity in reversed(self._held)]
         self._held.clear()
+        _close_all(descriptors)
+
+
+def _close_all(descriptors):
+    failure = None
+    for descriptor in descriptors:
+        try:
+            os.close(descriptor)
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
 
 
 @dataclass(frozen=True)
@@ -231,21 +244,24 @@ def _source_path(checkout, relative, *, custody=None):
         walked = []
         for part in parts[:-1]:
             following, identity = _open_dir(current, part, mode=None)
-            info = os.fstat(following)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                os.close(following)
-                raise GoogleRelayConstructionError("untrusted source directory")
-            walked.append(part)
-            parents.append(("/".join(walked), identity))
-            if custody is not None:
-                duplicate = os.dup(following)
-                try:
-                    custody.hold(duplicate, identity)
-                except Exception:
-                    os.close(duplicate)
-                    raise
-            os.close(current)
-            current = following
+            try:
+                info = os.fstat(following)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise GoogleRelayConstructionError("untrusted source directory")
+                walked.append(part)
+                parents.append(("/".join(walked), identity))
+                if custody is not None:
+                    duplicate = os.dup(following)
+                    try:
+                        custody.hold(duplicate, identity)
+                    except BaseException:
+                        os.close(duplicate)
+                        raise
+                os.close(current)
+                current, following = following, None
+            finally:
+                if following is not None:
+                    os.close(following)
         source = _read_file(current, parts[-1], custody=custody)
         if _Identity.from_stat(os.fstat(current)) != parents[-1][1]:
             raise GoogleRelayConstructionError("source parent changed")
@@ -386,10 +402,10 @@ def _verify_authority(snapshot, spec, normalized, job):
 
 def _record_failed_marker(control_fd):
     try:
-        if "google-relay.failed" not in os.listdir(control_fd):
+        if _FAILED_RECORD not in os.listdir(control_fd):
             payload = _json({"schema": "google-relay-failed/v1", "code": "construction_failed"})
-            _write_once(control_fd, "google-relay.failed", payload, 0o400)
-            marker = _read_file(control_fd, "google-relay.failed", mode=0o400, max_size=_MAX_RECORD)
+            _write_once(control_fd, _FAILED_RECORD, payload, 0o400)
+            marker = _read_file(control_fd, _FAILED_RECORD, mode=0o400, max_size=_MAX_RECORD)
             if marker.data != payload:
                 raise GoogleRelayConstructionError("failed record changed")
     except (OSError, GoogleRelayConstructionError):
@@ -407,8 +423,7 @@ def _open_job_layout(job_pin):
             result.append((descriptor, identity))
         return result
     except BaseException:
-        for descriptor in reversed(opened):
-            os.close(descriptor)
+        _close_all(reversed(opened))
         raise
 
 
@@ -455,23 +470,14 @@ def _load_trusted_sources(checkout, custody):
     }
 
 
-def _create_control_directory(job_pin, root_path, before_root):
-    path_fd = control_fd = None
-    path_identity = None
-    path_object = None
+def _configure_control_path(path_fd):
+    os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+    return _Identity.from_stat(os.fstat(path_fd))
+
+
+def _open_control_directory(job_pin, path_identity):
+    control_fd = None
     try:
-        os.mkdir("google-relay-control", 0o700, dir_fd=job_pin.root_fd)
-    except FileExistsError as exc:
-        raise GoogleRelayConstructionError("control directory already exists") from exc
-    try:
-        # A restrictive inherited umask can create mode 000. O_PATH pins that exact inode
-        # without traversal permission; the proc descriptor link changes the pinned object,
-        # not a replaceable basename, before the ordinary descriptor is opened and fchmod'ed.
-        path_fd = os.open("google-relay-control", _OPEN_PATH_DIR, dir_fd=job_pin.root_fd)
-        initial = os.fstat(path_fd)
-        path_object = (initial.st_dev, initial.st_ino)
-        os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
-        path_identity = _Identity.from_stat(os.fstat(path_fd))
         control_fd = os.open("google-relay-control", _OPEN_DIR, dir_fd=job_pin.root_fd)
         os.fchmod(control_fd, 0o700)
         info = os.fstat(control_fd)
@@ -482,6 +488,49 @@ def _create_control_directory(job_pin, root_path, before_root):
                 or _Identity.from_stat(info) != path_identity
                 or (info.st_dev, info.st_ino) != (entry.st_dev, entry.st_ino)):
             raise GoogleRelayConstructionError("invalid directory: google-relay-control")
+        return control_fd, control_id
+    except BaseException:
+        if control_fd is not None:
+            os.close(control_fd)
+        raise
+
+
+def _recover_control_failure(job_pin, path_fd, path_object, control_fd):
+    if control_fd is not None:
+        _record_failed_marker(control_fd)
+        return
+    if path_fd is None or path_object is None:
+        return
+    recovery_fd = None
+    try:
+        os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+        recovery_fd = os.open("google-relay-control", _OPEN_DIR, dir_fd=job_pin.root_fd)
+        recovered = os.fstat(recovery_fd)
+        if (recovered.st_dev, recovered.st_ino) == path_object:
+            _record_failed_marker(recovery_fd)
+    except OSError:
+        pass
+    finally:
+        if recovery_fd is not None:
+            os.close(recovery_fd)
+
+
+def _create_control_directory(job_pin, root_path, before_root):
+    path_fd = control_fd = None
+    path_object = None
+    try:
+        try:
+            os.mkdir("google-relay-control", 0o700, dir_fd=job_pin.root_fd)
+        except FileExistsError as exc:
+            raise GoogleRelayConstructionError("control directory already exists") from exc
+        # A restrictive inherited umask can create mode 000. O_PATH pins that exact inode
+        # without traversal permission; the proc descriptor link changes the pinned object,
+        # not a replaceable basename, before the ordinary descriptor is opened and fchmod'ed.
+        path_fd = os.open("google-relay-control", _OPEN_PATH_DIR, dir_fd=job_pin.root_fd)
+        initial = os.fstat(path_fd)
+        path_object = (initial.st_dev, initial.st_ino)
+        path_identity = _configure_control_path(path_fd)
+        control_fd, control_id = _open_control_directory(job_pin, path_identity)
         os.fsync(job_pin.root_fd)
         changed_root = _Identity.from_stat(os.fstat(job_pin.root_fd))
         if (changed_root.nlink != before_root.nlink + 1 or changed_root.dev != before_root.dev
@@ -496,21 +545,7 @@ def _create_control_directory(job_pin, root_path, before_root):
         result_fd, control_fd = control_fd, None
         return result_fd, control_id
     except Exception:
-        if control_fd is None and path_fd is not None and path_object is not None:
-            recovery_fd = None
-            try:
-                os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
-                recovery_fd = os.open("google-relay-control", _OPEN_DIR, dir_fd=job_pin.root_fd)
-                recovered = os.fstat(recovery_fd)
-                if (recovered.st_dev, recovered.st_ino) == path_object:
-                    _record_failed_marker(recovery_fd)
-            except OSError:
-                pass
-            finally:
-                if recovery_fd is not None:
-                    os.close(recovery_fd)
-        if control_fd is not None:
-            _record_failed_marker(control_fd)
+        _recover_control_failure(job_pin, path_fd, path_object, control_fd)
         raise
     finally:
         if control_fd is not None:
@@ -519,20 +554,23 @@ def _create_control_directory(job_pin, root_path, before_root):
             os.close(path_fd)
 
 
-def _stage_sources(source_fd, trusted, custody):
+def _verify_existing_staged_sources(source_fd, trusted, custody):
     if set(os.listdir(source_fd)) != {_RELAY_SOURCE, _SESSION_SOURCE}:
         raise GoogleRelayConstructionError("source directory is not closed")
-    members = [
+    return [
         _read_file(source_fd, _RELAY_SOURCE, mode=0o444,
                    expected=trusted[_RELAY_SOURCE].data, custody=custody),
         _read_file(source_fd, _SESSION_SOURCE, mode=0o444,
                    expected=trusted[_SESSION_SOURCE].data, custody=custody),
     ]
+
+
+def _stage_google_entry(source_fd, trusted, existing, custody):
     _write_once(source_fd, _GOOGLE_ENTRY_SOURCE, trusted[_GOOGLE_ENTRY_SOURCE].data, 0o444)
-    members.append(_read_file(
+    members = [*existing, _read_file(
         source_fd, _GOOGLE_ENTRY_SOURCE, mode=0o444,
         expected=trusted[_GOOGLE_ENTRY_SOURCE].data, custody=custody,
-    ))
+    )]
     if set(os.listdir(source_fd)) != set(_SOURCE_NAMES):
         raise GoogleRelayConstructionError("staged source is not closed")
     return members
@@ -591,55 +629,49 @@ def _project_relay_args(spec, normalized, job, root_path, slot_index, port, prov
     return result
 
 
-def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, checkout_root=None):
-    """Stage the inert entry and return one validated unprepared relay argv."""
-    if type(spec) is not dict or "_prepared_pod" in spec:
-        raise GoogleRelayConstructionError("prepared relay is outside this gate")
+def _pin_checkout(checkout_root, custody):
+    checkout_path = _safe_absolute(
+        Path(os.path.abspath(__file__)).parent.parent if checkout_root is None else checkout_root,
+    )
+    checkout = _pin(checkout_path, private=False)
     try:
-        normalized = relay_mod._validate_spec(spec)
-    except ValueError as exc:
-        raise GoogleRelayConstructionError("invalid relay specification") from exc
-    if "_prepared_pod" in normalized:
-        raise GoogleRelayConstructionError("prepared relay is outside this gate")
-    root_path = _validate_job(job)
-    _validate_authority(job, slot_index, port, provider_label)
-    job_pin = checkout = None
-    custody = _Custody()
+        if checkout_root is None:
+            loaded = _source_path(checkout, "oc_google/text_relay.py", custody=custody)
+            loaded_path = Path(os.path.abspath(__file__))
+            loaded_info = os.lstat(loaded_path)
+            if (loaded_path != checkout.path / "oc_google/text_relay.py"
+                    or (loaded.identity.dev, loaded.identity.ino) !=
+                    (loaded_info.st_dev, loaded_info.st_ino)):
+                raise GoogleRelayConstructionError("loaded module identity changed")
+        return checkout
+    except BaseException:
+        checkout.close()
+        raise
+
+
+def _close_layout(layout):
+    _close_all(descriptor for descriptor, _identity in layout)
+
+
+def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, layout, custody,
+                           slot_index, port, provider_label):
     control_fd = None
+    (source_fd, source_id), (provider_fd, provider_id), (grant_fd, grant_id), (proof_fd, proof_id) = layout
+    identities = (source_id, provider_id, grant_id, proof_id)
+    directories = {
+        "source": (source_fd, source_id), "provider": (provider_fd, provider_id),
+        "grant": (grant_fd, grant_id), "proof": (proof_fd, proof_id),
+    }
     try:
-        job_pin = _pin(root_path, private=True)
-        if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES:
-            raise GoogleRelayConstructionError("job root is not closed")
-        before_root = job_pin.identity
-        layout = _open_job_layout(job_pin)
-        (source_fd, source_id), (provider_fd, provider_id), (grant_fd, grant_id), (proof_fd, proof_id) = layout
         try:
-            identities = (source_id, provider_id, grant_id, proof_id)
-            directories = {
-                "source": (source_fd, source_id), "provider": (provider_fd, provider_id),
-                "grant": (grant_fd, grant_id), "proof": (proof_fd, proof_id),
-            }
             if len({(item.dev, item.ino) for item in identities}) != len(identities):
                 raise GoogleRelayConstructionError("aliased job layout")
             _verify_job_directories(job_pin, root_path, directories)
-            # The socket pathname and proof bytes are deliberately never opened or read.
-            checkout_path = _safe_absolute(
-                Path(os.path.abspath(__file__)).parent.parent if checkout_root is None else checkout_root,
-            )
-            checkout = _pin(checkout_path, private=False)
-            if checkout_root is None:
-                loaded = _source_path(checkout, "oc_google/text_relay.py", custody=custody)
-                loaded_path = Path(os.path.abspath(__file__))
-                loaded_info = os.lstat(loaded_path)
-                if (loaded_path != checkout.path / "oc_google/text_relay.py"
-                        or (loaded.identity.dev, loaded.identity.ino) != (loaded_info.st_dev, loaded_info.st_ino)):
-                    raise GoogleRelayConstructionError("loaded module identity changed")
             trusted = _load_trusted_sources(checkout, custody)
-            if set(os.listdir(source_fd)) != {_RELAY_SOURCE, _SESSION_SOURCE}:
-                raise GoogleRelayConstructionError("source directory is not closed")
-            control_fd, control_id = _create_control_directory(job_pin, root_path, before_root)
+            existing = _verify_existing_staged_sources(source_fd, trusted, custody)
+            control_fd, control_id = _create_control_directory(job_pin, root_path, job_pin.identity)
             directories["google-relay-control"] = (control_fd, control_id)
-            members = _stage_sources(source_fd, trusted, custody)
+            members = _stage_google_entry(source_fd, trusted, existing, custody)
             ready = _ready_payload(job_pin, checkout, identities, control_id, members)
             _write_once(control_fd, _READY_RECORD, ready, 0o400)
             marker = _read_file(
@@ -657,18 +689,51 @@ def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, c
                                  trusted, staged, marker, custody)
             return result
         finally:
-            for fd in (source_fd, provider_fd, grant_fd, proof_fd):
-                os.close(fd)
-    except Exception as exc:
+            _close_layout(layout)
+    except Exception:
         if control_fd is not None:
             _record_failed_marker(control_fd)
+        raise
+    finally:
+        if control_fd is not None:
+            os.close(control_fd)
+
+
+def construct_unprepared_relay(spec, job, *, slot_index, port, provider_label, checkout_root=None):
+    """Stage the inert entry and return one validated unprepared relay argv."""
+    if type(spec) is not dict or "_prepared_pod" in spec:
+        raise GoogleRelayConstructionError("prepared relay is outside this gate")
+    try:
+        normalized = relay_mod._validate_spec(spec)
+    except ValueError as exc:
+        raise GoogleRelayConstructionError("invalid relay specification") from exc
+    if "_prepared_pod" in normalized:
+        raise GoogleRelayConstructionError("prepared relay is outside this gate")
+    root_path = _validate_job(job)
+    _validate_authority(job, slot_index, port, provider_label)
+    job_pin = checkout = None
+    custody = _Custody()
+    try:
+        job_pin = _pin(root_path, private=True)
+        if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES:
+            raise GoogleRelayConstructionError("job root is not closed")
+        layout = _open_job_layout(job_pin)
+        # The socket pathname and proof bytes are deliberately never opened or read.
+        try:
+            checkout = _pin_checkout(checkout_root, custody)
+        except BaseException:
+            _close_layout(layout)
+            raise
+        return _construct_from_layout(
+            spec, normalized, job, root_path, job_pin, checkout, layout, custody,
+            slot_index, port, provider_label,
+        )
+    except Exception as exc:
         if isinstance(exc, GoogleRelayConstructionError):
             raise
         raise GoogleRelayConstructionError("Google relay construction failed") from exc
     finally:
         custody.close()
-        if control_fd is not None:
-            os.close(control_fd)
         if checkout is not None:
             checkout.close()
         if job_pin is not None:

@@ -372,11 +372,69 @@ class ConstructionTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
 
+    def test_source_parent_duplicate_failure_closes_every_descriptor(self):
+        checkout = text_relay._pin(self.checkout, private=False)
+        custody = text_relay._Custody()
+        real_dup = text_relay.os.dup
+        calls = 0
+
+        def fail_second_dup(descriptor):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("injected source parent duplicate failure")
+            return real_dup(descriptor)
+
+        before = set(os.listdir("/proc/self/fd"))
+        try:
+            with patch.object(text_relay.os, "dup", side_effect=fail_second_dup), \
+                    self.assertRaises(OSError):
+                text_relay._source_path(
+                    checkout, "oc_openai/managed/relay.py", custody=custody,
+                )
+            self.assertEqual(calls, 2)
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        finally:
+            custody.close()
+            checkout.close()
+
     def test_preflight_rejects_extra_source_without_creating_control(self):
         (self.job.source_dir / "unexpected").write_text("x")
         with self.assertRaises(text_relay.GoogleRelayConstructionError):
             self._construct()
         self.assertFalse((self.root / "google-relay-control").exists())
+
+    def test_invalid_existing_sources_fail_preflight_without_control_mutation(self):
+        for name in ("relay.py", "session_relay.py"):
+            for defect in ("mode", "bytes", "hardlink"):
+                with self.subTest(name=name, defect=defect):
+                    temporary = tempfile.TemporaryDirectory(
+                        prefix="oc-google-preflight-source-", dir="/tmp",
+                    )
+                    self.addCleanup(temporary.cleanup)
+                    root = Path(temporary.name)
+                    job = _SessionJob(root, "inc_" + "9" * 32)
+                    job.prepare()
+                    target = job.source_dir / name
+                    holder = None
+                    if defect == "mode":
+                        target.chmod(0o644)
+                    elif defect == "bytes":
+                        target.chmod(0o600)
+                        target.write_bytes(b"tampered\n")
+                        target.chmod(0o444)
+                    else:
+                        holder = tempfile.TemporaryDirectory(
+                            prefix="oc-google-preflight-hardlink-", dir="/tmp",
+                        )
+                        self.addCleanup(holder.cleanup)
+                        os.link(target, Path(holder.name) / name)
+                    with self.assertRaises(text_relay.GoogleRelayConstructionError):
+                        text_relay.construct_unprepared_relay(
+                            _spec(), job, slot_index=1, port=8401,
+                            provider_label="google/personal", checkout_root=self.checkout,
+                        )
+                    self.assertFalse((root / "google-relay-control").exists())
 
     def test_preflight_rejects_extra_job_root_child(self):
         (self.root / "unexpected").mkdir()
@@ -584,6 +642,63 @@ class ConstructionTests(unittest.TestCase):
                 self.assertRaises(text_relay.GoogleRelayConstructionError):
             self._construct()
         self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_layout_close_failure_records_terminal_marker(self):
+        real_layout = text_relay._open_job_layout
+        real_close = text_relay.os.close
+        captured = []
+        injected = False
+
+        def capture_layout(job_pin):
+            layout = real_layout(job_pin)
+            captured.extend(descriptor for descriptor, _identity in layout)
+            return layout
+
+        def close_then_fail_once(descriptor):
+            nonlocal injected
+            if descriptor in captured and not injected:
+                injected = True
+                real_close(descriptor)
+                raise OSError("injected post-success layout close failure")
+            return real_close(descriptor)
+
+        with patch.object(text_relay, "_open_job_layout", side_effect=capture_layout), \
+                patch.object(text_relay.os, "close", side_effect=close_then_fail_once), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertTrue(injected)
+        self.assertEqual(
+            set(path.name for path in (self.root / "google-relay-control").iterdir()),
+            {"google-relay.ready", "google-relay.failed"},
+        )
+
+    def test_layout_close_failure_closes_remaining_layout(self):
+        real_layout = text_relay._open_job_layout
+        real_close = text_relay.os.close
+        captured = []
+        injected = False
+
+        def capture_layout(job_pin):
+            layout = real_layout(job_pin)
+            captured.extend(descriptor for descriptor, _identity in layout)
+            return layout
+
+        def close_then_fail_once(descriptor):
+            nonlocal injected
+            if descriptor in captured and not injected:
+                injected = True
+                real_close(descriptor)
+                raise OSError("injected layout close failure")
+            return real_close(descriptor)
+
+        with patch.object(text_relay, "_open_job_layout", side_effect=capture_layout), \
+                patch.object(text_relay.os, "close", side_effect=close_then_fail_once), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertTrue(injected)
+        for descriptor in captured:
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
 
     def test_staged_entry_and_ready_record_remain_pinned_through_builder(self):
         real_open = text_relay.os.open
