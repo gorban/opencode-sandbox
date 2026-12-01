@@ -214,11 +214,14 @@ class SonarWorkflowTests(unittest.TestCase):
         runbook = self.prose((ci.ROOT / 'docs/sonar-ci.md').read_text())
         self.assertNotIn('(b) requires', table)
         self.assertNotIn('`main` moved before the scan | Skips with a notice | The newer run', table)
-        self.assertIn('`main` moved before the scan | Skips with a notice | On `main`, the newer '
-                      'run publishes. For a PR, re-run its producer or wait for its next push',
-                      table)
-        self.assertIn("A PR's producer does not run again when only `main` moves", table)
-        self.assertIn('a change to `main` does not', runbook)
+        # sonar-ci-moving-main: merges no longer stop a run, and a dispatched retry replaces the
+        # manual re-run, so the table and the runbook say so.
+        self.assertIn('`main` moved before the scan | A PR binds to the newest `main` if its merge base '
+                      'is unchanged', table)
+        self.assertIn('`retry` dispatches the workflow again, up to twice', table)
+        self.assertNotIn("A PR's producer does not run again when only `main` moves", table)
+        self.assertIn('three dispatched retries could not use a newer `main`', runbook)
+        self.assertIn('The branch need not be updated', table)
 
     def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
@@ -240,23 +243,29 @@ class SonarWorkflowTests(unittest.TestCase):
     def test_consumer_is_loaded_from_main_only_and_dormant_until_switched_on(self):
         self.assertEqual(self.consumer['name'], ['oc-sandbox sonar analysis'])
         self.assertEqual(stripped(self.consumer['on']), [
-            'workflow_run:', 'workflows: [oc-sandbox sonar coverage]', 'types: [completed]'])
+            'workflow_run:', 'workflows: [oc-sandbox sonar coverage]', 'types: [completed]',
+            'workflow_dispatch:', 'inputs:',
+            'producer_run:', 'description: A successful pull request run of oc-sandbox sonar coverage',
+            'required: true', 'type: string',
+            'attempt:', 'description: Retry number, set by the retry job', 'required: false',
+            "default: '1'", 'type: string'])
         self.assertEqual(self.consumer['permissions'], ['{}'])
         self.assertIn('cancel-in-progress: false', stripped(self.consumer['concurrency']))
         gate = stripped(self.job('validate')['if'])
         self.assertEqual(gate, [
             '>-',
             "vars.SONAR_CI_ANALYSIS == 'on'",
-            "&& github.event.workflow_run.conclusion == 'success'",
+            "&& (github.event_name == 'workflow_dispatch'",
+            "|| github.event.workflow_run.conclusion == 'success'",
             "&& github.event.workflow_run.path == '.github/workflows/sonar-coverage.yml'",
-            "&& (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')",
+            "&& (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push'))",
         ])
         self.assertEqual(self.job('scan')['if'], [
             "${{ needs.validate.result == 'success' && needs.validate.outputs.skip != 'true' }}"])
         self.assertEqual(self.job('scan')['needs'], ['validate'])
 
     def test_only_the_scan_step_holds_the_token_and_only_scan_has_the_environment(self):
-        self.assertEqual(list(self.consumer_jobs), ['validate', 'scan'])
+        self.assertEqual(list(self.consumer_jobs), ['validate', 'scan', 'retry'])
         self.assertNotIn('environment', self.job('validate'))
         self.assertNotIn('secrets.', '\n'.join(self.consumer_jobs['validate']))
         self.assertEqual(self.job('scan')['environment'], ['sonar-analysis'])
@@ -270,6 +279,33 @@ class SonarWorkflowTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertEqual(stripped(self.job(name)['permissions']),
                                  ['actions: read', 'contents: read', 'pull-requests: read'])
+
+    def test_retry_job_runs_no_repository_code_and_only_dispatches_this_workflow(self):
+        # The retry job is the only one with actions: write. It reads no artifact and checks out
+        # nothing, so no PR byte reaches it, and it stops after three tries.
+        retry = self.job('retry')
+        body = '\n'.join(self.consumer_jobs['retry'])
+        self.assertEqual(stripped(retry['permissions']), ['actions: write'])
+        self.assertEqual(stripped(retry['needs']), ['[validate, scan]'])
+        self.assertNotIn('environment', retry)
+        for forbidden in ('actions/checkout', 'download-artifact', 'upload-artifact', 'secrets.', 'trusted/',
+                          'sonar_ci.py', 'pull_request.', 'head_branch', 'head_sha'):
+            self.assertNotIn(forbidden, body)
+        self.assertIn('GH_TOKEN: ${{ github.token }}', body)
+        self.assertIn('exec gh workflow run sonar-analysis.yml --repo "$GITHUB_REPOSITORY" --ref main', body)
+        self.assertIn('(( ATTEMPT >= 3 ))', body)
+        self.assertIn('=~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$', body)
+        self.assertEqual(self.consumer_text.count('actions: write'), 1)
+        self.assertIn("needs.scan.outputs.retry == 'true'", ' '.join(stripped(retry['if'])))
+
+    def test_a_retry_has_its_own_group_and_reads_the_named_producer_run(self):
+        group = ' '.join(stripped(self.consumer['concurrency']))
+        self.assertIn("github.event_name == 'workflow_dispatch' && format('retry-{0}', inputs.producer_run)", group)
+        self.assertIn("github.event.workflow_run.event == 'push' && 'main'", group)
+        self.assertIn('run-id: ${{ inputs.producer_run || github.event.workflow_run.id }}',
+                      '\n'.join(self.consumer_jobs['validate']))
+        scan = '\n'.join(self.consumer_jobs['scan'])
+        self.assertIn("if: ${{ steps.prepare.outputs.skip != 'true' && steps.verify.outputs.skip != 'true' }}", scan)
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
         uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]

@@ -115,7 +115,7 @@ Sonar settings.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| PR has no Sonar check | Producer failed, fork run awaiting approval, or the run stopped because `main` moved while it ran. A push to the PR starts its own new run, but a change to `main` does not | Fix tests, approve, or re-run the PR's producer (updating the branch is not needed) |
+| PR has no Sonar check | Producer failed, fork run awaiting approval, or three dispatched retries could not use a newer `main` while merges kept landing. A push to the PR starts its own new run | Fix tests, approve, or re-run the PR's producer when merges are quiet (updating the branch is not needed) |
 | "No verified K1-A baseline for main" | The `main` consumer failed or has not finished | Re-run the `main` producer, then re-run the PR's producer |
 | Authentication failure | Token expired or revoked | The owner rotates `SONAR_TOKEN` in the environment |
 | "Git tree contains an unsupported file mode or path", or "exceeds size limits" | The tree has a path or size the consumer refuses. The repository-tree test in `tests/test_sonar_ci.py` should have failed on the PR that added it | Roll back the switch if it is on. Rename the path, or change the bounds in `tools/ci/sonar_checkout.py` in a reviewed PR |

@@ -109,30 +109,53 @@ class StrictInputTest(unittest.TestCase):
                 ci.workflow_run()
 
 
+NEWER = 'd' * 40
+
+
+def main_api(tip, status='ahead', behind_by=0):
+    """GitHub's main ref and compare answers, with main at `tip`."""
+    def read(endpoint):
+        if endpoint == 'git/ref/heads/main':
+            return {'object': {'sha': tip}}
+        if endpoint.startswith('compare/'):
+            return {'status': status, 'behind_by': behind_by}
+        raise AssertionError(endpoint)
+    return read
+
+
 class BindingTest(unittest.TestCase):
-    def bind(self, tip, workflow_sha, trusted_head):
+    def bind(self, tip, workflow_sha, trusted_head, **compare):
         completed = SimpleNamespace(stdout=trusted_head + '\n')
         with actions_env(sha=workflow_sha), \
-                patch.object(cloud, 'github', return_value={'object': {'sha': tip}}), \
+                patch.object(cloud, 'github', side_effect=main_api(tip, **compare)), \
                 patch.object(ci.subprocess, 'run', return_value=completed):
             return ci.bind_main(Path('trusted'))
 
     def test_trusted_code_is_the_bound_main(self):
         self.assertEqual(self.bind(MAIN, MAIN, MAIN), MAIN)
 
-    def test_main_moving_before_binding_stops_without_publishing(self):
-        for workflow_sha, trusted_head in ((OLD, OLD), (MAIN, OLD), (OLD, MAIN)):
-            with self.subTest(workflow=workflow_sha, trusted=trusted_head), self.assertRaises(ci.Skip):
-                self.bind(MAIN, workflow_sha, trusted_head)
+    def test_main_moved_on_by_merges_still_binds_the_trusted_commit(self):
+        # Merges landing during a run no longer stop it: it keeps the main it was created for.
+        self.assertEqual(self.bind(NEWER, MAIN, MAIN), MAIN)
 
-    def test_push_runs_publish_only_the_tip(self):
+    def test_trusted_checkout_must_be_the_workflow_commit_and_main_must_contain_it(self):
+        for workflow_sha, trusted_head in ((MAIN, OLD), (OLD, MAIN), ('short', 'short')):
+            with self.subTest(workflow=workflow_sha, trusted=trusted_head), self.assertRaises(PublishError):
+                self.bind(MAIN, workflow_sha, trusted_head)
+        for status, behind_by in (('diverged', 1), ('behind', 3), ('ahead', 1), ('identical', 0)):
+            with self.subTest(status=status), \
+                    self.assertRaisesRegex(PublishError, 'no longer contains the approved base'):
+                self.bind(NEWER, MAIN, MAIN, status=status, behind_by=behind_by)
+
+    def test_push_runs_publish_their_own_commit(self):
         with patch.object(checkout, 'resolve', return_value=MAIN_REVISION) as resolve:
             push = producer_run(event='push', head_sha=MAIN, head_branch='main')
             self.assertEqual(ci.revision_for(push, MAIN, None), MAIN_REVISION)
-            resolve.assert_called_once_with(cloud.github, MAIN, MAIN)
+            resolve.assert_called_once_with(cloud.github, MAIN, MAIN, base_moved_ok=True)
             stale = producer_run(event='push', head_sha=OLD, head_branch='main')
-            with self.assertRaises(ci.Skip):
+            with self.assertRaises(ci.Skip) as skipped:
                 ci.revision_for(stale, MAIN, None)
+            self.assertFalse(skipped.exception.retry)
             with self.assertRaises(PublishError):
                 ci.revision_for(push, MAIN, 7)
             feature = {**push, 'head_branch': 'feature'}
@@ -142,7 +165,8 @@ class BindingTest(unittest.TestCase):
     def test_pr_identity_comes_from_github_not_the_artifact(self):
         with patch.object(checkout, 'resolve', return_value=PR_REVISION) as resolve:
             self.assertEqual(ci.revision_for(producer_run(), MAIN, 7), PR_REVISION)
-            resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7, pr_base_current=False)
+            resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7, pr_base_current=False,
+                                            base_moved_ok=True)
             # A fork event has no pull_requests list; the claimed number is still resolved.
             other = producer_run(head_repository={'full_name': 'other/fork'})
             with self.assertRaises(PublishError):
@@ -155,6 +179,13 @@ class BindingTest(unittest.TestCase):
         with patch.object(checkout, 'resolve', side_effect=PublishError('stale')), \
                 self.assertRaises(PublishError):
             ci.revision_for(run, MAIN, 8)
+
+    def test_a_pushed_or_closed_pr_skips_without_a_retry(self):
+        # Its newer head has its own producer run; a closed PR needs none.
+        with patch.object(checkout, 'resolve', side_effect=checkout.Moved('moved')), \
+                self.assertRaises(ci.Skip) as skipped:
+            ci.revision_for(producer_run(), MAIN, 7)
+        self.assertFalse(skipped.exception.retry)
 
 
 def git(repo, *args):
@@ -223,6 +254,48 @@ class NewCoverableTest(unittest.TestCase):
                    f'{lines}</lines></class></classes></package></packages></coverage>').encode()
             self.assertEqual(ci.new_coverable(repo, env, merge_base, revision, xml), 1)
 
+    def test_checkout_binds_the_approved_main_after_main_moves_on(self):
+        # Merges after binding used to fail with "Fetched revisions differ". The consumer now
+        # analyzes against the bound main, which the fetched main must still contain.
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / 'origin'
+            origin.mkdir()
+            git(origin, 'init', '-q', '-b', 'main')
+            (origin / 'oc_controller.py').write_text('a = 1\n')
+            branch_point = git(origin, 'commit', '-qm', 'base', '--allow-empty')
+            git(origin, 'add', '.')
+            bound = git(origin, 'commit', '-qm', 'bound main')
+            git(origin, 'checkout', '-q', '-b', 'pr')
+            (origin / 'oc_controller.py').write_text('a = 1\nb = 2\n')
+            head = git(origin, 'commit', '-qam', 'pr')
+            git(origin, 'update-ref', 'refs/pull/7/head', head)
+            git(origin, 'checkout', '-q', 'main')
+            (origin / 'other.py').write_text('x = 1\n')
+            git(origin, 'add', '.')
+            git(origin, 'commit', '-qm', 'a later merge')
+            for name, revision in (('pr', checkout.Revision(head, bound, 7, 'pr', FORK)),
+                                   ('main', checkout.Revision(bound, bound))):
+                with self.subTest(name), patch.object(checkout, 'ORIGIN', str(origin)):
+                    work = root / f'work-{name}'
+                    work.mkdir()
+                    with self.assertRaisesRegex(PublishError, 'Fetched revisions differ'):
+                        checkout.checkout(work, revision)
+                    work = root / f'moved-{name}'
+                    work.mkdir()
+                    repo, env, merge_base = checkout.checkout(work, revision, base_moved_ok=True)
+                    self.assertEqual(merge_base, bound)
+                    self.assertEqual(checkout.git(repo, env, 'rev-parse', 'refs/remotes/origin/main').decode().strip(),
+                                     bound)
+            git(origin, 'checkout', '-q', '--orphan', 'rewritten')
+            git(origin, 'commit', '-qm', 'unrelated history', '--allow-empty')
+            git(origin, 'branch', '-qf', 'main', 'rewritten')
+            work = root / 'rewritten'
+            work.mkdir()
+            with patch.object(checkout, 'ORIGIN', str(origin)), self.assertRaises(PublishError):
+                checkout.checkout(work, checkout.Revision(head, bound, 7, 'pr', FORK), base_moved_ok=True)
+            self.assertNotEqual(branch_point, bound)
+
     def test_main_runs_have_no_pr_count(self):
         self.assertIsNone(ci.new_coverable(None, None, MAIN, MAIN_REVISION, b''))
 
@@ -271,8 +344,10 @@ def consumer_run(run_id, **changes):
 
 
 class BaselineTest(unittest.TestCase):
-    def github(self, runs, artifacts):
+    def github(self, runs, artifacts, tip=MAIN):
         def read(endpoint):
+            if endpoint == 'git/ref/heads/main' or endpoint.startswith('compare/'):
+                return main_api(tip)(endpoint)
             if endpoint.startswith('actions/workflows/'):
                 self.assertIn(f'head_sha={MAIN}', endpoint)
                 return {'workflow_runs': runs}
@@ -296,6 +371,13 @@ class BaselineTest(unittest.TestCase):
                 self.assertRaisesRegex(PublishError, 'No verified K1-A baseline'):
             ci.find_baseline(MAIN, wait=0)
 
+    def test_missing_baseline_for_a_superseded_main_asks_for_a_retry(self):
+        # The bound main's own run may have been skipped for a newer main; that is not an error.
+        with patch.object(cloud, 'github', side_effect=self.github([consumer_run(1)], {}, tip=NEWER)), \
+                self.assertRaises(ci.Skip) as skipped:
+            ci.find_baseline(MAIN, wait=0)
+        self.assertTrue(skipped.exception.retry)
+
     def record(self, **changes):
         value = {'schema': 1, 'main': MAIN, 'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
                  'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-11-30T00:00:00+00:00',
@@ -308,8 +390,9 @@ class BaselineTest(unittest.TestCase):
             directory = validated(root)
             work = root / 'work'
             work.mkdir()
-            ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'identity': {'trusted': MAIN},
-                                                'policy': {'gate': 1}, 'baseline_run': 9, 'baseline': None})
+            ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN,
+                                                'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
+                                                'baseline_run': 9, 'baseline': None})
             (root / 'baseline').mkdir()
             ci.write_json(root / 'baseline/baseline.json', record)
             metrics = Mock()
@@ -340,6 +423,144 @@ class BaselineTest(unittest.TestCase):
         with patch.object(cloud, 'sonar', return_value={'component': {'path': 'x', 'measures': []}}):
             with self.assertRaises(PublishError):
                 cloud.verify_metrics(MAIN_REVISION, {'oc_controller.py': CORE_COUNTS}, {'oc_controller.py'})
+
+
+class LateBindingTest(unittest.TestCase):
+    """Merges landing during a run: a PR binds to the newest main, and moving main is not an error."""
+
+    LATE = checkout.Revision(HEAD, NEWER, 7, 'fix/core', FORK)
+
+    def prepare(self, merge_base=OLD, pr=7):
+        with actions_env() as root:
+            changes = {} if pr else {'pr': None, 'event': 'push', 'head': MAIN, 'branch': 'main',
+                                     'repository': checkout.REPOSITORY, 'merge_base': MAIN, 'new_coverable': None}
+            directory = validated(root, **changes)
+            run = producer_run() if pr else producer_run(event='push', head_sha=MAIN, head_branch='main')
+            bound = self.LATE if pr else MAIN_REVISION
+            with patch.object(ci, 'workflow_run', return_value=run), \
+                    patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', return_value=NEWER) as tip, \
+                    patch.object(ci, 'revision_for', return_value=bound) as resolved, \
+                    patch.object(checkout, 'checkout', return_value=(root, {}, merge_base)) as fetched, \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'find_baseline', return_value=9) as found:
+                ci.prepare(SimpleNamespace(trusted=Path('trusted'), input=directory, work=root / 'work'))
+                state = json.loads((root / 'work/state.json').read_text())
+                return state, outputs(root), tip, resolved, fetched, found
+
+    def test_a_pr_binds_to_the_newest_main_that_keeps_its_merge_base(self):
+        state, out, tip, resolved, fetched, found = self.prepare()
+        tip.assert_called_once_with(cloud.github, MAIN)
+        resolved.assert_called_once_with(producer_run(), NEWER, 7)
+        self.assertEqual(fetched.call_args.args[1], self.LATE)
+        self.assertEqual(fetched.call_args.kwargs, {'base_moved_ok': True})
+        found.assert_called_once_with(NEWER)
+        self.assertEqual((state['base'], state['identity']['trusted'], out['main']), (NEWER, NEWER, NEWER))
+
+    def test_a_main_run_analyzes_its_own_commit(self):
+        state, out, tip, _resolved, fetched, found = self.prepare(merge_base=MAIN, pr=None)
+        tip.assert_not_called()
+        found.assert_not_called()
+        self.assertEqual(fetched.call_args.args[1], MAIN_REVISION)
+        self.assertEqual((state['base'], out['main']), (MAIN, MAIN))
+
+    def test_a_changed_merge_base_asks_for_a_retry(self):
+        with self.assertRaises(ci.Skip) as skipped:
+            self.prepare(merge_base='e' * 40)
+        self.assertTrue(skipped.exception.retry)
+
+    def verify(self, record, latest, tip=NEWER):
+        with actions_env() as root:
+            directory = validated(root)
+            work = root / 'work'
+            work.mkdir()
+            ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': NEWER,
+                                                'identity': {'trusted': NEWER}, 'policy': {'gate': 1},
+                                                'baseline_run': 9, 'baseline': None})
+            (root / 'baseline').mkdir()
+            ci.write_json(root / 'baseline/baseline.json', {
+                'schema': 1, 'main': NEWER, 'identity': {'trusted': NEWER}, 'policy': {'gate': 1},
+                'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-12-01T00:00:00+00:00',
+                'measures': {core: CORE_COUNTS for core in wheel.CORES}, **record})
+            with patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
+                    patch.object(checkout, 'main_at_or_after', return_value=tip), \
+                    patch.object(cloud, 'verify_metrics'):
+                ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
+            return json.loads((work / 'state.json').read_text())
+
+    def test_late_bound_baseline_is_verified_like_any_other(self):
+        self.assertEqual(self.verify({}, ('A' * 12, NEWER))['baseline'], 'A' * 12)
+
+    def test_a_newer_harness_or_a_newer_published_main_asks_for_a_retry(self):
+        for name, record, latest, tip in (
+            ('harness changed', {'identity': {'trusted': NEWER, 'scanner': 'newer'}}, ('A' * 12, NEWER), NEWER),
+            ('newer main published', {}, ('B' * 12, 'e' * 40), 'e' * 40),
+        ):
+            with self.subTest(name), self.assertRaises(ci.Skip) as skipped:
+                self.verify(record, latest, tip)
+            self.assertTrue(skipped.exception.retry)
+
+    def test_other_baseline_mismatches_still_fail(self):
+        for name, record, latest in (
+            ('analysis at the same main', {}, ('Z' * 12, NEWER)),
+            ('record for another main', {'main': OLD}, ('A' * 12, NEWER)),
+            ('other policy', {'policy': {'gate': 2}}, ('A' * 12, NEWER)),
+            ('claims another trusted main', {'identity': {'trusted': OLD}}, ('A' * 12, NEWER)),
+        ):
+            with self.subTest(name), self.assertRaises(PublishError):
+                self.verify(record, latest)
+
+    def admit(self, latest, tip=NEWER, resolved=None):
+        state = {'base': NEWER, 'policy': {'gate': 1}, 'baseline': 'A' * 12}
+        with patch.object(ci, 'revision_for', return_value=resolved or self.LATE) as revision_for, \
+                patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
+                patch.object(checkout, 'main_at_or_after', return_value=tip):
+            ci.admitted(producer_run(), receipt(), state, self.LATE)
+        revision_for.assert_called_once_with(producer_run(), NEWER, 7)
+
+    def test_merges_during_the_scan_alone_do_not_stop_it(self):
+        self.admit(('A' * 12, NEWER), tip='e' * 40)
+
+    def test_scan_admission_retries_after_a_newer_main_analysis_and_fails_otherwise(self):
+        with self.assertRaises(ci.Skip) as skipped:
+            self.admit(('B' * 12, 'e' * 40), tip='e' * 40)
+        self.assertTrue(skipped.exception.retry)
+        with self.assertRaisesRegex(PublishError, 'latest main analysis changed'):
+            self.admit(('Z' * 12, NEWER))
+        with self.assertRaisesRegex(PublishError, 'no longer matches'):
+            self.admit(('A' * 12, NEWER), resolved=PR_REVISION)
+
+
+class RetryDispatchTest(unittest.TestCase):
+    def dispatched(self, inputs, api_run):
+        with TemporaryDirectory() as directory:
+            event = Path(directory) / 'event.json'
+            event.write_text(json.dumps({'inputs': inputs}))
+            env = {'GITHUB_EVENT_PATH': str(event), 'GITHUB_EVENT_NAME': 'workflow_dispatch'}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(cloud, 'github', return_value=api_run) as read:
+                return ci.workflow_run(), read
+
+    def test_a_retry_reads_the_named_pull_request_producer_run_from_github(self):
+        run, read = self.dispatched({'producer_run': '41', 'attempt': '2'}, producer_run())
+        self.assertEqual(run, producer_run())
+        read.assert_called_once_with('actions/runs/41')
+
+    def test_a_retry_names_only_a_successful_pull_request_producer_run_here(self):
+        cases = (
+            ({'producer_run': '41x'}, producer_run()),
+            ({'producer_run': '0'}, producer_run()),
+            ({}, producer_run()),
+            ({'producer_run': '42'}, producer_run()),
+            ({'producer_run': '41'}, producer_run(event='push', head_branch='main', head_sha=MAIN)),
+            ({'producer_run': '41'}, producer_run(conclusion='failure')),
+            ({'producer_run': '41'}, producer_run(path='.github/workflows/other.yml')),
+            ({'producer_run': '41'}, producer_run(repository={'full_name': 'someone/else'})),
+        )
+        for inputs, api_run in cases:
+            with self.subTest(inputs=inputs, run=api_run), self.assertRaises(PublishError):
+                self.dispatched(inputs, api_run)
 
 
 class CoverageRuleTest(unittest.TestCase):
@@ -521,7 +742,7 @@ class TrustedMeasurementTest(unittest.TestCase):
         directory = validated(root)
         work = root / 'work'
         work.mkdir()
-        ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'identity': {}, 'policy': {'gate': 1},
+        ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN, 'identity': {}, 'policy': {'gate': 1},
                                             'baseline_run': 9, 'baseline': 'A' * 12})
         return SimpleNamespace(input=directory, work=work, output=root / 'baseline-out')
 
@@ -614,9 +835,11 @@ class TrustedMeasurementTest(unittest.TestCase):
                 ci.scan(opts)
 
     def test_skip_is_reported_as_an_output(self):
-        with actions_env() as root, patch.object(ci, 'prepare', side_effect=ci.Skip('moved')):
-            self.assertEqual(ci.main(['prepare', '--input', 'in', '--work', 'w']), 0)
-            self.assertEqual(outputs(root), {'skip': 'true'})
+        for retry in (False, True):
+            with self.subTest(retry=retry), actions_env() as root, \
+                    patch.object(ci, 'prepare', side_effect=ci.Skip('moved', retry=retry)):
+                self.assertEqual(ci.main(['prepare', '--input', 'in', '--work', 'w']), 0)
+                self.assertEqual(outputs(root), {'skip': 'true', 'retry': str(retry).lower()})
 
 
 class GitHubTransportTest(unittest.TestCase):

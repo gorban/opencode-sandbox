@@ -192,6 +192,46 @@ class CheckoutTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             checkout.resolve(read, HEAD, 'e' * 40, 36, pr_base_current=False)
 
+    def test_consumer_accepts_a_main_moved_on_by_merges_but_not_a_rewritten_one(self):
+        # Merges landing during a K1-A run failed it with "The approved base is no longer the
+        # current upstream main". The consumer now needs only that main still contains the base.
+        pr = github_pr()
+        newer = 'f' * 40
+        answers = {'status': 'ahead', 'behind_by': 0}
+        asked = []
+
+        def read(endpoint):
+            asked.append(endpoint)
+            if endpoint == 'git/ref/heads/main':
+                return {'object': {'sha': newer}}
+            if endpoint == f'compare/{BASE}...{newer}?per_page=1&page=2':
+                return answers
+            return pr
+
+        self.assertEqual(checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False, base_moved_ok=True),
+                         REVISION)
+        self.assertIn(f'compare/{BASE}...{newer}?per_page=1&page=2', asked)
+        self.assertEqual(checkout.resolve(read, BASE, BASE, base_moved_ok=True), checkout.Revision(BASE, BASE))
+        with self.assertRaisesRegex(PublishError, 'no longer the current upstream main'):
+            checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)  # the publisher's rule
+        for status, behind_by in (('diverged', 2), ('behind', 1), ('identical', 0)):
+            answers.update(status=status, behind_by=behind_by)
+            with self.subTest(status=status), self.assertRaisesRegex(PublishError, 'no longer contains'):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False, base_moved_ok=True)
+
+    def test_a_pushed_or_closed_pr_is_reported_as_moved(self):
+        pr = github_pr()
+
+        def read(endpoint):
+            return {'object': {'sha': BASE}} if endpoint == 'git/ref/heads/main' else pr
+
+        for side, change in ((pr, {'state': 'closed'}), (pr['head'], {'sha': 'd' * 40})):
+            with self.subTest(change=change), patch.dict(side, change), self.assertRaises(checkout.Moved):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        with patch.dict(pr['base'], {'ref': 'release'}), self.assertRaises(PublishError) as caught:
+            checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        self.assertNotIsInstance(caught.exception, checkout.Moved)
+
     def test_tree_rejects_links_submodules_and_unsafe_paths(self):
         for mode, kind, path in [
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
