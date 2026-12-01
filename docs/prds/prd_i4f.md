@@ -299,7 +299,7 @@ routing, exposure or revocation goes through both reviews before use by another 
 ## Ordinary GPT and Gemini launch
 
 - [ ] Review the inert Google provider-local relay construction staged by
-  `codex/google-local-relay-stage` under its
+  PR #210 under its
   [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
   [R8B amendment](spikes/i4f/google-local-relay/CONSTRUCTION_AMENDMENT_GATE1.md).
   This slice pins and closes the three-file source manifest,

@@ -6,7 +6,7 @@ import sys
 
 INERT_REFUSAL = "google_relay_inert_refusal\n"
 _INCARNATION = re.compile(r"inc_[0-9a-f]{32}\Z", re.ASCII)
-_DECIMAL = re.compile(r"[1-9][0-9]{0,18}\Z", re.ASCII)
+_DECIMAL = re.compile(r"[1-9]\d{0,18}\Z", re.ASCII)
 _MAX_INTEGER = 2**63 - 1
 
 
@@ -30,7 +30,7 @@ def parse_args(argv):
     return incarnation, generation, deadline, int(port_text)
 
 
-def refuse(argv, stdout, stderr):
+def refuse(argv, _stdout, stderr):
     try:
         parse_args(argv)
     except _UsageError:

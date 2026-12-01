@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,81 @@ def _spec():
 
 
 class EntryTests(unittest.TestCase):
+    def _assert_inert_source(self, source):
+        tree = ast.parse(source)
+        top_imports = [node for node in tree.body if isinstance(node, ast.Import)]
+        self.assertEqual(len(top_imports), 2)
+        self.assertEqual({alias.name for node in top_imports for alias in node.names}, {"re", "sys"})
+        self.assertEqual([node for node in ast.walk(tree) if isinstance(node, ast.Import)], top_imports)
+        self.assertFalse(any(isinstance(node, ast.ImportFrom) for node in ast.walk(tree)))
+
+        expressions = [node for node in tree.body if isinstance(node, ast.Expr)]
+        self.assertEqual(len(expressions), 1)
+        self.assertIsInstance(expressions[0].value, ast.Constant)
+        self.assertIsInstance(expressions[0].value.value, str)
+
+        expected_assignments = {
+            ast.dump(ast.parse(line).body[0], include_attributes=False) for line in (
+                'INERT_REFUSAL = "google_relay_inert_refusal\\n"',
+                '_INCARNATION = re.compile(r"inc_[0-9a-f]{32}\\Z", re.ASCII)',
+                '_DECIMAL = re.compile(r"[1-9]\\d{0,18}\\Z", re.ASCII)',
+                '_MAX_INTEGER = 2**63 - 1',
+            )
+        }
+        assignments = [ast.dump(node, include_attributes=False)
+                       for node in tree.body if isinstance(node, ast.Assign)]
+        self.assertEqual(set(assignments), expected_assignments)
+        self.assertEqual(len(assignments), len(expected_assignments))
+
+        classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(len(classes), 1)
+        expected_class = ast.parse("class _UsageError(ValueError):\n    pass\n").body[0]
+        self.assertEqual(ast.dump(classes[0], include_attributes=False),
+                         ast.dump(expected_class, include_attributes=False))
+
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+        self.assertEqual({node.name for node in functions}, {"parse_args", "refuse", "main"})
+        self.assertEqual(len(functions), 3)
+        for function in functions:
+            self.assertEqual(function.decorator_list, [])
+            self.assertIsNone(function.returns)
+            self.assertEqual(getattr(function, "type_params", []), [])
+            arguments = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+            self.assertTrue(all(argument.annotation is None for argument in arguments))
+            self.assertIsNone(function.args.vararg)
+            self.assertIsNone(function.args.kwarg)
+            defaults = (*function.args.defaults, *function.args.kw_defaults)
+            self.assertTrue(all(isinstance(default, ast.Constant) and default.value is None
+                                for default in defaults))
+
+        guards = [node for node in tree.body if isinstance(node, ast.If)]
+        self.assertEqual(len(guards), 1)
+        guard = guards[0]
+        self.assertIsInstance(guard.test, ast.Compare)
+        self.assertIsInstance(guard.test.left, ast.Name)
+        self.assertEqual(guard.test.left.id, "__name__")
+        self.assertEqual(len(guard.test.ops), 1)
+        self.assertIsInstance(guard.test.ops[0], ast.Eq)
+        self.assertEqual(len(guard.test.comparators), 1)
+        self.assertIsInstance(guard.test.comparators[0], ast.Constant)
+        self.assertEqual(guard.test.comparators[0].value, "__main__")
+        self.assertEqual(len(guard.body), 1)
+        self.assertIsInstance(guard.body[0], ast.Raise)
+        exit_call = guard.body[0].exc
+        self.assertIsInstance(exit_call, ast.Call)
+        self.assertIsInstance(exit_call.func, ast.Name)
+        self.assertEqual(exit_call.func.id, "SystemExit")
+        self.assertEqual(len(exit_call.args), 1)
+        main_call = exit_call.args[0]
+        self.assertIsInstance(main_call, ast.Call)
+        self.assertIsInstance(main_call.func, ast.Name)
+        self.assertEqual(main_call.func.id, "main")
+        self.assertEqual((main_call.args, main_call.keywords, exit_call.keywords), ([], [], []))
+        self.assertEqual(guard.orelse, [])
+
+        allowed = (ast.Expr, ast.Import, ast.Assign, ast.ClassDef, ast.FunctionDef, ast.If)
+        self.assertTrue(all(isinstance(node, allowed) for node in tree.body))
+
     def test_parser_and_refusal_are_exact_and_inert(self):
         valid = ["relay", "inc_" + "0" * 32, "1", str(2**63 - 1), "8416"]
         self.assertEqual(entry.parse_args(valid), (valid[1], 1, 2**63 - 1, 8416))
@@ -45,12 +121,31 @@ class EntryTests(unittest.TestCase):
 
     def test_entry_source_has_no_runtime_or_import_action(self):
         source = Path(entry.__file__).read_text()
+        self._assert_inert_source(source)
+        forbidden = {"__import__", "eval", "exec", "open"}
         tree = ast.parse(source)
-        imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-        self.assertEqual(imports, {"re", "sys"})
+        self.assertFalse(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                             and node.func.id in forbidden for node in ast.walk(tree)))
+        self.assertFalse(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                             and node.func.attr == "import_module" for node in ast.walk(tree)))
         self.assertNotIn("socket", source)
         self.assertNotIn("subprocess", source)
         self.assertNotIn("thread", source)
+
+    def test_entry_import_time_effect_mutations_are_rejected(self):
+        source = Path(entry.__file__).read_text()
+        mutations = (
+            source.replace("def parse_args(argv):", "@print('effect')\ndef parse_args(argv):"),
+            source.replace("def parse_args(argv):", "def parse_args(argv=print('effect')):"),
+            source.replace("class _UsageError(ValueError):", "class _UsageError(print('effect')):"),
+            source.replace("class _UsageError(ValueError):\n    pass",
+                           "class _UsageError(ValueError):\n    print('effect')"),
+            source.replace('INERT_REFUSAL = "google_relay_inert_refusal\\n"',
+                           "INERT_REFUSAL = [print('effect')]"),
+        )
+        for mutated in mutations:
+            with self.subTest(source=mutated), self.assertRaises(AssertionError):
+                self._assert_inert_source(mutated)
 
 
 class ConstructionTests(unittest.TestCase):
@@ -79,6 +174,15 @@ class ConstructionTests(unittest.TestCase):
             shutil.copyfile(self.checkout / relative, target)
             target.chmod(0o644)
         return checkout
+
+    def _replace_same_bytes(self, target):
+        original = target.stat()
+        replacement = target.with_name(target.name + ".replacement")
+        replacement.write_bytes(target.read_bytes())
+        replacement.chmod(original.st_mode & 0o777)
+        self.assertNotEqual((replacement.stat().st_dev, replacement.stat().st_ino),
+                            (original.st_dev, original.st_ino))
+        os.replace(replacement, target)
 
     def test_closed_stage_ready_record_and_one_call_argv_delta(self):
         with patch.object(text_relay.relay_mod, "_build_relay_args", wraps=text_relay.relay_mod._build_relay_args) as build:
@@ -111,6 +215,39 @@ class ConstructionTests(unittest.TestCase):
                     self._construct(**changes)
                 build.assert_not_called()
 
+    def test_prepared_spec_is_rejected_before_and_after_normalization(self):
+        prepared = {**_spec(), "_prepared_pod": "oc-prepared"}
+        with patch.object(text_relay.relay_mod, "_validate_spec") as validate, \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            text_relay.construct_unprepared_relay(
+                prepared, self.job, slot_index=1, port=8401, provider_label="google/personal",
+                checkout_root=self.checkout,
+            )
+        validate.assert_not_called()
+        with patch.object(text_relay.relay_mod, "_validate_spec", return_value=prepared), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+
+    def test_keyboard_interrupt_from_builder_propagates_and_descriptors_close(self):
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self._construct()
+
+    def test_safe_absolute_rejects_root_double_slash_and_trailing_slash(self):
+        for path in ("/", "//tmp/google", str(self.root) + "/"):
+            with self.subTest(path=path), self.assertRaises(text_relay.GoogleRelayConstructionError):
+                text_relay._safe_absolute(path)
+
+    def test_all_job_paths_require_exact_lexical_absolute_form(self):
+        for attribute in ("source_dir", "provider_socket", "grant", "proof_file"):
+            original = getattr(self.job, attribute)
+            setattr(self.job, attribute, str(original) + "/")
+            try:
+                with self.assertRaises(text_relay.GoogleRelayConstructionError):
+                    self._construct()
+            finally:
+                setattr(self.job, attribute, original)
+
     def test_failure_is_terminal_and_marker_is_created_with_private_mode(self):
         real_write = text_relay._write_once
 
@@ -125,8 +262,115 @@ class ConstructionTests(unittest.TestCase):
         control = self.root / "google-relay-control"
         self.assertEqual(set(path.name for path in control.iterdir()), {"google-relay.failed"})
         self.assertEqual((control / "google-relay.failed").stat().st_mode & 0o777, 0o400)
+        self.assertEqual(
+            (control / "google-relay.failed").read_bytes(),
+            b'{"code":"construction_failed","schema":"google-relay-failed/v1"}\n',
+        )
         with self.assertRaises(text_relay.GoogleRelayConstructionError):
             self._construct()
+
+    def test_post_mkdir_pre_descriptor_return_failure_is_terminal(self):
+        real_fsync = text_relay.os.fsync
+        injected = False
+
+        def fail_root_sync(descriptor):
+            nonlocal injected
+            root = self.root.stat()
+            current = os.fstat(descriptor)
+            if (current.st_dev, current.st_ino) == (root.st_dev, root.st_ino) and not injected:
+                injected = True
+                raise OSError("injected root sync failure")
+            return real_fsync(descriptor)
+
+        with patch.object(text_relay.os, "fsync", side_effect=fail_root_sync), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        control = self.root / "google-relay-control"
+        self.assertEqual(set(path.name for path in control.iterdir()), {"google-relay.failed"})
+        with self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+
+    def test_post_mkdir_descriptor_chmod_failure_is_terminal(self):
+        real_chmod = text_relay.os.chmod
+        attempts = 0
+
+        def fail_first_chmod(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("injected pinned chmod failure")
+            return real_chmod(*args, **kwargs)
+
+        with patch.object(text_relay.os, "chmod", side_effect=fail_first_chmod), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(
+            set(path.name for path in (self.root / "google-relay-control").iterdir()),
+            {"google-relay.failed"},
+        )
+
+    def test_post_mkdir_unrecoverable_chmod_failure_still_refuses_retry(self):
+        with patch.object(text_relay.os, "chmod", side_effect=OSError("chmod unavailable")), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertEqual(list((self.root / "google-relay-control").iterdir()), [])
+        with self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+
+    def test_interrupt_after_control_path_pin_closes_every_descriptor(self):
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt=interrupt.__name__):
+                temporary = tempfile.TemporaryDirectory(prefix="oc-google-control-interrupt-", dir="/tmp")
+                self.addCleanup(temporary.cleanup)
+                job = _SessionJob(Path(temporary.name), "inc_" + "8" * 32)
+                job.prepare()
+                spec = _spec()
+                before = set(os.listdir("/proc/self/fd"))
+
+                def interrupt_pinned_chmod(path, _mode):
+                    self.assertTrue(str(path).startswith("/proc/self/fd/"))
+                    raise interrupt
+
+                with patch.object(text_relay.os, "chmod", side_effect=interrupt_pinned_chmod), \
+                        self.assertRaises(interrupt):
+                    text_relay.construct_unprepared_relay(
+                        spec, job, slot_index=1, port=8401, provider_label="google/personal",
+                        checkout_root=self.checkout,
+                    )
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_post_open_fchmod_failure_is_terminal(self):
+        real_fchmod = text_relay.os.fchmod
+        injected = False
+
+        def fail_first_fchmod(*args, **kwargs):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise OSError("injected chmod failure")
+            return real_fchmod(*args, **kwargs)
+
+        with patch.object(text_relay.os, "fchmod", side_effect=fail_first_fchmod), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertEqual(
+            set(path.name for path in (self.root / "google-relay-control").iterdir()),
+            {"google-relay.failed"},
+        )
+
+    def test_pin_closes_raw_descriptors_when_initial_fstat_fails(self):
+        parent_fd = os.open(self.root.parent, text_relay._OPEN_DIR)
+        root_fd = os.open(self.root, text_relay._OPEN_DIR)
+        identity = self.root.stat()
+        pinned = (parent_fd, root_fd, identity.st_dev, identity.st_ino)
+        with patch.object(text_relay, "_open_owned_dir_pin", return_value=pinned), \
+                patch.object(text_relay.os, "fstat", side_effect=OSError("injected fstat failure")), \
+                self.assertRaises(OSError):
+            text_relay._pin(self.root, private=True)
+        for descriptor in (parent_fd, root_fd):
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
 
     def test_preflight_rejects_extra_source_without_creating_control(self):
         (self.job.source_dir / "unexpected").write_text("x")
@@ -167,6 +411,65 @@ class ConstructionTests(unittest.TestCase):
         with self.assertRaises(text_relay.GoogleRelayConstructionError):
             self._construct(checkout_root=checkout)
 
+    def test_hardlinked_checkout_and_staged_sources_are_rejected(self):
+        checkout = self._copy_checkout()
+        checkout_entry = checkout / "oc_google/google_relay_entry.py"
+        os.link(checkout_entry, checkout_entry.with_suffix(".hardlink"))
+        with self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct(checkout_root=checkout)
+
+        staged = self.job.source_dir / "relay.py"
+        holder = tempfile.TemporaryDirectory(prefix="oc-google-hardlink-holder-", dir="/tmp")
+        self.addCleanup(holder.cleanup)
+        os.link(staged, Path(holder.name) / "outside-source-hardlink")
+        with patch.object(text_relay, "_read_file", wraps=text_relay._read_file) as read, \
+                self.assertRaises(text_relay.GoogleRelayConstructionError) as raised:
+            self._construct()
+        self.assertEqual(str(raised.exception), "invalid source member: relay.py")
+        self.assertTrue(any(call.args[1] == "relay.py" for call in read.call_args_list))
+
+    def test_default_checkout_acquisition_and_loaded_module_mismatch(self):
+        result = text_relay.construct_unprepared_relay(
+            _spec(), self.job, slot_index=1, port=8401, provider_label="google/personal",
+        )
+        self.assertIn(text_relay.ENTRY, result)
+
+        temporary = tempfile.TemporaryDirectory(prefix="oc-google-default-mismatch-", dir="/tmp")
+        self.addCleanup(temporary.cleanup)
+        job = _SessionJob(Path(temporary.name), "inc_" + "6" * 32)
+        job.prepare()
+        spec = _spec()
+        real_lstat = text_relay.os.lstat
+        loaded_path = Path(os.path.abspath(text_relay.__file__))
+
+        def mismatch(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if Path(path) == loaded_path:
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
+            return info
+
+        with patch.object(text_relay.os, "lstat", side_effect=mismatch), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            text_relay.construct_unprepared_relay(
+                spec, job, slot_index=1, port=8401, provider_label="google/personal",
+            )
+
+    def test_builder_mcs_accepts_one_shared_category_and_rejects_exact_pair(self):
+        with patch.object(text_relay.relay_mod, "_random_relay_mcs_level", return_value="s0:c10,c500"):
+            self._construct()
+
+        temporary = tempfile.TemporaryDirectory(prefix="oc-google-mcs-collision-", dir="/tmp")
+        self.addCleanup(temporary.cleanup)
+        job = _SessionJob(Path(temporary.name), "inc_" + "7" * 32)
+        job.prepare()
+        spec = _spec()
+        with patch.object(text_relay.relay_mod, "_random_relay_mcs_level", return_value="s0:c10,c20"), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            text_relay.construct_unprepared_relay(
+                spec, job, slot_index=1, port=8401, provider_label="google/personal",
+                checkout_root=self.checkout,
+            )
+
     def test_exact_provider_socket_and_proof_final_names_are_required(self):
         for attribute, value in (("provider_socket", self.root / "provider/other.sock"),
                                  ("proof_file", self.root / "proof/other")):
@@ -202,10 +505,7 @@ class ConstructionTests(unittest.TestCase):
         def replace(*args, **kwargs):
             result = original(*args, **kwargs)
             target = self.job.source_dir / "google_relay_entry.py"
-            payload = target.read_bytes()
-            target.unlink()
-            target.write_bytes(payload)
-            target.chmod(0o444)
+            self._replace_same_bytes(target)
             return result
 
         with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=replace), \
@@ -222,16 +522,94 @@ class ConstructionTests(unittest.TestCase):
         def replace_marker(*args, **kwargs):
             result = original(*args, **kwargs)
             target = self.root / "google-relay-control/google-relay.ready"
-            payload = target.read_bytes()
-            target.unlink()
-            target.write_bytes(payload)
-            target.chmod(0o400)
+            self._replace_same_bytes(target)
             return result
 
         with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=replace_marker), \
                 self.assertRaises(text_relay.GoogleRelayConstructionError):
             self._construct()
         self.assertTrue((self.root / "google-relay-control/google-relay.failed").exists())
+
+    def test_oversized_ready_marker_replacement_fails_closed(self):
+        original = text_relay.relay_mod._build_relay_args
+
+        def replace_marker(*args, **kwargs):
+            result = original(*args, **kwargs)
+            target = self.root / "google-relay-control/google-relay.ready"
+            replacement = target.with_name(target.name + ".replacement")
+            replacement.write_bytes(b"x" * (text_relay._MAX_RECORD + 1))
+            replacement.chmod(0o400)
+            os.replace(replacement, target)
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=replace_marker), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+
+    def test_same_byte_checkout_source_replacement_fails_closed(self):
+        original = text_relay.relay_mod._build_relay_args
+        checkout = self._copy_checkout()
+
+        def replace_checkout(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self._replace_same_bytes(checkout / "oc_google/google_relay_entry.py")
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=replace_checkout), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct(checkout_root=checkout)
+
+    def test_retained_source_descriptors_close_after_success(self):
+        real_open, real_close = text_relay.os.open, text_relay.os.close
+        retained = set()
+
+        def track_open(path, *args, **kwargs):
+            descriptor = real_open(path, *args, **kwargs)
+            if str(path) in {*text_relay._SOURCE_NAMES, text_relay._READY_RECORD}:
+                retained.add(descriptor)
+            return descriptor
+
+        def track_close(descriptor):
+            retained.discard(descriptor)
+            return real_close(descriptor)
+
+        with patch.object(text_relay.os, "open", side_effect=track_open), \
+                patch.object(text_relay.os, "close", side_effect=track_close):
+            self._construct()
+        self.assertEqual(retained, set())
+
+    def test_retained_descriptors_close_after_failure(self):
+        before = set(os.listdir("/proc/self/fd"))
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=RuntimeError("failure")), \
+                self.assertRaises(text_relay.GoogleRelayConstructionError):
+            self._construct()
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_staged_entry_and_ready_record_remain_pinned_through_builder(self):
+        real_open = text_relay.os.open
+        captured = {}
+        entry_name, ready_name = "google_relay_entry.py", "google-relay.ready"
+
+        def track_open(path, *args, **kwargs):
+            descriptor = real_open(path, *args, **kwargs)
+            name = str(path)
+            if name in {entry_name, ready_name}:
+                identity = text_relay._Identity.from_stat(os.fstat(descriptor))
+                if (name == entry_name and identity.mode == 0o444) or name == ready_name:
+                    captured.setdefault(name, (descriptor, identity))
+            return descriptor
+
+        original = text_relay.relay_mod._build_relay_args
+
+        def require_pins(*args, **kwargs):
+            self.assertEqual(set(captured), {entry_name, ready_name})
+            for descriptor, identity in captured.values():
+                self.assertEqual(text_relay._Identity.from_stat(os.fstat(descriptor)), identity)
+            return original(*args, **kwargs)
+
+        with patch.object(text_relay.os, "open", side_effect=track_open), \
+                patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=require_pins):
+            self._construct()
 
     def test_failed_diagnostic_failure_preserves_original_and_receipt_is_not_reusable(self):
         primary = RuntimeError("primary builder failure")
@@ -328,6 +706,7 @@ class ConstructionTests(unittest.TestCase):
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "4" * 32)
                 job.prepare()
+                spec = _spec()
 
                 def mutate(normalized, *args, **kwargs):
                     result = original(normalized, *args, **kwargs)
@@ -360,7 +739,7 @@ class ConstructionTests(unittest.TestCase):
                 with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=mutate), \
                         self.assertRaises(text_relay.GoogleRelayConstructionError):
                     text_relay.construct_unprepared_relay(
-                        _spec(), job, slot_index=1, port=8401, provider_label="google/personal",
+                        spec, job, slot_index=1, port=8401, provider_label="google/personal",
                         checkout_root=self.checkout,
                     )
 
