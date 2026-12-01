@@ -25,7 +25,9 @@ Sonar rejects scanner runs while automatic analysis is on.
    newer `main` publishes.
    - `validate` has no environment and no secrets. It is the only code that reads the
      producer's files. It resolves the PR from the GitHub API, not from the artifact, and
-     fetches the PR head (not the merge commit) as data. Then it **measures coverage itself**.
+     fetches the PR head (not the merge commit) as data. The PR is compared with the current
+     `main` through their merge base, so it never has to be updated to the latest `main` first.
+     Then it **measures coverage itself**.
      The pinned harness from `main` (`core_coverage.py`'s entry point, its hash-pinned
      Coverage.py wheel and include list) runs the PR's two core suites in a rootless container
      from a digest-pinned Python image. The container has no network, and the PR tree is
@@ -113,7 +115,7 @@ Sonar settings.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| PR has no Sonar check | Producer failed, fork run awaiting approval, or the run was skipped because the head or `main` moved | Fix tests, approve, or update the branch or re-run the producer |
+| PR has no Sonar check | Producer failed, fork run awaiting approval, or the run stopped because the PR head or `main` moved while it ran | Fix tests, approve, or re-run the PR's producer (updating the branch is not needed) |
 | "No verified K1-A baseline for main" | The `main` consumer failed or has not finished | Re-run the `main` producer, then re-run the PR's producer |
 | Authentication failure | Token expired or revoked | The owner rotates `SONAR_TOKEN` in the environment |
 | "Git tree contains an unsupported file mode or path", or "exceeds size limits" | The tree has a path or size the consumer refuses. The repository-tree test in `tests/test_sonar_ci.py` should have failed on the PR that added it | Roll back the switch if it is on. Rename the path, or change the bounds in `tools/ci/sonar_checkout.py` in a reviewed PR |

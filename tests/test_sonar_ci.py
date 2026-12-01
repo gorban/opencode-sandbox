@@ -142,7 +142,7 @@ class BindingTest(unittest.TestCase):
     def test_pr_identity_comes_from_github_not_the_artifact(self):
         with patch.object(checkout, 'resolve', return_value=PR_REVISION) as resolve:
             self.assertEqual(ci.revision_for(producer_run(), MAIN, 7), PR_REVISION)
-            resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7)
+            resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7, pr_base_current=False)
             # A fork event has no pull_requests list; the claimed number is still resolved.
             other = producer_run(head_repository={'full_name': 'other/fork'})
             with self.assertRaises(PublishError):
@@ -190,6 +190,38 @@ class NewCoverableTest(unittest.TestCase):
         self.assertEqual(self.count(before, 'a = 1\n# changed\nb = 2\n', [1, 3]), 0)
         self.assertEqual(self.count(before, 'a = 1\n# note\nb = 3\nc = 4\n', [1, 3, 4]), 2)
         self.assertEqual(self.count(before, 'a = 1\nb = 2\n', [1, 2]), 0)
+
+    def test_pr_branched_from_an_older_main_is_compared_with_the_current_main(self):
+        # Main advanced after the PR branched, and touched the measured file. The checkout's merge
+        # base is the PR's branch point, so only the PR's own lines count, as Sonar counts them.
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / 'origin'
+            origin.mkdir()
+            git(origin, 'init', '-q', '-b', 'main')
+            (origin / 'oc_controller.py').write_text('a = 1\nb = 2\nc = 3\n')
+            (origin / 'other.py').write_text('x = 1\n')
+            git(origin, 'add', '.')
+            branch_point = git(origin, 'commit', '-qm', 'base')
+            git(origin, 'checkout', '-q', '-b', 'pr')
+            (origin / 'oc_controller.py').write_text('a = 1\nb = 2\nc = 3\nd = 4\n')
+            head = git(origin, 'commit', '-qam', 'pr adds one line')
+            git(origin, 'update-ref', 'refs/pull/7/head', head)
+            git(origin, 'checkout', '-q', 'main')
+            (origin / 'oc_controller.py').write_text('a = 10\nb = 20\nc = 3\n')
+            current = git(origin, 'commit', '-qam', 'main changes two lines')
+            revision = checkout.Revision(head, current, 7, 'pr', FORK)
+            work = root / 'work'
+            work.mkdir()
+            with patch.object(checkout, 'ORIGIN', str(origin)):
+                repo, env, merge_base = checkout.checkout(work, revision)
+            self.assertEqual(merge_base, branch_point)
+            self.assertEqual(checkout.changed_cores(repo, env, merge_base, revision, ['oc_controller.py']),
+                             {'oc_controller.py'})
+            lines = ''.join(f'<line number="{n}" hits="1"/>' for n in (1, 2, 3, 4))
+            xml = ('<coverage><packages><package><classes><class filename="oc_controller.py"><lines>'
+                   f'{lines}</lines></class></classes></package></packages></coverage>').encode()
+            self.assertEqual(ci.new_coverable(repo, env, merge_base, revision, xml), 1)
 
     def test_main_runs_have_no_pr_count(self):
         self.assertIsNone(ci.new_coverable(None, None, MAIN, MAIN_REVISION, b''))
