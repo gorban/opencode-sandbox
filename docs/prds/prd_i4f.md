@@ -369,6 +369,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
   no grant, bearer or listener. Verify its retirement before the first executable generation.
+  The host service's bounded TTL model lookup in the
+  [writer decisions](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+  is a host operation, not a frontend probe, and gives the frontend no grant, bearer or listener.
 - [ ] Obtain separate Gate 1 security and general review of the
   [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md) and resolve
   its [deployment and feasibility gates](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
