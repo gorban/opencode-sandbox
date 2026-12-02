@@ -1,0 +1,40 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "command.workflow.start": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djxgzkg5uggqlq7d7otukvccy5r",
+      "ok": false,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "error": {
+        "code": "START_INPUTS_INVALID",
+        "reason": "blank"
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/error",
+    "stage": "semantic",
+    "pending": [
+      "semantic-validator"
+    ]
+  },
+  "defect": "START_INPUTS_INVALID needs field and reason (a semantic rule: the schema has no branch for it, L12)",
+  "repair": [
+    {
+      "op": "set",
+      "path": "/error/field",
+      "value": "task_title"
+    }
+  ]
+}

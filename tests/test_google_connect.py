@@ -1450,3 +1450,299 @@ class RuntimeCustodyTest(unittest.TestCase):
             with self.assertRaisesRegex(connect.CustodyUnconfirmed, "requires inspection"):
                 runtime.close()
         self.assertTrue(quarantine.is_dir())
+
+
+class TerminalIdentityTest(unittest.TestCase):
+    """The terminal owner's identity, readiness and write checks, with the tty calls faked."""
+
+    def identify(self, *, foreground=6, ptn_error=errno.ENOTTY, devices=(b"tty1", b"tty1", b"tty1")):
+        answers = iter(devices)
+
+        def tty_ioctl(_fd, operation, _buffer):
+            if operation == connect._TIOCGPTN:
+                if ptn_error is None:
+                    return b"\0\0\0\0"
+                raise OSError(ptn_error, "fixture")
+            return next(answers)
+
+        with patch.object(connect, "terminal", return_value=(1, 2, 3, 4, 5)), \
+                patch.object(connect, "ioctl", side_effect=tty_ioctl), \
+                patch.object(connect.os, "tcgetpgrp", return_value=foreground), \
+                patch.object(connect.os, "getpgrp", return_value=6), \
+                patch.object(connect.os, "getsid", return_value=4), \
+                patch.object(connect, "fcntl", side_effect=lambda _fd, _operation: os.O_RDWR):
+            return connect._TerminalOwner(7)
+
+    def test_identity_needs_the_foreground_a_terminal_slave_and_one_device(self):
+        owner = self.identify()
+        self.assertEqual(owner.identity, ((1, 2, 3, 4, 5), b"tty1"))
+        for options, message in (({"foreground": 5}, "foreground"), ({"ptn_error": None}, "controlling terminal"),
+                                 ({"devices": (b"tty1", b"tty2")}, "share a controlling terminal")):
+            with self.subTest(message=message), self.assertRaisesRegex(connect.ConnectError, message):
+                self.identify(**options)
+        with self.assertRaises(OSError):
+            self.identify(ptn_error=errno.EIO)
+
+    def owner(self, fd):
+        with patch.object(connect._TerminalOwner, "_identify", return_value=(1, 2)):
+            return connect._TerminalOwner(fd)
+
+    def test_a_failing_identity_check_revokes(self):
+        owner = self.owner(7)
+        with patch.object(owner, "_identify", side_effect=OSError("tty gone")):
+            self.assertFalse(owner.authorized())
+
+    def test_readiness_follows_the_descriptor_and_latches_a_hangup(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        owner = self.owner(write_end)
+        with patch.object(owner, "_identify", return_value=(1, 2)):
+            self.assertTrue(owner._ready(select.POLLOUT, time.monotonic() + 1))
+            reader = self.owner(read_end)
+        with patch.object(reader, "_identify", return_value=(1, 2)):
+            self.assertFalse(reader._ready(select.POLLIN, time.monotonic() + 0.15))
+            os.close(write_end)
+            self.assertFalse(reader._ready(select.POLLIN, time.monotonic() + 1))
+            self.assertTrue(reader.cancelled)
+
+    def test_one_write_succeeds_whole_or_revokes(self):
+        owner = self.owner(7)
+        with patch.object(owner, "_ready", return_value=True), patch.object(owner, "_identify", return_value=(1, 2)):
+            with patch.object(connect, "_libc_write", side_effect=lambda _fd, data, size: size):
+                owner.write_once("hello\n")
+            with patch.object(connect, "_libc_write", side_effect=OSError("tty gone")), \
+                    self.assertRaisesRegex(connect.ConnectError, "did not settle"):
+                owner.write_once("hello\n")
+        owner = self.owner(7)
+        with patch.object(owner, "_ready", return_value=False), \
+                self.assertRaisesRegex(connect.ConnectError, "write was unavailable"):
+            owner.write_once("hello\n")
+
+    def test_consent_needs_an_owner_a_flush_and_a_complete_answer(self):
+        owner = self.owner(7)
+        owner.cancelled = True
+        self.assertFalse(owner.consent("fixture"))
+        owner = self.owner(7)
+        with patch.object(owner, "_identify", return_value=(1, 2)), \
+                patch.object(connect.termios, "tcflush", side_effect=OSError("no tty")):
+            self.assertFalse(owner.consent("fixture"))
+        owner = self.owner(7)
+        with patch.object(owner, "_identify", return_value=(1, 2)), patch.object(connect.termios, "tcflush"), \
+                patch.object(owner, "write_once"), patch.object(owner, "_ready", return_value=True), \
+                patch.object(connect.os, "read", side_effect=[b"y", b""]):
+            self.assertFalse(owner.consent("fixture"))
+
+    def test_the_attended_owner_opens_the_tty_and_restores_signal_handlers(self):
+        read_end, write_end = os.pipe()
+        os.close(write_end)
+        before = signal.getsignal(signal.SIGINT)
+        with patch.object(connect.os, "open", return_value=read_end), \
+                patch.object(connect._TerminalOwner, "_identify", return_value=(1, 2)):
+            with connect._attended_owner() as owner:
+                self.assertEqual(signal.getsignal(signal.SIGINT), owner.mark_signal)
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+        read_end, write_end = os.pipe()
+        os.close(write_end)
+        with patch.object(connect.os, "open", return_value=read_end), \
+                patch.object(connect._TerminalOwner, "_identify", return_value=(1, 2)), \
+                patch.object(connect._TerminalOwner, "authorized", return_value=False), \
+                self.assertRaisesRegex(connect.ConnectError, "foreground"):
+            with connect._attended_owner():
+                pass
+
+
+class PreflightRefusalTest(unittest.TestCase):
+    def test_preflight_refuses_root_an_untrusted_bridge_another_account_or_unprotected_tools(self):
+        bridge = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+
+        def run(uid=1000, bridge_info=bridge, account=b"1000\n", tool=b"0 755\n"):
+            replies = {"id": account, "readlink": b"net:[123]\n", "stat": tool, "test": b""}
+            with patch.object(connect.os, "getuid", return_value=uid), \
+                    patch.object(connect.os, "geteuid", return_value=uid), \
+                    patch.object(connect.os, "lstat", return_value=bridge_info), \
+                    patch.object(connect.os, "readlink", return_value="net:[123]"), \
+                    patch.object(connect, "check_private_directory"), \
+                    patch.object(connect, "host", side_effect=lambda tool_name, *a, **k: Mock(stdout=replies[tool_name])):
+                connect._preflight(Path("/fixture"))
+
+        for options, message in (({"uid": 0}, "non-root"),
+                                 ({"bridge_info": SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)}, "host bridge"),
+                                 ({"account": b"1001\n"}, "loopback and account"),
+                                 ({"tool": b"0 777\n"}, "protected workstation tools")):
+            with self.subTest(message=message), self.assertRaisesRegex(connect.ConnectError, message):
+                run(**options)
+
+
+class ArtifactAndCustodyTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.home.chmod(0o700)
+
+    def test_artifacts_must_exist_and_stay_the_same_directory(self):
+        artifacts = self.home / ".local/share/oc-sandbox/google/standalone-1.5.2"
+        with patch.object(connect, "_account_home", return_value=self.home):
+            with self.assertRaisesRegex(connect.ConnectError, "Install the pinned"):
+                self.enterContext(connect._artifacts())
+            artifacts.mkdir(parents=True, mode=0o700)
+            for path in (self.home / ".local", self.home / ".local/share", self.home / ".local/share/oc-sandbox",
+                         self.home / ".local/share/oc-sandbox/google"):
+                path.chmod(0o700)
+            with self.assertRaisesRegex(connect.ConnectError, "changed during staging"), connect._artifacts():
+                artifacts.rename(artifacts.with_name("moved"))
+                artifacts.mkdir(mode=0o700)
+            with self.assertRaisesRegex(connect.ConnectError, "changed during staging"), connect._artifacts():
+                artifacts.rmdir()
+
+    def custody(self, *, cold=False):
+        parent = self.home / "parent"
+        parent.mkdir(mode=0o700)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, parent_fd)
+        root = parent / "oc-g-runtime"
+        root.mkdir(mode=0o700)
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root_fd)
+        return connect._RuntimeCustody(parent, parent_fd, root, root_fd, "fixture", cold)
+
+    def test_custody_binds_once_and_follows_one_launch_identity(self):
+        custody = self.custody()
+        records = []
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "launch custody changed"):
+            custody.before_spawn("unit-a")
+        custody.bind(lambda kind, value: records.append(kind))
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "already bound"):
+            custody.bind(print)
+        custody.before_spawn("unit-a")
+        identity = NativeInvocation("unit-a", "e" * 32, b"/group", 1)
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "identity changed"):
+            custody.attest(NativeInvocation("unit-b", "e" * 32, b"/group", 1))
+        custody.attest(identity)
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "retirement identity changed"):
+            custody.retire(NativeInvocation("unit-a", "f" * 32, b"/group", 1))
+        custody.retire(identity)
+        self.assertEqual(records, ["launch", "attested", "retired"])
+
+    def test_no_spawn_returns_the_replica_and_unlaunched_custody_skips_retirement(self):
+        custody = self.custody()
+        custody.bind(lambda *_: None)
+        custody.retire(NativeInvocation("unit", "e" * 32, b"/group", 1))
+        replica = Mock()
+        custody.cleanable = False
+        custody.no_spawn(replica)
+        self.assertTrue(custody.cleanable)
+        self.assertTrue(replica._failed_to_spawn.call_args.args[0]())
+        custody.delegate_cold_cleanup()
+        self.assertTrue(custody.cold_replica_managed)
+
+    def test_a_replaced_runtime_or_parent_is_refused(self):
+        custody = self.custody()
+        custody.bind(lambda *_: None)
+        custody.root.rename(custody.root.with_name("moved"))
+        custody.root.mkdir(mode=0o700)
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "runtime identity changed"):
+            custody.before_spawn("unit")
+        custody.parent.rename(custody.parent.with_name("moved-parent"))
+        custody.parent.mkdir(mode=0o700)
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "parent changed"):
+            custody.before_spawn("unit")
+
+    def test_cleanup_of_a_vanished_runtime_depends_on_the_phase(self):
+        custody = self.custody()
+        shutil.rmtree(custody.root)
+        with self.assertRaisesRegex(connect.CustodyUnconfirmed, "disappearance"):
+            custody.cleanup()
+
+    def test_cleanup_accepts_a_removed_cold_runtime_and_confirms_removal_otherwise(self):
+        parent = self.home / "cold"
+        parent.mkdir(mode=0o700)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, parent_fd)
+        root = parent / "oc-g-runtime"
+        root.mkdir(mode=0o700)
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root_fd)
+        root.rmdir()
+        connect._RuntimeCustody(parent, parent_fd, root, root_fd, "fixture", True).cleanup()
+        custody = self.custody()
+        real_fstat = os.fstat
+
+        def linked_root(fd):
+            # The removed root still reports a link, as if another name kept it alive.
+            return SimpleNamespace(st_nlink=1) if fd == custody.root_fd else real_fstat(fd)
+
+        with patch.object(custody, "_verify"), patch.object(connect.os, "fstat", side_effect=linked_root), \
+                self.assertRaisesRegex(connect.CustodyUnconfirmed, "could not confirm removal"):
+            custody.cleanup()
+
+    def test_private_runtime_needs_a_private_parent_a_current_owner_and_a_new_root(self):
+        parent = self.home / "runtime-parent"
+        parent.mkdir(mode=0o750)
+        owner = SimpleNamespace(authorized=lambda: True)
+        with self.assertRaisesRegex(connect.ConnectError, "parent is unavailable"), \
+                connect._private_runtime(parent, "fixture", False, owner):
+            pass
+        parent.chmod(0o700)
+        with self.assertRaisesRegex(connect.ConnectError, "cancelled"), \
+                connect._private_runtime(parent, "fixture", False, SimpleNamespace(authorized=lambda: False)):
+            pass
+        real_open = os.open
+        calls = []
+
+        def fail_root(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("runtime vanished")
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(connect.os, "open", side_effect=fail_root), \
+                self.assertRaisesRegex(connect.CustodyUnconfirmed, "creation requires inspection"), \
+                connect._private_runtime(parent, "fixture", False, owner):
+            pass
+
+
+class EnrollmentDetailAndRuntimeTest(unittest.TestCase):
+    """Details shown after a failed enrollment, and the per-phase private TLS runtime."""
+
+    setUp = ArtifactAndCustodyTest.setUp
+    custody = ArtifactAndCustodyTest.custody
+
+    def test_errors_with_a_cause_or_notes_print_no_detail(self):
+        owner = Mock()
+        error = ValueError("wrapped")
+        error.__cause__ = OSError("cause")
+        connect._write_enrollment_detail(owner, error, TokenDiagnostic(), PostTokenDiagnostic())
+        owner.write_once.assert_not_called()
+
+    def test_post_token_detail_for_a_stage_other_than_the_load_body(self):
+        diagnostic, error = PostTokenDiagnostic(), ValueError("fixture")
+        diagnostic.mark(error, PostTokenStage.AUTH_COMPLETE)
+        self.assertEqual(connect._post_token_detail(diagnostic, error),
+                         "Google enrollment metadata: " + connect._POST_TOKEN_DETAILS[PostTokenStage.AUTH_COMPLETE])
+
+    def test_no_spawn_without_a_replica_only_records(self):
+        custody = self.custody()
+        records = []
+        custody.bind(lambda kind, value: records.append(kind))
+        custody.no_spawn(None)
+        self.assertEqual(records, ["no-spawn"])
+
+    def test_cold_runtime_certificate_names_the_catalog_route_and_needs_a_private_key(self):
+        custody = self.custody(cold=True)
+        names = ", ".join("DNS:" + route.value[0] for route in (
+            connect.MetadataRoute.TOKEN, connect.MetadataRoute.LOAD_CODE_ASSIST,
+            connect.MetadataRoute.FETCH_AVAILABLE_MODELS))
+
+        def host(*args, **_kwargs):
+            if "x509" in args:
+                return Mock(stdout=b"X509v3 Subject Alternative Name:\n    " + names.encode() + b"\n")
+            key = custody.root / "metadata-key.pem"
+            key.write_bytes(b"key")
+            key.chmod(0o600)
+            return Mock(stdout=b"")
+
+        with patch.object(connect, "check_private_directory"), \
+                patch.object(connect, "stage_standalone", return_value="build"), \
+                patch.object(connect, "public_certificate"), patch.object(connect, "host", side_effect=host):
+            runtime = connect._prepare_runtime(custody, 3)
+        self.assertEqual((runtime.root, runtime.build, runtime.custody), (custody.root, "build", custody))
+        self.assertIn(names.encode(), (custody.root / "openssl.cnf").read_bytes())

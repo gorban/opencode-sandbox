@@ -1,0 +1,1797 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "_origin": "neutral",
+  "migration_checked": false,
+  "migration_note": "The spike paths below must exist until migration_checked is true; after that a recorded sha256 of each locked file guards them (R3).",
+  "locked_sources": {
+    "design": {
+      "path": "docs/prds/spikes/m/dashboard-design/brief/fixtures/workspace.json",
+      "sha256": "9f18cfdb0c73a53a01371b129678f4785175bb85bdb3293266155481fac8ab64"
+    },
+    "ws": {
+      "path": "docs/prds/spikes/m/web-ui/fixtures/workspace.mjs",
+      "sha256": "4da6b2cfcb324005f6a1489d0562294f375d6f3a3ae3a2c9024974301dd595fb"
+    }
+  },
+  "neutral": [
+    "clock.json",
+    "clock.json",
+    "events/empty.json",
+    "hostile/host-scrub.json",
+    "hostile/strings.json",
+    "manifest.json",
+    "merge-map.json",
+    "negative/approval-kind-unknown.json",
+    "negative/approval-scope-unknown-key.json",
+    "negative/artifact-content-too-large-formula.json",
+    "negative/artifact-page-bytes-not-const.json",
+    "negative/artifact-pages-below-ceiling.json",
+    "negative/artifact-too-large-with-approving-action.json",
+    "negative/authored-source-peer.json",
+    "negative/authored-truncated-missing.json",
+    "negative/digest-upper-case.json",
+    "negative/envelope-error-code-client-state.json",
+    "negative/envelope-extra-key.json",
+    "negative/envelope-field-on-other-code.json",
+    "negative/envelope-start-inputs-without-field.json",
+    "negative/epoch-not-hex-body.json",
+    "negative/epoch-not-hex-describe.json",
+    "negative/event-17-topics.json",
+    "negative/event-control-with-cursor.json",
+    "negative/event-epoch-not-hex.json",
+    "negative/event-topic-unknown.json",
+    "negative/h18-id-with-space.json",
+    "negative/h19-duplicate-project-id.json",
+    "negative/h20-own-key-constructor.json",
+    "negative/h20-own-key-proto.json",
+    "negative/h21-status-self-reported.json",
+    "negative/h22-projects-33kib-string.json",
+    "negative/h23-seven-sandboxes.json",
+    "negative/h24-contract-mismatch.json",
+    "negative/hosturl-javascript-scheme.json",
+    "negative/inbox-advisory-approving-action.json",
+    "negative/inbox-advisory-gate-kind.json",
+    "negative/inbox-advisory-lane-paused.json",
+    "negative/inbox-anomaly-approving-action.json",
+    "negative/inbox-anomaly-reason-unknown.json",
+    "negative/inbox-anomaly-with-pin.json",
+    "negative/inbox-approve-sandbox-label.json",
+    "negative/inbox-choose-option-approve-id.json",
+    "negative/inbox-choose-option-without-ordinal.json",
+    "negative/inbox-closed-pin-verified.json",
+    "negative/inbox-closed-with-actions.json",
+    "negative/inbox-decision-with-pins.json",
+    "negative/inbox-duplicate-action-kind.json",
+    "negative/inbox-gate-kind-unknown.json",
+    "negative/inbox-nine-actions.json",
+    "negative/inbox-normal-missing-pin.json",
+    "negative/inbox-normal-pin-anomaly-true.json",
+    "negative/inbox-pin-state-missing.json",
+    "negative/inbox-status-auto-resolved.json",
+    "negative/inbox-status-open.json",
+    "negative/lease-base-commit-short.json",
+    "negative/lease-effects-unknown.json",
+    "negative/lease-effects-unsorted.json",
+    "negative/lease-format-version-99.json",
+    "negative/lease-instance-name-bidi.json",
+    "negative/lease-instance-name-upper.json",
+    "negative/lease-is-resume-batch-true.json",
+    "negative/lease-semantics-version.json",
+    "negative/lease-sixth-input.json",
+    "negative/number-float.json",
+    "negative/number-unsafe-integer.json",
+    "negative/page-cursor-oversize.json",
+    "negative/surface-chip-kind-unknown.json",
+    "negative/surface-chip-own-label.json",
+    "negative/surface-kind-outside-closed-eight.json",
+    "negative/surface-title-source-sandbox.json",
+    "negative/thread-agent-untrusted-false.json",
+    "negative/thread-anomaly-without-reason.json",
+    "negative/thread-badge-fake-verified.json",
+    "negative/thread-badge-unknown.json",
+    "negative/thread-operator-badge-sandbox-body.json",
+    "negative/thread-orchestrator-badge-sandbox-body.json",
+    "negative/thread-reason-without-anomaly.json",
+    "negative/withheld-bad-reason.json",
+    "schema-gaps.json"
+  ],
+  "wave_note": "A scenario carries wave 1 or 2. now is an ISO time or \"clock\" (clock.json).",
+  "scenarios": [
+    {
+      "id": "design-triage",
+      "world": "design",
+      "origin": "design-locked",
+      "wave": 1,
+      "now": "clock",
+      "seq": 10,
+      "feeds": "triage: counts, approvals, inbox, tree",
+      "frames": {
+        "query.contract.describe": "design/header.json",
+        "query.workspace.header": "design/header.json",
+        "query.workspace.tree": "design/workspace.json",
+        "query.targets.list": "design/composer-targets.json",
+        "query.approvals.list": "design/approvals.json",
+        "query.approval.get:apr-7f3c": "design/approvals.json",
+        "query.approval.get:apr-a91d": "design/approvals.json",
+        "query.inbox.list": "design/human-inbox.json",
+        "query.inbox.get:hi-1": "design/human-inbox.json",
+        "query.inbox.get:hi-2": "design/human-inbox.json",
+        "query.inbox.get:hi-3": "design/human-inbox.json"
+      }
+    },
+    {
+      "id": "design-follow",
+      "world": "design",
+      "origin": "design-locked",
+      "wave": 1,
+      "now": "clock",
+      "seq": 10,
+      "feeds": "follow work: thread, composer, surfaces, diff",
+      "frames": {
+        "query.contract.describe": "design/header.json",
+        "query.workspace.header": "design/header.json",
+        "query.workspace.tree": "design/workspace.json",
+        "query.targets.list": "design/composer-targets.json",
+        "query.thread.events:feat-dashboard:t1": "design/thread.feat-dashboard.main.json",
+        "query.run.surfaces:wf-0192:1": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:2": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:3": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:4": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:5": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:6": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:7": "design/surfaces.catalog.json",
+        "query.run.surfaces:wf-0192:8": "design/surfaces.catalog.json"
+      },
+      "catalogues": {
+        "diff": "design/diff.json"
+      }
+    },
+    {
+      "id": "mini-gen1",
+      "world": "mini",
+      "origin": "web-ui-spike",
+      "wave": 1,
+      "now": "clock",
+      "seq": 20,
+      "feeds": "follow work, session generation 1",
+      "frames": {
+        "query.contract.describe": "mini/workspace.gen1.json",
+        "query.workspace.tree": "mini/workspace.gen1.json",
+        "query.thread.events:synthetic-sandbox-1:synthetic-thread-1": "mini/thread.synthetic-thread-1.json"
+      }
+    },
+    {
+      "id": "mini-gen2",
+      "world": "mini",
+      "origin": "web-ui-spike",
+      "wave": 1,
+      "now": "clock",
+      "seq": 21,
+      "feeds": "follow work after a re-exchange, session generation 2",
+      "frames": {
+        "query.contract.describe": "mini/workspace.gen2.json",
+        "query.workspace.tree": "mini/workspace.gen2.json",
+        "query.thread.events:synthetic-sandbox-1:synthetic-thread-1": "mini/thread.synthetic-thread-1.gen2.json"
+      }
+    },
+    {
+      "id": "mini-replace-sandbox",
+      "world": "mini",
+      "origin": "web-ui-spike",
+      "wave": 1,
+      "now": "clock",
+      "seq": 22,
+      "feeds": "selected sandbox disappears (dashboard.spec.mjs)",
+      "frames": {
+        "query.contract.describe": "mini/replace-sandbox.json",
+        "query.workspace.tree": "mini/replace-sandbox.json"
+      }
+    },
+    {
+      "id": "mini-replace-project",
+      "world": "mini",
+      "origin": "web-ui-spike",
+      "wave": 1,
+      "now": "clock",
+      "seq": 23,
+      "feeds": "selected project disappears (dashboard.spec.mjs)",
+      "frames": {
+        "query.contract.describe": "mini/replace-project.json",
+        "query.workspace.tree": "mini/replace-project.json"
+      }
+    },
+    {
+      "id": "pl-idle",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:30:00-06:00",
+      "seq": 100,
+      "parent": null,
+      "feeds": "list; empty runs",
+      "frames": {
+        "query.contract.describe": "crew/pl-idle.json",
+        "query.workspace.header": "crew/pl-idle.json",
+        "query.workspace.tree": "crew/pl-idle.json",
+        "query.targets.list": "crew/pl-idle.json",
+        "query.approvals.list": "crew/pl-idle.json",
+        "query.inbox.list": "crew/pl-idle.json",
+        "query.workflows.list": "crew/pl-idle.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-idle.json"
+      }
+    },
+    {
+      "id": "pl-lease-pending",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:32:00-06:00",
+      "seq": 110,
+      "parent": "pl-idle",
+      "feeds": "Tier A lease card",
+      "frames": {
+        "query.contract.describe": "crew/pl-lease-pending.json",
+        "query.workspace.header": "crew/pl-lease-pending.json",
+        "query.workspace.tree": "crew/pl-lease-pending.json",
+        "query.targets.list": "crew/pl-lease-pending.json",
+        "query.approvals.list": "crew/pl-lease-pending.json",
+        "query.approval.get:apr-pl-01": "crew/pl-lease-pending.json",
+        "query.inbox.list": "crew/pl-lease-pending.json",
+        "query.workflows.list": "crew/pl-lease-pending.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-lease-pending.json",
+        "query.workflow.run:run-pl-01": "crew/pl-lease-pending.json"
+      }
+    },
+    {
+      "id": "pl-lease-withheld",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:32:00-06:00",
+      "seq": 111,
+      "parent": "pl-lease-pending",
+      "feeds": "Withheld must-display field: Deny present, Approve disabled (added)",
+      "variant_of": "pl-lease-pending",
+      "frames": {
+        "query.approval.get:apr-pl-01": "crew/approvals.withheld-field.json",
+        "query.contract.describe": "crew/pl-lease-withheld.json",
+        "query.workspace.header": "crew/pl-lease-withheld.json",
+        "query.workspace.tree": "crew/pl-lease-withheld.json",
+        "query.targets.list": "crew/pl-lease-withheld.json",
+        "query.approvals.list": "crew/pl-lease-withheld.json",
+        "query.inbox.list": "crew/pl-lease-withheld.json",
+        "query.workflows.list": "crew/pl-lease-withheld.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-lease-withheld.json",
+        "query.workflow.run:run-pl-01": "crew/pl-lease-withheld.json"
+      }
+    },
+    {
+      "id": "pl-ship-running",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:40:00-06:00",
+      "seq": 120,
+      "parent": "pl-lease-pending",
+      "feeds": "run view; fleet rows",
+      "frames": {
+        "query.contract.describe": "crew/pl-ship-running.json",
+        "query.workspace.header": "crew/pl-ship-running.json",
+        "query.workspace.tree": "crew/pl-ship-running.json",
+        "query.targets.list": "crew/pl-ship-running.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-ship-running.json",
+        "query.approvals.list": "crew/pl-ship-running.json",
+        "query.approval.get:apr-pl-01": "crew/pl-ship-running.json",
+        "query.inbox.list": "crew/pl-ship-running.json",
+        "query.workflows.list": "crew/pl-ship-running.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-ship-running.json",
+        "query.workflow.run:run-pl-01": "crew/pl-ship-running.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-ship-running.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-ship-running.json"
+      }
+    },
+    {
+      "id": "pl-verify-running",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:52:00-06:00",
+      "seq": 130,
+      "parent": "pl-ship-running",
+      "feeds": "run mid-step",
+      "frames": {
+        "query.contract.describe": "crew/pl-verify-running.json",
+        "query.workspace.header": "crew/pl-verify-running.json",
+        "query.workspace.tree": "crew/pl-verify-running.json",
+        "query.targets.list": "crew/pl-verify-running.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-verify-running.json",
+        "query.approvals.list": "crew/pl-verify-running.json",
+        "query.approval.get:apr-pl-01": "crew/pl-verify-running.json",
+        "query.inbox.list": "crew/pl-verify-running.json",
+        "query.workflows.list": "crew/pl-verify-running.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-verify-running.json",
+        "query.workflow.run:run-pl-01": "crew/pl-verify-running.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-verify-running.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-verify-running.json"
+      }
+    },
+    {
+      "id": "pl-verify-failed",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:55:00-06:00",
+      "seq": 140,
+      "parent": "pl-verify-running",
+      "feeds": "states sheet \"Error\"",
+      "frames": {
+        "query.contract.describe": "crew/pl-verify-failed.json",
+        "query.workspace.header": "crew/pl-verify-failed.json",
+        "query.workspace.tree": "crew/pl-verify-failed.json",
+        "query.targets.list": "crew/pl-verify-failed.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-verify-failed.json",
+        "query.approvals.list": "crew/pl-verify-failed.json",
+        "query.approval.get:apr-pl-01": "crew/pl-verify-failed.json",
+        "query.inbox.list": "crew/pl-verify-failed.json",
+        "query.workflows.list": "crew/pl-verify-failed.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-verify-failed.json",
+        "query.workflow.run:run-pl-01": "crew/pl-verify-failed.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-verify-failed.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-verify-failed.json"
+      }
+    },
+    {
+      "id": "pl-gate-open",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 150,
+      "parent": "pl-verify-running",
+      "feeds": "Human Inbox drawer",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-open.json",
+        "query.workspace.header": "crew/pl-gate-open.json",
+        "query.workspace.tree": "crew/pl-gate-open.json",
+        "query.targets.list": "crew/pl-gate-open.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-open.json",
+        "query.approvals.list": "crew/pl-gate-open.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-open.json",
+        "query.inbox.list": "crew/pl-gate-open.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-open.json",
+        "query.workflows.list": "crew/pl-gate-open.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-open.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-open.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-open.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-open.json"
+      }
+    },
+    {
+      "id": "pl-gate-evidence-spooled",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 160,
+      "parent": "pl-gate-open",
+      "feeds": "evidence viewed (1.3)",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-evidence-spooled.json",
+        "query.workspace.header": "crew/pl-gate-evidence-spooled.json",
+        "query.workspace.tree": "crew/pl-gate-evidence-spooled.json",
+        "query.targets.list": "crew/pl-gate-evidence-spooled.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-evidence-spooled.json",
+        "query.approvals.list": "crew/pl-gate-evidence-spooled.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-evidence-spooled.json",
+        "query.inbox.list": "crew/pl-gate-evidence-spooled.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-evidence-spooled.json",
+        "query.inbox.artifact:hi-pl-01:1": "crew/pl-gate-evidence-spooled.json",
+        "query.inbox.artifact:hi-pl-01:2": "crew/pl-gate-evidence-spooled.json",
+        "query.inbox.artifact:hi-pl-01:3": "crew/pl-gate-evidence-spooled.json",
+        "query.workflows.list": "crew/pl-gate-evidence-spooled.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-evidence-spooled.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-evidence-spooled.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-evidence-spooled.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-evidence-spooled.json"
+      }
+    },
+    {
+      "id": "pl-gate-too-large",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 161,
+      "parent": "pl-gate-open",
+      "feeds": "no pager, no approving control",
+      "frames": {
+        "query.inbox.list": "crew/inbox.too-large.json",
+        "query.contract.describe": "crew/pl-gate-too-large.json",
+        "query.workspace.header": "crew/pl-gate-too-large.json",
+        "query.workspace.tree": "crew/pl-gate-too-large.json",
+        "query.targets.list": "crew/pl-gate-too-large.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-too-large.json",
+        "query.approvals.list": "crew/pl-gate-too-large.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-too-large.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-too-large.json",
+        "query.workflows.list": "crew/pl-gate-too-large.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-too-large.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-too-large.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-too-large.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-too-large.json"
+      }
+    },
+    {
+      "id": "pl-gate-too-large-17",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 162,
+      "parent": "pl-gate-open",
+      "feeds": "a size under 256 KiB that is still too large",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-too-large-17.json",
+        "query.workspace.header": "crew/pl-gate-too-large-17.json",
+        "query.workspace.tree": "crew/pl-gate-too-large-17.json",
+        "query.targets.list": "crew/pl-gate-too-large-17.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-too-large-17.json",
+        "query.approvals.list": "crew/pl-gate-too-large-17.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-too-large-17.json",
+        "query.inbox.list": "crew/pl-gate-too-large-17.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-too-large-17.json",
+        "query.workflows.list": "crew/pl-gate-too-large-17.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-too-large-17.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-too-large-17.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-too-large-17.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-too-large-17.json"
+      }
+    },
+    {
+      "id": "pl-gate-run-paused",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 163,
+      "parent": "pl-gate-open",
+      "feeds": "RUN_PAUSED",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-run-paused.json",
+        "query.workspace.header": "crew/pl-gate-run-paused.json",
+        "query.workspace.tree": "crew/pl-gate-run-paused.json",
+        "query.targets.list": "crew/pl-gate-run-paused.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-run-paused.json",
+        "query.approvals.list": "crew/pl-gate-run-paused.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-run-paused.json",
+        "query.approval.get:apr-pl-06": "crew/pl-gate-run-paused.json",
+        "query.inbox.list": "crew/pl-gate-run-paused.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-run-paused.json",
+        "query.workflows.list": "crew/pl-gate-run-paused.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-run-paused.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-run-paused.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-run-paused.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-run-paused.json"
+      }
+    },
+    {
+      "id": "pl-gate-pin-anomaly",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 164,
+      "parent": "pl-gate-open",
+      "feeds": "no approving action; reject alone",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-pin-anomaly.json",
+        "query.workspace.header": "crew/pl-gate-pin-anomaly.json",
+        "query.workspace.tree": "crew/pl-gate-pin-anomaly.json",
+        "query.targets.list": "crew/pl-gate-pin-anomaly.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-pin-anomaly.json",
+        "query.approvals.list": "crew/pl-gate-pin-anomaly.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-pin-anomaly.json",
+        "query.inbox.list": "crew/pl-gate-pin-anomaly.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-pin-anomaly.json",
+        "query.workflows.list": "crew/pl-gate-pin-anomaly.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-pin-anomaly.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-pin-anomaly.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-pin-anomaly.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-pin-anomaly.json"
+      }
+    },
+    {
+      "id": "pl-gate-pin-anomaly-badid",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 165,
+      "parent": "pl-gate-open",
+      "feeds": "variant: stored repo_id holds U+202E",
+      "variant_of": "pl-gate-pin-anomaly",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.workspace.header": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.workspace.tree": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.targets.list": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.approvals.list": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.inbox.list": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.workflows.list": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-pin-anomaly-badid.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-pin-anomaly-badid.json"
+      }
+    },
+    {
+      "id": "pl-gate-pin-anomaly-norun",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 166,
+      "parent": "pl-gate-open",
+      "feeds": "variant: no workflow_runs row, recovery line only",
+      "variant_of": "pl-gate-pin-anomaly",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.workspace.header": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.workspace.tree": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.targets.list": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.approvals.list": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.inbox.list": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.workflows.list": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-pin-anomaly-norun.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-pin-anomaly-norun.json"
+      }
+    },
+    {
+      "id": "pl-gate-pin-anomaly-noplan",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 167,
+      "parent": "pl-gate-open",
+      "feeds": "variant: pinned plan fails integrity, recovery line only",
+      "variant_of": "pl-gate-pin-anomaly",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.workspace.header": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.workspace.tree": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.targets.list": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.approvals.list": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.inbox.list": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.workflows.list": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-pin-anomaly-noplan.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-pin-anomaly-noplan.json"
+      }
+    },
+    {
+      "id": "pl-gate-revised",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T16:01:00-06:00",
+      "seq": 168,
+      "parent": "pl-gate-open",
+      "feeds": "stale tab",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-revised.json",
+        "query.workspace.header": "crew/pl-gate-revised.json",
+        "query.workspace.tree": "crew/pl-gate-revised.json",
+        "query.targets.list": "crew/pl-gate-revised.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-revised.json",
+        "query.approvals.list": "crew/pl-gate-revised.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-revised.json",
+        "query.inbox.list": "crew/pl-gate-revised.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-revised.json",
+        "query.workflows.list": "crew/pl-gate-revised.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-revised.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-revised.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-revised.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-revised.json"
+      }
+    },
+    {
+      "id": "pl-gate-target-changed",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T16:06:00-06:00",
+      "seq": 169,
+      "parent": "pl-gate-open",
+      "feeds": "TARGET_CHANGED",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-target-changed.json",
+        "query.workspace.header": "crew/pl-gate-target-changed.json",
+        "query.workspace.tree": "crew/pl-gate-target-changed.json",
+        "query.targets.list": "crew/pl-gate-target-changed.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-target-changed.json",
+        "query.approvals.list": "crew/pl-gate-target-changed.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-target-changed.json",
+        "query.inbox.list": "crew/pl-gate-target-changed.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-target-changed.json",
+        "query.workflows.list": "crew/pl-gate-target-changed.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-target-changed.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-target-changed.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-target-changed.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-target-changed.json"
+      }
+    },
+    {
+      "id": "pl-gate-superseded",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T16:06:00-06:00",
+      "seq": 170,
+      "parent": "pl-gate-open",
+      "feeds": "states sheet \"Revoked\"",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-superseded.json",
+        "query.workspace.header": "crew/pl-gate-superseded.json",
+        "query.workspace.tree": "crew/pl-gate-superseded.json",
+        "query.targets.list": "crew/pl-gate-superseded.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-superseded.json",
+        "query.approvals.list": "crew/pl-gate-superseded.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-superseded.json",
+        "query.inbox.list": "crew/pl-gate-superseded.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-superseded.json",
+        "query.workflows.list": "crew/pl-gate-superseded.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-superseded.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-superseded.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-superseded.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-superseded.json"
+      }
+    },
+    {
+      "id": "pl-gate-expired",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T16:30:00-06:00",
+      "seq": 172,
+      "parent": "pl-gate-open",
+      "feeds": "closed leaf with status expired: the gate timed out (added)",
+      "variant_of": "pl-gate-superseded",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-expired.json",
+        "query.workspace.header": "crew/pl-gate-expired.json",
+        "query.workspace.tree": "crew/pl-gate-expired.json",
+        "query.targets.list": "crew/pl-gate-expired.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-expired.json",
+        "query.approvals.list": "crew/pl-gate-expired.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-expired.json",
+        "query.inbox.list": "crew/pl-gate-expired.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-expired.json",
+        "query.workflows.list": "crew/pl-gate-expired.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-expired.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-expired.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-expired.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-expired.json"
+      }
+    },
+    {
+      "id": "pl-completed",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T16:10:00-06:00",
+      "seq": 171,
+      "parent": "pl-gate-open",
+      "feeds": "run done",
+      "frames": {
+        "query.contract.describe": "crew/pl-completed.json",
+        "query.workspace.header": "crew/pl-completed.json",
+        "query.workspace.tree": "crew/pl-completed.json",
+        "query.targets.list": "crew/pl-completed.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-completed.json",
+        "query.approvals.list": "crew/pl-completed.json",
+        "query.approval.get:apr-pl-01": "crew/pl-completed.json",
+        "query.inbox.list": "crew/pl-completed.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-completed.json",
+        "query.workflows.list": "crew/pl-completed.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-completed.json",
+        "query.workflow.run:run-pl-01": "crew/pl-completed.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-completed.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-completed.json"
+      }
+    },
+    {
+      "id": "pl-decision-open",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:36:00-06:00",
+      "seq": 200,
+      "parent": null,
+      "feeds": "decision gate (synthetic contract fixture)",
+      "pending": [
+        "design-fixture-workflow-id"
+      ],
+      "frames": {
+        "query.contract.describe": "crew/pl-decision-open.json",
+        "query.workspace.header": "crew/pl-decision-open.json",
+        "query.workspace.tree": "crew/pl-decision-open.json",
+        "query.targets.list": "crew/pl-decision-open.json",
+        "query.approvals.list": "crew/pl-decision-open.json",
+        "query.inbox.list": "crew/pl-decision-open.json",
+        "query.inbox.get:hi-pl-03": "crew/pl-decision-open.json",
+        "query.workflows.list": "crew/pl-decision-open.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-decision-open.json",
+        "query.workflow.definition:fixture/choose-review-order": "crew/pl-decision-open.json",
+        "query.workflow.run:run-pl-06": "crew/pl-decision-open.json",
+        "query.run.surfaces:run-pl-06:1": "crew/pl-decision-open.json"
+      }
+    },
+    {
+      "id": "pl-decision-open-reject",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:36:00-06:00",
+      "seq": 201,
+      "parent": "pl-decision-open",
+      "feeds": "variant: another action set",
+      "variant_of": "pl-decision-open",
+      "pending": [
+        "design-fixture-workflow-id"
+      ],
+      "frames": {
+        "query.contract.describe": "crew/pl-decision-open-reject.json",
+        "query.workspace.header": "crew/pl-decision-open-reject.json",
+        "query.workspace.tree": "crew/pl-decision-open-reject.json",
+        "query.targets.list": "crew/pl-decision-open-reject.json",
+        "query.approvals.list": "crew/pl-decision-open-reject.json",
+        "query.inbox.list": "crew/pl-decision-open-reject.json",
+        "query.inbox.get:hi-pl-03": "crew/pl-decision-open-reject.json",
+        "query.workflows.list": "crew/pl-decision-open-reject.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-decision-open-reject.json",
+        "query.workflow.definition:fixture/choose-review-order": "crew/pl-decision-open-reject.json",
+        "query.workflow.run:run-pl-06": "crew/pl-decision-open-reject.json",
+        "query.run.surfaces:run-pl-06:1": "crew/pl-decision-open-reject.json"
+      }
+    },
+    {
+      "id": "pl-decision-revised",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:37:00-06:00",
+      "seq": 202,
+      "parent": "pl-decision-open",
+      "feeds": "revised hi-pl-03 for decision.STALE_ITEM_REVISION (added)",
+      "variant_of": "pl-decision-open",
+      "pending": [
+        "design-fixture-workflow-id"
+      ],
+      "frames": {
+        "query.contract.describe": "crew/pl-decision-revised.json",
+        "query.workspace.header": "crew/pl-decision-revised.json",
+        "query.workspace.tree": "crew/pl-decision-revised.json",
+        "query.targets.list": "crew/pl-decision-revised.json",
+        "query.approvals.list": "crew/pl-decision-revised.json",
+        "query.inbox.list": "crew/pl-decision-revised.json",
+        "query.inbox.get:hi-pl-03": "crew/pl-decision-revised.json",
+        "query.workflows.list": "crew/pl-decision-revised.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-decision-revised.json",
+        "query.workflow.definition:fixture/choose-review-order": "crew/pl-decision-revised.json",
+        "query.workflow.run:run-pl-06": "crew/pl-decision-revised.json",
+        "query.run.surfaces:run-pl-06:1": "crew/pl-decision-revised.json"
+      }
+    },
+    {
+      "id": "pl-restart-paused",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:42:30-06:00",
+      "seq": 300,
+      "parent": null,
+      "feeds": "resume card",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-paused.json",
+        "query.workspace.header": "crew/pl-restart-paused.json",
+        "query.workspace.tree": "crew/pl-restart-paused.json",
+        "query.targets.list": "crew/pl-restart-paused.json",
+        "query.approvals.list": "crew/pl-restart-paused.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-paused.json",
+        "query.inbox.list": "crew/pl-restart-paused.json",
+        "query.workflows.list": "crew/pl-restart-paused.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-paused.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-paused.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-paused.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-paused.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-paused.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-paused.json"
+      }
+    },
+    {
+      "id": "pl-restart-degraded",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:42:30-06:00",
+      "seq": 301,
+      "parent": "pl-restart-paused",
+      "feeds": "STORE_DEGRADED on approve (.coord_degraded); the same card",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-degraded.json",
+        "query.workspace.header": "crew/pl-restart-degraded.json",
+        "query.workspace.tree": "crew/pl-restart-degraded.json",
+        "query.targets.list": "crew/pl-restart-degraded.json",
+        "query.approvals.list": "crew/pl-restart-degraded.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-degraded.json",
+        "query.inbox.list": "crew/pl-restart-degraded.json",
+        "query.workflows.list": "crew/pl-restart-degraded.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-degraded.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-degraded.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-degraded.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-degraded.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-degraded.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-degraded.json"
+      }
+    },
+    {
+      "id": "pl-restart-recovered",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:43:00-06:00",
+      "seq": 302,
+      "parent": "pl-restart-degraded",
+      "feeds": "after confirm_recovery(): same card, approvable",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-recovered.json",
+        "query.workspace.header": "crew/pl-restart-recovered.json",
+        "query.workspace.tree": "crew/pl-restart-recovered.json",
+        "query.targets.list": "crew/pl-restart-recovered.json",
+        "query.approvals.list": "crew/pl-restart-recovered.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-recovered.json",
+        "query.inbox.list": "crew/pl-restart-recovered.json",
+        "query.workflows.list": "crew/pl-restart-recovered.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-recovered.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-recovered.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-recovered.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-recovered.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-recovered.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-recovered.json"
+      }
+    },
+    {
+      "id": "pl-restart-changed",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:42:50-06:00",
+      "seq": 303,
+      "parent": "pl-restart-paused",
+      "feeds": "the operator paused run-pl-05 after the card was shown",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-changed.json",
+        "query.workspace.header": "crew/pl-restart-changed.json",
+        "query.workspace.tree": "crew/pl-restart-changed.json",
+        "query.targets.list": "crew/pl-restart-changed.json",
+        "query.approvals.list": "crew/pl-restart-changed.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-changed.json",
+        "query.inbox.list": "crew/pl-restart-changed.json",
+        "query.workflows.list": "crew/pl-restart-changed.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-changed.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-changed.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-changed.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-changed.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-changed.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-changed.json"
+      }
+    },
+    {
+      "id": "pl-restart-reissued",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:43:30-06:00",
+      "seq": 304,
+      "parent": "pl-restart-changed",
+      "feeds": "fresh card N = 1",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-reissued.json",
+        "query.workspace.header": "crew/pl-restart-reissued.json",
+        "query.workspace.tree": "crew/pl-restart-reissued.json",
+        "query.targets.list": "crew/pl-restart-reissued.json",
+        "query.approvals.list": "crew/pl-restart-reissued.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-reissued.json",
+        "query.approval.get:apr-pl-05": "crew/pl-restart-reissued.json",
+        "query.inbox.list": "crew/pl-restart-reissued.json",
+        "query.workflows.list": "crew/pl-restart-reissued.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-reissued.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-reissued.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-reissued.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-reissued.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-reissued.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-reissued.json"
+      }
+    },
+    {
+      "id": "pl-resumed",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:44:00-06:00",
+      "seq": 305,
+      "parent": "pl-restart-recovered",
+      "feeds": "approved 15:43:10: both running, card consumed",
+      "frames": {
+        "query.contract.describe": "crew/pl-resumed.json",
+        "query.workspace.header": "crew/pl-resumed.json",
+        "query.workspace.tree": "crew/pl-resumed.json",
+        "query.targets.list": "crew/pl-resumed.json",
+        "query.approvals.list": "crew/pl-resumed.json",
+        "query.approval.get:apr-pl-02": "crew/pl-resumed.json",
+        "query.inbox.list": "crew/pl-resumed.json",
+        "query.workflows.list": "crew/pl-resumed.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-resumed.json",
+        "query.workflow.run:run-pl-01": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-resumed.json",
+        "query.workflow.run:run-pl-05": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-resumed.json",
+        "query.workflow.run:run-pl-02": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-resumed.json",
+        "query.workflow.run:run-pl-04": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-resumed.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-resumed.json"
+      }
+    },
+    {
+      "id": "pl-restart-twice",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:50:00-06:00",
+      "seq": 306,
+      "parent": "pl-restart-paused",
+      "feeds": "second restart; same runs and limits, fresh generations",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-twice.json",
+        "query.workspace.header": "crew/pl-restart-twice.json",
+        "query.workspace.tree": "crew/pl-restart-twice.json",
+        "query.targets.list": "crew/pl-restart-twice.json",
+        "query.approvals.list": "crew/pl-restart-twice.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-twice.json",
+        "query.approval.get:apr-pl-03": "crew/pl-restart-twice.json",
+        "query.inbox.list": "crew/pl-restart-twice.json",
+        "query.workflows.list": "crew/pl-restart-twice.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-twice.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-twice.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-twice.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-twice.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-twice.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-twice.json"
+      }
+    },
+    {
+      "id": "empty",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:30:00-06:00",
+      "seq": 400,
+      "parent": null,
+      "feeds": "states sheet: empty",
+      "frames": {
+        "query.contract.describe": "crew/empty.json",
+        "query.workspace.header": "crew/empty.json",
+        "query.workspace.tree": "crew/empty.json",
+        "query.targets.list": "crew/empty.json",
+        "query.approvals.list": "crew/empty.json",
+        "query.inbox.list": "crew/empty.json",
+        "query.workflows.list": "crew/empty.json"
+      }
+    },
+    {
+      "id": "stale",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:34:00-06:00",
+      "seq": 401,
+      "parent": null,
+      "feeds": "states sheet: stale (\"updated 4 min ago\")",
+      "as_of": "2026-11-25T15:30:00-06:00",
+      "frames": {
+        "query.contract.describe": "crew/stale.json",
+        "query.workspace.header": "crew/stale.json",
+        "query.workspace.tree": "crew/stale.json",
+        "query.targets.list": "crew/stale.json",
+        "query.approvals.list": "crew/stale.json",
+        "query.inbox.list": "crew/stale.json",
+        "query.workflows.list": "crew/stale.json"
+      }
+    },
+    {
+      "id": "denied",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "2026-11-25T15:30:00-06:00",
+      "seq": 402,
+      "parent": null,
+      "feeds": "states sheet: permission denied (error frames)",
+      "frames": {
+        "query.contract.describe": "crew/denied.json",
+        "query.workspace.header": "crew/denied.json",
+        "query.workspace.tree": "crew/denied.json",
+        "query.workflows.list": "crew/denied.json",
+        "query.approvals.list": "crew/denied.json",
+        "query.inbox.list": "crew/denied.json"
+      }
+    },
+    {
+      "id": "pl-lease-pending-o",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 2,
+      "now": "2026-11-25T15:32:00-06:00",
+      "seq": 500,
+      "parent": null,
+      "feeds": "owner label (-o launched)",
+      "frames": {
+        "query.contract.describe": "crew/pl-lease-pending-o.json",
+        "query.workspace.header": "crew/pl-lease-pending-o.json",
+        "query.workspace.tree": "crew/pl-lease-pending-o.json",
+        "query.targets.list": "crew/pl-lease-pending-o.json",
+        "query.approvals.list": "crew/pl-lease-pending-o.json",
+        "query.approval.get:apr-pl-01": "crew/pl-lease-pending-o.json",
+        "query.inbox.list": "crew/pl-lease-pending-o.json",
+        "query.workflows.list": "crew/pl-lease-pending-o.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-lease-pending-o.json",
+        "query.workflow.definition:user/docs-lint": "crew/pl-lease-pending-o.json",
+        "query.workflow.run:run-pl-01": "crew/pl-lease-pending-o.json"
+      }
+    },
+    {
+      "id": "pl-gate-open-advisory",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 2,
+      "now": "2026-11-25T15:58:00-06:00",
+      "seq": 510,
+      "parent": "pl-gate-open",
+      "feeds": "T8, overlays",
+      "frames": {
+        "query.contract.describe": "crew/pl-gate-open-advisory.json",
+        "query.workspace.header": "crew/pl-gate-open-advisory.json",
+        "query.workspace.tree": "crew/pl-gate-open-advisory.json",
+        "query.targets.list": "crew/pl-gate-open-advisory.json",
+        "query.thread.events:crew-impl:pl-th-impl": "crew/pl-gate-open-advisory.json",
+        "query.approvals.list": "crew/pl-gate-open-advisory.json",
+        "query.approval.get:apr-pl-01": "crew/pl-gate-open-advisory.json",
+        "query.inbox.list": "crew/pl-gate-open-advisory.json",
+        "query.inbox.get:hi-pl-01": "crew/pl-gate-open-advisory.json",
+        "query.inbox.get:hi-pl-02": "crew/pl-gate-open-advisory.json",
+        "query.workflows.list": "crew/pl-gate-open-advisory.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-gate-open-advisory.json",
+        "query.workflow.definition:user/docs-lint": "crew/pl-gate-open-advisory.json",
+        "query.workflow.run:run-pl-01": "crew/pl-gate-open-advisory.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-gate-open-advisory.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-gate-open-advisory.json",
+        "query.run.surfaces:run-pl-01:3": "crew/pl-gate-open-advisory.json"
+      }
+    },
+    {
+      "id": "pl-change-review",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 2,
+      "now": "2026-11-25T16:20:00-06:00",
+      "seq": 520,
+      "parent": null,
+      "feeds": "change review",
+      "frames": {
+        "query.contract.describe": "crew/pl-change-review.json",
+        "query.workspace.header": "crew/pl-change-review.json",
+        "query.workspace.tree": "crew/pl-change-review.json",
+        "query.targets.list": "crew/pl-change-review.json",
+        "query.approvals.list": "crew/pl-change-review.json",
+        "query.approval.get:apr-pl-04": "crew/pl-change-review.json",
+        "query.inbox.list": "crew/pl-change-review.json",
+        "query.workflows.list": "crew/pl-change-review.json",
+        "query.workflow.definition:user/docs-lint": "crew/pl-change-review.json"
+      }
+    },
+    {
+      "id": "hostile-frames",
+      "world": "hostile",
+      "origin": "m3.6-new",
+      "wave": 1,
+      "now": "clock",
+      "seq": 30,
+      "feeds": "hostile text in every slot (H06, H07, H08 to H14, G12, G13, G16 passing members)",
+      "frames": {
+        "query.contract.describe": "hostile/workspace.long-names.json",
+        "query.workspace.tree": "hostile/workspace.long-names.json",
+        "query.thread.events:long-name-row:th-long-name-row": "hostile/thread.hostile-bodies.json",
+        "query.inbox.list": "hostile/inbox.hostile.json",
+        "query.inbox.get:hi-hostile-1": "hostile/inbox.hostile.json",
+        "query.workflows.list": "hostile/workflows.hostile-names.json",
+        "query.approval.get:apr-hostile-1": "hostile/approvals.hostile-inputs.json"
+      }
+    }
+  ],
+  "files": {
+    "auth-file.schema.json": {
+      "origin": "neutral",
+      "schema": true
+    },
+    "clock.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dzk4h7jccimgvm5k2bu7rjozfbp"
+    },
+    "commands/decide.pairs.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6"
+    },
+    "commands/resolve.pairs.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d33h6tmosxpwt635t3khsz74wov"
+    },
+    "commands/resume.pairs.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dh6c4q6pirrjy4djjjby3wmighp"
+    },
+    "commands/start.pairs.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dtcuj33cpd4hzkz3dcmfowkiejb"
+    },
+    "crew/approvals.withheld-field.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dixs6t7rqyybpj7kffnyx37lyie"
+    },
+    "crew/denied.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dopi7knqdgasbvcfipkq33ali2t"
+    },
+    "crew/empty.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dl4jhgmbun2wl54zfrgrzusfmi4"
+    },
+    "crew/generation-log.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d64limfwiyp7pjydxd55464xcdo"
+    },
+    "crew/inbox.too-large.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1drquotg7dbr5weugtvp5xbxtkzv"
+    },
+    "crew/pl-change-review.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1djzxbstsy4nkzamznw3zklbzcqk"
+    },
+    "crew/pl-completed.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dlp3oumyngg2ndzxgbcnwuef7nt"
+    },
+    "crew/pl-decision-open-reject.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dqfxrlzbsi2uvithm2jdys3ha6r"
+    },
+    "crew/pl-decision-open.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dra42ii4w2o3yjom7errmalkxnf"
+    },
+    "crew/pl-decision-revised.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dxhsmmnzw7putq7lnkdbr3lrpgb"
+    },
+    "crew/pl-gate-evidence-spooled.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dsovzgvgmwabnxkayvobs2crp5f"
+    },
+    "crew/pl-gate-expired.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1ds23doy4mk6qoen2ri5ehkbcgbb"
+    },
+    "crew/pl-gate-open-advisory.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d7k7t2muvqeyegrafqkh4fcmfdl"
+    },
+    "crew/pl-gate-open.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dv3acwwqkr5bm6sh5xpz32ym2lr"
+    },
+    "crew/pl-gate-pin-anomaly-badid.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dsc64u6fbkxe6ktbqa2i5bnmdpm"
+    },
+    "crew/pl-gate-pin-anomaly-noplan.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d76jkbx34ellrmp5oxoffgax4r4"
+    },
+    "crew/pl-gate-pin-anomaly-norun.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d2wryfuu2ykeucrwu6jt4bmx4kg"
+    },
+    "crew/pl-gate-pin-anomaly.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dvbsbcdsstwyheun22k4ksiwma6"
+    },
+    "crew/pl-gate-revised.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dtjb4tslrdycnonvtrm6jnqx6xr"
+    },
+    "crew/pl-gate-run-paused.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dc4q2dsvmj5hkqh6rpcn53rr4ro"
+    },
+    "crew/pl-gate-superseded.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dexgh7bkjlu62makstv2msleq43"
+    },
+    "crew/pl-gate-target-changed.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dcwpipcfu7mrjvdr3a4kof4teko"
+    },
+    "crew/pl-gate-too-large-17.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dqlae62uxqf452aptmg4ov7qedf"
+    },
+    "crew/pl-gate-too-large.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dbarsenrumshefxbnk6p7zzbrua"
+    },
+    "crew/pl-idle.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1djdirmis37qozspvfvznjtyibmx"
+    },
+    "crew/pl-lease-pending-o.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dww2e2n5v75d5evyfyppvtugbb2"
+    },
+    "crew/pl-lease-pending.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm"
+    },
+    "crew/pl-lease-withheld.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dsjbxjo63dsng7mxl36nlzihqfu"
+    },
+    "crew/pl-restart-changed.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dmaidguh4ecwpwpkonm7ttogolk"
+    },
+    "crew/pl-restart-degraded.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dk3roxk46qqyy3cocwhr23dsvnf"
+    },
+    "crew/pl-restart-paused.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1ds366gsw4emy3v2vb4ckafruukn"
+    },
+    "crew/pl-restart-recovered.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d5ql6qkuhgqynyqf72mcgnr5awi"
+    },
+    "crew/pl-restart-reissued.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d52fzp2krihhn3ny6h6la2hv7sh"
+    },
+    "crew/pl-restart-twice.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dprkvveio23zdjcued2ylu2wy2r"
+    },
+    "crew/pl-resumed.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dcv2zjua3uxm7jpa4v37x7tj4xj"
+    },
+    "crew/pl-ship-running.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dnstwkbfppp7l7q6aem4sn5zxtf"
+    },
+    "crew/pl-verify-failed.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d6pnxsxg2pqbgdjbl5s7367u72v"
+    },
+    "crew/pl-verify-running.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dqzuokvz3wqtqfah3btl4rqtjhh"
+    },
+    "crew/stale.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dew7jnwd2fymke55q2wvkrv5wcs"
+    },
+    "design/approvals.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1d3ytzernhkrqqsxgm5cjnbazkwc"
+    },
+    "design/composer-targets.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1dpthfyekzz35psc74umipwtqfsl"
+    },
+    "design/diff.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1dqt2jroptrf6abbzhos4vm3dljv"
+    },
+    "design/header.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1dzci3haxp5vpwvwn5l5kgm26rkp"
+    },
+    "design/human-inbox.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1donb3jfri7jpauaz3fqffukgyji"
+    },
+    "design/surfaces.catalog.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw"
+    },
+    "design/thread.feat-dashboard.main.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1d2nn4mflsqberhwygcr43agkh7n"
+    },
+    "design/workspace.json": {
+      "origin": "design-locked",
+      "canary": "fx6c1dzfg3cevahnn7wllfyakjiz4hbb"
+    },
+    "events/empty.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dmrsvsb3xoi5eb5bhmlgt73z54k"
+    },
+    "events/pl-happy-path.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x"
+    },
+    "events/pl-restart.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2"
+    },
+    "fixture-file.schema.json": {
+      "origin": "neutral",
+      "schema": true
+    },
+    "host/digest-vectors.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dbdmvwv5o2fnugtz2elyqasq4il"
+    },
+    "host/hello-vectors.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dtwlekxvvixgtal5pi56fxhrbhj"
+    },
+    "host/inbox-rows.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dlwghhqdkb5ueyjm5ckllps2wji"
+    },
+    "host/payloads.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dx57t4fhe2eua3aepbsz7wimu7a"
+    },
+    "host/placeholders.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d6h5g2r365swe47lbqg34uwdte4"
+    },
+    "hostile/approvals.hostile-inputs.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dk4zrqgdoufot7ty476lzefd4to"
+    },
+    "hostile/host-scrub.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dmhpg5q756ds5w3vumqvaa3ah5x"
+    },
+    "hostile/inbox.hostile.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1d4ggo5o6jfkdossp5a5mfwnulbb"
+    },
+    "hostile/strings.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dlgwam7wr436e6ai26eeci2sklm"
+    },
+    "hostile/thread.hostile-bodies.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dghqd46mh4wxlfbvr5uir3mhuyo"
+    },
+    "hostile/workflows.hostile-names.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dh7ifvwya4uasiehyhiiqphmc7i"
+    },
+    "hostile/workspace.long-names.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dktwibwjsydrf2w3fn7ag3fhknr"
+    },
+    "merge-map.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dfiy6rioiqhcobezlsbdvxfleiy"
+    },
+    "mini/replace-project.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dftsxtni4zkcah5anpf7tq2mkto"
+    },
+    "mini/replace-sandbox.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1deyx72ytihnxbdvauze6ij5qc6r"
+    },
+    "mini/thread.synthetic-thread-1.gen2.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1ddnjl5o3kmv34ml2dffoqog7rdu"
+    },
+    "mini/thread.synthetic-thread-1.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1den3w7rsdhcea2wkttpc76n4qew"
+    },
+    "mini/workspace.gen1.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1d73v3ygt3ekujrdp6gxf2v5tnxs"
+    },
+    "mini/workspace.gen2.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dulp2c5drw6ogiekskwbbwoptuj"
+    },
+    "negative/approval-kind-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dsvkqcziif2rwxex5alja2nok2k"
+    },
+    "negative/approval-scope-unknown-key.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dv7geuxjtccabcjqlffitrr3zxs"
+    },
+    "negative/artifact-content-too-large-formula.json": {
+      "origin": "neutral",
+      "canary": "fx6c1datjvaztbwv7ywqljcds36f46am"
+    },
+    "negative/artifact-page-bytes-not-const.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5xxwvu7bwtyaibcp5tpnllcdab"
+    },
+    "negative/artifact-pages-below-ceiling.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dybc776p74x3yobxsc7kijsda46"
+    },
+    "negative/artifact-too-large-with-approving-action.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d36bmicgc3hgl4f6twe5dfsvkpp"
+    },
+    "negative/authored-source-peer.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dq5576fjc3fepazbfizulk4srre"
+    },
+    "negative/authored-truncated-missing.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dk6dg2mzzd7o3k34h32oj4m3645"
+    },
+    "negative/digest-upper-case.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dk3qtalfzltgclj4lino4stlu74"
+    },
+    "negative/envelope-error-code-client-state.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dv7redhrugu6ek342zq3dsc4ztm"
+    },
+    "negative/envelope-extra-key.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5m7oukzaudwo47haxxooozsddx"
+    },
+    "negative/envelope-field-on-other-code.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dy4pkimrmfzq636e2bbu5rsqi6x"
+    },
+    "negative/envelope-start-inputs-without-field.json": {
+      "origin": "neutral",
+      "canary": "fx6c1djxgzkg5uggqlq7d7otukvccy5r"
+    },
+    "negative/epoch-not-hex-body.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d7mcygshl4jhseluijgh5xiamzv"
+    },
+    "negative/epoch-not-hex-describe.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dtaeugslwwrnp2tpfr2pumxugm5"
+    },
+    "negative/event-17-topics.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dypdmku25s26iyu5z4chgkm7rwm"
+    },
+    "negative/event-control-with-cursor.json": {
+      "origin": "neutral",
+      "canary": "fx6c1db6uxaz5uzonm3k27cpisr5o5fz"
+    },
+    "negative/event-epoch-not-hex.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dmecth2nqnwu67vw7dhnmf2xgdl"
+    },
+    "negative/event-topic-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dlyym6rzannxcy7j2ylj7qm346p"
+    },
+    "negative/h18-id-with-space.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dnft7opb3ttu2u334u255c3bucx"
+    },
+    "negative/h19-duplicate-project-id.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dgwqymplucqirnp6vdt2lg7fnly"
+    },
+    "negative/h20-own-key-constructor.json": {
+      "origin": "neutral",
+      "canary": "fx6c1ddc36rqrqr3d67sbirovipzsnsb"
+    },
+    "negative/h20-own-key-proto.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dj2zjnbpl4rtjfxzgrejpg23qdh"
+    },
+    "negative/h21-status-self-reported.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5hegr4yx6cgth7heiehpdutnpd"
+    },
+    "negative/h22-projects-33kib-string.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dsfjgyo53523dy7zejuz5lwrx4s"
+    },
+    "negative/h23-seven-sandboxes.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dfmuijswtg3vscbfr5cg55qw5q6"
+    },
+    "negative/h24-contract-mismatch.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dnc5lsykinwepfkhlkrhczmxc7u"
+    },
+    "negative/hosturl-javascript-scheme.json": {
+      "origin": "neutral",
+      "canary": "fx6c1djtorfixibfx4y2uiqd2dmjlnnd"
+    },
+    "negative/inbox-advisory-approving-action.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dduvlk5xkhoqzajj2yvg7e4j3wp"
+    },
+    "negative/inbox-advisory-gate-kind.json": {
+      "origin": "neutral",
+      "canary": "fx6c1deq2xt3farjui7jj3u537pc5el5"
+    },
+    "negative/inbox-advisory-lane-paused.json": {
+      "origin": "neutral",
+      "canary": "fx6c1df2bx7cjxddp4gci724on7kqaus"
+    },
+    "negative/inbox-anomaly-approving-action.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dgicktyu5uzb4uqwdpzzp3z2o2h"
+    },
+    "negative/inbox-anomaly-reason-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dssleiz5aw7qvjila336mjc5pos"
+    },
+    "negative/inbox-anomaly-with-pin.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dx3747gwnrkfdaiumhfekdltfpk"
+    },
+    "negative/inbox-approve-sandbox-label.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dcugn6n45xhqpq2yhfur3gz54ll"
+    },
+    "negative/inbox-choose-option-approve-id.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dvlbqrejmpb5xl2red57kwwg532"
+    },
+    "negative/inbox-choose-option-without-ordinal.json": {
+      "origin": "neutral",
+      "canary": "fx6c1deyutvyako32ckpu6fsmsulcvqv"
+    },
+    "negative/inbox-closed-pin-verified.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dspvrgpnzz4c3drxvfqenid63ua"
+    },
+    "negative/inbox-closed-with-actions.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d53oqez4h2osfw7ftifjoc3k6vf"
+    },
+    "negative/inbox-decision-with-pins.json": {
+      "origin": "neutral",
+      "canary": "fx6c1djpdbdo4jl6ebqo626qtbx62dnm"
+    },
+    "negative/inbox-duplicate-action-kind.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5r6r4wdf2fh7c45sb3ptu4q6la"
+    },
+    "negative/inbox-gate-kind-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1deodrrrzgpwhnfyhtorow7ahisc"
+    },
+    "negative/inbox-nine-actions.json": {
+      "origin": "neutral",
+      "canary": "fx6c1duchxnwxqced7b2gvm5ijcbupy2"
+    },
+    "negative/inbox-normal-missing-pin.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d2nblnfsvcvnecex4uvj5dh44ym"
+    },
+    "negative/inbox-normal-pin-anomaly-true.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dmbplaoiqbv4x2vht7amjkbwnom"
+    },
+    "negative/inbox-pin-state-missing.json": {
+      "origin": "neutral",
+      "canary": "fx6c1demzpa7v7vwryjiifmuar25w2xe"
+    },
+    "negative/inbox-status-auto-resolved.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dbmqpszooqnwmox3jqwrorkyfay"
+    },
+    "negative/inbox-status-open.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d4zwofr74g26qum4jtff4qpva4n"
+    },
+    "negative/lease-base-commit-short.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dgcdfp3sfau66zjc2ljuubvb3i4"
+    },
+    "negative/lease-effects-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1ddps6s64ylqgn2fehmi4o2m3ikd"
+    },
+    "negative/lease-effects-unsorted.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dgvq2ya5xnfiv7o4yzqj5iydbn6"
+    },
+    "negative/lease-format-version-99.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dlujs65lwnfwfujjtfdg4mvewgj"
+    },
+    "negative/lease-instance-name-bidi.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dwy37lwkm3tndaptvudtpkpurog"
+    },
+    "negative/lease-instance-name-upper.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dsh7k2q46umbeazlwiarri7pzyb"
+    },
+    "negative/lease-is-resume-batch-true.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dzcwzjfp7z5pjpdplgaqqv2ku6o"
+    },
+    "negative/lease-semantics-version.json": {
+      "origin": "neutral",
+      "canary": "fx6c1drrlmqjhzqm2hwqlbdvag5rdsnx"
+    },
+    "negative/lease-sixth-input.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5dfe42shxe4vstaaiawvwzejcx"
+    },
+    "negative/number-float.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5a7g5ehxgikq2ys2hojtplqznk"
+    },
+    "negative/number-unsafe-integer.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dwbhwkanyroqnvf6bktcc6jfrse"
+    },
+    "negative/page-cursor-oversize.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dji2vz7dy4rq43usnum43abolta"
+    },
+    "negative/surface-chip-kind-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d6t2ao2coic32owckordnppbnye"
+    },
+    "negative/surface-chip-own-label.json": {
+      "origin": "neutral",
+      "canary": "fx6c1duchmwdggpjzwaucfwxewvd7iic"
+    },
+    "negative/surface-kind-outside-closed-eight.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d5h6qcxvzbfrexa42sl4wymye5v"
+    },
+    "negative/surface-title-source-sandbox.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dzeooqdrt7aswqeyat6uubz6ftq"
+    },
+    "negative/thread-agent-untrusted-false.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dlegcbsp5vablimj7wjmpx55ixl"
+    },
+    "negative/thread-anomaly-without-reason.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dbwlqg74dcqqovyp55ootmz26tj"
+    },
+    "negative/thread-badge-fake-verified.json": {
+      "origin": "neutral",
+      "canary": "fx6c1d2phrmjmh4chhoguxfwvw4lvbx4"
+    },
+    "negative/thread-badge-unknown.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dl2ziaqpzwzxo7zcwxncf2n6s62"
+    },
+    "negative/thread-operator-badge-sandbox-body.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dzxyttkdywcvaqthllcx3p6s5lo"
+    },
+    "negative/thread-orchestrator-badge-sandbox-body.json": {
+      "origin": "neutral",
+      "canary": "fx6c1di5enfluohj4yexqtmr7asmkzjb"
+    },
+    "negative/thread-reason-without-anomaly.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dppnj2poyfifsyn426hwnxv3mru"
+    },
+    "negative/withheld-bad-reason.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dy5wad3rmpz3gqrr6wanega2okw"
+    },
+    "schema-gaps.json": {
+      "origin": "neutral",
+      "canary": "fx6c1dv6mgkzm4tdyaadyhdwpdp5ucxc"
+    },
+    "session/auth.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dkhkb4ebzuai5l5dbps52akfap7"
+    },
+    "session/session.gen1.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dlgyv3y2fhyexfolj5tq2ssqcqw"
+    },
+    "session/session.gen2-ttl50.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dx4xvasosyfie7fuwsph6zcltum"
+    },
+    "session/session.gen2.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dfg6wgkt633xx2bcemm4yzkc2hl"
+    },
+    "session/session.ttl50.json": {
+      "origin": "web-ui-spike",
+      "canary": "fx6c1dznitn7zjqxqbdrz4ci5vmmyf5r"
+    }
+  }
+}

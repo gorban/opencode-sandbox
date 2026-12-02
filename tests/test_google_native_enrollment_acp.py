@@ -4,10 +4,13 @@ from contextlib import ExitStack
 import json
 import os
 import select
+import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from oc_google import native_enrollment_acp as acp_module
 from oc_google.native_enrollment_acp import NativeAcpError, NativeEnrollmentAcp
 
 
@@ -238,3 +241,114 @@ class NativeEnrollmentAcpTest(unittest.TestCase):
         self.acp.finish_metadata_session()
         with self.assertRaises(NativeAcpError):
             self.acp.drain_retired_metadata()
+
+
+    def opened(self):
+        self.initialize()
+        self.acp.open_metadata_session()
+        self.reply(2, result={"sessionId": "local-fixture"})
+        self.acp.finish_metadata_session()
+
+    def test_waiting_stops_when_the_owner_retires_or_the_pipe_hangs_up(self):
+        answers = iter((True, False))
+        self.acp._authorized = lambda: next(answers, False)
+        with self.assertRaisesRegex(NativeAcpError, "pipe retired"):
+            self.acp._wait(self.acp._output, select.POLLIN)
+        self.acp._authorized = lambda: True
+        self.replies.close()
+        with self.assertRaisesRegex(NativeAcpError, "pipe retired"):
+            self.acp._wait(self.acp._output, select.POLLIN)
+
+    def test_a_request_that_is_not_written_whole_is_refused(self):
+        for outcome in ({"return_value": 1}, {"side_effect": OSError("broken pipe")}):
+            with self.subTest(outcome=outcome), patch.object(acp_module.os, "write", **outcome), \
+                    self.assertRaisesRegex(NativeAcpError, "did not settle"):
+                self.acp._send(1, "initialize", {})
+
+    def test_a_reply_that_ends_overflows_or_arrives_after_retirement_is_refused(self):
+        self.replies.write(b"{")
+        with patch.object(acp_module, "_FRAME_LIMIT", 0), self.assertRaisesRegex(NativeAcpError, "frame bound"):
+            self.acp._frame()
+        self.acp._buffer.clear()
+        self.replies.write(b"{")  # readable, so the failing read is reached
+        with patch.object(acp_module.os, "read", side_effect=OSError("gone")), \
+                self.assertRaisesRegex(NativeAcpError, "invalid"):
+            self.acp._frame()
+        os.read(self.acp._output, 1)
+        # A frame already buffered is still withheld once the owner retires.
+        self.acp._buffer.extend(b'{"jsonrpc":"2.0","id":1,"result":{}}\n')
+        self.authorized = False
+        with self.assertRaisesRegex(NativeAcpError, "Unexpected"):
+            self.acp._frame()
+
+    def test_initialization_needs_protocol_one_and_the_pinned_identity(self):
+        for result, message in (({"protocolVersion": 2}, "protocol"),
+                                ({"protocolVersion": 1, "agentInfo": {"version": "9"}, "authMethods": []}, "identity")):
+            self.setUp()
+            self.reply(1, result=result)
+            with self.subTest(message=message), self.assertRaisesRegex(NativeAcpError, message):
+                self.acp.initialize()
+
+    def test_each_phase_refuses_an_unexpected_answer(self):
+        self.initialize()
+        self.reply(2, error={"code": -32000, "message": "Other"})
+        with self.assertRaisesRegex(NativeAcpError, "not signed out"):
+            self.acp.verify_signed_out()
+        self.setUp()
+        self.initialize()
+        self.reply(2, error={"code": -32000, "message": "Authentication required"})
+        self.acp.verify_signed_out()
+        self.acp.start_personal_sign_in()
+        self.reply(3, result=[])
+        with self.assertRaisesRegex(NativeAcpError, "refused personal sign-in"):
+            self.acp.finish_personal_sign_in()
+        self.setUp()
+        self.initialize()
+        self.acp.open_metadata_session()
+        self.reply(2, result={"sessionId": "has space"})
+        with self.assertRaisesRegex(NativeAcpError, "authenticated metadata session"):
+            self.acp.finish_metadata_session()
+
+    def test_draining_needs_the_exact_completed_phase(self):
+        with self.assertRaisesRegex(NativeAcpError, "no exact cold session"):
+            self.acp.drain_retired_metadata()
+        with self.assertRaisesRegex(NativeAcpError, "no exact completed sign-in"):
+            self.acp.drain_retired_enrollment()
+
+    def test_a_clean_eof_after_the_session_completes_the_cold_drain(self):
+        self.opened()
+        process = self.acp._process
+        self.assertFalse(self.acp.completed_for(process, cold=True))
+        timer = threading.Timer(0.2, self.replies.close)
+        timer.start()
+        self.addCleanup(timer.join)
+        self.acp.drain_retired_metadata()
+        self.assertTrue(self.acp.completed_for(process, cold=True))
+        self.assertFalse(self.acp.completed_for(object(), cold=True))
+
+    def test_a_drain_refuses_excess_standby_data_and_a_failed_read(self):
+        self.opened()
+        self.replies.write(b"x" * (acp_module._USAGE_LIMIT + 2))
+        with self.assertRaisesRegex(NativeAcpError, "exceeded its bound"):
+            self.acp._drain_pipe()
+        self.acp._buffer.clear()
+        self.replies.write(b"x")  # readable, so the failing read is reached
+        with patch.object(acp_module.os, "read", side_effect=OSError("gone")), \
+                self.assertRaisesRegex(NativeAcpError, "did not retire"):
+            self.acp._drain_pipe()
+
+    def test_frames_and_catalog_entries_are_strict(self):
+        for frame, message in ((b"{}\r", "frame ending"), (b"\xef\xbb\xbf{}", "frame ending"),
+                               (b"{bad", "invalid"), (b"[]", "Unexpected")):
+            with self.subTest(frame=frame), self.assertRaisesRegex(NativeAcpError, message):
+                acp_module._parse_frame(frame)
+
+        def notice(commands):
+            return {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {
+                "sessionUpdate": "available_commands_update", "availableCommands": commands}}}
+
+        entry = {"name": "plan", "description": "Plan"}
+        for commands, message in (([entry, entry, {"name": "usage"}], "catalog entry"),
+                                  ([entry, entry, {**entry, "name": "usage"}], "Unexpected standby")):
+            with self.subTest(message=message), self.assertRaisesRegex(NativeAcpError, message):
+                acp_module._check_catalog_notice(notice(commands), "s")

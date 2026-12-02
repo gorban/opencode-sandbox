@@ -1,0 +1,40 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "host-rows",
+  "_origin": "m3.6-new",
+  "note": "Host-side rows for the T8 partition and the lane_paused clamp; invisible in a projection (3.4 (c)). Column names follow prd_n3 and the 1.3 text; the row shape is a guess.",
+  "rows": [
+    {
+      "id": "t8-operator-gate",
+      "source_kind": "host_workflow_engine",
+      "dedupe_key": "dk-pl-t8",
+      "lane_paused": 1,
+      "expect": {
+        "partition": "operator_gate",
+        "projected_lane_paused": 1
+      }
+    },
+    {
+      "id": "t8-advisory-same-dedupe-key",
+      "source_kind": "orchestrator_advisory",
+      "dedupe_key": "dk-pl-t8",
+      "lane_paused": 0,
+      "expect": {
+        "partition": "advisory",
+        "projected_lane_paused": 0,
+        "separate_item_from": "t8-operator-gate"
+      }
+    },
+    {
+      "id": "advisory-claims-lane-paused",
+      "source_kind": "orchestrator_advisory",
+      "dedupe_key": "dk-pl-clamp",
+      "claimed_lane_paused": 1,
+      "expect": {
+        "stored_lane_paused": 0,
+        "projected_lane_paused": 0
+      }
+    }
+  ]
+}
