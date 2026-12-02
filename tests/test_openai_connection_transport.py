@@ -1,6 +1,7 @@
 """Test production HTTP framing on an in-process socket pair."""
 
 import contextlib
+import http.client
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -784,6 +785,359 @@ class IdentityTests(unittest.TestCase):
         with patch.dict("sys.modules", {"jwt": None}), self.assertRaises(ConnectionError) as caught:
             IDTokenVerifier().preflight()
         self.assertEqual(caught.exception.code, "openai_jose_prerequisite_missing")
+
+
+class _Loopback:
+    """A listening loopback socket that accepts one connection and closes it."""
+
+    def __init__(self, test):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        test.addCleanup(self.server.close)
+        self.address = self.server.getsockname()
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.thread.join, 3)
+
+    def _accept(self):
+        self.server.settimeout(3)
+        with contextlib.suppress(OSError):
+            peer, _ = self.server.accept()
+            peer.close()
+
+
+class TransportEdgeTests(unittest.TestCase):
+    """Network and framing refusals reached without any connection beyond loopback."""
+
+    def cancellation(self, seconds=5):
+        return Cancellation(time.monotonic() + seconds)
+
+    def test_limits_and_request_bodies_are_bounded(self):
+        from oc_openai.responses import MAX_JSON, StreamLimits, encode_responses_body
+
+        for values in ((0, 1, 1, 1, 1), (1, 1, 1, 1, True), (1, 1, 1, 1.0, 1)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                StreamLimits(*values)
+        for body in ({"x": float("nan")}, {"x": object()}):
+            with self.subTest(body=body), self.assertRaisesRegex(ConnectionError, "invalid_responses_body"):
+                encode_responses_body(body)
+        with patch("oc_openai.responses._connect") as connect:
+            with self.assertRaisesRegex(ConnectionError, "provider_request_too_large"):
+                OpenAITransport().json(AUTH_HOST, TOKEN, cancellation=self.cancellation(),
+                                       dispatch=lambda write: write(), body=b"x" * (MAX_JSON + 1))
+        connect.assert_not_called()
+
+    def test_resolution_returns_at_most_eight_addresses_or_fails_closed(self):
+        from oc_openai import responses
+
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9))
+        with patch.object(responses.socket, "getaddrinfo", return_value=[address] * 10):
+            self.assertEqual(len(responses._address_list("api.invalid", self.cancellation())), 8)
+        for outcome in ([], OSError("no such host")):
+            with self.subTest(outcome=outcome), patch.object(responses.socket, "getaddrinfo", side_effect=[outcome]
+                                                              if isinstance(outcome, list) else outcome):
+                with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+                    responses._address_list("api.invalid", self.cancellation())
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stalled(*args, **kwargs):
+            release.wait(5)
+            return [address]
+
+        with patch.object(responses.socket, "getaddrinfo", side_effect=stalled), \
+                patch.object(responses, "IO_TIMEOUT", 1):
+            with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+                responses._address_list("api.invalid", self.cancellation())
+        with patch.object(responses.socket, "getaddrinfo", side_effect=stalled):
+            with self.assertRaisesRegex(ConnectionError, "openai_operation_timed_out"):
+                responses._address_list("api.invalid", self.cancellation(0.15))
+
+    def test_connect_tries_each_address_and_returns_only_a_completed_handshake(self):
+        from oc_openai import responses
+
+        closed = socket.create_server(("127.0.0.1", 0))
+        refused = closed.getsockname()
+        closed.close()
+        loopback = _Loopback(self)
+        handshakes = []
+
+        class Wrapped:
+            def __init__(self, plain, fail):
+                self.plain, self.fail, self.closed = plain, fail, False
+
+            def do_handshake(self):
+                handshakes.append(self.fail)
+                if self.fail:
+                    raise ssl.SSLError("handshake failed")
+
+            def close(self):
+                self.closed = True
+
+        class Context:
+            minimum_version = None
+
+            def __init__(self, fail):
+                self.fail = fail
+
+            def wrap_socket(self, plain, **options):
+                self.options = options
+                return Wrapped(plain, self.fail)
+
+        entry = lambda address: (socket.AF_INET, socket.SOCK_STREAM, 6, "", address)
+        with patch.object(responses, "_address_list", return_value=[entry(refused), entry(loopback.address)]), \
+                patch.object(responses.ssl, "create_default_context", return_value=Context(False)) as context:
+            sock = responses._connect("api.openai.com", self.cancellation())
+        self.assertIsInstance(sock, Wrapped)
+        self.assertEqual(context.return_value.options["server_hostname"], "api.openai.com")
+        self.assertIs(context.return_value.minimum_version, ssl.TLSVersion.TLSv1_2)
+        loopback = _Loopback(self)
+        with patch.object(responses, "_address_list", return_value=[entry(loopback.address)]), \
+                patch.object(responses.ssl, "create_default_context", return_value=Context(True)):
+            with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+                responses._connect("api.openai.com", self.cancellation())
+        self.assertEqual(handshakes, [False, True])
+
+    def test_json_bodies_must_be_bounded_complete_objects(self):
+        from types import SimpleNamespace
+        from oc_openai.responses import _read_json
+
+        cases = (
+            (SimpleNamespace(length=None, read=lambda size: b"{" * size), "provider_response_too_large"),
+            (SimpleNamespace(length=7, read=lambda size: b"{}"), "invalid_provider_http"),
+            (SimpleNamespace(length=None, read=lambda size: b"[]"), "invalid_provider_json"),
+        )
+        for response, code in cases:
+            with self.subTest(code=code), self.assertRaisesRegex(ConnectionError, code):
+                _read_json(response, max_json=16)
+
+    def test_kept_response_reader_is_closed_with_the_response(self):
+        import io
+        from oc_openai.responses import _HeaderReader
+
+        stream = io.BytesIO(b"")
+        _HeaderReader(stream).close()
+        self.assertTrue(stream.closed)
+
+        class Sock:
+            def __init__(self):
+                self.stream = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+            def makefile(self, mode):
+                return self.stream
+
+        sock = Sock()
+        response = _StrictResponse(sock, method="POST", keep_fp=True)
+        response.begin()
+        self.assertEqual(response.read(), b"")
+        self.assertIsNone(response.fp)
+        self.assertFalse(sock.stream.closed)
+        response.close()
+        self.assertTrue(sock.stream.closed)
+
+    def test_media_type_and_prefix_classification_are_exact(self):
+        import io
+        from oc_openai.responses import _StreamEvidence, _classify_prefix, _fallback_media_allowed, _media_shape
+
+        def headers(value):
+            return http.client.parse_headers(io.BytesIO(f"Content-Type: {value}\r\n\r\n".encode("ascii")))
+
+        self.assertEqual(_media_shape(headers("text/event-stream; charset=utf-8")), ("one", "sse"))
+        for value in ("text/event-stream x", "text/event-stream; charset=utf-8; Charset=utf-8"):
+            with self.subTest(value=value):
+                self.assertEqual(_media_shape(headers(value)), ("one", "ambiguous"))
+        self.assertEqual(_classify_prefix(b"hello"), "other")
+        evidence = _StreamEvidence(prefix_shape="sse-like", media_fields="none", media="missing")
+        self.assertTrue(_fallback_media_allowed(evidence, allow_missing_media=True, observe_media=None))
+        evidence.media = "plain"
+        self.assertFalse(_fallback_media_allowed(evidence, allow_missing_media=True, observe_media=None))
+
+    def test_sse_lines_and_frames_outside_the_strict_grammar_are_refused(self):
+        from oc_openai.responses import (
+            INTERACTIVE_STREAM_LIMITS, _SseParser, _StreamEvidence, _decode_sse_frame, _split_sse_block,
+        )
+
+        with self.assertRaisesRegex(ConnectionError, "provider_stream_limit"):
+            _split_sse_block(b"x" * 10, bytearray(), False, 5)
+        with self.assertRaisesRegex(ConnectionError, "provider_stream_event_type"):
+            _decode_sse_frame(b'{"type": "\\ud800"}', b"other", _StreamEvidence())
+
+        def parser():
+            return _SseParser(_StreamEvidence(), INTERACTIVE_STREAM_LIMITS, b"", self.cancellation(),
+                              strict_terminal=True)
+
+        early_done = parser()
+        early_done.feed(b"data: [DONE]")
+        with self.assertRaisesRegex(ConnectionError, "provider_stream_incomplete"):
+            early_done.feed(b"")
+        for line in (b"id: 7", b"event: response.created"):
+            with self.subTest(line=line):
+                finished = parser()
+                for part in (b'data: {"type": "response.completed", "response": {}}', b""):
+                    finished.feed(part)
+                self.assertIsNotNone(finished.completed)
+                with self.assertRaisesRegex(ConnectionError, "provider_stream_after_terminal"):
+                    finished.feed(line)
+
+    def test_tls_close_must_be_a_clean_empty_shutdown(self):
+        from types import SimpleNamespace
+        from oc_openai.responses import INTERACTIVE_STREAM_LIMITS, _StreamEvidence, _verify_tls_close
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        plain, other = socket.socketpair()
+        self.addCleanup(other.close)
+        tls = context.wrap_socket(plain, do_handshake_on_connect=False)
+        self.addCleanup(tls.close)
+
+        def reader(outcome):
+            def read(size):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            return SimpleNamespace(read=read)
+
+        cases = (
+            (SimpleNamespace(_oc_sock=plain, fp=reader(b"")), "error", "provider_network_error"),
+            (SimpleNamespace(_oc_sock=tls, fp=None), "error", "provider_network_error"),
+            (SimpleNamespace(_oc_sock=tls, _oc_fp=reader(TimeoutError())), "timeout", "provider_tls_close_timeout"),
+            (SimpleNamespace(_oc_sock=tls, _oc_fp=reader(ssl.SSLEOFError())), "abrupt_eof", "provider_network_error"),
+            (SimpleNamespace(_oc_sock=tls, _oc_fp=reader(OSError())), "error", "provider_network_error"),
+            (SimpleNamespace(_oc_sock=tls, _oc_fp=reader(b"x")), "trailing_bytes", "provider_stream_after_terminal"),
+        )
+        for response, close, code in cases:
+            with self.subTest(close=close, code=code):
+                evidence = _StreamEvidence()
+                with self.assertRaisesRegex(ConnectionError, code):
+                    _verify_tls_close(response, INTERACTIVE_STREAM_LIMITS, evidence)
+                self.assertEqual(evidence.tls_close, close)
+        evidence = _StreamEvidence()
+        _verify_tls_close(SimpleNamespace(_oc_sock=tls, fp=reader(b"")), INTERACTIVE_STREAM_LIMITS, evidence)
+        self.assertEqual(evidence.tls_close, "clean")
+
+    def test_stream_end_requires_done_and_a_framed_or_closed_body(self):
+        from types import SimpleNamespace
+        from oc_openai.responses import (
+            INTERACTIVE_STREAM_LIMITS, _SseParser, _StreamEvidence, _events, _finalize_stream,
+        )
+
+        parser = _SseParser(_StreamEvidence(), INTERACTIVE_STREAM_LIMITS, b"", self.cancellation())
+        with self.assertRaisesRegex(ConnectionError, "provider_stream_incomplete"):
+            _finalize_stream(None, parser, _StreamEvidence(), INTERACTIVE_STREAM_LIMITS,
+                             require_done=True, require_tls_close=False, strict_terminal=False)
+        with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+            _finalize_stream(SimpleNamespace(), parser, _StreamEvidence(), INTERACTIVE_STREAM_LIMITS,
+                             require_done=False, require_tls_close=True, strict_terminal=False)
+        evidence = _StreamEvidence()
+        unframed = SimpleNamespace(chunked=False, length=None)
+        with self.assertRaisesRegex(ConnectionError, "provider_stream_incomplete"):
+            next(_events(unframed, self.cancellation(), evidence, require_tls_close=True))
+        self.assertEqual(evidence.tls_close, "not_reached")
+
+    def test_an_unsent_request_is_uncertain_and_an_error_body_failure_is_kept(self):
+        from oc_openai import responses
+
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+
+        def connect(host, cancellation):
+            cancellation.attach(local)
+            return local
+
+        with patch.object(responses, "_connect", connect):
+            with self.assertRaisesRegex(ConnectionError, "provider_send_uncertain"):
+                with OpenAITransport().responses(BODY, "token", self.cancellation(), lambda write: 0):
+                    self.fail("a response was read without a send")
+        wire = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\n\r\nabc"
+        with WireTests.response(self, wire):
+            with self.assertRaisesRegex(ConnectionError, "invalid_provider_http"):
+                with OpenAITransport().responses(BODY, "token", self.cancellation(), lambda write: write()):
+                    self.fail("an error status was accepted")
+
+    def test_chunk_sizes_and_trailers_are_bounded(self):
+        cases = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            _sse_chunks([], suffix=b"0\r\n" + b"X-Trailer: x\r\n" * 101 + b"\r\n"),
+        )
+        for wire in cases:
+            with self.subTest(wire=wire[-24:]), WireTests.response(self, wire):
+                with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+                    with OpenAITransport().responses(BODY, "token", self.cancellation(), lambda w: w()) as events:
+                        list(events)
+
+
+class StreamBranchTests(unittest.TestCase):
+    """Stream paths that end without a completion, an observer or a clean framing."""
+
+    def cancellation(self):
+        return Cancellation(time.monotonic() + 5)
+
+    def run_stream(self, wire, **options):
+        with WireTests.response(self, wire):
+            with OpenAITransport().responses(BODY, "token", self.cancellation(), lambda w: w(), **options) as events:
+                return list(events)
+
+    def test_a_stream_without_a_completion_yields_only_its_frames(self):
+        frames = self.run_stream(_sse_chunks([b'data: {"type": "response.created"}\n\n']))
+        self.assertEqual(frames, [{"type": "response.created"}])
+
+    def test_a_chunk_longer_than_one_read_is_read_in_parts(self):
+        padding = "x" * 20000
+        event = b'data: {"type": "response.created", "padding": "' + padding.encode() + b'"}\n\n'
+        frames = self.run_stream(_sse_chunks([event]))
+        self.assertEqual(frames, [{"type": "response.created", "padding": padding}])
+
+    def test_a_chunk_without_its_delimiter_is_refused(self):
+        wire = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"5\r\ndata:XX0\r\n\r\n")
+        with self.assertRaisesRegex(ConnectionError, "provider_network_error"):
+            self.run_stream(wire)
+
+    def test_a_framed_stream_still_needs_a_clean_tls_close(self):
+        wire = _sse_chunks([b'data: {"type": "response.created"}\n\n'])
+        with self.assertRaises(ConnectionError) as caught:
+            self.run_stream(wire, require_tls_close=True)
+        self.assertEqual(caught.exception.code, "provider_network_error")
+
+    def test_a_missing_media_type_with_an_sse_prefix_streams_without_an_observer(self):
+        from types import SimpleNamespace
+        import io
+        from oc_openai.responses import _StreamEvidence, _resolve_stream_prefix
+
+        blocks = [b'data: {"type": "response.created"}\n']
+        response = SimpleNamespace(
+            headers=http.client.parse_headers(io.BytesIO(b"\r\n")),
+            read1=lambda size: blocks.pop(0) if blocks else b"", isclosed=lambda: False, length=None,
+        )
+        evidence = _StreamEvidence()
+        prefix = _resolve_stream_prefix(response, self.cancellation(), evidence, inspect_media=False,
+                                        observe_media=None, allow_missing_media=True)
+        self.assertTrue(prefix.startswith(b"data:"))
+        self.assertEqual((evidence.media_fields, evidence.media), ("none", "missing"))
+
+    def test_an_ambiguous_prefix_cut_short_is_inconclusive(self):
+        from types import SimpleNamespace
+        from oc_openai.responses import _StreamEvidence, _inspect_prefix
+
+        blocks = [b"da", b""]
+        response = SimpleNamespace(read1=lambda size: blocks.pop(0), isclosed=lambda: True, length=None)
+        evidence = _StreamEvidence()
+        self.assertIsNone(_inspect_prefix(response, self.cancellation(), evidence))
+        self.assertEqual((evidence.prefix_shape, evidence.prefix_bytes), ("inconclusive", 2))
+
+    def test_a_reader_replaced_during_header_parsing_is_kept(self):
+        import io
+
+        class Sock:
+            def makefile(self, mode):
+                return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+        def replacing_begin(response):
+            response.fp = None
+
+        response = _StrictResponse(Sock(), method="POST")
+        with patch.object(http.client.HTTPResponse, "begin", replacing_begin):
+            response.begin()
+        self.assertIsNone(response.fp)
 
 
 if __name__ == "__main__":

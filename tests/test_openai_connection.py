@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
@@ -844,6 +845,553 @@ class ConnectionTests(unittest.TestCase):
             self.connection.status()
         data = json.loads(other.read_bytes())
         self.assertEqual(data["tokens"]["access"], "test-access")
+
+
+    def edit(self, change):
+        with self.connection._store.locked() as directory:
+            record = self.connection._store.read(directory)
+            change(record)
+            self.connection._store.write(directory, record)
+
+    def test_identity_and_key_failures_stop_the_exchange(self):
+        real = self.transport.json
+
+        def unavailable_keys(host, path, **options):
+            status, value = real(host, path, **options)
+            return (503, value) if (host, path) == (AUTH_HOST, JWKS) else (status, value)
+
+        with patch.object(self.transport, "json", side_effect=unavailable_keys):
+            self.assert_code("openai_keys_unavailable", self.auth)
+        self.transport.tokens = {**self.transport.tokens, "id_token": ""}
+        self.assert_code("invalid_openai_identity", self.auth)
+        self.assertEqual(self.connection.status(), "disconnected")
+
+    def test_a_consumed_declined_or_foreign_callback_is_refused(self):
+        with self.connection._store.locked(create=True) as directory:
+            self.connection._store.write(directory, {"pending": {"expires": self.now + 60}})
+        consume = self.connection._consume_callback
+        cases = (
+            ("denied", None, CLIENT, "openai_consent_declined"),
+            ("ok", None, None, "invalid_openai_callback"),
+            ("ok", "not a client", None, "invalid_openai_callback"),
+        )
+        for kind, returned, client, code in cases:
+            with self.subTest(kind=kind, returned=returned):
+                self.edit(lambda record: record["pending"].pop("consumed", None))
+                self.assert_code(code, lambda: consume(contextlib.nullcontext, lambda record: None, kind, returned,
+                                                       client))
+        # A refused callback never persists its claim, so only a recorded one is a replay.
+        self.edit(lambda record: record["pending"].update(consumed=True))
+        self.assert_code("invalid_openai_callback", lambda: consume(
+            contextlib.nullcontext, lambda record: None, "ok", CLIENT, CLIENT))
+
+    def test_a_reconnect_after_missing_scope_asks_for_consent_again(self):
+        binding = self.auth()
+        self.assertTrue(self.connection.disconnect())
+        self.edit(lambda record: record.update(scope_missing=True))
+        self.auth()
+        self.assertEqual(parse_qs(self.browser.last.query)["prompt"], ["consent"])
+        self.assertNotEqual(self.connection.binding(), binding)
+
+    def test_an_abandoned_send_before_reconnect_is_remembered_as_unconfirmed(self):
+        self.auth()
+        self.assertTrue(self.connection.disconnect())
+        self.edit(lambda record: record.update(pending={"expires": self.now - 1, "may_have_sent": True}))
+        self.auth()
+        self.assertTrue(self.connection.revocation_unconfirmed())
+
+    def test_registration_evidence_belongs_to_one_profile_and_host(self):
+        self.auth()
+        record = self.connection._store
+        with record.locked() as directory:
+            profile, host = (record.read(directory)[key] for key in ("profile", "host_id"))
+        self.assert_code("connection_retired", lambda: self.connection._observe_registration("other", host))
+        self.connection._observe_registration(profile, host)
+        self.connection._observe_registration(profile, host)
+
+    def test_refresh_retries_are_deferred_and_expired_slots_released(self):
+        binding = self.auth()
+        self.now += 3590
+        self.edit(lambda record: record.update(refresh_retry_after=self.now + 60))
+        self.assertEqual(self.connection.models(binding), (MODEL,))
+        self.now += 20
+        self.assert_code("openai_refresh_deferred", lambda: self.connection.models(binding))
+        self.edit(lambda record: (record.pop("refresh_retry_after"),
+                                  record.update(refresh_pending={"ticket": "other", "until": self.now - 1})))
+        self.assertEqual(self.connection.models(binding), (MODEL,))
+        self.assertEqual(self.transport.calls[-2][2]["grant_type"], ["refresh_token"])
+
+    def test_a_refresh_that_repeats_its_token_or_loses_the_scope_is_refused(self):
+        binding = self.auth()
+        self.now += 3590
+        self.transport.refresh_outcome = (200, {**self.transport.next_tokens,
+                                                "refresh_token": self.transport.tokens["refresh_token"]})
+        self.assert_code("invalid_openai_token_response", lambda: self.connection.models(binding))
+        # The refresh may have reached the provider, so the tokens are gone; connect again.
+        self.assertEqual(self.connection.status(), "disconnected")
+        self.connection.disconnect()
+        binding = self.auth()
+        self.now += 3590
+        self.transport.refresh_outcome = (200, {**self.transport.next_tokens, "scope": "openid"})
+        self.assert_code("chatgpt_plan_scope_missing", lambda: self.connection.models(binding))
+        with self.connection._store.locked() as directory:
+            self.assertTrue(self.connection._store.read(directory).get("scope_missing"))
+
+    def test_a_refresh_held_by_another_caller_is_awaited_until_cancelled(self):
+        binding = self.auth()
+        self.now += 3590
+        self.edit(lambda record: record.update(refresh_pending={"ticket": "other", "until": self.now + 60}))
+        cancelled = threading.Event()
+        threading.Timer(0.2, cancelled.set).start()
+        with self.assertRaises(ConnectionError):
+            self.connection.models(binding, cancelled=cancelled)
+        self.assertTrue(cancelled.is_set())
+
+    def test_a_catalog_without_a_model_list_is_refused(self):
+        binding = self.auth()
+        self.transport.models_outcome = (200, {"models": "none"})
+        self.assert_code("invalid_openai_models", lambda: self.connection.models(binding))
+
+    def test_streamed_requests_need_the_catalog_model_and_pass_media_observation(self):
+        binding = self.auth()
+        seen = []
+        real = self.transport.responses
+
+        @contextlib.contextmanager
+        def responses(body, bearer, cancellation, dispatch, **options):
+            seen.append(sorted(options))
+            with real(body, bearer, cancellation, dispatch) as events:
+                yield events
+
+        with patch.object(self.transport, "responses", responses):
+            with self.connection.responses(binding, BODY, lambda: None, observe_media=print) as events:
+                list(events)
+            from oc_openai.responses import INTERACTIVE_STREAM_LIMITS
+
+            self.transport.models_outcome = (200, {"models": [{"slug": "other", "visibility": "list"}]})
+            self.assert_code("openai_model_unavailable", lambda: self.connection.interactive_responses(
+                binding, BODY, limits=INTERACTIVE_STREAM_LIMITS).__enter__())
+            self.transport.models_outcome = None
+            body = {key: BODY[key] for key in ("model", "input", "store", "stream")}
+            with self.connection.canary_responses(binding, body, authorization=contextlib.nullcontext,
+                                                  before_write=lambda: None) as events:
+                list(events)
+        self.assertEqual(seen[0], ["observe_media"])
+
+    def test_disconnect_refuses_while_retiring_and_revocation_needs_a_valid_endpoint(self):
+        from oc_openai.connection import Retirement
+
+        self.auth()
+        retirement = self.connection.begin_disconnect()
+        self.assert_code("openai_disconnect_in_progress", self.connection.begin_disconnect)
+        real = self.transport.json
+        cases = (
+            lambda host, path, **o: (500, {}) if path == DISCOVERY else real(host, path, **o),
+            lambda host, path, **o: (200, {"issuer": "https://auth.openai.com",
+                                           "revocation_endpoint": "https://elsewhere.invalid/revoke"})
+            if path == DISCOVERY else real(host, path, **o),
+            lambda host, path, **o: (_ for _ in ()).throw(ConnectionError("provider_network_error")),
+        )
+        for index, behaviour in enumerate(cases):
+            # Each attempt clears the retiring mark in its cleanup, so restore it for the next case.
+            self.edit(lambda record: record.update(retiring=self.now + 60))
+            with self.subTest(case=index), patch.object(self.transport, "json", side_effect=behaviour):
+                self.assertFalse(self.connection.finish_disconnect(Retirement(
+                    retirement.generation, retirement.client, retirement.refresh, False)))
+        self.now += 10_000
+        self.assertFalse(self.connection.finish_disconnect(Retirement("stale", CLIENT, "refresh", False)))
+
+    def test_a_dispatch_is_used_once_and_never_after_a_possible_send(self):
+        binding = self.auth()
+        from oc_openai.responses import Cancellation
+
+        cancellation = Cancellation(time.monotonic() + 5)
+        dispatch = self.connection._dispatch(lambda record: None, cancellation, before_send=lambda: None)
+        dispatch(lambda: None)
+        self.assert_code("openai_dispatch_already_attempted", lambda: dispatch(lambda: None))
+        self.edit(lambda record: record.update(refresh_pending={"ticket": "t", "until": self.now + 60,
+                                                                "may_have_sent": True}))
+        journaled = self.connection._dispatch(lambda record: None, cancellation, journal="refresh_pending")
+        writes = []
+        self.assert_code("openai_dispatch_already_attempted", lambda: journaled(lambda: writes.append(1)))
+        self.assertEqual(writes, [])
+        del binding
+
+    def test_only_an_unavailable_host_browser_falls_back_to_the_link(self):
+        from oc_openai.responses import Cancellation
+
+        cancellation = Cancellation(time.monotonic() + 5)
+        for code, fallback in (("host_browser_unavailable", True), ("host_browser_placement_unavailable", False)):
+            with self.subTest(code=code):
+                self.connection._browser = unittest.mock.Mock(side_effect=ConnectionError(code))
+                if fallback:
+                    self.assertFalse(self.connection._try_browser("file:///target", cancellation))
+                else:
+                    self.assert_code(code, lambda: self.connection._try_browser("file:///target", cancellation))
+
+    def test_operations_of_one_generation_are_tracked_until_the_last_ends(self):
+        binding = self.auth()
+        check = self.connection._current(binding)
+        with self.connection._operation(binding.generation, check):
+            with self.connection._operation(binding.generation, check):
+                self.assertEqual(len(self.connection._running[binding.generation]), 2)
+            self.assertEqual(len(self.connection._running[binding.generation]), 1)
+        self.assertNotIn(binding.generation, self.connection._running)
+
+    def test_a_scope_missing_connect_without_a_refresh_token_is_not_marked_unconfirmed(self):
+        self.transport.tokens = {key: value for key, value in self.transport.tokens.items()
+                                 if key != "refresh_token"} | {"scope": "openid"}
+        self.assert_code("chatgpt_plan_scope_missing", self.auth)
+        self.assertFalse(self.connection.revocation_unconfirmed())
+
+    def test_refresh_failures_before_or_after_a_send_settle_the_slot(self):
+        binding = self.auth()
+        self.now += 3590
+        real = self.transport.json
+
+        def unsent(host, path, **options):
+            if (host, path) == (AUTH_HOST, TOKEN):
+                raise ConnectionError("provider_network_error")
+            return real(host, path, **options)
+
+        with patch.object(self.transport, "json", side_effect=unsent):
+            self.assert_code("provider_network_error", lambda: self.connection.models(binding))
+        self.assertEqual(self.connection.status(), "connected")
+        self.transport.refresh_outcome = (500, {"error": "server_error"})
+        self.assert_code("openai_refresh_failed", lambda: self.connection.models(binding))
+        self.assertEqual(self.connection.status(), "disconnected")
+
+    def test_an_interactive_turn_can_leave_media_inspection_off(self):
+        from oc_openai.responses import INTERACTIVE_STREAM_LIMITS
+
+        binding = self.auth()
+        seen = []
+        real = self.transport.responses
+
+        @contextlib.contextmanager
+        def responses(body, bearer, cancellation, dispatch, **options):
+            seen.append(options.get("inspect_media"))
+            with real(body, bearer, cancellation, dispatch) as events:
+                yield events
+
+        with patch.object(self.transport, "responses", responses):
+            with self.connection.interactive_responses(binding, BODY, limits=INTERACTIVE_STREAM_LIMITS,
+                                                       inspect_media=False) as events:
+                list(events)
+        self.assertEqual(seen, [None])
+
+    def test_no_retirement_proof_without_a_physical_host(self):
+        with self.connection._store.locked(create=True) as directory:
+            self.connection._store.write(directory, {"worker_lease": {"root": "oc-i4a-abcdefgh"}})
+        connection = Connection(self.state, transport=self.transport, verifier=self.verifier,
+                                browser=self.browser, clock=lambda: self.now, host_probe=lambda: "not a host")
+        with patch("oc_openai.connection.WorkerLease.parse", side_effect=lambda value: value):
+            self.assertIsNone(connection.physical_host_for_retirement())
+
+
+class _Jwt:
+    """A stand-in PyJWT module: it answers from the test's header and claims, and verifies nothing."""
+
+    class PyJWTError(Exception):
+        pass
+
+    def __init__(self, header, claims, *, key_size=2048, has_crypto=True):
+        import types
+
+        self.header, self.claims = header, claims
+        size = key_size
+        algorithms = types.SimpleNamespace(
+            has_crypto=has_crypto,
+            RSAAlgorithm=types.SimpleNamespace(from_jwk=lambda jwk: types.SimpleNamespace(key_size=size)),
+        )
+        self.algorithms = algorithms
+
+    def get_unverified_header(self, token):
+        return dict(self.header)
+
+    def decode(self, token, key, **options):
+        if isinstance(self.claims, Exception):
+            raise self.claims
+        return dict(self.claims)
+
+    @contextlib.contextmanager
+    def installed(self):
+        with patch.dict("sys.modules", {"jwt": self, "jwt.algorithms": self.algorithms}):
+            yield
+
+
+class IdentityVerifierChecksTests(unittest.TestCase):
+    """The checks around signature verification, which run without PyJWT installed."""
+
+    header = {"alg": "RS256", "kid": "key-1"}
+    keys = {"keys": [{"kid": "key-1", "kty": "RSA"}]}
+    claims = {"sub": "subject", "aud": CLIENT, "nonce": "nonce", "exp": 2, "iat": 1}
+
+    def verify(self, jwt, keys=None):
+        from oc_openai.connection import IDTokenVerifier
+
+        with jwt.installed():
+            return IDTokenVerifier().verify("token", self.keys if keys is None else keys, CLIENT, "nonce")
+
+    def test_only_one_exact_rsa_key_and_exact_claims_identify_the_account(self):
+        self.assertEqual(self.verify(_Jwt(self.header, self.claims)), "subject")
+        self.assertEqual(self.verify(_Jwt(self.header, {**self.claims, "aud": [CLIENT]})), "subject")
+        key = self.keys["keys"][0]
+        cases = (
+            (_Jwt({**self.header, "alg": "HS256"}, self.claims), None),
+            (_Jwt({**self.header, "kid": "bad kid"}, self.claims), None),
+            (_Jwt({**self.header, "crit": ["x"]}, self.claims), None),
+            (_Jwt(self.header, self.claims), {"keys": "none"}),
+            (_Jwt(self.header, self.claims), {"keys": [key] * 65}),
+            (_Jwt(self.header, self.claims), {"keys": [key, key]}),
+            (_Jwt(self.header, self.claims), {"keys": [{**key, "kty": "EC"}]}),
+            (_Jwt(self.header, self.claims), {"keys": [{**key, "use": "enc"}]}),
+            (_Jwt(self.header, self.claims, key_size=1024), None),
+            (_Jwt(self.header, {**self.claims, "aud": "other"}), None),
+            (_Jwt(self.header, {**self.claims, "nonce": "other"}), None),
+            (_Jwt(self.header, {**self.claims, "exp": 2.5}), None),
+            (_Jwt(self.header, {**self.claims, "azp": "other"}), None),
+            (_Jwt(self.header, {**self.claims, "sub": ""}), None),
+            (_Jwt(self.header, _Jwt.PyJWTError("bad signature")), None),
+        )
+        for index, (jwt, keys) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(ConnectionError) as caught:
+                    self.verify(jwt, keys)
+                self.assertEqual(caught.exception.code, "invalid_openai_identity")
+
+    def test_a_library_without_rsa_support_is_a_missing_prerequisite(self):
+        from oc_openai.connection import IDTokenVerifier
+
+        with _Jwt(self.header, self.claims, has_crypto=False).installed():
+            with self.assertRaises(ConnectionError) as caught:
+                IDTokenVerifier().preflight()
+        self.assertEqual(caught.exception.code, "openai_jose_prerequisite_missing")
+        with patch.dict("sys.modules", {"jwt": None}):
+            with self.assertRaises(ConnectionError):
+                IDTokenVerifier().preflight()
+
+
+class CallbackHandlerTests(unittest.TestCase):
+    def handler(self, path, *, host=None, server=None):
+        import email
+        import io
+        from oc_openai import connection
+
+        handler = connection._Callback.__new__(connection._Callback)
+        server = server or type("Server", (), {"server_port": 4242, "state": "s" * 43, "result": None,
+                                               "failure": None, "observe_registration": None})()
+        handler.server = server
+        handler.path = path
+        handler.headers = email.message_from_string(f"Host: {host or '127.0.0.1:4242'}\n\n")
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = f"GET {path} HTTP/1.1"
+        handler.command = "GET"
+        handler.client_address = ("127.0.0.1", 1)
+        handler.wfile = io.BytesIO()
+        return handler, server
+
+    def test_the_callback_result_must_be_exactly_one_consent_answer(self):
+        from oc_openai.connection import CALLBACK
+
+        state = "s" * 43
+        handler, server = self.handler("/")
+        cases = (
+            (f"{CALLBACK}?state={state}&error=access_denied", ("denied", None, None)),
+            (f"{CALLBACK}?state={state}&code=abc&client_id={CLIENT}", ("ok", "abc", CLIENT)),
+        )
+        for path, expected in cases:
+            with self.subTest(path=path):
+                handler.path = path
+                self.assertEqual(handler._parse_callback_result(server, "127.0.0.1:4242"), expected)
+        for path in (f"{CALLBACK}?state={state}&error=" + "x" * 129, f"{CALLBACK}?state={state}&code=" + "x" * 4097,
+                     f"{CALLBACK}?state={state}&code=a%20b"):
+            with self.subTest(path=path[:60]), self.assertRaises(ValueError):
+                handler.path = path
+                handler._parse_callback_result(server, "127.0.0.1:4242")
+
+    def test_a_second_callback_or_an_unregistered_client_is_refused(self):
+        from oc_openai.connection import CALLBACK
+
+        state = "s" * 43
+        handler, server = self.handler(f"{CALLBACK}?state={state}&code=abc&client_id={CLIENT}")
+        server.result = ("ok", "first", CLIENT)
+        handler.do_GET()
+        self.assertIn(b" 400 ", handler.wfile.getvalue().split(b"\r\n", 1)[0])
+        self.assertEqual(server.result, ("ok", "first", CLIENT))
+        observed = []
+        handler, server = self.handler(f"{CALLBACK}?state={state}&code=abc&client_id=not-a-client")
+        server.observe_registration = lambda: observed.append(1)
+        handler.do_GET()
+        self.assertIn(b" 400 ", handler.wfile.getvalue().split(b"\r\n", 1)[0])
+        self.assertEqual((observed, server.result), ([], None))
+
+    def test_the_callback_server_closes_a_client_it_cannot_attach(self):
+        import socket
+        from oc_openai import connection
+
+        class Refusing:
+            def attach(self, sock):
+                raise ConnectionError("openai_operation_cancelled")
+
+            def close(self):
+                pass
+
+        server = connection._CallbackServer(("127.0.0.1", 0), connection._Callback)
+        self.addCleanup(server.server_close)
+        server.cancellation = Refusing()
+        client = socket.create_connection(server.server_address)
+        self.addCleanup(client.close)
+        with self.assertRaises(ConnectionError):
+            server.get_request()
+        client.settimeout(2)
+        self.assertEqual(client.recv(1), b"")
+        self.assertIsNone(server.handle_error(None, None))
+
+
+class HostBrowserTests(unittest.TestCase):
+    def test_the_host_browser_runs_only_from_the_users_private_runtime(self):
+        import stat as stat_module
+        from oc_openai import connection
+
+        uid = os.getuid()
+
+        def fake_stat(directory_mode, bus_mode, owner=uid):
+            def stat(path, follow_symlinks=True):
+                mode = bus_mode if path.endswith("/bus") else directory_mode
+                return os.stat_result((mode, 0, 0, 1, owner, 0, 0, 0, 0, 0))
+            return stat
+
+        good = fake_stat(stat_module.S_IFDIR | 0o700, stat_module.S_IFSOCK | 0o600)
+        with patch.object(connection.os, "stat", good):
+            self.assertEqual(connection._check_browser_placement()[0], f"/run/user/{uid}")
+        for stat in (fake_stat(stat_module.S_IFDIR | 0o750, stat_module.S_IFSOCK | 0o600),
+                     fake_stat(stat_module.S_IFDIR | 0o700, stat_module.S_IFREG | 0o600),
+                     fake_stat(stat_module.S_IFDIR | 0o700, stat_module.S_IFSOCK | 0o600, owner=uid + 1)):
+            with self.subTest(stat=stat), patch.object(connection.os, "stat", stat):
+                with self.assertRaises(ConnectionError) as caught:
+                    connection._check_browser_placement()
+                self.assertEqual(caught.exception.code, "host_browser_placement_unavailable")
+        with patch.object(connection.os, "stat", side_effect=FileNotFoundError), self.assertRaises(ConnectionError):
+            connection._check_browser_placement()
+        placement = ("/run/user/1", "/run/host/run/user/1", "/run/host/run/user/1/bus")
+        with patch.object(connection, "_check_browser_placement", return_value=placement), \
+                patch.object(connection.subprocess, "Popen") as popen:
+            connection._open_host_browser("file:///state/browser.html")
+            argv = popen.call_args.args[0]
+            self.assertEqual(argv[-2:], ["/usr/bin/xdg-open", "file:///state/browser.html"])
+            popen.side_effect = OSError("no host-spawn")
+            with self.assertRaises(ConnectionError) as caught:
+                connection._open_host_browser("file:///state/browser.html")
+            self.assertEqual(caught.exception.code, "host_browser_unavailable")
+
+
+class ConnectionRecordTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-siwc-edge-", dir=home))
+        self.state = Path(self.tmp) / "local"
+        self.transport = FixtureTransport()
+        self.browser = FixtureBrowser()
+        self.now = 1_000_000
+        self.connection = Connection(self.state, transport=self.transport, verifier=FixtureVerifier(),
+                                     browser=self.browser, clock=lambda: self.now)
+
+    def store(self, record):
+        with self.connection._store.locked(create=True) as directory:
+            self.connection._store.write(directory, record)
+
+    def stored(self):
+        with self.connection._store.locked() as directory:
+            return self.connection._store.read(directory)
+
+    def assert_code(self, code, callback):
+        with self.assertRaises(ConnectionError) as caught:
+            callback()
+        self.assertEqual(caught.exception.code, code)
+
+    def test_token_responses_need_the_plan_scope_and_bounded_fields(self):
+        from oc_openai.connection import _parse_tokens
+
+        valid = {"access_token": "a", "refresh_token": "r", "scope": DIRECT_SCOPE, "token_type": "bearer",
+                 "expires_in": 60}
+        self.assertEqual(_parse_tokens(valid, 0)["access"], "a")
+        self.assertEqual(_parse_tokens({**valid, "earliest_refresh_at": 30}, 0)["earliest"], 30)
+        for earliest in (61, -1, "30"):
+            with self.subTest(earliest=earliest):
+                self.assertIsNone(_parse_tokens({**valid, "earliest_refresh_at": earliest}, 0)["earliest"])
+        self.assert_code("chatgpt_plan_scope_missing", lambda: _parse_tokens({**valid, "scope": "openid"}, 0))
+        for change in ({"expires_in": 0}, {"token_type": "mac"}, {"scope": None}, {"access_token": ""}):
+            with self.subTest(change=change):
+                self.assert_code("invalid_openai_token_response", lambda: _parse_tokens({**valid, **change}, 0))
+
+    def test_status_and_connect_refuse_while_another_attempt_is_live(self):
+        self.store({"pending": {"expires": self.now + 30}, "profile": "p", "host_id": "h"})
+        self.assertEqual(self.connection.status(), "connecting")
+        self.assert_code("openai_connect_in_progress", self.connection.connect)
+        self.store({"retiring": self.now + 30, "profile": "p", "host_id": "h"})
+        self.assert_code("openai_disconnect_in_progress", self.connection.connect)
+        self.store({"profile": "p", "host_id": "h", "generation": "g", "client": CLIENT,
+                    "tokens": {"access": "a", "refresh": "r", "expiry": self.now + 3600}})
+        self.assert_code("openai_already_connected", self.connection.connect)
+        self.store({"profile": "p", "host_id": "urn:uuid:other"})
+        self.assert_code("openai_account_mismatch", lambda: self.connection.connect(installation_host="urn:uuid:mine"))
+        self.assertEqual(self.transport.calls, [])
+
+    def test_a_registration_matches_only_its_own_identity(self):
+        match = Connection._registration_matches_or_empty
+        self.assertTrue(match({}, Binding("g", "p")))
+        self.assertFalse(match({}, Binding("g", "p", CLIENT)))
+        self.assertFalse(match({"profile": "other"}, Binding("g", "p")))
+        self.assertFalse(match({"profile": "p", "client": "other"}, Binding("g", "p", CLIENT)))
+        self.assertTrue(match({"profile": "p", "generation": "old"}, Binding("g", "p")))
+        self.assertFalse(match({"profile": "p", "generation": "old", "tokens": {}}, Binding("g", "p")))
+
+    def test_a_closed_release_gate_retains_the_session_lease(self):
+        outcome = self.connection._commit_session_lease_removal(None, {}, {}, None, release_gate=lambda: False)
+        self.assertEqual(outcome, ("retained_gate_closed", None))
+
+    def test_an_absent_release_is_verified_only_for_an_empty_matching_store(self):
+        verify = self.connection._verify_absent_session_release
+        self.assertFalse(verify(Binding("g", "p"), "root"))
+        self.store({"profile": "p", "generation": "g"})
+        self.assertTrue(verify(Binding("g", "p"), "root"))
+        self.assertFalse(verify(Binding("g", "p"), "root", before_publish=lambda: False))
+        self.store({"profile": "p", "generation": "g", "worker_leases": {"root": {}}})
+        self.assertFalse(verify(Binding("g", "p"), "root"))
+
+    def test_fenced_writes_need_the_current_active_registration(self):
+        action = unittest.mock.Mock(return_value="written")
+        self.store({"profile": "p", "generation": "g", "client": CLIENT,
+                    "tokens": {"access": "a", "refresh": "r", "expiry": self.now + 3600}})
+        self.assertEqual(self.connection.fenced_write(Binding("g", "p", CLIENT), contextlib.nullcontext, action),
+                         "written")
+        self.assert_code("connection_retired", lambda: self.connection.fenced_write(
+            Binding("h", "p", CLIENT), contextlib.nullcontext, action))
+        action.assert_called_once_with()
+
+    def test_a_response_request_outside_the_fixed_shape_is_refused_before_any_send(self):
+        binding = Binding("g", "p", CLIENT)
+        for body in ({**BODY, "store": True}, {**BODY, "model": "other"}, {**BODY, "tools": []}, []):
+            with self.subTest(body=body):
+                with self.assertRaises(ConnectionError):
+                    with self.connection.responses(binding, body, lambda: None):
+                        pass
+        for deadline in (float("inf"), "soon"):
+            with self.subTest(deadline=deadline):
+                self.assert_code("invalid_openai_deadline", lambda: self.connection.responses(
+                    binding, BODY, lambda: None, deadline=deadline).__enter__())
+        from oc_openai.responses import INTERACTIVE_STREAM_LIMITS
+
+        validate = Connection._validate_interactive_request
+        for body, limits in (({**BODY, "model": ""}, INTERACTIVE_STREAM_LIMITS), (BODY, object())):
+            with self.subTest(body=body, limits=limits):
+                self.assert_code("invalid_responses_body", lambda: validate(body, limits, None))
+        self.assert_code("invalid_openai_deadline", lambda: validate(BODY, INTERACTIVE_STREAM_LIMITS, float("nan")))
+        self.assert_code("invalid_responses_body", lambda: self.connection.canary_responses(
+            binding, {**BODY, "instructions": "x"}, authorization=contextlib.nullcontext,
+            before_write=lambda: None).__enter__())
+        self.assertEqual(self.transport.calls, [])
 
 
 if __name__ == "__main__":
