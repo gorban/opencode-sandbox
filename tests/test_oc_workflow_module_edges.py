@@ -18,7 +18,8 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, inbox, ports, probe, restart, schema, spool, staging, store
+import oc_controller
+from oc_workflow import builtin_pipeline as pipeline, canonical, controller_adapter as adapter, dashboard_adapter as dashboard, engine, inbox, ports, probe, restart, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -468,6 +469,8 @@ class SchemaTests(unittest.TestCase):
         self.assertIsNone(spec.dashboard_default_surface)
         self.assertEqual(spec.skill_id, spec.orchestrator_skill)
         self.refused("MISSING_INITIAL_STATE", lambda: dataclasses.replace(spec, states=()).initial_state)
+        reordered = dataclasses.replace(spec, states=spec.states[::-1])
+        self.assertIs(reordered.initial_state, spec.initial_state)
 
     def test_field_helpers_refuse_wrong_shapes(self):
         self.refused("INVALID_TABLE", schema._require_mapping, [], "t")
@@ -2025,6 +2028,93 @@ class InboxResolveGuardTests(unittest.TestCase):
                       recomputed_pin_v2="f" * 64, **args)
         self.rejected("pin_tuple_mismatch", verify, item=pinned, cmd=_resolve(_review_pins()),
                       recomputed_pin_v2="e" * 64, **args)
+
+
+class _FailingSqlite:
+    """A connection whose writes, rollback and close all fail."""
+
+    in_transaction = True
+
+    def execute(self, sql, *_):
+        if sql.startswith("PRAGMA") or sql.startswith("BEGIN"):
+            return None
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def close(self):
+        raise sqlite3.OperationalError("close failed")
+
+
+class ControllerHelperTests(unittest.TestCase):
+    def failed(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_names_and_nudge_caps(self):
+        self.failed("INVALID_INSTANCE_NAME", adapter._validate_instance_name, "Bad Name")
+        for raw in ("", "{bad", "[]", '{"max_total": 0, "other": 1}'):
+            with self.subTest(raw=raw):
+                self.failed(adapter._ERR_INVALID_NUDGE_CAPS, adapter._parse_nudge_caps, raw)
+
+    def test_lease_bodies_check_the_actor_inputs_and_effects(self):
+        build = adapter.build_workflow_run_lease_body
+        inputs = _parameters(instance_name="other")
+        req = _lease_request(inputs=inputs, run_parameters_digest=canonical.compute_run_parameters_digest(inputs))
+        self.failed(adapter._ERR_UNSUPPORTED_ROLE, build, Principal(Role.JOB, "job-1"), req,
+                    covered_lease_expires_at_ms=1)
+        self.failed("MISSING_RUN_INPUTS", build, OPERATOR, _lease_request(), covered_lease_expires_at_ms=1)
+        self.failed("INSTANCE_NAME_MISMATCH", build, OPERATOR, req, covered_lease_expires_at_ms=1)
+        same = dataclasses.replace(req, instance_name="other", reachable_effects=frozenset({"launch_rockets"}))
+        self.failed("DISALLOWED_REACHABLE_EFFECT", build, OPERATOR, same, covered_lease_expires_at_ms=1)
+        card = SimpleNamespace(eligible_entries=(), card_id="c", daemon_incarnation="a" * 64, operator_session_id="s",
+                               card_expires_at_us=1, excluded_runs_with_reasons=(), card_digest="0" * 64)
+        self.failed("CARD_DIGEST_MISMATCH", adapter.build_workflow_resume_batch_body, card)
+        self.failed(adapter.ERR_DAEMON_SHUTTING_DOWN, adapter._assert_daemon_session_active_in_tx, _Conn(), "a" * 64)
+
+    def test_revocation_sync_reports_failure_without_raising(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            empty = Path(scratch) / "empty.sqlite"
+            sqlite3.connect(empty).close()
+            self.assertFalse(adapter._best_effort_sqlite_revocation_sync(empty, run_id="r", revoked_by="op",
+                                                                         reason="x", revoked_at_us=1))
+        with unittest.mock.patch.object(adapter.sqlite3, "connect", return_value=_FailingSqlite()):
+            self.assertFalse(adapter._best_effort_sqlite_revocation_sync(Path("/x"), run_id="r", revoked_by="op",
+                                                                         reason="x", revoked_at_us=1))
+
+    def test_revocation_reasons_are_bounded(self):
+        check = adapter._validate_revocation_reason
+        self.failed("INVALID_REASON", check, " ")
+        self.failed("INVALID_REASON", check, "stop", actor_identifier="a" * 257)
+        self.failed("INVALID_REASON", check, "stop", run_id="r" * 20000)
+
+    def test_controller_errors_map_to_workflow_errors(self):
+        translate = adapter._translate_controller_proposal_error
+        for exc, code in ((oc_controller.Unavailable(), "CONTROLLER_UNAVAILABLE"),
+                          (oc_controller.InvalidRequest(), "CONTROLLER_INVALID_REQUEST"),
+                          (oc_controller.Denied(), "CONTROLLER_DENIED"),
+                          (oc_controller.Conflict(), "CONTROLLER_CONFLICT"),
+                          (RuntimeError("boom"), "CONTROLLER_ERROR")):
+            with self.subTest(code=code):
+                self.assertEqual(translate(exc).code, code)
+
+    def test_incarnation_checkers_are_recognised_by_signature(self):
+        accepts = adapter._checker_accepts_incarnation
+        self.assertTrue(accepts(lambda *args: True))
+        self.assertFalse(accepts(lambda run_id, *, flag=False: True))
+        with unittest.mock.patch.object(adapter.inspect, "signature", side_effect=ValueError("no signature")):
+            self.assertTrue(accepts(len))
+
+    def test_admission_must_match_every_approved_field(self):
+        req = _lease_request()
+        plan = SimpleNamespace(workflow_id="other", spec_digest="0" * 64, workflow_plan_digest="0" * 64,
+                               route_kind="live", semantics_version="other", spec=SimpleNamespace(survives_restart=False))
+        with self.assertRaises(WorkflowError) as raised:
+            adapter._assert_admit_closure_matches_request(req=req, actor=Principal(Role.ORCHESTRATOR, "op-1"), plan=plan,
+                                                          params={"instance_name": "default"}, params_digest=DIGEST,
+                                                          autonomy="observe_only", survives_restart=True)
+        for field in ("workflow_id", "spec_digest", "workflow_plan_digest", "route_kind", "semantics_version",
+                      "owner_role", "survives_restart"):
+            self.assertIn(field, raised.exception.detail)
 
 
 if __name__ == "__main__":
