@@ -1558,8 +1558,8 @@ class ProbeProcessTests(unittest.TestCase):
     def test_stderr_is_truncated_and_slow_processes_time_out(self):
         rc, _, err = self.drain("echo abcdef >&2; echo more >&2", max_stderr_bytes=3)
         self.assertEqual((rc, err), (0, b"abc"))
-        self.probe_error("PROBE_TIMEOUT", self.drain, "sleep 5", timeout_s=0.3)
-        self.probe_error("PROBE_TIMEOUT", self.drain, "exec >&- 2>&-; sleep 5", timeout_s=0.5)
+        self.probe_error("PROBE_TIMEOUT", self.drain, "exec sleep 5", timeout_s=0.3)
+        self.probe_error("PROBE_TIMEOUT", self.drain, "exec >&- 2>&-; exec sleep 5", timeout_s=0.5)
         self.probe_error("PROBE_PIPE_ERROR", probe._drain_bounded_pipes, SimpleNamespace(stdout=None, stderr=None),
                          max_stdout_bytes=1, max_stderr_bytes=1, timeout_s=1.0, overflow_code="OVER")
 
