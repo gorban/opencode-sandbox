@@ -1235,7 +1235,8 @@ class Connection:
         authorize = authorization or contextlib.nullcontext
         fence = write_fence or contextlib.nullcontext
 
-        for attempt in range(2):
+        retried = False
+        while True:
             access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
             sent_hook_fired = False
 
@@ -1260,7 +1261,9 @@ class Connection:
                     yield guarded
                     return
             except ConnectionError as error:
-                if error.code == "openai_access_token_changed" and not sent_hook_fired and attempt == 0:
+                # One retry with a fresh token, and only when nothing was written yet.
+                if error.code == "openai_access_token_changed" and not sent_hook_fired and not retried:
+                    retried = True
                     continue
                 raise
 
