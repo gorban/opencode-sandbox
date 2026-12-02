@@ -615,8 +615,7 @@ class _Slot:
                         cleanup, cleanup, _TEMP_CLEANUP_INSPECTION)
                     raise
                 except Exception as cleanup:
-                    if primary is None:
-                        raise
+                    # The temporary is still in place only after a failure, so a primary exists.
                     _retain_cleanup_uncertainty(
                         primary, cleanup, _TEMP_CLEANUP_INSPECTION)
 
