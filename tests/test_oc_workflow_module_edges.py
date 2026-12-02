@@ -4,10 +4,12 @@ from contextlib import contextmanager
 import copy
 import dataclasses
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -15,7 +17,7 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, ports, restart, schema, spool, staging, store
+from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, ports, probe, restart, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -1368,6 +1370,331 @@ class PipelineReceiptTests(unittest.TestCase):
             loaded = load(conn, prev_step=step, **args)
         self.assertIsNone(loaded.gate_pins)
         self.assertEqual(loaded.gate_anomaly.observed_pins, {"observed_lane_seq": 4})
+
+
+class ProbeParserTests(unittest.TestCase):
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertTrue(raised.exception.code.startswith(code), raised.exception.code)
+
+    def test_terminal_escapes_are_stripped_in_every_state(self):
+        strip = probe._strip_escape_sequences
+        for text, expected in (("\x1b\x01cok", "ok"), ("\x1b\x18ok", "ok"), ("\x1bAok", "ok"),
+                               ("\x1b[\x01\x18ok", "ok"), ("\x1b]t\x1b\x01\x1b\\ok", "ok"),
+                               ("\x1b]t\x1bxok", "ok")):
+            with self.subTest(text=text):
+                self.assertEqual(strip(text), expected)
+
+    def test_long_output_is_cut_on_a_character_boundary(self):
+        text = probe._scrub_and_bound_output(("\u00e9" * 5000).encode(), b"")
+        self.assertLessEqual(len(text.encode()), probe.MAX_VERIFY_OUTPUT_BYTES)
+        self.assertGreater(len(text.encode()), probe.MAX_VERIFY_OUTPUT_BYTES - 2)
+
+    def test_tree_paths_are_single_safe_and_unique(self):
+        validate = probe._validate_tree_relpath
+        for relpath, code in (("", "HOSTILE_TREE_PATH"), ("a/", "HOSTILE_TREE_PATH"),
+                              ("a\x01", "HOSTILE_TREE_CONTROL_CHAR"), ("a/../b", "HOSTILE_TREE_COMPONENT"),
+                              (".GIT/x", "HOSTILE_TREE_COMPONENT")):
+            with self.subTest(relpath=relpath):
+                self.probe_error(code, validate, relpath, seen_folded=set(), seen_dirs=set())
+        self.probe_error("HOSTILE_TREE_DUPLICATE_OR_CLASH", validate, "A", seen_folded={"a"}, seen_dirs=set())
+        self.probe_error("HOSTILE_TREE_FILE_DIR_CLASH", validate, "a/b", seen_folded={"a"}, seen_dirs=set())
+
+    def test_ls_tree_records_and_listings(self):
+        record = probe._parse_ls_tree_record
+        oid = "a" * 40
+        for rec, with_size in ((b"100644 blob " + oid.encode(), False), (b"100644 blob \xff\tf", False),
+                               (b"100644 blob\tf", False), (b"100644 blob " + oid.encode() + b" x\tf", True)):
+            with self.subTest(rec=rec[:20]):
+                self.probe_error("MALFORMED_LS_TREE_RECORD", record, rec, with_size=with_size)
+        listing = b"100644 blob " + oid.encode() + b"\tsub/a\x00100644 blob " + oid.encode() + b"\tsub/b\x00"
+        self.probe_error("PROBE_TREE_FILE_COUNT_EXCEEDED", probe._parse_ls_tree_entries, listing, max_files=1,
+                         subpath_prefix=None)
+        self.probe_error("HOSTILE_TREE_EMPTY_SUBPATH", probe._parse_ls_tree_entries, listing, max_files=5,
+                         subpath_prefix="sub/a")
+        self.probe_error("CAT_FILE_TRUNCATED", probe._read_exact_stream, io.BytesIO(b"ab"), 5)
+
+    def test_cat_file_headers_and_framing(self):
+        oid = "a" * 40
+        extract = probe._extract_single_cat_file_blob
+
+        def proc(stdout):
+            return SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(stdout))
+
+        args = {"mode_s": "100644", "oid_s": oid, "parts": ("f",), "dst_root_fd": -1, "total_bytes": 0,
+                "max_bytes": 4}
+        self.probe_error("CAT_FILE_PIPE_ERROR", extract, SimpleNamespace(stdin=None, stdout=None), **args)
+        mismatch = probe._ERR_CAT_FILE_MISMATCH
+        for stdout, code in ((b"\xff\n", mismatch), (b"other blob 1\n", mismatch),
+                             (oid.encode() + b" blob x\n", mismatch), (oid.encode() + b" blob 9\n", "PROBE_TREE_SIZE_EXCEEDED"),
+                             (oid.encode() + b" blob 1\nzX", "CAT_FILE_FRAMING_ERROR")):
+            with self.subTest(stdout=stdout[:12]):
+                self.probe_error(code, extract, proc(stdout), **args)
+
+
+class ProbeProcessTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.cwd = Path(scratch.name)
+
+    def drain(self, script, **limits):
+        proc = subprocess.Popen(["/bin/sh", "-c", script], cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(probe._kill_and_reap, proc)
+        values = {"max_stdout_bytes": 1024, "max_stderr_bytes": 1024, "timeout_s": 5.0, "overflow_code": "OVER"}
+        values.update(limits)
+        return probe._drain_bounded_pipes(proc, **values)
+
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_the_default_runner_captures_both_streams(self):
+        rc, out, err = probe._default_verify_runner(("/bin/sh", "-c", "echo out; echo err >&2"), self.cwd, 5)
+        self.assertEqual((rc, out, err), (0, b"out\n", b"err\n"))
+
+    def test_stderr_is_truncated_and_slow_processes_time_out(self):
+        rc, _, err = self.drain("echo abcdef >&2; echo more >&2", max_stderr_bytes=3)
+        self.assertEqual((rc, err), (0, b"abc"))
+        self.probe_error("PROBE_TIMEOUT", self.drain, "sleep 5", timeout_s=0.3)
+        self.probe_error("PROBE_TIMEOUT", self.drain, "exec >&- 2>&-; sleep 5", timeout_s=0.5)
+        self.probe_error("PROBE_PIPE_ERROR", probe._drain_bounded_pipes, SimpleNamespace(stdout=None, stderr=None),
+                         max_stdout_bytes=1, max_stderr_bytes=1, timeout_s=1.0, overflow_code="OVER")
+
+    def test_reaping_tolerates_a_dead_or_stuck_process(self):
+        stuck = unittest.mock.Mock(kill=unittest.mock.Mock(side_effect=ProcessLookupError()),
+                                   wait=unittest.mock.Mock(side_effect=subprocess.TimeoutExpired("x", 5)))
+        self.assertIsNone(probe._kill_and_reap(stuck))
+
+    def test_a_readable_but_empty_pipe_is_skipped(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.set_blocking(read_fd, False)
+        selector = SimpleNamespace(select=lambda timeout: [(SimpleNamespace(fd=read_fd, data=True, fileobj=None), 1)])
+        out, err, counts = [], [], [0, 0]
+        probe._step_pipe_selector(selector, wait_s=0.0, out_chunks=out, err_chunks=err, counts=counts,
+                                  max_stdout_bytes=1, max_stderr_bytes=1, proc=None, overflow_code="OVER")
+        self.assertEqual((out, counts), ([], [0, 0]))
+
+    def test_git_text_must_be_utf8_and_profiles_known(self):
+        with unittest.mock.patch.object(probe, "_run_git_bytes", return_value=b"\xff"):
+            self.probe_error("PROBE_GIT_NON_UTF8", probe._run_git_text, self.cwd, "log")
+        self.probe_error("UNSUPPORTED_VERIFY_PROFILE", probe.run_base_ref_verify_worktree, self.cwd, "a" * 40,
+                         profile="make")
+
+
+class ProbeGitCopyTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.git = self.root / "git"
+        (self.git / "objects" / "ab").mkdir(parents=True)
+        (self.git / "objects" / "ab" / ("c" * 38)).write_bytes(b"obj")
+        (self.git / "refs" / "heads").mkdir(parents=True)
+        (self.git / "refs" / "heads" / "main").write_text("a" * 40 + "\n")
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+
+    def fd(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertTrue(raised.exception.code.startswith(code), raised.exception.code)
+
+    def test_file_helpers_are_bounded(self):
+        git_fd = self.fd(self.git)
+        with unittest.mock.patch.object(probe.os, "write", return_value=0):
+            self.probe_error("PROBE_SHORT_WRITE", probe._write_all_fd, 1, b"x")
+        read = probe._read_regular_file_at_bounded
+        self.probe_error("META", read, git_fd, "absent", max_bytes=1, meta_err_code="META", size_err_code="SIZE")
+        (self.git / "empty").write_bytes(b"")
+        self.assertEqual(read(git_fd, "empty", max_bytes=0, meta_err_code="META", size_err_code="SIZE"), b"")
+        self.probe_error("SIZE", read, self.fd("/proc/self"), "status", max_bytes=0, meta_err_code="META",
+                         size_err_code="SIZE")
+        with unittest.mock.patch.object(probe, "read_exact_bounded", side_effect=spool.WorkspaceProbeError("BIG")):
+            self.probe_error("SIZE", read, git_fd, "HEAD", max_bytes=64, meta_err_code="META", size_err_code="SIZE")
+        self.assertEqual(probe._validate_object_format("sha256"), "sha256")
+        self.probe_error("INVALID_GIT_OBJECT_FORMAT", probe._validate_object_format, "md5")
+
+    def test_object_copies_refuse_hostile_layouts_and_limits(self):
+        copy = probe.copy_verified_git_objects
+        self.probe_error(probe._ERR_GIT_OBJECTS_BYTE_LIMIT, copy, self.fd(self.git), self.root / "o1", max_bytes=-1)
+        (self.root / "o2").mkdir()
+        with self.assertRaises(FileExistsError):
+            copy(self.fd(self.git), self.root / "o2")
+        (self.git / "objects" / "evil").mkdir()
+        self.probe_error("HOSTILE_GIT_OBJECTS_DIR", copy, self.fd(self.git), self.root / "o3")
+
+    def test_symlink_walks_and_lookups_are_bounded(self):
+        walk = probe._reject_any_symlink_under
+        with unittest.mock.patch.object(probe, "_MAX_DIR_WALK_DEPTH", 0):
+            self.probe_error("HOSTILE_GIT_DEPTH", walk, self.fd(self.git))
+        with unittest.mock.patch.object(probe, "_MAX_GIT_WALK_ENTRIES", 0):
+            self.probe_error("HOSTILE_GIT_ENTRY_LIMIT", walk, self.fd(self.git))
+        exists = probe._path_exists_nofollow
+        self.assertFalse(exists(self.fd(self.git), ("absent", "x")))
+        self.probe_error("HOSTILE_GIT_DIR", exists, self.fd(self.git), ("HEAD", "x"))
+
+    def test_replace_refs_are_refused_wherever_they_appear(self):
+        replace_ref = probe._ERR_HOSTILE_GIT_REPLACE_REF
+        bare = self.root / "bare"
+        bare.mkdir()
+        self.assertIsNone(probe._reject_replace_refs_dir(self.fd(bare)))
+        (bare / "refs").write_text("not a directory")
+        self.probe_error(replace_ref, probe._reject_replace_refs_dir, self.fd(bare))
+        packed = self.git / "packed-refs"
+        packed.write_text("# pack-refs with: peeled\n" + "a" * 40 + " refs/heads/main\n^" + "b" * 40 + "\n")
+        self.assertIn(b"refs/heads/main", probe._reject_packed_replace_refs(self.fd(self.git)))
+        packed.write_text("a" * 40 + " refs/replace/" + "b" * 40 + "\n")
+        self.probe_error(replace_ref, probe._reject_packed_replace_refs, self.fd(self.git))
+        refs = self.git / "refs"
+        (refs / "replace").write_text("x")
+        (self.root / "out1").mkdir()
+        self.probe_error(replace_ref, probe._copy_refs_tree, self.fd(refs), self.fd(self.root / "out1"))
+        (refs / "replace").unlink()
+        (refs / "link").symlink_to("heads")
+        (self.root / "out2").mkdir()
+        self.probe_error(probe._ERR_HOSTILE_GIT_SYMLINK, probe._copy_refs_tree, self.fd(refs),
+                         self.fd(self.root / "out2"))
+
+    def test_ref_copies_are_bounded(self):
+        copy_one = probe._copy_single_ref_file
+        heads = self.fd(self.git / "refs" / "heads")
+        self.probe_error("PROBE_GIT_REFS_LIMIT", copy_one, heads, self.fd(self.root), "main",
+                         [probe._MAX_GIT_REF_FILES, 0])
+        self.probe_error("PROBE_GIT_REFS_LIMIT", copy_one, heads, self.fd(self.root), "main",
+                         [0, probe._MAX_GIT_REF_BYTES])
+        with unittest.mock.patch.object(probe, "_MAX_DIR_WALK_DEPTH", -1):
+            self.probe_error("HOSTILE_GIT_DEPTH", probe._copy_refs_tree, self.fd(self.git / "refs"), self.fd(self.root))
+
+    def test_head_and_refs_copy_carries_packed_refs_and_closes_on_failure(self):
+        dst = self.root / "clean"
+        dst.mkdir()
+        probe._copy_verified_head_and_refs(self.fd(self.git), self.fd(dst), b"packed\n")
+        self.assertEqual((dst / "packed-refs").read_bytes(), b"packed\n")
+        real_open = probe._open_dir_at_nofollow
+        for failing in ("CLEAN_GIT_REFS",):
+            def open_or_fail(parent, name, *, err_code, failing=failing):
+                if err_code == failing:
+                    raise spool.WorkspaceProbeError(failing, "refused")
+                return real_open(parent, name, err_code=err_code)
+
+            for target, call in ((self.root / "clean2", probe._copy_verified_head_and_refs),):
+                target.mkdir()
+                with unittest.mock.patch.object(probe, "_open_dir_at_nofollow", side_effect=open_or_fail):
+                    self.probe_error(failing, call, self.fd(self.git), self.fd(target), None)
+                    out = self.root / "refs-out"
+                    out.mkdir()
+                    self.probe_error(failing, probe._copy_refs_subdir, self.fd(self.git / "refs"), self.fd(out),
+                                     "heads", "heads", 0, [0, 0])
+
+
+class ProbeContainerTests(unittest.TestCase):
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_other_containers_must_not_reach_the_worktree(self):
+        unprovable, writer = probe.ERR_LANE_PROBE_FENCE_UNPROVABLE, probe.ERR_WORKTREE_REPLACEMENT_WRITER_DETECTED
+        with unittest.mock.patch.object(probe.Path, "resolve", side_effect=RuntimeError("loop")):
+            self.probe_error(unprovable, probe._resolve_path_strict_fail_closed, Path("/x"))
+        check = probe._check_container_worktree_overlap
+
+        def entry(container_id="c" * 64, labels=None, sources=()):
+            return probe.ObservedContainerMount(container_id=container_id, labels=labels or {}, mount_sources=sources)
+
+        self.probe_error(writer, check, entry(labels={probe._LABEL_WORKTREE_ID: "wt"}), worktree_id="wt",
+                         wt_canonical=Path("/srv/wt"))
+        self.assertIsNone(check(entry(sources=("", "/srv/other", "/opt")), worktree_id="wt",
+                                wt_canonical=Path("/srv/wt")))
+        port = unittest.mock.Mock(list_all_containers=unittest.mock.Mock(side_effect=RuntimeError("podman down")))
+        self.probe_error(unprovable, probe.assert_no_other_containers_on_worktree, port=port, worktree_id="wt",
+                         verified_worktree_host_path=Path("/srv/wt"), allowed_quiesced_container_id="a" * 64)
+        port = unittest.mock.Mock(list_all_containers=unittest.mock.Mock(
+            return_value=[entry("a" * 64, sources=("/srv/wt",)), entry(sources=("/srv/other",))]))
+        self.assertIsNone(probe.assert_no_other_containers_on_worktree(
+            port=port, worktree_id="wt", verified_worktree_host_path=Path("/srv/wt"),
+            allowed_quiesced_container_id="a" * 64))
+        self.assertIsNone(probe._assert_outside_forbidden_roots(Path("/srv/wt"), (Path("/sandbox"), Path("/opt/x"))))
+
+
+class ProbeTreeAndSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def fd(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_directory_walks_refuse_depth_and_symlinks(self):
+        self.probe_error("NO_DIR", probe._open_dir_nofollow, self.root / "absent", err_code="NO_DIR")
+        unlink = probe._unlink_tree_nofollow
+        self.probe_error("PROBE_TREE_DEPTH_EXCEEDED", unlink, self.fd(self.root), "x", depth=probe._MAX_DIR_WALK_DEPTH + 1)
+        self.assertIsNone(unlink(self.fd(self.root), "absent"))
+        (self.root / "link").symlink_to("absent")
+        self.probe_error("HOSTILE_TREE_SYMLINK", unlink, self.fd(self.root), "link")
+        strip = probe._strip_configs_in_dir
+        self.probe_error("PROBE_TREE_DEPTH_EXCEEDED", strip, self.fd(self.root), rel_prefix="", removed=[],
+                         depth=probe._MAX_DIR_WALK_DEPTH + 1)
+        self.probe_error("HOSTILE_TREE_SYMLINK", strip, self.fd(self.root), rel_prefix="", removed=[])
+
+    def test_probe_arguments_and_stderr_bounds(self):
+        fence = SimpleNamespace(verified_worktree_host_path=Path("/srv/wt"))
+        with unittest.mock.patch.object(probe, "IMAGE_ID_RE", SimpleNamespace(match=lambda _v: True)), \
+                unittest.mock.patch.object(probe, "_MCS_LEVEL_RE", SimpleNamespace(match=lambda _v: True)):
+            self.probe_error("INVALID_PROBE_ARGS", probe.build_probe_podman_argv, fence=fence, mcs_level="s0",
+                             pinned_image_id="sha256:x", timeout_s=1, memory_mb=64, pids_limit=8,
+                             probe_script="print(1)", probe_args=("a\x00",))
+        err, counts = [], [0, 3]
+        probe._record_pipe_chunk(is_stdout=False, chunk=b"more", out_chunks=[], err_chunks=err, counts=counts,
+                                 max_stdout_bytes=1, max_stderr_bytes=3, proc=None, overflow_code="OVER")
+        self.assertEqual((err, counts), ([], [0, 3]))
+        port = unittest.mock.Mock(list_all_containers=unittest.mock.Mock(side_effect=spool.WorkspaceProbeError("LIST")))
+        self.probe_error("LIST", probe.assert_no_other_containers_on_worktree, port=port, worktree_id="wt",
+                         verified_worktree_host_path=Path("/srv/wt"), allowed_quiesced_container_id="a" * 64)
+
+    def snapshot_patches(self, oids, texts=("",)):
+        clean = self.root / "clean-git"
+        return (unittest.mock.patch.object(probe, "build_clean_git_dir", return_value=clean),
+                unittest.mock.patch.object(probe, "_git_rev_parse_oid", side_effect=list(oids)),
+                unittest.mock.patch.object(probe, "_run_git_text", side_effect=list(texts)))
+
+    def test_snapshots_and_verifies_check_the_base_commit(self):
+        base = "a" * 40
+        for call, kwargs in ((probe.probe_snapshot_worktree, {}), (probe.run_base_ref_verify_worktree, {})):
+            build, rev_parse, git_text = self.snapshot_patches(["c" * 40, "d" * 40, "b" * 40])
+            with self.subTest(call=call.__name__), build, rev_parse, git_text:
+                self.probe_error("BASE_COMMIT_OID_MISMATCH", call, self.root, base, **kwargs)
+        build, rev_parse, git_text = self.snapshot_patches(["c" * 40, "d" * 40, base], ["", "many"])
+        with build, rev_parse, git_text:
+            self.probe_error("PROBE_COMMIT_COUNT_EXCEEDED", probe.probe_snapshot_worktree, self.root, base)
+
+    def test_tree_extraction_reports_a_failed_cat_file(self):
+        with unittest.mock.patch.object(probe, "_run_git_bytes", return_value=b""):
+            self.probe_error("CAT_FILE_FAILED", probe.extract_tree_raw, self.root / "no-git", "a" * 40,
+                             self.root / "out")
+        with unittest.mock.patch.object(probe, "_run_git_bytes", return_value=b"100644 blob " + b"a" * 40 + b"\tf\x00"), \
+                unittest.mock.patch.object(probe, "_extract_single_cat_file_blob",
+                                           side_effect=spool.WorkspaceProbeError("CAT_FILE_FRAMING_ERROR")):
+            self.probe_error("CAT_FILE_FRAMING_ERROR", probe.extract_tree_raw, self.root / "no-git", "a" * 40,
+                             self.root / "out2")
 
 
 if __name__ == "__main__":
