@@ -100,7 +100,7 @@ $(fn preflight_pg_secrets)
 $(fn create_pg_secret)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
-ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 cstate() { printf '%s\\n' "\${FAKE_STATE:-none}"; }
 log() { :; }; sleep() { :; }
 pm() {
@@ -220,7 +220,7 @@ set -u -o pipefail
 PG=\$1; PGC=oc-postgres; AGENT=oc-agent; ILABEL=default; PGPASSSECRET=oc-pg-passfile; AGENT_IMG=oc-agent
 FWD_ENV=()
 $(fn agent_pg_passfile)
-ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 die() { echo "\$*" >&2; exit 2; }
 cstate() { echo "\${FAKE_PG_STATE:-running}"; }
 pm() {

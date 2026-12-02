@@ -439,7 +439,7 @@ cat > "$T/check-init-tree.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
 $(fn ensure_postgres)
-ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 PG_INIT=$T/pg-init
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
 die() { echo "\$*"; exit 2; }
@@ -464,7 +464,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
-ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
 sleep() { :; }
@@ -556,16 +556,28 @@ check 'unverified password on first start fails before creating the data volume 
   ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 check 'unverified password on first start prevents setup' test "$rc" -ne 0
 : > "$T/argv.log"
-FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:h1" \
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
   FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
   bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
 check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
 check 'a matching running Postgres keeps its unused bootstrap password and container' \
   ! grep -qE '^(rm |stop |run |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
+# A server started before this profile and core limit, or under another profile, is not reused.
+for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
+  : > "$T/argv.log"
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:$pg_hardening" \
+    bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
+  check "Postgres under another profile ($pg_hardening) is set up again" test "$rc" -eq 0
+  check "Postgres under another profile ($pg_hardening) is removed" \
+    grep -qx 'rm -f oc-postgres ' <(tr '\000' ' ' < "$T/argv.log")
+  check "Postgres under another profile ($pg_hardening) restarts with the current label" \
+    grep -qF "run -d --name oc-postgres --pod oc --label oc.pg=v3:scram:$pg_fixture_sig:img:seccomp-stub-core0 " \
+    <(tr '\000' ' ' < "$T/argv.log")
+done
 
 for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
   : > "$T/argv.log"
-  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:h1" \
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
   check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
@@ -585,7 +597,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
-ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
 pm() {
@@ -2466,7 +2478,7 @@ for number in numbers:  # keyctl, add_key, request_key
 "' 2>&1) || return 1
       [[ $out == $'0\n-1 Function not implemented\n-1 Function not implemented\n-1 Function not implemented' ]]
     }
-    check "real: sandbox containers refuse the keyring calls and dump no core" real_keyring_refused
+    check "real: sandbox containers refuse the keyring calls and have a core limit of 0" real_keyring_refused
     for target in "$T/iv" ../iv; do
       mk; ln -s "$target" "$T/isb/construct"; lib "$T/isb" init_sandbox_tree construct/sub >/dev/null 2>&1
       check "cwd construct -> $target: nothing written on the host" [ "$(ls -A "$T/iv")" = keep ]

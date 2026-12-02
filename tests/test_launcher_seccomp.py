@@ -159,12 +159,58 @@ class LauncherOptionTests(unittest.TestCase):
                 self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
                 self.assertIn("--ulimit core=0", text)
 
-    def test_running_sidecars_are_recreated_with_the_new_options(self):
-        self.assertIn('want_cfg="v3:scram:$sig:$PG_IMAGE:h1"', self.source)
-        self.assertIn('local want="v2:$DIND_IMG"', self.source)
-        for start in ('  want_cfg="v3:scram:$sig:$PG_IMAGE:h1"', '  local want="v2:$DIND_IMG"'):
-            with self.subTest(start=start):
-                self.assertIn("ensure_seccomp || return 1", self.block(start))
+    def test_reuse_labels_name_the_current_profile_and_core_limit(self):
+        # Derived before the label, so a reused sidecar matches only the profile it was started with.
+        self.assertIn('  ensure_seccomp || return 1\n  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"\n', self.source)
+        self.assertIn('  ensure_seccomp || return 1\n  want="v2:$DIND_IMG:$HARDENING"\n', self.source)
+        self.assertIn('HARDENING="seccomp-${digest:0:32}-core0"', self.source)
+
+    def test_chromium_config_hash_includes_the_profile_and_core_limit(self):
+        line = next(line for line in self.source.splitlines() if line.startswith("cfg=$( { sed -n '/^# >>>chromium-run"))
+        self.assertIn('"$HARDENING"', line)
+        guard = self.source.index('ensure_seccomp || die "refusing to start Chromium')
+        self.assertLess(guard, self.source.index(line))
+
+
+class DockerInDockerReuseTests(unittest.TestCase):
+    """A running sidecar started under another profile or core limit is recreated, not reused."""
+
+    def run_ensure_dind(self, label):
+        source = LAUNCHER.read_text()
+        match = re.search(r"^ensure_dind\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
+        with tempfile.TemporaryDirectory() as scratch:
+            log = Path(scratch) / "pm.log"
+            script = f"""set -euo pipefail
+pm() {{ printf '%s\\n' "$*" >> {log}
+  case "$1 ${{2:-}}" in
+    "container inspect") printf '%s\\n' "$FAKE_LABEL" ;;
+  esac; }}
+ensure_seccomp() {{ SECCOMP=/stub.json HARDENING=seccomp-0123456789abcdef0123456789abcdef-core0; }}
+cstate() {{ echo running; }}
+ensure_volume() {{ :; }}
+log() {{ :; }}
+sleep() {{ :; }}
+REBUILD=0 ILABEL=default DINDC=oc-dind DIND_IMG=img POD=oc DINDVOL=v DINDRUN=r SB=/sb DIND_MEM=1g
+{match.group(0)}
+ensure_dind
+"""
+            result = subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
+                                    env={"PATH": os.environ["PATH"], "FAKE_LABEL": label})
+            return result, log.read_text() if log.exists() else ""
+
+    def test_a_sidecar_from_another_profile_is_recreated(self):
+        for label in ("v2:img", "v2:img:seccomp-ffffffffffffffffffffffffffffffff-core0"):
+            with self.subTest(label=label):
+                result, calls = self.run_ensure_dind(label)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("rm -f oc-dind", calls)
+                self.assertIn("--label oc.dind=v2:img:seccomp-0123456789abcdef0123456789abcdef-core0", calls)
+
+    def test_a_sidecar_from_the_current_profile_is_reused(self):
+        result, calls = self.run_ensure_dind("v2:img:seccomp-0123456789abcdef0123456789abcdef-core0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("rm -f", calls)
+        self.assertNotIn("run -d", calls)
 
 
 class EnsureSeccompTests(unittest.TestCase):

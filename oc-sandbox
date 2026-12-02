@@ -563,8 +563,10 @@ except BaseException:
 handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
 os.fsync(handle)
 os.close(handle)'
-SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY=""
-ensure_seccomp() {  # sets SECCOMP to a profile path checked just now, or fails
+SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY="" HARDENING=""
+# Sets SECCOMP to a profile path checked just now, or fails. HARDENING names the profile digest
+# and core limit; reused sidecars carry it in their config label and are recreated when it differs.
+ensure_seccomp() {
   local source digest
   if [[ -z $SECCOMP ]]; then
     source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
@@ -574,7 +576,7 @@ ensure_seccomp() {  # sets SECCOMP to a profile path checked just now, or fails
       || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
     digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
-    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest
+    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
   fi
   # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
   host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
@@ -2747,8 +2749,8 @@ ensure_postgres() {
     fi
   fi
 
-  want_cfg="v3:scram:$sig:$PG_IMAGE:h1"
   ensure_seccomp || return 1
+  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"
   pg_metadata=$(postgres_container_metadata) || return 1
   pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
   # A fresh server needs all three secrets. A matching running server only refreshes auth files.
@@ -2852,8 +2854,9 @@ agent_pg_passfile() {
 }
 
 ensure_dind() {
-  local want="v2:$DIND_IMG" have state ok=0 pull=() create_labels=()
+  local want have state ok=0 pull=() create_labels=()
   ensure_seccomp || return 1
+  want="v2:$DIND_IMG:$HARDENING"
   local pod_target=${fresh_pod_target:-${POD:-}}
   if [[ -n ${fresh_pod_target:-} ]]; then
     create_labels=("${fresh_sidecar_labels[@]}" --label oc.role=dind)
@@ -3067,8 +3070,9 @@ while IFS='|' read -r node name id; do
   [[ -n $node ]] && echo "Security key: $name [$id] -> $node"
 done <<<"$keys"
 ensure_seccomp || die "refusing to start Chromium without the sandbox seccomp profile"
-# recreate the container only if its run command, policy, or security-key set changed
-cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
+# recreate the container only if its run command, policy, security-key set, seccomp profile or
+# core limit changed
+cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes" "$HARDENING"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
 if [[ -n $have_id && ( $have_id != "$want_id" || $have_cfg != "$cfg" ) ]]; then
   log "Chromium image/config changed; recreating container"
   pm rm -f "$CHROME" >/dev/null
