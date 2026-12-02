@@ -1782,3 +1782,58 @@ class AdmissionSignalRestorationTests(unittest.TestCase):
         self.assertIs(raised.exception.__context__, cleanup)
         for signum in ADMISSION_SIGNALS[1:]:
             self.assertIs(signal.getsignal(signum), DISTINCT_HANDLERS[signum])
+
+    def test_signal_taken_by_another_thread_during_restore_still_restores_every_handler(self):
+        def raising_interrupt(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGINT, raising_interrupt)
+        expected = {**DISTINCT_HANDLERS, signal.SIGINT: raising_interrupt}
+        stop = threading.Event()
+        other = threading.Thread(target=stop.wait, name="idle-signal-target", daemon=True)
+        other.start()
+        self.addCleanup(other.join, 3)
+        self.addCleanup(stop.set)
+        real_signal = signal.signal
+        sent = []
+
+        def restore_then_interrupt(signum, handler):
+            previous = real_signal(signum, handler)
+            if signum == signal.SIGINT and handler is raising_interrupt and not sent:
+                # The other thread has SIGINT unblocked, so it takes the signal and Python runs
+                # the restored handler in this thread at its next check. One Ctrl-C only: the
+                # interrupted restore is repeated.
+                sent.append(signum)
+                signal.pthread_kill(other.ident, signal.SIGINT)
+                time.sleep(0.05)
+            return previous
+
+        channel = self._channel()
+        with (
+            patch.object(admission.signal, "signal", side_effect=restore_then_interrupt),
+            patch.object(admission, "_run_admission_session", return_value=0),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        for signum, handler in expected.items():
+            self.assertIs(signal.getsignal(signum), handler, signal.Signals(signum).name)
+
+    def test_interruption_right_after_installing_a_handler_rolls_it_back(self):
+        real_signal = signal.signal
+
+        def install_then_interrupt(signum, handler):
+            previous = real_signal(signum, handler)
+            if signum == signal.SIGTERM and handler is not DISTINCT_HANDLERS[signum]:
+                raise KeyboardInterrupt  # Arrives after the handler is in place.
+            return previous
+
+        channel = self._channel()
+        with (
+            patch.object(admission.signal, "signal", side_effect=install_then_interrupt),
+            patch.object(admission, "_run_admission_session") as admit,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        admit.assert_not_called()
+        channel.finish.assert_not_called()
+        self.assert_caller_handlers()
