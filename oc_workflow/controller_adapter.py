@@ -290,6 +290,8 @@ def _validate_supervision_metered_caps(
 
 def _validate_supervision_digests_and_summary(
     req: WorkflowRunLeaseRequest,
+    *,
+    params: Mapping[str, Any],
 ) -> tuple[dict[str, str], str]:
     digests = {
         "candidate_rubric_digest": validate_hex_sha256(
@@ -307,14 +309,41 @@ def _validate_supervision_digests_and_summary(
         type(req.display_summary) is not str
         or not req.display_summary
         or "\t" in req.display_summary
-        or len(req.display_summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES
     ):
         raise WorkflowSchemaError(
             "INVALID_DISPLAY_SUMMARY",
             f"display_summary must be a non-empty tab-free str <= {_MAX_DISPLAY_SUMMARY_BYTES} UTF-8 bytes",
         )
     check_no_control_or_bidi(req.display_summary, label="display_summary", allow_newlines=True)
-    summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+    summary_bytes = req.display_summary.encode("utf-8")
+    if len(summary_bytes) > _MAX_DISPLAY_SUMMARY_BYTES:
+        raise WorkflowSchemaError(
+            "INVALID_DISPLAY_SUMMARY",
+            f"display_summary exceeds {_MAX_DISPLAY_SUMMARY_BYTES} UTF-8 bytes",
+        )
+    summary_sha = hashlib.sha256(summary_bytes).hexdigest()
+    try:
+        oc_controller._validate_supervision_display_summary(
+            {
+                "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+                "decisions_caps": {
+                    "max_calls_per_hour": req.max_decisions_calls_per_hour,
+                    "max_spend_microusd": req.max_decisions_spend_microusd,
+                },
+                "display_summary": req.display_summary,
+                "display_summary_sha256": summary_sha,
+                "excerpt_disclosure_mode": req.excerpt_disclosure_mode,
+                "is_metered": req.is_metered,
+                "route_kind": req.route_kind,
+                "supervision_params": dict(params),
+                "workflow_id": req.workflow_id,
+            }
+        )
+    except oc_controller.InvalidRequest as exc:
+        raise WorkflowPolicyError(
+            "DISPLAY_SUMMARY_MISMATCH",
+            "req.display_summary structure, header, limits, or disclosure does not match request fields",
+        ) from exc
     return digests, summary_sha
 
 
@@ -384,7 +413,7 @@ def _validate_supervision_request_fields(
             f"Unknown supervision reachable_effects: {', '.join(unknown_effects)}",
         )
     _validate_supervision_metered_caps(req, effect_set=effect_set)
-    digests, summary_sha = _validate_supervision_digests_and_summary(req)
+    digests, summary_sha = _validate_supervision_digests_and_summary(req, params=params)
     return params, nudge_caps, effects, digests, summary_sha
 
 
@@ -1278,6 +1307,10 @@ def _assert_supervision_admit_matches_request(
     scope: EffectiveTargetScope,
     params_digest: str,
 ) -> None:
+    nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
+    expected_auto_resume = bool(
+        plan.is_metered and plan.spec.restart_policy.auto_resume_metered_observe_only
+    )
     checks = (
         ("workflow_id", plan.workflow_id == req.workflow_id),
         ("spec_digest", _safe_str_equal(plan.spec_digest, req.spec_digest)),
@@ -1314,11 +1347,30 @@ def _assert_supervision_admit_matches_request(
         ),
         ("is_metered", plan.is_metered is req.is_metered),
         (
+            "auto_resume_metered_observe_only",
+            req.auto_resume_metered_observe_only is expected_auto_resume,
+        ),
+        (
             "excerpt_disclosure_mode",
             plan.spec.excerpt_disclosure.mode == req.excerpt_disclosure_mode,
         ),
         ("reachable_effects", frozenset(plan.reachable_effects) == frozenset(req.reachable_effects)),
-        ("display_summary", _safe_str_equal(plan.display_summary, req.display_summary)),
+        (
+            "max_decisions_spend_microusd",
+            req.max_decisions_spend_microusd == plan.spec.limits.max_decisions_spend_microusd,
+        ),
+        (
+            "max_decisions_calls_per_hour",
+            req.max_decisions_calls_per_hour == plan.spec.limits.max_decisions_calls_per_hour,
+        ),
+        (
+            "max_blind_check_spend_microusd",
+            req.max_blind_check_spend_microusd == plan.spec.limits.max_blind_check_spend_microusd,
+        ),
+        ("lane_caps", req.lane_caps == LaneCaps(max_turns=0, max_review_rounds=0, max_spawns=0)),
+        ("nudge_caps", all(v == 0 for v in nudge_caps.values())),
+        ("allowed_orchestrator_signals", not req.allowed_orchestrator_signals),
+        ("display_summary", _safe_str_equal(plan.render_display_summary(), req.display_summary)),
     )
     mismatches = [name for name, ok in checks if not ok]
     if mismatches:
@@ -1347,10 +1399,10 @@ def make_supervision_admit_fn(
         expected_route_kind=plan.route_kind,
         expected_semantics_version=plan.semantics_version,
         expected_autonomy=plan.spec.autonomy,
-    ):
+    ) or not _safe_str_equal(plan.display_summary, plan.render_display_summary()):
         raise WorkflowPolicyError(
             "PLAN_INTEGRITY_FAILED",
-            "CompiledSupervisionPlan failed cryptographic snapshot integrity verification",
+            "CompiledSupervisionPlan failed cryptographic snapshot or display_summary integrity verification",
         )
     owner_role: OwnerRoleLiteral = "operator" if actor.role == Role.OPERATOR else "orchestrator"
     probe_req = plan.build_lease_request(
@@ -2721,6 +2773,20 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
                 )
 
+    def _assert_actor_matches_owner(
+        self, actor: Principal, req: WorkflowRunLeaseRequest
+    ) -> None:
+        if not _safe_str_equal(actor.identifier, req.owner_principal):
+            raise WorkflowAuthError(
+                "ACTOR_OWNER_MISMATCH",
+                "actor.identifier must equal req.owner_principal",
+            )
+        if req.owner_role != actor.role.value:
+            raise WorkflowAuthError(
+                "OWNER_ROLE_MISMATCH",
+                f"req.owner_role must equal actor role {actor.role.value!r}",
+            )
+
     def mint_operator_lease(
         self,
         txn: sqlite3.Connection,
@@ -2739,6 +2805,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 _ERR_UNSUPPORTED_CHANNEL,
                 "mint_operator_lease requires local_cli_attended channel",
             )
+        self._assert_actor_matches_owner(actor, req)
         if req.semantics_version not in (
             SEMANTICS_VERSION_WAVE1,
             SEMANTICS_VERSION_WAVE2_SUPERVISION,
@@ -2768,6 +2835,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             raise WorkflowAuthError(
                 _ERR_UNSUPPORTED_ROLE, "mint_auto_observer_lease requires OPERATOR or ORCHESTRATOR"
             )
+        self._assert_actor_matches_owner(actor, req)
         if req.autonomy != "observe_only":
             raise WorkflowPolicyError(
                 "OBSERVE_ONLY_REQUIRED", "Auto-observer lease requires autonomy='observe_only'"

@@ -22,6 +22,7 @@ from oc_workflow.supervision_schema import (
     ExcerptUse,
     ModelCatalogEntry,
     RoutePoolEntry,
+    build_blind_check_tools,
     compute_token_cost_microusd,
 )
 
@@ -406,33 +407,6 @@ def build_blind_check_typed_request(
 ) -> dict[str, Any]:
     """Closed 'blind-check-typed' request (strictly 4 closed tool schemas, metrics-only, blind)."""
     bc = plan.spec.blind_check
-    tools = [
-        {"name": "health_record_ok", "parameters": {"additionalProperties": False, "properties": {}}},
-        {
-            "name": "health_nudge_lane",
-            "parameters": {
-                "additionalProperties": False,
-                "properties": {"template_id": {"enum": list(bc.allowed_template_ids)}},
-                "required": ["template_id"],
-            },
-        },
-        {
-            "name": "health_escalate_human",
-            "parameters": {
-                "additionalProperties": False,
-                "properties": {"category": {"enum": list(bc.allowed_categories)}},
-                "required": ["category"],
-            },
-        },
-        {
-            "name": "health_wake_orchestrator",
-            "parameters": {
-                "additionalProperties": False,
-                "properties": {"reason_code": {"enum": list(bc.allowed_reason_codes)}},
-                "required": ["reason_code"],
-            },
-        },
-    ]
     return {
         "framing_template_id": bc.framing_template_id,
         "max_output_tokens": bc.max_output_tokens,
@@ -443,7 +417,7 @@ def build_blind_check_typed_request(
         "route_id": entry.route_id,
         "store": False,
         "tool_choice": "required",
-        "tools": tools,
+        "tools": build_blind_check_tools(bc),
         "trusted_metrics": snapshot.to_canonical_metrics_dict(),
     }
 

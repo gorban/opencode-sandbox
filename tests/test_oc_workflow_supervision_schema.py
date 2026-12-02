@@ -858,12 +858,12 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
             )
         self.assertEqual(err_big.exception.code, "INVALID_DISPLAY_SUMMARY")
 
-        # 3. Compile-time 1-token-per-byte spend cap floor rejects underfunded metered plan.
-        self.assertGreater(plan.min_decisions_unit_cost_microusd, 0)
-        self.assertGreater(plan.min_blind_check_unit_cost_microusd, 0)
+        # 3. Compile-time spend cap floor matches dispatch reserve (max(1, estimated_unit_cost, 1-tok-per-byte)).
+        self.assertGreater(plan_no_auto.min_decisions_unit_cost_microusd, 0)
+        self.assertGreater(plan_no_auto.min_blind_check_unit_cost_microusd, 0)
         toml_tiny_cap = _metered_toml().replace(
-            "max_decisions_spend_microusd = 50000",
-            "max_decisions_spend_microusd = 1",
+            "max_decisions_spend_microusd = 500000",
+            f"max_decisions_spend_microusd = {plan_no_auto.min_decisions_unit_cost_microusd - 1}",
         )
         with self.assertRaises(WorkflowPolicyError) as err_cap:
             compile_supervision_plan(

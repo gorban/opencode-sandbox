@@ -1,6 +1,6 @@
 """Wave 2A supervision workflow@1 TOML parser, coupled route-pool validator, and pure compiler."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -484,6 +484,12 @@ class CompiledSupervisionPlan:
     @property
     def display_summary_sha256(self) -> str:
         return hashlib.sha256(self.display_summary.encode("utf-8")).hexdigest()
+
+    def render_display_summary(self) -> str:
+        """Deterministically re-render the host Tier-A display summary from self.spec."""
+        return _render_supervision_display_summary(
+            self.spec, is_metered=self.is_metered, route_kind=self.route_kind
+        )
 
     def to_plan_body(self) -> dict[str, Any]:
         return {
@@ -1394,9 +1400,9 @@ def _compiled_system1_worst_case_bytes(spec: ParsedSupervisionSpec, route_id: st
     return len(canonical_json_bytes(body))
 
 
-def _compiled_blind_check_worst_case_bytes(spec: ParsedSupervisionSpec, route_id: str) -> int:
-    bc = spec.blind_check
-    tools = [
+def build_blind_check_tools(bc: BlindCheckSpec) -> list[dict[str, Any]]:
+    """Build the closed 4-tool schema list shared by compile-time bounds and blind-check dispatch."""
+    return [
         {"name": "health_record_ok", "parameters": {"additionalProperties": False, "properties": {}}},
         {
             "name": "health_nudge_lane",
@@ -1423,6 +1429,10 @@ def _compiled_blind_check_worst_case_bytes(spec: ParsedSupervisionSpec, route_id
             },
         },
     ]
+
+
+def _compiled_blind_check_worst_case_bytes(spec: ParsedSupervisionSpec, route_id: str) -> int:
+    bc = spec.blind_check
     body = {
         "framing_template_id": bc.framing_template_id,
         "max_output_tokens": bc.max_output_tokens,
@@ -1433,7 +1443,7 @@ def _compiled_blind_check_worst_case_bytes(spec: ParsedSupervisionSpec, route_id
         "route_id": route_id,
         "store": False,
         "tool_choice": "required",
-        "tools": tools,
+        "tools": build_blind_check_tools(bc),
         "trusted_metrics": _worst_case_metrics_placeholder(),
     }
     return len(canonical_json_bytes(body))
@@ -1499,6 +1509,28 @@ def _render_supervision_display_summary(
     return summary
 
 
+def _min_live_route_unit_cost(
+    catalog_entries: Sequence[ModelCatalogEntry],
+    *,
+    worst_case_bytes_fn: Callable[[str], int],
+    max_output_tokens: int,
+) -> int:
+    costs = [
+        max(
+            1,
+            c.estimated_unit_cost_microusd,
+            compute_token_cost_microusd(
+                c,
+                input_tokens=worst_case_bytes_fn(c.route_id),
+                output_tokens=max_output_tokens,
+            ),
+        )
+        for c in catalog_entries
+        if c.egress_kind != "local_offline"
+    ]
+    return min(costs) if costs else 0
+
+
 def compile_supervision_plan(
     spec: ParsedSupervisionSpec,
     *,
@@ -1514,76 +1546,26 @@ def compile_supervision_plan(
     )
     has_live_s1 = any(c.egress_kind != "local_offline" for c in s1_catalog)
     has_live_bc = any(c.egress_kind != "local_offline" for c in bc_catalog)
-    live_s1_worst = [
-        compute_token_cost_microusd(
-            c,
-            input_tokens=_compiled_system1_worst_case_bytes(spec, c.route_id),
-            output_tokens=spec.system1.max_output_tokens,
-        )
-        for c in s1_catalog
-        if c.egress_kind != "local_offline"
-    ]
-    live_bc_worst = [
-        compute_token_cost_microusd(
-            c,
-            input_tokens=_compiled_blind_check_worst_case_bytes(spec, c.route_id),
-            output_tokens=spec.blind_check.max_output_tokens,
-        )
-        for c in bc_catalog
-        if c.egress_kind != "local_offline"
-    ]
-    min_s1_worst = min(live_s1_worst) if live_s1_worst else 0
-    min_bc_worst = min(live_bc_worst) if live_bc_worst else 0
-    if has_live_s1 and (
-        spec.limits.max_decisions_spend_microusd == 0
-        or spec.limits.max_decisions_spend_microusd < min_s1_worst
-    ):
+    min_decisions_unit_cost = _min_live_route_unit_cost(
+        s1_catalog,
+        worst_case_bytes_fn=lambda rid: _compiled_system1_worst_case_bytes(spec, rid),
+        max_output_tokens=spec.system1.max_output_tokens,
+    )
+    min_blind_check_unit_cost = _min_live_route_unit_cost(
+        bc_catalog,
+        worst_case_bytes_fn=lambda rid: _compiled_blind_check_worst_case_bytes(spec, rid),
+        max_output_tokens=spec.blind_check.max_output_tokens,
+    )
+    if has_live_s1 and spec.limits.max_decisions_spend_microusd < min_decisions_unit_cost:
         raise WorkflowPolicyError(
             "INVALID_SPEND_CAP",
-            f"Live decisions route requires max_decisions_spend_microusd >= {max(1, min_s1_worst)}",
+            f"Live decisions route requires max_decisions_spend_microusd >= {min_decisions_unit_cost}",
         )
-    if has_live_bc and (
-        spec.limits.max_blind_check_spend_microusd == 0
-        or spec.limits.max_blind_check_spend_microusd < min_bc_worst
-    ):
+    if has_live_bc and spec.limits.max_blind_check_spend_microusd < min_blind_check_unit_cost:
         raise WorkflowPolicyError(
             "INVALID_SPEND_CAP",
-            f"Live blind_check route requires max_blind_check_spend_microusd >= {max(1, min_bc_worst)}",
+            f"Live blind_check route requires max_blind_check_spend_microusd >= {min_blind_check_unit_cost}",
         )
-    min_decisions_unit_cost = (
-        min(
-            max(
-                1,
-                c.estimated_unit_cost_microusd,
-                compute_token_cost_microusd(
-                    c,
-                    input_tokens=_compiled_system1_worst_case_bytes(spec, c.route_id),
-                    output_tokens=spec.system1.max_output_tokens,
-                ),
-            )
-            for c in s1_catalog
-            if c.egress_kind != "local_offline"
-        )
-        if has_live_s1
-        else 0
-    )
-    min_blind_check_unit_cost = (
-        min(
-            max(
-                1,
-                c.estimated_unit_cost_microusd,
-                compute_token_cost_microusd(
-                    c,
-                    input_tokens=_compiled_blind_check_worst_case_bytes(spec, c.route_id),
-                    output_tokens=spec.blind_check.max_output_tokens,
-                ),
-            )
-            for c in bc_catalog
-            if c.egress_kind != "local_offline"
-        )
-        if has_live_bc
-        else 0
-    )
     is_metered = (
         spec.limits.max_decisions_spend_microusd > 0
         or spec.limits.max_blind_check_spend_microusd > 0

@@ -1490,7 +1490,7 @@ max_reasoning_effort = "low"
         tight_toml = (
             _metered_runtime_toml(auto_resume=False, disclosure=False)
             .replace("max_decisions_spend_microusd = 500000", "max_decisions_spend_microusd = 6000")
-            .replace("max_blind_check_spend_microusd = 500000", "max_blind_check_spend_microusd = 10000")
+            .replace("max_blind_check_spend_microusd = 500000", "max_blind_check_spend_microusd = 20000")
         )
         plan = compile_supervision_plan(
             parse_and_validate_supervision_toml(tight_toml, workflow_id="user/runtime-sup"),
@@ -1505,6 +1505,11 @@ max_reasoning_effort = "low"
                 lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
                 ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
                 run_id = _admit_metered(store, lease_port, clock, plan, "run_sp2_2")
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET cumulative_usage_json = ? WHERE run_id = ?",
+                        (canonical_json_str({"blind_check_spend_microusd": 10_000}), run_id),
+                    )
                 metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
                 metrics.register_lane(lane_key="a", sandbox_addr="sb://a", incarnation_id="ia")
                 sup = ObserveOnlySupervisor(

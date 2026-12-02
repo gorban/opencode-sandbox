@@ -359,12 +359,12 @@ _DISPLAY_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
     (0xE0001, 0xE007F),
 )
 _DISPLAY_LIMITS_RE = re.compile(
-    r"limits: decisions_calls_per_hour=([0-9]+) decisions_spend_microusd=([0-9]+) "
-    r"fleet_checks_per_hour=[0-9]+ audit_checks_per_hour=[0-9]+ blind_spend_microusd=([0-9]+)",
+    r"limits: decisions_calls_per_hour=(\d+) decisions_spend_microusd=(\d+) "
+    r"fleet_checks_per_hour=\d+ audit_checks_per_hour=\d+ blind_spend_microusd=(\d+)",
     re.ASCII,
 )
 _DISPLAY_DISCLOSURE_RE = re.compile(
-    r"excerpt_disclosure: mode=(none|error_excerpt) routes=\[.*\] sources=\[.*\] uses=\[.*\] max_bytes=[0-9]+",
+    r"excerpt_disclosure: mode=(none|error_excerpt) routes=\[[^\]\n]*\] sources=\[[^\]\n]*\] uses=\[[^\]\n]*\] max_bytes=\d+",
     re.ASCII,
 )
 _RUN_LEASE_KEYS = frozenset({
@@ -534,8 +534,8 @@ def _validate_supervision_display_summary(body: dict[str, Any]) -> None:
     if (
         type(summary) is not str
         or not summary
-        or len(summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES
         or _has_forbidden_display_char(summary)
+        or len(summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES
         or not _matches(digest, _DIGEST, 64)
     ):
         raise InvalidRequest()
@@ -713,7 +713,11 @@ def _validate_supervision_run_lease_body(body: dict[str, Any]) -> str:
 
 
 def _validate_supervision_remaining_limits(raw_json: str) -> None:
-    if len(raw_json.encode("utf-8")) > _MAX_REMAINING_LIMITS_BYTES:
+    try:
+        encoded = raw_json.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvalidRequest() from exc
+    if len(encoded) > _MAX_REMAINING_LIMITS_BYTES:
         raise InvalidRequest()
     try:
         parsed = json.loads(raw_json)

@@ -3607,6 +3607,11 @@ max_reasoning_effort = "medium"
             replace(req_m, route_kind="synthetic"),
             replace(req_m, max_decisions_spend_microusd=0),
             replace(req_m, display_summary=""),
+            replace(req_m, display_summary=req_m.display_summary + "\ud800"),
+            replace(req_m, display_summary=req_m.display_summary + ("A" * 9000)),
+            replace(req_m, max_decisions_spend_microusd=10**12),
+            replace(req_m, max_blind_check_spend_microusd=10**12),
+            replace(req_m, max_decisions_calls_per_hour=10**6),
         ]
         for idx, bad in enumerate(bad_reqs):
             with self.subTest(bad_req=idx):
@@ -3664,9 +3669,149 @@ max_reasoning_effort = "medium"
                     )
                 self.assertEqual(err_int.exception.code, "PLAN_INTEGRITY_FAILED")
 
+                # S-P3-2: hand-tampered plan.display_summary rejected via fresh render check.
+                tampered_disp = replace(
+                    metered_plan,
+                    display_summary=metered_plan.display_summary.replace(
+                        "decisions:haiku", "decisions:fake-free"
+                    ),
+                )
+                with self.assertRaises(WorkflowPolicyError) as err_disp:
+                    make_supervision_admit_fn(
+                        store,
+                        actor=_OP_DASH,
+                        plan=tampered_disp,
+                        daemon_incarnation=port.daemon_incarnation,
+                    )
+                self.assertEqual(err_disp.exception.code, "PLAN_INTEGRITY_FAILED")
+
+                # S-P3-1: attended mint_operator_lease refuses inflated caps against true confirmation.
+                true_conf_m = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req_m.workflow_plan_digest,
+                    spec_digest=req_m.spec_digest,
+                    reachable_effects=req_m.reachable_effects,
+                    route_kind=req_m.route_kind,
+                    run_parameters_digest=req_m.run_parameters_digest,
+                    limits_digest=req_m.limits_digest or "",
+                    confirmed_by=_OP_ID,
+                    confirmed_at_us=clk.wall_us(),
+                    candidate_rubric_digest=metered_plan.candidate_rubric_digest,
+                    route_pools_digest=metered_plan.route_pools_digest,
+                    supervision_policy_digest=metered_plan.supervision_policy_digest,
+                    display_summary_sha256=metered_plan.display_summary_sha256,
+                )
+                for inflated in (
+                    replace(req_m, max_decisions_spend_microusd=10**12),
+                    replace(req_m, max_blind_check_spend_microusd=10**12),
+                    replace(req_m, max_decisions_calls_per_hour=10**6),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as err_inf:
+                        with store.write_tx() as conn:
+                            port.mint_operator_lease(
+                                conn,
+                                _OP_CLI,
+                                inflated,
+                                display_confirmation=true_conf_m,
+                                now_us=clk.wall_us(),
+                                boottime_us=clk.boottime_us(),
+                                boot_id=clk.boot_id(),
+                            )
+                    self.assertEqual(err_inf.exception.code, "DISPLAY_SUMMARY_MISMATCH")
+
+                # S-P2-1 Repro B: arbitrary non-structural display_summary rejected by mint_operator_lease.
+                import hashlib
+
+                fake_sum = "TOTALLY FAKE SUMMARY"
+                fake_req = replace(req_m, display_summary=fake_sum)
+                fake_conf = replace(
+                    true_conf_m,
+                    display_summary_sha256=hashlib.sha256(fake_sum.encode("utf-8")).hexdigest(),
+                )
+                with self.assertRaises(WorkflowPolicyError) as err_fake:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            fake_req,
+                            display_confirmation=fake_conf,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_fake.exception.code, "DISPLAY_SUMMARY_MISMATCH")
+
+                # S-P2-1 Part 1: make_supervision_admit_fn refuses inflated caps, lane_caps, nudge_caps, or signals.
                 admit_fn = make_supervision_admit_fn(
                     store, actor=_OP_DASH, plan=metered_plan, daemon_incarnation=port.daemon_incarnation
                 )
+                for escalated_req in (
+                    replace(req_m, max_decisions_spend_microusd=999_999_999),
+                    replace(req_m, max_decisions_calls_per_hour=999_999),
+                    replace(req_m, max_blind_check_spend_microusd=999_999_999),
+                    replace(req_m, lane_caps=LaneCaps(99, 99, 99)),
+                    replace(req_m, nudge_caps_json='{"max_total":99}'),
+                    replace(req_m, allowed_orchestrator_signals=frozenset({"wake"})),
+                    replace(req_m, auto_resume_metered_observe_only=True),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as err_esc:
+                        admit_fn(
+                            request_id="req_esc",
+                            req=escalated_req,
+                            issued_at_us=clk.wall_us(),
+                            grant_expires_at_us=clk.wall_us() + 1_000_000,
+                            grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                            boot_id=clk.boot_id(),
+                        )
+                    self.assertEqual(err_esc.exception.code, "APPROVED_BODY_MISMATCH")
+
+                # S-P2-2: mint_auto_observer_lease and mint_operator_lease bind req.owner_principal and req.owner_role to actor.
+                orch_actor = Principal(Role.ORCHESTRATOR, "orch-1", channel="uds_mcp")
+                with self.assertRaises(WorkflowAuthError) as err_own1:
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            orch_actor,
+                            req_o,  # owner_role="operator", owner_principal=_OP_ID
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own1.exception.code, "ACTOR_OWNER_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own2:
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            orch_actor,
+                            replace(req_o, owner_principal="orch-1", owner_role="operator"),
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own2.exception.code, "OWNER_ROLE_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own3:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            replace(req_m, owner_principal="someone_else"),
+                            display_confirmation=true_conf_m,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own3.exception.code, "ACTOR_OWNER_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own4:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            replace(req_m, owner_role="orchestrator"),
+                            display_confirmation=true_conf_m,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own4.exception.code, "OWNER_ROLE_MISMATCH")
                 # Unsupported semantics_version on mint_operator_lease and mint_auto_observer_lease.
                 bad_sem = replace(req_o, semantics_version="wave9-bad")
                 dummy_disp = OperatorDisplayConfirmation(

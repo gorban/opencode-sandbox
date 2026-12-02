@@ -885,6 +885,127 @@ class ObserveOnlySupervisor:
         self._notified_budget_exhausted.discard(call_kind)
         self._notified_ledger_unavailable.discard(call_kind)
 
+    def _update_existing_tier_b_item_in_tx(
+        self,
+        conn: Any,
+        existing: Mapping[str, Any],
+        *,
+        content_digest: str,
+        review_pin: str,
+        severity: str,
+        title: str,
+        summary_md: str,
+        evidence_json: str,
+        now_wall_us: int,
+    ) -> str:
+        item_id = str(existing["item_id"])
+        if (
+            str(existing["content_digest"]) != content_digest
+            or str(existing["severity"]) != severity
+        ):
+            conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET item_revision = item_revision + 1,
+                       content_digest = ?,
+                       review_pin_v2_sha256 = ?,
+                       severity = ?,
+                       title = ?,
+                       summary_md = ?,
+                       evidence_json = ?,
+                       updated_at_us = ?
+                 WHERE item_id = ?
+                """,
+                (
+                    content_digest,
+                    review_pin,
+                    severity,
+                    title,
+                    summary_md,
+                    evidence_json,
+                    now_wall_us,
+                    item_id,
+                ),
+            )
+        return item_id
+
+    def _insert_or_drop_tier_b_item_in_tx(
+        self,
+        conn: Any,
+        *,
+        params: Mapping[str, Any],
+    ) -> tuple[str | None, bool]:
+        open_cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
+            (self._run_id,),
+        ).fetchone()
+        open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
+        dedupe_key = str(params["dedupe_key"])
+        if open_cnt >= self._plan.spec.limits.max_open_inbox_items and not (
+            params["allow_displace_lower_severity"]
+            and self._displace_lower_severity_inbox_item_in_tx(
+                conn,
+                new_severity=str(params["severity"]),
+                now_wall_us=int(params["now_wall_us"]),
+            )
+        ):
+            if dedupe_key not in self._dropped_inbox_dedupe_keys:
+                append_audit_log_in_tx(
+                    conn,
+                    actor=_ACTOR_SUPERVISOR,
+                    action="supervision_inbox_cap_dropped",
+                    target=f"{self._run_id}:{params['lane_key'] or 'fleet'}",
+                    outcome="dropped",
+                    detail={
+                        "dedupe_key": dedupe_key,
+                        "kind": params["kind"],
+                        "open_count": open_cnt,
+                    },
+                    now_us=int(params["now_wall_us"]),
+                )
+            return None, True
+        item_id = f"sup_inbox_{secrets.token_hex(12)}"
+        conn.execute(
+            """
+            INSERT INTO human_inbox_items (
+                item_id, item_revision, content_digest, review_pin_v2_sha256,
+                kind, severity, priority_rank, owner_scope, source_kind, source_id,
+                source_label, lane_paused, awakeable_ref, status, workflow_run_id,
+                lane_key, step_id, target_addr, target_incarnation_id, thread_id,
+                title, summary_md, evidence_json, actions_json, dedupe_key,
+                created_at_us, updated_at_us, audience_role
+            ) VALUES (
+                ?, 1, ?, ?,
+                ?, ?, 50, ?, 'supervision_escalation', ?,
+                'built-in', 0, NULL, 'open', ?,
+                ?, NULL, ?, ?, NULL,
+                ?, ?, ?, ?, ?,
+                ?, ?, 'operator_only'
+            )
+            """,
+            (
+                item_id,
+                params["content_digest"],
+                params["review_pin"],
+                params["kind"],
+                params["severity"],
+                f"run:{self._run_id}",
+                self._plan.workflow_id,
+                self._run_id,
+                params["lane_key"],
+                params["target_addr"],
+                params["target_incarnation_id"],
+                params["title"],
+                params["summary_md"],
+                params["evidence_json"],
+                params["actions_json"],
+                dedupe_key,
+                params["now_wall_us"],
+                params["now_wall_us"],
+            ),
+        )
+        return item_id, False
+
     def _upsert_tier_b_item(
         self,
         *,
@@ -910,8 +1031,6 @@ class ObserveOnlySupervisor:
         review_pin = hashlib.sha256(
             f"supervision:{self._run_id}:{dedupe_key}:{content_digest}".encode("utf-8")
         ).hexdigest()
-        result_item_id: str | None = None
-        was_dropped = False
         with self._store.write_tx() as conn:
             existing = conn.execute(
                 """
@@ -922,101 +1041,38 @@ class ObserveOnlySupervisor:
                 (self._run_id, dedupe_key),
             ).fetchone()
             if existing is not None:
-                item_id = str(existing["item_id"])
-                if (
-                    str(existing["content_digest"]) != content_digest
-                    or str(existing["severity"]) != severity
-                ):
-                    conn.execute(
-                        """
-                        UPDATE human_inbox_items
-                           SET item_revision = item_revision + 1,
-                               content_digest = ?,
-                               review_pin_v2_sha256 = ?,
-                               severity = ?,
-                               title = ?,
-                               summary_md = ?,
-                               evidence_json = ?,
-                               updated_at_us = ?
-                         WHERE item_id = ?
-                        """,
-                        (
-                            content_digest,
-                            review_pin,
-                            severity,
-                            title,
-                            summary_md,
-                            evidence_json,
-                            now_wall_us,
-                            item_id,
-                        ),
-                    )
-                result_item_id = item_id
+                result_item_id: str | None = self._update_existing_tier_b_item_in_tx(
+                    conn,
+                    existing,
+                    content_digest=content_digest,
+                    review_pin=review_pin,
+                    severity=severity,
+                    title=title,
+                    summary_md=summary_md,
+                    evidence_json=evidence_json,
+                    now_wall_us=now_wall_us,
+                )
+                was_dropped = False
             else:
-                open_cnt_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
-                    (self._run_id,),
-                ).fetchone()
-                open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
-                if open_cnt >= self._plan.spec.limits.max_open_inbox_items and not (
-                    allow_displace_lower_severity
-                    and self._displace_lower_severity_inbox_item_in_tx(
-                        conn, new_severity=severity, now_wall_us=now_wall_us
-                    )
-                ):
-                    was_dropped = True
-                    if dedupe_key not in self._dropped_inbox_dedupe_keys:
-                        append_audit_log_in_tx(
-                            conn,
-                            actor=_ACTOR_SUPERVISOR,
-                            action="supervision_inbox_cap_dropped",
-                            target=f"{self._run_id}:{lane_key or 'fleet'}",
-                            outcome="dropped",
-                            detail={"dedupe_key": dedupe_key, "kind": kind, "open_count": open_cnt},
-                            now_us=now_wall_us,
-                        )
-                else:
-                    item_id = f"sup_inbox_{secrets.token_hex(12)}"
-                    conn.execute(
-                        """
-                        INSERT INTO human_inbox_items (
-                            item_id, item_revision, content_digest, review_pin_v2_sha256,
-                            kind, severity, priority_rank, owner_scope, source_kind, source_id,
-                            source_label, lane_paused, awakeable_ref, status, workflow_run_id,
-                            lane_key, step_id, target_addr, target_incarnation_id, thread_id,
-                            title, summary_md, evidence_json, actions_json, dedupe_key,
-                            created_at_us, updated_at_us, audience_role
-                        ) VALUES (
-                            ?, 1, ?, ?,
-                            ?, ?, 50, ?, 'supervision_escalation', ?,
-                            'built-in', 0, NULL, 'open', ?,
-                            ?, NULL, ?, ?, NULL,
-                            ?, ?, ?, ?, ?,
-                            ?, ?, 'operator_only'
-                        )
-                        """,
-                        (
-                            item_id,
-                            content_digest,
-                            review_pin,
-                            kind,
-                            severity,
-                            f"run:{self._run_id}",
-                            self._plan.workflow_id,
-                            self._run_id,
-                            lane_key,
-                            target_addr,
-                            target_incarnation_id,
-                            title,
-                            summary_md,
-                            evidence_json,
-                            actions_json,
-                            dedupe_key,
-                            now_wall_us,
-                            now_wall_us,
-                        ),
-                    )
-                    result_item_id = item_id
+                result_item_id, was_dropped = self._insert_or_drop_tier_b_item_in_tx(
+                    conn,
+                    params={
+                        "actions_json": actions_json,
+                        "allow_displace_lower_severity": allow_displace_lower_severity,
+                        "content_digest": content_digest,
+                        "dedupe_key": dedupe_key,
+                        "evidence_json": evidence_json,
+                        "kind": kind,
+                        "lane_key": lane_key,
+                        "now_wall_us": now_wall_us,
+                        "review_pin": review_pin,
+                        "severity": severity,
+                        "summary_md": summary_md,
+                        "target_addr": target_addr,
+                        "target_incarnation_id": target_incarnation_id,
+                        "title": title,
+                    },
+                )
         if was_dropped:
             self._dropped_inbox_dedupe_keys.add(dedupe_key)
         else:
@@ -1532,6 +1588,60 @@ class ObserveOnlySupervisor:
             else "downgraded_advisory_inbox_cap_dropped"
         ), item_id
 
+    def _dispatch_blind_check_from_pool(
+        self, snapshot: TrustedLaneMetrics, *, now_wall_us: int
+    ) -> BlindCheckVerdict:
+        sel_status, entry, cat = self._select_pool_route(
+            self._plan.spec.blind_check.route_pool, call_kind="blind_check"
+        )
+        if sel_status != "ok" or entry is None or cat is None:
+            if sel_status == "ledger_unavailable":
+                self._notify_ledger_unavailable(
+                    call_kind="blind_check",
+                    reason="quota_ledger_error",
+                    now_wall_us=now_wall_us,
+                )
+                return BlindCheckVerdict(
+                    kind=VerdictKind.ABSTAIN, abstain_reason="quota_ledger_error"
+                )
+            self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
+            return BlindCheckVerdict(
+                kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED
+            )
+        call_ctx = SupervisionCallContext(
+            store=self._store,
+            run_id=self._run_id,
+            boot_id=snapshot.boot_id,
+            now_wall_us=now_wall_us,
+            quota_ledger=self._quota_ledger,
+            canary_scanner=self._canary_scanner,
+        )
+        blind_verdict = execute_blind_check_call(
+            call_ctx,
+            plan=self._plan,
+            snapshot=snapshot,
+            entry=entry,
+            catalog_entry=cat,
+            verifier=self._verifier,
+            excerpt=None,
+            excerpt_source=None,
+            use_kind="live",
+        )
+        if blind_verdict.kind is VerdictKind.ABSTAIN:
+            if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+                self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
+            elif blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
+                self._notify_ledger_unavailable(
+                    call_kind="blind_check",
+                    reason=blind_verdict.abstain_reason,
+                    now_wall_us=now_wall_us,
+                )
+        else:
+            self._recover_exhaustion_or_ledger_notices(
+                call_kind="blind_check", now_wall_us=now_wall_us
+            )
+        return blind_verdict
+
     def _run_blind_check_and_score(
         self,
         snapshot: TrustedLaneMetrics,
@@ -1558,59 +1668,9 @@ class ObserveOnlySupervisor:
             )
             return abstain, "concurrency_capped", None, False
         try:
-            sel_status, entry, cat = self._select_pool_route(
-                self._plan.spec.blind_check.route_pool, call_kind="blind_check"
+            blind_verdict = self._dispatch_blind_check_from_pool(
+                snapshot, now_wall_us=now_wall_us
             )
-            if sel_status != "ok" or entry is None or cat is None:
-                if sel_status == "ledger_unavailable":
-                    self._notify_ledger_unavailable(
-                        call_kind="blind_check",
-                        reason="quota_ledger_error",
-                        now_wall_us=now_wall_us,
-                    )
-                    blind_verdict = BlindCheckVerdict(
-                        kind=VerdictKind.ABSTAIN, abstain_reason="quota_ledger_error"
-                    )
-                else:
-                    self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
-                    blind_verdict = BlindCheckVerdict(
-                        kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED
-                    )
-            else:
-                call_ctx = SupervisionCallContext(
-                    store=self._store,
-                    run_id=self._run_id,
-                    boot_id=snapshot.boot_id,
-                    now_wall_us=now_wall_us,
-                    quota_ledger=self._quota_ledger,
-                    canary_scanner=self._canary_scanner,
-                )
-                blind_verdict = execute_blind_check_call(
-                    call_ctx,
-                    plan=self._plan,
-                    snapshot=snapshot,
-                    entry=entry,
-                    catalog_entry=cat,
-                    verifier=self._verifier,
-                    excerpt=None,
-                    excerpt_source=None,
-                    use_kind="live",
-                )
-                if blind_verdict.kind is VerdictKind.ABSTAIN:
-                    if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
-                        self._notify_budget_exhausted(
-                            call_kind="blind_check", now_wall_us=now_wall_us
-                        )
-                    elif blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
-                        self._notify_ledger_unavailable(
-                            call_kind="blind_check",
-                            reason=blind_verdict.abstain_reason,
-                            now_wall_us=now_wall_us,
-                        )
-                else:
-                    self._recover_exhaustion_or_ledger_notices(
-                        call_kind="blind_check", now_wall_us=now_wall_us
-                    )
         finally:
             self._throttler.release_check_slot()
 

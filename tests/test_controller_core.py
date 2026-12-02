@@ -1511,6 +1511,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             _with_summary(base_off, str(base_off["display_summary"]) + "\r"),
             _with_summary(base_off, str(base_off["display_summary"]) + "\t"),
             _with_summary(base_off, str(base_off["display_summary"]) + "\u202e"),
+            {**base_off, "display_summary": str(base_off["display_summary"]) + "\ud800"},
             _with_summary(base_off, str(base_off["display_summary"]) + ("x" * 9000)),
             _with_summary(base_off, "\n".join(off_lines[:-1])),
             _with_summary(base_off, "\n".join(["workflow=other"] + off_lines[1:])),
@@ -1531,6 +1532,17 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                     [
                         *off_lines[:2],
                         "excerpt_disclosure: mode=error_excerpt routes=[] sources=[] uses=[] max_bytes=0",
+                        *off_lines[3:],
+                    ]
+                ),
+            ),
+            # S-P3-1 bracket smuggling inside excerpt_disclosure line must be rejected
+            _with_summary(
+                base_off,
+                "\n".join(
+                    [
+                        *off_lines[:2],
+                        "excerpt_disclosure: mode=none routes=[] sources=[] uses=[] max_bytes=0] sources=[] uses=[] max_bytes=9999",
                         *off_lines[3:],
                     ]
                 ),
@@ -1603,6 +1615,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             {**off_entry, "reachable_effects": ["call_decisions_model"]},
             {**live_entry, "reachable_effects": ["call_local_decisions_offline"]},
             {**live_entry, "remaining_limits_json": "x" * 17000},
+            {**live_entry, "remaining_limits_json": '{"remaining":"\ud800"}'},
             {**live_entry, "remaining_limits_json": "{bad-json"},
             {**live_entry, "remaining_limits_json": "[]"},
             {**live_entry, "remaining_limits_json": '{"remaining": "not-dict"}'},
