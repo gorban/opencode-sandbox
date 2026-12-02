@@ -166,7 +166,8 @@ oc-sandbox -l                               # what is running
   relabel.
 - **"OpenCode … was started under another seccomp profile or core limit; exit it, then rerun":** the
   running agent was started by an earlier `oc-sandbox`, or before a Podman update changed its default
-  seccomp profile. Exit OpenCode in that instance and run the same command again; nothing was changed.
+  seccomp profile. Exit OpenCode in that instance and run the same command again; no pod or sidecar was
+  changed.
 - **"started under another seccomp profile or core limit; rerun with -p" (or `-D`):** the Postgres or
   docker-in-docker sidecar was started by an earlier `oc-sandbox`, or before a Podman update changed
   its default seccomp profile. Rerun once with `-p` or `-D` to recreate it; its data volume is kept.
