@@ -41,6 +41,20 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       design only. Use mocks or the API-key baseline while authorization is unclear. If the proposed
       subscription route is unsupported, record it as blocked and keep it disabled. See
       [Anthropic authentication guidance](https://code.claude.com/docs/en/legal-and-compliance).
+      Finding (read 2026-12-01, [authorization analysis](spikes/i4/claude-stage0/AUTHORIZATION.md)):
+      Anthropic's published terms do not permit the current design, a native Claude Code holder as
+      a tool-less backend under OpenCode's loop, so treat it as blocked and keep it disabled. Claude
+      Code run as the agent is unclear, and no source addresses a third-party loop driving
+      `claude -p`. An API key is permitted and is the only route found that carries OpenCode's own
+      tools with no host execution and no subscription credential. Left open until Anthropic
+      confirms the exact topology in writing or the user chooses below.
+- [ ] (decision needed) **Claude route after Stage 0** — API-key route behind the broker with its
+      own billing policy and spend caps (recommended, 4–6 days, pay per token, no subscription
+      use), or the same through LiteLLM (4–6 days, adds a service), or Claude through a cloud
+      provider such as Bedrock (3–5 days after the Bedrock adapter), or defer Claude. In
+      parallel, optionally ask Anthropic in writing about the subscription topology (no engineering,
+      open-ended wait; draft questions are in the analysis). Pick the billing mode and the monthly
+      cap before any live paid test.
 - [ ] **Baseline** — OpenCode's built-in Claude Agent provider invokes the user's installed
       Claude Code through the Agent SDK. Its maintainer reports permission for that
       integration, whose specification requires both components on the same machine and
