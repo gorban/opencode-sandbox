@@ -589,6 +589,15 @@ ensure_seccomp() {
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
+running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
+  local label
+  ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
+  label=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}' "$AGENT" 2>/dev/null) \
+    || die "could not inspect the running agent in instance '$ILABEL'"
+  [[ $label == "$HARDENING" ]] \
+    || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
+}
+
 host_input() { # resolve paths in the same filesystem that Podman and systemd use
   local checks
   checks=$(declare -f in_sb trusted_path inspect_pg_init) || return 1
@@ -1302,6 +1311,7 @@ fi
 if (( EXEC )); then
   [[ $(cstate "$AGENT") == running ]] \
     || { echo "OpenCode is not running in instance '$ILABEL'. Start it first (${0##*/}${INST:+ -i $INST}) in another terminal." >&2; exit 1; }
+  running_agent_current
   wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT")
   exec "${H[@]}" podman exec -it -e SHELL=/bin/zsh -w "${wd:-/sandbox}" "$AGENT" zsh
 fi
@@ -3216,6 +3226,7 @@ if ! remove_stale_relays "$POD"; then
   die "Could not verify or remove stopped provider relay in instance '$ILABEL'"
 fi
 if [[ $(cstate "$AGENT") == running ]]; then
+  running_agent_current
   log "OpenCode is already running in instance '$ILABEL'; setup is up to date (acting like -n)."
   echo "Open a shell in it with:  ${0##*/}${INST:+ -i $INST} -x"
   release_launch_guards
@@ -3238,7 +3249,7 @@ log "Preparing OpenCode (instance '$ILABEL') in /sandbox/$CWD"
 # No ':Z' on the shared mounts: relabel_shared already gave them this level (see above).
 ensure_seccomp || die "refusing to start the agent without the sandbox seccomp profile"
 agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
-  --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
+  --label "oc.hardening=$HARDENING" --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
   --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
   --pids-limit=512 --memory="$AGENT_MEM" \
   -v "$SB":/sandbox \

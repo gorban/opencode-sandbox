@@ -76,6 +76,21 @@ class DerivedProfileTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
 
+    def test_a_fifo_default_profile_with_valid_contents_is_refused(self):
+        # A writer holds the FIFO open with a whole valid profile buffered, so the read succeeds;
+        # only the regular-file check refuses it.
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "seccomp.json"
+            os.mkfifo(source)
+            writer = os.open(source, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                os.write(writer, json.dumps(default_profile()).encode())
+                result = run_python(embedded("SECCOMP_PY"), str(source))
+            finally:
+                os.close(writer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
     def test_output_is_stable(self):
         first = self.derive(default_profile()).stdout
         self.assertEqual(first, self.derive(default_profile()).stdout)
@@ -257,6 +272,52 @@ if dind_attachable; then echo attach; else echo none; fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("rm -f", calls)
         self.assertNotIn("run -d", calls)
+
+
+class RunningAgentReuseTests(unittest.TestCase):
+    """A running agent is reused (setup "up to date", or -x) only under the current profile and core limit."""
+
+    CURRENT = "seccomp-0123456789abcdef0123456789abcdef-core0"
+
+    def run_check(self, label):
+        source = LAUNCHER.read_text()
+        match = re.search(r"^running_agent_current\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
+        script = f"""set -euo pipefail
+pm() {{ printf '%s\\n' "$FAKE_LABEL"; }}
+ensure_seccomp() {{ SECCOMP=/stub.json HARDENING={self.CURRENT}; }}
+die() {{ echo "$*" >&2; exit 2; }}
+ILABEL=default AGENT=oc-agent INST=
+{match.group(0)}
+running_agent_current
+echo reused
+"""
+        return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
+                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label})
+
+    def test_an_agent_from_another_profile_or_before_the_label_is_refused(self):
+        for label in ("", "<no value>", "seccomp-ffffffffffffffffffffffffffffffff-core0"):
+            with self.subTest(label=label):
+                result = self.run_check(label)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("another seccomp profile or core limit; exit it", result.stderr)
+                self.assertNotIn("reused", result.stdout)
+
+    def test_an_agent_from_the_current_profile_is_reused(self):
+        result = self.run_check(self.CURRENT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "reused")
+
+    def test_the_agent_carries_the_label_and_both_reuse_paths_check_it(self):
+        source = LAUNCHER.read_text()
+        create = source[source.index("agent_id=$(pm create -it"):]
+        self.assertIn('--label "oc.hardening=$HARDENING"', create[:create.index("\n")+200])
+        self.assertIn('if [[ $(cstate "$AGENT") == running ]]; then\n  running_agent_current\n'
+                      '  log "OpenCode is already running', source)
+        exec_path = source[source.index("if (( EXEC )); then"):]
+        exec_path = exec_path[:exec_path.index("\nfi\n")]
+        self.assertLess(exec_path.index("running_agent_current"), exec_path.index("podman exec -it"))
+        # Defined before the -x path runs at the top level.
+        self.assertLess(source.index("running_agent_current() {"), source.index("if (( EXEC )); then"))
 
 
 class EnsureSeccompTests(unittest.TestCase):

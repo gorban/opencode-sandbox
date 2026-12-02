@@ -12,8 +12,9 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   from Podman's own default (the path `podman info` reports) without the kernel keyring calls
   `keyctl`, `add_key` and `request_key`. The launcher refuses to start containers if the host's
   default profile has keys it does not recognise, or has no default profile it can read, so check
-  a new Podman release before upgrading. A reused Postgres, Chromium or Docker sidecar is
-  recreated when it was started under another profile or core limit.
+  a new Podman release before upgrading. A Postgres, Chromium or Docker sidecar started under
+  another profile or core limit is not reused. Chromium is recreated on the next start. A plain
+  relaunch refuses such a Postgres or Docker sidecar until `-p` or `-D` recreates it.
 - **Crash collection is the host's:** these containers run with a core-file limit of 0, so no
   core file is written inside a container or its volumes. The limit does not stop the host's
   crash collector. When the host's `core_pattern` pipes to a program, the kernel passes that
