@@ -4,7 +4,7 @@
 // the bound-view annotations (L10), the size budget (L9) and index.json against the files.
 import { readFileSync } from 'node:fs';
 import { listJsonFiles, readFixture } from '../fixtures/load';
-import { boundViews, lintSet, priceDef, projectedPaths, type SchemaSet } from './lint';
+import { boundViews, lintSet, priceDef, projectedPaths, type SchemaSet, byCodeUnit } from './lint';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 
@@ -74,12 +74,6 @@ function eachNode(node: Json, fn: (n: Json, path: string) => void, path = '$'): 
       else if (['items', 'oneOf'].includes(k)) eachNode(v, fn, `${path}/${k}`);
     }
   }
-}
-
-function resolveRef(ref: string, from: string): Json {
-  const [file, frag] = ref.split('#');
-  const f = file === '' ? from : (file as string);
-  return files[f]!.$defs[(frag as string).replace('/$defs/', '')];
 }
 
 /** The leaf schemas under a node: nested unions and refs to unions are resolved, a Authored | Withheld wrapper (_w) is a leaf. */
@@ -711,7 +705,7 @@ describe('bound views: Tier B (1.3)', () => {
     expect(ok({ ...action('x', 'choose_option'), ordinal: 1, minutes: 5 })).toBe(false);
     // The union kinds are the action_kind vocabulary, one leaf each.
     const leaves = qdefs['action']!.oneOf as Json[];
-    expect(leaves.map((l) => l.properties.kind.const).sort()).toEqual([...qdefs['action_kind']!.enum].sort());
+    expect(leaves.map((l) => l.properties.kind.const).sort(byCodeUnit)).toEqual([...qdefs['action_kind']!.enum].sort(byCodeUnit));
     for (const l of leaves) expect(l.required).toContain('kind');
   });
   it('leaves distinct ordinals and at-most-once kinds to the semantic layer (no uniqueness keyword in the subset)', () => {
@@ -839,7 +833,7 @@ const SET: SchemaSet = { files, index };
 describe('census of the schema as the lint reads it', () => {
   it('counts what each rule saw', () => {
     expect(lintSet(SET).stats).toEqual({
-      defs: 372, boundViews: 13, unions: 58, authoredDefs: 32, hostCodes: 101, actionLists: 5, commandProperties: 104, pricedFrames: 60, exceptionsUsed: 6
+      defs: 372, boundViews: 13, unions: 58, authoredDefs: 32, hostCodes: 101, actionLists: 5, commandProperties: 104, pricedFrames: 60, exceptionsUsed: 14
     });
     expect(lintSet(SET, { exceptions: [] }).findings.filter((f) => f.rule === 'L12' && f.check === 'authored-withheld')).toHaveLength(28);
   });
@@ -877,11 +871,11 @@ describe('bound-view annotations (digest coverage)', () => {
       const digestPaths = Object.keys(d['x-oc-digest-covers']);
       const digestFields = [...(name.startsWith('approval_') ? ['/digest'] : []), ...(/inbox_get_(decision|code_review_normal|code_review_anomaly)/.test(name) ? ['/content_digest'] : []),
         ...(name === 'inbox_get_code_review_normal' ? ['/review_pin_v2_sha256'] : [])];
-      expect(digestPaths.sort()).toEqual(digestFields.sort());
+      expect(digestPaths.sort(byCodeUnit)).toEqual(digestFields.sort(byCodeUnit));
       const all = [...projectedPaths(SET, 'queries.schema.json', d).keys()];
       if (digestPaths.length > 0) {
         const covered = new Set<string>(Object.values(d['x-oc-digest-covers'] as Record<string, string[]>).flat());
-        const uncovered = all.filter((p) => !digestPaths.includes(p) && !covered.has(p)).sort();
+        const uncovered = all.filter((p) => !digestPaths.includes(p) && !covered.has(p)).sort(byCodeUnit);
         expect(uncovered, `${name}: projected fields in no digest`).toEqual(name.startsWith('approval_') ? (name === 'approval_head_v1' ? UNCOVERED.approval_head_v1 : TIER_A_UNCOVERED) : UNCOVERED[name]);
       }
     });
@@ -899,10 +893,10 @@ describe('bound-view annotations (digest coverage)', () => {
   it('covers review_pin_v2_sha256 with exactly the list of 1.3 lines 403-407 (P2-7)', () => {
     const c = qdefs['inbox_get_code_review_normal']!['x-oc-digest-covers'] as Record<string, string[]>;
     const actions = ['action_id', 'kind', 'label'].map((e) => `/actions/*/${e}`);
-    expect([...c['/review_pin_v2_sha256']!].sort()).toEqual([
+    expect([...c['/review_pin_v2_sha256']!].sort(byCodeUnit)).toEqual([
       '/expected_lane_seq', '/expected_repo_id', '/expected_base_commit_sha', '/expected_commit_sha', '/expected_tree_oid', '/expected_artifact_digest',
       '/content_digest', '/item_id', '/item_revision', '/workflow_run_id', '/lane_key', '/step_id', '/spec_digest', '/workflow_plan_digest',
-      '/evidence_artifact/blob_sha256', '/target_addr', '/target_incarnation_id', ...actions].sort());
+      '/evidence_artifact/blob_sha256', '/target_addr', '/target_incarnation_id', ...actions].sort(byCodeUnit));
     expect(c['/review_pin_v2_sha256']).not.toContain('/owner_role');
     for (const k of Object.values(c)) expect(k).not.toContain('/owner_role');
     expect(c['/content_digest']).not.toContain('/workflow_run_id');
@@ -933,7 +927,7 @@ describe('bound-view annotations (digest coverage)', () => {
     expect(sd).not.toContain('/kind_body/security_delta');
     const normal = cns('inbox_get_code_review_normal');
     expect(normal).toEqual({ '/expected_lane_seq': 'fence', '/evidence_artifact/page_bytes': 'format' });
-    expect(Object.keys(qdefs['inbox_get_code_review_normal']!['x-oc-digest-covers']).sort()).toEqual(['/content_digest', '/review_pin_v2_sha256']);
+    expect(Object.keys(qdefs['inbox_get_code_review_normal']!['x-oc-digest-covers']).sort(byCodeUnit)).toEqual(['/content_digest', '/review_pin_v2_sha256']);
     expect(Object.keys(qdefs['inbox_get_code_review_closed']!['x-oc-digest-covers'])).toEqual([]);
     expect(Object.keys(qdefs['inbox_get_advisory']!['x-oc-digest-covers'])).toEqual([]);
   });
@@ -995,7 +989,7 @@ describe('nested oneOf unions', () => {
     outer('inbox_row_code_review', 'pin_state', ['normal', 'anomaly', 'closed']);
     outer('approval_view_v2', 'kind', ['workflow_run_lease', 'workflow_resume_batch', 'sandbox_launch_plan', 'paid_fallback_grant', 'calibration_replay_grant', 'config_propose_revision', 'input_lease']);
     const badges = (qdefs['thread_entry']!.oneOf as Json[]).map((b) => leavesOf(b, 'queries.schema.json').map(({ leaf }) => constTags(leaf)['provenance_anomaly']));
-    for (const b of badges) expect(b.sort()).toEqual([false, true]);
+    for (const b of badges) expect(b.map(String).sort(byCodeUnit)).toEqual(['false', 'true']);
     outer('thread_entry', 'badge', badges.map((_, i) => leavesOf((qdefs['thread_entry']!.oneOf as Json[])[i], 'queries.schema.json')[0]!.leaf.properties.badge.const));
   });
 
@@ -1254,7 +1248,7 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     expect(check('queries', 'thread_entry', { ...m, badge: 'tool_call' })).toBe(false);
     expect(check('queries', 'thread_entry', { ...m, collapsed: false })).toBe(true);
     const kinds = leavesOf({ $ref: '#/$defs/thread_entry' }, 'queries.schema.json').map(({ leaf: l }) => l.properties.badge.const);
-    expect([...new Set(kinds)].sort()).toEqual([...en('badge')].sort());
+    expect([...new Set(kinds)].sort(byCodeUnit)).toEqual([...en('badge')].sort(byCodeUnit));
   });
   it('types scope keys capabilities and model, and gives the paid grant a security_delta', () => {
     const scope = (x: Json) => check('queries', 'scope', x);

@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
-  ANY, ANNOTATION_NAMES, ASCII_IDENT_CLASSES, COMMON, COMMON_STRING_CLASSES, EXCEPTIONS, REF_FILES, boundViews, identClassProblems, lintDir, lintFiles, lintSet,
+  ANY, ANNOTATION_NAMES, ASCII_IDENT_CLASSES, AUTHORED_CEILINGS, COMMON, COMMON_STRING_CLASSES, ANNOTATION_WHERE, EXCEPTIONS, LIMIT_PINS, POSITION_KINDS, POSITION_SOURCES, REF_FILES, SCHEMA_FILES, boundViews, byCodeUnit, hasUrlScheme, identClassProblems, lintDir, lintFiles, lintSet,
   parseSchemaFiles, priceDef, projectedPaths, readTree, scanForFixtureMarker,
   type CodePointRange, type Finding, type LintException, type RuleId, type SchemaSet
 } from './lint';
@@ -45,16 +45,18 @@ const FROZEN_START = {
 } as unknown as SchemaSet;
 
 /** The caps of the design (1.1) that the frozen request is held to; the live ones are index.json's to change. */
-const FROZEN_LIMITS = { request_bytes: 20480, response_bytes: 262144, event_bytes: 65536, bound_view_bytes: 131072 };
+const FROZEN_LIMITS = { request_bytes: 20480, response_bytes: 262144, event_bytes: 65536, cursor_bytes: 512, bound_view_bytes: 131072, max_depth: 16, safe_integer_max: 9007199254740991 };
 /**
  * The frozen request as a set the lint can run on, with its dispatch and the design's caps: a mutation of it moves the L9 start
  * checks exactly as a mutation of the live schema would, from a baseline that no schema change can move.
  */
 const frozenStart = (mutate: (s: Mut) => void = () => undefined): Finding[] => {
   const s = structuredClone(FROZEN_START) as unknown as Mut;
+  // the one error frame every dispatch names, as small as a closed empty object
+  s.files[ENVELOPE]!.$defs.error_response = { type: 'object', properties: {}, required: [], additionalProperties: false };
   s.index = {
     limits: FROZEN_LIMITS,
-    dispatch: { requests: { 'command.workflow.start': 'commands.schema.json#/$defs/command_workflow_start_request' }, responses: {}, events: {}, errors: 'envelope.schema.json#/$defs/contract_id' }
+    dispatch: { requests: { 'command.workflow.start': 'commands.schema.json#/$defs/command_workflow_start_request' }, responses: {}, events: {}, errors: 'envelope.schema.json#/$defs/error_response' }
   };
   mutate(s);
   return lintSet(s as unknown as SchemaSet).findings;
@@ -62,7 +64,7 @@ const frozenStart = (mutate: (s: Mut) => void = () => undefined): Finding[] => {
 /** The mutation makes the frozen request fail this L9 check, which the frozen request passes. */
 const failsStart = (mutate: (s: Mut) => void, check: 'start-worst' | 'start-margin'): void => {
   expect(hits(frozenStart(), 'L9', check), `the frozen request fails ${check}`).toEqual([]);
-  expect(hits(frozenStart(mutate), 'L9', check).length, check).toBeGreaterThan(0);
+  expect(hits(frozenStart(mutate), 'L9', check), check).not.toHaveLength(0);
 };
 const QUERIES = 'queries.schema.json';
 const COMMANDS = 'commands.schema.json';
@@ -93,6 +95,42 @@ const REQUIRED_VIEWS = [
 ];
 /** The `_w` defs of the live common: every one of them must be a classified wrapper, whatever their number. */
 const WRAPPER_WHERE = Object.keys((REAL.files[COMMON] as Json).$defs).filter((n) => /^authored_.*_w$/.test(n)).map((n) => `${COMMON}#/$defs/${n}`);
+/** The positions that hold another Authored kind than their property name's, on purpose (1.1 sizes a metric label as a name, a timeline text as a detail). */
+const POSITION_EXCEPTIONS: [string, string][] = [
+  [`${QUERIES}#/$defs/project/properties/label`, 'authored_name_or_w'], [`${QUERIES}#/$defs/quota_row/properties/label`, 'authored_name_o_w'],
+  ['surface.schema.json#/$defs/surface_orchestrator_overlay_metric_kpi/properties/label', 'authored_name_r_w'],
+  ['surface.schema.json#/$defs/surface_orchestrator_overlay_sparkline_series/properties/label', 'authored_name_r_w'],
+  ['surface.schema.json#/$defs/surface_workflow_default_metric_kpi/properties/label', 'authored_name_bo_w'],
+  ['surface.schema.json#/$defs/surface_workflow_default_sparkline_series/properties/label', 'authored_name_bo_w'],
+  ['surface.schema.json#/$defs/timeline_orchestrator_overlay/properties/text', 'authored_detail_r_w'],
+  ['surface.schema.json#/$defs/timeline_workflow_default/properties/text', 'authored_detail_bo_w']
+];
+/** Every property of the real schema with this name that is an Authored: where it is, and what it holds. */
+const positionsOf = (name: string): { file: string; path: string[]; holder: string; ref: string }[] => {
+  const out: { file: string; path: string[]; holder: string; ref: string }[] = [];
+  const walk = (node: Json, file: string, path: string[]): void => {
+    if (node === null || typeof node !== 'object') return;
+    for (const [k, v] of Object.entries((node.properties ?? {}) as Record<string, Json>)) {
+      const ref: string = v.$ref ?? v.items?.$ref ?? '';
+      if (k === name && /authored_|Authored/.test(ref)) out.push({ file, path: [...path, 'properties', k], holder: path.join('/'), ref });
+      walk(v, file, [...path, 'properties', k]);
+    }
+    if (node.items) walk(node.items, file, [...path, 'items']);
+    (node.oneOf ?? []).forEach((b: Json, i: number) => walk(b, file, [...path, 'oneOf', String(i)]));
+  };
+  for (const [file, doc] of Object.entries(REAL.files) as [string, Json][]) for (const [d, v] of Object.entries(doc.$defs as Record<string, Json>)) walk(v, file, ['$defs', d]);
+  return out;
+};
+const retarget = (pos: { file: string; path: string[] }, ref: string) => (s: Mut): void => {
+  let node: Json = s.files[pos.file];
+  for (const seg of pos.path.slice(0, -1)) node = node[seg];
+  const slot = node[pos.path.at(-1)!];
+  if (slot.$ref !== undefined) slot.$ref = ref;
+  else slot.items.$ref = ref;
+};
+const whereOf = (pos: { file: string; path: string[] }): string => `${pos.file}#/${pos.path.join('/')}`;
+
+
 const MARKER = ['OC-FIXTURE', 'DO-NOT-SHIP', '6c1d'].join('-');
 const MARKER_KEY = ['_fixture', 'marker'].join('_');
 const CANARY = 'fx' + '6c1d' + 'abcdefghijklmnopqrstuvwxyz'.slice(0, 26);
@@ -102,7 +140,7 @@ const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 function fails(mutate: (s: Mut) => void, rule: RuleId, check: string, where = '', options = {}): Finding[] {
   expect(hits(BASELINE, rule), `the committed schema has a ${rule} finding`).toEqual([]);
   const found = hits(lintWith(mutate, options), rule, check).filter((f) => f.where.includes(where));
-  expect(found.length, `${rule}.${check} at ${where || 'anywhere'}`).toBeGreaterThan(0);
+  expect(found, `${rule}.${check} at ${where || 'anywhere'}`).not.toHaveLength(0);
   return found;
 }
 
@@ -132,6 +170,7 @@ describe('the committed schema', () => {
       `L3.token ${QUERIES}#/$defs/enabled_op`,
       `L4.free-text ${COMMANDS}#/$defs/inbox_resolve_params/properties/note`,
       `L4.free-text ${QUERIES}#/$defs/grant/properties/name`,
+      ...POSITION_EXCEPTIONS.map(([where]) => `L2.position-kind ${where}`),
       `L12.authored-withheld ${ANY}`
     ]);
     for (const e of EXCEPTIONS) expect(e.reason.length, `${e.rule} ${e.where}`).toBeGreaterThan(60);
@@ -142,14 +181,15 @@ describe('the committed schema', () => {
     const where = (rule: RuleId, check: string): string[] => hits(bare, rule, check).map((f) => f.where);
     expect(where('L1', 'common-bare')).toEqual([`${COMMON}#/$defs/inbox_resolve_note`]);
     expect(where('L3', 'token')).toEqual([`${ENVELOPE}#/$defs/error_code`, `${QUERIES}#/$defs/enabled_op`]);
-    expect(where('L4', 'free-text').sort()).toEqual([
+    expect(where('L4', 'free-text').sort(byCodeUnit)).toEqual([
       `${COMMANDS}#/$defs/inbox_resolve_params/properties/note`, `${QUERIES}#/$defs/grant/properties/name`
     ]);
     // every wrapper of common is exempt through the one structural exception, whatever their number
     const exempt = hits(bare, 'L12', 'authored-withheld').map((f) => f.where);
-    expect(WRAPPER_WHERE.length).toBeGreaterThan(0);
+    expect(WRAPPER_WHERE).not.toHaveLength(0);
     for (const w of WRAPPER_WHERE) expect(exempt, w).toContain(w);
-    expect(bare.length).toBe(1 + 2 + 2 + exempt.length);
+    expect(where('L2', 'position-kind').sort(byCodeUnit)).toEqual(POSITION_EXCEPTIONS.map(([w]) => w).sort(byCodeUnit));
+    expect(bare).toHaveLength(1 + 2 + 2 + POSITION_EXCEPTIONS.length + exempt.length);
   });
 
   it('fails on an exception that no longer matches anything (a violation was fixed, a def was renamed)', () => {
@@ -204,7 +244,7 @@ describe('loading and the portable-subset allowlist (S1)', () => {
     // the rules that read common or the registry go on without it: they report, they do not crash
     fails((s) => { s.files[COMMON]!.$defs = []; }, 'S1', 'schema', `${COMMON}#`);
     fails((s) => { s.files[COMMANDS]!.$defs = []; }, 'S1', 'schema', `${COMMANDS}#`);
-    expect(lintWith((s) => { delete s.index.annotations; }).length).toBeGreaterThan(0);
+    expect(lintWith((s) => { delete s.index.annotations; })).not.toHaveLength(0);
   });
 });
 
@@ -549,7 +589,6 @@ describe('L7: the fixture marker anywhere under contract/', () => {
 // ---- L9 -----------------------------------------------------------------------------------------------------------
 
 describe('L9: size budget', () => {
-  const START = 'command.workflow.start';
   it('prices the largest request at exactly the 17,655 bytes of 1.1, with 2,825 spare (6 bytes per code point, 3 for U+FFFD, in the other positions)', () => {
     // the live schema may only be at or under the design's figure (a schema-only tightening needs no change to the lint, DP-48) ...
     expect(priceDef(REAL, COMMANDS, 'command_workflow_start_request')).toBeLessThanOrEqual(17655);
@@ -734,12 +773,12 @@ describe('L10: bound views show every projected field or omit it with a closed r
     const found = lintWith((s) => {
       for (const k of ['x-oc-must-display', 'x-oc-covered-not-shown', 'x-oc-digest-covers']) delete def(s, QUERIES, 'inbox_get_advisory')[k];
     });
-    expect(hits(found, 'L10', 'must-display').length).toBe(1);
-    expect(hits(found, 'L10', 'covered-not-shown').length).toBe(1);
-    expect(hits(found, 'L10', 'digest-covers').length).toBe(1);
+    expect(hits(found, 'L10', 'must-display')).toHaveLength(1);
+    expect(hits(found, 'L10', 'covered-not-shown')).toHaveLength(1);
+    expect(hits(found, 'L10', 'digest-covers')).toHaveLength(1);
     expect(hits(found, 'L10', 'not-displayed').some((f) => f.message.startsWith('/title'))).toBe(true);
     const advisory = views().find((v) => v.name === 'inbox_get_advisory')!;
-    expect(hits(found, 'L10', 'not-displayed').length).toBe(projectedPaths(REAL, advisory.file, advisory.node).size);
+    expect(hits(found, 'L10', 'not-displayed')).toHaveLength(projectedPaths(REAL, advisory.file, advisory.node).size);
   });
 
   it('fails an omitted field of each class (an OperatorIdent field included), naming the field', () => {
@@ -846,7 +885,7 @@ describe('L10: bound views show every projected field or omit it with a closed r
     const s = copy();
     def(s, QUERIES, 'inbox_view_host').oneOf.push({ type: 'object', properties: { gate_kind: { type: 'string', const: 'extra' } }, required: ['gate_kind'], additionalProperties: false });
     const inline = boundViews(s as unknown as SchemaSet);
-    expect(inline.length).toBe(boundViews(REAL).length + 1);
+    expect(inline).toHaveLength(boundViews(REAL).length + 1);
     expect(inline.find((v) => v.path.endsWith('/oneOf/2'))?.path).toBe(`${QUERIES}#/$defs/inbox_view_host/oneOf/2`);
     expect(hits(lintSet(s as unknown as SchemaSet).findings, 'L10', 'must-display').map((f) => f.where)).toContain(`${QUERIES}#/$defs/inbox_view_host/oneOf/2`);
   });
@@ -1062,7 +1101,7 @@ describe('review P2-1: a field cannot escape L10 by being named a digest', () =>
     fails((s) => { def(s, QUERIES, 'approval_workflow_run_lease').properties.digest = { $ref: `${COMMON}#/$defs/HostId` }; }, 'L10', 'digest-field', 'approval_workflow_run_lease');
     // the three digest fields of the real views are accepted
     expect(hits(BASELINE, 'L10')).toEqual([]);
-    expect(boundViews(REAL).flatMap((v) => Object.keys(v.node['x-oc-digest-covers'] as object)).sort()).toContain('/review_pin_v2_sha256');
+    expect(boundViews(REAL).flatMap((v) => Object.keys(v.node['x-oc-digest-covers'] as object)).sort(byCodeUnit)).toContain('/review_pin_v2_sha256');
   });
 });
 
@@ -1103,7 +1142,7 @@ describe('review P2-2: an Authored is a def of common that passes L2, a wrapper 
       fails(mutate, 'L2', 'withheld', `${COMMON}#/$defs/Withheld`);
       expect(hits(lintWith(mutate), 'L12', 'discriminator').map((f) => f.where)).toEqual(expect.arrayContaining(WRAPPER_WHERE));
       // and a property that names a wrapper is no longer Authored | Withheld either
-      expect(hits(lintWith(mutate), 'L4', 'free-text').length).toBeGreaterThan(0);
+      expect(hits(lintWith(mutate), 'L4', 'free-text')).not.toHaveLength(0);
     }
   });
 
@@ -1163,7 +1202,7 @@ describe('review P2-5: the pattern grammar of 2.2 is a lint check', () => {
   const probe = (pattern: unknown, extra: Json = {}) => (s: Mut): void => {
     const m = typeof pattern === 'string' ? /\{(\d+)(?:,(\d+))?\}\$/.exec(pattern) : null;
     const hi = m === null ? 4 : Number(m[2] ?? m[1]);
-    const lo = m === null ? 1 : Number(m[2] === undefined ? m[1] : m[1]);
+    const lo = m === null ? 1 : Number(m[1]);
     s.files[QUERIES]!.$defs.pat = { type: 'string', pattern, maxLength: hi, minLength: lo, ...extra };
   };
 
@@ -1406,6 +1445,641 @@ describe('review round 3: a nullable Authored only as an action label, and an ex
   });
 });
 
+describe('review: size caps, Authored ceilings, classes, formats, the error frame, every def and the file list', () => {
+  const PINS: [string, number][] = [
+    ['request_bytes', 20480], ['response_bytes', 262144], ['event_bytes', 65536], ['cursor_bytes', 512], ['bound_view_bytes', 131072], ['max_depth', 16], ['safe_integer_max', 9007199254740991]
+  ];
+  /** One real class of each kind, for the ceilings of 1.1. */
+  const KIND_CLASS: [string, string][] = [
+    ['authored', 'Authored'], ['desc', 'authored_desc_bor'], ['detail', 'authored_detail_bo'], ['entry', 'authored_entry_o'], ['evidence', 'authored_evidence_r'],
+    ['label', 'authored_label_r_n'], ['name', 'authored_name_o'], ['page', 'authored_page_s'], ['summary', 'authored_summary_r_md'], ['task_brief', 'authored_task_brief_or_md'],
+    ['task_title', 'authored_task_title_or'], ['title', 'authored_title_r']
+  ];
+  const text = (s: Mut, name: string): Json => def(s, COMMON, name).properties.text;
+
+  it('S-P2-1: each of the seven limits is pinned at the design figure: raising one is a finding, lowering one is a tightening', () => {
+    expect([...LIMIT_PINS]).toEqual(PINS);
+    for (const [key, pin] of PINS) {
+      // the largest safe integer cannot be raised and stay a safe integer: raising it is no integer at all
+      if (key === 'safe_integer_max') for (const raised of [pin * 2, pin + 1]) fails((s) => { s.index.limits[key] = raised; }, 'L9', 'limits', 'index.json#/limits');
+      else for (const raised of [pin * 2, pin + 1]) fails((s) => { s.index.limits[key] = raised; }, 'L9', 'cap-raised', `index.json#/limits/${key}`);
+      for (const kept of [pin, pin - 1, 1]) expect(hits(lintWith((s) => { s.index.limits[key] = kept; }), 'L9', 'cap-raised'), `${key} ${kept}`).toEqual([]);
+    }
+    // the review's scenario: three caps doubled and the text bounds of every Authored class doubled with them
+    const loosened = lintWith((s) => {
+      for (const key of ['response_bytes', 'event_bytes', 'bound_view_bytes']) s.index.limits[key] *= 2;
+      for (const [name, d] of Object.entries(s.files[COMMON]!.$defs) as [string, Json][])
+        if ((name === 'Authored' || name.startsWith('authored_')) && d.properties) { d.properties.text.maxLength *= 2; d.properties.text['x-oc-max-bytes'] *= 2; }
+    });
+    expect(hits(loosened, 'L9', 'cap-raised')).toHaveLength(3);
+    expect(hits(loosened, 'L2', 'ceiling')).not.toHaveLength(0);
+    expect(hits(BASELINE, 'L9', 'cap-raised')).toEqual([]);
+  });
+
+  it('round 5: the limits are a closed set of seven: an extra key and a missing key are findings, and so is one that is not an integer', () => {
+    for (const key of ['cursor_bytes', 'max_depth', 'safe_integer_max']) {
+      fails((s) => { delete s.index.limits[key]; }, 'L9', 'limits', 'index.json#/limits');
+      fails((s) => { s.index.limits[key] = '512'; }, 'L9', 'limits', 'index.json#/limits');
+      fails((s) => { s.index.limits[key] = 1.5; }, 'L9', 'limits', 'index.json#/limits');
+    }
+    for (const extra of ['page_bytes', 'max_items', 'REQUEST_BYTES', 'request_bytes ']) fails((s) => { s.index.limits[extra] = 1; }, 'L9', 'limits-key', `index.json#/limits/${extra}`);
+    expect(hits(BASELINE, 'L9', 'limits-key')).toEqual([]);
+    expect(hits(lintWith((s) => { delete s.index.limits; }), 'L9', 'limits')).not.toHaveLength(0);
+  });
+
+  it('S-P2-1: an Authored text above the design ceiling of its kind (1.1) is a finding, below it is a tightening', () => {
+    expect(new Set(KIND_CLASS.map(([k]) => k))).toEqual(new Set(AUTHORED_CEILINGS.keys()));
+    for (const [kind, name] of KIND_CLASS) {
+      const [length, bytes] = AUTHORED_CEILINGS.get(kind)!;
+      fails((s) => { text(s, name).maxLength = length + 1; text(s, name)['x-oc-max-bytes'] = bytes + 1; }, 'L2', 'ceiling', `#/$defs/${name}`);
+      fails((s) => { text(s, name)['x-oc-max-bytes'] = bytes + 1; }, 'L2', 'ceiling', `#/$defs/${name}`);
+      fails((s) => { text(s, name).maxLength = length + 1; text(s, name)['x-oc-max-bytes'] = Math.max(bytes, length + 1); }, 'L2', 'ceiling', `#/$defs/${name}`);
+      expect(hits(lintWith((s) => { text(s, name).maxLength = 10; text(s, name)['x-oc-max-bytes'] = 40; }), 'L2', 'ceiling'), name).toEqual([]);
+    }
+    // a kind the design has no row for
+    fails((s) => { s.files[COMMON]!.$defs.authored_zz_o = structuredClone(def(s, COMMON, 'authored_name_o')); }, 'L2', 'kind', 'authored_zz_o');
+  });
+
+  it('S-P3-1: an L4 exception names the def it expects, so a retyped position is a finding of its own', () => {
+    const name = (ref: Json) => (s: Mut): void => { def(s, QUERIES, 'grant').properties.name = ref; };
+    for (const ref of [`${COMMON}#/$defs/start_task_title`, `${COMMON}#/$defs/Addr`, `${COMMON}#/$defs/HostUrl`, `${COMMON}#/$defs/HostNum`, `${COMMON}#/$defs/inbox_resolve_note`])
+      fails(name({ $ref: ref }), 'L4', 'free-text', 'grant/properties/name');
+    fails(name({ type: 'string', maxLength: 5 }), 'L4', 'free-text', 'grant/properties/name');
+    fails(name({ $ref: '#/$defs/nope' }), 'L4', 'free-text', 'grant/properties/name');
+    fails((s) => { def(s, COMMANDS, 'inbox_resolve_params').properties.note = { $ref: `${COMMON}#/$defs/Addr` }; }, 'L4', 'free-text', 'inbox_resolve_params/properties/note');
+    fails((s) => { def(s, COMMANDS, 'inbox_resolve_params').properties.note = { $ref: `${COMMON}#/$defs/start_task_brief` }; }, 'L4', 'free-text', 'inbox_resolve_params/properties/note');
+    // the def the exception expects, however many aliases lead to it, is still excepted
+    expect(hits(lintWith((s) => { s.files[QUERIES]!.$defs.alias_id = { $ref: `${COMMON}#/$defs/HostId` }; name({ $ref: '#/$defs/alias_id' })(s); }), 'L4', 'free-text')).toEqual([]);
+    expect(hits(lintWith(name({ $ref: `${COMMON}#/$defs/HostId` })), 'L4', 'free-text')).toEqual([]);
+    // the exception that expected another def no longer matches
+    const stale = hits(lintWith(name({ $ref: `${COMMON}#/$defs/Addr` })), 'exception');
+    expect(stale.map((f) => f.where)).toEqual([`${QUERIES}#/$defs/grant/properties/name`]);
+  });
+
+  it('S-P3-2: an Authored is named for its kind and its sources, with the sources of its name and no others', () => {
+    const letters = (name: string, sources: unknown[]) => (s: Mut): void => { def(s, COMMON, name).properties.source.enum = sources; };
+    // a widening is refused, a narrowing is a subset in the order of the name
+    fails(letters('authored_title_r', ['builtin', 'operator', 'orchestrator', 'sandbox']), 'L2', 'source', 'authored_title_r');
+    fails(letters('authored_title_r', ['orchestrator', 'sandbox']), 'L2', 'source', 'authored_title_r');
+    fails(letters('authored_title_r', ['sandbox']), 'L2', 'source', 'authored_title_r');
+    fails(letters('authored_title_ors', ['operator', 'orchestrator', 'sandbox', 'builtin']), 'L2', 'source', 'authored_title_ors');
+    fails(letters('authored_title_bors', ['sandbox', 'orchestrator', 'operator', 'builtin']), 'L2', 'source', 'authored_title_bors');
+    fails(letters('authored_title_bors', ['operator', 'builtin']), 'L2', 'source', 'authored_title_bors');
+    fails(letters('authored_title_bors', []), 'L2', 'source', 'authored_title_bors');
+    fails(letters('authored_title_bors', ['builtin', 'builtin']), 'L2', 'source', 'authored_title_bors');
+    fails(letters('authored_title_r', ['orchestrator', 'orchestrator']), 'L2', 'source', 'authored_title_r');
+    fails(letters('authored_title_bo', ['builtin', 'orchestrator']), 'L2', 'source', 'authored_title_bo');
+    fails(letters('authored_title_bors', ['builtin', 'peer']), 'L2', 'source', 'authored_title_bors');
+    fails(letters('authored_title_bors', ['builtin', 'operator', 7]), 'L2', 'source', 'authored_title_bors');
+    for (const [name, narrowed] of [
+      ['authored_title_bors', ['builtin', 'operator', 'orchestrator']], ['authored_title_bors', ['operator', 'sandbox']], ['authored_title_bors', ['builtin']],
+      ['authored_title_bors', ['orchestrator']], ['authored_title_ors', ['operator', 'orchestrator']], ['Authored', ['builtin', 'operator', 'orchestrator']]
+    ] as [string, string[]][])
+      expect(hits(lintWith(letters(name, narrowed)), 'L2', 'source'), `${name} ${narrowed.join()}`).toEqual([]);
+    // a widened class loses its wrapper, so the 28 positions that name it are findings too
+    fails(letters('authored_title_r', ['builtin', 'operator', 'orchestrator', 'sandbox']), 'L2', 'wrapper', 'authored_title_r_w');
+    // a narrowed class keeps its wrapper
+    expect(hits(lintWith(letters('authored_title_bors', ['operator', 'orchestrator'])), 'L2', 'wrapper')).toEqual([]);
+    for (const bad of ['authored_zz', 'authored_zz_x', 'authored__o', 'authored_title_', 'authored_', 'authored_n', 'authored_md', 'authored_title_bx', 'authored_title_o_n_md'])
+      fails((s) => { s.files[COMMON]!.$defs[bad] = structuredClone(def(s, COMMON, 'authored_name_o')); }, 'L2', 'name', `#/$defs/${bad}`);
+    // a nullable class and an _md class keep their sources by letter
+    expect(hits(lintWith((s) => { s.files[COMMON]!.$defs.authored_label_o_n = { ...structuredClone(def(s, COMMON, 'authored_label_r_n')), }; def(s, COMMON, 'authored_label_o_n').properties.source.enum = ['operator']; }), 'L2', 'source')).toEqual([]);
+  });
+
+  it('S-P3-2: an Authored text is never nullable, the class is closed to text, source and truncated, and truncated is exactly a boolean', () => {
+    fails((s) => { text(s, 'authored_desc_bor').type = ['string', 'null']; }, 'L2', 'text-type', 'authored_desc_bor');
+    fails((s) => { text(s, 'authored_desc_bor').type = ['string']; }, 'L2', 'text-type', 'authored_desc_bor');
+    fails((s) => { delete text(s, 'authored_desc_bor').type; }, 'L2', 'text-type', 'authored_desc_bor');
+    fails((s) => { def(s, COMMON, 'authored_desc_bor').properties.extra = { type: 'boolean' }; }, 'L2', 'properties', 'authored_desc_bor');
+    fails((s) => { def(s, COMMON, 'authored_desc_bor').properties.extra = { type: 'boolean' }; }, 'L2', 'wrapper', 'authored_desc_bor_w');
+    fails((s) => { delete def(s, COMMON, 'authored_desc_bor').properties.truncated; }, 'L2', 'properties', 'authored_desc_bor');
+    for (const truncated of [{ type: 'string' }, { type: ['boolean', 'null'] }, { type: 'boolean', const: true }, { type: 'boolean', default: false }, { type: 'integer', minimum: 0, maximum: 1 }, { $ref: '#/$defs/HostNum' }, true])
+      fails((s) => { def(s, COMMON, 'authored_desc_bor').properties.truncated = truncated; }, 'L2', 'truncated', 'authored_desc_bor');
+    expect(hits(BASELINE, 'L2')).toEqual([]);
+  });
+
+  it('S-P3-3: x-oc-format takes only md_inert, and only on the text of an _md Authored class', () => {
+    const where = (name: string): string => `${COMMON}#/$defs/${name}/properties/text`;
+    fails((s) => { text(s, 'authored_summary_r_md')['x-oc-format'] = 'html'; }, 'L2', 'format', where('authored_summary_r_md'));
+    fails((s) => { text(s, 'authored_desc_bor')['x-oc-format'] = 'html'; }, 'L2', 'format', where('authored_desc_bor'));
+    fails((s) => { text(s, 'authored_desc_bor')['x-oc-format'] = 'md_inert'; }, 'L2', 'format', where('authored_desc_bor'));
+    fails((s) => { def(s, COMMON, 'HostId')['x-oc-format'] = 'md_inert'; }, 'L2', 'format', `${COMMON}#/$defs/HostId`);
+    fails((s) => { def(s, COMMON, 'HostId')['x-oc-format'] = 'html'; }, 'L2', 'format', `${COMMON}#/$defs/HostId`);
+    fails((s) => { def(s, QUERIES, 'lane').properties.lane_key['x-oc-format'] = 'md_inert'; }, 'L2', 'format', 'lane/properties/lane_key');
+    for (const value of [['md_inert'], 1, null, true, {}, 'MD_INERT', ''])
+      fails((s) => { text(s, 'authored_summary_r_md')['x-oc-format'] = value; }, 'L2', 'format', where('authored_summary_r_md'));
+    // an _md-named def of another file is no Authored class of common
+    fails((s) => { s.files[QUERIES]!.$defs.authored_zz_r_md = { type: 'object', properties: { text: { type: 'string', const: 'x', 'x-oc-format': 'md_inert' } }, required: ['text'], additionalProperties: false }; }, 'L2', 'format', `${QUERIES}#/$defs/authored_zz_r_md/properties/text`);
+    // the _md class that follows the rule, and a nested object that is not the text, are what they are
+    fails((s) => { def(s, COMMON, 'authored_summary_r_md').properties.truncated['x-oc-format'] = 'md_inert'; }, 'L2', 'format', 'authored_summary_r_md/properties/truncated');
+    expect(hits(BASELINE, 'L2', 'format')).toEqual([]);
+  });
+
+  it('S-P3-4: dispatch.errors names the envelope error frame and nothing else', () => {
+    for (const ref of [`${COMMON}#/$defs/HostId`, `${ENVELOPE}#/$defs/error`, `${ENVELOPE}#/$defs/minor`, `${QUERIES}#/$defs/lane`, '', 7, null, `${ENVELOPE}#/$defs/error_response `])
+      fails((s) => { s.index.dispatch.errors = ref; }, 'L9', 'errors-frame', 'index.json#/dispatch/errors');
+    fails((s) => { delete s.index.dispatch.errors; }, 'L9', 'errors-frame', 'index.json#/dispatch/errors');
+    expect(hits(BASELINE, 'L9', 'errors-frame')).toEqual([]);
+  });
+
+  it('S-P3-5: a def no frame reaches has a worst case too: no type outside the six, no missing bound', () => {
+    const unreached = (def_: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_unreached = def_; };
+    for (const bad of [
+      { type: 'number' }, { type: 'foo' }, { type: ['integer', 'number'], minimum: 0, maximum: 1 }, {}, { type: 'string' },
+      { type: 'integer', minimum: 0 }, { type: 'integer', maximum: 5 }, { type: 'array', items: { type: 'boolean' } }, { type: 'array', maxItems: 3 },
+      { type: 'object', properties: { x: { type: 'string' } }, required: [], additionalProperties: false },
+      { type: 'object', properties: { x: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 2 } }, required: [], additionalProperties: false },
+      { oneOf: [{ type: 'boolean' }, { type: 'number' }] }, { $ref: '#/$defs/zz_missing' }
+    ])
+      fails(unreached(bad), 'L9', 'unbounded', `${QUERIES}#/$defs/zz_unreached`);
+    // bounded defs are not findings, reached or not
+    for (const ok of [{ type: 'boolean' }, { type: 'null' }, { type: 'string', maxLength: 5 }, { type: 'integer', minimum: 0, maximum: 9 }, { type: 'array', items: { type: 'boolean' }, maxItems: 2 }, { type: 'string', enum: ['a'], 'x-oc-authority': false }])
+      expect(hits(lintWith(unreached(ok)), 'L9', 'unbounded'), JSON.stringify(ok)).toEqual([]);
+    expect(hits(BASELINE, 'L9', 'unbounded')).toEqual([]);
+  });
+
+  it('notes: a def named like an Object.prototype member is no def, so the ref dangles', () => {
+    for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'])
+      fails((s) => { def(s, QUERIES, 'lane').properties.x = { $ref: `#/$defs/${name}` }; }, 'L8', 'dangling', 'lane/properties/x');
+    fails((s) => { def(s, QUERIES, 'lane').properties.x = { $ref: `${COMMON}#/$defs/__proto__` }; }, 'L8', 'dangling', 'lane/properties/x');
+  });
+
+  it('notes: the schema files are a closed list, so a new clean file or a missing one is a finding', () => {
+    expect(new Set(SCHEMA_FILES)).toEqual(new Set(Object.keys(REAL.files)));
+    const clean = (name: string): Json => ({ $schema: 'https://json-schema.org/draft/2020-12/schema', $id: `${SCHEMA_BASE}${name}`, $defs: { a: { type: 'boolean' } } });
+    fails((s) => { s.files['extra.schema.json'] = clean('extra.schema.json'); }, 'S1', 'file', 'extra.schema.json');
+    fails((s) => { s.files['queries2.schema.json'] = clean('queries2.schema.json'); }, 'S1', 'file', 'queries2.schema.json');
+    for (const name of SCHEMA_FILES) fails((s) => { delete s.files[name]; }, 'S1', 'missing-file', name);
+    expect(hits(BASELINE, 'S1', 'file')).toEqual([]);
+    expect(hits(BASELINE, 'S1', 'missing-file')).toEqual([]);
+  });
+
+  it('S1940: a request that has no number leaves no room, and neither does one with no cap', () => {
+    const start = (s: Mut): Json => def(s, COMMANDS, 'command_workflow_start_request').properties;
+    // no cap and no bound is Infinity minus Infinity, which is not a number and is no margin
+    fails((s) => { delete s.index.limits.request_bytes; start(s).minor = { type: 'integer', minimum: 0 }; }, 'L9', 'start-margin', 'request command.workflow.start');
+    // a missing cap alone leaves room (it is its own finding), an unbounded request under a cap does not
+    expect(hits(lintWith((s) => { delete s.index.limits.request_bytes; }), 'L9', 'start-margin')).toEqual([]);
+    fails((s) => { start(s).minor = { type: 'integer', minimum: 0 }; }, 'L9', 'start-margin', 'request command.workflow.start');
+  });
+
+  it('notes: keys and pointers are ordered by UTF-16 code unit, never by the locale', () => {
+    expect(['b', 'a', 'b', 'B', 'é', 'e', 'Z'].sort(byCodeUnit)).toEqual(['B', 'Z', 'a', 'b', 'b', 'e', 'é']);
+    expect([byCodeUnit('a', 'b'), byCodeUnit('b', 'a'), byCodeUnit('a', 'a'), byCodeUnit('Z', 'a'), byCodeUnit('a', 'ab')]).toEqual([-1, 1, 0, -1, -1]);
+    expect(byCodeUnit('a', 'B')).toBe(1); // a code unit order puts B (66) before a (97); a locale order would not
+  });
+
+  it('notes: a scheme counts when its run of scheme characters holds a letter, wherever the :// is', () => {
+    const url = (text: string): Finding[] => hits(lintWith((s) => { def(s, QUERIES, 'grant').$comment = text; }), 'S1', 'url');
+    for (const bad of ['x://y', '1a://y', 'see s3://bucket', '+a://y', '.x://y', 'a.b+c-d://y', '1.2://a ftp://b', ':// :// ab://', 'HTTP://x'])
+      expect(url(bad), bad).not.toHaveLength(0);
+    for (const ok of ['1://y', '1.2://y', '+.-://y', '://y', ' :// ', 'a:/b', 'a:', 'plain text', '/ // :/']) expect(url(ok), ok).toEqual([]);
+  });
+});
+
+describe('review: exact types, the portable subset, the digest and the display rule', () => {
+  const lane = (s: Mut): Json => def(s, QUERIES, 'lane').properties;
+  const authoredItems = { $ref: `${COMMON}#/$defs/Authored` };
+  const SURFACE = 'surface.schema.json';
+
+  it('P2-1: a union type does not stand for the single type a position means: a free-text list is exactly an array', () => {
+    for (const type of [['array', 'string'], ['array', 'null'], ['array', 'boolean'], ['array', 'object'], ['array', 'integer'], ['null', 'array']])
+      for (const prop of ['title', 'label', 'body', 'summary'])
+        fails((s) => { lane(s)[prop] = { type, items: authoredItems, maxItems: 2 }; }, 'L4', 'free-text', `lane/properties/${prop}`);
+    expect(hits(lintWith((s) => { lane(s).title = { type: 'array', items: authoredItems, maxItems: 2 }; }), 'L4')).toEqual([]);
+  });
+
+  it('P2-1: the Authored text is exactly a string, the class exactly text, source and truncated, and truncated exactly a boolean', () => {
+    for (const type of [['string', 'null'], ['string', 'boolean'], ['string', 'object'], ['string', 'array'], ['null', 'string']])
+      fails((s) => { def(s, COMMON, 'Authored').properties.text.type = type; }, 'L2', 'text-type', `${COMMON}#/$defs/Authored`);
+    fails((s) => { def(s, COMMON, 'Authored').properties.truncated = { type: 'integer', minimum: 0, maximum: 1 }; }, 'L2', 'truncated', `${COMMON}#/$defs/Authored`);
+    fails((s) => { def(s, COMMON, 'Authored').properties.extra = { type: 'boolean' }; }, 'L2', 'properties', `${COMMON}#/$defs/Authored`);
+    fails((s) => { def(s, COMMON, 'authored_desc_bor').properties.extra = { type: 'boolean' }; }, 'L2', 'wrapper', 'authored_desc_bor_w');
+  });
+
+  it('P2-1: the Withheld is exactly placeholder and reason_code, and reason_code is a HostCode string enum', () => {
+    const withheld = (s: Mut): Json => def(s, COMMON, 'Withheld');
+    const broken: [string, (s: Mut) => void][] = [
+      ['an integer', (s) => { withheld(s).properties.reason_code = { type: 'integer', minimum: 0, maximum: 9 }; }],
+      ['a bare string', (s) => { withheld(s).properties.reason_code = { type: 'string', maxLength: 5 }; }],
+      ['an empty enum', (s) => { withheld(s).properties.reason_code = { type: 'string', enum: [], 'x-oc-authority': true }; }],
+      ['a nullable enum', (s) => { def(s, COMMON, 'withheld_reason').type = ['string', 'null']; }],
+      ['an enum of integers', (s) => { def(s, COMMON, 'withheld_reason').type = 'integer'; }],
+      ['a dangling ref', (s) => { withheld(s).properties.reason_code = { $ref: '#/$defs/nope' }; }],
+      ['an extra property', (s) => { withheld(s).properties.extra = { type: 'boolean' }; }],
+      ['no reason_code', (s) => { delete withheld(s).properties.reason_code; }],
+      ['no properties', (s) => { delete withheld(s).properties; }]
+    ];
+    for (const [label, mutate] of broken) {
+      fails(mutate, 'L2', 'withheld', `${COMMON}#/$defs/Withheld`);
+      expect(hits(lintWith(mutate), 'L12', 'discriminator').map((f) => f.where), label).toEqual(expect.arrayContaining(WRAPPER_WHERE));
+    }
+  });
+
+  it('P2-1: an object schema is exactly an object, and only a _n class of common is also null', () => {
+    for (const type of [['object', 'string'], ['object', 'null'], ['object', 'array'], ['null', 'object', 'string'], 'array', ['object']])
+      fails((s) => { def(s, QUERIES, 'lane').type = type; }, 'L5', 'type', `${QUERIES}#/$defs/lane`);
+    fails((s) => { def(s, COMMON, 'authored_desc_bor').type = ['object', 'null']; }, 'L5', 'type', 'authored_desc_bor');
+    fails((s) => { def(s, COMMON, 'authored_label_r_n').type = ['object', 'string']; }, 'L5', 'type', 'authored_label_r_n');
+    expect(hits(BASELINE, 'L5', 'type')).toEqual([]);
+  });
+
+  it('P2-1: an action list is exactly an array', () => {
+    for (const type of [['array', 'null'], ['array', 'boolean'], ['array', 'string'], 'object'])
+      fails((s) => { def(s, QUERIES, 'inbox_get_decision').properties.actions.type = type; }, 'L11', 'max-items', 'inbox_get_decision/properties/actions');
+    fails((s) => { def(s, QUERIES, 'inbox_get_decision').properties.actions.maxItems = -1; }, 'L11', 'max-items', 'inbox_get_decision/properties/actions');
+  });
+
+  it('P2-2: every type is a type, or a non-empty list of distinct ones; number stays the float type of L8', () => {
+    const typed = (type: unknown) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_type = { type, maxLength: 4 }; };
+    for (const bad of ['bogus', '', 'String', 'strin', 5, null, true, [], ['string', 'string'], ['string', 7], ['string', 'bogus'], [['string']], {}])
+      fails(typed(bad), 'S1', 'type', `${QUERIES}#/$defs/zz_type`);
+    for (const ok of ['string', ['string'], ['string', 'null'], ['null', 'string']]) expect(hits(lintWith(typed(ok)), 'S1', 'type'), JSON.stringify(ok)).toEqual([]);
+    fails((s) => { s.files[QUERIES]!.$defs.zz_type = { type: 'number' }; }, 'L8', 'float-type', 'zz_type');
+    expect(hits(lintWith((s) => { s.files[QUERIES]!.$defs.zz_type = { type: 'number' }; }), 'S1', 'type')).toEqual([]);
+    fails((s) => { lane(s).x = { type: 'bogus' }; }, 'S1', 'type', 'lane/properties/x');
+  });
+
+  it('P2-2: nothing but a comment, a title, a description or an annotation stands beside oneOf', () => {
+    const union = (extra: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_union = { oneOf: [{ $ref: `${COMMON}#/$defs/Authored` }, { $ref: `${COMMON}#/$defs/Withheld` }], ...extra }; };
+    for (const extra of [
+      { maxLength: 5 }, { type: 'object' }, { type: 'object', properties: { x: { type: 'boolean' } }, required: [], additionalProperties: false }, { required: ['x'] },
+      { enum: ['a'] }, { const: 'a' }, { pattern: '^[a-z]{1,4}$' }, { items: { type: 'boolean' } }, { additionalProperties: true }, { minimum: 0 }
+    ])
+      fails(union(extra), 'S1', 'oneOf-sibling', `${QUERIES}#/$defs/zz_union`);
+    for (const extra of [{ $comment: 'c' }, { title: 't' }, { description: 'd' }, { 'x-oc-deprecated': { since_minor: 1, removal: 2 } }])
+      expect(hits(lintWith(union(extra)), 'S1', 'oneOf-sibling'), JSON.stringify(extra)).toEqual([]);
+    // an inline Authored | Withheld union with a bound beside it is no longer the exempt shape's neighbour
+    fails((s) => { def(s, COMMON, 'authored_desc_bor_w').maxLength = 5; }, 'S1', 'oneOf-sibling', 'authored_desc_bor_w');
+  });
+
+  it('P2-2: pattern, minLength and maxLength need type "string" exactly', () => {
+    const node = (extra: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_str = extra; };
+    for (const bad of [
+      { pattern: '^[a-z]{1,4}$', maxLength: 4, minLength: 1 }, { type: ['object', 'string'], pattern: '^[a-z]{1,4}$', maxLength: 4, minLength: 1 },
+      { type: ['string', 'null'], maxLength: 4 }, { type: 'integer', maxLength: 3, minimum: 0, maximum: 1 }, { type: ['string'], minLength: 1, maxLength: 4 },
+      { type: 'array', items: { type: 'boolean' }, maxItems: 1, maxLength: 3 }, { $ref: '#/$defs/lane_state', maxLength: 3 },
+      { type: 'integer', minimum: 0, maximum: 1, maxLength: 3 }, { type: 'integer', minimum: 0, maximum: 1, minLength: 1 }, { type: 'integer', minimum: 0, maximum: 1, pattern: '^[a-z]{1,4}$' }
+    ])
+      fails(node(bad), 'S1', 'string-type', `${QUERIES}#/$defs/zz_str`);
+    expect(hits(lintWith(node({ type: 'string', pattern: '^[a-z]{1,4}$', minLength: 1, maxLength: 4 })), 'S1', 'string-type')).toEqual([]);
+    expect(hits(lintWith(node({ type: 'string', minLength: 1, maxLength: 4 })), 'S1', 'string-type')).toEqual([]);
+  });
+
+  it('P2-2: the scheme scan is linear: 100,000 characters take well under 50 ms, whatever they are', () => {
+    const adversarial = [
+      'a'.repeat(100000), `${'a'.repeat(99990)}:/`, `${'1'.repeat(99990)}://`, '1://'.repeat(25000), 'a:/'.repeat(33333), `${'a1.+-'.repeat(20000)}`,
+      ':// '.repeat(25000), `${'a'.repeat(50000)}:${'b'.repeat(50000)}`, `${'+.-'.repeat(33333)}://`
+    ];
+    for (const text of adversarial) {
+      const start = performance.now();
+      hasUrlScheme(text);
+      expect(performance.now() - start, text.slice(0, 12)).toBeLessThan(50);
+    }
+    expect(hasUrlScheme(`${'1'.repeat(99990)}a://`)).toBe(true);
+    expect(hasUrlScheme(`${'1'.repeat(99990)}://`)).toBe(false);
+  });
+
+  it('P2-3: a composite def of another file is expanded into its fields, so it cannot hide them behind one path', () => {
+    const chip = (s: Mut): void => {
+      def(s, QUERIES, 'inbox_get_advisory').properties.chip = { $ref: `${SURFACE}#/$defs/chip_workflow_default` };
+      def(s, QUERIES, 'inbox_get_advisory').required.push('chip');
+    };
+    const shown = (paths: string[]) => (s: Mut): void => { chip(s); def(s, QUERIES, 'inbox_get_advisory')['x-oc-must-display'].push(...paths); };
+    // the whole composite named as one displayed path: that path is no field of the view, and its own fields are not shown
+    const found = hits(lintWith(shown(['/chip'])), 'L10');
+    expect(found.map((f) => f.check).sort(byCodeUnit)).toEqual(['not-displayed', 'not-displayed', 'unknown-path']);
+    expect(found.map((f) => f.message).join(' ')).toContain('/chip/chip_kind');
+    expect(found.map((f) => f.message).join(' ')).toContain('/chip/target_id');
+    fails(chip, 'L10', 'not-displayed', 'inbox_get_advisory');
+    // a list of composites is expanded per element: the list as one displayed path is no field, and each element field is to be shown
+    const chips = (s: Mut): void => {
+      def(s, QUERIES, 'inbox_get_advisory').properties.chips = { type: 'array', items: { $ref: `${SURFACE}#/$defs/chip_workflow_default` }, maxItems: 2 };
+      def(s, QUERIES, 'inbox_get_advisory').required.push('chips');
+    };
+    const listed = hits(lintWith((s) => { chips(s); def(s, QUERIES, 'inbox_get_advisory')['x-oc-must-display'].push('/chips'); }), 'L10');
+    expect(listed.map((f) => f.check).sort(byCodeUnit)).toEqual(['not-displayed', 'not-displayed', 'unknown-path']);
+    expect(listed.map((f) => f.message).join(' ')).toContain('/chips/*/chip_kind');
+    expect(listed.map((f) => f.message).join(' ')).toContain('/chips/*/target_id');
+    expect(hits(lintWith((s) => { chips(s); def(s, QUERIES, 'inbox_get_advisory')['x-oc-must-display'].push('/chips/*/chip_kind', '/chips/*/target_id'); }), 'L10')).toEqual([]);
+    // and listing the fields themselves is what passes
+    expect(hits(lintWith(shown(['/chip/chip_kind', '/chip/target_id'])), 'L10')).toEqual([]);
+    // a class of common is still shown whole
+    expect(hits(lintWith((s) => { def(s, QUERIES, 'inbox_get_advisory').properties.who = { $ref: `${COMMON}#/$defs/Authored` }; def(s, QUERIES, 'inbox_get_advisory')['x-oc-must-display'].push('/who'); }), 'L10')).toEqual([]);
+  });
+
+  it('P2-3: a digest does not cover itself, alone or with others', () => {
+    const covers = (view: string, key: string, list: string[]) => (s: Mut): void => { def(s, QUERIES, view)['x-oc-digest-covers'][key] = list; };
+    fails(covers('approval_workflow_run_lease', '/digest', ['/digest']), 'L10', 'digest-covers', 'approval_workflow_run_lease');
+    fails(covers('approval_workflow_run_lease', '/digest', ['/revision', '/digest']), 'L10', 'digest-covers', 'approval_workflow_run_lease');
+    fails(covers('inbox_get_decision', '/content_digest', ['/content_digest']), 'L10', 'digest-covers', 'inbox_get_decision');
+    fails(covers('inbox_get_code_review_normal', '/review_pin_v2_sha256', ['/review_pin_v2_sha256', '/item_id']), 'L10', 'digest-covers', 'inbox_get_code_review_normal');
+    // the digest key is still projected and so is its pointer, so the real lists are untouched
+    expect(hits(BASELINE, 'L10', 'digest-covers')).toEqual([]);
+  });
+
+  it('P3-1: an empty schema is refused anywhere, in a def, a property, an item and a branch', () => {
+    fails((s) => { s.files[QUERIES]!.$defs.zz_empty = {}; }, 'S1', 'untyped', `${QUERIES}#/$defs/zz_empty`);
+    fails((s) => { lane(s).x = {}; }, 'S1', 'untyped', 'lane/properties/x');
+    fails((s) => { lane(s).x = { type: 'array', items: {}, maxItems: 1 }; }, 'S1', 'untyped', 'lane/properties/x/items');
+    fails((s) => { def(s, QUERIES, 'approval_view').oneOf.push({}); }, 'S1', 'untyped', 'approval_view/oneOf/2');
+    fails((s) => { s.files[QUERIES]!.$defs.zz_empty = { description: 'anything goes' }; }, 'S1', 'untyped', 'zz_empty');
+    for (const typed of [{ type: 'boolean' }, { $ref: '#/$defs/lane' }, { oneOf: [{ type: 'boolean' }, { type: 'null' }] }, { enum: ['a'] }, { const: 1 }])
+      expect(hits(lintWith((s) => { s.files[QUERIES]!.$defs.zz_typed = typed; }), 'S1', 'untyped'), JSON.stringify(typed)).toEqual([]);
+    expect(hits(BASELINE, 'S1', 'untyped')).toEqual([]);
+  });
+
+  it('P3-1: an enum with no member is refused, whatever its type', () => {
+    for (const empty of [{ type: 'string', enum: [], 'x-oc-authority': true }, { type: 'integer', enum: [] }, { enum: [] }, { type: ['string', 'null'], enum: [] }])
+      fails((s) => { s.files[QUERIES]!.$defs.zz_enum = empty; }, 'L3', 'empty-enum', `${QUERIES}#/$defs/zz_enum`);
+    expect(hits(lintWith((s) => { s.files[QUERIES]!.$defs.zz_enum = { type: 'integer', enum: [1] }; }), 'L3', 'empty-enum')).toEqual([]);
+  });
+
+  it('P3-1: a negative bound is no bound: maxItems, maxLength and x-oc-max-bytes below zero price as unbounded', () => {
+    const unreached = (node: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_neg = node; };
+    for (const bad of [
+      { type: 'array', items: { type: 'boolean' }, maxItems: -1 }, { type: 'string', maxLength: -5 }, { type: 'string', maxLength: -1, 'x-oc-max-bytes': 5 },
+      { type: 'array', items: { type: 'boolean' }, maxItems: -9007199254740991 }
+    ])
+      fails(unreached(bad), 'L9', 'unbounded', `${QUERIES}#/$defs/zz_neg`);
+    expect(priceDef(copyWith(unreached({ type: 'array', items: { type: 'boolean' }, maxItems: -1 })), QUERIES, 'zz_neg')).toBe(Infinity);
+    // a negative integer limit is still a number: its width is what it is
+    expect(priceDef(copyWith(unreached({ type: 'integer', minimum: -50, maximum: 7 })), QUERIES, 'zz_neg')).toBe(3);
+    // and a frame that holds one is over its cap
+    fails((s) => { def(s, QUERIES, 'data_approvals_list').properties.approvals.maxItems = -1; }, 'L9', 'over-cap', 'response query.approvals.list');
+  });
+});
+
+describe('round 5: positions hold their kind, common composites are expanded, annotations sit where they belong', () => {
+  const lane = (s: Mut): Json => def(s, QUERIES, 'lane').properties;
+  it('1: every position of a name holds that name\'s Authored kind: swapping the class widens its bound and its sources, and is refused', () => {
+    // the property names of the table are the ones the schema uses today, and each is used
+    const used = new Set<string>();
+    for (const name of POSITION_KINDS.keys()) if (positionsOf(name).length > 0) used.add(name);
+    expect(used).toEqual(new Set(POSITION_KINDS.keys()));
+    // every real position of the title name retargeted to a description class (200 to 500 code points), then to a name class: one mutation each
+    const everywhere = (positions: ReturnType<typeof positionsOf>, ref: string, check: string): void => {
+      const found = hits(lintWith((s) => { for (const pos of positions) retarget(pos, ref)(s); }), 'L2', check).map((f) => f.where);
+      for (const pos of positions) expect(found, whereOf(pos)).toContain(whereOf(pos));
+    };
+    const titles = positionsOf('title');
+    expect(titles).not.toHaveLength(0);
+    everywhere(titles, `${COMMON}#/$defs/authored_desc_bor_w`, 'position-kind');
+    everywhere(titles, `${COMMON}#/$defs/authored_name_o_w`, 'position-kind');
+    expect(hits(BASELINE, 'L2', 'position-kind')).toEqual([]);
+    // and each other name, to a class of another kind
+    for (const [name, kind] of POSITION_KINDS) {
+      const other = kind === 'desc' ? 'authored_name_o_w' : 'authored_desc_bor_w';
+      const positions = positionsOf(name).filter((pos) => !POSITION_EXCEPTIONS.some(([w]) => w === whereOf(pos)));
+      if (positions.length > 0) everywhere(positions, `${COMMON}#/$defs/${other}`, 'position-kind');
+    }
+  });
+
+  it('1: a class of the right kind (any of its source sets) is no finding, and a list of Authored is held to its kind too', () => {
+    const pos = positionsOf('title')[0]!;
+    for (const ok of ['authored_title_bors_w', 'authored_title_r_w', 'authored_title_bo_w', 'authored_title_bors', 'authored_title_ors'])
+      expect(hits(lintWith(retarget(pos, `${COMMON}#/$defs/${ok}`)), 'L2', 'position-kind'), ok).toEqual([]);
+    const choices = positionsOf('choices')[0]!;
+    fails(retarget(choices, `${COMMON}#/$defs/authored_desc_bor_w`), 'L2', 'position-kind', whereOf(choices));
+    expect(hits(lintWith(retarget(choices, `${COMMON}#/$defs/authored_title_bors_w`)), 'L2', 'position-kind')).toEqual([]);
+  });
+
+  it('1: a property that is not in the table may not hold an Authored at all, nor may a name the design reserves for codes', () => {
+    for (const prop of ['note', 'reason', 'message', 'comment', 'caption', 'text_md', 'zz'])
+      fails((s) => { lane(s)[prop] = { $ref: `${COMMON}#/$defs/authored_title_bors_w` }; }, 'L2', 'position-unlisted', `lane/properties/${prop}`);
+    fails((s) => { lane(s).zz = { type: 'array', items: { $ref: `${COMMON}#/$defs/authored_title_bors_w` }, maxItems: 2 }; }, 'L2', 'position-unlisted', 'lane/properties/zz');
+    expect(hits(BASELINE, 'L2', 'position-unlisted')).toEqual([]);
+    expect(hits(BASELINE, 'L2', 'position-kind')).toEqual([]);
+  });
+
+  it('1: the recorded positions are the eight, each bound to the class it uses: another class there is a finding again', () => {
+    for (const [where, cls] of POSITION_EXCEPTIONS) {
+      const [file, rest] = where.split('#/') as [string, string];
+      const path = rest.split('/');
+      const pos = { file, path };
+      expect(positionsOf(path.at(-1)!).some((p) => whereOf(p) === where), where).toBe(true);
+      fails(retarget(pos, `${COMMON}#/$defs/authored_desc_bor_w`), 'L2', 'position-kind', where);
+      // the same kind as the exception names, but another class: the exception does not cover it
+      const sibling = cls.startsWith('authored_name') ? 'authored_name_bo_w' : 'authored_detail_r_w';
+      if (sibling !== cls) fails(retarget(pos, `${COMMON}#/$defs/${sibling}`), 'L2', 'position-kind', where);
+    }
+  });
+
+  it('2: a composite of common is expanded into its fields, in a view and in a list, and a class of common is shown whole', () => {
+    const bag = (s: Mut): void => {
+      s.files[COMMON]!.$defs.zz_bag = { type: 'object', properties: { a: { $ref: '#/$defs/HostId' }, b: { $ref: '#/$defs/HostId' } }, required: ['a', 'b'], additionalProperties: false };
+    };
+    const advisory = (s: Mut): Json => def(s, QUERIES, 'inbox_get_advisory');
+    const withBag = (shown: string[]) => (s: Mut): void => {
+      bag(s);
+      advisory(s).properties.bag = { $ref: `${COMMON}#/$defs/zz_bag` };
+      advisory(s).required.push('bag');
+      advisory(s)['x-oc-must-display'].push(...shown);
+    };
+    // the bag as one displayed path: that is no field, and its two fields are not shown
+    const found = hits(lintWith(withBag(['/bag'])), 'L10');
+    expect(found.map((f) => f.check).sort(byCodeUnit)).toEqual(['not-displayed', 'not-displayed', 'unknown-path']);
+    expect(found.map((f) => f.message).join(' ')).toContain('/bag/a');
+    expect(found.map((f) => f.message).join(' ')).toContain('/bag/b');
+    fails(withBag([]), 'L10', 'not-displayed', 'inbox_get_advisory');
+    expect(hits(lintWith(withBag(['/bag/a', '/bag/b'])), 'L10')).toEqual([]);
+    // a list of bags is expanded per element
+    const bags = (shown: string[]) => (s: Mut): void => {
+      bag(s);
+      advisory(s).properties.bags = { type: 'array', items: { $ref: `${COMMON}#/$defs/zz_bag` }, maxItems: 2 };
+      advisory(s).required.push('bags');
+      advisory(s)['x-oc-must-display'].push(...shown);
+    };
+    const listed = hits(lintWith(bags(['/bags'])), 'L10');
+    expect(listed.map((f) => f.message).join(' ')).toContain('/bags/*/a');
+    expect(listed.map((f) => f.check).sort(byCodeUnit)).toEqual(['not-displayed', 'not-displayed', 'unknown-path']);
+    expect(hits(lintWith(bags(['/bags/*/a', '/bags/*/b'])), 'L10')).toEqual([]);
+    // a union of common is expanded too, and the real classes stay whole: Authored, its wrapper, Withheld and a scalar
+    for (const whole of ['Authored', 'authored_desc_bor_w', 'Withheld', 'HostId', 'Addr', 'HostNum', 'authored_label_r_n'])
+      expect(hits(lintWith((s) => { advisory(s).properties.zz = { $ref: `${COMMON}#/$defs/${whole}` }; advisory(s)['x-oc-must-display'].push('/zz'); }), 'L10', 'unknown-path'), whole).toEqual([]);
+    expect(hits(lintWith((s) => { advisory(s).properties.zz = { type: 'array', items: { $ref: `${COMMON}#/$defs/Authored` }, maxItems: 2 }; advisory(s)['x-oc-must-display'].push('/zz'); }), 'L10', 'unknown-path')).toEqual([]);
+  });
+
+  it('7: each of the eight annotations sits only where it belongs', () => {
+    const where = (v: Json): string => JSON.stringify(v).slice(0, 40);
+    // x-oc-authority: on an enum
+    for (const node of [{ type: 'integer', minimum: 0, maximum: 1, 'x-oc-authority': true }, { type: 'string', pattern: '^[a-z]{1,4}$', minLength: 1, maxLength: 4, 'x-oc-authority': true }, { type: 'boolean', 'x-oc-authority': false }])
+      fails((s) => { s.files[QUERIES]!.$defs.zz_a = node; }, 'S1', 'annotation-placement', `${QUERIES}#/$defs/zz_a`);
+    // x-oc-max-bytes: on a string
+    for (const node of [{ type: 'integer', minimum: 0, maximum: 1, 'x-oc-max-bytes': 8 }, { type: 'array', items: { type: 'boolean' }, maxItems: 1, 'x-oc-max-bytes': 8 }, { type: 'object', properties: {}, required: [], additionalProperties: false, 'x-oc-max-bytes': 8 }])
+      fails((s) => { s.files[QUERIES]!.$defs.zz_b = node; }, 'S1', 'annotation-placement', `${QUERIES}#/$defs/zz_b`);
+    // x-oc-deprecated: on a def
+    fails((s) => { lane(s).x = { type: 'boolean', 'x-oc-deprecated': { since_minor: 1, removal: 2 } }; }, 'S1', 'annotation-placement', 'lane/properties/x');
+    fails((s) => { def(s, QUERIES, 'approval_view').oneOf.push({ type: 'null', 'x-oc-deprecated': { since_minor: 1, removal: 2 } }); }, 'S1', 'annotation-placement', 'approval_view/oneOf/2');
+    // x-oc-topics: on a request frame: not on a response, a data def, a property, or a def that is not dispatched
+    fails((s) => { def(s, QUERIES, 'res_inbox_get')['x-oc-topics'] = ['human_inbox']; }, 'S1', 'annotation-placement', 'res_inbox_get');
+    fails((s) => { def(s, QUERIES, 'lane')['x-oc-topics'] = ['workflow_run']; }, 'S1', 'annotation-placement', '#/$defs/lane');
+    fails((s) => { def(s, QUERIES, 'req_inbox_get').properties.params['x-oc-topics'] = ['human_inbox']; }, 'S1', 'annotation-placement', 'req_inbox_get/properties/params');
+    fails((s) => { s.files[QUERIES]!.$defs.req_zz = { ...structuredClone(def(s, QUERIES, 'req_inbox_get')), }; }, 'S1', 'annotation-placement', 'req_zz');
+    // x-oc-format: the text of an _md Authored (L2); the three view annotations: a bound view (L10)
+    fails((s) => { def(s, COMMON, 'HostId')['x-oc-format'] = 'md_inert'; }, 'L2', 'format', `${COMMON}#/$defs/HostId`);
+    for (const key of ['x-oc-must-display', 'x-oc-covered-not-shown', 'x-oc-digest-covers']) fails((s) => { def(s, QUERIES, 'lane')[key] = key === 'x-oc-digest-covers' ? {} : []; }, 'L10', 'placement', '#/$defs/lane');
+    // and the placements that are right are untouched
+    expect(hits(BASELINE, 'S1', 'annotation-placement')).toEqual([]);
+    expect(where({ a: 1 })).toBe('{"a":1}');
+    for (const ok of [
+      { type: 'string', enum: ['a'], 'x-oc-authority': true }, { type: 'string', maxLength: 5, 'x-oc-max-bytes': 20 }, { type: 'string', const: 'a', 'x-oc-max-bytes': 4 },
+      { type: 'string', maxLength: 5, 'x-oc-max-bytes': 20, 'x-oc-deprecated': { since_minor: 1, removal: 2 } }
+    ])
+      expect(hits(lintWith((s) => { s.files[QUERIES]!.$defs.zz_ok = ok; }), 'S1', 'annotation-placement'), JSON.stringify(ok)).toEqual([]);
+  });
+});
+
+describe('round 6: Authored in any shape, frozen sources per position, registry-bound placement', () => {
+  const lane = (s: Mut): Json => def(s, QUERIES, 'lane').properties;
+  /** A new def holding one property, reached by a new query op: the shape of a position the schema might add. */
+  const inNewOp = (props: Json, extra: Json = {}) => (s: Mut): void => {
+    s.files[QUERIES]!.$defs.zz_data = { type: 'object', properties: props, required: Object.keys(props), additionalProperties: false };
+    Object.assign(s.files[QUERIES]!.$defs, extra);
+    s.files[QUERIES]!.$defs.res_zz = { ...structuredClone(def(s, QUERIES, 'res_inbox_get')) };
+    s.files[QUERIES]!.$defs.res_zz.properties.data = { $ref: '#/$defs/zz_data' };
+    s.index.dispatch.responses['query.zz'] = `${QUERIES}#/$defs/res_zz`;
+    s.index.dispatch.requests['query.zz'] = `${QUERIES}#/$defs/req_inbox_get`;
+  };
+  const authored = (name: string): Json => ({ $ref: `${COMMON}#/$defs/${name}` });
+  const withheld = authored('Withheld');
+  const holdPath = (prop: string): string => `${QUERIES}#/$defs/zz_data/properties/${prop}`;
+
+  it('1: an Authored behind a oneOf, a $ref to a union or nested arrays is found, and held to its name and its kind', () => {
+    const cases: [string, Json, string, string][] = [
+      ['status', { oneOf: [authored('authored_page_s'), withheld] }, 'L2', 'position-kind'],
+      ['caption', { oneOf: [authored('authored_detail_r'), withheld] }, 'L2', 'position-unlisted'],
+      ['caption', { $ref: '#/$defs/zz_u' }, 'L2', 'position-unlisted'],
+      ['title', { type: 'array', items: { type: 'array', items: authored('authored_desc_bor_w'), maxItems: 2 }, maxItems: 2 }, 'L2', 'position-kind'],
+      ['caption', { type: 'array', items: { type: 'array', items: authored('authored_title_r_w'), maxItems: 2 }, maxItems: 2 }, 'L2', 'position-unlisted'],
+      ['caption', { type: 'array', items: { oneOf: [authored('authored_detail_r'), withheld] }, maxItems: 2 }, 'L2', 'position-unlisted'],
+      ['title', { type: 'array', items: { type: 'array', items: { type: 'array', items: { type: 'array', items: authored('authored_desc_bor_w'), maxItems: 1 }, maxItems: 1 }, maxItems: 1 }, maxItems: 1 }, 'L2', 'position-kind'],
+      ['title', { oneOf: [{ oneOf: [authored('authored_title_r_w'), withheld] }, authored('authored_desc_bor')] }, 'L2', 'position-kind']
+    ];
+    for (const [prop, node, rule, check] of cases) {
+      const union = { zz_u: { oneOf: [authored('authored_detail_r'), withheld] } };
+      fails(inNewOp({ [prop]: node }, union), rule as RuleId, check, holdPath(prop));
+      // its sources are held too: the position is not in the frozen table
+      fails(inNewOp({ [prop]: node }, union), 'L2', 'position-source-unlisted', holdPath(prop));
+    }
+    // however deep the lists nest (a parsed file allows 16 levels of JSON), the Authored at the bottom is still found
+    const deep = (n: number): Json => (n === 0 ? authored('authored_desc_bor_w') : { type: 'array', items: deep(n - 1), maxItems: 1 });
+    for (const levels of [4, 5, 6, 7]) fails(inNewOp({ title: deep(levels) }), 'L2', 'position-kind', holdPath('title'));
+    // a position of the right name, kind and shape is found and is only a new position
+    const ok = lintWith(inNewOp({ title: { oneOf: [authored('authored_title_r_w'), withheld] } }));
+    expect(hits(ok, 'L2', 'position-kind')).toEqual([]);
+    expect(hits(ok, 'L2', 'position-source-unlisted').map((f) => f.where)).toEqual([holdPath('title')]);
+    // a shape with no Authored in it holds none
+    expect(hits(lintWith(inNewOp({ caption: { oneOf: [{ type: 'boolean' }, withheld] } })), 'L2', 'position-unlisted')).toEqual([]);
+  });
+
+  it('1: the walk through nested lists never stops silently: at the depth limit it is a finding, and the deepest legal level is still read', () => {
+    /** `levels` array defs chained by $ref, the last holding a page class: the Authored sits `levels` lists below the property. */
+    const chain = (levels: number): Json => {
+      const defs: Json = {};
+      for (let k = 0; k < levels; k++) defs[`zz_a${k}`] = { type: 'array', items: k === levels - 1 ? authored('authored_page_s') : { $ref: `#/$defs/zz_a${k + 1}` }, maxItems: 1 };
+      return defs;
+    };
+    const caption = { $ref: '#/$defs/zz_a0' };
+    for (const levels of [17, 18, 20, 40]) {
+      fails(inNewOp({ caption }, chain(levels)), 'L2', 'position-depth', holdPath('caption'));
+      // one finding, at the property: not at the defs of the chain, which are no position
+      expect(hits(lintWith(inNewOp({ caption }, chain(levels))), 'L2', 'position-depth').map((f) => f.where), String(levels)).toEqual([holdPath('caption')]);
+      // what is below the limit is not read, so the position is not found as an Authored one either
+      expect(hits(lintWith(inNewOp({ caption }, chain(levels))), 'L2', 'position-unlisted'), String(levels)).toEqual([]);
+    }
+    // the deepest legal level: found as an Authored position (here an unlisted name), and no depth finding
+    for (const levels of [1, 8, 15, 16]) {
+      fails(inNewOp({ caption }, chain(levels)), 'L2', 'position-unlisted', holdPath('caption'));
+      expect(hits(lintWith(inNewOp({ caption }, chain(levels))), 'L2', 'position-depth'), String(levels)).toEqual([]);
+    }
+    expect(hits(BASELINE, 'L2', 'position-depth')).toEqual([]);
+  });
+
+  it('2: a position allows the sources frozen for it: moving it to a wider class, renaming a class or swapping within a kind is a finding', () => {
+    expect(POSITION_SOURCES.size).toBeGreaterThan(0);
+    for (const [where, letters] of POSITION_SOURCES) {
+      expect(where, where).toMatch(/^[a-z]+\.schema\.json#\/\$defs\/\w+(\/(properties|oneOf|items)(\/\w+)?)*$/);
+      expect(letters, where).toMatch(/^(?=.)b?o?r?s?$/);
+    }
+    const positions = positionsOf;
+    // the review's three probes
+    const advisoryTitle = positions('title').find((p) => p.holder.endsWith('inbox_get_advisory'))!;
+    fails(retarget(advisoryTitle, `${COMMON}#/$defs/authored_title_bors_w`), 'L2', 'position-source', whereOf(advisoryTitle));
+    const rename = (s: Mut): void => {
+      const text = JSON.stringify(s.files).replace(/authored_title_r(?=_w|")/g, 'authored_title_rs');
+      s.files = JSON.parse(text) as Mut['files'];
+      def(s, COMMON, 'authored_title_rs').properties.source.enum = ['orchestrator', 'sandbox'];
+    };
+    fails(rename, 'L2', 'position-source', whereOf(advisoryTitle));
+    // the name and kind are right (authored_title_rs), and the class itself is within its name: only the position says no
+    expect(hits(lintWith(rename), 'L2', 'source')).toEqual([]);
+    expect(hits(lintWith(rename), 'L2', 'position-kind')).toEqual([]);
+    const advisoryLabels = positions('label').filter((p) => p.ref.endsWith('authored_label_r_n'));
+    expect(advisoryLabels.length).toBeGreaterThan(0);
+    for (const pos of advisoryLabels) fails(retarget(pos, `${COMMON}#/$defs/authored_label_bors_n`), 'L2', 'position-source', whereOf(pos));
+    // a position that holds two classes holds the sources of both: the frozen sources are for the wider of them
+    const advisoryOneOf = (...names: string[]) => (s: Mut): void => { def(s, QUERIES, 'inbox_get_advisory').properties.title = { oneOf: names.map((n) => authored(n)) }; };
+    fails(advisoryOneOf('authored_title_r_w', 'authored_title_bors_w'), 'L2', 'position-source', whereOf(advisoryTitle));
+    fails(advisoryOneOf('authored_title_bors_w', 'authored_title_r_w'), 'L2', 'position-source', whereOf(advisoryTitle));
+    expect(hits(lintWith(advisoryOneOf('authored_title_r_w', 'authored_title_r')), 'L2', 'position-source')).toEqual([]);
+    // a class widened under its position (its name allows it): the position stays as frozen
+    fails((s) => { def(s, COMMON, 'authored_title_bo').properties.source.enum = ['builtin', 'operator']; def(s, COMMON, 'authored_title_bo').properties.source.enum.push('operator'); }, 'L2', 'source', 'authored_title_bo');
+  });
+
+  it('2: narrowing is a tightening: a narrower class or a narrower position class is no finding', () => {
+    const letters = (name: string, sources: string[]) => (s: Mut): void => { def(s, COMMON, name).properties.source.enum = sources; };
+    expect(hits(lintWith(letters('authored_title_bors', ['operator', 'orchestrator'])), 'L2')).toEqual([]);
+    expect(hits(lintWith(letters('authored_label_bors_n', ['operator'])), 'L2')).toEqual([]);
+    expect(hits(lintWith(letters('authored_title_r', ['orchestrator'])), 'L2')).toEqual([]);
+    const titles = positionsOf('title');
+    // a position frozen at ors may hold a class of fewer sources, and the one frozen at bors one of ors
+    const ors = titles.find((p) => POSITION_SOURCES.get(whereOf(p)) === 'ors')!;
+    const bors = titles.find((p) => POSITION_SOURCES.get(whereOf(p)) === 'bors')!;
+    expect(hits(lintWith(retarget(ors, `${COMMON}#/$defs/authored_title_r_w`)), 'L2', 'position-source')).toEqual([]);
+    expect(hits(lintWith(retarget(bors, `${COMMON}#/$defs/authored_title_ors_w`)), 'L2', 'position-source')).toEqual([]);
+    fails(retarget(ors, `${COMMON}#/$defs/authored_title_bors_w`), 'L2', 'position-source', whereOf(ors));
+    fails(retarget(ors, `${COMMON}#/$defs/authored_title_bo_w`), 'L2', 'position-source', whereOf(ors));
+    // a class with no source enum is no valid class, and is its own finding
+    fails((s) => { delete def(s, COMMON, 'authored_title_r').properties.source.enum; }, 'L2', 'source', 'authored_title_r');
+    expect(hits(BASELINE, 'L2', 'position-source')).toEqual([]);
+    expect(hits(BASELINE, 'L2', 'position-source-unlisted')).toEqual([]);
+  });
+
+  it('4: each annotation sits where its registry entry says, and the registry says what the design says', () => {
+    expect([...ANNOTATION_WHERE.keys()]).toEqual([...ANNOTATION_NAMES]);
+    for (const [key, where] of ANNOTATION_WHERE) expect(REAL.index['annotations'] && (REAL.index['annotations'] as Json)[key].where, key).toEqual([where]);
+    // a registry that says something looser or different is a finding, for each of the eight
+    for (const [key, where] of ANNOTATION_WHERE)
+      for (const said of [['any_def'], ['string_def', 'string_enum'], [], 'any_def', ['string_enum', 'bound_view']].filter((v) => JSON.stringify(v) !== JSON.stringify([where])))
+        fails((s) => { s.index.annotations[key].where = said; }, 'S1', 'registry-where', `index.json#/annotations/${key}`);
+    expect(hits(BASELINE, 'S1', 'registry-where')).toEqual([]);
+    // string_enum: an enum of strings (an integer enum, an enum with another type, a nullable one, and no enum at all fail)
+    const enumNode = (extra: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_e = extra; };
+    for (const bad of [
+      { type: 'integer', enum: [1, 2], 'x-oc-authority': true }, { type: ['string', 'null'], enum: ['a'], 'x-oc-authority': true }, { enum: ['a'], 'x-oc-authority': true },
+      { type: 'boolean', 'x-oc-authority': true }, { type: 'string', maxLength: 3, 'x-oc-authority': true }
+    ])
+      fails(enumNode(bad), 'S1', 'annotation-placement', `${QUERIES}#/$defs/zz_e`);
+    expect(hits(lintWith(enumNode({ type: 'string', enum: ['a_b'], 'x-oc-authority': true })), 'S1', 'annotation-placement')).toEqual([]);
+    // string_def: a string and nothing else (an integer, a nullable string, an array and an object fail; HostId and Addr are string defs)
+    const bytes = (extra: Json) => (s: Mut): void => { s.files[QUERIES]!.$defs.zz_b = { 'x-oc-max-bytes': 8, ...extra }; };
+    for (const bad of [{ type: 'integer', minimum: 0, maximum: 1 }, { type: ['string', 'null'], maxLength: 4 }, { type: 'array', items: { type: 'boolean' }, maxItems: 1 }, { type: 'object', properties: {}, required: [], additionalProperties: false }, { $ref: '#/$defs/lane' }])
+      fails(bytes(bad), 'S1', 'annotation-placement', `${QUERIES}#/$defs/zz_b`);
+    expect(hits(lintWith(bytes({ type: 'string', maxLength: 4 })), 'S1', 'annotation-placement')).toEqual([]);
+    for (const name of ['HostId', 'Addr', 'HostUrl']) expect(def(copy(), COMMON, name)['x-oc-max-bytes'], name).toBeDefined();
+    expect(hits(BASELINE, 'S1', 'annotation-placement')).toEqual([]);
+    // x-oc-format is a string def too, and L2 holds it to the text of an _md Authored
+    fails((s) => { s.files[QUERIES]!.$defs.zz_f = { type: 'integer', minimum: 0, maximum: 1, 'x-oc-format': 'md_inert' }; }, 'S1', 'annotation-placement', `${QUERIES}#/$defs/zz_f`);
+    fails((s) => { s.files[QUERIES]!.$defs.zz_f = { type: 'string', maxLength: 4, 'x-oc-format': 'md_inert' }; }, 'L2', 'format', `${QUERIES}#/$defs/zz_f`);
+    // any_def and request_frame
+    fails((s) => { lane(s).x = { type: 'boolean', 'x-oc-deprecated': { since_minor: 1, removal: 2 } }; }, 'S1', 'annotation-placement', 'lane/properties/x');
+    fails((s) => { def(s, QUERIES, 'lane')['x-oc-topics'] = ['workflow_run']; }, 'S1', 'annotation-placement', '#/$defs/lane');
+    // bound_view is L10's
+    for (const key of ['x-oc-must-display', 'x-oc-covered-not-shown', 'x-oc-digest-covers']) fails((s) => { def(s, QUERIES, 'lane')[key] = key === 'x-oc-digest-covers' ? {} : []; }, 'L10', 'placement', '#/$defs/lane');
+  });
+});
+
 describe('review P3s', () => {
   it('L6: a command reaches no Authored or Withheld class, so there is no client-chosen source and no skip for one', () => {
     const into = (prop: string, ref: string) => (s: Mut): void => { def(s, COMMANDS, 'approval_decide_params').properties[prop] = { $ref: ref }; };
@@ -1506,7 +2180,7 @@ describe('review P3s', () => {
 
 describe('what the other specs rely on', () => {
   it('finds each class of common as the lint reads it', () => {
-    expect(Object.keys(REAL.files).sort()).toEqual(['commands.schema.json', 'common.schema.json', 'envelope.schema.json', 'events.schema.json', 'queries.schema.json', 'surface.schema.json']);
+    expect(Object.keys(REAL.files).sort(byCodeUnit)).toEqual(['commands.schema.json', 'common.schema.json', 'envelope.schema.json', 'events.schema.json', 'queries.schema.json', 'surface.schema.json']);
     expect(Object.keys(ASCII_IDENT_CLASSES)).toEqual(['start_instance_name', 'start_repo_id', 'start_commit_sha']);
   });
 });

@@ -28,7 +28,7 @@
 //   L12 a `oneOf` is a tagged union: a `required` `const` discriminator, nested unions carrying every ancestor tag
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
-import { parseFrame, type JsonObject, type JsonValue } from './parse';
+import { MAX_DEPTH, parseFrame, type JsonObject, type JsonValue } from './parse';
 import { MAX_FILE_BYTES, SCHEMA_BASE, readSchemaDir, type SchemaFile } from './schema-index';
 
 export type RuleId =
@@ -43,6 +43,8 @@ export interface Finding {
   readonly message: string;
   /** The offending values of an enum, for an exception that carries its own grammar. */
   readonly values?: readonly string[];
+  /** The def a free-text property resolves to (`file#/$defs/name`), for an exception that names the def it expects. */
+  readonly cls?: string;
 }
 
 export interface SchemaSet {
@@ -58,6 +60,8 @@ export interface LintException {
   readonly reason: string;
   /** An alternative grammar: the exception silences a finding only when every offending value matches it. */
   readonly grammar?: RegExp;
+  /** The def the silenced position must resolve to: a retyped position is a new finding, not this exception. */
+  readonly expects?: string;
 }
 
 export interface LintStats {
@@ -86,6 +90,7 @@ export interface LintOptions {
 export type CodePointRange = readonly [number, number];
 
 export const COMMON = 'common.schema.json';
+const QUERIES_FILE = 'queries.schema.json';
 const COMMANDS = 'commands.schema.json';
 export const ANY = '*';
 
@@ -103,16 +108,42 @@ export const EXCEPTIONS: readonly LintException[] = [
   },
   {
     rule: 'L3', check: 'token', where: 'queries.schema.json#/$defs/enabled_op', grammar: /^(?=.{1,64}$)(query|command)(\.[a-z][a-z0-9_]{0,39})+$/,
-    reason: 'An enabled op is the dotted wire name of an operation (query.inbox.get), not a token. Its values must match ^(query|command)(\\.[a-z][a-z0-9_]{0,39})+$ and be at most 64 characters.'
+    reason: String.raw`An enabled op is the dotted wire name of an operation (query.inbox.get), not a token. Its values must match ^(query|command)(\.[a-z][a-z0-9_]{0,39})+$ and be at most 64 characters.`
   },
   {
-    rule: 'L4', check: 'free-text', where: 'commands.schema.json#/$defs/inbox_resolve_params/properties/note',
+    rule: 'L4', check: 'free-text', where: 'commands.schema.json#/$defs/inbox_resolve_params/properties/note', expects: `${COMMON}#/$defs/inbox_resolve_note`,
     reason: 'The inbox.resolve note is operator text. It is not a host frame field and is in no digest, key or card (1.3, line 210).'
   },
   {
-    rule: 'L4', check: 'free-text', where: 'queries.schema.json#/$defs/grant/properties/name',
+    rule: 'L4', check: 'free-text', where: 'queries.schema.json#/$defs/grant/properties/name', expects: `${COMMON}#/$defs/HostId`,
     reason: 'A grant name is a host-minted HostId (the merge-map key is {kind, name}), not authored text.'
   },
+  ...(
+    [
+      [`${QUERIES_FILE}#/$defs/project/properties/label`, 'authored_name_or_w'],
+      [`${QUERIES_FILE}#/$defs/quota_row/properties/label`, 'authored_name_o_w'],
+      ['surface.schema.json#/$defs/surface_orchestrator_overlay_metric_kpi/properties/label', 'authored_name_r_w'],
+      ['surface.schema.json#/$defs/surface_orchestrator_overlay_sparkline_series/properties/label', 'authored_name_r_w'],
+      ['surface.schema.json#/$defs/surface_workflow_default_metric_kpi/properties/label', 'authored_name_bo_w'],
+      ['surface.schema.json#/$defs/surface_workflow_default_sparkline_series/properties/label', 'authored_name_bo_w']
+    ] as const
+  ).map(
+    ([where, cls]): LintException => ({
+      rule: 'L2', check: 'position-kind', where, expects: `${COMMON}#/$defs/${cls}`,
+      reason: 'A project, quota, metric or sparkline label names a thing: 1.1 sizes it as a name (120 / 480), while the label kind (80 / 320) is the label of an action.'
+    })
+  ),
+  ...(
+    [
+      ['surface.schema.json#/$defs/timeline_orchestrator_overlay/properties/text', 'authored_detail_r_w'],
+      ['surface.schema.json#/$defs/timeline_workflow_default/properties/text', 'authored_detail_bo_w']
+    ] as const
+  ).map(
+    ([where, cls]): LintException => ({
+      rule: 'L2', check: 'position-kind', where, expects: `${COMMON}#/$defs/${cls}`,
+      reason: 'A timeline entry text is a step description, sized as a detail (300 / 1.2 KiB, 1.1 step-log); the other text positions (check items) are names.'
+    })
+  ),
   {
     rule: 'L12', check: 'authored-withheld', where: ANY,
     reason: 'Authored | Withheld has no const tag (open question 2): its two closed branches split on the presence of `placeholder`, so exactly one of them accepts any instance. Matches only a oneOf of one Authored class and Withheld.'
@@ -150,8 +181,158 @@ export const ASCII_IDENT_CLASSES: Readonly<Record<string, readonly CodePointRang
 const COMMAND_FORBIDDEN = new Set(['actor', 'role', 'principal', 'owner', 'channel', 'source']);
 const SECRET_NAMES = new Set(['secret', 'value']);
 const FREE_TEXT_NAMES = new Set(['label', 'title', 'name', 'description', 'text', 'summary', 'detail', 'note', 'reason', 'message', 'body']);
-const PRICED_TYPES = ['string', 'integer', 'boolean', 'null', 'array', 'object'];
-const SOURCES = ['builtin', 'operator', 'orchestrator', 'sandbox'];
+const PRICED_TYPES: ReadonlySet<string> = new Set(['string', 'integer', 'boolean', 'null', 'array', 'object']);
+/** An Authored class names its sources by letter, in this order: authored_title_ors is operator, orchestrator and sandbox. */
+const SOURCE_BY_LETTER: ReadonlyMap<string, string> = new Map([['b', 'builtin'], ['o', 'operator'], ['r', 'orchestrator'], ['s', 'sandbox']]);
+/**
+ * The most an Authored text of each kind may hold, from the design rows of 1.1: code points and bytes. A schema may tighten a kind;
+ * raising one is a decision for the design, and so for this guard file first (DP-48). `authored` is the generic class.
+ */
+export const AUTHORED_CEILINGS: ReadonlyMap<string, readonly [number, number]> = new Map([
+  ['authored', [4000, 16384]], ['desc', [500, 2048]], ['detail', [300, 1200]], ['entry', [2000, 8192]], ['evidence', [2000, 8192]],
+  ['label', [80, 320]], ['name', [120, 480]], ['page', [16384, 16384]], ['summary', [4000, 16384]], ['task_brief', [8192, 8192]],
+  ['task_title', [200, 200]], ['title', [200, 800]]
+]);
+/**
+ * The seven limits of index.json (1.1: request 20 KiB, response 256 KiB, event 64 KiB, cursor 512 bytes, bound view 128 KiB, depth 16 and the
+ * safe integer). A closed set: index.json may lower one and never raise it, and an extra or a missing key is a finding. A cap that grows would
+ * loosen every budget the lint holds a frame to.
+ */
+export const LIMIT_PINS: ReadonlyMap<string, number> = new Map([
+  ['request_bytes', 20480], ['response_bytes', 262144], ['event_bytes', 65536], ['cursor_bytes', 512], ['bound_view_bytes', 131072], ['max_depth', 16], ['safe_integer_max', 9007199254740991]
+]);
+/** The four limits that cap a frame: the budget reads these, and the rest of LIMIT_PINS are pinned and read by nothing else. */
+const FRAME_CAPS: readonly string[] = ['request_bytes', 'response_bytes', 'event_bytes', 'bound_view_bytes'];
+/** The one error frame every error answer is (1.6). */
+const ERROR_FRAME = 'envelope.schema.json#/$defs/error_response';
+/** The values `x-oc-format` may take (2.2: the registered annotation is the const md_inert), and only on the text of an `_md` Authored. */
+/**
+ * The Authored kind each property name carries (1.1: a title is 200/800, a name or label 120/480, a detail 300/1.2 KiB, and so on), derived
+ * from where the schema uses Authored today. Retargeting a position to a class of another kind would raise its bound and widen its sources
+ * (a title to a description is 200 to 500 code points), so a position names its kind here and anything else is a finding. A property that
+ * is not listed may not hold an Authored. The few positions that use another kind on purpose are recorded in EXCEPTIONS, each with its reason.
+ */
+export const POSITION_KINDS: ReadonlyMap<string, string> = new Map([
+  ['title', 'title'], ['label', 'label'], ['name', 'name'], ['description', 'desc'], ['text', 'name'], ['detail', 'detail'], ['summary', 'detail'],
+  ['summary_md', 'summary'], ['body', 'entry'], ['status', 'name'], ['state', 'name'], ['key', 'name'], ['value', 'name'], ['branch', 'name'],
+  ['authored_key', 'name'], ['tool', 'name'], ['guard', 'detail'], ['before', 'detail'], ['after', 'detail'], ['intent', 'desc'], ['rubric', 'desc'],
+  ['choices', 'title'], ['evidence', 'evidence'], ['page', 'page'], ['task_title', 'task_title'], ['task_brief_md', 'task_brief']
+]);
+/** The sources each Authored position allows, as letters (b builtin, o operator, r orchestrator, s sandbox), frozen from the schema as it stands. */
+export const POSITION_SOURCES: ReadonlyMap<string, string> = new Map(Object.entries({
+  'queries.schema.json#/$defs/action/oneOf/0/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/1/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/2/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/3/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/4/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/5/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/6/properties/label': 'bors',
+  'queries.schema.json#/$defs/action/oneOf/7/properties/label': 'bors',
+  'queries.schema.json#/$defs/advisory_action/oneOf/0/properties/label': 'r',
+  'queries.schema.json#/$defs/advisory_action/oneOf/1/properties/label': 'r',
+  'queries.schema.json#/$defs/advisory_action/oneOf/2/properties/label': 'r',
+  'queries.schema.json#/$defs/approval_calibration_replay_grant/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_calibration_replay_grant/properties/kind_body/properties/choices': 'ors',
+  'queries.schema.json#/$defs/approval_calibration_replay_grant/properties/kind_body/properties/rubric': 'ors',
+  'queries.schema.json#/$defs/approval_config_propose_revision/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_head/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_input_lease/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_paid_fallback_grant/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_sandbox_launch_plan/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_workflow_resume_batch/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_workflow_run_lease/properties/intent': 'ors',
+  'queries.schema.json#/$defs/approval_workflow_run_lease/properties/kind_body/properties/inputs/properties/task_brief_md': 'or',
+  'queries.schema.json#/$defs/approval_workflow_run_lease/properties/kind_body/properties/inputs/properties/task_title': 'or',
+  'queries.schema.json#/$defs/change_path_elem/oneOf/1/properties/key': 'bor',
+  'queries.schema.json#/$defs/change_row/properties/after': 'bor',
+  'queries.schema.json#/$defs/change_row/properties/before': 'bor',
+  'queries.schema.json#/$defs/data_inbox_artifact/properties/page': 's',
+  'queries.schema.json#/$defs/data_workflow_definition/properties/description': 'bor',
+  'queries.schema.json#/$defs/data_workflow_definition/properties/name': 'bor',
+  'queries.schema.json#/$defs/inbox_get_advisory/properties/evidence': 'r',
+  'queries.schema.json#/$defs/inbox_get_advisory/properties/summary_md': 'r',
+  'queries.schema.json#/$defs/inbox_get_advisory/properties/title': 'r',
+  'queries.schema.json#/$defs/inbox_get_code_review_anomaly/properties/summary_md': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_anomaly/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_closed/properties/summary_md': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_closed/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_normal/properties/evidence': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_normal/properties/summary_md': 'bors',
+  'queries.schema.json#/$defs/inbox_get_code_review_normal/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_get_decision/properties/evidence': 'bors',
+  'queries.schema.json#/$defs/inbox_get_decision/properties/summary_md': 'bors',
+  'queries.schema.json#/$defs/inbox_get_decision/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_row_advisory/properties/title': 'r',
+  'queries.schema.json#/$defs/inbox_row_anomaly/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_row_closed/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_row_decision/properties/title': 'bors',
+  'queries.schema.json#/$defs/inbox_row_normal/properties/title': 'bors',
+  'queries.schema.json#/$defs/mailbox_row/properties/body': 'ors',
+  'queries.schema.json#/$defs/project/properties/label': 'or',
+  'queries.schema.json#/$defs/quota_row/properties/label': 'o',
+  'queries.schema.json#/$defs/sandbox_summary/properties/branch': 's',
+  'queries.schema.json#/$defs/stage/properties/authored_key': 'bor',
+  'queries.schema.json#/$defs/stage/properties/guard': 'bor',
+  'queries.schema.json#/$defs/stage/properties/name': 'bor',
+  'queries.schema.json#/$defs/step_line/properties/detail': 'brs',
+  'queries.schema.json#/$defs/thread_entry_agent/oneOf/0/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_agent/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_operator/oneOf/0/properties/body': 'o',
+  'queries.schema.json#/$defs/thread_entry_operator/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_orchestrator/oneOf/0/properties/body': 'r',
+  'queries.schema.json#/$defs/thread_entry_orchestrator/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_peer/oneOf/0/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_peer/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_sandbox_local_unverified/oneOf/0/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_sandbox_local_unverified/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_tool_call/oneOf/0/properties/summary': 's',
+  'queries.schema.json#/$defs/thread_entry_tool_call/oneOf/0/properties/tool': 's',
+  'queries.schema.json#/$defs/thread_entry_tool_call/oneOf/1/properties/summary': 's',
+  'queries.schema.json#/$defs/thread_entry_tool_call/oneOf/1/properties/tool': 's',
+  'queries.schema.json#/$defs/thread_entry_tui_input/oneOf/0/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_tui_input/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_entry_workflow/oneOf/0/properties/body': 'or',
+  'queries.schema.json#/$defs/thread_entry_workflow/oneOf/1/properties/body': 's',
+  'queries.schema.json#/$defs/thread_node/properties/title': 'ors',
+  'queries.schema.json#/$defs/workflow_summary/properties/name': 'bor',
+  'surface.schema.json#/$defs/check_orchestrator_overlay/properties/text': 'r',
+  'surface.schema.json#/$defs/check_workflow_default/properties/text': 'bo',
+  'surface.schema.json#/$defs/kv_row_orchestrator_overlay/properties/key': 'r',
+  'surface.schema.json#/$defs/kv_row_orchestrator_overlay/properties/value': 'r',
+  'surface.schema.json#/$defs/kv_row_workflow_default/properties/key': 'bo',
+  'surface.schema.json#/$defs/kv_row_workflow_default/properties/value': 'bo',
+  'surface.schema.json#/$defs/lane_orchestrator_overlay/properties/state': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_action_chips/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_checklist_progress/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_kv_table/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_lane_health_matrix/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_metric_kpi/properties/label': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_metric_kpi/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_sparkline_series/properties/label': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_sparkline_series/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_status_card/properties/detail': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_status_card/properties/status': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_status_card/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_orchestrator_overlay_timeline_log/properties/title': 'r',
+  'surface.schema.json#/$defs/surface_workflow_default_action_chips/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_checklist_progress/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_kv_table/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_lane_health_matrix/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_metric_kpi/properties/label': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_metric_kpi/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_sparkline_series/properties/label': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_sparkline_series/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_status_card/properties/detail': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_status_card/properties/title': 'bo',
+  'surface.schema.json#/$defs/surface_workflow_default_timeline_log/properties/title': 'bo',
+  'surface.schema.json#/$defs/timeline_orchestrator_overlay/properties/text': 'r',
+  'surface.schema.json#/$defs/timeline_workflow_default/properties/text': 'bo'
+}));
+const FORMATS: ReadonlySet<string> = new Set(['md_inert']);
+/** The schema files of the contract: a closed list, so that a new file is a decision for this guard file before it is a schema file. */
+export const SCHEMA_FILES: readonly string[] = [
+  'common.schema.json', 'envelope.schema.json', 'commands.schema.json', 'queries.schema.json', 'events.schema.json', 'surface.schema.json'
+];
 const BOUND_VIEW_OPS = ['query.approval.get', 'query.inbox.get'];
 const START_OP = 'command.workflow.start';
 const START_MARGIN_BYTES = 2048;
@@ -164,6 +345,14 @@ const NODE_KEYWORDS = [
   '$ref', '$comment', 'title', 'description', 'type', 'enum', 'const', 'properties', 'required', 'additionalProperties', 'items',
   'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern', 'minimum', 'maximum', 'oneOf'
 ];
+/** The values `type` may take. `number` may be named, so that L8 reports it as the float type it is. */
+const SCHEMA_TYPES: ReadonlySet<string> = new Set(['string', 'integer', 'boolean', 'null', 'array', 'object', 'number']);
+/** The keywords that may stand beside `oneOf`, besides the registered annotations: a sibling assertion would be a second schema the walk never reads. */
+const ONEOF_COMPANIONS: ReadonlySet<string> = new Set(['oneOf', '$comment', 'title', 'description']);
+/** The keywords of a string, which need `type: "string"` exactly. */
+const STRING_KEYWORDS = ['pattern', 'minLength', 'maxLength'];
+/** A node with none of these accepts any instance. */
+const TYPING_KEYWORDS = ['type', '$ref', 'oneOf', 'enum', 'const'];
 const ROOT_KEYWORDS = ['$schema', '$id', '$defs', '$comment', 'title', 'description'];
 /** The registered annotations (2.2): index.json may not whitelist any other keyword. */
 export const ANNOTATION_NAMES: readonly string[] = [
@@ -185,9 +374,10 @@ export const REF_FILES: Readonly<Record<string, readonly string[]>> = {
   'events.schema.json': ['common.schema.json', 'envelope.schema.json', 'queries.schema.json'],
   'surface.schema.json': ['common.schema.json', 'queries.schema.json']
 };
-const URL_LIKE = /[a-z][a-z0-9+.-]*:\/\//i;
+const SCHEME_CHAR = /[a-z0-9+.-]/i;
+const LETTER = /[a-z]/i;
 
-const REF = /^([a-z]+\.schema\.json)?#\/\$defs\/([A-Za-z0-9_]+)$/;
+const REF = /^([a-z]+\.schema\.json)?#\/\$defs\/(\w+)$/;
 const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,47}$/;
 const TOKEN = /^[a-z][a-z0-9_]{1,39}$/;
 const PATH = /^(\/([a-z][a-z0-9_]*|\*))+$/;
@@ -204,10 +394,22 @@ function typesOf(node: JsonObject): string[] {
 }
 const hasType = (node: JsonObject, t: string): boolean => typesOf(node).includes(t);
 
-/** A bound as a number: Infinity when the keyword is absent or not a safe integer, so that a missing bound never prices low. */
+/** A size bound as a number: Infinity when the keyword is absent, negative or not a safe integer, so that a bad bound never prices low. */
 function bound(node: JsonObject, key: string): number {
   const v = node[key];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : Infinity;
+}
+
+/** An integer limit (`minimum`, `maximum`) as a number, which may be negative: Infinity when absent or not a safe integer. */
+function limit(node: JsonObject, key: string): number {
+  const v = node[key];
   return typeof v === 'number' && Number.isSafeInteger(v) ? v : Infinity;
+}
+
+/** Sorts by UTF-16 code unit, which is what the pointers and key lists of the contract are ordered by (never the locale). */
+export function byCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
 }
 
 const isAuthoredName = (name: string): boolean => name === 'Authored' || name.startsWith('authored_');
@@ -230,7 +432,12 @@ interface Visit {
   readonly parent: JsonObject | null;
 }
 
-type Add = (rule: RuleId, check: string, where: string, message: string, values?: readonly string[]) => void;
+interface Extra {
+  readonly values?: readonly string[];
+  readonly cls?: string;
+}
+
+type Add = (rule: RuleId, check: string, where: string, message: string, extra?: Extra) => void;
 
 interface Resolved {
   readonly node: JsonObject;
@@ -254,7 +461,7 @@ function lookup(set: SchemaSet, file: string, ref: string): { file: string; name
   if (m === null) return null;
   const f = m[1] ?? file;
   const defs = set.files[f]?.['$defs'];
-  const node = isObject(defs) ? defs[m[2]!] : undefined;
+  const node = isObject(defs) && Object.hasOwn(defs, m[2]!) ? defs[m[2]!] : undefined;
   return isObject(node) ? { file: f, name: m[2]!, node } : null;
 }
 
@@ -275,34 +482,74 @@ function deref(set: SchemaSet, file: string, node: JsonObject): Resolved | null 
   return { node: cur, file: f, chain, ids };
 }
 
+interface Walk {
+  readonly out: Visit[];
+  readonly allowed: ReadonlySet<string>;
+  readonly add: Add;
+}
+
+/** `type` is a type, or a non-empty list of distinct types. */
+function typeProblems(walk: Walk, node: JsonObject, path: string): void {
+  if (!('type' in node)) return;
+  const t = node['type'];
+  const list = Array.isArray(t) ? t : [t];
+  const ok = list.length > 0 && list.every((x) => SCHEMA_TYPES.has(x as string)) && new Set(list).size === list.length;
+  if (!ok) walk.add('S1', 'type', path, `type ${JSON.stringify(t)} must be one of ${[...SCHEMA_TYPES].join(', ')}, or a non-empty list of distinct ones`);
+}
+
+/** What stands beside what: a `$ref` alone, a `oneOf` with annotations only, string keywords only with `type: "string"`, and a type, ref, union, enum or const at all. */
+function companionProblems(walk: Walk, node: JsonObject, path: string): void {
+  if ('$ref' in node && Object.keys(node).length > 1) walk.add('S1', 'ref-sibling', path, 'a $ref has no other keyword beside it');
+  if ('oneOf' in node)
+    for (const k of Object.keys(node)) if (!ONEOF_COMPANIONS.has(k) && !k.startsWith('x-oc-')) walk.add('S1', 'oneOf-sibling', path, `keyword ${k} beside oneOf is a second schema the lint does not read`);
+  const stringKeyword = STRING_KEYWORDS.find((k) => k in node);
+  if (stringKeyword !== undefined && node['type'] !== 'string') walk.add('S1', 'string-type', path, `${stringKeyword} needs type "string" exactly`);
+  if (!TYPING_KEYWORDS.some((k) => k in node)) walk.add('S1', 'untyped', path, 'a schema with no type, $ref, oneOf, enum or const accepts any instance');
+}
+
+function nodeKeywordProblems(walk: Walk, node: JsonObject, path: string): void {
+  for (const k of Object.keys(node)) if (!walk.allowed.has(k)) walk.add('S1', 'keyword', path, `keyword ${k} is outside the portable subset`);
+  typeProblems(walk, node, path);
+  companionProblems(walk, node, path);
+}
+
+function visitSchema(walk: Walk, node: JsonValue | undefined, path: string, at: Pick<Visit, 'file' | 'root' | 'prop' | 'parentPath' | 'parent'>): void {
+  if (!isObject(node)) {
+    walk.add('S1', 'schema', path, 'a subschema must be an object');
+    return;
+  }
+  walk.out.push({ file: at.file, path, node, root: at.root, prop: at.prop, parentPath: at.parentPath, parent: at.parent });
+  nodeKeywordProblems(walk, node, path);
+  visitChildren(walk, node, path, at);
+}
+
+function visitChildren(walk: Walk, node: JsonObject, path: string, at: Pick<Visit, 'file' | 'root'>): void {
+  const below = { file: at.file, root: at.root, parentPath: path, parent: node };
+  const props = node['properties'];
+  if (props !== undefined && !isObject(props)) walk.add('S1', 'schema', path, 'properties must be an object');
+  else if (props !== undefined) for (const [k, v] of Object.entries(props)) visitSchema(walk, v, `${path}/properties/${k}`, { ...below, prop: k });
+  const items = node['items'];
+  if (items !== undefined) visitSchema(walk, items, `${path}/items`, { ...below, prop: null });
+  const one = node['oneOf'];
+  if (one !== undefined && !Array.isArray(one)) walk.add('S1', 'schema', path, 'oneOf must be an array');
+  else if (one !== undefined) one.forEach((b, i) => visitSchema(walk, b, `${path}/oneOf/${i}`, { ...below, prop: null }));
+}
+
+function rootProblems(file: string, doc: JsonObject, rootAllowed: ReadonlySet<string>, add: Add): void {
+  for (const k of Object.keys(doc)) if (!rootAllowed.has(k)) add('S1', 'keyword', `${file}#`, `keyword ${k} is outside the portable subset`);
+  if (doc['$id'] !== SCHEMA_BASE + file) add('S1', 'id', `${file}#`, `$id must be ${SCHEMA_BASE}${file}`);
+  if (doc['$schema'] !== DIALECT) add('S1', 'dialect', `${file}#`, `$schema must be ${DIALECT}`);
+}
+
 function collect(set: SchemaSet, allowed: ReadonlySet<string>, rootAllowed: ReadonlySet<string>, add: Add): Visit[] {
-  const out: Visit[] = [];
-  const visit = (node: JsonValue | undefined, path: string, file: string, root: string, prop: string | null, parentPath: string | null, parent: JsonObject | null): void => {
-    if (!isObject(node)) {
-      add('S1', 'schema', path, 'a subschema must be an object');
-      return;
-    }
-    out.push({ file, path, node, root, prop, parentPath, parent });
-    for (const k of Object.keys(node)) if (!allowed.has(k)) add('S1', 'keyword', path, `keyword ${k} is outside the portable subset`);
-    if ('$ref' in node && Object.keys(node).length > 1) add('S1', 'ref-sibling', path, 'a $ref has no other keyword beside it');
-    const props = node['properties'];
-    if (props !== undefined && !isObject(props)) add('S1', 'schema', path, 'properties must be an object');
-    else if (props !== undefined) for (const [k, v] of Object.entries(props)) visit(v, `${path}/properties/${k}`, file, root, k, path, node);
-    const items = node['items'];
-    if (items !== undefined) visit(items, `${path}/items`, file, root, null, path, node);
-    const one = node['oneOf'];
-    if (one !== undefined && !Array.isArray(one)) add('S1', 'schema', path, 'oneOf must be an array');
-    else if (one !== undefined) one.forEach((b, i) => visit(b, `${path}/oneOf/${i}`, file, root, null, path, node));
-  };
+  const walk: Walk = { out: [], allowed, add };
   for (const [file, doc] of Object.entries(set.files)) {
-    for (const k of Object.keys(doc)) if (!rootAllowed.has(k)) add('S1', 'keyword', `${file}#`, `keyword ${k} is outside the portable subset`);
-    if (doc['$id'] !== SCHEMA_BASE + file) add('S1', 'id', `${file}#`, `$id must be ${SCHEMA_BASE}${file}`);
-    if (doc['$schema'] !== DIALECT) add('S1', 'dialect', `${file}#`, `$schema must be ${DIALECT}`);
+    rootProblems(file, doc, rootAllowed, add);
     const defs = doc['$defs'];
     if (!isObject(defs)) add('S1', 'schema', `${file}#`, '$defs must be an object');
-    else for (const [name, def] of Object.entries(defs)) visit(def, `${file}#/$defs/${name}`, file, name, null, null, null);
+    else for (const [name, def] of Object.entries(defs)) visitSchema(walk, def, `${file}#/$defs/${name}`, { file, root: name, prop: null, parentPath: null, parent: null });
   }
-  return out;
+  return walk.out;
 }
 
 const rootPath = (v: Visit): string => `${v.file}#/$defs/${v.root}`;
@@ -315,10 +562,22 @@ function scanNumbers(value: JsonValue, where: string, add: Add): void {
   else if (isObject(value)) for (const v of Object.values(value)) scanNumbers(v, where, add);
 }
 
+/** True when a `scheme://` occurs: the characters just before `://` form a run of scheme characters that holds a letter. */
+export function hasUrlScheme(text: string): boolean {
+  let at = text.indexOf('://');
+  while (at !== -1) {
+    let letter = false;
+    for (let i = at - 1; i >= 0 && SCHEME_CHAR.test(text.charAt(i)); i--) letter = letter || LETTER.test(text.charAt(i));
+    if (letter) return true;
+    at = text.indexOf('://', at + 1);
+  }
+  return false;
+}
+
 /** No absolute URL anywhere, in a value or a key, but this contract's own `$id` base and the 2020-12 dialect. */
 function scanUrls(value: JsonValue, where: string, add: Add): void {
   if (typeof value === 'string') {
-    if (URL_LIKE.test(value.replaceAll(DIALECT, '').replaceAll(SCHEMA_BASE, ''))) add('S1', 'url', where, `an absolute URL in ${JSON.stringify(value.slice(0, 60))}`);
+    if (hasUrlScheme(value.replaceAll(DIALECT, '').replaceAll(SCHEMA_BASE, ''))) add('S1', 'url', where, `an absolute URL in ${JSON.stringify(value.slice(0, 60))}`);
   } else if (Array.isArray(value)) for (const v of value) scanUrls(v, where, add);
   else if (isObject(value))
     for (const [k, v] of Object.entries(value)) {
@@ -340,8 +599,8 @@ function rulePatterns(ctx: Ctx): void {
     const lo = Number(m[2]);
     const hi = Number(m[3] ?? m[2]);
     const min = v.node['minLength'] ?? 0;
-    if (!(lo <= hi && hi >= 1) || v.node['maxLength'] !== hi || typeof min !== 'number' || min < lo)
-      ctx.add('S1', 'pattern-bounds', v.path, `pattern ${p} needs m <= n, maxLength ${hi} and a minLength of at least ${lo}`);
+    if (lo > hi || hi < 1 || v.node['maxLength'] !== hi || typeof min !== 'number' || min < lo)
+      ctx.add('S1', 'pattern-bounds', v.path, `pattern ${JSON.stringify(p)} needs m <= n, maxLength ${hi} and a minLength of at least ${lo}`);
   }
 }
 
@@ -371,6 +630,47 @@ function ruleL8(ctx: Ctx): void {
 }
 
 // ---- L1 -----------------------------------------------------------------------------------------------------------
+
+/** The def ids of the dispatched request frames, where `x-oc-topics` belongs. */
+function requestFrameIds(set: SchemaSet): Set<string> {
+  const dispatch = isObject(set.index['dispatch']) ? set.index['dispatch'] : {};
+  const requests = isObject(dispatch['requests']) ? Object.values(dispatch['requests']) : [];
+  return new Set(requests.filter((r): r is string => typeof r === 'string'));
+}
+
+/**
+ * Where each registered annotation may appear: the `where` its entry in index.json names (2.2). The lint holds the registry to these values
+ * (a registry that says something looser is a finding), and holds each annotation to its `where`. `bound_view` is L10's (a view annotation
+ * on anything but a bound view is its `placement`), and `x-oc-format` is held further to the text of an `_md` Authored by L2.
+ */
+export const ANNOTATION_WHERE: ReadonlyMap<string, string> = new Map([
+  ['x-oc-authority', 'string_enum'], ['x-oc-covered-not-shown', 'bound_view'], ['x-oc-deprecated', 'any_def'], ['x-oc-digest-covers', 'bound_view'],
+  ['x-oc-format', 'string_def'], ['x-oc-max-bytes', 'string_def'], ['x-oc-must-display', 'bound_view'], ['x-oc-topics', 'request_frame']
+]);
+
+/** What each `where` means for a schema node `v` (a bound view is L10's). */
+const WHERE_OK: ReadonlyMap<string, (v: Visit, requests: ReadonlySet<string>) => boolean> = new Map([
+  ['string_enum', (v) => v.node['type'] === 'string' && 'enum' in v.node],
+  ['string_def', (v) => v.node['type'] === 'string'],
+  ['any_def', (v) => v.path === rootPath(v)],
+  ['request_frame', (v, requests) => requests.has(v.path)]
+]);
+
+function ruleAnnotationPlacement(ctx: Ctx): void {
+  const registry = isObject(ctx.set.index['annotations']) ? ctx.set.index['annotations'] : {};
+  for (const [key, where] of ANNOTATION_WHERE) {
+    const entry = registry[key];
+    const said = isObject(entry) ? entry['where'] : undefined;
+    if (entry !== undefined && !(Array.isArray(said) && said.length === 1 && said[0] === where))
+      ctx.add('S1', 'registry-where', `index.json#/annotations/${key}`, `the registry says ${JSON.stringify(said)} for ${key}, the design says [${JSON.stringify(where)}]`);
+  }
+  const requests = requestFrameIds(ctx.set);
+  for (const v of ctx.visits)
+    for (const [key, where] of ANNOTATION_WHERE) {
+      const ok = WHERE_OK.get(where);
+      if (key in v.node && ok !== undefined && !ok(v, requests)) ctx.add('S1', 'annotation-placement', v.path, `${key} belongs on ${where}`);
+    }
+}
 
 function ruleL1(ctx: Ctx): void {
   for (const v of ctx.visits) {
@@ -404,39 +704,94 @@ const commonDefs = (set: SchemaSet): [string, JsonValue][] => {
 };
 const idOf = (name: string): string => `${COMMON}#/$defs/${name}`;
 
-/** The L2 problems of one Authored class def, by check name. */
-function authoredProblems(name: string, def: JsonObject): string[] {
-  const out: string[] = [];
-  const props = isObject(def['properties']) ? def['properties'] : {};
-  const text = props['text'];
+interface AuthoredName {
+  readonly kind: string;
+  readonly letters: string;
+}
+
+/** `Authored`, or `authored_<kind>_<letters>[_md][_n]` with the letters among b, o, r, s: the kind and the sources the name states. */
+function authoredName(name: string): AuthoredName | null {
+  if (name === 'Authored') return { kind: 'authored', letters: 'bors' };
+  const rest = name.split('_').slice(1); // the name starts with `authored_`: only Authored names are asked
+  if (rest.at(-1) === 'n') rest.pop();
+  if (rest.at(-1) === 'md') rest.pop();
+  const letters = rest.pop() ?? '';
+  const kind = rest.join('_');
+  return kind !== '' && letters !== '' && [...letters].every((l) => SOURCE_BY_LETTER.has(l)) ? { kind, letters } : null;
+}
+
+/** The sources of an Authored are some of the letters of its name, in the order of the name: a schema may narrow a class, never widen or reorder it. */
+function sourceProblems(props: JsonObject, spec: AuthoredName | null): string[] {
+  if (spec === null) return ['name'];
   const source = props['source'];
   const sources = isObject(source) ? source['enum'] : undefined;
-  if (!Array.isArray(sources) || sources.length === 0 || new Set(sources).size !== sources.length || !sources.every((s) => SOURCES.includes(s as string))) out.push('source');
-  if (!isObject(text) || !hasType(text, 'string') || !(bound(text, 'maxLength') >= 1) || !(bound(text, 'x-oc-max-bytes') >= bound(text, 'maxLength')) || bound(text, 'x-oc-max-bytes') === Infinity)
-    out.push('bounds');
-  if (isMdName(name) !== (isObject(text) && text['x-oc-format'] === 'md_inert')) out.push('md-inert');
+  const expected = [...spec.letters].map((l) => SOURCE_BY_LETTER.get(l));
+  const at = Array.isArray(sources) ? sources.map((v) => expected.indexOf(v as string)) : [];
+  const ok = at.length > 0 && at.every((i, k) => i >= 0 && (k === 0 || i > at[k - 1]!));
+  return ok ? [] : ['source'];
+}
+
+/** A text of a string type, bounded in code points and in bytes, and within the design's ceiling for its kind. */
+function textProblems(text: JsonValue | undefined, spec: AuthoredName | null): string[] {
+  if (!isObject(text)) return ['bounds'];
+  const out: string[] = [];
+  const length = bound(text, 'maxLength');
+  const bytes = bound(text, 'x-oc-max-bytes');
+  if (!hasType(text, 'string') || length < 1 || bytes < length || bytes === Infinity) out.push('bounds');
+  if (text['type'] !== 'string') out.push('text-type');
+  const ceiling = spec === null ? undefined : AUTHORED_CEILINGS.get(spec.kind);
+  if (spec !== null && ceiling === undefined) out.push('kind');
+  else if (ceiling !== undefined && (length > ceiling[0] || bytes > ceiling[1])) out.push('ceiling');
+  return out;
+}
+
+/** A closed object of exactly text, source and truncated (a boolean), with those three required, that is an object and no Withheld. */
+function shapeProblems(name: string, def: JsonObject, props: JsonObject): string[] {
+  const out: string[] = [];
   const required = def['required'];
   if (!Array.isArray(required) || !['text', 'source', 'truncated'].every((r) => required.includes(r))) out.push('required');
   // closed, and without `placeholder`: a Withheld never validates as an Authored, so the two split on that property (L12)
   if (def['additionalProperties'] !== false || Object.hasOwn(props, 'placeholder')) out.push('closed');
+  if (Object.keys(props).sort(byCodeUnit).join(',') !== 'source,text,truncated') out.push('properties');
+  const truncated = props['truncated'];
+  if (!isObject(truncated) || truncated['type'] !== 'boolean' || Object.keys(truncated).length !== 1) out.push('truncated');
   // an object; only a `_n` class (a nullable label, never inside a wrapper) may also be null
   if (def['type'] !== 'object' && !(name.endsWith('_n') && typesOf(def).length === 2 && hasType(def, 'object') && hasType(def, 'null'))) out.push('type');
   return out;
 }
 
-const isWithheld = (def: JsonValue | undefined): boolean => {
-  const props = isObject(def) && isObject(def['properties']) ? def['properties'] : {};
+/** The L2 problems of one Authored class def, by check name. */
+function authoredProblems(name: string, def: JsonObject): string[] {
+  const props = isObject(def['properties']) ? def['properties'] : {};
+  const text = props['text'];
+  const spec = authoredName(name);
+  const md = isObject(text) && text['x-oc-format'] === 'md_inert';
+  return [...sourceProblems(props, spec), ...textProblems(text, spec), ...(isMdName(name) === md ? [] : ['md-inert']), ...shapeProblems(name, def, props)];
+}
+
+/** The Withheld: a closed object of exactly placeholder (the const WITHHELD string) and reason_code (a HostCode string enum), both required. */
+function isWithheld(set: SchemaSet, def: JsonValue | undefined): boolean {
+  if (!isObject(def)) return false;
+  const props = isObject(def['properties']) ? def['properties'] : {};
   const tag = props['placeholder'];
-  const required = isObject(def) ? def['required'] : undefined;
-  return (
-    isObject(def) && def['type'] === 'object' && def['additionalProperties'] === false && isObject(tag) && tag['type'] === 'string' && tag['const'] === 'WITHHELD' && Object.keys(tag).length === 2 && Array.isArray(required) && required.includes('placeholder') && required.includes('reason_code') && 'reason_code' in props
-  );
-};
+  const code = isObject(props['reason_code']) ? deref(set, COMMON, props['reason_code'])?.node : undefined;
+  const required = def['required'];
+  const typed = def['type'] === 'object' && def['additionalProperties'] === false;
+  const placeholder = isObject(tag) && tag['type'] === 'string' && tag['const'] === 'WITHHELD' && Object.keys(tag).length === 2;
+  const exact = Object.keys(props).sort(byCodeUnit).join(',') === 'placeholder,reason_code' && Array.isArray(required) && required.includes('placeholder') && required.includes('reason_code');
+  return typed && placeholder && exact && code !== undefined && code['type'] === 'string' && Array.isArray(code['enum']) && code['enum'].length > 0;
+}
+
+/** The def ids a wrapper branch names: a branch that is exactly one `$ref`, resolved from common, else nothing. */
+function branchIds(set: SchemaSet, branch: JsonValue): string[] {
+  if (!isObject(branch) || Object.keys(branch).length !== 1) return [];
+  return deref(set, COMMON, branch)?.ids ?? [];
+}
 
 /** `{oneOf: [{$ref: Authored class}, {$ref: Withheld}]}` and nothing more, in either order, each branch resolved from common to its full id. */
 function isWrapperDef(set: SchemaSet, def: JsonObject, plain: ReadonlySet<string>): boolean {
   const one = def['oneOf'];
-  const ids = Array.isArray(one) ? one.map((b) => (isObject(b) && Object.keys(b).length === 1 ? deref(set, COMMON, b)?.ids ?? [] : [])) : [];
+  const ids = Array.isArray(one) ? one.map((b) => branchIds(set, b)) : [];
   const keys = Object.keys(def).filter((k) => k !== '$comment');
   return keys.length === 1 && ids.length === 2 && ids.filter((c) => c.length === 1 && plain.has(c[0]!)).length === 1 && ids.filter((c) => c.length === 1 && c[0] === WITHHELD_ID).length === 1;
 }
@@ -447,7 +802,7 @@ function computeClasses(set: SchemaSet): Classes {
     all.filter(([n, d]) => isObject(d) && isAuthoredName(n) && !isWrapperName(n) && authoredProblems(n, d).length === 0).map(([n]) => idOf(n))
   );
   const plain = new Set([...authored].filter((id) => all.some(([n, d]) => idOf(n) === id && isObject(d) && d['type'] === 'object')));
-  const withheld = isWithheld(all.find(([n]) => n === 'Withheld')?.[1]);
+  const withheld = isWithheld(set, all.find(([n]) => n === 'Withheld')?.[1]);
   const wrappers = new Set(
     withheld ? all.filter(([n, d]) => isObject(d) && isAuthoredName(n) && isWrapperName(n) && isWrapperDef(set, d, plain)).map(([n]) => idOf(n)) : []
   );
@@ -455,27 +810,35 @@ function computeClasses(set: SchemaSet): Classes {
 }
 
 const AUTHORED_MESSAGES: Readonly<Record<string, string>> = {
-  source: 'an Authored needs a non-empty source enum that is a subset of builtin, operator, orchestrator, sandbox',
+  name: 'an Authored class is named Authored or authored_<kind>_<letters>[_md][_n], the letters among b, o, r, s',
+  source: 'the source enum of an Authored is a non-empty subset of the sources its name states by letter, in the order of the name',
   bounds: 'an Authored text needs a maxLength (code points) and an x-oc-max-bytes of at least that many bytes',
+  'text-type': 'an Authored text has type "string" exactly, never nullable',
+  kind: 'an Authored kind has no design ceiling in AUTHORED_CEILINGS',
+  ceiling: 'an Authored text is above the design ceiling of its kind (1.1), in code points or bytes',
+  properties: 'an Authored has exactly the properties text, source and truncated',
+  truncated: 'the truncated of an Authored is exactly {type: boolean}',
   'md-inert': 'x-oc-format "md_inert" belongs to the _md classes and to no other',
   required: 'an Authored requires text, source and truncated',
   closed: 'an Authored is a closed object with no `placeholder` property',
   type: 'an Authored has type "object" (a `_n` class may also be null)'
 };
 
-function ruleL2(ctx: Ctx): void {
-  const all = commonDefs(ctx.set);
-  for (const [name, def] of all) {
+function ruleL2Classes(ctx: Ctx): void {
+  for (const [name, def] of commonDefs(ctx.set)) {
     if (!isAuthoredName(name)) continue;
     const where = idOf(name);
-    if (isWrapperName(name)) {
-      if (!ctx.classes.wrappers.has(where)) ctx.add('L2', 'wrapper', where, 'a _w def is exactly a oneOf of one Authored class of common and the Withheld of common, and nothing else');
-    } else
+    if (!isWrapperName(name)) {
       for (const check of isObject(def) ? authoredProblems(name, def) : ['source']) ctx.add('L2', check, where, AUTHORED_MESSAGES[check]!);
+    } else if (!ctx.classes.wrappers.has(where)) {
+      ctx.add('L2', 'wrapper', where, 'a _w def is exactly a oneOf of one Authored class of common and the Withheld of common, and nothing else');
+    }
   }
   if (!ctx.classes.withheld) ctx.add('L2', 'withheld', WITHHELD_ID, 'Withheld must be a closed object requiring placeholder (const WITHHELD) and reason_code');
-  // a nullable `_n` class is for the label of an action (open question 3) and nowhere else: a must-display field that could be null would
-  // show nothing at all
+}
+
+/** A nullable `_n` class is for the label of an action (open question 3) and nowhere else: a must-display field that could be null would show nothing at all. */
+function ruleL2Nullable(ctx: Ctx): void {
   const actionItems = new Set<JsonObject>(actionLists(ctx).flatMap((l) => l.leaves.map((x) => x.node)));
   for (const v of ctx.visits) {
     // by name, so that a nullable class that fails L2 is refused in the wrong position as well
@@ -485,37 +848,128 @@ function ruleL2(ctx: Ctx): void {
     if (!label || !actionItems.has(v.parent!) || !Array.isArray(required) || !required.includes('action_id'))
       ctx.add('L2', 'nullable-position', v.path, 'a nullable (_n) Authored may be used only as the `label` of an action: an item of an action list that requires its action_id');
   }
-  // an _md position names an _md class, and only an _md position does (an OperatorInput request field is not Authored: L1 holds it)
+}
+
+/** An _md position names an _md class, and only an _md position does (an OperatorInput request field is not Authored: L1 holds it). */
+function ruleL2MdPositions(ctx: Ctx): void {
   for (const v of ctx.visits) {
     const r = v.prop === null ? null : deref(ctx.set, v.file, v.node);
-    if (r === null) continue;
-    const ids = r.ids.filter((id) => ctx.classes.authored.has(id) || ctx.classes.wrappers.has(id));
+    const ids = r === null ? [] : r.ids.filter((id) => ctx.classes.authored.has(id) || ctx.classes.wrappers.has(id));
     if (ids.length === 0) continue;
     const md = ids.some((id) => isMdName(id.split('/').pop()!));
     if (md !== v.prop!.endsWith('_md')) ctx.add('L2', 'md-position', v.path, `the position ${v.prop} is ${md ? 'an _md class but is not named _md' : 'named _md but is not an _md class'}`);
   }
 }
 
+/** `x-oc-format` takes only the registered value, and sits only on the text of an `_md` Authored class of common. */
+function ruleL2Formats(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    if (!('x-oc-format' in v.node)) continue;
+    const value = v.node['x-oc-format'];
+    const onMdText = v.file === COMMON && v.prop === 'text' && v.parentPath === rootPath(v) && isAuthoredName(v.root) && !isWrapperName(v.root) && isMdName(v.root);
+    if (typeof value !== 'string' || !FORMATS.has(value) || !onMdText)
+      ctx.add('L2', 'format', v.path, `x-oc-format ${JSON.stringify(value)} is allowed only as ${[...FORMATS].join(', ')} on the text of an _md Authored class of common`);
+  }
+}
+
+/** Not a def id: what a position's collection holds where it stopped at the depth limit, so that the stop is seen and never silent. */
+const DEPTH_STOP = '#depth-limit';
+
+/**
+ * Every def a position names, through `$ref`, each `oneOf` branch and an array's items, down to 16 levels of nesting (the depth of JSON the
+ * contract allows, so a file of nested arrays inline never reaches it, and only a chain of defs can). Below that it holds DEPTH_STOP.
+ */
+function defIdsIn(ctx: Ctx, file: string, node: JsonObject, depth: number): string[] {
+  const r = deref(ctx.set, file, node);
+  if (depth > MAX_DEPTH) return [DEPTH_STOP];
+  if (r === null) return [];
+  const one = r.node['oneOf'];
+  const items = r.node['items'];
+  const below = [...(Array.isArray(one) ? one : []), ...(isObject(items) ? [items] : [])].filter(isObject);
+  return [...r.ids, ...below.flatMap((b) => defIdsIn(ctx, r.file, b, depth + 1))];
+}
+
+/** The Authored classes a position holds, in any of those shapes. */
+function authoredIdsAt(ctx: Ctx, v: Visit): string[] {
+  return defIdsIn(ctx, v.file, v.node, 0).filter((id) => ctx.classes.authored.has(id) || ctx.classes.wrappers.has(id));
+}
+
+/** The kind of an Authored class (or its wrapper) by id. */
+function kindOfId(id: string): string | undefined {
+  const name = id.split('/').pop()!;
+  return authoredName(isWrapperName(name) ? name.slice(0, -2) : name)?.kind;
+}
+
+/** A property holds the Authored kind its name is listed with, and only a listed property holds an Authored at all. */
+function ruleL2Positions(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    if (v.prop !== null && defIdsIn(ctx, v.file, v.node, 0).includes(DEPTH_STOP))
+      ctx.add('L2', 'position-depth', v.path, `this property nests lists or unions deeper than ${MAX_DEPTH} levels: what is below is not read, so no Authored may sit there`);
+    const ids = v.prop === null ? [] : authoredIdsAt(ctx, v);
+    if (ids.length === 0) continue;
+    const expected = POSITION_KINDS.get(v.prop!);
+    const wrong = ids.find((id) => kindOfId(id) !== expected);
+    if (expected === undefined) ctx.add('L2', 'position-unlisted', v.path, `property ${v.prop} holds an Authored but is not in POSITION_KINDS: a new Authored position is a decision for this guard file first`);
+    else if (wrong !== undefined) ctx.add('L2', 'position-kind', v.path, `property ${v.prop} is the ${expected} kind, and holds ${wrong} (the ${kindOfId(wrong)} kind)`, { cls: wrong });
+  }
+}
+
+/** The letters of the sources a class (or its wrapper) allows, in the order b, o, r, s. Only valid classes are asked, and a valid class has its source enum. */
+function sourceLettersOf(set: SchemaSet, id: string): string {
+  const name = id.split('/').pop()!;
+  const def = commonDefs(set).find(([n]) => n === (isWrapperName(name) ? name.slice(0, -2) : name))![1] as JsonObject;
+  const sources = ((def['properties'] as JsonObject)['source'] as JsonObject)['enum'] as JsonValue[];
+  return [...SOURCE_BY_LETTER].filter(([, word]) => sources.includes(word)).map(([letter]) => letter).join('');
+}
+
+/**
+ * Each Authored position allows the sources frozen for it in POSITION_SOURCES, and a subset of them: a schema may narrow a position and may
+ * not widen it, by moving it to another class, by renaming a class, or by widening the class's own sources. A position that is not in the
+ * table is a new Authored position, and is a decision for this guard file first (DP-48).
+ */
+function ruleL2PositionSources(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    const ids = v.prop === null ? [] : authoredIdsAt(ctx, v);
+    if (ids.length === 0) continue;
+    const held = [...'bors'].filter((l) => ids.some((id) => sourceLettersOf(ctx.set, id).includes(l))).join('');
+    const allowed = POSITION_SOURCES.get(v.path);
+    if (allowed === undefined) ctx.add('L2', 'position-source-unlisted', v.path, `this Authored position (sources ${held}) is not in POSITION_SOURCES: a new position is a decision for this guard file first`, { values: [held] });
+    else if ([...held].some((l) => !allowed.includes(l))) ctx.add('L2', 'position-source', v.path, `this position allows the sources ${allowed} and holds ${ids.join(', ')} (sources ${held}): a schema may narrow a position, never widen it`);
+  }
+}
+
+function ruleL2(ctx: Ctx): void {
+  ruleL2Classes(ctx);
+  ruleL2Positions(ctx);
+  ruleL2PositionSources(ctx);
+  ruleL2Nullable(ctx);
+  ruleL2MdPositions(ctx);
+  ruleL2Formats(ctx);
+}
+
 // ---- L3 -----------------------------------------------------------------------------------------------------------
+
+/** The token finding of one enum: the finding carries every value, so that an exception with its own grammar can replace the token rule only if all of them match it. */
+function tokenProblem(ctx: Ctx, v: Visit): void {
+  const values = v.node['enum'];
+  const all = Array.isArray(values) ? values.map(String) : ['<not a list>'];
+  const bad = Array.isArray(values) ? values.filter((x) => typeof x !== 'string' || !TOKEN.test(x)).map(String) : all;
+  if (bad.length > 0) ctx.add('L3', 'token', v.path, `HostCode values must match ^[a-z][a-z0-9_]{1,39}$: ${JSON.stringify(bad).slice(0, 120)}`, { values: all });
+}
 
 function ruleL3(ctx: Ctx): number {
   let codes = 0;
   for (const v of ctx.visits) {
     const n = v.node;
+    if (Array.isArray(n['enum']) && n['enum'].length === 0) ctx.add('L3', 'empty-enum', v.path, 'an enum with no member accepts no instance at all');
     // a string, or an enum that names no type (it would otherwise escape the rule)
     if (!hasType(n, 'string') && !('enum' in n && typesOf(n).length === 0)) continue;
     const authority = n['x-oc-authority'];
-    if (!('enum' in n)) {
-      if (authority !== undefined) ctx.add('L3', 'not-enum', v.path, 'a HostCode is a closed enum: x-oc-authority on a string that is not one');
-      continue;
-    }
-    codes++;
-    if (typeof authority !== 'boolean') ctx.add('L3', 'authority', v.path, 'a HostCode enum declares x-oc-authority as true or false');
-    const values = n['enum'];
-    const all = Array.isArray(values) ? values.map(String) : ['<not a list>'];
-    const bad = Array.isArray(values) ? values.filter((x) => typeof x !== 'string' || !TOKEN.test(x)).map(String) : all;
-    // the finding carries every value: an exception with its own grammar replaces the token rule only if all of them match it
-    if (bad.length > 0) ctx.add('L3', 'token', v.path, `HostCode values must match ^[a-z][a-z0-9_]{1,39}$: ${JSON.stringify(bad).slice(0, 120)}`, all);
+    if ('enum' in n) {
+      codes++;
+      if (typeof authority !== 'boolean') ctx.add('L3', 'authority', v.path, 'a HostCode enum declares x-oc-authority as true or false');
+      tokenProblem(ctx, v);
+    } else if (authority !== undefined) ctx.add('L3', 'not-enum', v.path, 'a HostCode is a closed enum: x-oc-authority on a string that is not one');
   }
   return codes;
 }
@@ -536,32 +990,46 @@ function isTextSafe(classes: Classes, set: SchemaSet, file: string, node: JsonOb
   if (r.ids.some((id) => classes.authored.has(id) || classes.wrappers.has(id) || (id === WITHHELD_ID && classes.withheld))) return true;
   if (isClosedCode(r.node)) return true;
   const items = r.node['items'];
-  return hasType(r.node, 'array') && isObject(items) && depth < 4 && isTextSafe(classes, set, r.file, items, depth + 1);
+  // a list and nothing else: a `["array","string"]` would also admit a bare string
+  return r.node['type'] === 'array' && isObject(items) && depth < 4 && isTextSafe(classes, set, r.file, items, depth + 1);
 }
 
 function ruleL4(ctx: Ctx): void {
   for (const v of ctx.visits) {
     if (v.prop === null || !FREE_TEXT_NAMES.has(v.prop)) continue;
     if (v.file === COMMON && v.prop === 'text' && v.parentPath === rootPath(v) && isAuthoredName(v.root) && !isWrapperName(v.root)) continue; // Authored.text is the class itself
-    if (!isTextSafe(ctx.classes, ctx.set, v.file, v.node))
-      ctx.add('L4', 'free-text', v.path, `property ${v.prop} must be Authored, Withheld, a typed list of them or a closed code`);
+    if (!isTextSafe(ctx.classes, ctx.set, v.file, v.node)) {
+      const cls = deref(ctx.set, v.file, v.node)?.ids.at(-1);
+      ctx.add('L4', 'free-text', v.path, `property ${v.prop} must be Authored, Withheld, a typed list of them or a closed code`, cls === undefined ? {} : { cls });
+    }
   }
 }
 
 // ---- L5 -----------------------------------------------------------------------------------------------------------
+
+/** `type: "object"` exactly; a nullable `_n` Authored class of common may also be null. */
+function isObjectType(v: Visit): boolean {
+  const nullableClass = v.file === COMMON && v.path === rootPath(v) && v.root.endsWith('_n') && isAuthoredName(v.root);
+  return v.node['type'] === 'object' || (nullableClass && typesOf(v.node).length === 2 && hasType(v.node, 'object') && hasType(v.node, 'null'));
+}
+
+/** The L5 problems of one object-like schema: a type, closed, a required list of its own properties, and property names that are wholly the grammar. */
+function objectProblems(ctx: Ctx, v: Visit, props: JsonObject | null): void {
+  const n = v.node;
+  const required = n['required'];
+  if (!isObjectType(v)) ctx.add('L5', 'type', v.path, 'an object schema has type "object" exactly (only a _n class of common is also null)');
+  if (n['additionalProperties'] !== false) ctx.add('L5', 'closed', v.path, 'an object must set additionalProperties to false');
+  if (!Array.isArray(required) || !required.every((r) => typeof r === 'string' && props !== null && Object.hasOwn(props, r)))
+    ctx.add('L5', 'required', v.path, 'an object needs a required list naming only its own properties');
+  for (const k of Object.keys(props ?? {})) if (!PROPERTY_NAME.test(k)) ctx.add('L5', 'name', `${v.path}/properties/${k}`, `property name ${JSON.stringify(k)} is not wholly ^[a-z][a-z0-9_]{0,47}$`);
+}
 
 function ruleL5(ctx: Ctx): void {
   for (const v of ctx.visits) {
     const n = v.node;
     const props = isObject(n['properties']) ? n['properties'] : null;
     // anything that looks like an object schema, typed or not: an open map has no `properties` at all
-    if (!hasType(n, 'object') && props === null && !('additionalProperties' in n) && !('required' in n)) continue;
-    const required = n['required'];
-    if (!hasType(n, 'object')) ctx.add('L5', 'type', v.path, 'an object schema must say type object (or a nullable one)');
-    if (n['additionalProperties'] !== false) ctx.add('L5', 'closed', v.path, 'an object must set additionalProperties to false');
-    if (!Array.isArray(required) || !required.every((r) => typeof r === 'string' && props !== null && Object.hasOwn(props, r)))
-      ctx.add('L5', 'required', v.path, 'an object needs a required list naming only its own properties');
-    for (const k of Object.keys(props ?? {})) if (!PROPERTY_NAME.test(k)) ctx.add('L5', 'name', `${v.path}/properties/${k}`, `property name ${JSON.stringify(k)} is not wholly ^[a-z][a-z0-9_]{0,47}$`);
+    if (hasType(n, 'object') || props !== null || 'additionalProperties' in n || 'required' in n) objectProblems(ctx, v, props);
   }
 }
 
@@ -670,7 +1138,7 @@ const ESCAPE = /\\u\{([0-9a-fA-F]{1,8})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2}
 /** The text with `\uXXXX`, `\u{X}` and `\xXX` escapes decoded, so that an escaped needle reads as the needle. */
 function unescaped(text: string): string {
   return text.replace(ESCAPE, (_m, a?: string, b?: string, c?: string) => {
-    const cp = parseInt((a ?? b ?? c)!, 16);
+    const cp = Number.parseInt((a ?? b ?? c)!, 16);
     return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
   });
 }
@@ -704,7 +1172,7 @@ export function scanForFixtureMarker(files: readonly TreeFile[]): Finding[] {
 /** Every file under `dir` (paths relative to it, `/`-separated, sorted); an entry that is not a plain file or directory is an error. */
 export function readTree(dir: string, base: string = dir): TreeFile[] {
   const out: TreeFile[] = [];
-  for (const name of readdirSync(dir).sort()) {
+  for (const name of readdirSync(dir).sort(byCodeUnit)) {
     const full = join(dir, name);
     const st = lstatSync(full);
     if (st.isDirectory()) out.push(...readTree(full, base));
@@ -726,7 +1194,8 @@ interface Leaf {
 function leavesOf(set: SchemaSet, file: string, node: JsonObject, where: string, depth = 0): Leaf[] {
   const r = deref(set, file, node);
   if (r === null || depth > 16) return [];
-  const here = r.chain.length > 0 ? `${r.file}#/$defs/${r.chain[r.chain.length - 1]}` : where;
+  const last = r.chain.at(-1);
+  const here = last === undefined ? where : `${r.file}#/$defs/${last}`;
   const one = r.node['oneOf'];
   if (!Array.isArray(one)) return [{ file: r.file, where: here, node: r.node }];
   return one.flatMap((b, i) => (isObject(b) ? leavesOf(set, r.file, b, `${here}/oneOf/${i}`, depth + 1) : []));
@@ -766,7 +1235,7 @@ function ruleL12(ctx: Ctx): number {
     const candidates = new Set(branches.flat().flatMap((l) => (isObject(l.node['properties']) ? Object.keys(l.node['properties']) : [])));
     const splits = (prop: string): boolean => {
       const values = branches.map((leaves) => leaves.map((l) => tagOf(ctx.set, l, prop)));
-      if (values.some((vals) => vals.length === 0 || vals.some((x) => x === undefined))) return false;
+      if (values.some((vals) => vals.length === 0 || vals.includes(undefined))) return false;
       const per = values.map((vals) => new Set(vals.map((x) => JSON.stringify(x))));
       return per.every((s) => s.size === 1) && new Set(per.map((s) => [...s][0])).size === per.length;
     };
@@ -812,7 +1281,7 @@ function actionLists(ctx: Ctx): ActionList[] {
 function ruleL11(ctx: Ctx): number {
   const lists = actionLists(ctx);
   for (const { v, target, leaves } of lists) {
-    if (!hasType(target.node, 'array') || !(bound(target.node, 'maxItems') <= MAX_ACTIONS))
+    if (target.node['type'] !== 'array' || bound(target.node, 'maxItems') > MAX_ACTIONS)
       ctx.add('L11', 'max-items', v.path, `an action list must be an array with maxItems at most ${MAX_ACTIONS}`);
     const closed = (l: Leaf): boolean => {
       const props = isObject(l.node['properties']) ? l.node['properties'] : {};
@@ -856,39 +1325,80 @@ export function boundViews(set: SchemaSet, add: Add = () => undefined): BoundVie
   return out;
 }
 
+interface Expansion {
+  readonly set: SchemaSet;
+  readonly out: Map<string, string>;
+}
+
+const objectish = (n: JsonObject): boolean => 'properties' in n || 'oneOf' in n || hasType(n, 'object');
+
+/** The label of a leaf field: its class, or what kind of value it is. */
+function leafLabel(n: JsonObject): string {
+  if ('enum' in n) return 'enum';
+  return 'const' in n ? 'const' : typesOf(n).join('|');
+}
+
+/** A class is shown whole: an Authored (and its wrappers), the Withheld, and a scalar of common. Any other composite is expanded into the fields it holds. */
+function isWholeClass(file: string, name: string, node: JsonObject): boolean {
+  return file === COMMON && (isAuthoredName(name) || name === 'Withheld' || !objectish(node));
+}
+
+function expandRef(x: Expansion, ref: string, f: string, prefix: string, depth: number): void {
+  const t = lookup(x.set, f, ref);
+  if (t === null || isWholeClass(t.file, t.name, t.node) || depth > 24) x.out.set(prefix, t?.name ?? 'unresolved');
+  else expand(x, t.node, t.file, prefix, depth + 1);
+}
+
+/** An element that is an object is expanded; an array of scalars, of Authored values or of a common class is named by the array path. */
+function expandList(x: Expansion, items: JsonObject, f: string, prefix: string, depth: number): void {
+  const r = deref(x.set, f, items);
+  const last = r?.chain.at(-1);
+  const whole = r !== null && last !== undefined && isWholeClass(r.file, last, r.node);
+  if (r !== null && objectish(r.node) && !whole) expand(x, items, f, `${prefix}/*`, depth + 1);
+  else x.out.set(prefix, 'list');
+}
+
+function expandBranches(x: Expansion, one: JsonValue[], f: string, prefix: string, depth: number): void {
+  for (const b of one) if (isObject(b)) expand(x, b, f, prefix, depth + 1);
+}
+
+function expandMembers(x: Expansion, props: JsonObject, f: string, prefix: string, depth: number): void {
+  for (const [k, v] of Object.entries(props)) if (isObject(v)) expand(x, v, f, `${prefix}/${k}`, depth + 1);
+}
+
+function expand(x: Expansion, n: JsonObject, f: string, prefix: string, depth: number): void {
+  const ref = n['$ref'];
+  if (typeof ref === 'string') {
+    expandRef(x, ref, f, prefix, depth);
+    return;
+  }
+  const one = n['oneOf'];
+  const props = n['properties'];
+  const items = n['items'];
+  const isList = hasType(n, 'array');
+  if (Array.isArray(one)) expandBranches(x, one, f, prefix, depth);
+  if (isObject(props)) expandMembers(x, props, f, prefix, depth);
+  if (isList && isObject(items)) expandList(x, items, f, prefix, depth);
+  if (!Array.isArray(one) && !isObject(props) && !isList) x.out.set(prefix, leafLabel(n));
+}
+
 /** Every projected path of a view with its class label (array of objects: one path per element property; `*` is any index). */
 export function projectedPaths(set: SchemaSet, file: string, node: JsonObject): Map<string, string> {
-  const out = new Map<string, string>();
-  const objectish = (n: JsonObject): boolean => 'properties' in n || 'oneOf' in n || hasType(n, 'object');
-  const expand = (n: JsonObject, f: string, prefix: string, depth: number): void => {
-    const ref = n['$ref'];
-    if (typeof ref === 'string') {
-      const t = lookup(set, f, ref);
-      // a def of another file (common) is a class: shown whole, never expanded
-      if (t === null || t.file !== file || depth > 24) out.set(prefix, t === null ? 'unresolved' : t.name);
-      else expand(t.node, t.file, prefix, depth + 1);
-      return;
-    }
-    const one = n['oneOf'];
-    const props = n['properties'];
-    if (Array.isArray(one)) for (const b of one) if (isObject(b)) expand(b, f, prefix, depth + 1);
-    if (isObject(props)) for (const [k, v] of Object.entries(props)) if (isObject(v)) expand(v, f, `${prefix}/${k}`, depth + 1);
-    const items = n['items'];
-    if (hasType(n, 'array') && isObject(items)) {
-      const r = deref(set, f, items);
-      // an element that is an object is expanded; an array of scalars, of Authored values or of a common class is named by the array path
-      if (r !== null && r.file === file && objectish(r.node)) expand(items, f, `${prefix}/*`, depth + 1);
-      else out.set(prefix, 'list');
-    }
-    if (!Array.isArray(one) && !isObject(props) && !hasType(n, 'array')) out.set(prefix, 'enum' in n ? 'enum' : 'const' in n ? 'const' : typesOf(n).join('|'));
-  };
+  const x: Expansion = { set, out: new Map<string, string>() };
   const props = node['properties'];
-  if (isObject(props)) for (const [k, v] of Object.entries(props)) if (isObject(v)) expand(v, file, `/${k}`, 0);
-  return out;
+  if (isObject(props)) for (const [k, v] of Object.entries(props)) if (isObject(v)) expand(x, v, file, `/${k}`, 0);
+  return x.out;
 }
 
 function pathList(value: JsonValue | undefined): string[] | null {
   return Array.isArray(value) && value.every((p) => typeof p === 'string' && PATH.test(p)) ? (value as string[]) : null;
+}
+
+/** The next schema down a pointer segment: `*` is the items, a name is a property. */
+function stepInto(node: JsonObject, seg: string): JsonValue | undefined {
+  if (seg === '*') return node['items'];
+  const props = node['properties'];
+  return isObject(props) ? props[seg] : undefined;
 }
 
 function nodeAt(set: SchemaSet, file: string, view: JsonObject, path: string): JsonObject | null {
@@ -898,65 +1408,92 @@ function nodeAt(set: SchemaSet, file: string, view: JsonObject, path: string): J
     const r: Resolved | null = isObject(cur) ? deref(set, f, cur) : null;
     if (r === null) return null;
     f = r.file;
-    const props: JsonValue | undefined = r.node['properties'];
-    cur = seg === '*' ? r.node['items'] : isObject(props) ? props[seg] : undefined;
+    cur = stepInto(r.node, seg);
   }
   return isObject(cur) ? deref(set, f, cur)?.node ?? null : null;
 }
 
-function checkView(ctx: Ctx, view: BoundView): void {
-  const { set, add } = ctx;
-  const projected = projectedPaths(set, view.file, view.node);
-  const mustRaw = view.node['x-oc-must-display'];
-  const coveredRaw = view.node['x-oc-covered-not-shown'];
-  const digestRaw = view.node['x-oc-digest-covers'];
-  const must = pathList(mustRaw);
-  if (must === null) add('L10', 'must-display', view.path, 'x-oc-must-display must be a list of path pointers');
-  const covered = Array.isArray(coveredRaw) ? coveredRaw : null;
-  if (covered === null) add('L10', 'covered-not-shown', view.path, 'x-oc-covered-not-shown must be a list of {path, reason}');
-  const digest = isObject(digestRaw) ? digestRaw : null;
-  if (digest === null) add('L10', 'digest-covers', view.path, 'x-oc-digest-covers must be an object (empty when the view has no digest)');
-  const shown = new Set(must ?? []);
-  const omitted = new Map<string, string>();
-  const known = (path: string, what: string): void => {
-    if (!projected.has(path)) add('L10', 'unknown-path', view.path, `${what} names ${path}, which is not a projected field of this view`);
-  };
-  for (const p of must ?? []) known(p, 'x-oc-must-display');
-  for (const e of covered ?? []) {
-    const ok = isObject(e) && typeof e['path'] === 'string' && PATH.test(e['path']);
-    const reason = ok ? e['reason'] : undefined;
-    const keys = isObject(e) ? Object.keys(e).sort().join(',') : '';
-    if (!ok || !REASONS.includes(reason as string) || keys !== (reason === 'indirection' ? 'path,reason,resolves_to' : 'path,reason')) {
-      add('L10', 'entry-shape', view.path, `a covered-not-shown entry is {path, reason} with reason one of ${REASONS.join(', ')}, plus resolves_to if and only if the reason is indirection: ${JSON.stringify(e).slice(0, 100)}`);
-      continue;
-    }
-    const entry = e as JsonObject;
-    const path = entry['path'] as string;
-    if (omitted.has(path)) add('L10', 'duplicate', view.path, `${path} is listed twice on x-oc-covered-not-shown`);
-    omitted.set(path, reason as string);
-    known(path, 'x-oc-covered-not-shown');
-    if (shown.has(path)) add('L10', 'both', view.path, `${path} is both displayed and omitted`);
-    if (reason === 'indirection' && !(typeof entry['resolves_to'] === 'string' && shown.has(entry['resolves_to'])))
-      add('L10', 'indirection', view.path, `the indirection at ${path} must resolve to a field of x-oc-must-display`);
-    if (reason === 'format' && !('const' in (nodeAt(set, view.file, view.node, path) ?? {})))
-      add('L10', 'format', view.path, `the format omission at ${path} must be a schema const`);
+interface ViewCheck {
+  readonly ctx: Ctx;
+  readonly view: BoundView;
+  readonly projected: Map<string, string>;
+  readonly shown: Set<string>;
+  readonly omitted: Map<string, string>;
+}
+
+function unknownPath(c: ViewCheck, path: string, what: string): void {
+  if (!c.projected.has(path)) c.ctx.add('L10', 'unknown-path', c.view.path, `${what} names ${path}, which is not a projected field of this view`);
+}
+
+/** A covered-not-shown entry is {path, reason} (plus resolves_to if and only if the reason is indirection) with a closed reason. */
+function entryShape(e: JsonValue): { path: string; reason: string; entry: JsonObject } | null {
+  const ok = isObject(e) && typeof e['path'] === 'string' && PATH.test(e['path']);
+  const reason = ok ? e['reason'] : undefined;
+  const keys = isObject(e) ? Object.keys(e).sort(byCodeUnit).join(',') : '';
+  const wanted = reason === 'indirection' ? 'path,reason,resolves_to' : 'path,reason';
+  return ok && typeof reason === 'string' && REASONS.includes(reason) && keys === wanted ? { path: e['path'] as string, reason, entry: e } : null;
+}
+
+function checkEntry(c: ViewCheck, e: JsonValue): void {
+  const { ctx, view } = c;
+  const shape = entryShape(e);
+  if (shape === null) {
+    ctx.add('L10', 'entry-shape', view.path, `a covered-not-shown entry is {path, reason} with reason one of ${REASONS.join(', ')}, plus resolves_to if and only if the reason is indirection: ${JSON.stringify(e).slice(0, 100)}`);
+    return;
   }
-  if (new Set(must ?? []).size !== (must ?? []).length) add('L10', 'duplicate', view.path, 'x-oc-must-display lists a path twice');
+  const { path, reason, entry } = shape;
+  if (c.omitted.has(path)) ctx.add('L10', 'duplicate', view.path, `${path} is listed twice on x-oc-covered-not-shown`);
+  c.omitted.set(path, reason);
+  unknownPath(c, path, 'x-oc-covered-not-shown');
+  if (c.shown.has(path)) ctx.add('L10', 'both', view.path, `${path} is both displayed and omitted`);
+  const target = entry['resolves_to'];
+  if (reason === 'indirection' && !(typeof target === 'string' && c.shown.has(target)))
+    ctx.add('L10', 'indirection', view.path, `the indirection at ${path} must resolve to a field of x-oc-must-display`);
+  if (reason === 'format' && !('const' in (nodeAt(ctx.set, view.file, view.node, path) ?? {})))
+    ctx.add('L10', 'format', view.path, `the format omission at ${path} must be a schema const`);
+}
+
+/** The digest keys: one of the named digest fields (a HostDigest of the view), covering something. Any other field named here would escape the display rule. */
+function checkDigests(c: ViewCheck, digest: JsonObject | null): Set<string> {
+  const { ctx, view } = c;
   const covers = new Set<string>();
   for (const [digestPath, list] of Object.entries(digest ?? {})) {
     covers.add(digestPath);
-    known(digestPath, 'x-oc-digest-covers');
-    // a digest is one of the named digest fields (a HostDigest of the view) and covers something: any other field named here would escape the display rule
-    if (!DIGEST_FIELDS.includes(digestPath) || (projected.has(digestPath) && projected.get(digestPath) !== 'HostDigest'))
-      add('L10', 'digest-field', view.path, `${digestPath} is not a digest field: x-oc-digest-covers may name only ${DIGEST_FIELDS.join(', ')}, each a HostDigest`);
+    unknownPath(c, digestPath, 'x-oc-digest-covers');
+    if (!DIGEST_FIELDS.includes(digestPath) || (c.projected.has(digestPath) && c.projected.get(digestPath) !== 'HostDigest'))
+      ctx.add('L10', 'digest-field', view.path, `${digestPath} is not a digest field: x-oc-digest-covers may name only ${DIGEST_FIELDS.join(', ')}, each a HostDigest`);
     const inner = pathList(list);
-    if (inner === null) add('L10', 'digest-covers', view.path, `the digest ${digestPath} must list path pointers`);
-    else if (inner.length === 0) add('L10', 'digest-covers', view.path, `the digest ${digestPath} covers nothing`);
-    for (const p of inner ?? []) known(p, `x-oc-digest-covers ${digestPath}`);
+    if (inner === null) ctx.add('L10', 'digest-covers', view.path, `the digest ${digestPath} must list path pointers`);
+    else if (inner.includes(digestPath)) ctx.add('L10', 'digest-covers', view.path, `the digest ${digestPath} covers itself, and covers nothing else by that`);
+    else if (inner.length === 0) ctx.add('L10', 'digest-covers', view.path, `the digest ${digestPath} covers nothing`);
+    for (const p of inner ?? []) unknownPath(c, p, `x-oc-digest-covers ${digestPath}`);
   }
-  for (const [path, cls] of projected)
-    if (!covers.has(path) && !shown.has(path) && !omitted.has(path))
-      add('L10', 'not-displayed', view.path, `${path} (${cls}) is projected but neither displayed nor omitted with a closed reason`);
+  return covers;
+}
+
+/** The three annotations of a view, each reported when it is of the wrong shape; a wrong one reads as empty. */
+function readAnnotations(ctx: Ctx, view: BoundView): { must: string[]; covered: JsonValue[]; digest: JsonObject | null } {
+  const must = pathList(view.node['x-oc-must-display']);
+  if (must === null) ctx.add('L10', 'must-display', view.path, 'x-oc-must-display must be a list of path pointers');
+  const coveredRaw = view.node['x-oc-covered-not-shown'];
+  const covered = Array.isArray(coveredRaw) ? coveredRaw : null;
+  if (covered === null) ctx.add('L10', 'covered-not-shown', view.path, 'x-oc-covered-not-shown must be a list of {path, reason}');
+  const digestRaw = view.node['x-oc-digest-covers'];
+  const digest = isObject(digestRaw) ? digestRaw : null;
+  if (digest === null) ctx.add('L10', 'digest-covers', view.path, 'x-oc-digest-covers must be an object (empty when the view has no digest)');
+  return { must: must ?? [], covered: covered ?? [], digest };
+}
+
+function checkView(ctx: Ctx, view: BoundView): void {
+  const { must, covered, digest } = readAnnotations(ctx, view);
+  const c: ViewCheck = { ctx, view, projected: projectedPaths(ctx.set, view.file, view.node), shown: new Set(must), omitted: new Map<string, string>() };
+  for (const p of must) unknownPath(c, p, 'x-oc-must-display');
+  for (const e of covered) checkEntry(c, e);
+  if (c.shown.size !== must.length) ctx.add('L10', 'duplicate', view.path, 'x-oc-must-display lists a path twice');
+  const covers = checkDigests(c, digest);
+  for (const [path, cls] of c.projected)
+    if (!covers.has(path) && !c.shown.has(path) && !c.omitted.has(path))
+      ctx.add('L10', 'not-displayed', view.path, `${path} (${cls}) is projected but neither displayed nor omitted with a closed reason`);
 }
 
 function ruleL10(ctx: Ctx): number {
@@ -1011,10 +1548,7 @@ class Sizer {
 
   node(node: JsonObject, file: string, name: string | null = null): number {
     const ref = node['$ref'];
-    if (typeof ref === 'string') {
-      const t = lookup(this.set, file, ref);
-      return t === null ? this.unresolved(ref) : this.def(t.file, t.name);
-    }
+    if (typeof ref === 'string') return this.reference(file, ref);
     const one = node['oneOf'];
     if (Array.isArray(one)) return Math.max(...one.map((b) => (isObject(b) ? this.node(b, file) : Infinity)));
     if ('const' in node) return bytesOf(node['const'] as JsonValue);
@@ -1022,22 +1556,46 @@ class Sizer {
     if (Array.isArray(values)) return Math.max(...values.map(bytesOf));
     // a node that names no type accepts any JSON, and `number` is a float: neither has a worst case
     const types = typesOf(node);
-    if (types.length === 0 || !types.every((t) => PRICED_TYPES.includes(t))) return Infinity;
-    let n = hasType(node, 'null') ? 4 : 0;
-    if (hasType(node, 'string')) n = Math.max(n, this.string(node, name, file));
-    if (hasType(node, 'integer')) n = Math.max(n, ...['maximum', 'minimum'].map((k) => (Number.isFinite(bound(node, k)) ? String(node[k]).length : Infinity)));
-    if (hasType(node, 'boolean')) n = Math.max(n, 5);
+    return types.length === 0 || !types.every((t) => PRICED_TYPES.has(t)) ? Infinity : this.typed(node, file, name);
+  }
+
+  private reference(file: string, ref: string): number {
+    const t = lookup(this.set, file, ref);
+    return t === null ? this.unresolved(ref) : this.def(t.file, t.name);
+  }
+
+  /** The worst of the types a node allows. */
+  private typed(node: JsonObject, file: string, name: string | null): number {
+    const costs = [hasType(node, 'null') ? 4 : 0, hasType(node, 'boolean') ? 5 : 0];
+    if (hasType(node, 'string')) costs.push(this.string(node, name, file));
+    if (hasType(node, 'integer')) costs.push(this.integer(node));
+    if (hasType(node, 'array')) costs.push(this.list(node, file));
+    if (hasType(node, 'object')) costs.push(this.members(node, file));
+    return Math.max(...costs);
+  }
+
+  /** The widest of the maximum and the minimum, as written; no bound is no size. */
+  private integer(node: JsonObject): number {
+    const width = (key: string): number => {
+      const b = limit(node, key);
+      return Number.isFinite(b) ? String(b).length : Infinity;
+    };
+    return Math.max(width('maximum'), width('minimum'));
+  }
+
+  /** Brackets, commas and `maxItems` worst-case items. */
+  private list(node: JsonObject, file: string): number {
+    const count = bound(node, 'maxItems');
+    if (count === 0) return 2;
     const items = node['items'];
-    if (hasType(node, 'array')) {
-      const count = bound(node, 'maxItems');
-      n = Math.max(n, count === 0 ? 2 : 2 + count * (isObject(items) ? this.node(items, file) : Infinity) + (count - 1));
-    }
+    return 2 + count * (isObject(items) ? this.node(items, file) : Infinity) + (count - 1);
+  }
+
+  /** Braces, commas, and per member its quoted key, colon and worst case, every optional member present. */
+  private members(node: JsonObject, file: string): number {
     const props = node['properties'];
-    if (hasType(node, 'object')) {
-      const entries = isObject(props) ? Object.entries(props) : [];
-      n = Math.max(n, entries.reduce((sum, [k, v]) => sum + k.length + 3 + (isObject(v) ? this.node(v, file) : Infinity), 2 + Math.max(entries.length - 1, 0)));
-    }
-    return n;
+    const entries = isObject(props) ? Object.entries(props) : [];
+    return entries.reduce((sum, [k, v]) => sum + k.length + 3 + (isObject(v) ? this.node(v, file) : Infinity), 2 + Math.max(entries.length - 1, 0));
   }
 
   private unresolved(ref: string): number {
@@ -1056,61 +1614,122 @@ export function identClassProblems(classes: Readonly<Record<string, readonly Cod
   return Object.entries(classes).filter(([, ranges]) => escapes(ranges)).map(([name]) => `${name}: its class admits a character that the serialisers escape (a quote, a backslash or a C0 control)`);
 }
 
-function ruleL9(ctx: Ctx): number {
-  const { set, add } = ctx;
-  const sizer = new Sizer(set, add);
-  const limits = isObject(set.index['limits']) ? set.index['limits'] : {};
-  const dispatch = isObject(set.index['dispatch']) ? set.index['dispatch'] : {};
-  const cap = (key: string): number => {
-    const v = limits[key];
-    if (typeof v === 'number' && Number.isSafeInteger(v)) return v;
-    add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing or not an integer`);
+/**
+ * True when at least `margin` bytes remain under `cap`. An unbounded cap with an unbounded request is Infinity minus Infinity, which is
+ * NaN, and NaN is no room: the comparison is false there, so the caller's finding stands (it is not flipped to `room < margin`, which is
+ * false for NaN too and would pass it).
+ */
+function leavesRoom(cap: number, bytes: number, margin: number): boolean {
+  return cap - bytes >= margin;
+}
+
+interface Budget {
+  readonly ctx: Ctx;
+  readonly sizer: Sizer;
+  readonly caps: { readonly request: number; readonly response: number; readonly event: number; readonly view: number };
+  priced: number;
+}
+
+/** A cap of index.json: an integer, and no higher than the design's (a lower one is a tightening). */
+function readCap(ctx: Ctx, key: string): number {
+  const limits = isObject(ctx.set.index['limits']) ? ctx.set.index['limits'] : {};
+  const v = limits[key];
+  if (typeof v !== 'number' || !Number.isSafeInteger(v)) {
+    ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing or not an integer`);
     return Infinity;
-  };
-  const caps = { request: cap('request_bytes'), response: cap('response_bytes'), event: cap('event_bytes'), view: cap('bound_view_bytes') };
-  let priced = 0;
-  const check = (label: string, ref: unknown, limit: number): number => {
-    const t = typeof ref === 'string' ? lookup(set, '', ref) : null;
-    if (t === null) {
-      add('L9', 'unpriced', label, `${label} does not name a def`);
-      return Infinity;
-    }
-    priced++;
-    const bytes = sizer.def(t.file, t.name);
-    if (bytes > limit) add('L9', 'over-cap', label, `${label}: worst case ${show(bytes)} bytes, over the ${limit} byte cap`);
-    return bytes;
-  };
-  const section = (kind: string): [string, unknown][] => {
-    const m = dispatch[kind];
-    if (isObject(m)) return Object.entries(m);
-    add('L9', 'dispatch', 'index.json#/dispatch', `dispatch.${kind} is missing`);
-    return [];
-  };
-  for (const [op, ref] of section('requests')) {
-    const bytes = check(`request ${op}`, ref, caps.request);
-    if (op !== START_OP) continue;
-    if (!(caps.request - bytes >= START_MARGIN_BYTES))
-      add('L9', 'start-margin', `request ${op}`, `${op} must leave at least ${START_MARGIN_BYTES} bytes under its cap: worst case ${show(bytes)} of ${caps.request}`);
-    // a sixth inputs field, a larger maxLength, a dropped x-oc-max-bytes or a dropped bound each raise the figure above the design's
-    if (!(bytes <= START_WORST_BYTES)) add('L9', 'start-worst', `request ${op}`, `${op} worst case is ${show(bytes)} bytes, above the design's ${START_WORST_BYTES}: a larger request is a decision for the design (tightening needs no change here)`);
   }
-  for (const [op, ref] of section('responses')) check(`response ${op}`, ref, caps.response);
-  for (const [ev, ref] of section('events')) check(`event ${ev}`, ref, caps.event);
-  check('error response', dispatch['errors'], caps.response);
-  for (const view of boundViews(set)) check(`bound view ${view.name}`, `${view.file}#/$defs/${view.name}`, caps.view);
-  for (const problem of identClassProblems(ctx.options.identClasses ?? ASCII_IDENT_CLASSES)) add('L9', 'ident-class', COMMON, problem);
-  const common = set.files[COMMON]?.['$defs'];
+  const pin = LIMIT_PINS.get(key)!;
+  if (v > pin) ctx.add('L9', 'cap-raised', `index.json#/limits/${key}`, `limits.${key} is ${v}, above the design's ${pin}: a larger cap loosens every frame it holds`);
+  return v;
+}
+
+/** The limits the budget does not read (cursor, depth, safe integer): each present, an integer and no higher than its pin; and no key besides the seven. */
+function checkOtherLimits(ctx: Ctx): void {
+  const limits = isObject(ctx.set.index['limits']) ? ctx.set.index['limits'] : {};
+  for (const [key, pin] of LIMIT_PINS) {
+    if (FRAME_CAPS.includes(key)) continue;
+    const v = limits[key];
+    if (typeof v !== 'number' || !Number.isSafeInteger(v)) ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing or not an integer`);
+    else if (v > pin) ctx.add('L9', 'cap-raised', `index.json#/limits/${key}`, `limits.${key} is ${v}, above the design's ${pin}`);
+  }
+  for (const key of Object.keys(limits)) if (!LIMIT_PINS.has(key)) ctx.add('L9', 'limits-key', `index.json#/limits/${key}`, `limits.${key} is not one of the seven limits of 1.1: ${[...LIMIT_PINS.keys()].join(', ')}`);
+}
+
+function priceFrame(b: Budget, label: string, ref: unknown, limit: number): number {
+  const t = typeof ref === 'string' ? lookup(b.ctx.set, '', ref) : null;
+  if (t === null) {
+    b.ctx.add('L9', 'unpriced', label, `${label} does not name a def`);
+    return Infinity;
+  }
+  b.priced++;
+  const bytes = b.sizer.def(t.file, t.name);
+  if (bytes > limit) b.ctx.add('L9', 'over-cap', label, `${label}: worst case ${show(bytes)} bytes, over the ${limit} byte cap`);
+  return bytes;
+}
+
+function dispatchSection(ctx: Ctx, kind: string): [string, unknown][] {
+  const dispatch = isObject(ctx.set.index['dispatch']) ? ctx.set.index['dispatch'] : {};
+  const m = dispatch[kind];
+  if (isObject(m)) return Object.entries(m);
+  ctx.add('L9', 'dispatch', 'index.json#/dispatch', `dispatch.${kind} is missing`);
+  return [];
+}
+
+/** The workflow.start request: 2 KiB under its cap, and no larger than the design's figure. */
+function checkStart(b: Budget, bytes: number): void {
+  const label = `request ${START_OP}`;
+  if (!leavesRoom(b.caps.request, bytes, START_MARGIN_BYTES))
+    b.ctx.add('L9', 'start-margin', label, `${START_OP} must leave at least ${START_MARGIN_BYTES} bytes under its cap: worst case ${show(bytes)} of ${b.caps.request}`);
+  // a sixth inputs field, a larger maxLength, a dropped x-oc-max-bytes or a dropped bound each raise the figure above the design's
+  if (bytes > START_WORST_BYTES)
+    b.ctx.add('L9', 'start-worst', label, `${START_OP} worst case is ${show(bytes)} bytes, above the design's ${START_WORST_BYTES}: a larger request is a decision for the design (tightening needs no change here)`);
+}
+
+/** The named identifier and operator text defs of workflow.start, which are priced by their own rates, must be the shape those rates assume. */
+function checkNamedDefs(ctx: Ctx): void {
+  const common = ctx.set.files[COMMON]?.['$defs'];
+  const defOf = (name: string): JsonValue | undefined => (isObject(common) && Object.hasOwn(common, name) ? common[name] : undefined);
   for (const name of Object.keys(ASCII_IDENT_CLASSES)) {
-    const def = isObject(common) ? common[name] : undefined;
-    if (!isObject(def) || 'pattern' in def || !(bound(def, 'maxLength') < Infinity))
-      add('L9', 'start-def', `${COMMON}#/$defs/${name}`, 'a named identifier def must exist with a maxLength and no schema pattern (its grammar is a semantic rule)');
+    const def = defOf(name);
+    if (!isObject(def) || 'pattern' in def || bound(def, 'maxLength') === Infinity)
+      ctx.add('L9', 'start-def', idOf(name), 'a named identifier def must exist with a maxLength and no schema pattern (its grammar is a semantic rule)');
   }
   for (const name of OPERATOR_TEXT_DEFS) {
-    const def = isObject(common) ? common[name] : undefined;
-    if (!isObject(def) || !(bound(def, 'x-oc-max-bytes') < Infinity) || !(bound(def, 'maxLength') <= bound(def, 'x-oc-max-bytes')))
-      add('L9', 'operator-text', `${COMMON}#/$defs/${name}`, 'an OperatorInput text def needs x-oc-max-bytes and a maxLength no larger than it (it is priced by the byte cap)');
+    const def = defOf(name);
+    if (!isObject(def) || bound(def, 'x-oc-max-bytes') === Infinity || bound(def, 'maxLength') > bound(def, 'x-oc-max-bytes'))
+      ctx.add('L9', 'operator-text', idOf(name), 'an OperatorInput text def needs x-oc-max-bytes and a maxLength no larger than it (it is priced by the byte cap)');
   }
-  return priced;
+}
+
+/** Every def has a worst case, whether or not a frame reaches it: no type outside the six, and every bound present. */
+function checkEveryDef(ctx: Ctx, sizer: Sizer): void {
+  for (const [file, doc] of Object.entries(ctx.set.files)) {
+    const defs = doc['$defs'];
+    for (const name of isObject(defs) ? Object.keys(defs) : [])
+      if (sizer.def(file, name) === Infinity) ctx.add('L9', 'unbounded', `${file}#/$defs/${name}`, 'this def has no worst-case size: a type outside string, integer, boolean, null, array and object, or a bound that is missing');
+  }
+}
+
+function ruleL9(ctx: Ctx): number {
+  const b: Budget = {
+    ctx, sizer: new Sizer(ctx.set, ctx.add), priced: 0,
+    caps: { request: readCap(ctx, 'request_bytes'), response: readCap(ctx, 'response_bytes'), event: readCap(ctx, 'event_bytes'), view: readCap(ctx, 'bound_view_bytes') }
+  };
+  for (const [op, ref] of dispatchSection(ctx, 'requests')) {
+    const bytes = priceFrame(b, `request ${op}`, ref, b.caps.request);
+    if (op === START_OP) checkStart(b, bytes);
+  }
+  for (const [op, ref] of dispatchSection(ctx, 'responses')) priceFrame(b, `response ${op}`, ref, b.caps.response);
+  for (const [ev, ref] of dispatchSection(ctx, 'events')) priceFrame(b, `event ${ev}`, ref, b.caps.event);
+  const errors = isObject(ctx.set.index['dispatch']) ? ctx.set.index['dispatch']['errors'] : undefined;
+  priceFrame(b, 'error response', errors, b.caps.response);
+  if (errors !== ERROR_FRAME) ctx.add('L9', 'errors-frame', 'index.json#/dispatch/errors', `dispatch.errors must name ${ERROR_FRAME}, the one error frame: ${JSON.stringify(errors)}`);
+  for (const view of boundViews(ctx.set)) priceFrame(b, `bound view ${view.name}`, `${view.file}#/$defs/${view.name}`, b.caps.view);
+  for (const problem of identClassProblems(ctx.options.identClasses ?? ASCII_IDENT_CLASSES)) ctx.add('L9', 'ident-class', COMMON, problem);
+  checkOtherLimits(ctx);
+  checkNamedDefs(ctx);
+  checkEveryDef(ctx, b.sizer);
+  return b.priced;
 }
 
 // ---- running the rules --------------------------------------------------------------------------------------------
@@ -1121,7 +1740,8 @@ function applyExceptions(raw: Finding[], exceptions: readonly LintException[]): 
     const e = exceptions.find(
       (x) =>
         x.rule === f.rule && x.check === f.check && (x.where === ANY || x.where === f.where) &&
-        (x.grammar === undefined || (f.values !== undefined && f.values.length > 0 && f.values.every((val) => x.grammar!.test(val))))
+        (x.grammar === undefined || (f.values !== undefined && f.values.length > 0 && f.values.every((val) => x.grammar!.test(val)))) &&
+        (x.expects === undefined || f.cls === x.expects)
     );
     if (e !== undefined) hits.set(e, hits.get(e)! + 1);
     return e === undefined;
@@ -1132,17 +1752,27 @@ function applyExceptions(raw: Finding[], exceptions: readonly LintException[]): 
   return { findings: [...kept, ...stale], used: [...hits.values()].filter((n) => n > 0).length };
 }
 
+/** The schema files are a closed list: a file that is not on it is a finding, and so is one that is missing. */
+function fileListProblems(set: SchemaSet, add: Add): void {
+  for (const f of Object.keys(set.files)) if (!SCHEMA_FILES.includes(f)) add('S1', 'file', f, `${f} is not a schema file of the contract: a new file is added to SCHEMA_FILES (and REF_FILES) first`);
+  for (const f of SCHEMA_FILES) if (!Object.hasOwn(set.files, f)) add('S1', 'missing-file', f, `${f} is a schema file of the contract and is missing`);
+}
+
 /** Runs L1 to L6 and L8 to L12 (and S1) over an in-memory schema set. L7 reads files: `lintDir`. */
 export function lintSet(set: SchemaSet, options: LintOptions = {}): LintReport {
   const raw: Finding[] = [];
-  const add: Add = (rule, check, where, message, values) => void raw.push(values === undefined ? { rule, check, where, message } : { rule, check, where, message, values });
+  const add: Add = (rule, check, where, message, extra) => {
+    raw.push({ rule, check, where, message, ...extra });
+  };
   const annotations = isObject(set.index['annotations']) ? Object.keys(set.index['annotations']) : [];
   for (const name of annotations) if (!ANNOTATION_NAMES.includes(name)) add('S1', 'annotation', `index.json#/annotations/${name}`, `${name} is not a registered annotation: index.json may whitelist only ${ANNOTATION_NAMES.join(', ')}`);
+  fileListProblems(set, add);
   const allowed = new Set([...NODE_KEYWORDS, ...annotations.filter((a) => ANNOTATION_NAMES.includes(a))]);
   const rootAllowed = new Set(ROOT_KEYWORDS);
   const classes = computeClasses(set);
   const ctx: Ctx = { set, add, visits: collect(set, allowed, rootAllowed, add), options, classes };
   rulePatterns(ctx);
+  ruleAnnotationPlacement(ctx);
   ruleL1(ctx);
   ruleL2(ctx);
   const hostCodes = ruleL3(ctx);

@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
+import { byCodeUnit } from './lint';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
@@ -502,7 +503,7 @@ describe('commands.schema.json: compile and wiring', () => {
   it('declares the pinned draft and $id', () => {
     expect(commands.$schema).toBe('https://json-schema.org/draft/2020-12/schema');
     expect(commands.$id).toBe(ID);
-    expect(Object.keys(commands).sort()).toEqual(['$defs', '$id', '$schema', 'description', 'title']);
+    expect(Object.keys(commands).sort(byCodeUnit)).toEqual(['$defs', '$id', '$schema', 'description', 'title']);
   });
 
   it('compiles every def in strict mode', () => {
@@ -522,7 +523,7 @@ describe('commands.schema.json: compile and wiring', () => {
   });
 
   it('has a case table row for every def and no row for a missing one', () => {
-    expect(Object.keys(defCases).sort()).toEqual(Object.keys(defs).sort());
+    expect(Object.keys(defCases).sort(byCodeUnit)).toEqual(Object.keys(defs).sort(byCodeUnit));
   });
 
   it('maps every command op to one request def and one response def', () => {
@@ -535,8 +536,8 @@ describe('commands.schema.json: compile and wiring', () => {
       expect(defs[response].properties.ok.const).toBe(true);
     }
     const frames = Object.keys(defs).filter((n) => n.startsWith('command_'));
-    expect(frames.sort()).toEqual(
-      Object.values(DISPATCH).flatMap((d) => [d.request, d.response]).sort()
+    expect(frames.sort(byCodeUnit)).toEqual(
+      Object.values(DISPATCH).flatMap((d) => [d.request, d.response]).sort(byCodeUnit)
     );
   });
 });
@@ -640,7 +641,7 @@ describe('binding variants (DP-10)', () => {
   it('code_review binds nine fields beyond the item id and the tags', () => {
     const b = normalBinding();
     const bound = Object.keys(b).filter((k) => !['item_id', 'gate_kind', 'pin_state'].includes(k));
-    expect(bound.sort()).toEqual([
+    expect(bound.sort(byCodeUnit)).toEqual([
       'displayed_content_digest', 'displayed_item_revision', 'expected_artifact_digest',
       'expected_base_commit_sha', 'expected_commit_sha', 'expected_lane_seq', 'expected_repo_id',
       'expected_tree_oid', 'review_pin_v2_sha256'
@@ -650,7 +651,7 @@ describe('binding variants (DP-10)', () => {
 
   it('decision binds the first three and no pins', () => {
     const b = decisionBinding();
-    expect(Object.keys(b).filter((k) => !['item_id', 'gate_kind'].includes(k)).sort()).toEqual([
+    expect(Object.keys(b).filter((k) => !['item_id', 'gate_kind'].includes(k)).sort(byCodeUnit)).toEqual([
       'displayed_content_digest', 'displayed_item_revision', 'expected_lane_seq'
     ]);
     for (const k of Object.keys(normalBinding()).filter((k) => k.startsWith('expected_') && k !== 'expected_lane_seq')) {
@@ -691,10 +692,10 @@ describe('binding variants (DP-10)', () => {
 
 describe('workflow.start (DP-55)', () => {
   it('takes exactly the five inputs', () => {
-    expect(Object.keys(defs.workflow_start_inputs.properties).sort()).toEqual(
+    expect(Object.keys(defs.workflow_start_inputs.properties).sort(byCodeUnit)).toEqual(
       ['base_commit_sha', 'instance_name', 'repo_id', 'task_brief_md', 'task_title']
     );
-    expect(defs.workflow_start_inputs.required.sort()).toEqual(
+    expect(defs.workflow_start_inputs.required.sort(byCodeUnit)).toEqual(
       ['base_commit_sha', 'instance_name', 'repo_id', 'task_brief_md', 'task_title']
     );
   });
@@ -773,10 +774,10 @@ describe('workflow.start (DP-55)', () => {
 
   it('answers with request_id, workflow_plan_digest and one approvals invalidate, nothing else', () => {
     // DP-55: {request_id, workflow_plan_digest, invalidates[]}, plus the optional replayed flag
-    expect(Object.keys(defs.workflow_start_data.properties).sort()).toEqual(
+    expect(Object.keys(defs.workflow_start_data.properties).sort(byCodeUnit)).toEqual(
       ['invalidates', 'replayed', 'request_id', 'workflow_plan_digest']
     );
-    expect(defs.workflow_start_data.required.sort()).toEqual(['invalidates', 'request_id', 'workflow_plan_digest']);
+    expect(defs.workflow_start_data.required.sort(byCodeUnit)).toEqual(['invalidates', 'request_id', 'workflow_plan_digest']);
     expect(defs.workflow_start_data.properties.invalidates.minItems).toBe(1);
     expect(defs.workflow_start_data.properties.invalidates.maxItems).toBe(1);
   });
@@ -791,7 +792,7 @@ describe('approval.decide and inbox.resolve answers', () => {
 
   it('types every enum def as a string with x-oc-authority (L3)', () => {
     const enums = Object.entries(defs).filter(([, d]) => 'enum' in d);
-    expect(enums.map(([n]) => n).sort()).toEqual(['approval_decide_decision', 'approval_decide_status']);
+    expect(enums.map(([n]) => n).sort(byCodeUnit)).toEqual(['approval_decide_decision', 'approval_decide_status']);
     for (const [n, d] of enums) {
       expect(d.type, n).toBe('string');
       expect(d['x-oc-authority'], n).toBe(true);
@@ -863,7 +864,7 @@ describe('portable subset', () => {
   it('references shared defs only by their exact common names, none of them duplicated locally', () => {
     const shared = (file: string): string[] =>
       [...new Set(nodes.filter(({ node }) => typeof node.$ref === 'string' && node.$ref.startsWith(file))
-        .map(({ node }) => node.$ref.split('/').pop() as string))].sort();
+        .map(({ node }) => node.$ref.split('/').pop() as string))].sort(byCodeUnit);
     expect(shared('common.schema.json')).toEqual([
       'GitOid', 'HostDigest', 'HostId', 'HostNum', 'ident_repo_id', 'inbox_resolve_note', 'start_commit_sha',
       'start_instance_name',
@@ -910,7 +911,7 @@ describe('portable subset', () => {
         ? leaf.properties[prop].const
         : undefined;
     const unions = nodes.filter(({ node }) => node.oneOf);
-    expect(unions.map(({ path }) => path).sort()).toEqual([
+    expect(unions.map(({ path }) => path).sort(byCodeUnit)).toEqual([
       '/$defs/inbox_resolve_binding', '/$defs/inbox_resolve_binding_code_review'
     ]);
     for (const { path, node } of unions) {
@@ -920,7 +921,7 @@ describe('portable subset', () => {
     for (const l of leaves(defs.inbox_resolve_binding_code_review)) {
       expect(tagValues(l, 'gate_kind')).toBe('code_review');
     }
-    const pins = leaves(defs.inbox_resolve_binding_code_review).map((l) => tagValues(l, 'pin_state')).sort();
+    const pins = leaves(defs.inbox_resolve_binding_code_review).map((l) => String(tagValues(l, 'pin_state'))).sort(byCodeUnit);
     expect(pins).toEqual(['anomaly', 'normal']);
   });
 
