@@ -227,9 +227,9 @@ class TheRealTree(unittest.TestCase):
             text = path.read_text()
             if path.name in ('dashboard-trusted.yml', 'sonar-analysis.yml'):
                 continue
-            self.assertEqual(gate.secret_problems(gate.parse_yaml(text), text), [], path.name)
+            self.assertEqual(gate.scope_problems(gate.parse_yaml(text), text), [], path.name)
         text = ANALYSIS
-        problems = gate.secret_problems(gate.parse_yaml(text), text)
+        problems = gate.scope_problems(gate.parse_yaml(text), text)
         self.assertTrue(any('environment' in p for p in problems) and any('secrets' in p for p in problems), problems)   # it needs both
 
     def test_the_real_tree_has_no_such_finding_and_the_consumer_is_held_by_the_pin(self):

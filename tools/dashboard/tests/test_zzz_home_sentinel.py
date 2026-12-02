@@ -8,10 +8,12 @@ last test (this module sorts after every other), that not one name, size, mode, 
 Before the fix, `test_box_hardening.test_a_timed_out_host_command_is_killed_with_its_children` built a host command without a scratch home and `conf_path` wrote the two
 `containers*.conf` copies (and moved the directory's modification time) into the directory it found there; with `default_persistent()` refused under the kill switch that cannot happen."""
 
+import atexit
 import hashlib
 import os
 import pathlib
 import pwd
+import shutil
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,7 @@ import unittest
 from tools.dashboard import box
 
 FAKE_HOME = tempfile.mkdtemp(prefix='fake-account-home-')
+atexit.register(shutil.rmtree, FAKE_HOME, True)          # made at import (discovery), so removed on every path: when the suite ends, when no test of this module runs, when a run is cut short
 PERSISTENT = os.path.join(FAKE_HOME, '.local', 'share', 'oc-sandbox-dashboard')
 SENTINEL_FILES = {'marker': b'sentinel\n', 'images.json': b'{}\n', 'installs/node/26.13.1/bin/node': b'#!node\n', 'run/keep': b'x', 'scratch/keep': b'x', 'sessions/keep': b'x',
                   'build/keep': b'x'}
@@ -102,6 +105,7 @@ pwd.getpwuid = _lookup                                      # the lookup box.py,
 def tearDownModule():
     pwd.getpwuid = _REAL_GETPWUID
     active[0] = False
+    shutil.rmtree(FAKE_HOME, ignore_errors=True)          # after the last test of this module: nothing looks the account up through it any more
 
 
 class AccountHomeSentinel(unittest.TestCase):

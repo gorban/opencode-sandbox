@@ -153,7 +153,7 @@ def consumer_problems(mutate):
 
 
 class TheConsumerJobsHoldTheSecretRulesToo(unittest.TestCase):
-    """Every job of sonar-analysis.yml except the one place in `scan` is held to the rules that every other workflow has (secret_problems)."""
+    """Every job of sonar-analysis.yml except the one place in `scan` is held to the rules that every other workflow has (scope_problems)."""
 
     def test_the_real_file_has_nothing_to_say(self):
         self.assertEqual(consumer_problems(lambda doc: None), [])

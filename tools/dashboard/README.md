@@ -29,7 +29,7 @@ guard against an easy mistake, not a control.
 `register` also accepts one explicit state before the generator has been seeded: `apps/dashboard/` holds only regular files that a lane owns (`src-tauri/`, and
 `src/routes/` and `src/lib/` except the generator's own `+layout.*`, `+page.svelte` and `src/lib/index.ts`), none of them a dot file or a config file, and none of
 `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package.json` or a lockfile exists. Anything else without the generator's records, or only some of them, stays red; once
-`GENERATOR.manifest` exists every rule applies unchanged. Under `apps/dashboard` a `node_modules` path component at any depth, and a manifest or lockfile name (`package.json`, a lockfile, `pnpm-workspace.yaml`, `.npmrc` and the like) below the app root, are refused in both states of `register` and by `exact-pins`: a committed copy of a package would be resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. The pre-seed state also requires mode 100644 for every lane file and compares dot and config names without regard to case.
+`GENERATOR.manifest` exists every rule applies unchanged. Under `apps/dashboard` a `node_modules` path component at any depth, and a manifest or lockfile name (`package.json`, a lockfile, `pnpm-workspace.yaml`, `.npmrc` and the like) below the app root, are refused in both states of `register` and by `exact-pins`: a committed copy of a package would be resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. `exact-pins` refuses a `node_modules` path component anywhere in the repository tree, and both judges refuse a `tsconfig` or `jsconfig` file (`tsconfig.json`, `jsconfig.json`, `tsconfig.*.json`) below the app root, because its `paths` setting can redirect an import; the generated root `tsconfig.json` is allowed. The pre-seed state also requires mode 100644 for every lane file and compares dot and config names without regard to case.
 
 The workflows are `.github/workflows/dashboard.yml` (on `pull_request`; jobs `gate`, `toolchain-changed`,
 `policy-changed`, `checks`, `required`) and `.github/workflows/dashboard-trusted.yml` (on `pull_request_target`, option D).
@@ -80,11 +80,14 @@ rootless Podman container started by `box.py`, never on the host.
   few fixed variables. No host environment, no `NODE_OPTIONS`.
 - The image is chosen by its local 64-hex ID, never by a tag. `box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree
   hash). `box.py image build` is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator's machine now. What still
-  works: `image verify` on an image that was already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync` and the canary of the box without a network. images.py writes the
+  works: `image verify` on an image that was already built and verified, `generate` and the canary of the box without a network, and `mcp`, `mcp-cli` and `run` only on an app tree whose
+  packages were installed before (they check the installed package tree, which no-network code cannot produce today), or once the relay lands. images.py writes the
   build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
 - Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
   reaches. `box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`,
-  `run package|browsers`, `canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without one cannot get one
+  `run package|browsers`, `canary` and the `generate` step need no network. Of these, `mcp`, `mcp-cli` and `run` work only on an app tree whose packages were installed before, or once the relay
+  lands, because they check the installed package tree and no-network code cannot install one today. The `refresh-sync` step is reachable only through `box.py refresh-docs`, which refuses.
+  Images already built and verified stay usable; a machine without one cannot get one
   until the relay lands. No flag and no environment variable re-enables a network.
 - Mounts come from a closed list: the repository only as `:O` (writes vanish), never `:z` or `:Z`; the
   persistent Node root as `:ro,z`; a per-session run directory `:ro,Z`. Never `HOME`, `~/.npmrc`, `~/.ssh`,
@@ -178,8 +181,15 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
 - A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it fail-closed, in
   the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or line-separator character; the words
   `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is not bound by the build's own `--network=none`); an empty
-  line right after a line-continuation backslash; a parser directive (`# syntax=`, `# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number must be below the current stage's), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside
-  what the guard can see.
+  line right after a line-continuation backslash; a parser directive (`# syntax=`, `# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse,
+  which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<'TAG'` heredoc, where the committed files
+  use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the
+  file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a
+  backslash or in the JSON (bracket) form (the builder decodes escapes such as `\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image
+  pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and
+  a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier
+  stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the
+  guard can see.
 - No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
 - A test that needs a fake host uses `box.fake_host` (the one fixture: scripts that are exactly one of `box.FAKE_TEMPLATES` (sha256 of the
   text with scratch paths put back to `@P@`), in scratch directories of this process, recorded by device and inode and judged again at every
@@ -333,9 +343,9 @@ Run each from the repository root (the launcher from `apps/dashboard`).
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py ci-notices               # one line per pin difference or changed original
 /usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands
 /usr/bin/python3 -I -B tools/dashboard/box.py image verify userspace
-/usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard)
-/usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar
-/usr/bin/python3 -I -B tools/dashboard/box.py canary IMAGE_ID                # real boxes with the exact flags; prints what they see
+/usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree
+/usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar; needs an installed package tree
+/usr/bin/python3 -I -B tools/dashboard/box.py canary                         # the box without a network, on the verified userspace image; prints what it saw
 /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config|exact-pins|workflow-pin|register|svelte-docs --rev REV
 /usr/bin/python3 -I -B tools/dashboard/gate.py plan|lock-review --base-rev BASE --rev REV
 /usr/bin/python3 -I -B tools/dashboard/lock_review.py --offline|--online --ci --today YYYY-MM-DD --policy tools/dashboard/review-policy.json ...

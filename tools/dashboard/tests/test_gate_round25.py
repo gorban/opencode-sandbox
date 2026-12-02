@@ -206,7 +206,7 @@ def nested_repeats(pattern):
 
 
 class Backtracking(unittest.TestCase):
-    """S-P2-1: `trusted_line_problems` matched a line with a repeated group that has two ways to match the same text (exponential on
+    """S-P2-1: `exact_line_problems` matched a line with a repeated group that has two ways to match the same text (exponential on
     `'a=b=c ' * 30 + '!'`), in the job that runs for a fork's pull request. The pattern is now linear, and every regular expression of gate.py
     is scanned for an unbounded repeat inside an unbounded repeat; each one that remains is listed with the reason it cannot blow up."""
 
@@ -214,7 +214,7 @@ class Backtracking(unittest.TestCase):
         import time
         for hostile in ('a=b=c ' * 200 + '!', 'a="" ' * 200 + '!', 'A=' + 'x' * 5000 + ' ' + '=' * 5000, '"' * 5000, 'a=b ' * 2000 + 'git', ' ' * 5000 + 'x'):
             start = time.monotonic()
-            problems, name = gate.trusted_line_problems(hostile)
+            problems, name = gate.exact_line_problems(hostile)
             self.assertLess(time.monotonic() - start, 0.5, hostile[:20])
             self.assertTrue(problems)
 

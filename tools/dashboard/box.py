@@ -1555,6 +1555,8 @@ _BLANK_AFTER_CONTINUATION = re.compile(r'\\[ \t]*\r?\n[ \t]*\r?\n')
 _REMOTE_SOURCE = re.compile(r'(?:[a-z][a-z0-9+.\-]*://|git@)', re.IGNORECASE)
 _PINNED_IMAGE = re.compile(r'[^\s@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{64}')
 _MOUNT_TYPES = ('bind', 'cache', 'tmpfs')
+_STAGE_NUMBER = re.compile(r'0|[1-9][0-9]{0,3}', re.ASCII)               # a stage number as the builder reads it: ASCII digits, no leading zero (`00` and full-width digits are no number)
+_STAGE_ALIAS = re.compile(r'[a-z][a-z0-9_.-]*', re.ASCII)       # a stage name as the builder allows it
 
 
 # The one heredoc form the committed Containerfiles use: `RUN [--mount=...] <<'TAG'`. Its body is shell text: a line continuation inside it is the shell's, and an instruction keyword at the start of one of its lines is not an
@@ -1565,12 +1567,14 @@ _HEREDOC_RUN = re.compile(r"RUN(?:\s+--mount=\S+)*\s+<<'([A-Za-z_][A-Za-z0-9_]*)
 def _instruction_lines(text):
     """(instructions, problem). The instruction lines of a Containerfile, one per physical line, with no continuation joined: a line that ends in a backslash outside a heredoc body is refused, so `AD\\` newline `D https://...`,
     `FR\\` newline `OM remote`, a URL or an option split over two lines cannot be read differently by the builder (which deletes the backslash and the newline and joins the text with nothing between).
-    Comment and empty lines are skipped. A heredoc body (the form above) is skipped for the instruction rules, ends at the first line that is the tag once stripped, and may carry continuations."""
+    Comment and empty lines are skipped. A heredoc is the form above and nothing else (`COPY <<EOF`, `ADD <<EOF`, an unquoted or `<<-` form: any `<<` on another instruction line is refused, since the builder gives COPY and ADD
+    heredocs too and a body the guard did not recognise would be read as instructions, or one it recognised wrongly would hide them). Its body is skipped for the instruction rules, may carry continuations, ends only at a line
+    that is EXACTLY the tag (the builder needs the exact line: a stripped match could end the body here while the builder is still inside it), and the end of the file inside a body is refused."""
     lines, body = [], None
     for raw in text.split('\n'):
         stripped = raw.strip()
         if body is not None:
-            if stripped == body:
+            if raw.rstrip('\r') == body:
                 body = None
             continue
         if not stripped or stripped.startswith('#'):
@@ -1578,16 +1582,20 @@ def _instruction_lines(text):
         if stripped.endswith('\\'):
             return lines, 'it has a line continuation outside a heredoc body (an instruction, a URL or an option split over lines is read differently by the builder)'
         lines.append(stripped)
-        found = _HEREDOC_RUN.fullmatch(stripped.rstrip())
+        found = _HEREDOC_RUN.fullmatch(stripped)
         if found:
             body = found.group(1)
+        elif '<<' in stripped:
+            return lines, 'it has a heredoc (`<<`) that is not `RUN <<\'TAG\'`'
+    if body is not None:
+        return lines, 'it ends inside a heredoc body'
     return lines, None
 
 
 def _earlier_stage(source, stages, froms):
     """`--from=SOURCE` of a COPY or a RUN --mount names a stage that is already built: a number below the index of the current stage (the stages before it), or an alias of one of those. `stages` maps an alias to its
     stage's index; `froms` is the number of FROM lines read so far (the current stage is number `froms - 1`)."""
-    if source.isdigit():
+    if _STAGE_NUMBER.fullmatch(source):
         return int(source) < froms - 1
     return source in stages and stages[source] < froms - 1
 
@@ -1647,10 +1655,14 @@ def containerfile_problem(data):
                 return f'FROM {ascii(reference)} names an image that is neither `scratch`, an earlier stage nor pinned by digest'
             froms += 1
             if len(plain) >= 3 and plain[1].upper() == 'AS':
+                if not _STAGE_ALIAS.fullmatch(plain[2].lower()):
+                    return f'a stage name {ascii(plain[2])[:30]} is not one the builder allows'
                 stages[plain[2].lower()] = froms - 1
         elif instruction in ('ADD', 'COPY'):
             if '$' in line:
                 return f'an {instruction} with a variable (it could name a URL, a stage or an image)'
+            if '\\' in line or any(w.startswith('[') for w in args):
+                return f'an {instruction} with a backslash or in the JSON (bracket) form (the builder decodes `\\/`, `\\u002f` and the like before it fetches)'
             if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?:#|$)', w, re.IGNORECASE) for w in args):
                 return f'an {instruction} of a remote or git source'
             if any(w.lower().split('=', 1)[0] in ('--checksum', '--keep-git-dir') for w in args):

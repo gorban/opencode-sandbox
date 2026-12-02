@@ -331,7 +331,11 @@ class Signatures(unittest.TestCase):
             self.assertIn('CANNOT-CHECK STOP', r.out)
         # the policy with a malformed key is also a BLOCK of its own
         bad = make_policy(keys=[dict(sup.key_record(), keyid=sup.OTHER_KEYID)])
-        code, out = sup.Case().run(['--offline', '--today', TODAY, '--policy', sup.Case().put('p.json', bad)])
+        case = sup.Case()                      # one scratch directory, removed on every path (two unclosed `lr-test-*` directories were left here)
+        try:
+            code, out = case.run(['--offline', '--today', TODAY, '--policy', case.put('p.json', bad)])
+        finally:
+            case.close()
         self.assertEqual(code, 1)
         return sup.ids_of_output(out)
 

@@ -1670,6 +1670,8 @@ def _is_lock_name(base):
 
 # Other package manifests and runtime configs that a package manager or a runtime reads as a project's own: never part of the app, at any depth
 # under apps/dashboard (the app root included), where a nested package.json is refused below the root only. Refused to fail closed.
+# A tsconfig or jsconfig below the app root (the generated root tsconfig.json is the one allowed): `paths` can redirect an import.
+APP_NESTED_CONFIG_RE = re.compile(r'(?:ts|js)config(?:\.[^/]*)?\.json')
 APP_EXTRA_MANIFEST_NAMES = ('package.yaml', 'package.json5', 'bunfig.toml', 'deno.json', 'deno.jsonc')
 
 
@@ -1685,6 +1687,8 @@ def app_dependency_problem(path):
     below = comps[2:]
     if 'node_modules' in below:
         return 'a node_modules path component: a committed copy of a package, outside the lockfile and the lock review'
+    if len(below) > 1 and APP_NESTED_CONFIG_RE.fullmatch(below[-1]):
+        return 'a nested tsconfig or jsconfig: its paths setting can redirect an import to a file the lock does not cover'
     if below[-1] in APP_EXTRA_MANIFEST_NAMES:
         return 'a package manifest or runtime configuration of another package manager or runtime: the app has none'
     if len(below) > 1 and _is_manifest_name(below[-1]):
@@ -1704,6 +1708,8 @@ def check_forbidden_files(entries, rep):
             rep.fail(R_EP_FORBIDDEN, e.path, 'only apps/dashboard/.npmrc may exist')
             continue
         problem = app_dependency_problem(e.path) if in_app else None
+        if problem is None and 'node_modules' in comps:
+            problem = 'a node_modules path component anywhere in the repository: a committed copy of a package, outside the lockfile and the lock review'
         if problem is not None and not (_is_lock_name(base) and 'node_modules' not in comps):      # a nested lockfile is EP-SECOND-LOCKFILE, below
             rep.fail(R_EP_FORBIDDEN, e.path, problem)
             continue
@@ -4004,7 +4010,7 @@ def starts_with_git(line):
     return GIT_WORD_RE.match(line, pos) is not None
 
 
-def trusted_line_problems(line):
+def exact_line_problems(line):
     """A run line of dashboard-trusted.yml is one of a short list of exact lines; nothing else is parsed."""
     if line in TRUSTED_GIT_LINES or line in TRUSTED_OTHER_LINES:
         return [], None
@@ -4023,12 +4029,12 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
     if not isinstance(doc, dict):
         rep.fail(R_WT_PARSE, where, 'top level is not a mapping')
         return
-    for key in doc:
-        if key not in TRUSTED_TOP_KEYS:
-            rep.fail(R_WT_FORBIDDEN, where, 'top-level key ' + ascii(key) + ' is not allowed')
-    for key, _ in _walk(doc):
-        if key in COMMON_FORBIDDEN_KEYS and key not in ('pull_request_target',):
-            rep.fail(R_WT_FORBIDDEN, where, 'forbidden key ' + ascii(key))
+    for field in doc:
+        if field not in TRUSTED_TOP_KEYS:
+            rep.fail(R_WT_FORBIDDEN, where, 'top-level key ' + ascii(field) + ' is not allowed')
+    for field, _ in _walk(doc):
+        if field in COMMON_FORBIDDEN_KEYS and field not in ('pull_request_target',):
+            rep.fail(R_WT_FORBIDDEN, where, 'forbidden key ' + ascii(field))
     for rx, label in COMMON_FORBIDDEN_TEXT:
         if rx.search(text):
             rep.fail(R_WT_FORBIDDEN, where, 'forbidden text: ' + label)
@@ -4048,9 +4054,9 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
     job = jobs['required']
     if job.get('name') != 'oc-sandbox dashboard-trusted / required':
         rep.fail(R_WT_NAME, where, 'the job required must be named "oc-sandbox dashboard-trusted / required"')
-    for key in job:
-        if key not in TRUSTED_JOB_KEYS:
-            rep.fail(R_WT_FORBIDDEN, where, 'job key ' + ascii(key) + ' is not allowed')
+    for field in job:
+        if field not in TRUSTED_JOB_KEYS:
+            rep.fail(R_WT_FORBIDDEN, where, 'job key ' + ascii(field) + ' is not allowed')
     if job.get('permissions') != {'contents': 'read'}:
         rep.fail(R_WT_PERMS, where, 'job permissions must be exactly contents: read')
     timeout = job.get('timeout-minutes')
@@ -4072,11 +4078,11 @@ def _trusted_job_body(job, rep, where):
     """The environment, the two steps and the exact run lines of the one job. The merge variables live in one shell, so
     the job is the checkout of main followed by exactly one run step holding every line."""
     env_job = job.get('env') if isinstance(job.get('env'), dict) else {}
-    for key, want in TRUSTED_ENV.items():
-        if key not in env_job:
-            rep.fail(R_WT_GIT if key.startswith('GIT_') else R_WT_FORBIDDEN, where, 'the job env lacks ' + ascii(key))
-    for key, value in env_job.items():
-        _check_trusted_env(key, value, rep, where)   # no token anywhere: the job env is the closed list and no step has an env
+    for field, want in TRUSTED_ENV.items():
+        if field not in env_job:
+            rep.fail(R_WT_GIT if field.startswith('GIT_') else R_WT_FORBIDDEN, where, 'the job env lacks ' + ascii(field))
+    for field, value in env_job.items():
+        _check_closed_env(field, value, rep, where)   # no token anywhere: the job env is the closed list and no step has an env
     raw_steps = job.get('steps')
     steps = _steps(job)
     if not isinstance(raw_steps, list) or len(raw_steps) != 2 or len(steps) != 2 or 'uses' not in steps[0] or 'run' in steps[0] \
@@ -4087,9 +4093,9 @@ def _trusted_job_body(job, rep, where):
     record_seen = []
     order = []
     for step in steps:
-        for key in step:
-            if key not in TRUSTED_STEP_KEYS:
-                rep.fail(R_WT_FORBIDDEN, where, 'step key ' + ascii(key) + ' is not allowed')
+        for field in step:
+            if field not in TRUSTED_STEP_KEYS:
+                rep.fail(R_WT_FORBIDDEN, where, 'step key ' + ascii(field) + ' is not allowed')
         if 'with' in step and 'uses' not in step:
             rep.fail(R_WT_FORBIDDEN, where, 'step key with belongs to the checkout step only (the run step takes no input)')
         if 'uses' in step:
@@ -4117,7 +4123,7 @@ def _trusted_job_body(job, rep, where):
                 if line.strip() == '' or line.lstrip().startswith('#'):
                     rep.fail(R_WT_RUN, where, 'a comment or blank line inside the run block (the block is exactly the closed lines; explain in YAML comments outside it)')
             for line in significant_lines(step['run']):
-                problems, judge = trusted_line_problems(line)
+                problems, judge = exact_line_problems(line)
                 for rule_id, message in problems:
                     rep.fail(rule_id, where, message)
                 if line in TRUSTED_GIT_LINES:
@@ -4139,15 +4145,15 @@ def _trusted_job_body(job, rep, where):
         rep.fail(R_WT_JUDGE, where, 'the seven judges must each run once, in order, as exact lines of the job required')
 
 
-def _check_trusted_env(key, value, rep, where):
-    want = TRUSTED_ENV.get(key)
+def _check_closed_env(field, value, rep, where):
+    want = TRUSTED_ENV.get(field)
     if isinstance(want, tuple):
         ok = not isinstance(value, bool) and value in want       # True == 1 in Python, and "'1'" (three bytes) is not the flag
     else:
         ok = value == want and not isinstance(value, bool)
     if want is None or not ok:
-        rep.fail(R_WT_GIT if key.startswith('GIT_') and want is not None else R_WT_FORBIDDEN, where,
-                 'env entry ' + ascii(key) + ' is not on the closed list or has another value')
+        rep.fail(R_WT_GIT if field.startswith('GIT_') and want is not None else R_WT_FORBIDDEN, where,
+                 'env entry ' + ascii(field) + ' is not on the closed list or has another value')
 
 
 def check_trusted_workflow(head, rep, templates=None, token=None, fetch=None, skip_tags=False):
@@ -4259,7 +4265,7 @@ SONAR_ANALYSIS_ON = {
 # beside `pull-requests: read`, no checkout and no action, and runs two commands of `gh`: a read of the pull request and the dispatch of
 # this workflow on main.
 SONAR_ENVIRONMENT_JOB = ('scan', 'sonar-analysis')
-SONAR_SECRET_BODY = 'secrets.SONAR_TOKEN'
+SONAR_SCOPE_BODY = 'secrets.SONAR_TOKEN'
 SONAR_RETRY_JOB = 'retry'
 SONAR_RETRY_PERMISSIONS = {'actions': 'write', 'pull-requests': 'read'}
 # The retry job is held to main's job, key for key and byte for byte of every script and value: the sha256 of its canonical JSON must be
@@ -4322,7 +4328,7 @@ def sonar_analysis_problems(doc):
 
 
 def _sonar_job_problems(job_id, job):
-    """The environment, the secret and the retry job's commands: each held by one job only. The same rules as secret_problems hold for every
+    """The environment, the secret and the retry job's commands: each held by one job only. The same rules as scope_problems hold for every
     job of the consumer, except the one place where `scan` has them: keys `environment` and `secrets` at any depth (compared after NFKC and
     case folding), expressions of any scalar and the bare expression of an `if:` at any depth that name the secrets or environment context."""
     out = []
@@ -4356,10 +4362,10 @@ def _sonar_job_problems(job_id, job):
         names = _context_names(text)
         if 'secrets' in names or 'environment' in names:
             bodies.append('a bare if: ' + text.strip())
-    wanted = [SONAR_SECRET_BODY] if is_env_job else []
+    wanted = [SONAR_SCOPE_BODY] if is_env_job else []
     if sorted(bodies) != wanted or any(folded == 'secrets' for _depth, _key, folded in keys):
         out.append('job %s: the secrets context belongs to the job %s alone, once, as %s (no secrets key at any depth, no bare if, no environment context)'
-                   % (ascii(job_id), ascii(env_job), ascii(SONAR_SECRET_BODY)))
+                   % (ascii(job_id), ascii(env_job), ascii(SONAR_SCOPE_BODY)))
     if job_id == SONAR_RETRY_JOB:
         out.extend(_sonar_retry_problems(job_id, job))
     return out
@@ -4386,7 +4392,7 @@ def _sonar_retry_problems(job_id, job):
     return out
 
 
-R_WF_SECRETS = rule('WF-SECRETS', 'a workflow other than sonar-analysis.yml has an environment key, a secrets key, or an expression that names the secrets or '
+R_WF_SONAR_SCOPE = rule('WF-SECRETS', 'a workflow other than sonar-analysis.yml has an environment key, a secrets key, or an expression that names the secrets or '
                                   'environment context (the Sonar environment and token belong to sonar-analysis.yml alone)')
 CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(secrets|environment)(?![A-Za-z0-9_])')
 
@@ -4450,7 +4456,7 @@ def _context_names(expression):
     return sorted(set(CONTEXT_RE.findall(_fold(expression))))
 
 
-def secret_problems(doc, text):
+def scope_problems(doc, text):
     """Why a workflow other than sonar-analysis.yml reaches an environment or a secret: a key `environment` or `secrets` at any depth (compared
     after NFKC and case folding), an expression `${{ ... }}` in any scalar that names the secrets or environment context, a bare expression
     of an `if:` that does (also a folded multi-line one), and the `${{ }}` expressions of the raw text (comments included: fail closed). `vars` is not judged: a repository variable
@@ -4460,10 +4466,10 @@ def secret_problems(doc, text):
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            for key, value in node.items():
-                folded = _fold(key).strip()
+            for field, value in node.items():
+                folded = _fold(field).strip()
                 if folded in ('environment', 'secrets'):
-                    problems.add('the key %s' % ascii(key))
+                    problems.add('the key %s' % ascii(field))
                 if folded == 'if' and isinstance(value, str):
                     problems.update('an if expression names %s' % n for n in _context_names(value))
                 stack.append(value)
@@ -5076,8 +5082,8 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
             for problem in sonar_analysis_problems(doc):
                 rep.fail(R_WF_SPOOF, e.path, problem)
         if e.path != SONAR_ANALYSIS_PATH:
-            for problem in secret_problems(doc, text):
-                rep.fail(R_WF_SECRETS, e.path, problem)
+            for problem in scope_problems(doc, text):
+                rep.fail(R_WF_SONAR_SCOPE, e.path, problem)
         for trigger in _on_triggers(doc):
             if trigger == 'workflow_run' and sonar_shape and doc.get('on') == SONAR_ANALYSIS_ON:
                 continue

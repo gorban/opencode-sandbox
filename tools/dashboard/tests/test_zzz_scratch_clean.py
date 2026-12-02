@@ -1,52 +1,37 @@
-"""Post-review round N1: the suite leaves no `oc-box-scratch-*` or `oc-box-real-*` directory behind.
+"""The suite leaves nothing in the temporary directory.
 
-After a clean run the container's /tmp held four of them (made by `test_podman_guard` tests that called `box.make_scratch_dir` and never removed the directory). `box.py clean-scratch` removes such a directory after
-24 hours, but a test should not need it. This module sorts after every other test; it takes a list of the /tmp directories of the two names when it is imported (discovery imports every module before the first test
-runs), and the one test fails, naming each, when a directory made since then by this process (its owner marker records this process) or by anything that left no marker is still there. A test that makes one registers
-its removal with `addCleanup` (or removes it itself); `box.make_scratch_dir` records the directory in the registry but does not remove it."""
+After a clean run the container's /tmp held `oc-box-real-*` and `oc-box-scratch-*` directories (tests that called `box.make_scratch_dir` and never removed the directory) and a `fake-account-home-*` directory (made at
+import by `test_zzz_home_sentinel` and never removed). `box.py clean-scratch` removes the first kind after 24 hours, but a test should not need it. The package (`tests/__init__.py`) lists the temporary directory before
+any test module is imported; this module sorts after every other test, and its one test fails, naming each, when anything is there now that was not then: a directory or a file, whatever its prefix (`oc-box-`,
+`fake-account-`, `gate-`, `gen-`, `lr-`, `tmp`, ...), apart from the one file the package itself makes for the real-host log and removes at exit. A test that makes one removes it on every path (`addCleanup`, a context
+manager, `addModuleCleanup`, or `atexit` for what is made at import); `box.make_scratch_dir` records a directory in the registry but does not remove it."""
 
-import json
 import os
-import pathlib
-import re
 import tempfile
 import unittest
 
-NAME = re.compile(r'oc-box-(real|scratch)-[A-Za-z0-9_]{6,}')
-MARKER = '.oc-box-owner'
+from tools.dashboard import tests as suite
 
 
-def listing():
+def leftovers():
     base = tempfile.gettempdir()
-    found = set()
-    for entry in os.scandir(base):
-        if NAME.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-            found.add(entry.path)
+    own = os.environ.get('OC_DASHBOARD_REAL_HOST_LOG', '')
+    found = []
+    for name in sorted(set(os.listdir(base)) - suite.TEMP_AT_START):
+        path = os.path.join(base, name)
+        if path == own:
+            continue
+        found.append(path)
     return found
 
 
-BEFORE = listing()
+class SuiteLeavesNothingInTheTemporaryDirectory(unittest.TestCase):
+    def test_everything_the_suite_made_in_the_temporary_directory_was_removed(self):
+        self.assertEqual(leftovers(), [], 'a test (or a module, at import) made these and did not remove them on every path')
 
-
-def owner(path):
-    """The PID in the directory's owner marker: None when there is no marker, 0 when it cannot be read."""
-    marker = pathlib.Path(path) / MARKER
-    try:
-        return int(json.loads(marker.read_text())['pid'])
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, KeyError, TypeError):
-        return 0
-
-
-class SuiteLeavesNoScratchDirectory(unittest.TestCase):
-    def test_every_scratch_directory_made_by_the_suite_was_removed(self):
-        mine = []
-        for path in sorted(listing() - BEFORE):
-            pid = owner(path)
-            if pid in (None, os.getpid()):                       # this process made it, or whatever made it left no marker (a test's own stand-in)
-                mine.append(path)
-        self.assertEqual(mine, [], 'a test made these directories and did not remove them (addCleanup(shutil.rmtree, path, True))')
+    def test_the_listing_the_check_compares_with_was_taken_before_the_suite(self):
+        self.assertIsInstance(suite.TEMP_AT_START, frozenset)
+        self.assertTrue(all(isinstance(name, str) for name in suite.TEMP_AT_START))
 
 
 if __name__ == '__main__':

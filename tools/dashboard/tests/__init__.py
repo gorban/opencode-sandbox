@@ -7,6 +7,7 @@ import atexit
 import os
 import tempfile
 
+TEMP_AT_START = frozenset(os.listdir(tempfile.gettempdir()))          # what the temporary directory held before the suite: tests/test_zzz_scratch_clean.py compares the end with it
 os.environ['OC_DASHBOARD_NO_REAL_HOST'] = '1'
 if not os.environ.get('OC_DASHBOARD_REAL_HOST_LOG'):
     _fd, _log = tempfile.mkstemp(prefix='oc-dashboard-real-host-log-')

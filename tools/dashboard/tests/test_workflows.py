@@ -1338,12 +1338,12 @@ class Readme(unittest.TestCase):
         self.assertIn('commits/$main_sha/check-runs?filter=all&per_page=100', block)
         self.assertNotIn('commits/$sha1/check-runs', block)
         self.assertIn('commits/$sha1/statuses?per_page=100', block)
-        self.assertIn('awk -F\'\\t\' \'$2 == "Test-merge the head into main as objects and judge the merge"\' log.txt > step.txt\nline=$(grep -m 1 -o \'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$\' step.txt)\n', block)
+        self.assertIn('awk -F\'\\t\' \'$2 == "Test-merge the head into main as objects and judge the merge"\' log.txt > step.txt\nline=$(grep -m 1 -o \'judged pr_head=[0-9a-f]\\{40\\} base=[0-9a-f]\\{40\\}$\' step.txt)\n', block)
         self.assertIn('test "$judged" = "$sha1"\ntest "$judged_base" = "$main_sha"\n', block)
         self.assertNotIn('PR_HEAD_SHA: [0-9a-f]', block)
         self.assertNotIn('pull_requests', block)
         self.assertNotIn('.number == ', block)
-        self.assertIn("  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' jstep.txt || true)\n  pr_match=match=no\n  test \"$(echo \"$jline\" | cut -d' ' -f2)\" = \"pr_head=$sha1\" && pr_match=match=yes\n", block)
+        self.assertIn("  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\\{40\\} base=[0-9a-f]\\{40\\}$' jstep.txt || true)\n  pr_match=match=no\n  test \"$(echo \"$jline\" | cut -d' ' -f2)\" = \"pr_head=$sha1\" && pr_match=match=yes\n", block)
         self.assertNotIn('index(', block)
         self.assertNotIn('-v sha', block)
         self.assertIn('test "$n" -gt 0\n', block)
@@ -1433,7 +1433,7 @@ class Readme(unittest.TestCase):
                      "without the generator's records, or only some of them, stays red; once `GENERATOR.manifest` exists every rule applies unchanged.")
         extension = ("Under `apps/dashboard` a `node_modules` path component at any depth, and a manifest or lockfile name (`package.json`, a lockfile, `pnpm-workspace.yaml`, "
                      "`.npmrc` and the like) below the app root, are refused in both states of `register` and by `exact-pins`: a committed copy of a package would be "
-                     "resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. The pre-seed state also requires mode 100644 for every lane file and compares dot "
+                     "resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. `exact-pins` refuses a `node_modules` path component anywhere in the repository tree, and both judges refuse a `tsconfig` or `jsconfig` file (`tsconfig.json`, `jsconfig.json`, `tsconfig.*.json`) below the app root, because its `paths` setting can redirect an import; the generated root `tsconfig.json` is allowed. The pre-seed state also requires mode 100644 for every lane file and compares dot "
                      "and config names without regard to case.")
         self.assertEqual(flat.count(paragraph + ' ' + extension), 1)
         self.assertIn('runs them all. | ' + paragraph + ' ' + extension + ' The workflows are `.github/workflows/dashboard.yml`', flat)
@@ -1441,15 +1441,20 @@ class Readme(unittest.TestCase):
     def test_the_operator_instructions_mark_the_networked_steps_unavailable_and_say_what_still_works(self):
         """Round 46 (an external review finding on the pull request): the operator instructions no longer present `box.py image build`, `box.py refresh-docs` or
         any networked step as available. The image bullet, the Commands block, the docs refresh paragraph and the `checks` job each say so, name what still works
-        (`image verify` on images already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync`, the no-network canary) and keep CI's own Docker
+        (`image verify` on images already built and verified, `generate`, the no-network canary; `mcp`, `mcp-cli` and `run` only on an installed package tree; `refresh-sync` only
+        through the refused `refresh-docs`), say `canary` takes no argument, and keep CI's own Docker
         build apart from the blocked operator command. images.py no longer names a pasta build network."""
         flat = ' '.join(README.split())
         for text in ('`box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree hash). `box.py image build` is '
                      'unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator\'s machine now. What '
-                     'still works: `image verify` on an image that was already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync` and the canary of the box '
-                     'without a network. images.py writes the build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no '
+                     'still works: `image verify` on an image that was already built and verified, `generate` and the canary of the box without a network, and `mcp`, `mcp-cli` '
+                     'and `run` only on an app tree whose packages were installed before (they check the installed package tree, which no-network code cannot produce today), '
+                     'or once the relay lands. images.py writes the build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no '
                      'Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.',
                      'box.py image build userspace # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands',
+                     'box.py mcp # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree',
+                     'box.py mcp-cli list-sections # the skill CLI, closed grammar; needs an installed package tree',
+                     'box.py canary # the box without a network, on the verified userspace image; prints what it saw',
                      'The command that makes it, `box.py refresh-docs --lock F|--inputs F --app-lock F --out DIR`, is unavailable: it refuses until the egress relay '
                      '(docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, '
                      '`svelte_docs.py compare`) are not touched by that.',
@@ -1457,7 +1462,7 @@ class Readme(unittest.TestCase):
                      "the operator command `box.py image build`, which is unavailable until the egress relay lands)"):
             self.assertEqual(flat.count(text), 1, text)
         for gone in ('`box.py image build|verify userspace|browsers`', '# build and verify the userspace image', "refresh-docs --lock F|--inputs F --app-lock F --out DIR` makes it",
-                     "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
+                     'box.py canary IMAGE_ID', "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
             self.assertNotIn(gone, flat, gone)
 
     def test_the_gate_2_probe_item_names_the_two_questions_before_the_check_is_made_required(self):
@@ -1602,7 +1607,7 @@ class Readme(unittest.TestCase):
             "fail-closed, in the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or "
             "line-separator character; the words `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is "
             "not bound by the build's own `--network=none`); an empty line right after a line-continuation backslash; a parser directive (`# syntax=`, "
-            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number must be below the current stage's), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage). images.py's "
+            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<'TAG'` heredoc, where the committed files use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a backslash or in the JSON (bracket) form (the builder decodes escapes such as `\\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage). images.py's "
             "Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the "
             "guard can see.",
         'the path bullet (S2 run-1 fix round 1)':
@@ -1679,7 +1684,9 @@ class Readme(unittest.TestCase):
                 "and any other `--network` word are refused with one message until the egress "
                 "relay (docs/prds/prd_l1.md) lands and can control which destinations a box reaches. "
                 "`box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`, `run package|browsers`, "
-                "`canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without "
+                "`canary` and the `generate` step need no network. Of these, `mcp`, `mcp-cli` and `run` work only on an app tree whose packages were installed before, or once the relay "
+                "lands, because they check the installed package tree and no-network code cannot install one today. The `refresh-sync` step is reachable only through "
+                "`box.py refresh-docs`, which refuses. Images already built and verified stay usable; a machine without "
                 "one cannot get one until the relay lands. No flag and no environment variable re-enables a network.")
         self.assertEqual(flat.count(text), 1)
         self.assertIn('`image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |', ' '.join(README.split()))
@@ -1708,9 +1715,10 @@ class Readme(unittest.TestCase):
                      'and the relay PR brings its own controls. A repeated single-value option',
                      'Podman runs such a file through `cpp`. A build\'s image ID is read from `--iidfile` only.'):
             self.assertIn(text, bullet, text)
-        self.assertIn('which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<\'TAG\'` heredoc, where the committed files use them)', flat)
+        self.assertIn('which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<\'TAG\'` heredoc, where the committed files use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the file inside a body is refused)', flat)
+        self.assertIn('or with a backslash or in the JSON (bracket) form (the builder decodes escapes such as `\\/` before it fetches)', flat)
         self.assertIn('an `ADD` or a `COPY` of a URL or git source', flat)
-        self.assertIn('a `COPY --from` that is not an earlier stage (a number must be below the current stage\'s)', flat)
+        self.assertIn('a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage\'s, and a stage name is `[a-z][a-z0-9_.-]*`)', flat)
         self.assertIn('and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage)', flat)
         for gone in ('On top of that, with the guard\'s best parse: an', 'is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
                      'the fixture is for the main thread only', 'create and build. Every other network word'):

@@ -84,7 +84,7 @@ class LinearTime(unittest.TestCase):
         for hostile in ('${{' * self.MB, "${{ " + "'a' " * self.MB):
             text = '# ' + hostile + '\n'
             doc = gate.parse_yaml(PR)
-            seconds, problems = timed(gate.secret_problems, doc, PR + text)
+            seconds, problems = timed(gate.scope_problems, doc, PR + text)
             self.assertLess(seconds, 1.5)
 
     def test_the_whole_name_judge_over_a_workflow_with_a_hostile_comment(self):
