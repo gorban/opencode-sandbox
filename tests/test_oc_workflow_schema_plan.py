@@ -3613,36 +3613,149 @@ terminal_outcome = "complete"
             (out_d / "big.bin").write_bytes(b"x" * 100)
             with self.assertRaises(WorkflowPolicyError):
                 sv2._read_regular_output_file(out_d, "big.bin", max_bytes=10)
-            # _deliver_verified_bundle_to_host_repo invalid JSON / non-dict / bad ref / git fetch failure / verify mismatch
+            # _deliver_verified_bundle_to_host_repo invalid JSON / non-dict / bad branch_ids / bad ref /
+            # fetch failure / verify mismatch (leaves NO ref!) / scout head mismatch / unrelated chain / update-ref fail
             (out_d / "result.json").write_text("{bad", encoding="utf-8")
             (out_d / "merged.bundle").write_bytes(b"bundle")
             with self.assertRaises(WorkflowPolicyError):
                 sv2._deliver_verified_bundle_to_host_repo(
-                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None, max_bundle_bytes=1024, timeout_s=10
+                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                    expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                 )
             (out_d / "result.json").write_text("[]", encoding="utf-8")
             with self.assertRaises(WorkflowPolicyError):
                 sv2._deliver_verified_bundle_to_host_repo(
-                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None, max_bundle_bytes=1024, timeout_s=10
+                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                    expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                 )
+            for bad_ids in ("abcd", 123, [1], ["bogus_branch"]):
+                (out_d / "result.json").write_text(
+                    json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": base_ok_sha, "merged_branch_ids": bad_ids}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._deliver_verified_bundle_to_host_repo(
+                        delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                        expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
+                    )
             (out_d / "result.json").write_text(
                 json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": base_ok_sha, "merged_branch_ids": []}),
                 encoding="utf-8",
             )
             with self.assertRaises(WorkflowPolicyError):
                 sv2._deliver_verified_bundle_to_host_repo(
-                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name="refs/heads/bad", max_bundle_bytes=1024, timeout_s=10
+                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name="refs/heads/bad",
+                    expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                 )
             with self.assertRaises(WorkflowPolicyError):
                 sv2._deliver_verified_bundle_to_host_repo(
-                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None, max_bundle_bytes=1024, timeout_s=10
+                    delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                    expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                 )
             ok_cp = subprocess.CompletedProcess(["git"], 0, stdout="0" * 40, stderr="")
-            with patch.object(sv2, "_run_host_delivery_git", side_effect=[ok_cp, ok_cp, ok_cp]):
+            with patch.object(sv2, "_run_host_delivery_git", side_effect=[ok_cp, ok_cp, ok_cp, ok_cp]):
                 with self.assertRaises(WorkflowPolicyError):
                     sv2._deliver_verified_bundle_to_host_repo(
-                        delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None, max_bundle_bytes=1024, timeout_s=10
+                        delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                        expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                     )
+
+            # S-P2-1 real bundle adversarial probes: mismatch/forgery MUST NOT publish <ref>!
+            base_ok_tree = _v2_git(base_ok, "rev-parse", "HEAD^{tree}")
+            _v2_git(base_ok, "update-ref", "refs/heads/merged", base_ok_sha)
+            _v2_git(base_ok, "bundle", "create", str(out_d / "merged.bundle"), "refs/heads/merged")
+
+            # (a) Tree mismatch raises WorkflowPolicyError AND leaves NO ref in bare_del!
+            (out_d / "result.json").write_text(
+                json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": "0" * 40, "merged_branch_ids": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._deliver_verified_bundle_to_host_repo(
+                    delivery_repo_dir=bare_del, out_dir=out_d,
+                    delivered_ref_name="refs/oc-workflow/merges/should-not-exist",
+                    expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=65536, timeout_s=10,
+                )
+            self.assertEqual(_v2_git(bare_del, "for-each-ref", "refs/oc-workflow/merges/should-not-exist"), "")
+
+            # (b) Scout-only rejects head_sha != expected_base_sha and leaves NO ref!
+            (out_d / "result.json").write_text(
+                json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": base_ok_tree, "merged_branch_ids": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._deliver_verified_bundle_to_host_repo(
+                    delivery_repo_dir=bare_del, out_dir=out_d,
+                    delivered_ref_name="refs/oc-workflow/merges/should-not-exist-2",
+                    expected_base_sha="1" * 40, expected_branches=(), max_bundle_bytes=65536, timeout_s=10,
+                )
+            self.assertEqual(_v2_git(bare_del, "for-each-ref", "refs/oc-workflow/merges/should-not-exist-2"), "")
+
+            # (c) Unrelated root commit / wrong parent / wrong base parent rejected and leaves NO ref!
+            (out_d / "result.json").write_text(
+                json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": base_ok_tree, "merged_branch_ids": ["b1"]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._deliver_verified_bundle_to_host_repo(
+                    delivery_repo_dir=bare_del, out_dir=out_d,
+                    delivered_ref_name="refs/oc-workflow/merges/should-not-exist-3",
+                    expected_base_sha="1" * 40, expected_branches=[("b1", "2" * 40)], max_bundle_bytes=65536, timeout_s=10,
+                )
+            self.assertEqual(_v2_git(bare_del, "for-each-ref", "refs/oc-workflow/merges/should-not-exist-3"), "")
+
+            # Wrong branch count in rev-list & wrong base parent in merge chain & update-ref failure
+            fake_head = "a" * 40
+            fake_br = "b" * 40
+            fake_wrong_base = "c" * 40
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                return_value=subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        bare_del, head_sha=fake_head, expected_base_sha="1" * 40,
+                        expected_branches=[("b1", fake_br)], timeout_s=10,
+                    )
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                return_value=subprocess.CompletedProcess(
+                    ["git"], 0, stdout=f"{fake_head} {fake_wrong_base} {fake_br}\n", stderr=""
+                ),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        bare_del, head_sha=fake_head, expected_base_sha="1" * 40,
+                        expected_branches=[("b1", fake_br)], timeout_s=10,
+                    )
+            (out_d / "result.json").write_text(
+                json.dumps({"merged_commit_sha": base_ok_sha, "merged_tree_oid": base_ok_tree, "merged_branch_ids": []}),
+                encoding="utf-8",
+            )
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                side_effect=[
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_sha, stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="commit", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_tree, stderr=""),
+                    subprocess.CompletedProcess(["git"], 1, stdout="", stderr="ref lock failed"),
+                ],
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._deliver_verified_bundle_to_host_repo(
+                        delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
+                        expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=65536, timeout_s=10,
+                    )
+
+            # S-P3-1: quote char, '..', and non-root symlinked ancestor directory refused
+            for bad_mount in (Path('/tmp/a"b'), Path("/tmp/../etc")):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._validate_safe_host_mount_path(bad_mount, "x")
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(base_ok.parent)
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._validate_safe_host_mount_path(sym_parent / "base_ok", "x")
             # Container failure propagates cleanly; custom scratch_parent accepted
             class _FailRunner:
                 def run_merge_container(self, **_kwargs: object) -> subprocess.CompletedProcess[str]:

@@ -2797,6 +2797,9 @@ class PodmanMergeContainerRunner:
             raise
 
 
+_ALLOWED_OS_ROOT_SYMLINKS: frozenset[Path] = frozenset({Path("/home"), Path("/tmp"), Path("/var")})
+
+
 def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
     if not isinstance(repo_dir, Path):
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be a Path")
@@ -2804,10 +2807,17 @@ def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
     if (
         not repo_dir.is_absolute()
         or raw_str.startswith("-")
-        or any(ch in raw_str for ch in ("\x00", "\n", "\r", ",", ":"))
+        or ".." in repo_dir.parts
+        or any(ch in raw_str for ch in ("\x00", "\n", "\r", ",", ":", '"'))
     ):
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Unsafe repository path for {label}")
     try:
+        for anc in repo_dir.parents:
+            anc_st = os.lstat(anc)
+            if stat.S_ISLNK(anc_st.st_mode) and anc not in _ALLOWED_OS_ROOT_SYMLINKS:
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Symlinked ancestor forbidden for {label}"
+                )
         st = os.lstat(repo_dir)
     except OSError as exc:
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Missing repository directory for {label}") from exc
@@ -2911,16 +2921,12 @@ def _read_regular_output_file(out_dir: Path, name: str, *, max_bytes: int) -> Pa
     return candidate
 
 
-def _deliver_verified_bundle_to_host_repo(
-    *,
-    delivery_repo_dir: Path,
+def _parse_container_merge_result(
     out_dir: Path,
-    delivered_ref_name: str | None,
-    max_bundle_bytes: int,
-    timeout_s: int,
-) -> tuple[str, str, tuple[str, ...], str]:
+    *,
+    expected_branch_ids: Sequence[str],
+) -> tuple[str, str, tuple[str, ...]]:
     result_path = _read_regular_output_file(out_dir, "result.json", max_bytes=65_536)
-    bundle_path = _read_regular_output_file(out_dir, "merged.bundle", max_bytes=max_bundle_bytes)
     try:
         doc = json.loads(result_path.read_text(encoding="utf-8"))
     except ValueError as exc:
@@ -2929,7 +2935,75 @@ def _deliver_verified_bundle_to_host_repo(
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Malformed container merge result.json")
     head_sha = validate_git_sha40(doc.get("merged_commit_sha"), label="merged_commit_sha")
     tree_oid = validate_git_sha40(doc.get("merged_tree_oid"), label="merged_tree_oid")
-    merged_ids = tuple(str(x) for x in doc.get("merged_branch_ids", ()))
+    raw_ids = doc.get("merged_branch_ids")
+    expected_list = list(expected_branch_ids)
+    if (
+        type(raw_ids) is not list
+        or not all(type(item) is str for item in raw_ids)
+        or raw_ids != expected_list
+    ):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Container merge result merged_branch_ids mismatch"
+        )
+    return head_sha, tree_oid, tuple(expected_list)
+
+
+def _verify_delivered_merge_chain_in_host_repo(
+    delivery_repo_dir: Path,
+    *,
+    head_sha: str,
+    expected_base_sha: str,
+    expected_branches: Sequence[tuple[str, str]],
+    timeout_s: int,
+) -> None:
+    if not expected_branches:
+        if head_sha != expected_base_sha:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, "Scout-only delivery commit does not match base_commit_sha"
+            )
+        return
+    rev_res = _run_host_delivery_git(
+        delivery_repo_dir,
+        [
+            "rev-list", "--parents", "--first-parent",
+            "-n", str(len(expected_branches)),
+            _GIT_END_OF_OPTIONS, head_sha,
+        ],
+        timeout_s=timeout_s,
+    )
+    lines = [ln.strip() for ln in rev_res.stdout.splitlines() if ln.strip()]
+    if rev_res.returncode != 0 or len(lines) != len(expected_branches):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit graph does not match expected branch count"
+        )
+    current_oid = head_sha
+    for line, (_, expected_branch_sha) in zip(lines, reversed(expected_branches), strict=True):
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != current_oid or parts[2] != expected_branch_sha:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, "Delivered merge commit parents do not match deterministic merge chain"
+            )
+        current_oid = parts[1]
+    if current_oid != expected_base_sha:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge chain base parent does not match base_commit_sha"
+        )
+
+
+def _deliver_verified_bundle_to_host_repo(
+    *,
+    delivery_repo_dir: Path,
+    out_dir: Path,
+    delivered_ref_name: str | None,
+    expected_base_sha: str,
+    expected_branches: Sequence[tuple[str, str]],
+    max_bundle_bytes: int,
+    timeout_s: int,
+) -> tuple[str, str, tuple[str, ...], str]:
+    head_sha, tree_oid, merged_ids = _parse_container_merge_result(
+        out_dir, expected_branch_ids=[bid for bid, _ in expected_branches]
+    )
+    bundle_path = _read_regular_output_file(out_dir, "merged.bundle", max_bytes=max_bundle_bytes)
     ref = delivered_ref_name or f"refs/oc-workflow/merges/{head_sha}"
     if _DELIVERED_REF_RE.fullmatch(ref) is None or ".." in ref:
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Invalid delivered_ref_name {ref!r}")
@@ -2937,14 +3011,17 @@ def _deliver_verified_bundle_to_host_repo(
         delivery_repo_dir,
         [
             "fetch", "--no-tags", "--no-recurse-submodules", _GIT_END_OF_OPTIONS,
-            str(bundle_path), f"refs/heads/merged:{ref}",
+            str(bundle_path), "refs/heads/merged",
         ],
         timeout_s=timeout_s,
     )
     if fetch_res.returncode != 0:
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to import verified bundle into delivery repo")
-    verify_commit = _run_host_delivery_git(
-        delivery_repo_dir, ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, ref], timeout_s=timeout_s
+    verify_head = _run_host_delivery_git(
+        delivery_repo_dir, ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, "FETCH_HEAD"], timeout_s=timeout_s
+    )
+    verify_type = _run_host_delivery_git(
+        delivery_repo_dir, ["cat-file", "-t", _GIT_END_OF_OPTIONS, head_sha], timeout_s=timeout_s
     )
     verify_tree = _run_host_delivery_git(
         delivery_repo_dir,
@@ -2952,14 +3029,28 @@ def _deliver_verified_bundle_to_host_repo(
         timeout_s=timeout_s,
     )
     if (
-        verify_commit.returncode != 0
-        or verify_commit.stdout.strip() != head_sha
+        verify_head.returncode != 0
+        or verify_head.stdout.strip() != head_sha
+        or verify_type.returncode != 0
+        or verify_type.stdout.strip() != "commit"
         or verify_tree.returncode != 0
         or verify_tree.stdout.strip() != tree_oid
     ):
         raise WorkflowPolicyError(
             _ERR_MERGE_CONFLICT, "Delivered merge commit/tree verification failed in delivery repo"
         )
+    _verify_delivered_merge_chain_in_host_repo(
+        delivery_repo_dir,
+        head_sha=head_sha,
+        expected_base_sha=expected_base_sha,
+        expected_branches=expected_branches,
+        timeout_s=timeout_s,
+    )
+    pub_res = _run_host_delivery_git(
+        delivery_repo_dir, ["update-ref", "--", ref, head_sha], timeout_s=timeout_s
+    )
+    if pub_res.returncode != 0:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Failed to publish verified ref {ref!r}")
     return head_sha, tree_oid, merged_ids, ref
 
 
@@ -3061,6 +3152,8 @@ def merge_parallel_branches_deterministic(
             delivery_repo_dir=validated_delivery,
             out_dir=out_dir,
             delivered_ref_name=delivered_ref_name,
+            expected_base_sha=base_sha,
+            expected_branches=[(br["branch_id"], br["commit_sha"]) for br in branch_entries],
             max_bundle_bytes=max_bundle_bytes,
             timeout_s=timeout_s,
         )
