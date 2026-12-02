@@ -553,6 +553,64 @@ print("OK_OPTIMIZED")
         with self.assertRaises(WorkflowSchemaError):
             ledger.settle(res.reservation_id, actual_cost_microusd=-5)
 
+    def test_gate2_r2_sp3_10_mismatched_reservation_rejected_and_released(self) -> None:
+        from oc_workflow.supervision_policy import QuotaReservation
+
+        class _MismatchedLedger(InMemoryQuotaLedger):
+            def __init__(self) -> None:
+                super().__init__(total_budget_microusd=100_000)
+                self.released_ids: list[str] = []
+
+            def reserve(
+                self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
+            ) -> QuotaReservation:
+                del idempotency_key, route_id, max_cost_microusd
+                return QuotaReservation(admitted=True, reservation_id="res_mismatch", reserved_microusd=1)
+
+            def release(self, reservation_id: str) -> None:
+                self.released_ids.append(reservation_id)
+
+        with tempfile.TemporaryDirectory() as td:
+            store, clock, cat, plan, snap, run_id = self._setup_run(td)
+            try:
+                ledger = _MismatchedLedger()
+                ev = _StubEvaluator(
+                    TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
+                )
+                entry = plan.spec.system1.route_pool.entries[0]
+                ctx = SupervisionCallContext(
+                    store=store,
+                    run_id=run_id,
+                    boot_id=snap.boot_id,
+                    now_wall_us=clock.wall_us(),
+                    quota_ledger=ledger,
+                    canary_scanner=SimpleOverlapCanaryScanner(),
+                )
+                v = execute_decisions_call(
+                    ctx,
+                    plan=plan,
+                    snapshot=snap,
+                    entry=entry,
+                    catalog_entry=cat.get_route(entry.route_id),
+                    evaluator=ev,
+                )
+                self.assertEqual(v.kind, VerdictKind.ABSTAIN)
+                self.assertEqual(v.abstain_reason, "quota_reservation_mismatch")
+                self.assertEqual(ledger.released_ids, ["res_mismatch"])
+                self.assertEqual(len(ev.calls), 0)
+                with store.read_conn() as conn:
+                    usage = json.loads(
+                        str(
+                            conn.execute(
+                                "SELECT cumulative_usage_json FROM workflow_runs WHERE run_id = ?",
+                                (run_id,),
+                            ).fetchone()["cumulative_usage_json"]
+                        )
+                    )
+                self.assertEqual(usage.get("decisions_reserved_microusd", 0), 0)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,9 @@ _BIDI_AND_CONTROL_RE = re.compile(
 )
 _DISPATCH_PRUNE_AGE_US = 30 * 24 * 3600 * 1_000_000
 _DISPATCH_MAX_ROWS_PER_RUN = 50_000
+_SQL_UPDATE_CUMULATIVE_USAGE = (
+    "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?"
+)
 
 
 class VerdictKind(StrEnum):
@@ -760,7 +763,7 @@ def release_reserving_dispatch_in_tx(
         _, usage, _, res_key = budget
         usage[res_key] = max(0, int(usage.get(res_key, 0)) - reserved_microusd)
         conn.execute(
-            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            _SQL_UPDATE_CUMULATIVE_USAGE,
             (canonical_json_str(usage), now_wall_us, run_id),
         )
     _prune_settled_dispatches_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
@@ -800,7 +803,7 @@ def commit_supervision_dispatch_settlement_in_tx(
         usage[res_key] = max(0, int(usage.get(res_key, 0)) - reserved_microusd)
         usage[spend_key] = int(usage.get(spend_key, 0)) + billed_cost
         conn.execute(
-            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            _SQL_UPDATE_CUMULATIVE_USAGE,
             (canonical_json_str(usage), now_wall_us, run_id),
         )
     if settlement_status == "settled":
@@ -911,6 +914,38 @@ def _compute_billed_cost(
     return measured if measured is not None else reserved_microusd
 
 
+def _release_reserving_tx(
+    ctx: SupervisionCallContext,
+    *,
+    dispatch_id: str,
+    call_kind: Literal["system1", "blind_check"],
+    reserved_amt: int,
+) -> None:
+    with ctx.store.write_tx() as conn:
+        release_reserving_dispatch_in_tx(
+            conn,
+            dispatch_id=dispatch_id,
+            run_id=ctx.run_id,
+            call_kind=call_kind,
+            reserved_microusd=reserved_amt,
+            now_wall_us=ctx.now_wall_us,
+        )
+
+
+def _release_ledger_best_effort(
+    quota_ledger: QuotaLedgerPort, *, dispatch_id: str, reservation_id: str | None = None
+) -> None:
+    try:
+        if reservation_id is not None:
+            quota_ledger.release(reservation_id)
+            return
+        release_by_key = getattr(quota_ledger, "release_by_idempotency_key", None)
+        if callable(release_by_key):
+            release_by_key(dispatch_id)
+    except Exception:
+        return
+
+
 def _begin_metered_dispatch(
     ctx: SupervisionCallContext,
     *,
@@ -969,7 +1004,7 @@ def _begin_metered_dispatch(
             return dispatch_id, None, False, "quota_exhausted"
         usage[res_key] = int(usage.get(res_key, 0)) + reserved_amt
         conn.execute(
-            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            _SQL_UPDATE_CUMULATIVE_USAGE,
             (canonical_json_str(usage), ctx.now_wall_us, ctx.run_id),
         )
         _upsert_dispatch_row_in_tx(
@@ -998,34 +1033,28 @@ def _begin_metered_dispatch(
             max_cost_microusd=reserved_amt,
         )
     except Exception:
-        release_by_key = getattr(ctx.quota_ledger, "release_by_idempotency_key", None)
-        if callable(release_by_key):
-            try:
-                release_by_key(dispatch_id)
-            except Exception:
-                pass
-        with ctx.store.write_tx() as conn:
-            release_reserving_dispatch_in_tx(
-                conn,
-                dispatch_id=dispatch_id,
-                run_id=ctx.run_id,
-                call_kind=call_kind,
-                reserved_microusd=reserved_amt,
-                now_wall_us=ctx.now_wall_us,
-            )
+        _release_ledger_best_effort(ctx.quota_ledger, dispatch_id=dispatch_id)
+        _release_reserving_tx(
+            ctx, dispatch_id=dispatch_id, call_kind=call_kind, reserved_amt=reserved_amt
+        )
         return dispatch_id, None, False, "quota_ledger_error"
 
     if not reservation.admitted:
-        with ctx.store.write_tx() as conn:
-            release_reserving_dispatch_in_tx(
-                conn,
-                dispatch_id=dispatch_id,
-                run_id=ctx.run_id,
-                call_kind=call_kind,
-                reserved_microusd=reserved_amt,
-                now_wall_us=ctx.now_wall_us,
-            )
+        _release_reserving_tx(
+            ctx, dispatch_id=dispatch_id, call_kind=call_kind, reserved_amt=reserved_amt
+        )
         return dispatch_id, None, False, "quota_exhausted"
+
+    if reservation.reserved_microusd != reserved_amt:
+        _release_ledger_best_effort(
+            ctx.quota_ledger,
+            dispatch_id=dispatch_id,
+            reservation_id=reservation.reservation_id,
+        )
+        _release_reserving_tx(
+            ctx, dispatch_id=dispatch_id, call_kind=call_kind, reserved_amt=reserved_amt
+        )
+        return dispatch_id, None, False, "quota_reservation_mismatch"
 
     _record_dispatch_row(
         ctx.store,

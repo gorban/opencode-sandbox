@@ -92,7 +92,10 @@ _CALIBRATION_PRUNE_AGE_US = 30 * 24 * 3600 * 1_000_000
 _CALIBRATION_MAX_ROWS_PER_RUN = 20_000
 _HOUR_US = 3600 * 1_000_000
 _ACTION_RANK: Mapping[ActionClass, int] = {"none": 0, "check": 1, "escalate": 2}
+_SEVERITY_RANK: Mapping[str, int] = {"low": 0, "normal": 1, "high": 2, "critical": 3}
 _REASON_SUPERVISION_DISPATCH_RECONCILE = "supervision_dispatch_reconcile"
+_REASON_QUOTA_EXHAUSTED = "quota_exhausted"
+_ACTOR_SUPERVISOR = "host:supervisor"
 _DEGRADED_MARKER = ".coord_degraded"
 _MSG_STORE_DEGRADED = "Store is degraded"
 _ERR_DEGRADED_HALT = "DEGRADED_HALT_RECOVERY_REQUIRED"
@@ -602,6 +605,8 @@ class ObserveOnlySupervisor:
         self._canary_hit_timestamps: dict[str, deque[int]] = {}
         self._canary_suppressed_incarnations: set[tuple[str, str]] = set()
         self._last_s1_alert_scores: dict[str, float] = {}
+        self._notified_budget_exhausted: set[str] = set()
+        self._dropped_inbox_dedupe_keys: set[str] = set()
 
     def _restore_s1_hourly_window(
         self, *, boot_id: str, now_wall_us: int, now_boot_us: int
@@ -686,30 +691,81 @@ class ObserveOnlySupervisor:
         return None
 
     def _displace_lower_severity_inbox_item_in_tx(
-        self, conn: Any, *, now_wall_us: int
+        self, conn: Any, *, new_severity: str, now_wall_us: int
     ) -> bool:
+        new_rank = _SEVERITY_RANK.get(new_severity, 0)
         victim = conn.execute(
             """
-            SELECT item_id FROM human_inbox_items
+            SELECT item_id, severity FROM human_inbox_items
              WHERE workflow_run_id = ?
                AND status = 'open'
                AND kind = 'advisory'
-             ORDER BY created_at_us ASC
+               AND (CASE severity WHEN 'low' THEN 0 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 ELSE 3 END) < ?
+             ORDER BY (CASE severity WHEN 'low' THEN 0 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 ELSE 3 END) ASC,
+                      created_at_us ASC
              LIMIT 1
             """,
-            (self._run_id,),
+            (self._run_id, new_rank),
         ).fetchone()
         if victim is None:
             return False
+        victim_id = str(victim["item_id"])
         conn.execute(
             """
             UPDATE human_inbox_items
                SET status = 'superseded', updated_at_us = ?
              WHERE item_id = ?
             """,
-            (now_wall_us, str(victim["item_id"])),
+            (now_wall_us, victim_id),
+        )
+        append_audit_log_in_tx(
+            conn,
+            actor=_ACTOR_SUPERVISOR,
+            action="supervision_inbox_item_displaced",
+            target=f"{self._run_id}:{victim_id}",
+            outcome="superseded",
+            detail={
+                "displaced_item_id": victim_id,
+                "displaced_severity": str(victim["severity"]),
+                "new_severity": new_severity,
+            },
+            now_us=now_wall_us,
         )
         return True
+
+    def _notify_budget_exhausted(
+        self, *, call_kind: Literal["system1", "blind_check"], now_wall_us: int
+    ) -> str | None:
+        dedupe_key = f"budget_exhausted:{call_kind}"
+        item_id = self._upsert_tier_b_item(
+            kind="budget_exhausted",
+            severity="high",
+            dedupe_key=dedupe_key,
+            lane_key=None,
+            target_addr=None,
+            target_incarnation_id=None,
+            title=f"Supervision {call_kind} budget exhausted",
+            summary_md=(
+                f"Spend or route budget for `{call_kind}` is exhausted; "
+                "Tier-0 deterministic backstops remain active."
+            ),
+            evidence={"call_kind": call_kind},
+            now_wall_us=now_wall_us,
+            allow_displace_lower_severity=True,
+        )
+        if call_kind not in self._notified_budget_exhausted:
+            self._notified_budget_exhausted.add(call_kind)
+            with self._store.write_tx() as conn:
+                append_audit_log_in_tx(
+                    conn,
+                    actor=_ACTOR_SUPERVISOR,
+                    action="supervision_budget_exhausted",
+                    target=f"{self._run_id}:{call_kind}",
+                    outcome="budget_exhausted",
+                    detail={"call_kind": call_kind, "inbox_item_id": item_id},
+                    now_us=now_wall_us,
+                )
+        return item_id
 
     def _upsert_tier_b_item(
         self,
@@ -771,27 +827,31 @@ class ObserveOnlySupervisor:
                         item_id,
                     ),
                 )
+                self._dropped_inbox_dedupe_keys.discard(dedupe_key)
                 return item_id
             open_cnt_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
                 (self._run_id,),
             ).fetchone()
             open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
-            if open_cnt >= self._plan.spec.limits.max_open_inbox_items:
-                if not (
-                    allow_displace_lower_severity
-                    and self._displace_lower_severity_inbox_item_in_tx(conn, now_wall_us=now_wall_us)
-                ):
+            if open_cnt >= self._plan.spec.limits.max_open_inbox_items and not (
+                allow_displace_lower_severity
+                and self._displace_lower_severity_inbox_item_in_tx(
+                    conn, new_severity=severity, now_wall_us=now_wall_us
+                )
+            ):
+                if dedupe_key not in self._dropped_inbox_dedupe_keys:
+                    self._dropped_inbox_dedupe_keys.add(dedupe_key)
                     append_audit_log_in_tx(
                         conn,
-                        actor="host:supervisor",
+                        actor=_ACTOR_SUPERVISOR,
                         action="supervision_inbox_cap_dropped",
                         target=f"{self._run_id}:{lane_key or 'fleet'}",
                         outcome="dropped",
                         detail={"dedupe_key": dedupe_key, "kind": kind, "open_count": open_cnt},
                         now_us=now_wall_us,
                     )
-                    return None
+                return None
             item_id = f"sup_inbox_{secrets.token_hex(12)}"
             conn.execute(
                 """
@@ -832,6 +892,7 @@ class ObserveOnlySupervisor:
                     now_wall_us,
                 ),
             )
+            self._dropped_inbox_dedupe_keys.discard(dedupe_key)
             return item_id
 
     def _evaluate_hard_tier0(
@@ -978,7 +1039,8 @@ class ObserveOnlySupervisor:
             return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="decisions_hourly_cap")
         selected = self._select_pool_route(self._plan.spec.system1.route_pool, call_kind="system1")
         if selected is None:
-            return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="quota_exhausted")
+            self._notify_budget_exhausted(call_kind="system1", now_wall_us=now_wall_us)
+            return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED)
         entry, cat = selected
         can_recheck = self._can_call_system1(now_boot_us, needed_calls=2)
         excerpt, excerpt_source = self._resolve_system1_excerpt(
@@ -1017,6 +1079,8 @@ class ObserveOnlySupervisor:
             now_boot_us=now_boot_us,
             now_wall_us=now_wall_us,
         )
+        if verdict.kind is VerdictKind.ABSTAIN and verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+            self._notify_budget_exhausted(call_kind="system1", now_wall_us=now_wall_us)
         if (
             verdict.kind is VerdictKind.EVALUATED
             and verdict.action_class == "none"
@@ -1033,7 +1097,7 @@ class ObserveOnlySupervisor:
         with self._store.write_tx() as conn:
             append_audit_log_in_tx(
                 conn,
-                actor="host:supervisor",
+                actor=_ACTOR_SUPERVISOR,
                 action="supervision_canary_tripped",
                 target=f"{self._run_id}:{snapshot.lane_key}",
                 outcome="canary_tripped",
@@ -1254,6 +1318,10 @@ class ObserveOnlySupervisor:
         forced_churn_escalate: bool,
         now_wall_us: int,
     ) -> tuple[str, str | None]:
+        if blind_verdict.kind is VerdictKind.ABSTAIN:
+            if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+                return "blind_check_budget_exhausted", None
+            return "blind_check_abstained", None
         if blind_verdict.kind is not VerdictKind.EVALUATED or blind_verdict.tool == "health_record_ok":
             return "noop", None
         if forced_churn_escalate:
@@ -1335,8 +1403,9 @@ class ObserveOnlySupervisor:
                 self._plan.spec.blind_check.route_pool, call_kind="blind_check"
             )
             if selected is None:
+                self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
                 blind_verdict = BlindCheckVerdict(
-                    kind=VerdictKind.ABSTAIN, abstain_reason="quota_exhausted"
+                    kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED
                 )
             else:
                 entry, cat = selected
@@ -1359,6 +1428,11 @@ class ObserveOnlySupervisor:
                     excerpt_source=None,
                     use_kind="live",
                 )
+                if (
+                    blind_verdict.kind is VerdictKind.ABSTAIN
+                    and blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED
+                ):
+                    self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
         finally:
             self._throttler.release_check_slot()
 

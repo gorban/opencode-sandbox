@@ -1468,6 +1468,237 @@ max_reasoning_effort = "low"
             finally:
                 store.close()
 
+    def test_gate2_r2_sp2_2_budget_exhausted_notice_and_distinct_action(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        tight_toml = (
+            _metered_runtime_toml(auto_resume=False, disclosure=False)
+            .replace("max_decisions_spend_microusd = 500000", "max_decisions_spend_microusd = 6000")
+            .replace("max_blind_check_spend_microusd = 500000", "max_blind_check_spend_microusd = 10000")
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(tight_toml, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_sp2_2")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                metrics.register_lane(lane_key="a", sandbox_addr="sb://a", incarnation_id="ia")
+                sup = ObserveOnlySupervisor(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                    evaluator=_FnEvaluator(
+                        lambda _r, _q: TransportCallResult(
+                            raw_body_bytes=canonical_json_bytes({"choice": "suspected_stall", "alert_score": 0.9}),
+                            host_usage=HostUsageMetadata(input_tokens=1000, output_tokens=200),
+                        )
+                    ),
+                )
+                sup.throttler.ensure_lane_audit_schedule(
+                    "a", n_active=1, now_boottime_us=clock.boottime_us(), deterministic_phase_us=900_000_000
+                )
+                clock.advance_us(400 * 1_000_000)
+                # Tick 1: System-1 succeeds (cost 1,800 of 6,000), blind check exceeds 10,000 cap (20,000 estimate)
+                # -> MUST NOT read as 'noop' and MUST post deduplicated budget_exhausted:blind_check notice!
+                out1 = sup.run_tick()[0]
+                self.assertEqual(out1.stage, "triggered_leading")
+                self.assertEqual(out1.action, "blind_check_budget_exhausted")
+
+                # Subsequent ticks exhaust System-1 cap (1,800 + 5,000 > 6,000) -> posts budget_exhausted:system1 once!
+                for _ in range(3):
+                    clock.advance_us(10 * 1_000_000)
+                    sup.run_tick()
+
+                with store.read_conn() as conn:
+                    items = conn.execute(
+                        "SELECT kind, dedupe_key FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open' ORDER BY dedupe_key",
+                        (run_id,),
+                    ).fetchall()
+                    audits = conn.execute(
+                        "SELECT target FROM audit_log WHERE action = 'supervision_budget_exhausted' ORDER BY target"
+                    ).fetchall()
+                self.assertEqual(
+                    [(r["kind"], r["dedupe_key"]) for r in items],
+                    [
+                        ("budget_exhausted", "budget_exhausted:blind_check"),
+                        ("budget_exhausted", "budget_exhausted:system1"),
+                    ],
+                )
+                self.assertEqual(
+                    [r["target"] for r in audits],
+                    [f"{run_id}:blind_check", f"{run_id}:system1"],
+                )
+            finally:
+                store.close()
+
+    def test_gate2_r2_sp3_8_displacement_respects_severity_and_audits(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        toml_cap2 = _metered_runtime_toml(auto_resume=False, disclosure=False).replace(
+            "[limits]",
+            "[limits]\nmax_open_inbox_items = 2",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_cap2, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_sp3_8")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                for lk in ("x", "y", "z", "h"):
+                    metrics.register_lane(lane_key=lk, sandbox_addr=f"sb://{lk}", incarnation_id=f"i_{lk}")
+                sup = ObserveOnlySupervisor(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                )
+                # Fill inbox (cap 2) with 1 severity='high' fleet advisory + 1 severity='normal' advisory.
+                id_high = sup._upsert_tier_b_item(
+                    kind="advisory",
+                    severity="high",
+                    dedupe_key="fleet_fault:test",
+                    lane_key=None,
+                    target_addr=None,
+                    target_incarnation_id=None,
+                    title="High fleet fault",
+                    summary_md="High",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                )
+                clock.advance_us(1_000_000)
+                id_norm = sup._upsert_tier_b_item(
+                    kind="advisory",
+                    severity="normal",
+                    dedupe_key="autonomy_downgrade:test",
+                    lane_key="x",
+                    target_addr="sb://x",
+                    target_incarnation_id="i_x",
+                    title="Normal downgrade",
+                    summary_md="Normal",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertIsNotNone(id_high)
+                self.assertIsNotNone(id_norm)
+                # Displacing for a 'high' escalation MUST displace 'normal' (NOT older 'high'!) and write audit row.
+                clock.advance_us(1_000_000)
+                id_esc1 = sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="tier0:h",
+                    lane_key="h",
+                    target_addr="sb://h",
+                    target_incarnation_id="i_h",
+                    title="Esc 1",
+                    summary_md="Esc 1",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                    allow_displace_lower_severity=True,
+                )
+                self.assertIsNotNone(id_esc1)
+                # A second 'high' escalation MUST NOT displace the remaining 'high' fleet advisory!
+                clock.advance_us(1_000_000)
+                id_esc2 = sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="tier0:z",
+                    lane_key="z",
+                    target_addr="sb://z",
+                    target_incarnation_id="i_z",
+                    title="Esc 2",
+                    summary_md="Esc 2",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                    allow_displace_lower_severity=True,
+                )
+                self.assertIsNone(id_esc2)
+                with store.read_conn() as conn:
+                    statuses = {
+                        r["item_id"]: r["status"]
+                        for r in conn.execute(
+                            "SELECT item_id, status FROM human_inbox_items WHERE workflow_run_id = ?",
+                            (run_id,),
+                        ).fetchall()
+                    }
+                    disp_audit = conn.execute(
+                        "SELECT target FROM audit_log WHERE action = 'supervision_inbox_item_displaced'"
+                    ).fetchall()
+                self.assertEqual(statuses[id_high], "open")
+                self.assertEqual(statuses[id_norm], "superseded")
+                self.assertEqual([r["target"] for r in disp_audit], [f"{run_id}:{id_norm}"])
+            finally:
+                store.close()
+
+    def test_gate2_r2_sp3_9_inbox_cap_dropped_audit_deduplicated(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        toml_cap1 = _metered_runtime_toml(auto_resume=False, disclosure=False).replace(
+            "[limits]",
+            "[limits]\nmax_open_inbox_items = 1",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_cap1, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_sp3_9")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+                metrics.register_lane(lane_key="l2", sandbox_addr="sb://2", incarnation_id="i2")
+                sup = ObserveOnlySupervisor(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                )
+                clock.advance_us(4000 * 1_000_000)
+                for _ in range(5):
+                    clock.advance_us(10 * 1_000_000)
+                    sup.run_tick()
+                with store.read_conn() as conn:
+                    drop_cnt = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM audit_log WHERE action = 'supervision_inbox_cap_dropped'"
+                    ).fetchone()["cnt"]
+                self.assertEqual(drop_cnt, 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
