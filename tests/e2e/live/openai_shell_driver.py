@@ -1484,11 +1484,41 @@ def _verify_live_binding_intact(
         raise ProofGateError(_ERR_APPROVAL_DRIFT)
 
 
+def derive_driver_hardening(snapshot_root: Path, state_dir: Path) -> dict[str, str]:
+    """Derive and store the sandbox seccomp profile exactly as `oc-sandbox` does (`ensure_seccomp`)."""
+    script = (snapshot_root / "oc-sandbox").read_text(encoding="utf-8")
+    match = re.search(r"^SECCOMP_PY='(.*?)'$", script, re.MULTILINE | re.DOTALL)
+    res = _run_podman(["info", "--format", "{{.Host.Security.SECCOMPProfilePath}}"], timeout=30.0)
+    source = res.stdout.decode("utf-8", errors="replace").strip()
+    if match is None or res.returncode != 0 or not source.startswith("/") or "\n" in source:
+        raise RuntimeError("could not find the default seccomp profile")
+    derived = subprocess.run([sys.executable, "-I", "-c", match.group(1), source],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    if derived.returncode != 0 or not derived.stdout:
+        raise RuntimeError("could not derive the sandbox seccomp profile")
+    digest = sha256(derived.stdout).hexdigest()
+    path = state_dir / f"seccomp-{digest[:32]}.json"
+    fd, temporary = tempfile.mkstemp(dir=state_dir, prefix=".oc-write.")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), 0o644)
+            output.write(derived.stdout)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+    return {"seccomp": str(path), "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0"}
+
+
 def build_driver_session_spec(
     jspec: JournalSpec,
     *,
     relay_image_id: str,
     ui_mode: str,
+    hardening: dict[str, str],
     agent_mem: str = "4g",
 ) -> dict[str, str]:
     """Build the session spec matching `oc-sandbox` / `oc-sandbox --mini` fd-3 JSON schema."""
@@ -1511,6 +1541,9 @@ def build_driver_session_spec(
         "dind_run": "",
         "provider_filter": "",
         "cli_ui_mode": "mini" if ui_mode == "mini" else "default",
+        "seccomp": hardening["seccomp"],
+        "seccomp_digest": hardening["seccomp_digest"],
+        "hardening": hardening["hardening"],
     }
 
 
@@ -1648,7 +1681,10 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
             lock_helper=config.snapshot_root / "oc-setup-lock.py",
             state_dir=state_dir,
         )
-        spec = build_driver_session_spec(jspec, relay_image_id=relay_image_id, ui_mode=config.ui_mode)
+        spec = build_driver_session_spec(
+            jspec, relay_image_id=relay_image_id, ui_mode=config.ui_mode,
+            hardening=derive_driver_hardening(config.snapshot_root, state_dir),
+        )
         proof_adapter = OpenAISessionAdapter(backend, proof_gate=proof_gate)
         pty_outcome = {"reply_observed": False}
 

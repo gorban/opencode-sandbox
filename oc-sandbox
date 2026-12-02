@@ -590,15 +590,10 @@ ensure_seccomp() {
 }
 
 running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
-  local labels label provider
+  local label
   ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
-  labels=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}|{{index .Config.Labels "oc.provider"}}' \
-    "$AGENT" 2>/dev/null) || die "could not inspect the running agent in instance '$ILABEL'"
-  [[ $labels == *'|'* && $labels != *$'\n'* ]] || die "could not inspect the running agent in instance '$ILABEL'"
-  label=${labels%%|*} provider=${labels#*|}
-  # A managed provider session's agent is started by the provider broker and carries no hardening
-  # label; it is reused as before.
-  [[ -n $provider && $provider != '<no value>' ]] && return 0
+  label=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}' "$AGENT" 2>/dev/null) \
+    || die "could not inspect the running agent in instance '$ILABEL'"
   [[ $label == "$HARDENING" ]] \
     || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
 }
@@ -3199,17 +3194,18 @@ if (( MANAGED_MODE )); then
     die "prepared pod '$POD' changed during setup"
   [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
     die "Chromium does not belong to the prepared pod '$POD'"
+  ensure_seccomp || die "refusing to start the provider session without the sandbox seccomp profile"
   session_spec=$(/usr/bin/python3 -I -c '
 import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",
-        "provider_filter", "cli_ui_mode")
+        "provider_filter", "cli_ui_mode", "seccomp", "seccomp_digest", "hardening")
 print(json.dumps({"spec": dict(zip(keys, sys.argv[4:], strict=True)), "pod_id": sys.argv[1],
                   "lifecycle_pid": int(sys.argv[2]), "fresh_pod": sys.argv[3] == "1"}))
 ' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" "$NEW_POD_CONFIRMED" \
   "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
   "$LEVEL" "$SB" "$CWD" "$OPENAI_HOMEVOL" "$CHROME" "$pg_container_arg" "$pg_secret_arg" "$dind_container_arg" "$dind_run_arg" \
-  "$PROVIDER" "$CLI_UI_MODE")
+  "$PROVIDER" "$CLI_UI_MODE" "$SECCOMP" "$SECCOMP_DIGEST" "$HARDENING")
   managed_response_idle || fail_managed_phase "managed provider sent an unexpected preparation response"
   PLACEMENT_SENT=1
   printf '%s\n' "$session_spec" >&"$MANAGED_WRITE_FD"

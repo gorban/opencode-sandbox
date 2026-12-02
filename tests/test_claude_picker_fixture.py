@@ -398,6 +398,7 @@ class PreparedLaunchTests(unittest.TestCase):
             mock(patch.object(session_broker, "_verify_relay_prestart"))
             mock(patch.object(session_broker, "_start_verified_relay"))
             mock(patch.object(session_broker, "_verify_relay_isolation", return_value=process_label))
+            mock(patch.object(session_broker, "_verify_agent_hardening"))
             mock(patch.object(session_broker, "_wait_prepared_relay_bound", side_effect=wait_bound))
             mock(patch.object(session_broker, "_inspect_prepared_identity", side_effect=inspect_identity))
             mock(patch.object(session_attach, "host_output",

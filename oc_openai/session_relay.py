@@ -288,7 +288,21 @@ def serve(lease: relay.Lease, proof: bytes, port: int = 8401, *, defer_bind: boo
                         client.shutdown(socket.SHUT_RDWR)
 
 
+def _disable_core_dumps() -> None:
+    """Keep this process's memory, which holds credentials, out of core dumps and ptrace by peers."""
+    import ctypes
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_SET/GET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "could not mark the process non-dumpable")
+
+
 if __name__ == "__main__":
+    try:
+        _disable_core_dumps()
+    except (OSError, ValueError):
+        sys.exit("Relay could not disable core dumps")
     if len(sys.argv) not in (4, 5, 6):
         sys.exit("Invalid session relay arguments")
     bind_port = 8401

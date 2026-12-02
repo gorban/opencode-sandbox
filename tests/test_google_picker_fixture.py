@@ -12,6 +12,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
+
+from fixtures.seccomp_profile import hardening_spec
 from unittest.mock import Mock, patch
 
 from google_picker_fixture import (
@@ -672,7 +674,8 @@ class GooglePickerFixtureTests(unittest.TestCase):
         scoped = item.spec.scoped_id
         port = self.ports[scoped]
         pod_id, relay_id = "a" * 64, "b" * 64
-        spec = {"_prepared_pod": pod_id, "pod": "oc", "instance": "default", "relay_image": "c" * 64}
+        spec = {"_prepared_pod": pod_id, "pod": "oc", "instance": "default", "relay_image": "c" * 64,
+                **hardening_spec()}
         label = "system_u:system_r:container_t:s0:c1,c2"
         stop = threading.Event()
         coordinator = Mock()

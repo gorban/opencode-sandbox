@@ -423,6 +423,7 @@ PYTHON_FILES = (
     'tests/e2e/test_stock_worker_tools_turns.py',
     'tests/fixtures/claude_kernel.py',
     'tests/fixtures/claude_native_fixture.py',
+    'tests/fixtures/seccomp_profile.py',
     'tests/host_state_leaves.py',
     'tests/orchestrator-owner-loss.py',
     'tests/parallel-isolated-test.py',

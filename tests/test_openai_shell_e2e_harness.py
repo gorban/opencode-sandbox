@@ -24,6 +24,8 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+
+from fixtures.seccomp_profile import hardening_spec
 from unittest.mock import patch
 
 from oc_openai.connection import ConnectionError
@@ -540,6 +542,7 @@ class TestAmbientFdImmunity(unittest.TestCase):
                     "dind_run": "",
                     "provider_filter": "",
                     "cli_ui_mode": "mini",
+                    **hardening_spec(),
                 }),
                 encoding="utf-8",
             )
@@ -748,6 +751,7 @@ esac
                     jspec,
                     relay_image_id=TEST_HEX_B,
                     ui_mode=driver_mode,
+                    hardening={key: emitted[key] for key in ("seccomp", "seccomp_digest", "hardening")},
                     agent_mem=emitted["agent_mem"],
                 )
                 self.assertEqual(emitted["cli_ui_mode"], want_ui)
@@ -1298,7 +1302,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
             )
             spec_stub = {
                 "pod": TEST_POD, "instance": TEST_INSTANCE, "relay": f"{TEST_POD}-relay",
-                "relay_image": TEST_HEX_B,
+                "relay_image": TEST_HEX_B, **hardening_spec(),
             }
             ord_argv = session_broker._build_relay_args(spec_stub, ord_job, slot_index=0, port=ord_port)
             self.assertNotIn("--defer-bind", ord_argv)
@@ -3309,7 +3313,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 proof_gate=gate_sess, preconfirmed_plan=plan_sess,
                 on_session_root_created=_on_sess_root,
             )
-            spec_sess = shell_driver.build_driver_session_spec(jspec, relay_image_id=TEST_HEX_B, ui_mode="mini")
+            spec_sess = shell_driver.build_driver_session_spec(
+                jspec, relay_image_id=TEST_HEX_B, ui_mode="mini", hardening=hardening_spec(),
+            )
             lock_d = td / "locks_r4"
             lock_d.mkdir(mode=0o700)
             os.chmod(lock_d, 0o700)
@@ -4426,6 +4432,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                             shell_driver.StreamTerminal, "attended", return_value=True,
                         ))
                         stack.enter_context(patch.object(shell_driver, "_verify_live_binding_intact"))
+                        stack.enter_context(patch.object(
+                            shell_driver, "derive_driver_hardening", return_value=hardening_spec(),
+                        ))
                         stack.enter_context(patch.object(
                             shell_driver, "ProofGate",
                             side_effect=lambda *a, **kw: ProofGate(

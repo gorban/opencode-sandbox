@@ -111,11 +111,22 @@ def _admission_parent() -> int:
     return parent
 
 
+def _disable_core_dumps() -> None:
+    """Keep this process's memory, which holds credentials, out of core dumps and ptrace by peers."""
+    import ctypes
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_SET/GET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "could not mark the process non-dumpable")
+
+
 def main() -> int:
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
     try:
+        _disable_core_dumps()
         parent = _admission_parent()
         _load_package("oc_providers")
         _load_package("oc_openai")
