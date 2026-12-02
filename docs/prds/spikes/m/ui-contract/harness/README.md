@@ -15,8 +15,16 @@ third-party code, so the container gets as little as possible and SELinux confin
     label.
   - The paths are `apps/dashboard`, this directory, and the two spike fixture sources under
     `docs/prds/spikes/m/`.
-  - The copy holds tracked files and untracked files that are not ignored, never `.git` and never
-    symlinks.
+  - The copy holds tracked files and untracked files that are not ignored, and never `.git`.
+  - A symlink among them (committed, untracked, or a tracked file turned into one), a symlink as any
+    parent directory of a staged file or as a staged root (even one whose own name is ignored), a
+    mode-120000 index entry or any other non-regular entry makes the run exit non-zero before
+    Podman starts. It is never skipped or followed, because a spec that walks the staged tree would
+    never see it.
+  - The check runs again after the copy, so a link still present after the copy is refused. A parent
+    directory swapped to a link and back during the copy is not detected. That is an accepted
+    residual: anything able to do it can already write the checkout, and the bytes it brings in
+    still face every spec, including the CR guard.
   - Untracked files elsewhere in the checkout are not visible.
 - **Dependency cache:** mounted as an overlay, so anything written there is discarded.
 - **Container:** `HOME` and `/tmp` are `nosuid,nodev,noexec` tmpfs, and the root filesystem is
@@ -50,6 +58,14 @@ removed at start.
 
 ```bash
 python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_copy_back.py
+```
+
+`test_run_stage.sh` checks that refusal in a scratch repository under `~/.cache`, with a stub in place of
+Podman and a scratch dependency cache, so no container starts and nothing is installed. To run it
+against another copy of `run.sh`, pass its path:
+
+```bash
+docs/prds/spikes/m/ui-contract/harness/test_run_stage.sh [path/to/run.sh]
 ```
 
 Known limits:

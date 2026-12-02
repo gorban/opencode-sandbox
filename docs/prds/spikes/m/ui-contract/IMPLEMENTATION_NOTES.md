@@ -73,6 +73,16 @@ every finding before reporting it.
 10. Fixtures keep the design's `fixture/choose-review-order` workflow with `origin: fixture`, which
     is not in the release schema. The conformance spec maps it to `builtin` only to validate the
     rest of the frame, and fails if `fixture` ever enters the schema enum.
+11. Walkthrough amendment, not a deviation: there is no `.gitattributes` with `-text` (2.1 and the
+    shared-config list named one, and WALKTHROUGH.md now says otherwise). The dashboard gate refuses
+    every `.gitattributes` but the root one, and refuses `text` in any form there. A CRLF checkout
+    fails loudly without it:
+    - `contract/line-endings.spec.ts` reads every file under `contract/` and `fixtures/` as raw bytes
+      and refuses a CR byte. This is the only check on the `.ts` and `.mjs` files.
+    - `fixtures.spec.ts:43` refuses a CR in each fixture JSON file. Fixture digests are over
+      canonical JSON, so they would not notice one.
+    - `validateFiles` refuses a CR in `schema/` and `DIGEST`. It runs through
+      `write-schema-index --check`, not in the test suite.
 
 ## Open questions
 

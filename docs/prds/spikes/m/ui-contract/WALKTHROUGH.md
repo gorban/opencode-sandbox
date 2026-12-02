@@ -78,7 +78,7 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-20 | Automation build: no credential code, fixture daemon declares `host: "fixture"`, private per-run socket. E2E runs the release build with one `EXPECTED_HOST` constant changed, and a positive check asserts that the release output's `EXPECTED_HOST` is `daemon`. `host` guards packaging accidents; it does not authenticate | [1.8](#18-sessions-and-transports) | Tauri owners, security, foundation lane |
 | DP-21 | Loopback: contract routes under `/api/dashboard/v1/`, reads need CSRF, `touch=False` for reads and stream, activity throttled to one touch a minute (option A), NDJSON event carrier (option A) | [1.8](#18-sessions-and-transports) | host owners, security, foundation lane |
 | DP-22 | JSON Schema draft 2020-12 | [2.1](#21-draft-layout-identifiers-digest) | security, host owners, foundation lane |
-| DP-23 | Layout: `$id` under `.invalid`, no retriever, `index.json`, `DIGEST`, `-text`. A schema change lands as one joint change with the pins | [2.1](#21-draft-layout-identifiers-digest) | foundation lane, host owners, Tauri owners |
+| DP-23 | Layout: `$id` under `.invalid`, no retriever, `index.json`, `DIGEST`, LF only (CR refused by a check). A schema change lands as one joint change with the pins | [2.1](#21-draft-layout-identifiers-digest) | foundation lane, host owners, Tauri owners |
 | DP-24 | Portable subset: allowlist enforced by every loader, no floats, integers inside ±(2^53 − 1), depth 16, code-point lengths plus byte caps, `pattern` only as one bounded class with whole-string semantics (DP-53), `oneOf` only with a required `const` discriminator, `GitOid` as a class plus a semantic rule | [2.2](#22-the-portable-subset) | security, host owners, Tauri owners, foundation lane |
 | DP-25 | One `unicode-policy.json` that all three languages generate their tables from, with the full replacement set enumerated, a fixed CR and CRLF algorithm, joiners U+200C and U+200D kept in `Authored`, and a corpus test of every G case against it. The `reject` list stays a constant in `oc_address.py` | [2.2](#22-the-portable-subset) | security, host owners, design owner |
 | DP-26 | Python: a hand-written stdlib validator plus a required differential CI job against `jsonschema` 4.26.0 | [2.3](#23-one-validator-per-language) | host owners, security, foundation lane |
@@ -1452,8 +1452,8 @@ never fetched. A CI test builds each validator with a retriever that fails the t
 
 **`DIGEST`** is one line: SHA-256 over `<path>`, tab, `<file sha256>`, newline, for every regular
 file in `schema/` except `DIGEST`, sorted by path bytes. It covers `index.json`. The `schema_sha256`
-in `contract.describe` ([1.5](#15-versioning)) is this value. Bytes are LF and `.gitattributes`
-marks `schema/**` and `fixtures/**` `-text` (byte-exact), with a CI check for CR. Because the digest
+in `contract.describe` ([1.5](#15-versioning)) is this value. Bytes are LF, and a CI check refuses
+a CR byte in `schema/**` and `fixtures/**` (no `.gitattributes`: a checkout converted to CRLF fails the check, and nothing normalises it back). Because the digest
 is the exact-match key, a schema change lands as one joint change that updates the files, `DIGEST`,
 the generated TypeScript and the Python and Rust pins, and `contract:check` fails until every pin
 matches.
@@ -2987,7 +2987,7 @@ lane that takes X" is unreserved.
   ([2.2](#22-the-portable-subset)).
 - Shared config: exact `ajv@8.20.0` as a dev dependency (no `ajv-formats`) reviewed under
   [prd_f](../../../prd_f.md); `json.namedExports: false`; a coverage include for `contract/*.ts`;
-  `.gitattributes` `-text`; scripts `contract:generate` and `contract:check`.
+  a CI check that refuses CR bytes (no `.gitattributes`); scripts `contract:generate` and `contract:check`.
 - A required CI job running the corpus and generated cases through `jsonschema` 4.26.0 from a
   hash-locked dev-only requirements file ([2.3](#23-one-validator-per-language)).
 - The build-graph check, post-build greps, positive-control probe build, `static/` scan and

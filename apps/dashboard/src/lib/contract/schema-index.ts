@@ -109,7 +109,7 @@ function nameProblem(path: string): string | null {
 function byteProblems(f: SchemaFile): string[] {
   const out: string[] = [];
   if (f.bytes[0] === 0xef && f.bytes[1] === 0xbb && f.bytes[2] === 0xbf) out.push(`${f.path}: starts with a byte order mark`);
-  if (f.bytes.includes(0x0d)) out.push(`${f.path}: contains a CR byte (LF only, -text)`);
+  if (f.bytes.includes(0x0d)) out.push(`${f.path}: contains a CR byte (LF line endings only)`);
   return out;
 }
 

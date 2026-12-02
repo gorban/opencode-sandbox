@@ -6,9 +6,9 @@
 # confinement stays on:
 #   - each run copies only the paths the specs and the generator read
 #     (apps/dashboard, this harness, and the two spike fixture sources),
-#     tracked and untracked but not ignored, without .git or symlinks, into a
-#     private 0700 staging directory, and mounts that copy read-only with a
-#     private SELinux label; the checkout itself is never mounted;
+#     tracked and untracked but not ignored, without .git, into a private 0700 staging directory, and
+#     mounts that copy read-only with a private SELinux label; the checkout itself is never mounted;
+#     a symlink as a file or as any parent directory on a path makes the run fail, never skip or follow;
 #   - the dependency cache is an overlay, so writes are discarded;
 #   - HOME and /tmp are nosuid,nodev,noexec tmpfs, the root filesystem is
 #     read-only, every capability is dropped, no-new-privileges is set, and
@@ -62,11 +62,62 @@ trap 'remove_dir "$stage"' EXIT
 staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/dashboard-design/brief/fixtures
   docs/prds/spikes/m/web-ui/fixtures)
 
-# Copy the staged paths, without .git and without symlinks, into the stage.
+# Refuse, rather than skip or follow, anything the copy below would drop or redirect:
+#   - a symlink leaf (committed, untracked or a typechange of a tracked file), a mode-120000 index
+#     entry, a gitlink, or any other entry that is not a regular file. rsync would only log a skip, and
+#     a spec that walks the staged tree would then never see the entry;
+#   - a symlink as any ancestor directory of a listed file, or as a staged root. `git ls-files -c` lists
+#     index paths even when a directory was replaced by a link whose own name is ignored, `[[ -f ]]` on
+#     the leaf follows the link, and rsync --files-from would copy through it. Each ancestor is tested
+#     with `-L`, once per distinct directory.
+# It is called before the copy and again after it, so a link still present after the copy is refused.
+# A parent swapped to a link and back during the copy is not detected: an accepted residual, since
+# anything able to do that can already write the checkout, and the bytes still face every spec.
+refuse_nonregular() {
+  local rec path dir rest part prefix bad=0
+  local -A seen=()
+  check_chain() { # check_chain DIR: refuse a symlink at DIR or at any ancestor below the repository root
+    rest=$1 prefix=''
+    while [[ -n $rest ]]; do
+      part=${rest%%/*}
+      if [[ $rest == */* ]]; then rest=${rest#*/}; else rest=''; fi
+      prefix=${prefix:+$prefix/}$part
+      [[ -z ${seen["$prefix"]:-} ]] || continue
+      seen["$prefix"]=1
+      if [[ -L "$repo/$prefix" ]]; then
+        printf 'run.sh: refusing to stage through a symlinked directory: %q\n' "$prefix" >&2; bad=1
+      fi
+    done
+  }
+  for path in "${staged_paths[@]}"; do check_chain "$path"; done
+  while IFS= read -r -d '' rec; do
+    if [[ ${rec%% *} == 120000 ]]; then
+      printf 'run.sh: refusing to stage a symlink in the index: %q\n' "${rec#*$'\t'}" >&2; bad=1
+    fi
+  done < <(cd "$repo" && git ls-files -s -z -- "${staged_paths[@]}")
+  while IFS= read -r -d '' path; do
+    dir=${path%/*}
+    [[ $dir == "$path" ]] || check_chain "$dir"
+    if [[ -L "$repo/$path" ]]; then
+      printf 'run.sh: refusing to stage a symlink: %q\n' "$path" >&2; bad=1
+    elif [[ -e "$repo/$path" && ! -f "$repo/$path" ]]; then
+      printf 'run.sh: refusing to stage a non-regular entry: %q\n' "$path" >&2; bad=1
+    fi
+  done < <(cd "$repo" && git ls-files -co --exclude-standard -z -- "${staged_paths[@]}")
+  ((bad == 0)) || { echo "run.sh: remove the entries above; nothing was run and no container was started" >&2; exit 2; }
+}
+
+# Copy the staged paths, without .git, into the stage. Symlinks are copied as links so that the checks
+# after the copy can refuse them. The stage is never mounted, and stage_tree never returns, before they pass.
 stage_tree() {
+  refuse_nonregular
   (cd "$repo" && git ls-files -co --exclude-standard -z -- "${staged_paths[@]}") |
-    rsync -r --times --from0 --files-from=- --ignore-missing-args --no-links --exclude=.git \
+    rsync -r --links --times --from0 --files-from=- --ignore-missing-args --exclude=.git \
       "$repo/" "$stage/tree/"
+  refuse_nonregular # a link still present after the copy (a swap and back during it is an accepted residual)
+  if [[ -n "$(find "$stage/tree" ! -type f ! -type d -print -quit)" ]]; then
+    echo "run.sh: a non-regular entry appeared while staging; nothing was run" >&2; exit 2
+  fi
 }
 
 # Make a writable copy of one staged directory for a writer to fill.

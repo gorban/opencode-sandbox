@@ -128,8 +128,8 @@ describe('validateFiles (a canonical directory)', () => {
     expect(validateFiles([...setFiles(), f('a\u007f', '{}')])).toHaveLength(1);
   });
   it('refuses CR bytes and a byte order mark in any file', () => {
-    expect(validateFiles(swap('common.schema.json', A.replace('\n', '\r\n')))).toEqual(['common.schema.json: contains a CR byte (LF only, -text)']);
-    expect(validateFiles([...setFiles(), f('DIGEST', 'x\r\n')])).toEqual(['DIGEST: contains a CR byte (LF only, -text)']);
+    expect(validateFiles(swap('common.schema.json', A.replace('\n', '\r\n')))).toEqual(['common.schema.json: contains a CR byte (LF line endings only)']);
+    expect(validateFiles([...setFiles(), f('DIGEST', 'x\r\n')])).toEqual(['DIGEST: contains a CR byte (LF line endings only)']);
     const bom = (p: string): SchemaFile => ({ path: p, bytes: new Uint8Array([0xef, 0xbb, 0xbf, ...enc(set()[p]!)]) });
     expect(validateFiles([...without('index.json'), bom('index.json')])).toEqual(['index.json: starts with a byte order mark', 'index.json: refused by the strict parsing profile (parse.encoding)']);
     const two = { path: 'index.json', bytes: new Uint8Array([0xef, 0xbb, 0x7b]) };

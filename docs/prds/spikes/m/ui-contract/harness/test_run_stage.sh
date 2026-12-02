@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Regression test for run.sh staging: a symlink (committed, untracked, a directory link or a typechange)
+# under a staged path, or as one of its parent directories, must make run.sh exit non-zero before Podman
+# runs, never be skipped or followed.
+#
+# Run: docs/prds/spikes/m/ui-contract/harness/test_run_stage.sh [path/to/run.sh]
+#
+# With no argument it tests the run.sh beside it. The script under test is copied into a scratch
+# repository, so a regression run against an older run.sh (for example `git show HEAD:...run.sh >
+# /some/file`) never sees the real checkout. Podman is a stub that records a call and exits 97, so no
+# container ever starts; the cache is scratch, so nothing is installed. The scratch directory is under
+# ~/.cache (not /tmp) and is removed on exit.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+under_test=$(readlink -f -- "${1:-$here/run.sh}")
+[[ -f $under_test ]] || { echo "test_run_stage.sh: no such script: $under_test" >&2; exit 2; }
+install -d -m 0700 "$HOME/.cache"
+scratch=$(mktemp -d "$HOME/.cache/oc-uic-stage-test.XXXXXX")
+trap 'chmod -R u+rwX -- "$scratch" 2>/dev/null || true; rm -rf -- "$scratch"' EXIT
+
+rel=docs/prds/spikes/m/ui-contract/harness
+repo=$scratch/repo
+fx=apps/dashboard/src/lib/fixtures
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+
+mkdir -p "$repo/$rel" "$repo/$fx" "$scratch/bin" "$scratch/cache/node_modules"
+cp "$under_test" "$repo/$rel/run.sh"
+cp "$here/package-lock.json" "$here/package.json" "$repo/$rel/"
+printf '{\n  "a": 1\n}\n' > "$repo/$fx/ok.json"
+printf '{\r\n  "a": 1\r\n}\r\n' > "$scratch/outside.json"
+sha256sum "$here/package-lock.json" | cut -c1-64 > "$scratch/cache/lockhash"
+printf '#!/bin/sh\necho called >> "%s/podman.calls"\nexit 97\n' "$scratch" > "$scratch/bin/podman"
+chmod +x "$scratch/bin/podman"
+git -C "$repo" init -q .
+g add -A
+g commit -q -m base
+
+pass=0 fail=0
+# attempt NAME: run `run.sh test`; leaves its status in $status, stderr in $scratch/err, podman calls in $scratch/podman.calls.
+attempt() {
+  rm -f "$scratch/podman.calls"
+  status=0
+  PATH="$scratch/bin:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" test \
+    >"$scratch/out" 2>"$scratch/err" </dev/null || status=$?
+}
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; sed 's/^/     | /' "$scratch/err"; }
+expect_refused() {
+  attempt
+  if ((status != 0)) && [[ ! -e $scratch/podman.calls ]] && grep -q "run.sh: refusing to stage" "$scratch/err"; then ok "$1"; else
+    bad "$1 (status $status, podman called: $([[ -e $scratch/podman.calls ]] && echo yes || echo no))"; fi
+}
+
+# Control: a clean tree reaches Podman, so the refusals below are the staging check and not a setup error.
+attempt
+if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "clean tree reaches podman"; else bad "clean tree reaches podman (status $status)"; fi
+! compgen -G "$scratch/cache/stage.*" >/dev/null || { echo "FAIL a stage directory was left behind"; fail=$((fail + 1)); }
+
+# 1. A committed symlink to a file outside the checkout.
+ln -s ../../../../../../outside.json "$repo/$fx/linked.json"
+g add -A && g commit -q -m "commit a symlink"
+expect_refused "committed symlink is refused before podman"
+g rm -q -f "$fx/linked.json" && g commit -q -m "drop it"
+
+# 2. An untracked symlink.
+ln -s ../../../../../../outside.json "$repo/$fx/untracked-link.json"
+expect_refused "untracked symlink is refused before podman"
+rm -f "$repo/$fx/untracked-link.json"
+
+# 3. A tracked regular file replaced by a symlink in the working tree (index still says 100644).
+rm -f "$repo/$fx/ok.json" && ln -s ../../../../../../outside.json "$repo/$fx/ok.json"
+expect_refused "tracked file turned into a symlink is refused before podman"
+rm -f "$repo/$fx/ok.json" && g checkout -q -- "$fx/ok.json"
+
+# 4. A symlinked directory.
+mkdir "$scratch/outdir" && printf '{}\n' > "$scratch/outdir/x.json"
+ln -s ../../../../../../outdir "$repo/$fx/dirlink"
+expect_refused "untracked directory symlink is refused before podman"
+rm -f "$repo/$fx/dirlink"
+
+# 5. A tracked directory replaced by a symlink whose own name is ignored. git ls-files -c still lists the files
+# under it, the leaf is not a link, and `-f` follows through the parent.
+mkdir -p "$repo/$fx/sub" && printf '{}\n' > "$repo/$fx/sub/x.json"
+g add -A && g commit -q -m "sub dir"
+printf 'sub\n' > "$repo/.git/info/exclude"
+swap_sub() { rm -rf "$repo/$fx/sub" && ln -s ../../../../../../outdir "$repo/$fx/sub"; }
+restore_sub() { rm -rf "$repo/$fx/sub"; g checkout -q -- "$fx/sub"; : > "$repo/.git/info/exclude"; }
+swap_sub
+expect_refused "ignored symlinked parent directory is refused before podman"
+restore_sub
+
+# 6. A staged root (apps/dashboard) replaced by an ignored symlink to a copy of itself.
+mv "$repo/apps/dashboard" "$repo/apps/dashboard.real"
+ln -s dashboard.real "$repo/apps/dashboard"
+printf '/apps/dashboard\n' > "$repo/.git/info/exclude"
+expect_refused "ignored symlinked staged root is refused before podman"
+rm -f "$repo/apps/dashboard"; mv "$repo/apps/dashboard.real" "$repo/apps/dashboard"; : > "$repo/.git/info/exclude"
+
+# 7. A parent swapped for a link after the check and before rsync runs (the race). The rsync stub makes the swap
+# and then runs the real rsync, so only a check after the copy can refuse it.
+real_rsync=$(command -v rsync)
+cat > "$scratch/bin/rsync" <<STUB
+#!/bin/sh
+rm -rf "$repo/$fx/sub" && ln -s ../../../../../../outdir "$repo/$fx/sub"
+exec "$real_rsync" "\$@"
+STUB
+chmod +x "$scratch/bin/rsync"
+printf 'sub\n' > "$repo/.git/info/exclude"
+expect_refused "a parent swapped for a link during the copy is refused before podman"
+rm -f "$scratch/bin/rsync"; restore_sub
+
+# Control again: after removing everything, the tree is accepted.
+attempt
+if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "clean tree reaches podman again"; else bad "clean tree reaches podman again (status $status)"; fi
+
+echo "$pass passed, $fail failed"
+((fail == 0))
