@@ -20,6 +20,9 @@ PYTHON = 'docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1
 SCANNER = 'docker.io/sonarsource/sonar-scanner-cli@sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51'
 PODMAN = '/usr/bin/podman'
 MEASURE_USER = 1000
+# The measurement user's passwd home: private and user-owned under the root-owned /home, like the
+# runner's /home/runner. Code that keeps state under the account's home checks every ancestor.
+MEASURE_HOME = '/home/measure'
 # The measurement container's own private tmpfs, as sticky as the runner's /tmp.
 CONTAINER_TMP = '/tmp'  # NOSONAR(S5443) — a fresh per-run tmpfs inside the network-less container
 MEASURE_TIMEOUT = 600
@@ -221,9 +224,12 @@ cat /measure/coverage.xml
     # on the runner: code that checks its directories trusts a world-writable parent only there.
     # The suites run from a write-protected copy of the tree that the user owns, under a parent
     # it owns, as on the runner. The read-only mount sits under the root-owned /, which code that
-    # pins its own checkout refuses.
+    # pins its own checkout refuses. The passwd home is a private tmpfs the user owns (U), as the
+    # runner's is, rather than the read-only tree that keep-id would otherwise name.
     options = ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
                f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
+               f'--passwd-entry=measure:*:$UID:$GID:measure:{MEASURE_HOME}:/bin/sh',
+               f'--tmpfs={MEASURE_HOME}:rw,nosuid,nodev,size=128m,mode=0700,U',
                '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
                f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',

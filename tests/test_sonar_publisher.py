@@ -656,6 +656,9 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(options['user'], '1000:1000')
         self.assertIn('--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777', args[1])
         self.assertIn('--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777', args[1])
+        # The passwd home is private and user-owned, as the runner's is, not the read-only tree.
+        self.assertIn('--passwd-entry=measure:*:$UID:$GID:measure:/home/measure:/bin/sh', args[1])
+        self.assertIn('--tmpfs=/home/measure:rw,nosuid,nodev,size=128m,mode=0700,U', args[1])
         self.assertEqual([arg for arg in args[1] if arg.startswith('--network')], ['--network=none'])
         self.assertEqual(options['timeout'], sandbox.MEASURE_TIMEOUT)
         self.assertIn('/source:/work:ro,Z', args[1])
