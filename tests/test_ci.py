@@ -267,6 +267,7 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_google/registration.py'))
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
+        self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
         self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):

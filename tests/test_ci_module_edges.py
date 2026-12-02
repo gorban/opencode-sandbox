@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
 import core_coverage  # noqa: E402
 import coverage_check  # noqa: E402
+import run as ci_run  # noqa: E402
 import sonar_checkout as checkout  # noqa: E402
 import sonar_cloud as cloud  # noqa: E402
 import sonar_coverage as coverage  # noqa: E402
@@ -817,6 +818,125 @@ class _Yield:
 
     def __exit__(self, *_):
         return False
+
+
+
+class CheckoutEdgeTests(unittest.TestCase):
+    def test_comparisons_need_full_shas_and_a_known_status(self):
+        with self.assertRaisesRegex(PublishError, 'not a full SHA'):
+            checkout.comparison(lambda endpoint: {}, 'a' * 40, 'main')
+        with self.assertRaisesRegex(PublishError, 'unknown commit comparison'):
+            checkout.comparison(lambda endpoint: {'status': 'weird'}, 'a' * 40, 'b' * 40)
+
+    def test_resolution_refuses_a_main_head_off_base_and_odd_branch_names(self):
+        read = {'git/ref/heads/main': {'object': {'sha': 'a' * 40}}}
+        with self.assertRaisesRegex(PublishError, 'Main approval must match'):
+            checkout.resolve(read.__getitem__, 'b' * 40, 'a' * 40, None)
+        pr = {'number': 7, 'state': 'open',
+              'head': {'sha': 'b' * 40, 'ref': 'bad branch name', 'repo': {'full_name': 'fork/x'}},
+              'base': {'repo': {'full_name': checkout.REPOSITORY}, 'ref': 'main', 'sha': 'a' * 40}}
+        read['pulls/7'] = pr
+        with self.assertRaisesRegex(PublishError, 'head branch name is unsupported'):
+            checkout.resolve(read.__getitem__, 'b' * 40, 'a' * 40, 7)
+
+    def fetch(self, revision, *, fetched=None, merge_base=None, bases=('m' * 40,), counts=(b'5', b'3')):
+        answers = {'merge-base --all': '\n'.join(bases).encode()}
+
+        def git(repo, env, *args, **kwargs):
+            if args[0] == 'rev-parse':
+                if args[1].startswith('refs/remotes/origin/main'):
+                    return ((fetched or revision.base) if fetched is not None and not answers.get('reset')
+                            else revision.base).encode() + b'\n'
+                return revision.head.encode() + b'\n'
+            if args[:2] == ('merge-base', '--all'):
+                return answers['merge-base --all']
+            if args[0] == 'merge-base':
+                return (merge_base or revision.base).encode() + b'\n'
+            if args[0] == 'update-ref' and args[2] == 'refs/remotes/origin/main':
+                answers['reset'] = True
+            if args[:2] == ('rev-list', '--count'):
+                return counts[0] if args[2] == revision.base else counts[1]
+            return b''
+
+        with TemporaryDirectory() as directory, patch.object(checkout, 'git', side_effect=git), \
+                patch.object(checkout, 'check_objects'), patch.object(checkout, 'materialize'):
+            return checkout.checkout(Path(directory), revision, base_moved_ok=True)
+
+    def test_a_consumer_checkout_follows_main_by_merges_but_not_a_rewrite(self):
+        self.assertEqual(self.fetch(PR)[2], 'm' * 40)
+        self.assertEqual(self.fetch(PR, fetched='f' * 40)[2], 'm' * 40)
+        with self.assertRaisesRegex(PublishError, 'no longer contains the approved base'):
+            self.fetch(PR, fetched='f' * 40, merge_base='e' * 40)
+        with self.assertRaisesRegex(PublishError, 'unique pull request merge base'):
+            self.fetch(PR, bases=('m' * 40, 'n' * 40))
+        with self.assertRaisesRegex(PublishError, 'history exceeds'):
+            self.fetch(PR, counts=(b'10001', b'3'))
+
+    def test_the_fetch_size_check_tolerates_renames_and_enforces_its_limit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'pack').write_bytes(b'x' * 10)
+            vanished = SimpleNamespace(is_file=Mock(side_effect=FileNotFoundError()))
+            with patch.object(Path, 'rglob', return_value=[vanished, root / 'pack']):
+                checkout.check_fetch_size(root)
+            with patch.object(checkout, 'FETCH_LIMIT', 5), self.assertRaisesRegex(PublishError, 'storage limit'):
+                checkout.check_fetch_size(root)
+
+    def test_materialized_blobs_must_match_the_tree_and_main_needs_every_core(self):
+        oid = 'a' * 40
+        listing = f'100644 blob {oid}       4\tfile.py\0'.encode()
+        with TemporaryDirectory() as directory, \
+                patch.object(checkout, 'git', side_effect=[listing, b'data']), \
+                self.assertRaisesRegex(PublishError, 'differs from the tree'):
+            checkout.materialize(Path(directory), {}, 'b' * 40)
+        self.assertEqual(checkout.changed_cores(None, None, None, MAIN, ['a.py', 'b.py']), {'a.py', 'b.py'})
+
+
+
+class RunnerEdgeTests(unittest.TestCase):
+    def test_a_quiet_successful_command_prints_nothing(self):
+        owner = SimpleNamespace(execute=lambda command, **kwargs: kwargs['log'].write(b'noise') and 0)
+        with TemporaryDirectory() as directory, patch('sys.stdout', io.StringIO()) as printed:
+            self.assertEqual(ci_run.run(['x'], {}, 5, owner, scratch=Path(directory), print_output=False), 'noise')
+        self.assertEqual(printed.getvalue(), '')
+
+    def test_scratch_must_be_private_and_unchanged(self):
+        with TemporaryDirectory() as directory:
+            scratch = Path(directory) / 'scratch'
+            scratch.mkdir(mode=0o755)
+            scratch.chmod(0o755)
+            with self.assertRaisesRegex(ci_run.CheckError, 'unsafe ownership or permissions'):
+                ci_run.scratch_identity(scratch)
+            scratch.chmod(0o700)
+            with self.assertRaisesRegex(ci_run.CheckError, 'identity could not be verified'):
+                ci_run.remove_scratch(scratch, (0, 0), SimpleNamespace(drained=True))
+            self.assertTrue(scratch.is_dir())
+
+    def test_supervised_phases_report_notes_and_succeed_cleanly(self):
+        owner = supervisor.Supervisor()
+
+        class Supervise:
+            def __enter__(self):
+                return owner
+
+            def __exit__(self, *_):
+                return False
+
+        def failing(_owner):
+            error = ci_run.CheckError('broken', 3)
+            error.add_note('cleanup note')
+            raise error
+
+        with patch.object(ci_run, 'supervise', Supervise), patch('sys.stderr', io.StringIO()) as stderr:
+            self.assertEqual(ci_run.run_supervised(failing), 3)
+            self.assertEqual(ci_run.run_supervised(lambda _owner: None), 0)
+        self.assertIn('FAIL broken\ncleanup note', stderr.getvalue())
+
+    def test_the_script_imports_its_siblings_and_parses_the_phase(self):
+        with patch.object(sys, 'argv', ['run.py', 'bogus']), patch('sys.stderr', io.StringIO()), \
+                self.assertRaises(SystemExit) as exited:
+            runpy.run_path(ci_run.__file__, run_name='__main__')
+        self.assertEqual(exited.exception.code, 2)
 
 
 if __name__ == '__main__':
