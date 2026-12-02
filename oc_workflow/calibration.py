@@ -871,12 +871,13 @@ def _load_and_verify_replay_samples(
     ]
 
 
+_SQL_HAS_REVOCATION_TOMBSTONE = "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?"
+
+
 def _assert_replay_run_not_revoked(
     conn: sqlite3.Connection, run_row: Mapping[str, Any], run_id: str
 ) -> None:
-    rev = conn.execute(
-        "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
-    ).fetchone()
+    rev = conn.execute(_SQL_HAS_REVOCATION_TOMBSTONE, (run_id,)).fetchone()
     if str(run_row["status"]) == "revoked" or rev is not None:
         raise WorkflowPolicyError("REPLAY_RUN_REVOKED", "Calibration replay is forbidden on revoked runs")
 
@@ -1451,9 +1452,7 @@ def _replay_still_authorized_in_db(
         r_row = conn.execute(
             "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
-        rev_row = conn.execute(
-            "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
-        ).fetchone()
+        rev_row = conn.execute(_SQL_HAS_REVOCATION_TOMBSTONE, (run_id,)).fetchone()
     return (
         g_row is not None
         and str(g_row["status"]) == "executing"
@@ -1461,6 +1460,68 @@ def _replay_still_authorized_in_db(
         and str(r_row["status"]) != "revoked"
         and rev_row is None
     )
+
+
+def _maybe_run_anti_suppression_recheck(
+    *,
+    store: WorkflowStore,
+    grant: Mapping[str, Any],
+    sample: Mapping[str, Any],
+    verdict: System1Verdict,
+    outbound_rubric: Mapping[str, Any],
+    cat: Any,
+    runtime: CalibrationReplayRuntime,
+    counters: _ReplayRunCounters,
+    now_wall_us: int,
+) -> System1Verdict:
+    route_id = str(grant["approved_decisions_route"])
+    effort = str(grant["approved_model_effort"])
+    recheck_wall_us = runtime.clock.wall_us()
+    recheck_boot_us = runtime.clock.boottime_us()
+    if (
+        counters.calls_used >= int(grant["max_replay_calls"])
+        or (recheck_wall_us // 1_000) >= int(grant["expires_at_ms"])
+        or recheck_boot_us >= int(grant["expires_at_boot_us"])
+        or not _replay_still_authorized_in_db(
+            store,
+            grant_id=str(grant["grant_id"]),
+            run_id=str(grant["run_id"]),
+            controller_request_id=str(grant["controller_request_id"]),
+            is_degraded_fn=runtime.is_degraded_fn,
+            check_controller_active_fn=runtime.check_controller_active_fn,
+        )
+    ):
+        return System1Verdict(
+            kind=VerdictKind.ABSTAIN,
+            abstain_reason="anti_suppression_recheck_unavailable",
+            route_id=route_id,
+            reasoning_effort=effort,
+        )
+    recheck_v, r_cost, r_status = _replay_single_call(
+        store=store,
+        grant=grant,
+        sample=sample,
+        call_phase="metrics_only_recheck",
+        outbound_rubric=outbound_rubric,
+        framed_excerpt=None,
+        catalog_entry=cat,
+        decisions_evaluator=runtime.decisions_evaluator,
+        quota_ledger=runtime.quota_ledger,
+        canary_scanner=runtime.canary_scanner,
+        spend_used=counters.spend_used,
+        now_wall_us=now_wall_us,
+    )
+    if r_status == "budget_capped" or recheck_v.kind is not VerdictKind.EVALUATED:
+        if r_status != "budget_capped":
+            counters.record(r_status, r_cost)
+        return System1Verdict(
+            kind=VerdictKind.ABSTAIN,
+            abstain_reason="anti_suppression_recheck_failed",
+            route_id=route_id,
+            reasoning_effort=effort,
+        )
+    counters.record(r_status, r_cost)
+    return recheck_v if recheck_v.action_class != "none" else verdict
 
 
 def _execute_replay_sample(
@@ -1493,62 +1554,22 @@ def _execute_replay_sample(
     if status == "budget_capped":
         return None
     counters.record(status, cost)
-    route_id = str(grant["approved_decisions_route"])
-    effort = str(grant["approved_model_effort"])
     if (
         framed_ex is not None
         and verdict.kind is VerdictKind.EVALUATED
         and verdict.action_class == "none"
     ):
-        recheck_wall_us = runtime.clock.wall_us()
-        recheck_boot_us = runtime.clock.boottime_us()
-        if (
-            counters.calls_used >= int(grant["max_replay_calls"])
-            or (recheck_wall_us // 1_000) >= int(grant["expires_at_ms"])
-            or recheck_boot_us >= int(grant["expires_at_boot_us"])
-            or not _replay_still_authorized_in_db(
-                store,
-                grant_id=str(grant["grant_id"]),
-                run_id=str(grant["run_id"]),
-                controller_request_id=str(grant["controller_request_id"]),
-                is_degraded_fn=runtime.is_degraded_fn,
-                check_controller_active_fn=runtime.check_controller_active_fn,
-            )
-        ):
-            verdict = System1Verdict(
-                kind=VerdictKind.ABSTAIN,
-                abstain_reason="anti_suppression_recheck_unavailable",
-                route_id=route_id,
-                reasoning_effort=effort,
-            )
-        else:
-            recheck_v, r_cost, r_status = _replay_single_call(
-                store=store,
-                grant=grant,
-                sample=sample,
-                call_phase="metrics_only_recheck",
-                outbound_rubric=outbound_rubric,
-                framed_excerpt=None,
-                catalog_entry=cat,
-                decisions_evaluator=runtime.decisions_evaluator,
-                quota_ledger=runtime.quota_ledger,
-                canary_scanner=runtime.canary_scanner,
-                spend_used=counters.spend_used,
-                now_wall_us=now_wall_us,
-            )
-            if r_status == "budget_capped" or recheck_v.kind is not VerdictKind.EVALUATED:
-                if r_status != "budget_capped":
-                    counters.record(r_status, r_cost)
-                verdict = System1Verdict(
-                    kind=VerdictKind.ABSTAIN,
-                    abstain_reason="anti_suppression_recheck_failed",
-                    route_id=route_id,
-                    reasoning_effort=effort,
-                )
-            else:
-                counters.record(r_status, r_cost)
-                if recheck_v.action_class != "none":
-                    verdict = recheck_v
+        verdict = _maybe_run_anti_suppression_recheck(
+            store=store,
+            grant=grant,
+            sample=sample,
+            verdict=verdict,
+            outbound_rubric=outbound_rubric,
+            cat=cat,
+            runtime=runtime,
+            counters=counters,
+            now_wall_us=now_wall_us,
+        )
 
     blind_ref = BlindCheckVerdict(
         kind=VerdictKind(str(sample["blind_verdict_kind"])),
@@ -1582,9 +1603,7 @@ def _finalize_replay_grant_in_db(
         run_row = conn.execute(
             "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
-        tomb_row = conn.execute(
-            "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
-        ).fetchone()
+        tomb_row = conn.execute(_SQL_HAS_REVOCATION_TOMBSTONE, (run_id,)).fetchone()
         target_status = (
             final_status
             if (

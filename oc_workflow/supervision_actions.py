@@ -185,6 +185,37 @@ class DossierScanHooks:
     nonce_factory: Callable[[], str] | None = None
 
 
+def _scan_dossier_or_strip_excerpt(
+    *,
+    dossier: dict[str, Any],
+    base: Mapping[str, Any],
+    excerpt_included: bool,
+    lane_inc: tuple[str, str],
+    canary_scanner: OverlapCanaryScannerPort,
+    canary_suppressed_incarnations: set[tuple[str, str]],
+    on_canary_hit: Callable[[str], None] | None,
+) -> tuple[dict[str, Any], bytes, bool]:
+    serialized = canonical_json_bytes(dossier)
+    if not canary_scanner.scan_bytes(serialized).blocked:
+        return dossier, serialized, excerpt_included
+    if not excerpt_included:
+        raise WorkflowPolicyError(
+            "DOSSIER_CANARY_BLOCKED",
+            "Metrics-only IncidentDossier tripped OverlapCanaryScanner",
+        )
+    canary_suppressed_incarnations.add(lane_inc)
+    if on_canary_hit is not None:
+        on_canary_hit("dossier_excerpt_canary_stripped")
+    stripped = dict(base)
+    stripped_bytes = canonical_json_bytes(stripped)
+    if canary_scanner.scan_bytes(stripped_bytes).blocked:
+        raise WorkflowPolicyError(
+            "DOSSIER_CANARY_BLOCKED",
+            "Metrics-only IncidentDossier tripped OverlapCanaryScanner",
+        )
+    return stripped, stripped_bytes, False
+
+
 def build_and_scan_incident_dossier(
     *,
     dossier_id: str,
@@ -234,25 +265,15 @@ def build_and_scan_incident_dossier(
         )
         excerpt_included = True
 
-    serialized = canonical_json_bytes(dossier)
-    if canary_scanner.scan_bytes(serialized).blocked:
-        if excerpt_included:
-            canary_suppressed_incarnations.add(lane_inc)
-            if on_canary_hit is not None:
-                on_canary_hit("dossier_excerpt_canary_stripped")
-            dossier = dict(base)
-            excerpt_included = False
-            serialized = canonical_json_bytes(dossier)
-            if canary_scanner.scan_bytes(serialized).blocked:
-                raise WorkflowPolicyError(
-                    "DOSSIER_CANARY_BLOCKED",
-                    "Metrics-only IncidentDossier tripped OverlapCanaryScanner",
-                )
-        else:
-            raise WorkflowPolicyError(
-                "DOSSIER_CANARY_BLOCKED",
-                "Metrics-only IncidentDossier tripped OverlapCanaryScanner",
-            )
+    dossier, serialized, excerpt_included = _scan_dossier_or_strip_excerpt(
+        dossier=dossier,
+        base=base,
+        excerpt_included=excerpt_included,
+        lane_inc=lane_inc,
+        canary_scanner=canary_scanner,
+        canary_suppressed_incarnations=canary_suppressed_incarnations,
+        on_canary_hit=on_canary_hit,
+    )
     if len(serialized) > MAX_INCIDENT_DOSSIER_BYTES:
         raise WorkflowSchemaError(
             "DOSSIER_TOO_LARGE",
@@ -888,6 +909,32 @@ class OrchestratorWakeRuntime:
     emit_tier_b_fn: Callable[[str, str, str, dict[str, Any]], str | None]
 
 
+def _verify_wake_post_reserve(
+    *,
+    runtime: OrchestratorWakeRuntime,
+    orchestrator_target: OrchestratorTarget,
+    snapshot: TrustedLaneMetrics,
+    grace_s: int,
+) -> bool:
+    try:
+        runtime.verify_active_lease_fn()
+    except Exception:
+        return False
+    post_hl, _ = evaluate_human_lease_with_grace(
+        runtime.lease_port,
+        sandbox_addr=snapshot.sandbox_addr,
+        incarnation_id=snapshot.incarnation_id,
+        grace_s=grace_s,
+        clock=runtime.clock,
+    )
+    return post_hl == "inactive" and runtime.subtree_authorizer.verify_recipient_and_subtree(
+        orchestrator_addr=orchestrator_target.orchestrator_addr,
+        orchestrator_incarnation_id=orchestrator_target.orchestrator_incarnation_id,
+        sandbox_addr=snapshot.sandbox_addr,
+        incarnation_id=snapshot.incarnation_id,
+    )
+
+
 def execute_orchestrator_wake(
     *,
     store: WorkflowStore,
@@ -1014,26 +1061,12 @@ def execute_orchestrator_wake(
         return status_or_reason, item_id
 
     # Post-reserve re-verification BEFORE port dispatch
-    post_ok = True
-    try:
-        verify_active_lease_fn()
-    except Exception:
-        post_ok = False
-    if post_ok:
-        post_hl, _ = evaluate_human_lease_with_grace(
-            lease_port,
-            sandbox_addr=snapshot.sandbox_addr,
-            incarnation_id=snapshot.incarnation_id,
-            grace_s=plan.spec.limits.human_lease_release_grace_s,
-            clock=clock,
-        )
-        post_ok = post_hl == "inactive" and subtree_authorizer.verify_recipient_and_subtree(
-            orchestrator_addr=orchestrator_target.orchestrator_addr,
-            orchestrator_incarnation_id=orchestrator_target.orchestrator_incarnation_id,
-            sandbox_addr=snapshot.sandbox_addr,
-            incarnation_id=snapshot.incarnation_id,
-        )
-    if not post_ok:
+    if not _verify_wake_post_reserve(
+        runtime=runtime,
+        orchestrator_target=orchestrator_target,
+        snapshot=snapshot,
+        grace_s=plan.spec.limits.human_lease_release_grace_s,
+    ):
         _update_wake_status(
             store,
             run_id=run_id,
@@ -1325,16 +1358,10 @@ class HubWorkflowCoordinationAdapter:
             pin is None or not hmac.compare_digest(pin[0], explicit_edge_id)
         ):
             return None, None, "HUB_EDGE_ID_MISMATCH"
-        expected_edge_id = (
-            explicit_edge_id if explicit_edge_id is not None else (pin[0] if pin is not None else None)
-        )
-        expected_gen = (
-            explicit_generation
-            if explicit_generation is not None
-            else (pin[1] if pin is not None else None)
-        )
-        if expected_gen is None:
+        if pin is None:
             return None, None, "HUB_EDGE_NOT_PINNED"
+        expected_edge_id = explicit_edge_id if explicit_edge_id is not None else pin[0]
+        expected_gen = explicit_generation if explicit_generation is not None else pin[1]
         return expected_edge_id, expected_gen, None
 
     def _clear_run_edge_pins(self, run_id: str) -> None:
@@ -1415,5 +1442,4 @@ class HubWorkflowCoordinationAdapter:
         return list(self._hub.revoke_workflow_edges(self._operator, run_id=run_id, reason=reason))
 
     def revoke_run_signals(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]:
-        self._clear_run_edge_pins(run_id)
-        return list(self._hub.revoke_workflow_edges(self._operator, run_id=run_id, reason=reason))
+        return self.revoke_run_edges(run_id, reason=reason)

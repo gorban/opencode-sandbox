@@ -3629,6 +3629,65 @@ class CoordHub:
         finally:
             self._exit_fg_op()
 
+    def _check_external_fence_send(self, caller: PrincipalCtx, clean_kind: str) -> None:
+        if not self._is_externally_fenced():
+            return
+        if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
+            raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
+        if clean_kind != _KIND_PROMPT:
+            raise CoordPolicyError(_ERR_EXTERNAL_PROMPT_ONLY)
+
+    def _validate_send_inputs(
+        self,
+        caller: PrincipalCtx,
+        *,
+        msg_kind: str,
+        workflow_id: str | None,
+        expected_dst_incarnation: str | None,
+        expected_grant_generation: int | None,
+        expected_edge_id: str | None,
+    ) -> tuple[str, str | None, str | None, str | None]:
+        clean_kind = validate_role_msg_kind(caller.role, msg_kind)
+        if caller.role is CoordRole.WORKFLOW:
+            clean_workflow_id: str | None = validate_workflow_id(workflow_id)
+        elif workflow_id is not None:
+            raise CoordValidationError("workflow_id_not_allowed_for_role")
+        else:
+            clean_workflow_id = None
+        clean_expected_dst_inc = (
+            validate_opaque_token(expected_dst_incarnation, "expected_dst_incarnation")
+            if expected_dst_incarnation is not None
+            else None
+        )
+        if expected_grant_generation is not None and (
+            type(expected_grant_generation) is not int or expected_grant_generation < 1
+        ):
+            raise CoordValidationError("invalid_expected_grant_generation")
+        clean_expected_edge_id = (
+            validate_opaque_token(expected_edge_id, "expected_edge_id")
+            if expected_edge_id is not None
+            else None
+        )
+        self._check_external_fence_send(caller, clean_kind)
+        return clean_kind, clean_workflow_id, clean_expected_dst_inc, clean_expected_edge_id
+
+    @staticmethod
+    def _assert_send_expectations(
+        *,
+        dst_incarnation: str,
+        expected_gen: int,
+        edge_id: str,
+        clean_expected_dst_inc: str | None,
+        expected_grant_generation: int | None,
+        clean_expected_edge_id: str | None,
+    ) -> None:
+        if clean_expected_dst_inc is not None and dst_incarnation != clean_expected_dst_inc:
+            raise IncarnationMismatchError("dst_incarnation_mismatch")
+        if expected_grant_generation is not None and expected_gen != expected_grant_generation:
+            raise CoordPolicyError("grant_generation_mismatch")
+        if clean_expected_edge_id is not None and edge_id != clean_expected_edge_id:
+            raise CoordPolicyError("edge_id_mismatch")
+
     def _send_tracked(
         self,
         caller: PrincipalCtx,
@@ -3651,32 +3710,19 @@ class CoordHub:
         self._verify_caller_live(caller)
         addr = parse_local_target(target)
         clean_thread = validate_thread_id(thread_id)
-        clean_kind = validate_role_msg_kind(caller.role, msg_kind)
-        if caller.role is CoordRole.WORKFLOW:
-            clean_workflow_id: str | None = validate_workflow_id(workflow_id)
-        elif workflow_id is not None:
-            raise CoordValidationError("workflow_id_not_allowed_for_role")
-        else:
-            clean_workflow_id = None
-        clean_expected_dst_inc = (
-            validate_opaque_token(expected_dst_incarnation, "expected_dst_incarnation")
-            if expected_dst_incarnation is not None
-            else None
+        (
+            clean_kind,
+            clean_workflow_id,
+            clean_expected_dst_inc,
+            clean_expected_edge_id,
+        ) = self._validate_send_inputs(
+            caller,
+            msg_kind=msg_kind,
+            workflow_id=workflow_id,
+            expected_dst_incarnation=expected_dst_incarnation,
+            expected_grant_generation=expected_grant_generation,
+            expected_edge_id=expected_edge_id,
         )
-        if expected_grant_generation is not None and (
-            type(expected_grant_generation) is not int or expected_grant_generation < 1
-        ):
-            raise CoordValidationError("invalid_expected_grant_generation")
-        clean_expected_edge_id = (
-            validate_opaque_token(expected_edge_id, "expected_edge_id")
-            if expected_edge_id is not None
-            else None
-        )
-        if self._is_externally_fenced():
-            if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
-                raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
-            if clean_kind != _KIND_PROMPT:
-                raise CoordPolicyError(_ERR_EXTERNAL_PROMPT_ONLY)
         clean_body = canonicalize_body_text(body_text)
         validated_refs = self._validate_artifact_inputs(artifact_blobs, artifact_refs)
         sender_id = caller.canonical_sender
@@ -3701,12 +3747,14 @@ class CoordHub:
                     control_prio=control_prio,
                     artifact_blobs=artifact_blobs,
                 )
-                if clean_expected_dst_inc is not None and dst_incarnation != clean_expected_dst_inc:
-                    raise IncarnationMismatchError("dst_incarnation_mismatch")
-                if expected_grant_generation is not None and expected_gen != expected_grant_generation:
-                    raise CoordPolicyError("grant_generation_mismatch")
-                if clean_expected_edge_id is not None and edge.edge_id != clean_expected_edge_id:
-                    raise CoordPolicyError("edge_id_mismatch")
+                self._assert_send_expectations(
+                    dst_incarnation=dst_incarnation,
+                    expected_gen=expected_gen,
+                    edge_id=edge.edge_id,
+                    clean_expected_dst_inc=clean_expected_dst_inc,
+                    expected_grant_generation=expected_grant_generation,
+                    clean_expected_edge_id=clean_expected_edge_id,
+                )
 
             staged_refs: tuple[ArtifactRef, ...] = (
                 self.spool.stage_blobs(reservation, artifact_blobs)

@@ -3308,6 +3308,26 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                                     hub_edge_generation=99,
                                 )
                             )
+                        from oc_workflow.ports import DefiniteWakeDeliveryFailure
+
+                        with self.assertRaises(DefiniteWakeDeliveryFailure) as ctx_wk_bg:
+                            adapter.deliver_incident_dossier(
+                                OrchestratorWakeRequest(
+                                    wake_id="wke_hub_badgen",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    recipient_orchestrator_addr="orch-a",
+                                    recipient_orchestrator_incarnation_id="inc_orch_1",
+                                    thread_id="main",
+                                    reason_code="wake_lane_stalled",
+                                    dossier_json="{}",
+                                    dossier_sha256="b" * 64,
+                                    grant_generation=7,
+                                    hub_edge_id=e2_id,
+                                    hub_edge_generation=99,
+                                )
+                            )
+                        self.assertEqual(ctx_wk_bg.exception.code, "CoordPolicyError")
                         rev_e = adapter.revoke_run_edges("w3_hub_1")
                         self.assertEqual(len(rev_e), 2)
                         self.assertEqual(adapter._edge_pins, {})
@@ -3328,6 +3348,23 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                                 )
                             )
                         self.assertEqual(ctx_unp.exception.code, "HUB_EDGE_NOT_PINNED")
+                        # S-P3-17: explicit hub_edge_generation without a pin (and no hub_edge_id) MUST also fail closed
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_unp_gen:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_unp_gen",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Unpinned explicit gen",
+                                    grant_generation=7,
+                                    hub_edge_generation=1,
+                                )
+                            )
+                        self.assertEqual(ctx_unp_gen.exception.code, "HUB_EDGE_NOT_PINNED")
                         # S-P2-3: re-granting a fresh edge (gen=1) STILL rejects a stale request carrying the old revoked hub_edge_id!
                         e1_new_id, _ = adapter.grant_workflow_edge(
                             run_id="w3_hub_1",
@@ -3353,8 +3390,6 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                             )
                         self.assertEqual(ctx_stale_eid.exception.code, "HUB_EDGE_ID_MISMATCH")
                         adapter.revoke_run_edges("w3_hub_1")
-                        from oc_workflow.ports import DefiniteWakeDeliveryFailure
-
                         with self.assertRaises(DefiniteWakeDeliveryFailure):
                             adapter.deliver_incident_dossier(
                                 OrchestratorWakeRequest(
@@ -5743,10 +5778,17 @@ class TestWave3ACalibrationDriftInspectionAndReplay(unittest.TestCase):
             sys.path.insert(0, spike_m_dir)
         try:
             class _RuntimeErrHub:
+                def grant_edge(self, *_args: object, dst_addr: str, **_kwargs: object) -> object:
+                    return SimpleNamespace(edge_id=f"edg_{dst_addr}", dst_addr=dst_addr, grant_generation=1)
+
                 def send(self, *_args: object, **_kwargs: object) -> None:
                     raise RuntimeError("post-commit wake failure")
 
             hub_adapter = HubWorkflowCoordinationAdapter(hub=_RuntimeErrHub(), operator_principal="op-reg")
+            hub_adapter.grant_workflow_edge(run_id="r_rt", dst_addr="feat-a", allowed_msg_kinds=("nudge",))
+            hub_adapter.grant_workflow_edge(
+                run_id="r_rt", dst_addr=orch_target.orchestrator_addr, allowed_msg_kinds=("incident_dossier",)
+            )
             with self.assertRaises(RuntimeError) as ctx_hn:
                 hub_adapter.send_nudge(
                     WorkflowNudgeRequest(
