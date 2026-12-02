@@ -14,7 +14,9 @@ third-party code, so the container gets as little as possible and SELinux confin
     staging directory under the cache, and mounts that copy read-only with a private SELinux
     label.
   - The paths are `apps/dashboard`, this directory, and the two spike fixture sources under
-    `docs/prds/spikes/m/`.
+    `docs/prds/spikes/m/`. `apps/dashboard` includes the hand-written corpus,
+    `src/lib/fixtures/conformance/`, which `test_run_stage.sh` proves is staged, tracked and untracked
+    files alike; no writer ever writes there (see `copy_back.py` below).
   - The copy holds tracked files and untracked files that are not ignored, and never `.git`.
   - The run exits non-zero before Podman starts, and never skips or follows, for each of these among
     the staged files: a symlink (committed, untracked, or a tracked file turned into one), a symlink

@@ -74,10 +74,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/kind_body/security_delta/0/endpoint",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "G15: javascript: in a HostUrl (the canonical-URL rule is semantic, not a pattern)",
   "repair": [

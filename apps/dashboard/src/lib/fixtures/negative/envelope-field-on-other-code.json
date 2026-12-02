@@ -24,10 +24,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/error/field",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "field and reason only with START_INPUTS_INVALID (a semantic rule)",
   "repair": [

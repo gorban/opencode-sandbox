@@ -8,9 +8,13 @@
 // fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
 // member the patch deletes or replaces (text_template, the relabelled escalation fields) is not seen until the schema holds
 // that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
-import { readdirSync, readFileSync } from 'node:fs';
+//
+// The semantic layer (contract/semantic.ts) runs over every valid frame and request, and over the nine semantic-stage negatives, which it
+// rejects at the stated path. The conformance corpus is conformance.spec.ts.
+import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
+import { checkSemantic, type SemanticResult } from '../contract/semantic';
 import { applyPatch, type PatchOp } from './patch';
 import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
 
@@ -84,11 +88,12 @@ for (const rel of ['events/pl-happy-path.json', 'events/pl-restart.json']) {
   });
 }
 const refOf = (it: Item): string => (it.kind === 'request' ? index.dispatch.requests[it.op] : it.kind === 'event' ? index.dispatch.events[it.op] : refForResponse(it.op, it.frame));
-const requestInvalid = (it: Item): boolean => {
-  if (it.kind !== 'request') return false;
-  const pair = ((readFixture(it.file) as O)['pairs'] as O[])[Number(it.ref_in_file.split(':')[1])]!;
-  return pair['request_invalid'] !== undefined;
-};
+const pairOf = (it: Item): O => ((readFixture(it.file) as O)['pairs'] as O[])[Number(it.ref_in_file.split(':')[1])]!;
+/** The op of the request that a response answers: an error reply is checked with it (semantic.error_op). */
+const opOf = (it: Item): string | undefined => (it.kind === 'response' ? it.op : undefined);
+const requestInvalid = (it: Item): boolean => it.kind === 'request' && pairOf(it)['request_invalid'] !== undefined;
+/** A start request that the pair answers with START_INPUTS_INVALID: schema-valid, refused by the semantic layer (1.3). */
+const startInputsRefused = (it: Item): boolean => it.kind === 'request' && pairOf(it)['response'].error?.code === 'START_INPUTS_INVALID';
 
 describe('registry', () => {
   it('compiles every def of every schema file in strict mode, no retriever', () => {
@@ -124,6 +129,36 @@ describe('every frame validates against the schema its op dispatches to', () => 
     }
     console.info(`conformance counts (frames / listed gaps) per kind:op\n${Object.entries(counts).sort().map(([k, v]) => `  ${k}  ${v.frames}  ${v.gapped}`).join('\n')}`);
     expect(Object.keys(counts).length).toBeGreaterThan(20);
+  });
+
+  // A frame that follows the design where the semantic layer cannot accept it. The approval `pin.target` is typed `Addr`, but a
+  // config-revision approval pins a workflow id (`user/docs-lint`), which is no address. The schema owner decides the type; until then the frame is valid in shape and fails `semantic.addr` at exactly this path, and the patch
+  // proves that it is the only defect. A use that starts to pass fails the spec.
+  const SEMANTIC_GAPS = [
+    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approvals.list', path: '/data/approvals/0/pin/target' },
+    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approval.get:apr-pl-04', path: '/data/pin/target' }
+  ];
+
+  it('passes the semantic layer as written, or with its gap patch (a start request that its pair refuses for its inputs is checked below)', () => {
+    let n = 0;
+    let gapped = 0;
+    for (const it of items) {
+      if (requestInvalid(it) || startInputsRefused(it)) continue;
+      const list = usesOf(it.file, it.ref_in_file);
+      const frame = (list.length === 0 ? it.frame : patched(it.frame, list)) as never;
+      const gap = SEMANTIC_GAPS.find((g) => g.file === it.file && g.frame === it.ref_in_file);
+      if (gap === undefined) {
+        expect(checkSemantic(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
+      } else {
+        expect(checkSemantic(refOf(it), frame, opOf(it)), `${gap.gap} on ${it.id} is not needed`).toEqual({ ok: false, rule: 'semantic.addr', path: gap.path, code: 'FRAME_INVALID' });
+        const fixed = applyPatch(frame, [{ op: 'relabel', path: gap.path, value: 'docs-lint' }]).value;
+        expect(checkSemantic(refOf(it), fixed as never, opOf(it)), `${gap.gap} on ${it.id} with its patch`).toEqual({ ok: true });
+        gapped += 1;
+      }
+      n += 1;
+    }
+    expect(n).toBeGreaterThan(300);
+    expect(gapped).toBe(SEMANTIC_GAPS.length);
   });
 
   it('needs every gap use: each frame is invalid without any one of its uses', () => {
@@ -177,6 +212,22 @@ describe('command pairs', () => {
       n += 1;
     }
     expect(n).toBeGreaterThanOrEqual(4);
+  });
+
+  it('refuses each start request that its pair answers with START_INPUTS_INVALID, naming the pair\'s field and reason, and passes every other request', () => {
+    let refused = 0;
+    for (const { p } of pairs) {
+      if (p['request_invalid']) continue;
+      const result = checkSemantic(index.dispatch.requests[p['request'].op], p['request']);
+      const error = p['response'].error;
+      if (error?.code === 'START_INPUTS_INVALID') {
+        expect(result, p['name']).toMatchObject({ ok: false, code: 'START_INPUTS_INVALID', rule: `semantic.start_input.${error.field}`, start: { field: error.field, reason: error.reason } });
+        refused += 1;
+      } else {
+        expect(result, p['name']).toEqual({ ok: true });
+      }
+    }
+    expect(refused).toBe(8);
   });
 
   it('holds the oversize request as a request that is valid in shape and only too large', () => {
@@ -251,22 +302,40 @@ describe('negative fixtures fail for the stated reason, and only that one', () =
     expect(truncateRemovesOne({ data: { list: [1] } }, { op: 'delete', path: '/data/list' })).toBe(false);
   });
 
-  // R2-4: no semantic validator exists yet, so the semantic-stage negatives are only proved schema-valid and repairable. They are reported
-  // as pending, one todo each, and the guard below fails as soon as a semantic validator appears in contract/.
-  it('reports the semantic-stage negatives as PENDING(semantic-validator): schema-valid today, never silently passing', () => {
-    expect(semantic.length).toBeGreaterThanOrEqual(8);
+  // The nine semantic-stage negatives (schema-valid, rejected by contract/semantic.ts). The rule is written out here, by hand, from
+  // the walkthrough, so a rule that fires for the wrong reason fails.
+  const SEMANTIC_NEGATIVES: { [name: string]: string } = {
+    'artifact-content-too-large-formula': 'semantic.evidence.content_too_large',
+    'artifact-pages-below-ceiling': 'semantic.evidence.total_pages',
+    'artifact-too-large-with-approving-action': 'semantic.evidence.approving_action',
+    'envelope-field-on-other-code': 'semantic.error_fields',
+    'envelope-start-inputs-without-field': 'semantic.error_fields',
+    'h19-duplicate-project-id': 'semantic.unique.project_id',
+    'hosturl-javascript-scheme': 'semantic.host_url',
+    'inbox-duplicate-action-kind': 'semantic.actions.kind',
+    'lease-effects-unsorted': 'semantic.sorted.reachable_effects'
+  };
+  const semanticResult = (doc: O, frame: unknown): SemanticResult => checkSemantic(refFor(Object.keys(doc['frames'])[0]!, frame as O), frame as never, Object.keys(doc['frames'])[0]!.split(':')[0]);
+
+  it('lists exactly the nine semantic-stage negatives, none marked pending', () => {
+    expect(semantic.map(({ rel }) => rel.slice(9, -5)).sort()).toEqual(Object.keys(SEMANTIC_NEGATIVES).sort());
+    for (const { rel, doc } of semantic) expect(doc['expect'].pending, rel).toBeUndefined();
+  });
+
+  it('is schema-valid, and rejected by the semantic layer at exactly the stated path with the stated rule and code', () => {
     for (const { rel, doc } of semantic) {
       const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
-      expect(doc['expect'].pending, rel).toEqual(['semantic-validator']);
       expect(valid(refFor(op, frame), frame), `${rel} is a semantic negative and must pass the schema`).toBe(true);
+      const result = semanticResult(doc, frame);
+      expect(result, rel).toEqual({ ok: false, rule: SEMANTIC_NEGATIVES[rel.slice(9, -5)], path: doc['expect'].path, code: doc['expect'].error });
     }
-    console.info(`PENDING(semantic-validator): ${semantic.length} negatives are not rejected by anything yet (wave 2): ${semantic.map(({ rel }) => rel.slice(9, -5)).join(', ')}`);
   });
 
-  it('fails once a semantic validator exists in contract/, so these negatives get run through it', () => {
-    const found = readdirSync(new URL('../contract/', import.meta.url)).filter((n) => /^semantic[^/]*\.ts$/.test(n) && !n.endsWith('.spec.ts'));
-    expect(found, 'a semantic validator now exists: run the semantic negatives through it and drop the pending marker').toEqual([]);
+  it('passes the semantic layer once its one-op repair is applied (the rule fires for that defect only)', () => {
+    for (const { rel, doc } of semantic) {
+      const [, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
+      const fixed = applyPatch(frame as never, doc['repair'] as PatchOp[]).value;
+      expect(semanticResult(doc, fixed), `${rel} repaired`).toEqual({ ok: true });
+    }
   });
-
-  for (const { rel } of semantic) it.todo(`PENDING(semantic-validator) ${rel.slice(9, -5)}`);
 });

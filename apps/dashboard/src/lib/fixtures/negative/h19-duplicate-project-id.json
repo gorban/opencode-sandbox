@@ -94,10 +94,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/projects/1/id",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "H19: duplicate project id (a uniqueness rule, which the schema subset has no keyword for)",
   "repair": [

@@ -150,6 +150,26 @@ chmod +x "$scratch/bin/sha256sum"
 expect_refused "install refuses package.json swapped for a link before the copy" "run.sh: refusing to use package.json" install
 rm -f "$scratch/bin/sha256sum" "$repo/$rel/package.json" && g checkout -q -- "$rel/package.json"
 
+# 10. The corpus directory is staged. apps/dashboard is a staged root, so a tracked and an untracked file under
+# fixtures/conformance/ (hand-written, and read by conformance.spec.ts) must be in the tree that the container mounts. The
+# Podman stub lists that directory in the mounted copy before it exits.
+mkdir -p "$repo/$fx/conformance"
+printf '{}\n' > "$repo/$fx/conformance/tracked.json"
+g add -A && g commit -q -m "corpus"
+printf '{}\n' > "$repo/$fx/conformance/untracked.json"
+cat > "$scratch/bin/podman" <<STUB
+#!/bin/sh
+for arg in "\$@"; do case "\$arg" in */tree:/work/repo:*) tree=\${arg%%:/work/repo:*};; esac; done
+ls "\$tree/$fx/conformance" > "$scratch/staged.list"
+echo called >> "$scratch/podman.calls"
+exit 97
+STUB
+chmod +x "$scratch/bin/podman"
+attempt
+if [[ -e $scratch/podman.calls ]] && [[ "$(cat "$scratch/staged.list" 2>/dev/null)" == $'tracked.json\nuntracked.json' ]]; then ok "tracked and untracked files under fixtures/conformance/ are staged"; else bad "tracked and untracked files under fixtures/conformance/ are staged (status $status, staged: $(tr '\n' ' ' < "$scratch/staged.list" 2>/dev/null))"; fi
+printf '#!/bin/sh\necho called >> "%s/podman.calls"\nexit 97\n' "$scratch" > "$scratch/bin/podman"
+rm -rf "$repo/$fx/conformance"; g add -A && g commit -q -m "drop the corpus"
+
 # Control again: after removing everything, the tree is accepted.
 attempt
 if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "clean tree reaches podman again"; else bad "clean tree reaches podman again (status $status)"; fi

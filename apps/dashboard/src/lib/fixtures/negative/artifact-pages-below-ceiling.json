@@ -99,10 +99,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/evidence_artifact/total_pages",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "total_pages below ceil(size_bytes / page_bytes)",
   "repair": [
