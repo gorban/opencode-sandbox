@@ -15,7 +15,7 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, schema, spool, staging, store
+from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, restart, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -1017,6 +1017,94 @@ class StagingPathTests(unittest.TestCase):
                      require_mode=None)
         self.refused("UNTRUSTED_FILE_MODE", check, _stat(0o100600), "f", max_bytes=1, require_mode=0o400)
         self.refused("INVALID_MAX_BYTES", staging._read_regular_dirfd, 0, "f", max_bytes=-1)
+
+
+ZERO_LIMITS = {key: 0 for key in restart._ZERO_INT_CAP_KEYS}
+
+
+def _observe_only(**changes):
+    body = {"autonomy": "observe_only", "excerpt_disclosure": "none", "reachable_effects": ["read_metrics"],
+            "limits": dict(ZERO_LIMITS)}
+    body.update(changes)
+    return {"autonomy": "observe_only", "excerpt_disclosure": "none", "plan_body": body}
+
+
+class RestartHelperTests(unittest.TestCase):
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_parsers_and_comparisons_fail_closed(self):
+        self.assertFalse(restart._utf8_digest_equal(1, "a"))
+        self.assertFalse(restart._utf8_digest_equal("a", 1))
+        for raw in ("{bad", "[]"):
+            self.refused("INVALID_JSON_OBJECT", restart._parse_json_object, raw, "x")
+        for raw in ("{bad", "{}", '["sleeping"]'):
+            self.refused("INVALID_PAUSE_REASONS", restart._parse_pause_reasons, raw)
+        self.assertEqual(restart._strict_nonneg_int({"n": -1}, "n"), 0)
+        self.assertEqual(restart._read_run_latest_event_hash_in_tx(_Conn(), "r"), canonical.AUDIT_GENESIS_HASH)
+        self.assertIsNone(restart._verify_run_snapshot_in_tx(_Conn(), {"workflow_plan_digest": "d"}))
+
+    def test_remaining_limits_keep_caps_that_are_not_counts(self):
+        caps = json.dumps({"max_total_nudges_per_run": "unlimited", "label": "x", "max_widgets": 5})
+        remaining = json.loads(restart.compute_remaining_limits_json(caps, json.dumps({"max_widgets": 2})))
+        self.assertEqual(remaining["remaining"], {"max_total_nudges_per_run": "unlimited", "label": "x",
+                                                  "max_widgets": 3})
+
+    def test_zero_dollar_checks_refuse_any_spend(self):
+        self.assertTrue(restart._is_zero_usd(0))
+        self.assertFalse(restart._is_zero_usd(1))
+        plan_ok = restart._plan_limits_are_zero_dollar
+        self.assertFalse(plan_ok({**ZERO_LIMITS, "fleet_max_concurrent_checks": 1}))
+        self.assertFalse(plan_ok({**ZERO_LIMITS, "max_decisions_spend_usd": 0.5}))
+        nested = restart._nested_subdict_is_zero
+        self.assertFalse(nested([], "max_total"))
+        self.assertTrue(nested({"max_total": 0, "cap_usd": 0.0, "count": 0}, "max_total"))
+        self.assertFalse(nested({"max_total": 0, "cap_usd": 1.0}, "max_total"))
+        self.assertFalse(nested({"max_total": 0, "count": 2}, "max_total"))
+        zero_nested = {"decisions_caps": {"max_spend_microusd": 0}, "blind_check_caps": {"max_spend_microusd": 0},
+                       "nudge_caps": {"max_total": 0}}
+        caps_ok = restart._lease_caps_are_zero_dollar
+        self.assertTrue(caps_ok(zero_nested))
+        self.assertFalse(caps_ok({**zero_nested, "max_total_nudges_per_run": 1}))
+        self.assertFalse(caps_ok({**zero_nested, "max_blind_check_spend_usd": 2.0}))
+
+    def test_resumed_cap_json_and_grant_recording_edges(self):
+        nudge, decisions, _ = restart._extract_resumed_cap_jsons({}, {})
+        self.assertEqual((json.loads(nudge), json.loads(decisions)), ({"max_total": 0}, {"max_spend_microusd": 0}))
+        self.assertIsNone(restart._record_grant_if_supported(object(), {}, grant_generation=1, issued_at_us=1,
+                                                             expires_at_us=2))
+        self.assertIsNone(restart._verify_optional_digest_pin("a" * 64, "a" * 64, label="x", run_id="r"))
+
+    def test_callback_fence_refuses_a_moved_epoch_run_or_step(self):
+        fence = restart.verify_callback_fence_in_tx
+        stale = restart.ERR_STALE_GRANT_GENERATION_OR_LEASE
+        args = {"run_id": "r", "step_id": "s", "lease_epoch": 1, "grant_generation": 1, "current_epoch": 1,
+                "decision_now_us": 1}
+        self.refused(restart.ERR_STALE_SUPERVISOR_EPOCH, fence, _Conn((("supervisor_meta", [{"current_epoch": 2}]),)),
+                     **args)
+        self.refused(stale, fence, _Conn(), **args)
+        run = {"status": "running", "grant_generation": 1, "lease_expires_at_us": 10, "lease_boot_id": None,
+               "lease_boottime_expires_at_us": None, "spec_digest": "s", "workflow_plan_digest": "p"}
+        self.refused(stale, fence, _Conn((("workflow_runs", [run]),)), **args)
+
+    def test_observe_only_auto_resume_needs_every_zero_dollar_condition(self):
+        check = restart._satisfies_zero_dollar_observe_only_in_tx
+        run = {"autonomy": "observe_only", "is_exclusive": 0, "run_id": "r",
+               "lease_caps_json": json.dumps(ZERO_LIMITS)}
+        self.assertTrue(check(_Conn(), run, _observe_only()))
+        for conn, lock, changed_run in (
+                (_Conn((("workflow_lane_leases", [{"x": 1}]),)), _observe_only(), run),
+                (_Conn((("uncertain_needs_reconcile", [{"x": 1}]),)), _observe_only(), run),
+                (_Conn(), {**_observe_only(), "plan_body": []}, run),
+                (_Conn(), _observe_only(autonomy="nudge_bounded"), run),
+                (_Conn(), _observe_only(reachable_effects="read_metrics"), run),
+                (_Conn(), _observe_only(reachable_effects=["spawn_lane"]), run),
+                (_Conn(), _observe_only(), {**run, "lease_caps_json": "{bad"}),
+                (_Conn(), _observe_only(limits=[]), run)):
+            with self.subTest(lock=lock, run=changed_run):
+                self.assertFalse(check(conn, changed_run, lock))
 
 
 if __name__ == "__main__":

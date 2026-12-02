@@ -1,7 +1,7 @@
 """Section 4.4 regression test suite for Option A restart, batch cards, and fencing."""
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -13,7 +13,9 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest import mock
 
+from oc_workflow import restart as restart_mod
 from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
     SPEC_DIGEST_DOMAIN,
@@ -67,7 +69,7 @@ from oc_workflow.restart import (
     verify_callback_fence_in_tx,
 )
 from oc_workflow.schema import parse_and_validate_workflow_toml_wave1
-from oc_workflow.staging import WorkflowStagingManager
+from oc_workflow.staging import WorkflowStagingManager, write_revocation_tombstone
 from oc_workflow.store import (
     WorkflowStore,
     allocate_generations_in_tx,
@@ -2393,6 +2395,293 @@ class TestWorkflowRestartOptionA(unittest.TestCase):
         card2 = ctrl2.build_resume_batch_card(self.op_session)
         self.assertEqual([e.run_id for e in card2.eligible_entries], ["run_ascii_ok"])
 
+
+class _PortWithoutIncarnationSetter(InMemoryWorkflowLeasePort):
+    set_daemon_incarnation = None  # type: ignore[assignment]
+
+
+class TestRestartRefusalEdges(unittest.TestCase):
+    """Refusals and boot edges that the scenario tests above do not reach."""
+
+    setUp = TestWorkflowRestartOptionA.setUp
+    tearDown = TestWorkflowRestartOptionA.tearDown
+    _new_controller = TestWorkflowRestartOptionA._new_controller
+    _insert_snapshot = TestWorkflowRestartOptionA._insert_snapshot
+    _seed_run = TestWorkflowRestartOptionA._seed_run
+    _seed_step = TestWorkflowRestartOptionA._seed_step
+    _get_run = TestWorkflowRestartOptionA._get_run
+
+    def code(self, error_type: type, call: Any, *args: Any, **kwargs: Any) -> str:
+        with self.assertRaises(error_type) as raised:
+            call(*args, **kwargs)
+        return raised.exception.code
+
+    def step_status(self, run_id: str, step_id: str = "step_1") -> str:
+        row = self.store.conn.execute("SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                                      (run_id, step_id)).fetchone()
+        return str(row["status"])
+
+    def test_boot_fails_pure_steps_that_used_every_attempt(self) -> None:
+        for run_id, attempt, keyed in (("run_done_key", 3, True), ("run_done", 3, False), ("run_retry", 1, True)):
+            self._seed_run(run_id=run_id, instance_name=run_id.replace("_", "-"))
+            self._seed_step(run_id=run_id, side_effecting=0, attempt_no=attempt)
+            if keyed:
+                with self.store.write_tx() as conn:
+                    conn.execute("UPDATE workflow_steps SET idempotency_key = ? WHERE run_id = ?",
+                                 (f"idem_{run_id}", run_id))
+        self._new_controller().boot_workflow_engine()
+        self.assertEqual(self.step_status("run_done_key"), "failed_terminal")
+        self.assertEqual(self.step_status("run_done"), "failed_terminal")
+        self.assertEqual(self.step_status("run_retry"), "pending")
+
+    def test_boot_survives_tombstone_cleanup_failure_and_ports_without_a_setter(self) -> None:
+        self._seed_run(run_id="run_revoked", instance_name="inst-rev")
+        write_revocation_tombstone(self.state_dir, run_id="run_revoked", revoked_by="operator-alice",
+                                   reason="stop", revoked_at_us=self.clock.wall_us())
+        self.lease_port = _PortWithoutIncarnationSetter(secrets.token_hex(32))
+        with mock.patch.object(restart_mod, "unlink_revocation_tombstones", side_effect=OSError("busy")):
+            result = self._new_controller().boot_workflow_engine()
+        self.assertEqual(result.mode, "ready")
+        self.assertNotEqual(self._get_run("run_revoked")["status"], "running")
+
+    def test_boot_refuses_a_store_without_its_supervisor_row(self) -> None:
+        # The journal check needs the row, so the epoch bump is the step that finds it missing.
+        self.store.conn.execute("CREATE TEMP TRIGGER hide_meta BEFORE UPDATE ON main.supervisor_meta "
+                                "BEGIN SELECT RAISE(IGNORE); END")
+        try:
+            self.assertEqual(self.code(WorkflowStoreError, self._new_controller().boot_workflow_engine),
+                             "SUPERVISOR_META_MISSING")
+        finally:
+            self.store.conn.execute("DROP TRIGGER IF EXISTS temp.hide_meta")
+
+    def test_boot_fails_staging_runs_once_per_plan(self) -> None:
+        for run_id in ("run_stage_a", "run_stage_b"):
+            self._seed_run(run_id=run_id, instance_name=run_id.replace("_", "-"), status="admitted_staging",
+                           with_lane=False)
+        self._new_controller().boot_workflow_engine()
+        self.assertEqual({self._get_run(r)["status"] for r in ("run_stage_a", "run_stage_b")}, {"failed"})
+
+    def test_operator_actions_need_the_right_run_state(self) -> None:
+        self._seed_run(run_id="run_failed", instance_name="inst-failed", status="failed")
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        self.assertEqual(self.code(WorkflowPolicyError, ctrl.complete_post_recovery_boot),
+                         "BOOT_BARRIER_ALREADY_COMPLETED")
+        self.assertEqual(self.code(WorkflowPolicyError, ctrl.pause_run, self.op_session, run_id="run_failed"),
+                         "RUN_NOT_PAUSABLE")
+        self.assertEqual(self.code(WorkflowPolicyError, ctrl.stop_paused_run, self.op_session, run_id="run_failed"),
+                         "RUN_NOT_PAUSED")
+        self.assertEqual(self.code(WorkflowPolicyError, ctrl.build_resume_batch_card, self.op_session,
+                                   include_run_ids=[f"run_{n}" for n in range(17)]),
+                         ERR_MAX_BATCH_CARD_RUNS_EXCEEDED)
+
+    def booted_card(self, *run_ids: str) -> tuple[WorkflowRestartController, Any]:
+        for run_id in run_ids:
+            self._seed_run(run_id=run_id, instance_name=run_id.replace("_", "-"))
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        return ctrl, ctrl.build_resume_batch_card(self.op_session)
+
+    def approve(self, ctrl: WorkflowRestartController, card: Any, session: Any = None) -> Any:
+        return ctrl.approve_resume_batch(session or self.op_session, card_id=card.card_id,
+                                         card_digest=card.card_digest,
+                                         selected_run_ids=[e.run_id for e in card.eligible_entries])
+
+    def test_cached_cards_are_reused_only_while_still_valid(self) -> None:
+        ctrl, card = self.booted_card("run_cache")
+        key, card_id = next(iter(ctrl._card_cache_index.items()))
+        rec = ctrl._live_cards[card_id]
+        lookup = ctrl._lookup_cached_card
+        now = self.clock.wall_us()
+        self.assertIs(lookup(key, mint_now_us=now), card)
+        for changes, kwargs in (({"consumed_at_us": 1}, {}),
+                                ({"card": replace(card, daemon_incarnation="0" * 64)}, {}),
+                                ({}, {"mint_now_us": card.card_expires_at_us}),
+                                ({"card_boot_id": "boot-a"}, {"current_boot_id": "boot-b"}),
+                                ({"card_boottime_expires_at_us": 5}, {"mint_boot_after_us": 5})):
+            with self.subTest(changes=changes, kwargs=kwargs):
+                ctrl._live_cards[card_id] = replace(rec, **changes)
+                self.assertIsNone(lookup(key, **{"mint_now_us": now, **kwargs}))
+        ctrl._live_cards.pop(card_id)
+        self.assertIsNone(lookup(key, mint_now_us=now))
+
+    def test_approval_rechecks_the_card_against_the_live_daemon_and_clock(self) -> None:
+        ctrl, card = self.booted_card("run_pre")
+        rec = ctrl._live_cards[card.card_id]
+        other_session = OperatorSession(session_id="sess_other", principal_id="operator-alice")
+        self.assertEqual(self.code(WorkflowAuthError, self.approve, ctrl, card, other_session),
+                         "OPERATOR_SESSION_MISMATCH")
+        for changes, code in (({"card": replace(card, daemon_incarnation="0" * 64)},
+                               restart_mod.ERR_DAEMON_INCARNATION_MISMATCH),
+                              ({"card_boot_id": "other-boot"}, ERR_BATCH_CARD_EXPIRED),
+                              ({"card_boottime_expires_at_us": 0}, ERR_BATCH_CARD_EXPIRED)):
+            with self.subTest(code=code, changes=sorted(changes)):
+                ctrl._live_cards[card.card_id] = replace(rec, **changes)
+                self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), code)
+        ctrl._live_cards[card.card_id] = rec
+        real_bracket = restart_mod.read_clock_bracket
+        for later in ((0, 0, 0, "other-boot"), (0, 0, 1 << 62, None)):
+            calls = iter([None, later])
+
+            def bracket(clock: Any, later_sample: Any = None) -> Any:
+                sample = next(calls)
+                live = real_bracket(clock)
+                if sample is None:
+                    return live
+                return (live[0], live[1], max(live[2], sample[2]), sample[3] or live[3])
+
+            with self.subTest(later=later), mock.patch.object(restart_mod, "read_clock_bracket", bracket):
+                ctrl._live_cards[card.card_id] = replace(rec, card_boottime_expires_at_us=1 << 61,
+                                                         card_boot_id=self.clock.boot_id())
+                self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), ERR_BATCH_CARD_EXPIRED)
+        ctrl._live_cards[card.card_id] = rec
+        self.clock.advance_us(card.card_expires_at_us)
+        self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), ERR_BATCH_CARD_EXPIRED)
+
+    def test_held_apart_runs_must_keep_their_reasons(self) -> None:
+        self._seed_run(run_id="run_keep", instance_name="run-keep")
+        self._seed_run(run_id="run_apart", instance_name="run-apart")
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        ctrl.pause_run(self.op_session, run_id="run_apart")
+        card = ctrl.build_resume_batch_card(self.op_session)
+        self.assertEqual([x.run_id for x in card.excluded_runs_with_reasons], ["run_apart"])
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET pause_reasons_json = ? WHERE run_id = 'run_apart'",
+                         (json.dumps(["lease_reconfirm_required", "needs_reconcile", "operator_paused"]),))
+        self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), restart_mod.ERR_CARD_SUPERSEDED)
+
+    def test_minting_and_effects_need_an_incarnation_and_a_sound_snapshot(self) -> None:
+        ctrl = self._new_controller()
+        with self.store.write_tx() as conn:
+            self.assertEqual(self.code(WorkflowStoreError, ctrl._mint_and_store_batch_card_in_tx, conn,
+                                       operator_session=self.op_session, eligible_specs=[], excluded=(),
+                                       mint_now_us=1, mint_boot_before_us=1, current_boot_id="b"),
+                             restart_mod.ERR_DAEMON_INCARNATION_MISMATCH)
+            self.assertEqual(ctrl._extract_reachable_effects_in_tx(conn, {"workflow_plan_digest": "f" * 64}), ())
+            with mock.patch.object(restart_mod, "_verify_run_snapshot_in_tx", return_value={"reachable_effects": 1}):
+                self.assertEqual(ctrl._extract_reachable_effects_in_tx(conn, {}), ())
+
+    def test_batch_entries_are_revalidated_inside_the_approval(self) -> None:
+        ctrl, card = self.booted_card("run_entry")
+        entry = card.eligible_entries[0]
+        now, boot = self.clock.wall_us(), self.clock.boottime_us()
+        changed = ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY
+
+        def validate(conn: Any, high_water: int = 1 << 40, **changes: Any) -> Any:
+            return ctrl._validate_batch_entry_in_tx(conn, entry=replace(entry, **changes), seq_high_water=high_water,
+                                                    decision_now_us=now, resume_boot_before_us=boot,
+                                                    resume_boot_after_us=boot, pinned_entry_boottime_exp=None)
+
+        with self.store.write_tx() as conn:
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn, spec_digest="0" * 64),
+                             ERR_PLAN_DIGEST_CHANGED_AFTER_DISPLAY)
+            from oc_workflow.ports import EffectiveTargetScope
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn,
+                                       target_scope=EffectiveTargetScope("bound_targets", ("x",))), changed)
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn, remaining_limits_json="{}"), changed)
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn, state_version=entry.state_version + 9),
+                             changed)
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn, high_water=0),
+                             ERR_STALE_GRANT_GENERATION_OR_LEASE)
+            conn.execute("UPDATE workflow_runs SET pause_reasons_json = ? WHERE run_id = 'run_entry'",
+                         (json.dumps(["lease_reconfirm_required", "operator_paused"]),))
+            self.assertEqual(self.code(WorkflowStaleError, validate, conn), changed)
+            conn.execute("ROLLBACK")
+            conn.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.code(WorkflowStaleError, ctrl._consume_batch_card_row_in_tx, conn,
+                                       replace(card, card_id="card_absent"), self.op_session.session_id,
+                                       decision_now_us=now), ERR_BATCH_CARD_ALREADY_CONSUMED)
+        clamp = ctrl._compute_clamped_resume_boottime
+        for kwargs in ({"fresh_lease_expires_at_us": 1, "pinned_entry_boottime_exp": None},
+                       {"fresh_lease_expires_at_us": now + 10, "pinned_entry_boottime_exp": boot}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.code(WorkflowStaleError, clamp, run_id="r", decision_now_us=now,
+                                           resume_boot_before_us=boot, resume_boot_after_us=boot, **kwargs),
+                                 "FRESH_LEASE_ALREADY_EXPIRED")
+        self.assertEqual(clamp(run_id="r", fresh_lease_expires_at_us=now + 10, decision_now_us=now,
+                               resume_boot_before_us=boot, resume_boot_after_us=boot,
+                               pinned_entry_boottime_exp=None), boot + 10)
+        missing_seq = mock.Mock()
+        missing_seq.execute.return_value = mock.Mock(fetchone=lambda: None)
+        self.assertEqual(self.code(WorkflowStoreError, ctrl._apply_batch_entries_in_tx, missing_seq, card=card,
+                                   operator_session=self.op_session, decision_now_us=now, resume_boot_before_us=boot,
+                                   resume_boot_after_us=boot, current_boot_id="b", entries_boottime_exp={}),
+                         "GENERATION_SEQ_MISSING")
+
+    def test_a_concurrent_state_change_stops_the_resume(self) -> None:
+        ctrl, card = self.booted_card("run_race")
+        conn = self.store.conn
+        conn.execute("CREATE TEMP TRIGGER hold_resume BEFORE UPDATE OF status ON main.workflow_runs "
+                     "WHEN NEW.status = 'running' BEGIN SELECT RAISE(IGNORE); END")
+        try:
+            self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card),
+                             ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY)
+        finally:
+            conn.execute("DROP TRIGGER IF EXISTS temp.hold_resume")
+
+    def test_resume_authority_and_lease_errors(self) -> None:
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        self.assertEqual(self.code(WorkflowSchemaError, ctrl.workflow_resume, self.op_principal, run_id="run_absent"),
+                         "UNKNOWN_RUN")
+        orch = self.orch_principal
+        owned = {"owner_role": "orchestrator", "owner_principal": orch.identifier}
+        check = ctrl._check_orchestrator_resume_authority
+        self.assertEqual(self.code(WorkflowAuthError, check, orch, {**owned, "owner_principal": "x"}, set()),
+                         "FORBIDDEN_NOT_OWNER")
+        self.assertEqual(self.code(WorkflowPolicyError, check, orch, owned, {"digest_mismatch"}),
+                         restart_mod.ERR_SNAPSHOT_INTEGRITY_FAILED)
+        self.assertEqual(self.code(WorkflowAuthError, check, orch, owned, {"operator_paused"}),
+                         ERR_OPERATOR_RECONFIRM_REQUIRED)
+        self.assertEqual(self.code(WorkflowPolicyError, check, orch, owned, set()), "RUN_NOT_OPERATOR_PAUSED")
+        authority = ctrl._check_workflow_resume_authority
+        self.assertEqual(self.code(WorkflowPolicyError, authority, self.op_principal,
+                                   {"pause_reasons_json": '["digest_mismatch"]', "status": "paused"}),
+                         restart_mod.ERR_SNAPSHOT_INTEGRITY_FAILED)
+        self.assertEqual(self.code(WorkflowPolicyError, authority, self.op_principal,
+                                   {"pause_reasons_json": "[]", "status": "running"}), "RUN_NOT_OPERATOR_PAUSED")
+        self.assertEqual(self.code(WorkflowLeaseError, ctrl._handle_resume_lease_error, "run_absent",
+                                   WorkflowLeaseError("LEASE_EXPIRED", "x")), ERR_LEASE_EXPIRED_REVOKE_REQUIRED)
+        ctrl._commit_expired_revocations(["run_absent"], reason="test")
+
+    def test_a_resume_without_an_outcome_fails_closed(self) -> None:
+        self._seed_run(run_id="run_out", instance_name="run-out")
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        ctrl.pause_run(self.op_session, run_id="run_out")
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET pause_reasons_json = '[\"operator_paused\"]' WHERE run_id = 'run_out'")
+        with mock.patch.object(ctrl, "_execute_operator_resume_in_tx", return_value=(None, None)):
+            self.assertEqual(self.code(WorkflowStoreError, ctrl.workflow_resume, self.op_principal, run_id="run_out"),
+                             "RESUME_OUTCOME_MISSING")
+        with self.store.write_tx() as conn, mock.patch.object(restart_mod, "_verify_run_snapshot_in_tx",
+                                                             return_value=None):
+            self.assertEqual(self.code(WorkflowPolicyError, ctrl._execute_operator_resume_in_tx, conn,
+                                       actor=self.op_principal, run={"run_id": "run_out", "state_version": 1},
+                                       reasons={"operator_paused"}, decision_now_us=1),
+                             restart_mod.ERR_SNAPSHOT_INTEGRITY_FAILED)
+
+    def test_zero_dollar_resumes_check_the_in_memory_grant(self) -> None:
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        run = {"run_id": "run_z", "grant_generation": 3}
+        resolve = ctrl._resolve_resume_generation_in_tx
+        with mock.patch.object(ctrl, "_verify_run_active_lease_in_tx") as verify:
+            ctrl.lease_port = mock.Mock(spec=[])
+            self.assertEqual(resolve(None, run=run, is_zero_dollar=True, decision_now_us=10), (3, False))
+            verify.assert_called_once()
+        expired = mock.Mock(revoked=False, expires_at_us=5, boottime_expires_at_us=None)
+        ctrl.lease_port = mock.Mock(get_grant=mock.Mock(return_value=expired))
+        self.assertEqual(self.code(WorkflowLeaseError, resolve, None, run=run, is_zero_dollar=True,
+                                   decision_now_us=10), "LEASE_EXPIRED")
+        foreign = mock.Mock(revoked=False, expires_at_us=50, boottime_expires_at_us=None,
+                            daemon_incarnation="0" * 64)
+        ctrl.lease_port = mock.Mock(get_grant=mock.Mock(return_value=foreign))
+        with self.store.write_tx() as conn:
+            generation, fresh = resolve(conn, run=run, is_zero_dollar=True, decision_now_us=10)
+        self.assertTrue(fresh)
+        self.assertGreater(generation, 0)
 
 if __name__ == "__main__":
     unittest.main()
