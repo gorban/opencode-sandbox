@@ -236,6 +236,7 @@ class RelayContainerObservationTests(unittest.TestCase):
             receipt + b"\x00",
             _ignored_value(b'{"value":1,}'),
             _ignored_value(b'["\\q"]'),
+            b'["unterminated',
         ):
             with self.subTest(malformed=malformed):
                 self.assertRefused(malformed)

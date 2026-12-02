@@ -13,7 +13,7 @@ from oc_providers import (
     SavedProfile,
     VerifyResult,
 )
-from oc_providers.contracts import ProviderSessionAdapter
+from oc_providers.contracts import ProviderSessionAdapter, sanitize_display_text, scoped_provider_id
 
 
 class _Terminal:
@@ -58,6 +58,15 @@ class ProviderContractsTests(unittest.TestCase):
         self.assertEqual(verified.models, ("gpt-6.2-sol",))
         with self.assertRaises(FrozenInstanceError):
             verified.models = ()
+
+    def test_display_text_limit_and_scoped_ids_refuse_invalid_arguments(self):
+        for max_len in (0, -1, True, 1.5):
+            with self.subTest(max_len=max_len), self.assertRaisesRegex(ValueError, "max_len"):
+                sanitize_display_text("label", max_len=max_len)
+        self.assertEqual(scoped_provider_id("claude", "work"), "claude--work")
+        for kind, label in (("mistral", "work"), ("claude", "Work"), ("claude", "")):
+            with self.subTest(kind=kind, label=label), self.assertRaisesRegex(ValueError, "identifier"):
+                scoped_provider_id(kind, label)
 
     def test_cli_verify_prints_redacted_models_and_fails_closed_on_invalid_result(self):
         terminal = _Terminal()

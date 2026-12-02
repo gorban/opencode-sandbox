@@ -54,6 +54,19 @@ PACKAGES = {
         'test_claude_native_holder.py',
         'test_claude_offline_upstream.py',
     ),
+    'oc_providers': (
+        'test_provider_catalog.py',
+        'test_provider_config.py',
+        'test_provider_contracts.py',
+        'test_provider_profile_sets.py',
+        'test_prepared_provider_route.py',
+        'test_relay_launch_identity.py',
+        'test_relay_launch_observation.py',
+        'test_standing_approval.py',
+        'test_standing_policy.py',
+        'test_ordinary_discovery_reader.py',
+        'test_exposure_accounting.py',
+    ),
 }
 # The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
 # checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.

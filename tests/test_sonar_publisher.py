@@ -617,7 +617,9 @@ class SandboxTest(unittest.TestCase):
         args, options = store.run.call_args
         self.assertIn('--network=none', args[1])
         self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777', args[1])
-        self.assertIn('--env=TMPDIR=/measure', args[1])
+        # Temporary files use the sticky /tmp, as on the runner, not the world-writable /measure.
+        self.assertIn('--env=TMPDIR=/tmp', args[1])
+        self.assertNotIn('--env=TMPDIR=/measure', args[1])
         # The suites run unprivileged, as on the hosted runner, with private scratch only.
         self.assertIn('--userns=keep-id:uid=1000,gid=1000', args[1])
         self.assertEqual(options['user'], '1000:1000')
