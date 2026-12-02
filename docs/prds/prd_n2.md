@@ -430,45 +430,55 @@ Raised by the N0 reciprocal review on 2026-11-28. Each is addressed in
 [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md) for Wave 2A Gate 1 review
 before any Wave 2A supervisor code is implemented. None blocks Wave 1.
 
-- [ ] **Spoofable workspace progress.** A looping agent can fake workspace-derived deltas with
+- [x] **Spoofable workspace progress.** *(Implemented in PR #251: `oc_workflow/metrics.py`, `oc_workflow/supervisor.py`.)* A looping agent can fake workspace-derived deltas with
       trivial commits or diff churn, which would suppress supervision (Trap T5). Any
       workspace-derived delta is agent-controlled: workspace progress may at most defer nudges up
       to a per-incident cap before forced escalation (and settle the escalation class when the cap
       trips), while suppressing `health_escalate_human` or [prd_n3](prd_n3.md) auto-resolve
       requires host-run test transitions or broker/PR/workflow transitions.
-- [ ] **Compiled `choice_class` map.** `[supervision.system1]` needs a closed, digest-pinned map
+- [x] **Compiled `choice_class` map.** *(Implemented in PR #251: `oc_workflow/supervision_schema.py`, `oc_workflow/supervision_policy.py`.)* `[supervision.system1]` needs a closed, digest-pinned map
       from each System-1 label to an action class (`none` / `check` / `escalate`), and a map from
       each blind tool to a class, so `TP` / `FP` / `class_mismatch` scoring is defined. Separate
       the `healthy_choice` label from `abstain_default`, so abstention is never scored as healthy.
       The spike currently treats any label other than `abstain_default` as an alert.
-- [ ] **`observe_only` tool scope and blind-check advisory fallback.** State which of the 4 tools
+- [x] **`observe_only` tool scope and blind-check advisory fallback.** *(Implemented in PR #251: `oc_workflow/ports.py`, `oc_workflow/supervision_policy.py`, `oc_workflow/supervisor.py`, `oc_workflow/controller_adapter.py`.)* State which of the 4 tools
       each `autonomy` value enables: `observe_only` allows `health_record_ok` and an advisory
       Tier-B `health_escalate_human` only, `nudge_bounded` adds `health_nudge_lane`, and
       `orchestrator_signal` adds `health_wake_orchestrator`. An `observe_only` supervisor that
       spends on System-1 or the blind check needs an operator Tier-A lease and is never
       auto-admitted ([prd_n1](prd_n1.md)). When a nudge or wake is not allowed, the blind check
       falls back to an advisory Tier-B notice.
-- [ ] **Tier-0 stall rules and the System-1 invocation gate.** Define the model-free ruleset the
+- [x] **Tier-0 stall rules and the System-1 invocation gate.** *(Implemented in PR #251: `oc_workflow/supervisor.py`, `oc_workflow/metrics.py`.)* Define the model-free ruleset the
       Tier-0 backstop applies (for example `stall_seconds > hard_stall_s` or
       `consecutive_errors >= k` raises a deduplicated Tier-B advisory), so coverage survives an
       abstention or exhausted decisions/blind spend. Define when a tick invokes System-1 (only on
       an ambiguous Tier-0 signal, not on every tick), bounded by `max_decisions_calls_per_hour`.
-- [ ] **Audit ceiling against reverse starvation.** A cadence of `scheduled_audit_interval_s`
+- [x] **Audit ceiling against reverse starvation.** *(Implemented in PR #251: `oc_workflow/throttler.py`.)* A cadence of `scheduled_audit_interval_s`
       across N active lanes needs `N * 3600 / interval` audits an hour, which exceeds
       `fleet_audit_checks_per_hour` once N is large, so the "uniform" stratum stops being uniform.
       Either sample uniformly over (lane, time) within the floor, or widen the interval to
       `max(interval, N * 3600 / floor)`, and cap audits so they cannot starve triggered checks
       either. Record the actual inclusion rate in both cases.
-- [ ] **Tier-A display of System-1 parameters.** The Approval Inbox shows `decision_type`,
+- [ ] **Tier-A display of System-1 parameters.** *(Digest compilation and `display_summary` rendering implemented in PR #251 `oc_workflow/supervision_schema.py`; Tier-A Approval Inbox wiring lands in Wave 2B.)* The Approval Inbox shows `decision_type`,
       `abstain_default`, the `choice_class` map and the canary setting alongside the outbound
       rubric and choices, and `candidate_rubric_digest` (or `candidate_spec_digest` with both
       verified at replay) covers them, together with the framing template and
       `max_output_tokens`.
-- [ ] **`survives_restart` semantics.** The supervisor example in [prd_n1](prd_n1.md) sets
+- [x] **`survives_restart` semantics.** *(Implemented in PR #251: `oc_workflow/supervision_schema.py`, `oc_workflow/restart.py`, `oc_workflow/supervisor.py`.)* The supervisor example in [prd_n1](prd_n1.md) sets
       `survives_restart = true`. Under the restart decision, every run that is not `$0`
       effect-allowlisted `observe_only` pauses until an operator approval. State what the flag
       means, or remove it.
-- [ ] **Schema naming.** Pick one location for the disclosure policy (the scalar
+- [x] **Schema naming.** *(Implemented in PR #251: `oc_workflow/supervision_schema.py`, `oc_workflow/supervision_policy.py`.)* Pick one location for the disclosure policy (the scalar
       `[supervision.system1].excerpt_disclosure` or the `[supervision.excerpt_disclosure]` table),
       and define the route-id grammar shared by `allowed_routes` and `model_profile`. State whether
       the injection canary is sent when `excerpt_disclosure = "none"`.
+
+### Wave 2B open items
+
+Tracked from [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md) for the Wave 2B implementation PR:
+
+- [ ] **Production `oc_controller.py` supervision covered bodies & `ControllerWorkflowLeasePort` wiring:** admit `semantics_version = "wave2-supervision-v1"` in `workflow_run_lease` (26-key schema with anti-forgery `display_summary` structural check) and `workflow_resume_batch` (18-key supervision entry), enforce `_WAVE1_ALLOWED_EFFECTS` inside `oc_controller.py`, and wire all three `ControllerWorkflowLeasePort` admission entry points + reconcile + batched Tier-A resume.
+- [ ] **1-token-per-byte worst-case per-call spend reserve & overage audit:** reserve `max(1, estimated_unit_cost_microusd, worst_case_dispatch_cost)` from exact serialized request bytes at dispatch, enforce compiled worst-case cap floors, and audit upstream token overages.
+- [ ] **Budget exhaustion vs. quota-ledger outage, dismissal respect & auto-recovery:** separate `budget_exhausted` and `ledger_unavailable` notices/audits, respect operator dismissal while latched, and auto-resolve + clear latch on recovery.
+- [ ] **Production `human_input_lease_checker` enforcement:** add `ObserveOnlySupervisor.for_production(...)` rejecting `human_input_lease_checker=None`.
+- [ ] **Supervision observability, headroom parity & upsert hygiene:** emit one-time `supervision_lane_out_of_scope` audit rows, align restart vs. dispatch headroom via compiled `min_*_unit_cost_microusd`, preserve `item_revision` on unchanged Tier-B upserts, update drop-dedupe state strictly post-commit, and return distinct inbox-cap-dropped actions on dropped blind-check escalations.

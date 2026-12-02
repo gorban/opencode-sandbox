@@ -56,31 +56,34 @@ reservation explicitly in this index.
     ([prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions)) — **PRD N workflows &
     supervision**. Module home decided 2026-11-28: root package `oc_workflow/` (registered in
     `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). Wave 1A (`#118`),
-    Wave 1B (`#126`), and Wave 1C (`#215`, `fec47160`) are merged on `main`. **Wave 1D (active
-    under the 2026-11-28 maintainer exception):** implement `format_version = 2` covered bodies
-    (`workflow_run_lease` and `workflow_resume_batch`) and DP-47 `CLOCK_BOOTTIME` dual-clock expiry
-    in `oc_controller.py`, upgrade `SystemClock` in `oc_workflow/ports.py` with `CLOCK_BOOTTIME`
-    parity (exporting `TrustedClock = SystemClock`), and ship the production `oc_workflow/` adapter
-    wiring `WorkflowLeasePort` and `WorkflowResumeBatchCard` to `oc_controller.Controller`
-    (`oc-sandbox` and `oc-bridge.py` remain untouched; Gate 1 design in
-    [WAVE1D_GATE1_WALKTHROUGH.md](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md), implementation in
-    PR `#242`).
-  - [*] **Wave 2A (observe-only fleet supervisor backend in `oc_workflow/`):** host-authoritative
-    metrics aggregator & `metrics_rollups` SQLite ring buffer, `mode = "supervision"` compiler with
-    explicit role-named coupled `(route_id, reasoning_effort)` route pools and canonical
-    `[supervision.excerpt_disclosure]`, closed `"decisions-typed"` & `"blind-check-typed"` policy
-    builders/parsers + offline `decisions:local-rules-v1` + final-payload `OverlapCanaryScanner`,
-    leading+single-trailing coalesced throttler with non-starvable/capped audit fairness +
-    sleep/wake & keyed correlated-fault coalescers, `ObserveOnlySupervisor` runtime + `restart.py`
-    supervision reconciliation + `controller_adapter.py` fail-closed `wave2-supervision-v1` guard
-    with anti-spoofing freshness guard & paired `supervision_calibration_log`, and
-    `builtin/firstmate-supervisor.toml`
-    ([prd_n2](prd_n2.md#concrete-checkboxes-and-open-decisions), Gate 1 design in
-    [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)) — **PRD N workflows &
-    supervision**. Builds on `main` after Wave 1D (PR `#242`) lands; strictly inside
-    `oc_workflow/`, `tests/`, `tools/ci/run.py`, and `docs/prds/` (`oc-sandbox`, `oc-bridge.py`,
-    `oc_controller.py`, and provider packages remain untouched; `oc_controller.py` supervision
-    covered-body v2 wiring is deferred to Wave 2B).
+    Wave 1B (`#126`), Wave 1C (`#215`, `fec47160`), and Wave 1D (`#242`, `oc_controller.py`
+    `format_version = 2` covered bodies + DP-47 `CLOCK_BOOTTIME` dual-clock expiry + production
+    `ControllerWorkflowLeasePort`, Gate 1 design in
+    [WAVE1D_GATE1_WALKTHROUGH.md](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md)) are merged on `main`.
+  - [x] **Wave 2A (observe-only fleet supervisor backend in `oc_workflow/`):** merged on `main` in
+    PR `#251` (`80162757`, Gate 1 design in
+    [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)). Shipped
+    host-authoritative metrics aggregator & `metrics_rollups`, `mode = "supervision"` compiler with
+    coupled `(route_id, reasoning_effort)` route pools and `[supervision.excerpt_disclosure]`,
+    closed `"decisions-typed"` & `"blind-check-typed"` policy builders/parsers + offline
+    `decisions:local-rules-v1` + final-payload `OverlapCanaryScanner`, coalesced throttler + audit
+    fairness, `ObserveOnlySupervisor` runtime + `restart.py` supervision reconciliation, and
+    `builtin/firstmate-supervisor.toml`.
+  - [*] **Wave 2B (production `oc_controller.py` supervision lease wiring, Tier-A Approval Inbox
+    display binding & supervision runtime hardening):** extend `oc_controller.py`
+    `workflow_run_lease` and `workflow_resume_batch` covered bodies to admit
+    `semantics_version = "wave2-supervision-v1"` with full supervision digest/parameter/display
+    pinning (100% line & branch coverage in `tests/test_controller_core.py`), wire all three
+    `ControllerWorkflowLeasePort` admission entry points + reconciliation + batched Tier-A resume
+    in `oc_workflow/controller_adapter.py` / `ports.py` / `restart.py`, wire Tier-A display
+    verification for System-1 parameters ([prd_n2](prd_n2.md#wave-2-gate-1-follow-ups)), and land
+    supervision runtime hardening (`oc_workflow/supervision_schema.py`,
+    `oc_workflow/supervisor.py`, `oc_workflow/supervision_policy.py`) — **PRD N workflows &
+    supervision** (Gate 1 design in
+    [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md)). Untouched seams:
+    `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`, and
+    `oc_orchestrator/` remain untouched; live HTTP broker transport waits for `oc_broker_http.py`
+    promotion under `prd_l`/`prd_m1`.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.

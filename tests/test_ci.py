@@ -264,7 +264,9 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_claude/text_turn.py'))
         self.assertIn('oc_providers/*', core_coverage.INCLUDE)
         self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
-        self.assertFalse(core_coverage.within('oc_google/registration.py'))
+        self.assertTrue(core_coverage.within('oc_google/registration.py'))
+        self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
+        self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
@@ -746,6 +748,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_service.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_transport.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_oauth_exchange.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_registration.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_adapter.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_relay.py'),
@@ -830,6 +833,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover',
              '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_attempt_closure.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_staging.py'),
@@ -840,6 +844,10 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_inbox.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_wave1c.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_controller_adapter.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_schema.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_policy.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_throttler.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_runtime.py'),
         ]
         seen = []
         roots = set()

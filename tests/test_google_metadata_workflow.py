@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_google import connect, native_service
+from oc_google import connect, metadata_workflow, native_service
+from oc_google.metadata_destination import MetadataRoute
 from oc_google.auth_offer import CallbackDiagnostic, Outcome
 from oc_google.enrollment import EnrollmentMetadataError
 from oc_google.enrollment_session import ColdMetadataObservation
@@ -353,3 +354,147 @@ class MetadataWorkflowTest(unittest.TestCase):
         replica.remove.assert_not_called()
         replica.abandon_unlaunched.assert_not_called()
         profile.complete_cold_custody.assert_not_called()
+
+
+class MetadataWorkflowPartsTest(unittest.TestCase):
+    certificate = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
+
+    def runtime(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        root.chmod(0o700)
+        certificate, key = root / "ca.pem", root / "key.pem"
+        certificate.write_bytes(self.certificate)
+        certificate.chmod(0o600)
+        key.write_bytes(b"key")
+        key.chmod(0o600)
+        return MetadataRuntime(root, SimpleNamespace(digest="fixture"), certificate, key)
+
+    def test_listeners_need_a_private_key_and_runtime_and_open_one_connector(self):
+        runtime = self.runtime()
+        scope = SimpleNamespace(group=Mock(), active=Mock())
+        with patch.object(metadata_workflow, "native_server_context", side_effect=lambda route, **_: route), \
+                patch.object(metadata_workflow, "open_native_metadata_listener", return_value="listener") as opened:
+            self.assertEqual(runtime.listeners(scope, cold=True), "listener")
+        self.assertEqual(set(opened.call_args.kwargs["contexts"]),
+                         {MetadataRoute.TOKEN, MetadataRoute.LOAD_CODE_ASSIST, MetadataRoute.FETCH_AVAILABLE_MODELS})
+        self.assertEqual(opened.call_args.args[0], runtime.root / "connector")
+        enrollment = self.runtime()
+        with patch.object(metadata_workflow, "native_server_context", side_effect=lambda route, **_: route), \
+                patch.object(metadata_workflow, "open_native_metadata_listener") as opened:
+            enrollment.listeners(scope, cold=False)
+        self.assertEqual(set(opened.call_args.kwargs["contexts"]), {MetadataRoute.TOKEN, MetadataRoute.LOAD_CODE_ASSIST})
+        runtime.private_key.chmod(0o644)
+        with self.assertRaisesRegex(MetadataWorkflowError, "TLS key"):
+            runtime.listeners(scope, cold=False)
+        runtime.private_key.chmod(0o600)
+        runtime.root.chmod(0o750)
+        with self.assertRaisesRegex(MetadataWorkflowError, "runtime is not private"):
+            runtime.listeners(scope, cold=False)
+
+    def test_the_phase_group_needs_a_live_bound_invocation(self):
+        owner = metadata_workflow._PhaseOwner(lambda: True, RLock(), 5)
+        with self.assertRaisesRegex(MetadataWorkflowError, "no exact live invocation"):
+            owner.group()
+        identity = NativeInvocation("unit", "e" * 32, b"/group", 1)
+        service = SimpleNamespace(process=Mock(), attested=identity)
+        service.process.poll.return_value = None
+        owner.bind(service, Mock())
+        self.assertEqual(owner.group(), b"/group")
+
+    def test_the_callback_is_served_until_forwarded_or_the_deadline(self):
+        owner = SimpleNamespace(fence=RLock(), authorizes_offer=lambda _: True, active=lambda: True)
+        gate = Mock(outcome=Outcome.OPEN)
+        gate.serve_one.side_effect = lambda: setattr(gate, "outcome", Outcome.FORWARDED)
+        _receive_callback(object(), gate, notify=Mock(), deadline=time.monotonic() + 1, owner=owner, profile=None)
+        gate = Mock(outcome=Outcome.OPEN, diagnostic=None)
+        gate.serve_one.side_effect = lambda: time.sleep(0.1)
+        with self.assertRaises(CallbackWorkflowError) as refused:
+            _receive_callback(object(), gate, notify=Mock(), deadline=time.monotonic() + 0.05, owner=owner,
+                              profile=None)
+        self.assertIs(refused.exception.diagnostic, CallbackDiagnostic.NO_MATCHING_CALLBACK)
+
+    def test_enrollment_settings_are_created_once_in_the_profile(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        profile = SimpleNamespace(fd=fd)
+        metadata_workflow._initialize_settings(profile)
+        self.assertEqual((directory / "antigravity-acp/settings.json").read_bytes(), b'{"telemetry":{"enabled":false}}')
+        with self.assertRaisesRegex(MetadataWorkflowError, "could not be initialized"):
+            metadata_workflow._initialize_settings(profile)
+
+    def test_live_diagnostics_are_not_recorded_after_the_owner_retires(self):
+        diagnostic = PostTokenDiagnostic()
+        owner = SimpleNamespace(fence=RLock(), active=lambda: False)
+        metadata_workflow._live_acp_diagnostic(diagnostic, owner, Mock()).mark(ValueError(), PostTokenStage.AUTH_COMPLETE)
+        self.assertIsNone(diagnostic._failure)
+
+    def test_projection_refuses_an_owner_that_retired_first(self):
+        owner = SimpleNamespace(authorized=lambda: False)
+        profile = Mock()
+        with self.assertRaisesRegex(MetadataWorkflowError, "retired before projection"):
+            metadata_workflow._cold_projection_models(owner, profile, None, None, None, None, None)
+        profile.verify_cold_source.assert_not_called()
+        answers = iter((True, False))
+        owner = SimpleNamespace(authorized=lambda: next(answers))
+        with self.assertRaisesRegex(MetadataWorkflowError, "retired before projection"):
+            metadata_workflow._cold_projection_models(owner, profile, None, None, None, None, None)
+        profile.verify_cold_source.assert_called_once_with()
+
+    def test_an_unlaunched_replica_is_abandoned_and_held_custody_keeps_it(self):
+        replica = Mock()
+        metadata_workflow._retire_replica(replica, None, RLock(), None)
+        replica.abandon_unlaunched.assert_called_once_with()
+        replica = Mock()
+        metadata_workflow._retire_replica(replica, None, RLock(), SimpleNamespace(cleanable=False))
+        self.assertEqual(replica.mock_calls, [])
+
+
+class MetadataWorkflowOwnerTest(unittest.TestCase):
+    """Owner and custody boundaries of the composed enrollment and reopen flows."""
+
+    workflow_fixture = MetadataWorkflowTest.workflow_fixture
+
+    def test_enrollment_refuses_an_unavailable_or_retiring_owner(self):
+        journal, _profile, _replica, _enrollment, runtime, _opened = self.workflow_fixture()
+        with self.assertRaisesRegex(MetadataWorkflowError, "owner is unavailable"):
+            enroll_metadata(journal, runtime, disclose_offer=Mock(), destination=Mock(),
+                            authorized=lambda: False, fence=RLock())
+        journal.begin.assert_not_called()
+        answers = iter((True, False))
+        with self.assertRaisesRegex(MetadataWorkflowError, "retired before setup"):
+            enroll_metadata(journal, runtime, disclose_offer=Mock(), destination=Mock(),
+                            authorized=lambda: next(answers, False), fence=RLock())
+
+    def test_enrollment_and_reopen_bind_the_runtime_custody(self):
+        journal, profile, replica, enrollment, runtime, opened = self.workflow_fixture()
+        runtime.custody = Mock(cleanable=True)
+        offer, gate = object(), Mock(outcome=Outcome.FORWARDED)
+        handoff = nullcontext((Path("/fixture/browser.sock"), lambda _: nullcontext((offer, gate))))
+        with patch("oc_google.metadata_workflow._initialize_settings"), \
+                patch("oc_google.metadata_workflow.open_enrollment_service", side_effect=opened), \
+                patch("oc_google.metadata_workflow.open_native_browser_listener", return_value=handoff), \
+                patch("oc_google.metadata_workflow.NativeEnrollmentAcp"), \
+                patch("oc_google.metadata_workflow.serve_initial_metadata", return_value=Mock()):
+            enroll_metadata(journal, runtime, disclose_offer=Mock(), destination=Mock(), authorized=lambda: True,
+                            fence=RLock())
+        runtime.custody.bind.assert_called_once_with(profile.record_native_custody)
+        runtime.custody.reset_mock()
+        outcome = ColdMetadataObservation(None, ("gemini-2.5-flash",), object())
+        profile.complete_cold_custody.return_value = RegistrationStatus(
+            enrollment.label, enrollment.registration_id, enrollment.generation, Phase.COLD_RETIREMENT_OBSERVED)
+        with patch("oc_google.metadata_workflow.open_cold_service", side_effect=opened), \
+                patch("oc_google.metadata_workflow.NativeEnrollmentAcp"), \
+                patch("oc_google.metadata_workflow.serve_cold_metadata", return_value=outcome):
+            reopen_metadata(journal, enrollment, runtime, runtime_scope=nullcontext(), destination=Mock(),
+                            authorized=lambda: True, fence=RLock())
+        runtime.custody.bind.assert_called_once_with(profile.record_native_custody)
+        runtime.custody.delegate_cold_cleanup.assert_called_once_with()
+
+    def test_reopen_refuses_another_native_build(self):
+        journal, _profile, _replica, enrollment, runtime, _opened = self.workflow_fixture()
+        runtime.build = SimpleNamespace(digest="other")
+        with self.assertRaisesRegex(MetadataWorkflowError, "native build changed"):
+            reopen_metadata(journal, enrollment, runtime, runtime_scope=nullcontext(), destination=Mock(),
+                            authorized=lambda: True, fence=RLock())
+        journal.begin_cold_check.assert_not_called()

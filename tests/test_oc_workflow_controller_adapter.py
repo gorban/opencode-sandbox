@@ -12,8 +12,10 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import oc_controller
+from oc_workflow import controller_adapter as adapter_mod
 from oc_workflow.builtin_pipeline import (
     BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD,
     BUILTIN_PRD_DELIVERY_PIPELINE_TOML,
@@ -3169,6 +3171,630 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
                 _ = plan
             finally:
                 store.close()
+
+
+class TestLeasePortEdges(unittest.TestCase):
+    """Proposal, settlement and reconcile edges that the scenario tests above do not reach."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.plan = _compile_pipeline()
+        self.store, self.staging, self.clk, self.port, self.ctrl, self.engine, _ = _build_env(Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def code(self, error_type: type, call: object, *args: object, **kwargs: object) -> str:
+        with self.assertRaises(error_type) as raised:
+            call(*args, **kwargs)  # type: ignore[operator]
+        return raised.exception.code
+
+    def propose(self, req: WorkflowRunLeaseRequest, actor: Principal = _OP_DASH, **changes: object) -> object:
+        return self.port.propose_run_lease(actor, req, expected_workflow_plan_digest=changes.pop(
+            "expected", self.plan.workflow_plan_digest), **changes)
+
+    def test_an_unbound_fixture_adapter_fails_closed(self) -> None:
+        fixture = adapter_mod.WorkflowControllerFixtureAdapter()
+        self.assertEqual(fixture.dispatch(None, None), oc_controller.Outcome.DEFINITE_FAILURE)
+        self.assertEqual(fixture.reconcile(None, None), oc_controller.Outcome.UNKNOWN)
+        self.assertEqual(self.port.revocations, ())
+
+    def test_proposals_check_channel_owner_digest_and_semantics(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_edge_1", instance_name="lane-edge")
+        orch_channel = Principal(Role.OPERATOR, _OP_ID, channel="orchestrator_mcp")
+        self.assertEqual(self.code(WorkflowAuthError, self.propose, req, orch_channel), adapter_mod._ERR_UNSUPPORTED_CHANNEL)
+        self.assertEqual(self.code(WorkflowAuthError, self.propose, replace(req, owner_principal="op_other")),
+                         "ACTOR_OWNER_MISMATCH")
+        self.assertEqual(self.code(WorkflowAuthError, self.propose, replace(req, owner_role="orchestrator")),
+                         "OWNER_ROLE_MISMATCH")
+        self.assertEqual(self.code(WorkflowPolicyError, self.propose, req, expected="0" * 64), "PLAN_DIGEST_MISMATCH")
+        self.assertEqual(self.code(WorkflowSchemaError, self.propose, replace(req, semantics_version="wave9")),
+                         "UNSUPPORTED_SEMANTICS_VERSION")
+
+    def test_identical_proposals_replay_and_settlement_is_idempotent(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_edge_2", instance_name="lane-edge")
+        first = self.propose(req)
+        self.assertEqual(self.propose(req).request_id, first.request_id)
+        # A different run for the same instance is refused while the first is pending. The threaded
+        # race test reaches this only when the second thread loses after the first registers.
+        self.assertEqual(self.code(WorkflowLeaseError, self.propose, replace(req, run_id="run_edge_other")),
+                         ERR_START_ALREADY_PENDING)
+        self.port.settle_proposal("unknown-request")
+        with self.port._lock:
+            self.port._pending_start_by_instance["lane-edge"] = "other-request"
+            self.port._pending_by_run_id["run_edge_2"] = object()
+        self.port.settle_proposal(first.request_id)
+        self.assertTrue(self.port.has_pending_proposal_for_instance("lane-edge"))
+
+    def test_in_flight_and_vanished_proposals(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_edge_3", instance_name="lane-edge")
+        with self.port._lock:
+            self.port._pending_start_by_instance["lane-edge"] = adapter_mod._InFlightProposal("lane-edge")
+        self.assertEqual(self.code(WorkflowLeaseError, self.propose, req), ERR_START_ALREADY_PENDING)
+        with self.port._lock:
+            self.port._pending_start_by_instance["lane-edge"] = "unknown-request"
+        # The controller denies the unknown request; with no pending record behind it the instance stays
+        # claimed, so the fresh proposal is refused rather than racing the stale entry.
+        self.assertEqual(self.code(WorkflowLeaseError, self.propose, req), ERR_START_ALREADY_PENDING)
+
+    def proposed(self, run_id: str = "run_disp", admit_fn: object = None) -> tuple[str, WorkflowRunLeaseRequest]:
+        req, _ = _make_lease_request(self.plan, run_id=run_id, instance_name=run_id.replace("_", "-"))
+        receipt = self.propose(req, admit_fn=admit_fn)
+        return receipt.request_id, req
+
+    def dispatch(self, request_id: str, admit_fn: object = None) -> object:
+        with self.port._lock:
+            self.port._dispatch_contexts[request_id] = adapter_mod._DispatchContext(
+                kind=oc_controller.TYPED_KIND_RUN_LEASE, admit_fn=admit_fn)
+        return self.port._dispatch_from_controller(mock.Mock(request_id=request_id))
+
+    def failure_code(self, request_id: str) -> str | None:
+        receipt = self.port.get_dispatch_receipt(request_id)
+        return None if receipt is None else receipt.error_code
+
+    def test_dispatch_without_context_or_proposal_fails_definitely(self) -> None:
+        definite = oc_controller.Outcome.DEFINITE_FAILURE
+        self.assertEqual(self.port._dispatch_from_controller(mock.Mock(request_id="req-none")), definite)
+        self.assertEqual(self.failure_code("req-none"), "DISPATCH_CONTEXT_MISSING")
+        self.assertEqual(self.dispatch("req-unknown"), definite)
+        self.assertEqual(self.failure_code("req-unknown"), "PENDING_PROPOSAL_MISSING")
+
+    def test_dispatch_refuses_tombstoned_runs_and_expired_deadlines(self) -> None:
+        request_id, req = self.proposed("run_tomb")
+        write_revocation_tombstone(self.store.state_dir, run_id=req.run_id, revoked_by="op", reason="stop",
+                                   revoked_at_us=self.clk.wall_us())
+        self.dispatch(request_id)
+        self.assertEqual(self.failure_code(request_id), ERR_LEASE_REVOKED_OR_MISSING)
+        request_id, _ = self.proposed("run_reboot")
+        self.clk.simulate_reboot(new_boot_id="22222222-3333-4444-5555-666666666666", reset_boottime_us=1)
+        self.dispatch(request_id)
+        self.assertEqual(self.failure_code(request_id), ERR_LEASE_EXPIRED)
+
+    def test_clamped_deadlines_refuse_every_expired_clock(self) -> None:
+        clamp = self.port._compute_clamped_run_lease_deadlines
+        boot_id = self.clk.boot_id()
+        wall, boot = self.clk.wall_us(), self.clk.boottime_us()
+        req = mock.Mock(requested_ttl_us=1_000_000)
+        for covered_ms, covered_boot in ((wall // 1000 + 10_000, boot),
+                                         (wall // 1000 - 1, boot + 10_000_000)):
+            pending = mock.Mock(propose_boot_id=boot_id, covered_lease_expires_at_ms=covered_ms,
+                                covered_lease_boottime_expires_at_us=covered_boot, req=req)
+            with self.subTest(covered_ms=covered_ms):
+                self.assertIsNone(clamp(pending))
+        self.clk.set_inter_read_pause_us(2_000_000)
+        pending = mock.Mock(propose_boot_id=boot_id, covered_lease_expires_at_ms=wall // 1000 + 10_000,
+                            covered_lease_boottime_expires_at_us=boot + 10_000_000, req=req)
+        self.assertIsNone(clamp(pending))
+
+    def test_admission_outcomes_cover_missing_failing_and_mismatched_grants(self) -> None:
+        request_id, _ = self.proposed("run_nofn")
+        self.dispatch(request_id)
+        self.assertEqual(self.failure_code(request_id), "ADMIT_FN_MISSING")
+        request_id, _ = self.proposed("run_crash")
+        crash = mock.Mock(side_effect=RuntimeError("crashed mid-commit"))
+        self.assertEqual(self.dispatch(request_id, crash), oc_controller.Outcome.UNKNOWN)
+        request_id, req = self.proposed("run_mismatch")
+        stray = mock.Mock(run_id=req.run_id)
+        with mock.patch.object(adapter_mod, "_grant_matches_pending_request", return_value=False):
+            self.dispatch(request_id, mock.Mock(return_value=stray))
+        self.assertEqual(self.failure_code(request_id), "APPROVED_BODY_MISMATCH")
+        self.assertTrue(self.port.is_run_revoked(req.run_id))
+
+    def test_a_post_commit_revocation_that_cannot_write_its_tombstone_latches(self) -> None:
+        with mock.patch.object(adapter_mod, "_run_bounded_io", return_value=(False, None)):
+            self.port._enforce_post_commit_revocation("run_latch", "req-latch")
+        self.assertTrue(self.port.unproved_revocation_latched)
+
+    def resume_env(self) -> tuple[object, object, object, OperatorSession, object, str]:
+        _, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                       run_id="run_res", instance_name="lane-res")
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET status = 'running' WHERE run_id = ?", (grant.run_id,))
+        self.assertTrue(self.port.shutdown_cleanly())
+        port2, ctrl2, _, restart2, _ = _start_restarted_daemon(self.store, self.staging, self.clk)
+        session = OperatorSession(session_id="sess_res", principal_id=_OP_ID)
+        card = restart2.build_resume_batch_card(session)
+        receipt = port2.propose_resume_batch(_OP_DASH, card)
+        return port2, ctrl2, restart2, session, card, receipt.request_id
+
+    def resume_dispatch(self, port: object, request_id: str, **ctx: object) -> object:
+        with port._lock:
+            port._dispatch_contexts[request_id] = adapter_mod._DispatchContext(
+                kind=oc_controller.TYPED_KIND_RESUME_BATCH, **ctx)
+        return port._dispatch_from_controller(mock.Mock(request_id=request_id))
+
+    def test_resume_dispatch_refuses_missing_context_revoked_runs_and_crashes(self) -> None:
+        port, _, restart, session, card, request_id = self.resume_env()
+        receipt_code = lambda: port.get_dispatch_receipt(request_id).error_code  # noqa: E731
+        self.resume_dispatch(port, request_id)
+        self.assertEqual(receipt_code(), "DISPATCH_CONTEXT_MISSING")
+        request_id = port.propose_resume_batch(_OP_DASH, card).request_id
+        crash = mock.Mock(approve_resume_batch=mock.Mock(side_effect=RuntimeError("crash")))
+        self.assertEqual(self.resume_dispatch(port, request_id, restart_controller=crash, operator_session=session),
+                         oc_controller.Outcome.UNKNOWN)
+        write_revocation_tombstone(self.store.state_dir, run_id="run_res", revoked_by="op", reason="stop",
+                                   revoked_at_us=self.clk.wall_us())
+        self.resume_dispatch(port, request_id, restart_controller=restart, operator_session=session)
+        self.assertEqual(receipt_code(), ERR_LEASE_REVOKED_OR_MISSING)
+
+    def test_resume_dispatch_revokes_runs_revoked_while_it_committed(self) -> None:
+        port, _, restart, session, card, request_id = self.resume_env()
+        real_approve = restart.approve_resume_batch
+
+        def approve_then_revoke(*args: object, **kwargs: object) -> object:
+            resumed = real_approve(*args, **kwargs)
+            with port._lock:
+                port._revoked_run_ids.add("run_res")
+            return resumed
+
+        restart.approve_resume_batch = approve_then_revoke
+        self.assertEqual(self.resume_dispatch(port, request_id, restart_controller=restart, operator_session=session),
+                         oc_controller.Outcome.SUCCEEDED)
+        self.assertTrue(port.is_run_revoked("run_res"))
+
+    def test_reconcile_paths_fail_closed_on_store_errors_and_markers(self) -> None:
+        port, _, _, _, card, request_id = self.resume_env()
+        attempt = mock.Mock(request_id=request_id)
+        with mock.patch.object(adapter_mod, "degraded_marker_present_or_unsafe", return_value=True):
+            self.assertEqual(port._reconcile_from_controller(attempt), oc_controller.Outcome.UNKNOWN)
+        broken = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        with mock.patch.object(self.store, "read_conn", broken):
+            self.assertEqual(port._reconcile_resume_batch(request_id, port._pending_resume_by_req_id[request_id]),
+                             oc_controller.Outcome.UNKNOWN)
+            self.assertEqual(port._reconcile_run_lease("req-any"), oc_controller.Outcome.UNKNOWN)
+            self.assertEqual(port._reconcile_unknown_kind("req-any"), oc_controller.Outcome.UNKNOWN)
+        with self.store.read_conn() as conn:
+            vanished = replace(card, eligible_entries=(replace(card.eligible_entries[0], run_id="run_gone"),))
+            self.assertEqual(port._load_reconciled_batch_grants(conn, vanished), [])
+            with port._lock:
+                port._revoked_run_ids.add("run_mem")
+            self.assertTrue(port._is_run_revoked_in_store_or_fs(conn, "run_mem", "running"))
+        self.assertEqual(port._reconcile_unknown_kind("req-absent"), oc_controller.Outcome.DEFINITE_FAILURE)
+
+    def test_unknown_kind_reconcile_finds_committed_runs_and_consumed_cards(self) -> None:
+        _, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                       run_id="run_uk", instance_name="lane-uk")
+        self.assertEqual(self.port._reconcile_unknown_kind(grant.lease_request_id), oc_controller.Outcome.SUCCEEDED)
+        with self.store.write_tx() as conn:
+            conn.execute("INSERT INTO workflow_lease_revocations (run_id, revoked_by, reason, revoked_at_us) "
+                         "VALUES ('run_uk', 'op', 'stop', 1)")
+        with self.store.read_conn() as conn:
+            self.assertTrue(self.port._is_run_revoked_in_store_or_fs(conn, "run_uk", "running"))
+
+    def observer_request(self, run_id: str = "run_obs") -> WorkflowRunLeaseRequest:
+        req, _ = _make_lease_request(self.plan, run_id=run_id, instance_name=run_id.replace("_", "-"))
+        return replace(req, autonomy="observe_only", reachable_effects=OBSERVE_ONLY_ALLOWED_EFFECTS)
+
+    def test_minting_checks_role_channel_confirmation_and_clocks(self) -> None:
+        req = self.observer_request()
+        mint = self.port.mint_auto_observer_lease
+        clocks = {"boottime_us": self.clk.boottime_us(), "boot_id": self.clk.boot_id()}
+        self.assertEqual(self.code(WorkflowStoreError, mint, self.store.conn, _OP_CLI, req, 1, **clocks),
+                         "TRANSACTION_REQUIRED")
+        with self.store.write_tx() as conn:
+            self.assertEqual(self.code(LeaseCheckUnavailableError, mint, conn, _OP_CLI, req, 1),
+                             ERR_BOOTTIME_SAMPLE_REQUIRED)
+            self.assertEqual(self.code(WorkflowAuthError, mint, conn, Principal(Role.JOB, "job_1"), req, 1, **clocks),
+                             adapter_mod._ERR_UNSUPPORTED_ROLE)
+            self.assertEqual(self.code(WorkflowPolicyError, mint, conn, _OP_CLI, replace(req, autonomy="nudge_bounded"),
+                                       1, **clocks), "OBSERVE_ONLY_REQUIRED")
+            self.assertEqual(self.code(WorkflowPolicyError, mint, conn, _OP_CLI,
+                                       replace(req, reachable_effects=frozenset({"spawn_lane"})), 1, **clocks),
+                             "OBSERVE_ONLY_MUTATING_EFFECT")
+            with self.port._lock:
+                self.port._shutdown_state = "draining"
+            try:
+                self.assertEqual(self.code(WorkflowLeaseError, mint, conn, _OP_CLI, req, 1, **clocks),
+                                 ERR_DAEMON_SHUTTING_DOWN)
+            finally:
+                with self.port._lock:
+                    self.port._shutdown_state = "running"
+        operator = self.port.mint_operator_lease
+        confirmation = mock.Mock(workflow_plan_digest="0" * 64)
+        with self.store.write_tx() as conn:
+            self.assertEqual(self.code(WorkflowAuthError, operator, conn, _ORCH, req, display_confirmation=confirmation,
+                                       now_us=1), adapter_mod._ERR_UNSUPPORTED_ROLE)
+            self.assertEqual(self.code(WorkflowAuthError, operator, conn, _OP_DASH, req,
+                                       display_confirmation=confirmation, now_us=1), adapter_mod._ERR_UNSUPPORTED_CHANNEL)
+            self.assertEqual(self.code(WorkflowAuthError, operator, conn, _OP_CLI, req,
+                                       display_confirmation=confirmation, now_us=1), "OPERATOR_RECONFIRM_REQUIRED")
+
+    def test_a_run_revoked_during_minting_gets_a_revoked_grant(self) -> None:
+        req = self.observer_request("run_obs_rev")
+        with self.store.write_tx() as conn, \
+                mock.patch.object(adapter_mod, "has_revocation_tombstone",
+                                  side_effect=lambda *_: self.port._revoked_run_ids.add(req.run_id) or False):
+            grant = self.port.mint_auto_observer_lease(conn, _OP_CLI, req, self.clk.wall_us(),
+                                                       boottime_us=self.clk.boottime_us(), boot_id=self.clk.boot_id())
+        self.assertTrue(grant.revoked)
+
+    def test_verification_needs_clocks_and_the_live_incarnation(self) -> None:
+        _, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                       run_id="run_ver", instance_name="lane-ver")
+        verify = self.port.verify_active_lease
+        args = {"run_id": grant.run_id, "grant_generation": grant.grant_generation,
+                "expected_plan_digest": grant.workflow_plan_digest, "expected_spec_digest": grant.spec_digest,
+                "expected_route_kind": grant.route_kind, "expected_semantics_version": grant.semantics_version,
+                "expected_instance_name": grant.instance_name,
+                "expected_run_parameters_digest": grant.run_parameters_digest, "now_us": self.clk.wall_us()}
+        self.assertEqual(self.code(LeaseCheckUnavailableError, verify, None, **args), ERR_BOOTTIME_SAMPLE_REQUIRED)
+        self.port.set_daemon_incarnation("e" * 64)
+        self.assertEqual(self.code(WorkflowLeaseError, verify, None, boottime_us=self.clk.boottime_us(),
+                                   boot_id=self.clk.boot_id(), **args), adapter_mod.ERR_LEASE_DAEMON_INCARNATION_MISMATCH)
+
+    def test_revocation_is_authorised_by_role_and_ownership(self) -> None:
+        authorize = self.port._authorize_revocation_locked
+        self.assertEqual(self.code(WorkflowLeaseError, authorize, _OP_DASH, "run_none"), adapter_mod.ERR_LEASE_NOT_FOUND)
+        req, _ = _make_lease_request(self.plan, run_id="run_auth", instance_name="lane-auth")
+        self.propose(req)
+        self.assertEqual(self.code(WorkflowAuthError, authorize, Principal(Role.JOB, "job_1"), "run_auth"),
+                         adapter_mod._ERR_UNSUPPORTED_ROLE)
+        self.assertEqual(self.code(WorkflowAuthError, authorize, _ORCH, "run_auth"), "FORBIDDEN_NOT_OWNER")
+
+    def test_revocation_bookkeeping_and_wall_clock_failures(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_pend", instance_name="lane-pend")
+        receipt = self.propose(req)
+        with mock.patch.object(self.port, "_persist_tombstone_bounded", return_value=(False, OSError("disk"))):
+            self.assertEqual(self.code(WorkflowDegradedError, self.port.revoke_pending_proposal, _OP_DASH,
+                                       receipt.request_id, reason="stop"), ERR_REVOCATION_DURABILITY_UNPROVED)
+        with mock.patch.object(self.clk, "wall_us", side_effect=RuntimeError("clock")):
+            with self.assertRaises(RuntimeError):
+                self.port._read_revocation_wall_us(run_id=None, reason="stop")
+        with self.port._lock:
+            self.port._shutdown_state = "draining"
+        self.assertEqual(self.code(WorkflowLeaseError, self.port.revoke_pending_proposal, _OP_DASH,
+                                   receipt.request_id, reason="stop"), ERR_DAEMON_SHUTTING_DOWN)
+        self.port.release_run_lease_in_tx(None, run_id="run_none", grant_generation=1, reason="done", now_us=1)
+
+    def status(self, state: object, request_id: str = "req") -> object:
+        return mock.Mock(state=state, revoked=False, reason=None, request_id=request_id)
+
+    def test_resume_proposals_mirror_the_start_proposal_guards(self) -> None:
+        port, ctrl, _, _, card, request_id = self.resume_env()
+        propose = port.propose_resume_batch
+        self.assertEqual(self.code(WorkflowAuthError, propose, _ORCH, card), adapter_mod._ERR_UNSUPPORTED_ROLE)
+        self.assertEqual(self.code(WorkflowAuthError, propose, Principal(Role.OPERATOR, _OP_ID, channel="orchestrator_mcp"),
+                                   card), adapter_mod._ERR_UNSUPPORTED_CHANNEL)
+        self.assertEqual(propose(_OP_DASH, card).request_id, request_id)
+        uncertain = self.status(oc_controller.State.UNCERTAIN)
+        with mock.patch.object(port._controller, "status", return_value=uncertain), \
+                mock.patch.object(port, "_try_reconcile_uncertain", return_value=None):
+            self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), ERR_RESUME_ALREADY_PENDING)
+        settled = mock.Mock(state=oc_controller.State.REJECTED, revoked=False, reason=None)
+        # A settled reconcile clears the replay check, but the unsettled record still claims the card.
+        with mock.patch.object(port._controller, "status", return_value=uncertain), \
+                mock.patch.object(port, "_try_reconcile_uncertain", return_value=settled):
+            self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), ERR_RESUME_ALREADY_PENDING)
+        port.settle_proposal(request_id)
+        with mock.patch.object(port._controller, "propose_typed", side_effect=oc_controller.Conflict()):
+            self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), "CONTROLLER_CONFLICT")
+        self.assertNotIn(card.card_id, port._pending_resume_by_card_id)
+        with port._lock:
+            port._pending_resume_by_card_id[card.card_id] = adapter_mod._InFlightProposal(card.card_id)
+        self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), ERR_RESUME_ALREADY_PENDING)
+        with port._lock:
+            port._pending_resume_by_card_id[card.card_id] = "unknown-request"
+        self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), ERR_RESUME_ALREADY_PENDING)
+        with port._lock:
+            del port._pending_resume_by_card_id[card.card_id]
+            port._shutdown_state = "draining"
+        self.assertEqual(self.code(WorkflowLeaseError, propose, _OP_DASH, card), ERR_DAEMON_SHUTTING_DOWN)
+
+    def test_resume_proposal_races_after_the_replay_check(self) -> None:
+        port, _, _, _, card, _ = self.resume_env()
+        port.settle_proposal("unknown")
+        with port._lock:
+            port._pending_resume_by_card_id.clear()
+            port._pending_resume_by_req_id.clear()
+
+        def claim_then_none(*_: object) -> None:
+            with port._lock:
+                port._pending_resume_by_card_id[card.card_id] = "racer"
+
+        with mock.patch.object(port, "_check_existing_resume_proposal", side_effect=claim_then_none):
+            self.assertEqual(self.code(WorkflowLeaseError, port.propose_resume_batch, _OP_DASH, card),
+                             ERR_RESUME_ALREADY_PENDING)
+
+        def shut_then_none(*_: object) -> None:
+            with port._lock:
+                port._pending_resume_by_card_id.clear()
+                port._shutdown_state = "draining"
+
+        with mock.patch.object(port, "_check_existing_resume_proposal", side_effect=shut_then_none):
+            self.assertEqual(self.code(WorkflowLeaseError, port.propose_resume_batch, _OP_DASH, card),
+                             ERR_DAEMON_SHUTTING_DOWN)
+
+    def test_decisions_that_do_not_approve_return_without_invoking(self) -> None:
+        port, _, restart, session, _, request_id = self.resume_env()
+        for state in (oc_controller.State.REJECTED, oc_controller.State.PENDING):
+            with self.subTest(state=state), mock.patch.object(port._controller, "decide", return_value=self.status(state)):
+                status, resumed = port.decide_and_invoke_resume_batch(
+                    _OP_DASH, request_id=request_id, revision=1, digest="d", decision=oc_controller.Decision.APPROVE,
+                    restart_controller=restart, operator_session=session)
+                self.assertEqual((status.state, resumed), (state, ()))
+
+    def test_run_lease_decisions_keep_the_proposal_admit_fn(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_pend2", instance_name="lane-pend2")
+        receipt = self.propose(req, admit_fn=mock.Mock())
+        self.assertEqual(self.code(WorkflowPolicyError, self.port.decide_and_invoke_run_lease, _OP_DASH,
+                                   request_id=receipt.request_id, revision=1, digest="d",
+                                   decision=oc_controller.Decision.APPROVE, admit_fn=mock.Mock()), "ADMIT_FN_MISMATCH")
+        with mock.patch.object(self.port._controller, "decide", return_value=self.status(oc_controller.State.PENDING)):
+            self.assertIsNone(self.port.decide_and_invoke_run_lease(
+                _OP_DASH, request_id=receipt.request_id, revision=1, digest="d",
+                decision=oc_controller.Decision.APPROVE)[1])
+
+    def test_dispatch_contexts_replaced_mid_invoke_are_left_alone(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_ctx", instance_name="lane-ctx")
+        receipt = self.propose(req)
+        approved = self.status(oc_controller.State.APPROVED)
+        other = adapter_mod._DispatchContext(kind="other")
+
+        def swap_context(*_: object) -> object:
+            with self.port._lock:
+                self.port._dispatch_contexts[receipt.request_id] = other
+            return self.status(oc_controller.State.PENDING)
+
+        with mock.patch.object(self.port._controller, "decide", return_value=approved), \
+                mock.patch.object(self.port._controller, "invoke", side_effect=swap_context):
+            self.port.decide_and_invoke_run_lease(_OP_DASH, request_id=receipt.request_id, revision=1, digest="d",
+                                                  decision=oc_controller.Decision.APPROVE)
+        self.assertIs(self.port._dispatch_contexts[receipt.request_id], other)
+        port, _, restart, session, _, request_id = self.resume_env()
+        with mock.patch.object(port._controller, "decide", return_value=approved), \
+                mock.patch.object(port._controller, "invoke", side_effect=lambda *_: (
+                    port._dispatch_contexts.__setitem__(request_id, other), self.status(oc_controller.State.PENDING))[1]):
+            port.decide_and_invoke_resume_batch(_OP_DASH, request_id=request_id, revision=1, digest="d",
+                                                decision=oc_controller.Decision.APPROVE, restart_controller=restart,
+                                                operator_session=session)
+        self.assertIs(port._dispatch_contexts[request_id], other)
+
+    def test_resume_dispatch_runs_its_hooks(self) -> None:
+        port, _, restart, session, _, request_id = self.resume_env()
+        before, after = mock.Mock(), mock.Mock()
+        port._on_dispatch_before_commit, port._on_dispatch_after_commit = before, after
+        self.resume_dispatch(port, request_id, restart_controller=restart, operator_session=session)
+        before.assert_called_once_with(request_id)
+        after.assert_called_once_with(request_id)
+
+    def test_run_lease_hooks_and_post_commit_bookkeeping(self) -> None:
+        request_id, req = self.proposed("run_hook")
+        self.port._on_dispatch_before_commit = mock.Mock()
+        self.dispatch(request_id)
+        self.port._on_dispatch_before_commit.assert_called_once_with(request_id)
+        request_id, _ = self.proposed("run_badid")
+        with mock.patch.object(adapter_mod, "_grant_matches_pending_request", return_value=False):
+            self.dispatch(request_id, mock.Mock(return_value=mock.Mock(run_id="Bad Run Id!")))
+        self.assertEqual(self.failure_code(request_id), "APPROVED_BODY_MISMATCH")
+        grant = replace(self.observer_grant(), run_id="run_norec")
+        with self.port._lock:
+            self.port._grants["run_norec"] = grant
+        self.port._enforce_post_commit_revocation("run_norec", "req-without-receipt")
+        self.assertTrue(self.port.get_grant("run_norec").revoked)
+
+    def observer_grant(self) -> object:
+        req = self.observer_request("run_mint")
+        with self.store.write_tx() as conn:
+            return self.port.mint_auto_observer_lease(conn, _OP_CLI, req, self.clk.wall_us(),
+                                                      boottime_us=self.clk.boottime_us(), boot_id=self.clk.boot_id())
+
+    def test_bodies_sync_and_admission_caps(self) -> None:
+        port, _, _, _, card, request_id = self.resume_env()
+        bad_entry = replace(card.eligible_entries[0], reachable_effects=("launch_rockets",))
+        bad_card = replace(card, eligible_entries=(bad_entry,))
+        bad_card = replace(bad_card, card_digest=adapter_mod.compute_resume_batch_card_digest(
+            card_id=bad_card.card_id, daemon_incarnation=bad_card.daemon_incarnation,
+            operator_session_id=bad_card.operator_session_id, card_expires_at_us=bad_card.card_expires_at_us,
+            eligible_entries=bad_card.eligible_entries, excluded_runs_with_reasons=bad_card.excluded_runs_with_reasons))
+        self.assertEqual(self.code(WorkflowPolicyError, build_workflow_resume_batch_body, bad_card),
+                         "DISALLOWED_REACHABLE_EFFECT")
+        with mock.patch.object(adapter_mod.sqlite3, "connect", side_effect=sqlite3.OperationalError("no file")):
+            self.assertFalse(adapter_mod._best_effort_sqlite_revocation_sync(
+                Path("/absent"), run_id="r", revoked_by="op", reason="x", revoked_at_us=1))
+        with port._lock:
+            port._pending_resume_by_card_id[card.card_id] = "someone-else"
+        port.settle_proposal(request_id)
+        self.assertEqual(port._pending_resume_by_card_id[card.card_id], "someone-else")
+        self.assertIsNone(port._pending_resume_by_req_id.get(request_id))
+
+    def test_admission_refuses_runs_past_the_active_cap(self) -> None:
+        with mock.patch.object(adapter_mod, "MAX_ACTIVE_WORKFLOW_RUNS", 0):
+            status, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                                run_id="run_cap", instance_name="lane-cap")
+        self.assertIsNone(grant)
+        self.assertNotEqual(status.state, oc_controller.State.SUCCEEDED)
+
+    def test_start_proposals_handle_uncertain_and_racing_entries(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_unc", instance_name="lane-unc")
+        self.propose(req)
+        uncertain = self.status(oc_controller.State.UNCERTAIN)
+        other = replace(req, run_id="run_unc_2")
+        with mock.patch.object(self.port._controller, "status", return_value=uncertain), \
+                mock.patch.object(self.port, "_try_reconcile_uncertain", return_value=None):
+            self.assertEqual(self.code(WorkflowLeaseError, self.propose, other), ERR_START_ALREADY_PENDING)
+
+        def shut_then_none(*_: object) -> None:
+            with self.port._lock:
+                self.port._pending_start_by_instance.clear()
+                self.port._shutdown_state = "draining"
+
+        with mock.patch.object(self.port, "_check_existing_start_proposal", side_effect=shut_then_none):
+            self.assertEqual(self.code(WorkflowLeaseError, self.propose, other), ERR_DAEMON_SHUTTING_DOWN)
+        with self.port._lock:
+            self.port._shutdown_state = "running"
+        fresh, _ = _make_lease_request(self.plan, run_id="run_swap", instance_name="lane-swap")
+
+        def replace_claim_then_fail(*_: object, **__: object) -> None:
+            with self.port._lock:
+                self.port._pending_start_by_instance["lane-swap"] = "racer"
+            raise oc_controller.Conflict()
+
+        with mock.patch.object(self.port._controller, "propose_typed", side_effect=replace_claim_then_fail):
+            self.assertEqual(self.code(WorkflowLeaseError, self.propose, fresh), "CONTROLLER_CONFLICT")
+        self.assertEqual(self.port._pending_start_by_instance["lane-swap"], "racer")
+
+    def test_a_failed_resume_proposal_leaves_a_replaced_claim(self) -> None:
+        port, _, _, _, card, request_id = self.resume_env()
+        port.settle_proposal(request_id)
+
+        def replace_claim_then_fail(*_: object, **__: object) -> None:
+            with port._lock:
+                port._pending_resume_by_card_id[card.card_id] = "racer"
+            raise oc_controller.Conflict()
+
+        with mock.patch.object(port._controller, "propose_typed", side_effect=replace_claim_then_fail):
+            self.assertEqual(self.code(WorkflowLeaseError, port.propose_resume_batch, _OP_DASH, card),
+                             "CONTROLLER_CONFLICT")
+        self.assertEqual(port._pending_resume_by_card_id[card.card_id], "racer")
+
+    def test_reconcile_revokes_mismatched_bodies_and_reports_consumed_cards(self) -> None:
+        self.assertEqual(self.port._reconcile_from_controller(mock.Mock(request_id="req-orphan")),
+                         oc_controller.Outcome.DEFINITE_FAILURE)
+        status, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                            run_id="run_rec", instance_name="lane-rec")
+        with self.port._lock:
+            self.port._pending_by_req_id[grant.lease_request_id] = mock.Mock(req=mock.Mock())
+        with mock.patch.object(adapter_mod, "_reconciled_grant_matches_pending_request", return_value=False):
+            self.assertEqual(self.port._reconcile_run_lease(grant.lease_request_id), oc_controller.Outcome.SUCCEEDED)
+        self.assertTrue(self.port.is_run_revoked("run_rec"))
+        port, _, _, _, card, request_id = self.resume_env()
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_resume_batch_cards SET consumed_at_us = 1, consuming_request_id = ? "
+                         "WHERE card_id = ?", (request_id, card.card_id))
+            conn.execute("UPDATE workflow_runs SET status = 'cancelled', pause_reasons_json = '[]' "
+                         "WHERE run_id = 'run_res'")
+        self.assertEqual(port._reconcile_resume_batch(request_id, port._pending_resume_by_req_id[request_id]),
+                         oc_controller.Outcome.SUCCEEDED)
+        self.assertTrue(port.is_run_revoked("run_res"))
+        self.assertEqual(port._reconcile_unknown_kind(request_id), oc_controller.Outcome.SUCCEEDED)
+        self.assertFalse(adapter_mod._card_row_consumed_by_request(None, card=card, request_id=request_id))
+
+    def test_minting_refuses_tombstoned_runs_and_verification_checks_generation_and_pins(self) -> None:
+        req = self.observer_request("run_tomb2")
+        write_revocation_tombstone(self.store.state_dir, run_id=req.run_id, revoked_by="op", reason="stop",
+                                   revoked_at_us=self.clk.wall_us())
+        with self.store.write_tx() as conn:
+            self.assertEqual(self.code(WorkflowLeaseError, self.port.mint_auto_observer_lease, conn, _OP_CLI, req,
+                                       self.clk.wall_us(), boottime_us=self.clk.boottime_us(),
+                                       boot_id=self.clk.boot_id()), ERR_LEASE_REVOKED_OR_MISSING)
+        _, grant = _approve_flow_a_run(port=self.port, ctrl=self.ctrl, engine=self.engine, plan=self.plan,
+                                       run_id="run_gen", instance_name="lane-gen")
+        args = {"run_id": grant.run_id, "grant_generation": grant.grant_generation + 1,
+                "expected_plan_digest": grant.workflow_plan_digest, "expected_spec_digest": grant.spec_digest,
+                "expected_route_kind": grant.route_kind, "expected_semantics_version": grant.semantics_version,
+                "expected_instance_name": grant.instance_name,
+                "expected_run_parameters_digest": grant.run_parameters_digest, "now_us": self.clk.wall_us(),
+                "boottime_us": self.clk.boottime_us(), "boot_id": self.clk.boot_id()}
+        self.assertEqual(self.code(WorkflowLeaseError, self.port.verify_active_lease, None, **args),
+                         adapter_mod.ERR_LEASE_GENERATION_MISMATCH)
+        pins = {key: value for key, value in args.items() if key.startswith("expected_")}
+        self.assertEqual(self.code(WorkflowLeaseError, adapter_mod._verify_grant_pins, grant,
+                                   **{**pins, "expected_spec_digest": "0" * 64}), adapter_mod.ERR_LEASE_DIGEST_MISMATCH)
+        self.assertEqual(self.code(WorkflowLeaseError, adapter_mod._verify_grant_pins, grant,
+                                   **{**pins, "expected_instance_name": "other"}), adapter_mod.ERR_LEASE_SCOPE_MISMATCH)
+        self.port.release_run_lease_in_tx(None, run_id=grant.run_id, grant_generation=grant.grant_generation,
+                                          reason="done", now_us=1)
+        self.assertTrue(self.port.get_grant(grant.run_id).revoked)
+
+    def test_orchestrators_may_revoke_their_own_runs_and_pending_revocation_succeeds(self) -> None:
+        owned, _ = _make_lease_request(self.plan, run_id="run_orch", instance_name="lane-orch")
+        with self.port._lock:
+            self.port._pending_by_run_id["run_orch"] = mock.Mock(
+                req=replace(owned, owner_role="orchestrator", owner_principal=_ORCH.identifier))
+            self.port._authorize_revocation_locked(_ORCH, "run_orch")
+            del self.port._pending_by_run_id["run_orch"]
+        req, _ = _make_lease_request(self.plan, run_id="run_pend3", instance_name="lane-pend3")
+        receipt = self.propose(req)
+        self.port.revoke_pending_proposal(_OP_DASH, receipt.request_id, reason="operator stop")
+        self.assertTrue(self.port.is_run_revoked("run_pend3"))
+        req4, _ = _make_lease_request(self.plan, run_id="run_pend4", instance_name="lane-pend4")
+        receipt4 = self.propose(req4)
+
+        def shut_during_view(*_: object) -> None:
+            with self.port._lock:
+                self.port._shutdown_state = "draining"
+
+        with mock.patch.object(self.port._controller, "view", side_effect=shut_during_view):
+            self.assertEqual(self.code(WorkflowLeaseError, self.port.revoke_pending_proposal, _OP_DASH,
+                                       receipt4.request_id, reason="stop"), ERR_DAEMON_SHUTTING_DOWN)
+
+    def fresh_root(self, name: str) -> Path:
+        root = Path(self._tmp.name) / name
+        root.mkdir(mode=0o700)
+        return root
+
+    def test_shutdown_repeats_aborts_and_propagates_interrupts(self) -> None:
+        self.assertTrue(self.port.shutdown_cleanly())
+        self.assertTrue(self.port.shutdown_cleanly())
+        store, staging, clk, port, ctrl, engine, _ = _build_env(self.fresh_root("second"))
+        try:
+            with port._lock:
+                port._in_flight_admissions = 1
+            self.assertFalse(port.shutdown_cleanly(drain_timeout_ms=0))
+        finally:
+            store.close()
+        store, _, _, port, _, _, _ = _build_env(self.fresh_root("third"))
+        try:
+            with store.write_tx() as conn:
+                conn.execute("UPDATE workflow_daemon_sessions SET status = 'clean_shutdown'")
+            self.assertFalse(port.shutdown_cleanly())
+        finally:
+            store.close()
+        store, _, _, port, _, _, _ = _build_env(self.fresh_root("fourth"))
+        try:
+            port._on_shutdown_committing = mock.Mock(side_effect=KeyboardInterrupt())
+            with self.assertRaises(KeyboardInterrupt):
+                port.shutdown_cleanly()
+            self.assertEqual(port.shutdown_state, "aborted")
+        finally:
+            store.close()
+
+    def test_pending_revocations_mark_existing_grants_and_skip_resume_requests(self) -> None:
+        req, _ = _make_lease_request(self.plan, run_id="run_both", instance_name="lane-both")
+        receipt = self.propose(req)
+        grant = replace(self.observer_grant(), run_id="run_both")
+        with self.port._lock:
+            self.port._grants["run_both"] = grant
+        self.port.revoke_pending_proposal(_OP_DASH, receipt.request_id, reason="operator stop")
+        self.assertTrue(self.port.get_grant("run_both").revoked)
+        port, _, _, _, card, request_id = self.resume_env()
+        port.revoke_pending_proposal(_OP_DASH, request_id, reason="operator stop")
+        self.assertNotIn(card.card_id, port._pending_resume_by_card_id)
+
+    def test_reconciles_tolerate_controller_errors_and_shutdown(self) -> None:
+        with mock.patch.object(self.port._controller, "reconcile", side_effect=RuntimeError("down")):
+            self.assertIsNone(self.port._try_reconcile_uncertain("any-request"))
+        pending = mock.Mock(revoked=False, state=oc_controller.State.PENDING, reason=None)
+        with mock.patch.object(self.port._controller, "reconcile", return_value=pending):
+            self.assertIs(self.port._try_reconcile_uncertain("any-request"), pending)
+            self.assertIs(self.port.reconcile_proposal(_OP_DASH, "any-request"), pending)
+        with self.port._lock:
+            self.port._shutdown_state = "draining"
+        req, _ = _make_lease_request(self.plan, run_id="run_edge_4", instance_name="lane-edge")
+        self.assertEqual(self.code(WorkflowLeaseError, self.port.reconcile_proposal, _OP_DASH, "x"),
+                         ERR_DAEMON_SHUTTING_DOWN)
+        self.assertEqual(self.code(WorkflowLeaseError, self.propose, req), ERR_DAEMON_SHUTTING_DOWN)
 
 
 if __name__ == "__main__":

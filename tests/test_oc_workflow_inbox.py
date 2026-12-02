@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from oc_workflow import inbox as inbox_mod
 from oc_workflow.canonical import compute_run_parameters_digest
 from oc_workflow.engine import WorkflowEngine
 from oc_workflow.errors import (
@@ -2022,6 +2023,221 @@ class TestHumanInboxService(unittest.TestCase):
                 rej_cmd,
             )
         self.assertEqual(ctx_bad_sess.exception.code, ERR_SESSION_FENCED)
+
+
+class TestInboxServiceEdges(unittest.TestCase):
+    """Session bookkeeping and gate-posting refusals that the flow tests above do not reach."""
+
+    setUp = TestHumanInboxService.setUp
+    tearDown = TestHumanInboxService.tearDown
+
+    def post_error(self, code: str, call: object, *args: object, **kwargs: object) -> None:
+        with self.assertRaises(GatePostError) as raised:
+            call(*args, **kwargs)  # type: ignore[operator]
+        self.assertEqual(raised.exception.code, code)
+
+    def test_sessions_follow_the_daemon_incarnation_and_validator(self) -> None:
+        service = self.h.inbox
+        self.assertEqual(service.daemon_incarnation, INCARNATION_A)
+        service.evict_session_coverage(self.h.session.session_id)
+        actor = self.h.operator_dash
+        self.assertFalse(service._check_session_active(actor, replace_session(self.h.session, active=False)))
+        self.assertFalse(service._check_session_active(actor, replace_session(self.h.session, principal_id="op-x")))
+        self.h.session_validator_fn = mock.Mock(side_effect=RuntimeError("validator down"))
+        self.assertFalse(service._check_session_active(actor, self.h.session))
+        service.set_daemon_incarnation("e" * 64)
+        self.assertEqual(service.daemon_incarnation, "e" * 64)
+
+    def test_gate_posting_needs_a_transaction_running_run_and_lane_position(self) -> None:
+        run_id, step_id, spool, posted = self.h.start_run_at_human_gate()
+        request = GatePostRequest(run_id=run_id, lane_key="main", step_id=step_id, expected_lane_seq=99,
+                                  item_id=posted.item_id, title="T", summary_md="S", evidence={},
+                                  actions=("approve", "reject"), spool=spool, gate_ttl_us=1)
+        post = self.h.inbox.post_gate_in_tx
+        now = self.h.clock.wall_us()
+        self.post_error("TRANSACTION_REQUIRED", post, self.h.store.conn, request, now_us=now)
+        with self.h.store.write_tx() as conn:
+            self.post_error("LANE_POSITION_MISMATCH", post, conn, request, now_us=now,
+                            boottime_us=self.h.clock.boottime_us(), boot_id=self.h.clock.boot_id())
+            self.post_error("RUN_NOT_RUNNING_OR_LEASE_EXPIRED", post, conn,
+                            replace_request(request, run_id="wfrun_absent"), now_us=now)
+        lane_seq = int(self.h.store.conn.execute(
+            "SELECT lane_seq FROM workflow_lane_state WHERE run_id = ?", (run_id,)).fetchone()["lane_seq"])
+        replay = replace_request(request, expected_lane_seq=lane_seq, dedupe_key=None)
+        with self.h.store.write_tx() as conn:
+            self.assertEqual(post(conn, replay, now_us=now).item_id, posted.item_id)
+            conn.execute("UPDATE workflow_lane_state SET status = 'active', awaiting_awakeable_ref = NULL "
+                         "WHERE run_id = ?", (run_id,))
+            self.post_error("REPLAY_STATE_OR_DIGEST_DRIFT", post, conn, replay, now_us=now)
+            conn.execute("ROLLBACK")
+            conn.execute("BEGIN IMMEDIATE")
+
+    def test_fresh_gates_check_lineage_lane_schema_and_open_cap(self) -> None:
+        service = self.h.inbox
+        lineage = HumanInboxService._validate_replacement_lineage_in_tx
+        req = GatePostRequest(run_id="r", lane_key="main", step_id="main.s3", expected_lane_seq=1,
+                              item_id="gate_" + "1" * 24, title="T", summary_md="S", evidence={},
+                              actions=("approve",), spool=None, gate_ttl_us=1, replacement_seq=1)
+        conn = mock.Mock()
+        conn.execute.return_value = mock.Mock(fetchone=lambda: None)
+        self.post_error("INVALID_REPLACEMENT_LINEAGE", lineage, conn, req=req, schema_mode="wave1c")
+        prior = {"workflow_run_id": "r", "lane_key": "main", "step_id": "main.s3",
+                 "source_kind": "host_workflow_engine", "status": "superseded", "replacement_seq": 5}
+        conn.execute.return_value = mock.Mock(fetchone=lambda: prior)
+        self.post_error("INVALID_REPLACEMENT_LINEAGE", lineage, conn,
+                        req=replace_request(req, supersedes_item_id="gate_" + "0" * 24), schema_mode="wave1c")
+        self.post_error("INVALID_REPLACEMENT_LINEAGE", lineage, conn, req=replace_request(req, supersedes_item_id=None),
+                        schema_mode="wave1b")
+        fresh = service._check_fresh_gate_preconditions_in_tx
+        run = {"lease_caps_json": '{"max_open_inbox_items": 0}'}
+        active = {"status": "active", "awaiting_awakeable_ref": None}
+        first = replace_request(req, replacement_seq=0)
+        self.post_error("LANE_NOT_ACTIVE", fresh, conn, req=first, run=run, lane={**active, "status": "lane_paused"})
+        with mock.patch.object(inbox_mod, "detect_inbox_schema_mode", return_value="invalid"):
+            self.post_error(inbox_mod.ERR_INTERNAL, fresh, conn, req=first, run=run, lane=active)
+        conn.execute.return_value = mock.Mock(fetchone=lambda: {"cnt": 0})
+        with mock.patch.object(inbox_mod, "detect_inbox_schema_mode", return_value="wave1c"):
+            self.post_error("MAX_OPEN_INBOX_ITEMS_EXCEEDED", fresh, conn, req=first, run=run, lane=active)
+        missed = mock.Mock()
+        missed.execute.return_value = mock.Mock(rowcount=0)
+        update = HumanInboxService._update_lane_and_step_for_gate_in_tx
+        self.post_error("LANE_TRANSITION_CONFLICT", update, missed, req=first, token_hash="t", now_us=1)
+        stepless = mock.Mock()
+        stepless.execute.side_effect = [mock.Mock(rowcount=1), mock.Mock(rowcount=0)]
+        self.post_error("STEP_TRANSITION_CONFLICT", update, stepless, req=first, token_hash="t", now_us=1)
+
+
+    def test_replacement_lineage_needs_a_prior_gate_and_validators_must_say_yes(self) -> None:
+        lineage = HumanInboxService._validate_replacement_lineage_in_tx
+        req = GatePostRequest(run_id="r", lane_key="main", step_id="main.s3", expected_lane_seq=1,
+                              item_id="gate_" + "1" * 24, title="T", summary_md="S", evidence={},
+                              actions=("approve",), spool=None, gate_ttl_us=1, replacement_seq=1,
+                              supersedes_item_id="gate_" + "0" * 24)
+        conn = mock.Mock()
+        conn.execute.return_value = mock.Mock(fetchone=lambda: None)
+        self.post_error("INVALID_REPLACEMENT_LINEAGE", lineage, conn, req=req, schema_mode="wave1b")
+        self.h.session_validator_fn = lambda _actor, _session: False
+        self.assertFalse(self.h.inbox._check_session_active(self.h.operator_dash, self.h.session))
+
+    def resolve_error(self, code: str, call: object, *args: object, **kwargs: object) -> None:
+        with self.assertRaises(InboxResolveError) as raised:
+            call(*args, **kwargs)  # type: ignore[operator]
+        self.assertEqual(raised.exception.code, code)
+
+    def test_list_and_get_need_an_owner_scope_and_a_valid_schema(self) -> None:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        actor, scope = self.h.operator_dash, f"run:{run_id}"
+        service = self.h.inbox
+        self.resolve_error(ERR_UNAUTHORIZED, service.list_items, actor, owner_scope=" ")
+        self.resolve_error(ERR_UNAUTHORIZED, service.get_item, actor, owner_scope=" ", item_id=posted.item_id)
+        with mock.patch.object(inbox_mod, "detect_inbox_schema_mode", return_value="invalid"):
+            self.resolve_error(inbox_mod.ERR_INTERNAL, service.list_items, actor, owner_scope=scope)
+            self.resolve_error(inbox_mod.ERR_INTERNAL, service.get_item, actor, owner_scope=scope,
+                               item_id=posted.item_id)
+        with mock.patch.object(inbox_mod, "_row_is_authorized_for_actor", return_value=False):
+            self.assertEqual(tuple(service.list_items(actor, owner_scope=scope).items), ())
+
+    def test_artifact_reads_refuse_items_that_are_not_open_code_reviews(self) -> None:
+        run_id, _, spool, posted = self.h.start_run_at_human_gate()
+        service = self.h.inbox
+        load = service._load_open_item_for_artifact
+        args = {"actor": self.h.operator_dash, "owner_scope": f"run:{run_id}", "item_id": posted.item_id,
+                "blob_sha256": spool.diff_digest, "expected_revision": None}
+        self.resolve_error(ERR_UNAUTHORIZED, load, **{**args, "owner_scope": "run:other"})
+        with mock.patch.object(inbox_mod, "_derive_row_gate_kind", return_value="decision"):
+            self.resolve_error(ERR_UNAUTHORIZED, load, **args)
+        self.resolve_error(ERR_TARGET_CHANGED, load, **{**args, "blob_sha256": "0" * 64})
+        for status, code in (("superseded", ERR_STEP_SUPERSEDED), ("expired", ERR_AWAKEABLE_EXPIRED),
+                             ("resolved", ERR_STALE_ITEM_REVISION)):
+            row = {"owner_scope": f"run:{run_id}", "status": status, "gate_kind": "code_review"}
+            with self.subTest(status=status), \
+                    mock.patch.object(inbox_mod, "read_item_step_one", return_value=row), \
+                    mock.patch.object(inbox_mod, "_row_is_authorized_for_actor", return_value=True):
+                self.resolve_error(code, load, **args)
+        item = service._load_open_item_for_artifact(**args)
+        spool_read = service._read_verified_spool_for_artifact
+        self.resolve_error(ERR_TARGET_CHANGED, spool_read, {**item, "workflow_run_id": None}, spool.diff_digest)
+        self.resolve_error(ERR_TARGET_CHANGED, spool_read, item, "0" * 64)
+        with mock.patch.object(inbox_mod, "compute_spool_artifact_digest",
+                               side_effect=WorkspaceProbeError("SPOOL_BAD_DIR_META")):
+            self.resolve_error(ERR_TARGET_CHANGED, spool_read, item, spool.diff_digest)
+        record = service._record_artifact_page_under_mutex
+        page = {"actor": self.h.operator_dash, "session": self.h.session, "page_index": 0, "total_pages": 1}
+        self.resolve_error(ERR_STALE_ITEM_REVISION, record, item={**item, "item_revision": 9}, **page)
+        with mock.patch.object(service, "_check_session_active", return_value=False):
+            self.resolve_error(ERR_SESSION_FENCED, record, item=item, **page)
+
+    def test_artifact_pages_must_match_the_recorded_page_count_and_bounds(self) -> None:
+        service = self.h.inbox
+        read = service.read_artifact_page
+        args = {"owner_scope": "run:r", "item_id": "gate_" + "3" * 24, "blob_sha256": "a" * 64}
+        for diff, recorded, cursor, error_type, code in (
+                (b"x", 2, 0, InboxResolveError, ERR_TARGET_CHANGED),
+                (b"x" * (MAX_DASHBOARD_ARTIFACT_BYTES + 1), 17, 0, InboxResolveError,
+                 inbox_mod.ERR_CONTENT_TOO_LARGE_NO_APPROVE),
+                (b"x", 1, 5, WorkflowSchemaError, "INVALID_PAGE_CURSOR")):
+            item = {"evidence_json": json.dumps({"total_pages": recorded})}
+            stamp = mock.Mock(diff_bytes=diff, artifact_digest="d" * 64)
+            with self.subTest(code=code), \
+                    mock.patch.object(service, "_load_open_item_for_artifact", return_value=item), \
+                    mock.patch.object(service, "_read_verified_spool_for_artifact", return_value=stamp), \
+                    self.assertRaises(error_type) as raised:
+                read(self.h.operator_dash, self.h.session, cursor=cursor, **args)
+            self.assertEqual(raised.exception.code, code)
+
+    def reject_command(self) -> tuple[str, InboxResolveCommand]:
+        run_id, _, _, posted = self.h.start_run_at_human_gate()
+        pins = self.h.build_pins(run_id, posted.item_id)
+        return run_id, InboxResolveCommand(item_id=posted.item_id, owner_scope=f"run:{run_id}",
+                                           action_id="reject", pins=pins)
+
+    def test_resolution_races_and_fences_are_refused(self) -> None:
+        _, cmd = self.reject_command()
+        service, actor, session = self.h.inbox, self.h.operator_dash, self.h.session
+        self.resolve_error(ERR_UNAUTHORIZED, service.resolve_item, None, session, cmd)
+        conn = self.h.store.conn
+        for trigger, code in (
+                ("CREATE TEMP TRIGGER hold_aw BEFORE UPDATE ON main.workflow_awakeables "
+                 "BEGIN SELECT RAISE(IGNORE); END", ERR_STEP_SUPERSEDED),
+                ("CREATE TEMP TRIGGER hold_item BEFORE UPDATE OF status ON main.human_inbox_items "
+                 "WHEN NEW.status = 'resolved' BEGIN SELECT RAISE(IGNORE); END", ERR_STALE_ITEM_REVISION)):
+            conn.execute(trigger)
+            try:
+                with self.subTest(code=code):
+                    self.resolve_error(code, service.resolve_item, actor, session, cmd)
+            finally:
+                conn.execute("DROP TRIGGER IF EXISTS temp.hold_aw")
+                conn.execute("DROP TRIGGER IF EXISTS temp.hold_item")
+        with mock.patch.object(service, "_check_session_active", side_effect=[True, False]):
+            self.resolve_error(ERR_SESSION_FENCED, service.resolve_item, actor, session, cmd)
+        with mock.patch.object(service, "_section1_precheck_under_mutex", return_value=(False, None, 1)), \
+                mock.patch.object(service, "_resolve_item_in_tx", return_value=None):
+            self.resolve_error("RESOLVE_INTERNAL_ERROR", service.resolve_item, actor, session, cmd)
+        with self.h.store.write_tx() as tx, mock.patch.object(service, "_check_session_active", return_value=False), \
+                self.assertRaises(inbox_mod._ResolveReject):
+            service._resolve_item_in_tx(tx, actor=actor, session=session, cmd=cmd, note_clean=None, note_digest=None,
+                                        precheck=None, decision_now_us=1)
+
+    def test_rejected_audits_and_spool_hashing_fail_quiet(self) -> None:
+        service = self.h.inbox
+        self.assertEqual(service._hash_spool_outside_mutex(None, "gate_" + "4" * 24).error_code, "SPOOL_MISSING")
+        _, cmd = self.reject_command()
+        with mock.patch.object(self.h.engine, "is_store_degraded", side_effect=[False, True]):
+            self.assertIsNone(service._record_rejected_audit(
+                actor=self.h.operator_dash, session=self.h.session, cmd=cmd, note_digest=None,
+                reason_code=ERR_TARGET_CHANGED, detail_code="x", now_us=1))
+
+
+def replace_session(session: InboxSession, **changes: object) -> InboxSession:
+    from dataclasses import replace
+
+    return replace(session, **changes)
+
+
+def replace_request(request: GatePostRequest, **changes: object) -> GatePostRequest:
+    from dataclasses import replace
+
+    return replace(request, **changes)
 
 
 if __name__ == "__main__":
