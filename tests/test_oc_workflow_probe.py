@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from oc_workflow import probe as probe_mod
 from oc_workflow.canonical import compute_run_parameters_digest
 from oc_workflow.engine import WorkflowEngine
 from oc_workflow.errors import (
@@ -37,7 +38,9 @@ from oc_workflow.ports import (
     FakeClock,
     InMemoryWorkflowLeasePort,
     LaneCaps,
+    Principal,
     ResumedGrantSpec,
+    Role,
 )
 from oc_workflow.probe import (
     HARDENED_GIT_FLAGS,
@@ -2257,6 +2260,187 @@ class TestLifecycleFenceT217(unittest.TestCase):
             self.assertEqual(port_mid.run_calls, 1)
         finally:
             self.degraded_port.hub_is_degraded = False
+
+
+class TestProbeFenceEdges(unittest.TestCase):
+    """Fence, cgroup and lockfile refusals that the scenario tests above do not reach."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        os.chmod(self.root, 0o700)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.store = open_workflow_store(self.state, now_us=_NOW_US)
+        self.ownership, self.fence, self.lease_port = _seed_running_lane_db(self.store)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def code(self, call: Callable[..., object], *args: object, **kwargs: object) -> str:
+        with self.assertRaises(WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        return raised.exception.code
+
+    def lane_fence(self, fence: LaneLeaseFence | None = None, **changes: object) -> None:
+        values = {"run_id": _RUN_ID, "lane_key": _LANE_KEY, "expected_fence": fence or self.fence,
+                  "current_daemon_incarnation": _DAEMON_INCARNATION, "lease_port": self.lease_port,
+                  "degraded_checker": lambda: None, "clock": lambda: _NOW_US}
+        values.update(changes)
+        assert_exclusive_lane_lease_and_step(self.store, **values)  # type: ignore[arg-type]
+
+    def test_the_lane_fence_needs_matching_lane_lease_and_port(self) -> None:
+        unprovable = ERR_LANE_PROBE_FENCE_UNPROVABLE
+        self.assertEqual(self.code(self.lane_fence, lease_port=None), unprovable)
+        self.assertEqual(self.code(self.lane_fence, replace(self.fence, active_step_id="main.s9")), unprovable)
+        self.lease_port.revoke_lease(Principal(Role.OPERATOR, "op-1"), _RUN_ID, "stop")
+        self.assertEqual(self.code(self.lane_fence), unprovable)
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_lane_leases SET grant_generation = 9")
+        self.assertEqual(self.code(self.lane_fence), unprovable)
+        foreign = mock.Mock(verify_active_lease=mock.Mock(return_value=mock.Mock(daemon_incarnation="e" * 64)))
+        run_row = {key: "x" for key in ("workflow_plan_digest", "spec_digest", "route_kind", "semantics_version",
+                                        "instance_name", "run_parameters_digest")}
+        self.assertEqual(self.code(probe_mod._verify_run_lease_port_authority, None, lease_port=foreign,
+                                   run_id=_RUN_ID, run_row=run_row, expected_fence=self.fence,
+                                   current_daemon_incarnation=_DAEMON_INCARNATION, now_us=1), unprovable)
+
+    def test_probe_clocks_come_from_the_trusted_or_owning_clock(self) -> None:
+        wall, boottime, boot_id = probe_mod._sample_probe_clock(None, None)
+        self.assertGreater(wall, 0)
+        self.assertIsNotNone(boot_id)
+        fake = FakeClock(start_us=5)
+        self.assertEqual(probe_mod._sample_probe_clock(fake.wall_us, None)[0], 5)
+
+    def test_worktree_ids_mountpoints_and_lockfiles_are_checked(self) -> None:
+        unprovable = ERR_LANE_PROBE_FENCE_UNPROVABLE
+        self.assertEqual(self.code(worktree_lifecycle_mutex, "Bad Id"), unprovable)
+        self.assertEqual(self.code(verify_worktree_mountpoint_identity, worktree_id="Bad Id",
+                                   verified_worktree_host_path=self.state, expected_uid=os.geteuid()), unprovable)
+        self.assertEqual(self.code(verify_worktree_mountpoint_identity, worktree_id=_WORKTREE_ID,
+                                   verified_worktree_host_path=self.state, expected_uid=os.geteuid() + 1), unprovable)
+        open_lock = probe_mod._open_worktree_lock_fd
+        self.assertEqual(self.code(open_lock, self.root / "absent", _WORKTREE_ID, expected_uid=os.geteuid(),
+                                   forbidden_sandbox_roots=()), unprovable)
+        locks = self.state / "locks"
+        locks.mkdir(mode=0o700)
+        lock = locks / f"worktree-{_WORKTREE_ID}.lock"
+        lock.touch(mode=0o644)
+        lock.chmod(0o644)
+        self.assertEqual(self.code(open_lock, self.state, _WORKTREE_ID, expected_uid=os.geteuid(),
+                                   forbidden_sandbox_roots=()), unprovable)
+        lock.unlink()
+        lock.mkdir()
+        self.assertEqual(self.code(open_lock, self.state, _WORKTREE_ID, expected_uid=os.geteuid(),
+                                   forbidden_sandbox_roots=()), unprovable)
+
+    def test_cgroup_quiescence_fails_closed(self) -> None:
+        self.assertFalse(verified_cgroup_retired_or_unpopulated(None))
+        gone = VerifiedCgroupIdentity(dir_fd=1 << 20, st_dev=0, st_ino=0, container_id=_CONTAINER_ID,
+                                      incarnation_id=_INC_1)
+        self.assertFalse(verified_cgroup_retired_or_unpopulated(gone))
+        self.assertFalse(probe_mod._cgroup_dir_retired(gone))
+        cgroup = self.root / "cgroup"
+        cgroup.mkdir()
+        fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        st = os.fstat(fd)
+        held = VerifiedCgroupIdentity(dir_fd=fd, st_dev=st.st_dev, st_ino=st.st_ino, container_id=_CONTAINER_ID,
+                                      incarnation_id=_INC_1)
+        (cgroup / _CGROUP_EVENTS).symlink_to("/proc/self/status")
+        self.assertFalse(probe_mod._read_cgroup_events_or_retired(held))
+        (cgroup / _CGROUP_EVENTS).unlink()
+        (cgroup / _CGROUP_EVENTS).write_bytes(b"\xffpopulated 0")
+        self.assertFalse(probe_mod._read_cgroup_events_or_retired(held))
+        # A cgroup removed between open and read reports ENODEV; the held directory decides.
+        with mock.patch.object(probe_mod.os, "read", side_effect=OSError(errno.ENODEV, "gone")):
+            self.assertFalse(probe_mod._read_cgroup_events_or_retired(held))
+
+    def test_container_inspection_failures_are_refused(self) -> None:
+        cgroup = self.root / "cg"
+        cgroup.mkdir()
+        fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        st = os.fstat(fd)
+        held = VerifiedCgroupIdentity(dir_fd=fd, st_dev=st.st_dev, st_ino=st.st_ino, container_id=_CONTAINER_ID,
+                                      incarnation_id=_INC_1)
+        args = {"lane_container_id": _CONTAINER_ID, "recorded_cgroup": held, "expected_ownership": self.ownership,
+                "expected_worktree_dev_ino": (0, 0), "current_daemon_incarnation": _DAEMON_INCARNATION}
+        broken = mock.Mock(inspect_lane_container=mock.Mock(side_effect=RuntimeError("podman down")))
+        self.assertEqual(self.code(assert_lane_container_quiesced, port=broken, **args), ERR_LANE_PROBE_FENCE_UNPROVABLE)
+        other = mock.Mock(inspect_lane_container=mock.Mock(return_value=mock.Mock(container_id=_OTHER_CONTAINER_ID)))
+        self.assertEqual(self.code(assert_lane_container_quiesced, port=other, **args), ERR_LANE_OWNERSHIP_MISMATCH)
+
+
+class TestProbeLifecycleEdges(unittest.TestCase):
+    """Post-capture fence refusals and lock cleanup on early failure."""
+
+    setUp = TestLifecycleFenceT217.setUp
+    tearDown = TestLifecycleFenceT217.tearDown
+    _make_request = TestLifecycleFenceT217._make_request
+
+    def port(self) -> FakePodmanPort:
+        return FakePodmanPort(state=_make_quiesced_state(self.ownership, (self.wt_st.st_dev, self.wt_st.st_ino)))
+
+    def post_capture(self, fence: object, **changes: object) -> None:
+        values = {"db": self.store, "port": self.port(), "fence": fence, "lease_port": self.lease_port,
+                  "degraded_checker": self.degraded_checker, "clock": self.clock}
+        values.update(changes)
+        assert_probe_fence_intact_post_capture(**values)  # type: ignore[arg-type]
+
+    def broken(self, call: Callable[..., object], *args: object, **kwargs: object) -> str:
+        with self.assertRaises(WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertTrue(raised.exception.code.startswith(ERR_PROBE_LIFECYCLE_FENCE_BROKEN), raised.exception.code)
+        return raised.exception.code
+
+    def test_post_capture_refuses_moved_bindings_and_maps_store_errors(self) -> None:
+        with acquire_worktree_probe_fence(db=self.store, port=self.port(), request=self._make_request(),
+                                          lease_port=self.lease_port, degraded_checker=self.degraded_checker,
+                                          clock=self.clock) as fence:
+            self.post_capture(fence)
+            moved = replace(fence, ownership=replace(fence.ownership, incarnation_id="inc-other"))
+            self.broken(self.post_capture, moved)
+            dev, ino, _ = fence.wt_pre_identity
+            self.assertIn("WORKTREE_IDENTITY_CHANGED", self.broken(self.post_capture, replace(fence, wt_pre_identity=(dev, ino, 0))))
+            with mock.patch.object(probe_mod, "assert_exclusive_lane_lease_and_step",
+                                   side_effect=probe_mod.WorkflowStoreError("STORE_GONE", "x")):
+                self.assertIn("STORE_GONE", self.broken(self.post_capture, fence))
+            calls = iter([None])
+
+            def degrade_later() -> None:
+                if next(calls, "late") == "late":
+                    raise WorkflowDegradedError(ERR_STORE_DEGRADED_HALT, "late")
+
+            with self.assertRaises(WorkflowDegradedError):
+                self.post_capture(fence, degraded_checker=degrade_later)
+
+    def test_fence_acquisition_releases_on_lock_failures(self) -> None:
+        (self.state_root / "locks").write_text("not a directory")
+        with self.assertRaises(WorkspaceProbeError):
+            with acquire_worktree_probe_fence(db=self.store, port=self.port(), request=self._make_request(),
+                                              lease_port=self.lease_port, degraded_checker=self.degraded_checker,
+                                              clock=self.clock):
+                pass
+        (self.state_root / "locks").unlink()
+        real_flock = fcntl.flock
+
+        def refuse_exclusive(fd: int, operation: int) -> None:
+            if operation & fcntl.LOCK_EX:
+                raise OSError(errno.EBADF, "bad")
+            real_flock(fd, operation)
+
+        with mock.patch.object(probe_mod.fcntl, "flock", side_effect=refuse_exclusive):
+            with self.assertRaises(WorkspaceProbeError) as raised:
+                with acquire_worktree_probe_fence(db=self.store, port=self.port(), request=self._make_request(),
+                                                  lease_port=self.lease_port, degraded_checker=self.degraded_checker,
+                                                  clock=self.clock):
+                    pass
+        self.assertEqual(raised.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
+        with self.assertRaises(WorkspaceProbeError) as raised:
+            probe_mod._verify_flocked_inode(1 << 20, "absent", 1 << 20)
+        self.assertEqual(raised.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
 
 
 if __name__ == "__main__":

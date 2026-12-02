@@ -1,0 +1,130 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "mini-gen1",
+  "_origin": "web-ui-spike",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d73v3ygt3ekujrdp6gxf2v5tnxs",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 20,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d73v3ygt3ekujrdp6gxf2v5tnxs",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 20,
+      "data": {
+        "projects": [
+          {
+            "id": "synthetic-project-1",
+            "label": {
+              "text": "Fixture Workshop",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "synthetic-sandbox-1",
+                "addr": "synthetic-sandbox-1",
+                "worker_ref": "local",
+                "incarnation_id": "inc-synthetic-sandbox-1",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "synthetic-project-2",
+            "label": {
+              "text": "Fixture Archive",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "synthetic-sandbox-2",
+                "addr": "synthetic-sandbox-2",
+                "worker_ref": "local",
+                "incarnation_id": "inc-synthetic-sandbox-2",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "offline"
+                },
+                "threads": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    }
+  ]
+}

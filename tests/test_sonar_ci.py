@@ -332,7 +332,33 @@ def validated(root, report=b'<coverage/>', **changes):
     return directory
 
 
+def production_python_files():
+    """Every Python file outside the tests and docs: what the measurement may eventually cover."""
+    return sorted(path.relative_to(REPO).as_posix() for path in REPO.rglob('*.py')
+                  if not any(part.startswith('.') or part in ('tests', 'docs', '__pycache__')
+                             for part in path.relative_to(REPO).parts))
+
+
 class ReceiptTest(unittest.TestCase):
+    def test_the_limit_holds_twice_every_production_file_with_wide_counters(self):
+        files = production_python_files()
+        self.assertIn('oc_controller.py', files)
+        self.assertGreater(len(files), 100)
+        files += [f'grown/{name}' for name in files]
+        wide = dict.fromkeys(CORE_COUNTS, 99_999)
+        counts = dict.fromkeys(files, wide)
+        largest = receipt(run_id=10 ** 12, pr=99_999, branch='b' * 255, repository='o' * 39 + '/' + 'r' * 100,
+                          report_sha256='d' * 64, counts=counts, required=files, new_coverable=10 ** 6)
+        record = {'schema': 1, 'main': MAIN, 'identity': ci.identity(MAIN), 'policy': 'p' * 64,
+                  'task': 't' * 64, 'analysis': 'a' * 64, 'date': '2026-12-02T00:00:00+00:00', 'measures': counts}
+        with TemporaryDirectory() as directory:
+            for name, value, keys in (('receipt.json', largest, ci.RECEIPT_KEYS),
+                                      ('baseline.json', record, ci.BASELINE_KEYS)):
+                with self.subTest(name=name):
+                    path = Path(directory) / name
+                    ci.write_json(path, value)
+                    self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, keys), value)
+
     def test_report_is_hashed_against_the_receipt_and_never_parsed(self):
         with actions_env() as root:
             directory = validated(root, report=b'not xml at all')
@@ -547,7 +573,7 @@ class LateBindingTest(unittest.TestCase):
 
     def test_a_late_bound_baseline_still_measures_only_this_harness(self):
         for name, measures in (
-            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'oc_google/client.py'}}),
+            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'oc_openai/client.py'}}),
             ('missing core', {name: CORE_COUNTS for name in MEASURED if name != 'oc_controller.py'}),
             ('not a mapping', sorted(MEASURED)),
         ):

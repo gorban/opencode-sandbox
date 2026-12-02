@@ -1,0 +1,350 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "design-follow",
+  "_origin": "design-locked",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.run.surfaces:wf-0192:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-status-card",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "kind": "status_card",
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "status": "running",
+          "detail": {
+            "text": "Lane 2 of 3 \u00b7 implement",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-metric-kpi",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "kind": "metric_kpi",
+          "label": {
+            "text": "Tests passing",
+            "source": "builtin",
+            "truncated": false
+          },
+          "value": 214,
+          "of": 220
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjozfQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:3": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-kv-table",
+          "owner_kind": "workflow_default",
+          "priority": 3,
+          "kind": "kv_table",
+          "rows": [
+            {
+              "key": {
+                "text": "Run",
+                "source": "builtin",
+                "truncated": false
+              },
+              "value": {
+                "text": "wf-0192",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "key": {
+                "text": "Started",
+                "source": "builtin",
+                "truncated": false
+              },
+              "value": {
+                "text": "14:05",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "key": {
+                "text": "Spend",
+                "source": "builtin",
+                "truncated": false
+              },
+              "value": {
+                "text": "$3.42 of $20.00",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjo0fQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:4": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-lane-health-matrix",
+          "owner_kind": "workflow_default",
+          "priority": 4,
+          "kind": "lane_health_matrix",
+          "lanes": [
+            {
+              "lane_ref": "implement",
+              "state": "ok"
+            },
+            {
+              "lane_ref": "review",
+              "state": "stalled"
+            },
+            {
+              "lane_ref": "docs",
+              "state": "waiting"
+            }
+          ]
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjo1fQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:5": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-timeline-log",
+          "owner_kind": "workflow_default",
+          "priority": 5,
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795637100000,
+              "text": {
+                "text": "Run started",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795639200000,
+              "text": {
+                "text": "Lane review nudged",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795641000000,
+              "text": {
+                "text": "Human review requested",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjo2fQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:6": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-checklist-progress",
+          "owner_kind": "orchestrator_overlay",
+          "priority": 6,
+          "kind": "checklist_progress",
+          "title": {
+            "text": "Milestones",
+            "source": "orchestrator",
+            "truncated": false
+          },
+          "items": [
+            {
+              "text": {
+                "text": "Design brief",
+                "source": "orchestrator",
+                "truncated": false
+              },
+              "done": true
+            },
+            {
+              "text": {
+                "text": "Round 1 council",
+                "source": "orchestrator",
+                "truncated": false
+              },
+              "done": true
+            },
+            {
+              "text": {
+                "text": "Round 2 council",
+                "source": "orchestrator",
+                "truncated": false
+              },
+              "done": false
+            }
+          ]
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjo3fQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:7": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-sparkline-series",
+          "owner_kind": "workflow_default",
+          "priority": 7,
+          "kind": "sparkline_series",
+          "label": {
+            "text": "Tokens per minute (last 30 min)",
+            "source": "builtin",
+            "truncated": false
+          },
+          "values": [
+            120,
+            180,
+            160,
+            220,
+            90,
+            60,
+            75,
+            140,
+            210,
+            190
+          ]
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjo4fQ"
+      }
+    },
+    "query.run.surfaces:wf-0192:8": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dwm2mxagk7wykok4i3xqmwz45hw",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-action-chips",
+          "owner_kind": "orchestrator_overlay",
+          "priority": 8,
+          "kind": "action_chips",
+          "chips": [
+            {
+              "chip_kind": "open_thread",
+              "target_id": "t1"
+            },
+            {
+              "chip_kind": "open_diff",
+              "target_id": "diff-feat-dashboard"
+            },
+            {
+              "chip_kind": "open_inbox_item",
+              "target_id": "hi-1"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "host-vectors",
+  "_origin": "m3.6-new",
+  "note": "run_parameters is fixed by hand (V16(d)); a second implementation (Python hashlib) reproduced it independently. Only payload, canonical_json and run_parameters kinds are computed here; every other digest kind in the frames is a marked placeholder (host/placeholders.json).",
+  "vectors": {
+    "payload": [
+      {
+        "id": "ascii",
+        "digest": "0609e3d6fdaedad866410a3ff719caffaf39d22ddd61be635396f1192bba16f9"
+      },
+      {
+        "id": "non-ascii",
+        "digest": "11f871b698492752d4498f0325d6fb3abb5e74792f845fe9de41b2a6493d3422"
+      },
+      {
+        "id": "astral",
+        "digest": "15793b7c8f8d4038e7f6712c48138d866ab74c6bab1c0de92c0ddc4569add787"
+      },
+      {
+        "id": "u2028",
+        "digest": "2ca4199d9a93e1a3b8c90104d8d759429dd2a9caf46d8746b10a2f98db160d6c"
+      },
+      {
+        "id": "del",
+        "digest": "6ec1d40fdb4a2d1364c7c332528ed82606e4e066c40742ef9437c33cb776d7c1"
+      },
+      {
+        "id": "quotes-and-controls",
+        "digest": "966afe6107dd4f60111fe325d09544527838d0926f69c8715100925aaa3fa0ad"
+      }
+    ],
+    "canonical_json": [
+      {
+        "id": "ascii",
+        "value": {
+          "a": 1,
+          "b": "x"
+        },
+        "canonical_ensure_ascii_false": "{\"a\":1,\"b\":\"x\"}",
+        "sha256_ensure_ascii_false": "ecf9e98ec0641e23113ff3ce8bdc78d0ddd249886517fd4a7f68cc83d4e65667",
+        "canonical_ensure_ascii_true": "{\"a\":1,\"b\":\"x\"}",
+        "sha256_ensure_ascii_true": "ecf9e98ec0641e23113ff3ce8bdc78d0ddd249886517fd4a7f68cc83d4e65667"
+      },
+      {
+        "id": "non-ascii",
+        "value": {
+          "s": "caf\u00e9"
+        },
+        "canonical_ensure_ascii_false": "{\"s\":\"caf\u00e9\"}",
+        "sha256_ensure_ascii_false": "298ebe9dfd0022919780451da01d6ff22cd701ae9f614b77522b751906ac2784",
+        "canonical_ensure_ascii_true": "{\"s\":\"caf\\u00e9\"}",
+        "sha256_ensure_ascii_true": "339df16d5c73b968aaca8134185e0ae503d071e5b2aac45b1bc567b8f8a89053"
+      },
+      {
+        "id": "astral",
+        "value": {
+          "s": "\ud83c\udf32"
+        },
+        "canonical_ensure_ascii_false": "{\"s\":\"\ud83c\udf32\"}",
+        "sha256_ensure_ascii_false": "f7b92a5ae0724da1452356a5cd9ad5f9535b3fa472c6fc796ae1bd7910d64f88",
+        "canonical_ensure_ascii_true": "{\"s\":\"\\ud83c\\udf32\"}",
+        "sha256_ensure_ascii_true": "4ee3bb24b8eeda154bd5cb72b6cd4be6464604519297a10b0d1390748a0bc530"
+      },
+      {
+        "id": "u2028",
+        "value": {
+          "s": "a\u2028b"
+        },
+        "canonical_ensure_ascii_false": "{\"s\":\"a\u2028b\"}",
+        "sha256_ensure_ascii_false": "0a4ca54e90421bef2c23dfa1cebd920b6e5f2ea54c97e41902076453dadedebb",
+        "canonical_ensure_ascii_true": "{\"s\":\"a\\u2028b\"}",
+        "sha256_ensure_ascii_true": "b2fa4323bba8d3a5d6411821b536586a2c8e365b26248df49133818f395b56ed"
+      },
+      {
+        "id": "del",
+        "value": {
+          "s": "a\u007fb"
+        },
+        "canonical_ensure_ascii_false": "{\"s\":\"a\u007fb\"}",
+        "sha256_ensure_ascii_false": "8f8675bc3c1b43644730acf12db2473c92a6a1668eb2b89c20b9d5a6930148f7",
+        "canonical_ensure_ascii_true": "{\"s\":\"a\\u007fb\"}",
+        "sha256_ensure_ascii_true": "268d56190bc04a690df6a3e0d03348aad0b9191466b01e008b4489972bc32e7f"
+      },
+      {
+        "id": "sorted-keys",
+        "value": {
+          "b": 1,
+          "a": {
+            "d": 2,
+            "c": [
+              3,
+              null,
+              true
+            ]
+          }
+        },
+        "canonical_ensure_ascii_false": "{\"a\":{\"c\":[3,null,true],\"d\":2},\"b\":1}",
+        "sha256_ensure_ascii_false": "d102234a89e64517b65b58db29b958b3955784581a8ed572d45a1af3ccbfd346",
+        "canonical_ensure_ascii_true": "{\"a\":{\"c\":[3,null,true],\"d\":2},\"b\":1}",
+        "sha256_ensure_ascii_true": "d102234a89e64517b65b58db29b958b3955784581a8ed572d45a1af3ccbfd346"
+      }
+    ],
+    "run_parameters": {
+      "id": "pl-lease-pending",
+      "inputs": {
+        "instance_name": "crew-ship-01",
+        "repo_id": "oc-sandbox",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "task_title": "Ship Wave 1 gate",
+        "task_brief_md": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n"
+      },
+      "canonical": "{\"base_commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"instance_name\":\"crew-ship-01\",\"repo_id\":\"oc-sandbox\",\"task_brief_md\":\"Ship the Wave 1 gate.\\n\\t- scope: `oc-sandbox` only\\n\\t- title: \\\"Ship Wave 1 gate\\\"\\n\\t- notes: C:\\\\fixture\\\\notes\\n\\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\\n\\t- tree: \ud83c\udf32\\n\",\"task_title\":\"Ship Wave 1 gate\"}",
+      "digest": "86bcbbbd502c2a8d26f5a464d13739faaffef53b55c8872f24ab362046aa8cae",
+      "must_not_equal": {
+        "canonical_through_json_dumps_twice": "cf9876b3ba3b9b5ca960a7363c60868bb601c2acc76b06d5864a9acf783454bd",
+        "ensure_ascii_true": "1750e9a366b241d6714640af7aaaf5a97e4ff3b12fd1d1b1f1377be1be2ede26",
+        "no_domain_tag": "ce90d87a993394aab9a4e3a41892d8fd413c28f8e40c9c07e7b29489c85671ed"
+      }
+    }
+  }
+}

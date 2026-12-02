@@ -1,0 +1,130 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.approval.get:apr-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dlujs65lwnfwfujjtfdg4mvewgj",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "request_id": "apr-pl-01",
+        "revision": 1,
+        "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+        "kind": "workflow_run_lease",
+        "status": "pending",
+        "format_version": 99,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "start_workflow",
+        "alias": "run-pl-01",
+        "pin": {
+          "target": "run-pl-01",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_run",
+        "reference": "ref-apr-pl-01",
+        "expires_at_ms": 1795644000000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "requested_by": "operator",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": {
+              "text": "Ship Wave 1 gate",
+              "source": "operator",
+              "truncated": false
+            },
+            "task_brief_md": {
+              "text": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n",
+              "source": "operator",
+              "truncated": false
+            }
+          },
+          "run_id": "run-pl-01",
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "route_kind": "synthetic",
+          "owner_role": "operator",
+          "autonomy": "nudge_bounded",
+          "target_scope": [],
+          "allowed_orchestrator_signals": [],
+          "reachable_effects": [
+            "acquire_lane_lease",
+            "post_human_gate",
+            "run_safe_verify",
+            "spawn_lane",
+            "terminal_complete",
+            "terminal_fail",
+            "terminal_reject"
+          ],
+          "lane_caps": {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4
+          },
+          "max_nudges": 0,
+          "max_decisions": 0,
+          "max_blind_checks": 0,
+          "lease_expires_at_ms": 1795649400000,
+          "semantics_version": "wave1-statechart-v1",
+          "is_resume_batch": false,
+          "resume_from_run_id": null
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/format_version",
+    "stage": "schema",
+    "keyword": "const"
+  },
+  "defect": "a format_version outside the schema branches",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/format_version",
+      "value": 2
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    }
+  ]
+}

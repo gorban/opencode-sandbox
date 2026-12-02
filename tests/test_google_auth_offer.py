@@ -825,3 +825,120 @@ class CallbackGateTest(unittest.TestCase):
             self.assertEqual(recorder.recv(4096), request(port))
             self.assert_no_native_bytes(recorder)
             send.assert_called_once()
+
+
+class _Breaking:
+    """A native channel whose half-close fails, so the gate must close it instead."""
+
+    def __init__(self, channel):
+        self.channel = channel
+
+    def shutdown(self, _how):
+        raise OSError("half-close failed")
+
+    def close(self):
+        self.channel.close()
+
+
+class CallbackGateEdgeTest(unittest.TestCase):
+    exchange = CallbackGateTest.exchange
+    assert_no_native_bytes = CallbackGateTest.assert_no_native_bytes
+
+    def test_query_and_challenge_parsing_refuse_duplicates_and_noncanonical_values(self):
+        with self.assertRaisesRegex(auth.Refused, "duplicate"):
+            auth._query_fields("a=1&a=2", 4)
+        self.assertFalse(auth._canonical_challenge("!" * 43))
+
+    def test_a_failed_read_keeps_only_the_bounded_prefix(self):
+        class Failing:
+            def settimeout(self, _timeout):
+                pass
+
+            def recv(self, _size):
+                raise OSError("reset")
+
+        self.assertEqual(auth._read_request(Failing(), time.monotonic() + 1), (b"", False))
+
+    def test_callback_heads_need_a_bounded_number_of_lines(self):
+        for head in (b"x" * auth._LIMIT, b"GET /?state=s HTTP/1.1",
+                     b"GET / HTTP/1.1" + b"\r\nX: y" * (auth._FIELDS_LIMIT + 1)):
+            with self.subTest(size=len(head)), self.assertRaises(auth.Refused):
+                auth.parse_callback(head, 54321)
+
+    def test_a_gate_needs_a_future_deadline_and_valid_live_endpoints(self):
+        native, recorder = socket.socketpair()
+        with native, recorder, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind((auth.HOST, 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(auth.Refused, "deadline"):
+                auth.CallbackGate(listener, native, native_port=port, authorized=lambda: True,
+                                  deadline=time.monotonic() - 1)
+            with self.assertRaisesRegex(auth.Refused, "endpoints are invalid"):
+                auth.CallbackGate(listener, native, native_port=port, authorized=lambda: True,
+                                  deadline=time.monotonic() + 5)
+            listener.setblocking(False)
+            closed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            closed.close()
+            with self.assertRaisesRegex(auth.Refused, "unavailable"):
+                auth.CallbackGate(listener, closed, native_port=port, authorized=lambda: True,
+                                  deadline=time.monotonic() + 5)
+
+    def test_offer_and_activation_need_available_authority(self):
+        def failing():
+            raise RuntimeError("owner check failed")
+
+        with placement(authorized=failing, opened=False) as (gate, _recorder, port):
+            self.assertFalse(gate._authority_alive())
+            with self.assertRaisesRegex(auth.Refused, "unavailable"):
+                gate.accept_offer(offer(port))
+        alive = Event()
+        alive.set()
+        with placement(authorized=alive.is_set, opened=False) as (gate, _recorder, port):
+            gate.accept_offer(offer(port))
+            alive.clear()
+            with self.assertRaisesRegex(auth.Refused, "unavailable"):
+                gate.activate()
+            self.assertIs(gate.outcome, auth.Outcome.CANCELLED)
+        with placement() as (gate, _recorder, _port):
+            gate._listener.close()
+            self.assertFalse(gate._available())
+
+    def test_a_plain_refusal_is_recorded_as_framing(self):
+        with placement() as (gate, recorder, port), \
+                patch.object(auth, "parse_callback", side_effect=auth.Refused("plain")):
+            self.assertEqual(self.exchange(gate, port, request(port)), auth.acknowledgement(False))
+            self.assertIs(gate.diagnostic, auth.CallbackDiagnostic.FRAMING)
+            self.assert_no_native_bytes(recorder)
+
+    def test_a_denial_after_authority_loss_is_not_recorded_as_denied(self):
+        alive = Event()
+        alive.set()
+        with placement(authorized=alive.is_set) as (gate, _recorder, port):
+            alive.clear()
+            self.assertEqual(self.exchange(gate, port, request(port, code=None)), auth.acknowledgement(False))
+            self.assertIs(gate.diagnostic, auth.CallbackDiagnostic.AUTHORITY_UNAVAILABLE)
+
+    def test_a_failed_forward_closes_the_native_channel_when_half_close_fails(self):
+        with placement() as (gate, recorder, port):
+            def fail(channel, _data):
+                gate._native = _Breaking(channel)
+                raise OSError("forward failed")
+
+            with patch.object(auth, "_send_once", side_effect=fail):
+                self.assertEqual(self.exchange(gate, port, request(port)), auth.acknowledgement(False))
+            self.assertIs(gate.diagnostic, auth.CallbackDiagnostic.HANDOFF_UNCONFIRMED)
+            recorder.settimeout(1)
+            self.assertEqual(recorder.recv(16), b"")
+
+    def test_serving_returns_quietly_after_the_deadline_a_closed_listener_or_a_read_failure(self):
+        with placement() as (gate, _recorder, _port):
+            gate._deadline = time.monotonic() - 1
+            gate.serve_one()
+        with placement() as (gate, _recorder, _port):
+            gate._listener.close()
+            gate.serve_one()
+        with placement() as (gate, recorder, port), \
+                patch.object(gate, "_receive_callback", side_effect=OSError("reset")):
+            self.assertEqual(self.exchange(gate, port, request(port)), auth.acknowledgement(False))
+            self.assert_no_native_bytes(recorder)

@@ -1,0 +1,155 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-03": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1duchxnwxqced7b2gvm5ijcbupy2",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 200,
+      "data": {
+        "item_id": "hi-pl-03",
+        "item_revision": 1,
+        "kind": "human_gate_async",
+        "severity": "normal",
+        "status": "pending",
+        "source_kind": "host_workflow_engine",
+        "lane_paused": true,
+        "workflow_run_id": "run-pl-06",
+        "target_addr": "crew-decide",
+        "target_incarnation_id": "inc-pl-dec-01",
+        "owner_role": "operator",
+        "expected_lane_seq": 1,
+        "title": {
+          "text": "Choose the review order",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "Pick which part of the change to review first.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "evidence": [],
+        "actions": [
+          {
+            "kind": "choose_option",
+            "action_id": "opt-1",
+            "ordinal": 1,
+            "label": {
+              "text": "Option 1",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-2",
+            "ordinal": 2,
+            "label": {
+              "text": "Option 2",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-3",
+            "ordinal": 3,
+            "label": {
+              "text": "Option 3",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-4",
+            "ordinal": 4,
+            "label": {
+              "text": "Option 4",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-5",
+            "ordinal": 5,
+            "label": {
+              "text": "Option 5",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-6",
+            "ordinal": 6,
+            "label": {
+              "text": "Option 6",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-7",
+            "ordinal": 7,
+            "label": {
+              "text": "Option 7",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-8",
+            "ordinal": 8,
+            "label": {
+              "text": "Option 8",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "reject",
+            "action_id": "reject",
+            "label": null
+          }
+        ],
+        "gate_kind": "decision",
+        "content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412"
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/actions",
+    "stage": "schema",
+    "keyword": "maxItems"
+  },
+  "defect": "actions[] has maxItems 8",
+  "repair": [
+    {
+      "op": "truncate",
+      "path": "/data/actions",
+      "max": 8
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.inbox.get:hi-pl-03/data/content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    }
+  ]
+}
