@@ -138,6 +138,10 @@ reservation explicitly in this index.
   dashboard design, and the Outside-in integrations. Epics that no entry above reserves stay
   open `[ ]` until a workstream reserves them here. The additions to PRDs reserved above were
   made at the operator's direction and wait for those owners' reciprocal review.
+  The "Common egress relay" item and the critical-path note in Wave 0 of `prd_m`, its networked-step
+  notes in steps 2 and 4, and the matching dependency bullet in `prd_n` were added at the operator's
+  direction on 2026-12-01 ([prd_l1a](prd_l1a.md)). They wait for the same acknowledgments, and
+  they reserve nothing.
   Acknowledgments still open: **Dashboard design**, **PRD M coordination**.
   Acknowledged with challenges: **PRD N workflows & supervision** (N0 reciprocal review,
   `agy/prd-n-wave0-gate1`; commit recorded when it lands). The challenges below are for one
@@ -233,8 +237,8 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_i](prd_i.md) | OpenCode orchestrator and sandbox fleet | proposed; host-only Claude routing spike open |
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
-| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), production port, and final review open |
-| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
+| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
+| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) (about 4 to 7 calendar weeks); a recorded trusted-fetcher exception for the lockfile resolve, refusing non-registry specs, with an integrity-checked tarball prefetch (operator decision, waiting for the relay's `registries-only` slice is the alternative) would let the lockfile review and offline installs start, but not the generator, browser downloads or image builds; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
 | [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#118`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
 
