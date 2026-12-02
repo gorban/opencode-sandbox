@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from dataclasses import replace
 import hashlib
+import json
 import os
 from pathlib import Path
 import pwd
@@ -19,6 +21,7 @@ from oc_workflow.canonical import (
     domain_sha256,
 )
 from oc_workflow.errors import ERR_PLAN_DIGEST_MISMATCH, WorkflowSchemaError, WorkflowStoreError
+from oc_workflow import staging as staging_mod
 from oc_workflow.staging import (
     WorkflowStagingManager,
     _assert_trusted_ancestor_stat,
@@ -811,6 +814,106 @@ class WorkflowStagingManagerTests(unittest.TestCase):
         with self.assertRaises(WorkflowStoreError) as sym_ctx:
             self.mgr.cleanup_incomplete_staging(digest_a, live_refcount=1)
         self.assertEqual(sym_ctx.exception.code, "NON_REGULAR_UNLINK_TARGET")
+
+
+class StagingRefusalEdgeTests(unittest.TestCase):
+    """Refusals of the staging manager and tombstone helpers that the tests above do not reach."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc-wf-edges-")
+        self.root = Path(self._tmp.name)
+        os.chmod(self.root, 0o700)
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir(mode=0o700)
+        self.mgr = WorkflowStagingManager(self.state_dir)
+        self.plan_digest, self.skill_bytes, self.skill_sha256, self.lock_bytes = _make_plan_fixture()
+
+    def tearDown(self) -> None:
+        _make_tree_writable(self.root)
+        self._tmp.cleanup()
+
+    def refused(self, code: str, call: Any, *args: Any, **kwargs: Any) -> None:
+        with self.assertRaises(WorkflowStoreError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def materialize(self, manager: WorkflowStagingManager | None = None, **changes: Any) -> Any:
+        values = {"skill_bytes": self.skill_bytes, "expected_skill_sha256": self.skill_sha256,
+                  "lock_json_bytes": self.lock_bytes}
+        values.update(changes)
+        return (manager or self.mgr).materialize_and_verify(self.plan_digest, **values)
+
+    def test_lock_json_must_be_strict_and_bound_to_its_plan(self) -> None:
+        verify = staging_mod._verify_lock_json_digest
+        invalid = staging_mod._ERR_INVALID_LOCK_JSON
+        plan, skill = "a" * 64, "b" * 64
+        for raw in (b"\xff", b"[]"):
+            with self.subTest(raw=raw):
+                self.refused(invalid, verify, raw, expected_plan_digest=plan, expected_skill_sha256=skill)
+        pinned = {"workflow_plan_digest": plan, "skill_sha256": skill}
+        unencodable = json.dumps({**pinned, "plan_body": {"skill_sha256": skill, "note": "\ud800"}}).encode()
+        self.refused(invalid, verify, unencodable, expected_plan_digest=plan, expected_skill_sha256=skill)
+        other_plan = json.dumps({**pinned, "plan_body": {"skill_sha256": skill}}).encode()
+        self.refused(ERR_PLAN_DIGEST_MISMATCH, verify, other_plan, expected_plan_digest=plan,
+                     expected_skill_sha256=skill)
+        pins = staging_mod._extract_plan_body_pins
+        self.refused(invalid, pins, {})
+        self.refused(invalid, pins, {"spec_digest": "s", "workflow_id": "w", "route_kind": "live",
+                                     "semantics_version": "v", "autonomy": "a"})
+
+    def test_materialization_checks_its_inputs_and_its_readback(self) -> None:
+        self.refused("INVALID_PAYLOAD_TYPE", self.materialize, skill_bytes="text")
+        self.refused("FILE_TOO_LARGE", self.materialize, WorkflowStagingManager(self.state_dir, max_skill_bytes=1))
+        self.refused("FILE_TOO_LARGE", self.materialize, WorkflowStagingManager(self.state_dir, max_lock_bytes=1))
+        with patch.object(staging_mod, "_write_temp_and_replace", side_effect=OSError("disk full")):
+            self.refused("STAGING_MATERIALIZE_FAILED", self.materialize)
+        real_verify = self.mgr._verify_staged_fds
+
+        def other_lock(*args: Any, **kwargs: Any) -> Any:
+            return replace(real_verify(*args, **kwargs), lock_sha256="0" * 64)
+
+        with patch.object(self.mgr, "_verify_staged_fds", side_effect=other_lock):
+            self.refused("STAGED_LOCK_SHA256_MISMATCH", self.materialize)
+        self.materialize()
+        self.refused(staging_mod._ERR_SKILL_SHA_MISMATCH, self.mgr.verify_staged_artifacts, self.plan_digest,
+                     expected_skill_sha256="0" * 64)
+
+    def test_cleanup_tolerates_missing_or_busy_directories(self) -> None:
+        staging_dir = self.state_dir / "staging"
+        staging_dir.mkdir(mode=0o700)
+        report = self.mgr.cleanup_incomplete_staging(self.plan_digest, live_refcount=0)
+        self.assertFalse(report.removed_skill_dir)
+        (staging_dir / "skills").mkdir(mode=0o700)
+        self.assertFalse(self.mgr.cleanup_incomplete_staging(self.plan_digest, live_refcount=0).removed_skill_dir)
+        self.materialize()
+        (staging_dir / "skills" / f"wf-{self.plan_digest}" / "notes.txt").write_text("kept")
+        report = self.mgr.cleanup_incomplete_staging(self.plan_digest, live_refcount=0)
+        self.assertFalse(report.removed_skill_dir)
+        self.assertIn("SKILL.md", report.removed_shared_files)
+
+    def test_tombstones_fail_closed(self) -> None:
+        write = staging_mod.write_revocation_tombstone
+        for revoked_by in ("", "\ud800"):
+            with self.subTest(revoked_by=revoked_by):
+                self.refused("INVALID_TOMBSTONE", write, self.state_dir, run_id="run-1", revoked_by=revoked_by,
+                             reason="r", revoked_at_us=1)
+        parse = staging_mod._parse_tombstone_bytes
+        unproved = staging_mod._ERR_REVOCATION_TOMBSTONE_UNPROVED
+        self.refused(unproved, parse, "run-1.json", b'{"run_id": "run-1"}')
+        fields = {"run_id": "run-2", "revoked_by": "op", "reason": "r", "revoked_at_us": 1}
+        self.refused(unproved, parse, "run-1.json", json.dumps(fields).encode())
+        self.assertTrue(staging_mod.has_revocation_tombstone(self.root / "absent", "run-1"))
+        revocations = self.state_dir / staging_mod.REVOCATIONS_DIR_NAME
+        revocations.mkdir(mode=0o700)
+        (revocations / "run-1.json").mkdir()
+        self.assertTrue(staging_mod.has_revocation_tombstone(self.state_dir, "run-1"))
+        revocations.chmod(0o755)
+        self.assertTrue(staging_mod.has_revocation_tombstone(self.state_dir, "run-1"))
+        revocations.chmod(0o700)
+        with patch.object(staging_mod.os, "listdir", side_effect=PermissionError("denied")):
+            self.refused(unproved, staging_mod.scan_revocation_tombstones, self.state_dir)
+        self.assertIsNone(staging_mod.unlink_revocation_tombstones(self.state_dir, []))
+        self.assertFalse(staging_mod.mark_store_degraded_best_effort(self.root / "absent", reason="test"))
 
 
 if __name__ == "__main__":

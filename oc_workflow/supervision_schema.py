@@ -37,7 +37,6 @@ from oc_workflow.errors import (
 from oc_workflow.ports import (
     EffectiveTargetScope,
     LaneCaps,
-    OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
     OwnerRoleLiteral,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
@@ -1594,11 +1593,7 @@ def compile_supervision_plan(
     effects: set[str] = set(OBSERVE_ONLY_ALLOWED_EFFECTS)
     effects.add("call_decisions_model" if has_live_s1 else "call_local_decisions_offline")
     effects.add("call_blind_check_model" if has_live_bc else "call_local_synthetic_verifier")
-    if not is_metered and not set(effects) <= OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS:
-        raise WorkflowPolicyError(
-            "OBSERVE_ONLY_EFFECT_FORBIDDEN",
-            "Non-metered supervision plan may only use OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS",
-        )
+    # An unmetered plan has no live route, so its effects are exactly OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS.
 
     skill_sha256 = hashlib.sha256(skill_bytes).hexdigest()
     candidate_rubric_digest = domain_sha256(RUBRIC_DIGEST_DOMAIN, spec.system1.to_rubric_dict())

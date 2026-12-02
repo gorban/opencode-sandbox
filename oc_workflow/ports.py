@@ -410,11 +410,11 @@ class SystemClock:
     def boot_id(self) -> str:
         try:
             raw = self._boot_id_path.read_text(encoding="ascii").strip()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise LeaseCheckUnavailableError(
                 "BOOT_ID_UNAVAILABLE", f"Failed reading kernel boot_id: {exc}"
             ) from exc
-        if not raw or not raw.isascii() or len(raw) > 128:
+        if not raw or len(raw) > 128:
             raise LeaseCheckUnavailableError("BOOT_ID_UNAVAILABLE", "Invalid kernel boot_id")
         return raw
 

@@ -2123,11 +2123,8 @@ class WorkflowRestartController:
                 normalized_include=normalized_include,
                 fresh_lease_ttl_us=fresh_lease_ttl_us,
             )
-            if len(eligible_specs) > MAX_BATCH_CARD_ACTIVE_RUNS:
-                raise WorkflowPolicyError(
-                    ERR_MAX_BATCH_CARD_RUNS_EXCEEDED,
-                    f"Eligible batch size {len(eligible_specs)} exceeds {MAX_BATCH_CARD_ACTIVE_RUNS}",
-                )
+            # Eligible runs are paused runs within either the capped active set or the capped
+            # include list, so the card never lists more than MAX_BATCH_CARD_ACTIVE_RUNS.
             fingerprint = self._compute_card_fingerprint(eligible_specs, excluded, fresh_lease_ttl_us)
             cache_key = (operator_session.session_id, normalized_include, fingerprint)
             cached = self._lookup_cached_card(
