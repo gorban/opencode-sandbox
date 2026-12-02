@@ -507,7 +507,20 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       An in-process peer runs the offline ACP dialogue, because the fixture's namespace tests
       need Bubblewrap, which the container lacks. Two checks that no input could reach were
       removed, the relay's argv delta and a cleanup branch in registration.
-    - [ ] `oc_workflow` [85.6%]. Its probe suite needs `git`, which the Debian image has.
+    - [x] `oc_workflow` [85.6%] (`sonar-coverage-oc-workflow`). No change to the measurement.
+      The probe suite needs `git`, which the Debian image has. The measurement copy leaves out
+      `.git`, and the probe tests build their own repositories.
+      - Most of the change is new tests: `tests/test_oc_workflow_module_edges.py` for the
+        smaller modules, and new classes in the existing suites, which reuse their fixtures.
+      - The six Wave 2A supervision modules that PRD N brought in are included. Their four
+        suites joined the package's measured suites.
+      - One real fix: a kernel boot id that is not ASCII now maps to `BOOT_ID_UNAVAILABLE`
+        instead of escaping as `UnicodeDecodeError`.
+      - Checks that an earlier step already guarantees were removed, or became asserts that keep
+        the type narrowing. Each is justified in its commit. Compare-and-set misses are forced in
+        tests with SQLite TEMP triggers.
+      - The worst-case baseline record grows to about 12 KB of the 16 KB `RECEIPT_LIMIT`. The
+        next packages must raise that limit.
     - [ ] `tools` [74%], `oc_openai` [74%] and `oc_orchestrator` [65%], which need the most new
       tests: `oc_openai/managed/*` is at 17–47%.
     - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need

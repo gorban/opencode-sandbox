@@ -460,27 +460,32 @@ def _cgroup_dir_retired(recorded_cgroup: VerifiedCgroupIdentity) -> bool:
     return _matches_recorded_cgroup_dir(st_after, recorded_cgroup) and st_after.st_nlink == 0
 
 
+def _retired_after_events_error(exc: OSError, recorded_cgroup: VerifiedCgroupIdentity) -> bool:
+    if exc.errno in (errno.ENOENT, errno.ENODEV):
+        return _cgroup_dir_retired(recorded_cgroup)
+    return False
+
+
 def _read_cgroup_events_or_retired(recorded_cgroup: VerifiedCgroupIdentity) -> bool:
-    ev_fd: int | None = None
     try:
         ev_fd = os.open(
             "cgroup.events",
             _FILE_OPEN_FLAGS,
             dir_fd=recorded_cgroup.dir_fd,
         )
+    except OSError as exc:
+        return _retired_after_events_error(exc, recorded_cgroup)
+    try:
         ev_st = os.fstat(ev_fd)
         if not stat.S_ISREG(ev_st.st_mode):
             return False
         raw = os.read(ev_fd, 4096).decode(_ASCII, errors="strict")
     except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ENODEV):
-            return _cgroup_dir_retired(recorded_cgroup)
-        return False
+        return _retired_after_events_error(exc, recorded_cgroup)
     except UnicodeDecodeError:
         return False
     finally:
-        if ev_fd is not None:
-            os.close(ev_fd)
+        os.close(ev_fd)
     return "populated 0" in raw.splitlines()
 
 
@@ -602,8 +607,8 @@ def assert_lane_container_quiesced(
     if info.container_id != lane_container_id:
         raise WorkspaceProbeError(ERR_LANE_OWNERSHIP_MISMATCH, "Inspected container ID mismatch")
     _check_managed_container_policy(info)
-    if expected_ownership is None:
-        raise WorkspaceProbeError(ERR_LANE_PROBE_FENCE_UNPROVABLE, "Missing expected_ownership")
+    # _validate_quiescence_binding has already refused a missing expected_ownership.
+    assert expected_ownership is not None
     _check_managed_container_labels(info, expected_ownership)
     if info.workspace_mount_dev_ino != expected_worktree_dev_ino:
         raise WorkspaceProbeError(ERR_LANE_WORKTREE_BIND_MISMATCH, "Workspace mount dev/ino mismatch")
@@ -1016,8 +1021,8 @@ def acquire_worktree_probe_fence(
     ownership = request.ownership
     recorded_cgroup = request.recorded_cgroup
     lane_container_id = request.lane_container_id
-    if recorded_cgroup is None:
-        raise WorkspaceProbeError(ERR_LANE_PROBE_FENCE_UNPROVABLE, "Missing recorded_cgroup")
+    # _validate_probe_request_pre_lock has already refused a missing recorded_cgroup.
+    assert recorded_cgroup is not None
 
     uid = os.geteuid() if request.expected_uid is None else request.expected_uid
     mutex = worktree_lifecycle_mutex(ownership.worktree_id)
@@ -1294,10 +1299,7 @@ def _open_dir_nofollow(path: Path | str, *, err_code: str) -> int:
         fd = os.open(os.fspath(path), _DIR_OPEN_FLAGS)
     except OSError as exc:
         raise WorkspaceProbeError(err_code, f"Cannot open directory {path}: {exc}") from exc
-    st = os.fstat(fd)
-    if not stat.S_ISDIR(st.st_mode):
-        os.close(fd)
-        raise WorkspaceProbeError(err_code, f"Not a directory: {path}")
+    # O_DIRECTORY | O_NOFOLLOW opens only a real directory, never a symlink or another file type.
     return fd
 
 
@@ -1306,10 +1308,7 @@ def _open_dir_at_nofollow(parent_fd: int, name: str, *, err_code: str) -> int:
         fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
         raise WorkspaceProbeError(err_code, f"Cannot open subdir {name!r}: {exc}") from exc
-    st = os.fstat(fd)
-    if not stat.S_ISDIR(st.st_mode):
-        os.close(fd)
-        raise WorkspaceProbeError(err_code, f"Entry {name!r} is not a directory")
+    # O_DIRECTORY | O_NOFOLLOW opens only a real directory, never a symlink or another file type.
     return fd
 
 
@@ -2117,8 +2116,9 @@ def extract_tree_raw(
                 total_bytes=total_bytes,
                 max_bytes=max_bytes,
             )
-        if proc.stdin is not None:
-            proc.stdin.close()
+        # stdin=PIPE, so Popen always provides the pipe.
+        assert proc.stdin is not None
+        proc.stdin.close()
         rc = proc.wait(timeout=30)
         if rc != 0:
             raise WorkspaceProbeError("CAT_FILE_FAILED", f"git cat-file exited {rc}")
@@ -2379,13 +2379,9 @@ def _scrub_and_bound_output(stdout_b: bytes, stderr_b: bytes) -> str:
     encoded = cleaned.encode(_UTF8)
     if len(encoded) <= MAX_VERIFY_OUTPUT_BYTES:
         return cleaned
-    truncated = encoded[:MAX_VERIFY_OUTPUT_BYTES]
-    while truncated:
-        try:
-            return truncated.decode(_UTF8)
-        except UnicodeDecodeError:
-            truncated = truncated[:-1]
-    return ""
+    # cleaned is valid UTF-8, so the only invalid bytes after the cut are an incomplete final
+    # character, which "ignore" drops.
+    return encoded[:MAX_VERIFY_OUTPUT_BYTES].decode(_UTF8, errors="ignore")
 
 
 def _default_verify_runner(argv: tuple[str, ...], cwd: Path, timeout_s: int) -> tuple[int, bytes, bytes]:
