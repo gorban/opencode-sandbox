@@ -4698,10 +4698,10 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('5db75053ed9bf17d6d5c08f2f40ee3394ae5609640a159409cf33298e95e1860', '100644'), None),
-    'tools/ci/sonar-project.properties': (('bd8cc64fb234edd3a2c28fd5be39fa17e68bb106091c9f5cba7d8f1224ab7041', '100644'), None),
+    'tools/ci/core_coverage.py': (('72f8128317db338bae72a318c79d62118a8aa8607ffbf1d885118743a7dd1b55', '100644'), None),
+    'tools/ci/sonar-project.properties': (('4f1b005c7b6e2894708f306149cbfcacfe507b28670369747e0f59e9a44f6b5c', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
-    'tools/ci/sonar_ci.py': (('180872523e988db9d8ea22fdcde8a53d0168a3be85549c5ce2c9b5b8c77e021e', '100644'), None),
+    'tools/ci/sonar_ci.py': (('4e990037b913e1760f23d00cd98c2053ef529b13657c179692dfecd5cb17e0ab', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
     'tools/ci/sonar_coverage.py': (('4d1fea1613a38ad37babb5b01c5161072d2d460aa44d5908bd7ebe2be3d07c44', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),

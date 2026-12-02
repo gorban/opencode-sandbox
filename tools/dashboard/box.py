@@ -1554,7 +1554,6 @@ _REFUSED_WORDS = tuple(re.compile(_CONTINUATION_GAP.join(re.escape(c) for c in w
 _BLANK_AFTER_CONTINUATION = re.compile(r'\\[ \t]*\r?\n[ \t]*\r?\n')
 _REMOTE_SOURCE = re.compile(r'(?:[a-z][a-z0-9+.\-]*://|git@)', re.IGNORECASE)
 _PINNED_IMAGE = re.compile(r'[^\s@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{64}')
-_MOUNT_TYPES = ('bind', 'cache', 'tmpfs')
 _STAGE_NUMBER = re.compile(r'0|[1-9][0-9]{0,3}', re.ASCII)               # a stage number as the builder reads it: ASCII digits, no leading zero (`00` and full-width digits are no number)
 _STAGE_ALIAS = re.compile(r'[a-z][a-z0-9_.-]*', re.ASCII)       # a stage name as the builder allows it
 
@@ -1663,32 +1662,80 @@ def containerfile_problem(data):
                 return f'an {instruction} with a variable (it could name a URL, a stage or an image)'
             if '\\' in line or any(w.startswith('[') for w in args):
                 return f'an {instruction} with a backslash or in the JSON (bracket) form (the builder decodes `\\/`, `\\u002f` and the like before it fetches)'
-            if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?:#|$)', w, re.IGNORECASE) for w in args):
+            if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?=[#"\',\]\s]|$)', w, re.IGNORECASE) for w in args):
                 return f'an {instruction} of a remote or git source'
             if any(w.lower().split('=', 1)[0] in ('--checksum', '--keep-git-dir') for w in args):
                 return f'an {instruction} with --checksum or --keep-git-dir (they exist for remote sources)'
-            if instruction == 'COPY':
-                for word in args:
-                    if not word.startswith('--'):
-                        break
-                    if word.lower().split('=', 1)[0] == '--from':
-                        if not _earlier_stage(word.partition('=')[2].lower(), stages, froms):
-                            return f'COPY {ascii(word)[:40]} copies from something that is not an earlier stage'
+            problem = _copy_options_problem(instruction, args, stages, froms)
+            if problem:
+                return problem
         elif instruction == 'RUN':
+            options = []
             for word in args:
                 if not word.startswith('--'):
                     break
-                name, _, value = word.partition('=')
-                if name.lower() != '--mount':
-                    return f'a RUN with the option {ascii(name.lower())[:30]} (only --mount is one this lane writes)'
-                if '$' in value or _REMOTE_SOURCE.search(value):
-                    return 'a RUN --mount with a variable or a URL'
-                fields = {key.strip().lower(): item.strip() for key, _, item in (part.partition('=') for part in value.split(',')) if item or key}
-                kind = fields.get('type', 'bind').lower()
-                if kind not in _MOUNT_TYPES:
-                    return f'a RUN --mount of type {ascii(kind)[:20]} (bind, cache and tmpfs only)'
-                if 'from' in fields and not _earlier_stage(fields['from'].lower(), stages, froms):
-                    return 'a RUN --mount with `from` set to something that is not an earlier stage'
+                options.append(word)
+            if len(options) > 1:
+                return 'a RUN with more than one option (the lane writes one --mount, and no other option)'
+            for word in options:
+                problem = _mount_problem(word, stages, froms)
+                if problem:
+                    return problem
+    return None
+
+
+# `RUN --mount=VALUE`: BuildKit and Buildah read VALUE as one CSV record (RFC 4180: a quoted field, `"type"=secret`, `"from=x"`, and a key given twice, where the last one wins), so a reader that splits on `=` and `,`
+# sees something else. This one accepts one string and nothing it could be read as: the characters of the value are a closed set (no quote, no backslash, no space, no `..`), no segment is empty, no key twice, and
+# the keys (lower-cased) and values are exactly those of the one mount the committed Containerfiles use, `type=bind,from=<earlier stage>,source=/,target=/ctx,ro`.
+_MOUNT_VALUE_CHARS = re.compile(r'[A-Za-z0-9_.,=/:@+-]+', re.ASCII)
+_MOUNT_SHAPE = ('type', 'from', 'source', 'target', 'ro')          # the keys of the one mount the committed Containerfiles use, in their order: `type=bind,from=<stage>,source=/,target=/ctx,ro`
+# The options of COPY and ADD the lane may carry, besides the ones refused for fetching (`--checksum`, `--keep-git-dir`): a closed list, each a flag or `NAME=value` with a plain value.
+_COPY_OPTIONS = frozenset(('--from', '--chown', '--chmod', '--link', '--parents', '--exclude'))
+_ADD_OPTIONS = frozenset(('--chown', '--chmod', '--link', '--exclude'))
+_OPTION_VALUE_CHARS = re.compile(r'[A-Za-z0-9_.:@/*?+,-]*', re.ASCII)
+
+
+def _mount_problem(word, stages, froms):
+    """Why this word (`--mount=...`) is not the one mount the lane writes, or None. The only `--mount` of the committed Containerfiles is `type=bind,from=<earlier stage>,source=/,target=/ctx,ro` (the browsers image's
+    Playwright install reads the `src` stage, read-only): that exact string, after the keys are lower-cased, is all that is accepted. A cache mount (writable host state kept across builds and shared by id), a tmpfs, a
+    secret, an ssh, another source or target, a `..`, an alias of a key (`src=`, `dst=`) and any other order or flag are refused, whatever the builder would make of them."""
+    name, equals, value = word.partition('=')
+    if name.lower() != '--mount':
+        return f'a RUN with the option {ascii(name.lower())[:30]} (only --mount is one this lane writes)'
+    if not equals or not value:
+        return 'a RUN --mount without a value in the form `--mount=...` (a separate word is not read the same way by the builder)'
+    if not _MOUNT_VALUE_CHARS.fullmatch(value):
+        return 'a RUN --mount value with a character outside letters, digits and `_ . , = / : @ + -` (the builder reads it as CSV: quotes and escapes change what the keys are)'
+    if _REMOTE_SOURCE.search(value) or '..' in value:
+        return 'a RUN --mount with a URL or a `..`'
+    segments = value.split(',')
+    if '' in segments:
+        return 'a RUN --mount with an empty segment'
+    keys = [segment.partition('=')[0].lower() for segment in segments]
+    if len(set(keys)) != len(keys):
+        return 'a RUN --mount with a key twice (the builder keeps the last one)'
+    fields = {segment.partition('=')[0].lower(): segment.partition('=')[2] for segment in segments}
+    if tuple(keys) != _MOUNT_SHAPE or segments[-1].lower() != 'ro' or fields['type'] != 'bind' or fields['source'] != '/' or fields['target'] != '/ctx' or not fields['from']:
+        return 'a RUN --mount that is not `type=bind,from=<stage>,source=/,target=/ctx,ro`, the one mount the committed Containerfiles use (no cache, tmpfs, secret or ssh, no other path, key alias, order or flag)'
+    if not _earlier_stage(fields['from'].lower(), stages, froms):
+        return 'a RUN --mount with `from` set to something that is not an earlier stage'
+    return None
+
+
+def _copy_options_problem(instruction, args, stages, froms):
+    """The options at the head of a COPY or ADD: each a closed, known one with a plain value; `--from` an earlier stage."""
+    allowed = _COPY_OPTIONS if instruction == 'COPY' else _ADD_OPTIONS
+    for word in args:
+        if not word.startswith('--'):
+            break
+        name, equals, value = word.partition('=')
+        name = name.lower()
+        if name not in allowed and name not in ('--checksum', '--keep-git-dir'):
+            return f'{instruction} with the option {ascii(name)[:30]} (not one this lane writes)'
+        if not _OPTION_VALUE_CHARS.fullmatch(value):
+            return f'{instruction} {ascii(name)[:30]} with a value outside the plain characters (a quote or an escape is read by the builder, not here)'
+        if name == '--from' and not _earlier_stage(value.lower(), stages, froms):
+            return f'{instruction} {ascii(word)[:40]} copies from something that is not an earlier stage'
     return None
 
 

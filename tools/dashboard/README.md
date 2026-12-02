@@ -187,8 +187,10 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a
   backslash or in the JSON (bracket) form (the builder decodes escapes such as `\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image
   pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and
-  a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier
-  stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the
+  a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount`. The only `--mount` accepted is the one the committed Containerfiles use,
+  `--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with the keys in any case and nothing else: no cache, tmpfs, secret or ssh mount, no other path or key
+  (`src`, `dst`), no `..`, no quote, backslash or space, no second option; a separate `--mount` word is refused. The options of `COPY` and `ADD` are a
+  closed list (`--from`, `--chown`, `--chmod`, `--link`, `--parents`, `--exclude`; `ADD` without `--from`) with plain values. images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the
   guard can see.
 - No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
 - A test that needs a fake host uses `box.fake_host` (the one fixture: scripts that are exactly one of `box.FAKE_TEMPLATES` (sha256 of the
