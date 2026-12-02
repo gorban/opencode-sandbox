@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import copy
 import dataclasses
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, schema, store
+from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -729,6 +730,293 @@ class EngineHelperTests(unittest.TestCase):
         bound = {"target_addr": "addr", "target_incarnation_id": "inc"}
         self.refused(stale, check, _Conn(), observer, bound)
         self.assertIsNone(check(_Conn((("workflow_observer_subscriptions", [{"ok": 1}]),)), observer, bound))
+
+
+SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
+GATE_ITEM = "gate_" + "1" * 24
+
+
+def _evidence(**changes):
+    values = {"exit_code": 0, "passed": True, "base_commit_sha": SHA_A, "candidate_commit_sha": SHA_B,
+              "candidate_tree_oid": SHA_C, "output_excerpt": "ok"}
+    values.update(changes)
+    return spool.VerifyEvidence(**values)
+
+
+def _probe(diff=b"diff --git a b\n"):
+    return spool.ProbeSnapshotResult(base_commit_sha=SHA_A, commit_sha=SHA_B, tree_oid=SHA_C, diff_bytes=diff)
+
+
+class SpoolTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name) / "state"
+        self.root.mkdir(mode=0o700)
+
+    def probe_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(spool.WorkspaceProbeError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def directory(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def publish(self, **changes):
+        values = {"state_root": self.root, "run_id": "run-1", "item_id": GATE_ITEM, "repo_id": "repo",
+                  "probe_result": _probe(), "verify_evidence": _evidence()}
+        values.update(changes)
+        return spool.prepare_gate_spool(**values)
+
+    def test_identifiers_and_utf8_paging(self):
+        self.probe_error("INVALID_SPOOL_SLUG", spool.validate_safe_slug, 1)
+        self.probe_error("INVALID_PROBE_OID:x", spool.validate_git_oid, "A" * 40, label="x")
+        self.assertEqual([spool._utf8_seq_len(b) for b in (0x41, 0xC3, 0xE2, 0xF0, 0xF8)], [1, 2, 3, 4, 0])
+        # Only continuation bytes, an ASCII lead and an invalid sequence all keep the raw cut.
+        self.assertEqual(spool._adjust_utf8_cut(b"\x80" * 6, 0, 4), 4)
+        self.assertEqual(spool._adjust_utf8_cut(b"ab\x80\x80", 0, 2), 2)
+        self.assertEqual(spool._adjust_utf8_cut(b"a\xe0\x80\x80b", 0, 2), 2)
+        self.assertEqual(spool.partition_utf8_pages("abc\u00e9d".encode(), 4), (b"abc", "\u00e9d".encode()))
+        self.probe_error("INVALID_DIFF_BYTES", spool.partition_utf8_pages, "text")
+        self.probe_error(spool.ERR_EMPTY_DIFF_NO_CHANGES, spool.partition_utf8_pages, b"")
+
+    def test_single_path_segments_and_stage_names(self):
+        for name in ("", "\udc80", "n" * 256):
+            with self.subTest(name=name[:4]):
+                self.probe_error("INVALID_SPOOL_SLUG", spool._validate_single_segment, name, label="n")
+        for name in (".tmp-a..b", ".tmp-\udc80"):
+            self.assertFalse(spool._is_valid_stage_dir_name(name))
+        root_fd = self.directory(self.root)
+        with self.assertRaises(FileNotFoundError):
+            spool.rename_noreplace(root_fd, "absent", "target")
+
+    def test_file_reads_and_writes_are_bounded(self):
+        data = self.root / "data"
+        data.write_bytes(b"0123456789")
+        fd = os.open(data, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.probe_error("SPOOL_FILE_TOO_LARGE", spool.read_exact_bounded, fd, 4)
+        with unittest.mock.patch.object(spool.os, "write", return_value=0):
+            self.probe_error("SPOOL_SHORT_WRITE", spool._write_all, fd, b"x")
+        root_fd = self.directory(self.root)
+        self.probe_error("SPOOL_BAD_FILE_META:absent", spool._read_and_stat_spool_file, root_fd, "absent", 10,
+                         expected_uid=os.geteuid())
+        data.chmod(0o400)
+        self.probe_error("SPOOL_FILE_TOO_LARGE:data", spool._read_and_stat_spool_file, root_fd, "data", 4,
+                         expected_uid=os.geteuid())
+        with unittest.mock.patch.object(spool, "read_exact_bounded", return_value=b"short"):
+            self.probe_error("SPOOL_BAD_FILE_META:data", spool._read_and_stat_spool_file, root_fd, "data", 100,
+                             expected_uid=os.geteuid())
+
+    def test_stage_cleanup_is_best_effort(self):
+        root_fd = self.directory(self.root)
+        self.assertFalse(spool.cleanup_stage_dir(-1, ".tmp-x"))
+        self.assertFalse(spool.cleanup_stage_dir(root_fd, ".tmp-absent"))
+        (self.root / ".tmp-x").mkdir()
+        foreign = os.stat_result((0o040700, 1, 1, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+        with unittest.mock.patch.object(spool.os, "fstat", return_value=foreign):
+            self.assertFalse(spool.cleanup_stage_dir(root_fd, ".tmp-x"))
+        with unittest.mock.patch.object(spool.os, "listdir", side_effect=PermissionError("denied")):
+            self.assertFalse(spool.cleanup_stage_dir(root_fd, ".tmp-x"))
+
+    def manifest(self, diff=b"d", verify=b"v", **changes):
+        value = {"base_commit_sha": SHA_A, "commit_sha": SHA_B, "tree_oid": SHA_C, "item_id": GATE_ITEM,
+                 "run_id": "run-1", "repo_id": "repo", "diff_size_bytes": len(diff),
+                 "diff_too_large_for_dashboard": False, "diff_digest": hashlib.sha256(diff).hexdigest(),
+                 "verify_evidence_digest": hashlib.sha256(verify).hexdigest()}
+        value.update(changes)
+        return json.dumps(value).encode()
+
+    def test_manifests_must_match_their_files_exactly(self):
+        parse = spool._parse_and_validate_manifest
+        invalid = "SPOOL_MANIFEST_INVALID"
+        for raw in (b"\xff", b'{"a": NaN}', b'{"a": 1, "a": 2}', b"[]", self.manifest(commit_sha="x"),
+                    self.manifest(repo_id="Bad Repo")):
+            with self.subTest(raw=raw[:20]):
+                self.probe_error(invalid, parse, raw, b"d", b"v")
+        self.probe_error(spool.ERR_EMPTY_DIFF_NO_CHANGES, parse, self.manifest(), b"", b"v")
+        self.probe_error("SPOOL_DIFF_SIZE_MISMATCH", parse, self.manifest(diff_size_bytes=9), b"d", b"v")
+        self.probe_error("SPOOL_DASHBOARD_SIZE_FLAG_MISMATCH", parse,
+                         self.manifest(diff_too_large_for_dashboard=True), b"d", b"v")
+        self.probe_error("SPOOL_VERIFY_DIGEST_MISMATCH", parse, self.manifest(), b"d", b"other")
+
+    def test_digest_needs_a_stable_readable_directory(self):
+        self.probe_error("SPOOL_BAD_DIR_META", spool.compute_spool_artifact_digest, -1, expected_uid=os.geteuid())
+        root_fd = self.directory(self.root)
+        moved = os.stat_result((0o040700, 99, 99, 1, os.geteuid(), 0, 0, 0, 0, 0))
+        real_fstat = os.fstat
+        calls = iter([real_fstat(root_fd), moved])
+        with unittest.mock.patch.object(spool.os, "fstat", side_effect=lambda _fd: next(calls)):
+            self.probe_error("SPOOL_BAD_DIR_META", spool.compute_spool_artifact_digest, root_fd,
+                             expected_uid=os.geteuid())
+
+    def test_verify_evidence_must_be_bounded_and_self_consistent(self):
+        canon = spool.canonicalize_verify_evidence
+        invalid = "INVALID_VERIFY_EVIDENCE"
+        self.probe_error(invalid, canon, {"passed": True})
+        for changes in ({"exit_code": True}, {"exit_code": 1}, {"output_excerpt": 7},
+                        {"output_excerpt": "\x00"}, {"output_excerpt": "\udc80"}):
+            with self.subTest(changes=changes):
+                self.probe_error(invalid, canon, _evidence(**changes))
+        self.probe_error("VERIFY_EXCERPT_TOO_LARGE", canon, _evidence(output_excerpt="x" * 9000))
+        with unittest.mock.patch.dict(spool.GATE_SPOOL_FILE_CAPS, {"verify_evidence.json": 16}):
+            self.probe_error("SPOOL_FILE_TOO_LARGE", canon, _evidence())
+
+    def test_publishing_checks_inputs_and_cleans_up_a_failed_stage(self):
+        self.probe_error("INVALID_REPO_ID", self.publish, repo_id="Bad Repo")
+        self.probe_error("INVALID_DIFF_BYTES", self.publish, probe_result=_probe(diff="text"))
+        with unittest.mock.patch.dict(spool.GATE_SPOOL_FILE_CAPS, {"manifest.json": 16}):
+            self.probe_error("SPOOL_FILE_TOO_LARGE", self.publish)
+        with unittest.mock.patch.object(spool, "write_exclusive_readonly", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            self.publish()
+        gates = self.root / "inbox-spool" / "run-1" / "gates"
+        self.assertEqual(list(gates.iterdir()), [])
+
+    def test_the_sweep_skips_what_it_cannot_safely_remove(self):
+        self.publish()
+        spool_dir = self.root / "inbox-spool"
+        (spool_dir / "bad..run").mkdir(mode=0o700)
+        (spool_dir / "no-gates").mkdir(mode=0o700)
+        report = spool.cleanup_orphan_gate_spools(self.root, live_run_ids=frozenset(),
+                                                  open_gate_item_ids=frozenset())
+        self.assertIn("no-gates", report.removed_orphan_runs)
+        self.assertTrue((spool_dir / "bad..run").exists())
+        gates_fd = self.directory(self.root)
+        self.assertFalse(spool._remove_immutable_gate_dir(gates_fd, "absent", expected_uid=os.geteuid()))
+        item = self.root / "item"
+        item.mkdir(mode=0o500)
+        self.addCleanup(item.chmod, 0o700)
+        with unittest.mock.patch.object(spool.os, "fchmod", side_effect=PermissionError("denied")):
+            self.assertFalse(spool._remove_immutable_gate_dir(gates_fd, "item", expected_uid=os.geteuid()))
+        with unittest.mock.patch.object(spool.os, "rmdir", side_effect=PermissionError("denied")):
+            self.assertFalse(spool._remove_immutable_gate_dir(gates_fd, "item", expected_uid=os.geteuid()))
+
+    def test_a_committed_spool_must_still_match_its_stamp(self):
+        self.publish()
+        spool._close_fds(1 << 20)  # Closing a descriptor that is not open is ignored.
+        gates_fd, item_fd = spool.open_gate_spool_fds(self.root, "run-1", GATE_ITEM, expected_uid=os.geteuid())
+        self.addCleanup(spool._close_fds, item_fd, gates_fd)
+        stamp = spool.compute_spool_artifact_digest(item_fd, expected_uid=os.geteuid())
+        changed = spool.ERR_TARGET_CHANGED
+
+        def verify(item_id=GATE_ITEM, **changes):
+            spool.verify_spool_unchanged_in_tx(gates_fd, item_id, item_fd, dataclasses.replace(stamp, **changes),
+                                               expected_uid=os.geteuid())
+
+        verify()
+        self.probe_error(changed, verify, file_stats={})
+        self.probe_error(changed, verify, item_id="gate_" + "2" * 24)
+        name = sorted(spool.GATE_SPOOL_FILES)[0]
+        self.probe_error(changed, verify, file_stats={**stamp.file_stats, name: (0,) * 8})
+        real_stat = os.stat
+
+        def vanished(path, *args, **kwargs):
+            if path in spool.GATE_SPOOL_FILES:
+                raise FileNotFoundError(path)
+            return real_stat(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(spool.os, "stat", side_effect=vanished):
+            self.probe_error(changed, verify)
+
+
+def _stat(mode, uid=None):
+    return os.stat_result((mode, 1, 1, 1, os.geteuid() if uid is None else uid, 0, 0, 0, 0, 0))
+
+
+class StagingPathTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name) / "state"
+        self.root.mkdir(mode=0o700)
+
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowStoreError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def directory(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_names_stats_and_paths_are_checked(self):
+        self.refused(staging._ERR_INVALID_FILENAME, staging._validate_filename, "n" * 256)
+        self.refused("UNTRUSTED_PARENT_TYPE", staging._assert_trusted_ancestor_stat, _stat(0o100600), "p")
+        check = staging._assert_trusted_dir_stat
+        self.refused("UNTRUSTED_DIR_TYPE", check, _stat(0o100600), "d", max_mode_mask=0o077)
+        self.refused("UNTRUSTED_DIR_OWNER", check, _stat(0o040700, os.geteuid() + 1), "d", max_mode_mask=0o077)
+        self.refused("UNTRUSTED_DIR_TRAVERSAL", staging._prepare_absolute_path, Path("a/../b"))
+
+    def test_home_aliases_and_unresolvable_paths(self):
+        self.assertEqual(staging._home_prefix_alias(Path("/var/home/u")), Path("/home/u"))
+        self.assertIsNone(staging._home_prefix_alias(Path("/opt/u")))
+        unresolvable = SimpleNamespace(resolve=unittest.mock.Mock(side_effect=OSError("loop")), parts=("/", "opt"))
+        self.assertEqual(staging._expand_home_variants(unresolvable), [unresolvable])
+        with unittest.mock.patch.object(staging.Path, "resolve", side_effect=OSError("loop")):
+            self.assertIn(Path("/sandbox"), staging._sandbox_roots())
+            self.refused(staging._ERR_UNTRUSTED_SANDBOX_PATH, staging.assert_not_in_sandbox, self.root)
+
+    def test_homes_must_be_absolute(self):
+        with unittest.mock.patch.object(staging.Path, "home", return_value=Path("relative")), \
+                unittest.mock.patch.object(staging.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir="relative")):
+            self.refused(staging._ERR_UNTRUSTED_SANDBOX_PATH, staging._collect_home_roots)
+        with unittest.mock.patch.object(staging.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir="")):
+            self.assertTrue(staging._collect_home_roots())
+
+    def test_the_home_symlink_must_be_readable(self):
+        link = _stat(0o120777, 0)
+        with unittest.mock.patch.object(staging.os, "lstat", return_value=link), \
+                unittest.mock.patch.object(staging.os, "readlink", side_effect=OSError("gone")):
+            self.assertFalse(staging._is_fedora_atomic_home_symlink(0, "home", is_root_level=True))
+
+    def test_the_filesystem_root_is_never_a_trusted_leaf(self):
+        self.refused("UNTRUSTED_DIR_OWNER", staging.open_trusted_dir_nofollow, Path("/"))
+        with unittest.mock.patch.object(staging.os, "open", side_effect=PermissionError("denied")):
+            self.refused("UNTRUSTED_DIR_OPEN", staging.open_trusted_dir_nofollow, Path("/"))
+            self.refused("UNTRUSTED_PARENT_OPEN", staging._walk_ancestors_nofollow, ())
+
+    def test_file_helpers_fail_closed(self):
+        root_fd = self.directory(self.root)
+        self.refused("UNTRUSTED_DIR_MISSING", staging._require_subdir_nofollow, root_fd, "absent")
+        data = self.root / "data"
+        data.write_bytes(b"0123456789")
+        fd = os.open(data, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        with unittest.mock.patch.object(staging.os, "write", return_value=0):
+            self.refused("SHORT_WRITE", staging._write_all_fd, fd, b"x")
+        self.refused("FILE_TOO_LARGE", staging._read_bounded_fd, fd, 2, "data")
+        with unittest.mock.patch.object(staging.os, "lstat", side_effect=PermissionError("denied")):
+            self.refused("TARGET_STAT_FAILED", staging._verify_target_absent_or_regular, root_fd, "data")
+            self.refused("UNLINK_STAT_FAILED", staging._unlink_regular_dirfd, root_fd, "data")
+        with unittest.mock.patch.object(staging.os, "unlink", side_effect=FileNotFoundError("raced")):
+            self.assertFalse(staging._unlink_regular_dirfd(root_fd, "data"))
+        with unittest.mock.patch.object(staging.os, "unlink", side_effect=PermissionError("denied")):
+            self.refused("UNLINK_FAILED", staging._unlink_regular_dirfd, root_fd, "data")
+        with unittest.mock.patch.object(staging.os, "mkdir", side_effect=PermissionError("denied")):
+            self.refused("SUBDIR_CREATE_FAILED", staging._ensure_subdir_nofollow, root_fd, "sub")
+
+    def test_atomic_writes_clean_up_and_check_their_inputs(self):
+        self.refused("INVALID_PAYLOAD_TYPE", staging.write_file_atomic_nofollow, self.root, "f", "text")
+        with unittest.mock.patch.object(staging.os, "replace", side_effect=PermissionError("denied")):
+            self.refused("ATOMIC_WRITE_FAILED", staging.write_file_atomic_nofollow, self.root, "f", b"x")
+        self.assertEqual(list(self.root.iterdir()), [])
+        # A temporary file that cannot be removed is left behind; the write error still surfaces.
+        with unittest.mock.patch.object(staging.os, "replace", side_effect=PermissionError("denied")), \
+                unittest.mock.patch.object(staging.os, "unlink", side_effect=PermissionError("denied")):
+            self.refused("ATOMIC_WRITE_FAILED", staging.write_file_atomic_nofollow, self.root, "f", b"x")
+        self.assertEqual(len(list(self.root.iterdir())), 1)
+
+    def test_regular_files_must_be_ours_and_exact(self):
+        check = staging._validate_regular_file_stat
+        self.refused("NOT_REGULAR_FILE", check, _stat(0o040700), "f", max_bytes=1, require_mode=None)
+        self.refused("UNTRUSTED_FILE_OWNER", check, _stat(0o100600, os.geteuid() + 1), "f", max_bytes=1,
+                     require_mode=None)
+        self.refused("UNTRUSTED_FILE_MODE", check, _stat(0o100600), "f", max_bytes=1, require_mode=0o400)
+        self.refused("INVALID_MAX_BYTES", staging._read_regular_dirfd, 0, "f", max_bytes=-1)
 
 
 if __name__ == "__main__":
