@@ -5,6 +5,7 @@ import io
 import json
 import os
 import runpy
+import signal
 from pathlib import Path
 import shutil
 import sys
@@ -25,6 +26,7 @@ import sonar_http as http  # noqa: E402
 import sonar_exec  # noqa: E402
 import sonar_sandbox as sandbox  # noqa: E402
 import sonar_state as state  # noqa: E402
+import supervisor  # noqa: E402
 from sonar_exec import PublishError  # noqa: E402
 
 
@@ -443,6 +445,109 @@ class HttpEdgeTests(unittest.TestCase):
         self.assertEqual(self.run_script('https://sonarcloud.io/api/x', '100', 'api', response=_Response(404)),
                          (1, b'', '404\n'))
         self.assertEqual(self.run_script('http://sonarcloud.io/api/x', '100', 'api'), (2, b'', ''))
+
+
+
+class SupervisorEdgeTests(unittest.TestCase):
+    def test_prctl_failures_and_oversized_child_lists_are_errors(self):
+        with patch.object(supervisor.ctypes, 'CDLL', return_value=SimpleNamespace(prctl=lambda *args: -1)), \
+                patch.object(supervisor.ctypes, 'get_errno', return_value=1), self.assertRaises(OSError):
+            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, 1)
+        with TemporaryDirectory() as directory:
+            children = Path(directory) / 'children'
+            children.write_text('1 ' * (32 * 1024 + 1), encoding='ascii')
+            with patch.object(supervisor, 'CHILDREN', children), \
+                    self.assertRaisesRegex(supervisor.CheckError, 'Too many direct children'):
+                supervisor.direct_children()
+
+    def test_signals_go_only_to_live_children_we_own(self):
+        with patch.object(supervisor.os, 'pidfd_open', side_effect=ProcessLookupError()):
+            self.assertFalse(supervisor.signal_child(1, signal.SIGTERM))
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        with patch.object(supervisor.os, 'pidfd_open', return_value=read_fd), \
+                patch.object(supervisor.os, 'waitid', return_value=SimpleNamespace(si_pid=1)), \
+                patch.object(supervisor.signal, 'pidfd_send_signal') as sent:
+            self.assertFalse(supervisor.signal_child(1, signal.SIGTERM))
+        sent.assert_not_called()
+
+    def test_reaping_polls_the_primary_and_yields_after_a_burst(self):
+        owner = supervisor.Supervisor()
+        process = Mock(returncode=None, pid=5)
+        process.poll.return_value = None
+        events = [SimpleNamespace(si_pid=5)] + [SimpleNamespace(si_pid=9)] * 31
+        with patch.object(supervisor, 'child_event', side_effect=events), \
+                patch.object(supervisor.os, 'waitpid') as waited:
+            self.assertIs(owner.reap(process, set()), supervisor.Children.REAP_PENDING)
+        self.assertEqual(waited.call_count, 31)
+        self.assertGreaterEqual(process.poll.call_count, 2)
+
+    def test_draining_gives_up_at_its_deadline(self):
+        owner = supervisor.Supervisor()
+        # term deadline, loop check, signal escalation check, then the deadline inside the child loop.
+        clock = iter([0, 0, 0, 100])
+        with patch.object(owner, 'reap', return_value=supervisor.Children.LIVE), \
+                patch.object(supervisor, 'direct_children', return_value=(11, 12)), \
+                patch.object(supervisor, 'signal_child', return_value=True), \
+                patch.object(supervisor.time, 'monotonic', side_effect=lambda: next(clock, 100)), \
+                patch.object(supervisor.time, 'sleep'), \
+                self.assertRaisesRegex(supervisor.CheckError, 'before the cleanup deadline'):
+            owner.drain(None)
+
+    def fake_popen(self, returncode=None):
+        process = Mock(pid=4321, returncode=returncode)
+        process.poll.return_value = returncode
+        return patch.object(supervisor.subprocess, 'Popen', return_value=process)
+
+    def test_execute_times_out_reports_live_children_and_notes_cleanup_failures(self):
+        owner = supervisor.Supervisor()
+        clock = iter([0, 100])
+        with self.fake_popen(), patch.object(supervisor.time, 'monotonic', side_effect=lambda: next(clock, 100)), \
+                patch.object(owner, 'drain', side_effect=RuntimeError('cannot confirm')), \
+                self.assertRaises(supervisor.CheckError) as raised:
+            owner.execute(['x'], cwd='/', env={}, log=None, timeout=5)
+        self.assertEqual(raised.exception.status, 124)
+        self.assertIn('Child cleanup could not be verified: cannot confirm', raised.exception.__notes__[0])
+        owner = supervisor.Supervisor()
+        with self.fake_popen(returncode=0), patch.object(owner, 'reap', return_value=supervisor.Children.LIVE), \
+                patch.object(owner, 'drain') as drained, \
+                self.assertRaisesRegex(supervisor.CheckError, 'exited with live children'):
+            owner.execute(['x'], cwd='/', env={}, log=None, timeout=5)
+        drained.assert_called_once()
+
+    def test_supervise_refuses_hosts_it_cannot_prove(self):
+        with patch.object(supervisor, 'signal', SimpleNamespace()), \
+                self.assertRaisesRegex(supervisor.CheckError, 'pidfd support is required'):
+            with supervisor.supervise():
+                self.fail('admitted')
+        with TemporaryDirectory() as directory, patch.object(supervisor, 'CHILDREN', Path(directory) / 'children'), \
+                self.assertRaisesRegex(supervisor.CheckError, 'single-threaded supervisor'):
+            with supervisor.supervise():
+                self.fail('admitted')
+        with patch.object(supervisor, 'direct_children', return_value=()), \
+                patch.object(supervisor.os, 'waitid', return_value=SimpleNamespace(si_pid=1)), \
+                self.assertRaisesRegex(supervisor.CheckError, 'waitid ownership checks'):
+            with supervisor.supervise():
+                self.fail('admitted')
+        handlers = {number: signal.getsignal(number) for number in
+                    (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
+        with patch.object(supervisor, 'child_event', return_value=SimpleNamespace(si_pid=1)), \
+                self.assertRaisesRegex(supervisor.CheckError, 'already has children'):
+            with supervisor.supervise():
+                self.fail('admitted')
+        self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+
+    def test_an_undrained_supervisor_keeps_its_latches_and_subreaper(self):
+        handlers = {number: signal.getsignal(number) for number in
+                    (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
+        try:
+            with supervisor.supervise() as owner:
+                owner.drained = False
+            self.assertIs(signal.getsignal(signal.SIGTERM).__func__, supervisor.Supervisor.latch)
+        finally:
+            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, 0)
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
 
 
 if __name__ == '__main__':
