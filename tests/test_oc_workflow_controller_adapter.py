@@ -2652,6 +2652,38 @@ class TestGate2ReviewRegressions(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_sp2_1_bounded_io_fails_closed_on_base_exception_abort(self) -> None:
+        from oc_workflow.controller_adapter import _run_bounded_io
+
+        class _CustomAbort(BaseException):
+            pass
+
+        def _abort_worker() -> None:
+            raise _CustomAbort("simulated worker abort")
+
+        ok, err = _run_bounded_io(_abort_worker, deadline_ms=500)
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+
+        # Verify revoke_lease fails closed (latches unproved revocation) if tombstone worker aborts
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                _, g1 = _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_abort_io", instance_name="lane-abortio",
+                )
+                port._on_tombstone_write = lambda *_args: _abort_worker()
+                port._on_degraded_marker_write = lambda _r: False
+                with self.assertRaises(WorkflowDegradedError) as cm:
+                    port.revoke_lease(_OP_DASH, g1.run_id, "abort_test")
+                self.assertEqual(cm.exception.code, ERR_REVOCATION_DURABILITY_UNPROVED)
+                self.assertTrue(port.unproved_revocation_latched)
+                self.assertTrue(port.is_run_revoked(g1.run_id))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

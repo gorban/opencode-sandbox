@@ -382,10 +382,13 @@ def _run_bounded_io(
 ) -> tuple[bool, BaseException | None]:
     done = threading.Event()
     outcome: list[BaseException | None] = [None]
+    completed = False
 
     def _worker() -> None:
+        nonlocal completed
         try:
             fn()
+            completed = True
         except Exception as exc:
             outcome[0] = exc
         finally:
@@ -398,6 +401,8 @@ def _run_bounded_io(
         return False, TimeoutError(f"Bounded I/O exceeded {deadline_ms}ms deadline")
     if outcome[0] is not None:
         return False, outcome[0]
+    if not completed:
+        return False, RuntimeError("Bounded I/O worker aborted before completion")
     return True, None
 
 
