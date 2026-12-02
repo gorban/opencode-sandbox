@@ -1028,6 +1028,83 @@
       }
     },
     {
+      "id": "pl-restart-observe-only",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 2,
+      "now": "2026-11-25T15:42:30-06:00",
+      "seq": 530,
+      "parent": "pl-restart-paused",
+      "feeds": "run-pl-03 (observe_only) auto-resumed at 15:41:06 and is not on the card",
+      "variant_of": "pl-restart-paused",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-observe-only.json",
+        "query.workspace.header": "crew/pl-restart-observe-only.json",
+        "query.workspace.tree": "crew/pl-restart-observe-only.json",
+        "query.targets.list": "crew/pl-restart-observe-only.json",
+        "query.approvals.list": "crew/pl-restart-observe-only.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-observe-only.json",
+        "query.inbox.list": "crew/pl-restart-observe-only.json",
+        "query.workflows.list": "crew/pl-restart-observe-only.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-observe-only.json",
+        "query.workflow.definition:user/docs-lint": "crew/pl-restart-observe-only.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-observe-only.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-observe-only.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-observe-only.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-observe-only.json",
+        "query.workflow.run:run-pl-03": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-03:1": "crew/pl-restart-observe-only.json",
+        "query.run.surfaces:run-pl-03:2": "crew/pl-restart-observe-only.json"
+      }
+    },
+    {
+      "id": "pl-restart-twice-observe-only",
+      "world": "crew",
+      "origin": "m3.6-new",
+      "wave": 2,
+      "now": "2026-11-25T15:50:00-06:00",
+      "seq": 531,
+      "parent": "pl-restart-twice",
+      "feeds": "run-pl-03 auto-resumed again at 15:48:06 (generation 9)",
+      "variant_of": "pl-restart-twice",
+      "frames": {
+        "query.contract.describe": "crew/pl-restart-twice-observe-only.json",
+        "query.workspace.header": "crew/pl-restart-twice-observe-only.json",
+        "query.workspace.tree": "crew/pl-restart-twice-observe-only.json",
+        "query.targets.list": "crew/pl-restart-twice-observe-only.json",
+        "query.approvals.list": "crew/pl-restart-twice-observe-only.json",
+        "query.approval.get:apr-pl-02": "crew/pl-restart-twice-observe-only.json",
+        "query.approval.get:apr-pl-03": "crew/pl-restart-twice-observe-only.json",
+        "query.inbox.list": "crew/pl-restart-twice-observe-only.json",
+        "query.workflows.list": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.definition:builtin/prd-delivery-pipeline": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.definition:user/docs-lint": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.run:run-pl-01": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-01:1": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-01:2": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.run:run-pl-05": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-05:1": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-05:2": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.run:run-pl-02": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-02:1": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-02:2": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.run:run-pl-04": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-04:1": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-04:2": "crew/pl-restart-twice-observe-only.json",
+        "query.workflow.run:run-pl-03": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-03:1": "crew/pl-restart-twice-observe-only.json",
+        "query.run.surfaces:run-pl-03:2": "crew/pl-restart-twice-observe-only.json"
+      }
+    },
+    {
       "id": "empty",
       "world": "crew",
       "origin": "m3.6-new",
@@ -1321,6 +1398,10 @@
       "origin": "m3.6-new",
       "canary": "fx6c1dk3roxk46qqyy3cocwhr23dsvnf"
     },
+    "crew/pl-restart-observe-only.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1da6arq5ifanblh54i74rjgwyupj"
+    },
     "crew/pl-restart-paused.json": {
       "origin": "m3.6-new",
       "canary": "fx6c1ds366gsw4emy3v2vb4ckafruukn"
@@ -1332,6 +1413,10 @@
     "crew/pl-restart-reissued.json": {
       "origin": "m3.6-new",
       "canary": "fx6c1d52fzp2krihhn3ny6h6la2hv7sh"
+    },
+    "crew/pl-restart-twice-observe-only.json": {
+      "origin": "m3.6-new",
+      "canary": "fx6c1dn6uvzkg7yvjazeyzcjtvcqgpwj"
     },
     "crew/pl-restart-twice.json": {
       "origin": "m3.6-new",

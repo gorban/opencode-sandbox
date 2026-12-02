@@ -2070,7 +2070,8 @@ follows the approval of `pl-lease-pending`, and `pl-decision-open` (`run-pl-06`,
 `pl-decision-open-reject` variant) is a side fixture;
 `pl-resumed` follows `pl-restart-recovered`;
 `pl-restart-changed` and `pl-restart-twice` fork from `pl-restart-paused`, and `pl-restart-reissued`
-follows `pl-restart-changed`. The new screens take their remaining states from `empty`, `stale`
+follows `pl-restart-changed`; the Wave 2 `pl-restart-observe-only` and `pl-restart-twice-observe-only` are
+variants of `pl-restart-paused` and `pl-restart-twice`. The new screens take their remaining states from `empty`, `stale`
 (`as_of` four minutes before `now`) and `denied` (an error frame), which hold no workflow data.
 
 **(b) Lease approval.** A dashboard start is a proposal: `command.workflow.start`
@@ -2152,7 +2153,8 @@ Restart runs, scenarios and pairs are in
 `pl-restart-changed` the operator pauses `run-pl-05` at 15:42:40, after the card was shown, so the
 reissued card holds it apart as `operator_paused`. Scenarios:
 `pl-restart-paused`, `pl-restart-degraded`, `pl-restart-recovered`, `pl-restart-changed`,
-`pl-restart-reissued`, `pl-resumed`, `pl-restart-twice`. Pairs: `resume.approve.ok`,
+`pl-restart-reissued`, `pl-resumed`, `pl-restart-twice`, and the Wave 2 variants that add `run-pl-03`,
+`pl-restart-observe-only` and `pl-restart-twice-observe-only`. Pairs: `resume.approve.ok`,
 `.replay-same-key`, `.second-key` (`APPROVAL_NOT_PENDING`), `.stale-incarnation` and `.changed`
 (`CARD_SUPERSEDED`), `.held-apart-changed` (`CARD_SUPERSEDED`; skipped with
 `PENDING(prdn-held-apart-reread)` until PRD N's request 2 lands), `.degraded` (`STORE_DEGRADED`) and

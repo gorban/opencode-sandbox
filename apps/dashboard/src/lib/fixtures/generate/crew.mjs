@@ -149,6 +149,23 @@ def('pl-restart-twice', 'pl-restart-paused', 306, t('15:50'), 1, 'second restart
   runs: restartRuns({ r1: { log: [...rlog(t('15:33:10')), L(3, t('15:48:00'), 0, 'run_paused', 'ok')] }, r5: { log: [...rlog(t('15:34:10')), L(3, t('15:48:00'), 0, 'run_paused', 'ok')] } })
 }));
 
+// ---- run-pl-03: the observe_only run that auto-resumes at boot (Wave 2) --------------------------------------
+// `user/docs-lint` revision 3 is `observe_only`, so a restart does not pause it (prd_n1 Option A): it is `running` again at the
+// first boot after 15:41:00, takes the next generation of its world (6, then 9 after the second restart; crew/generation-log.json),
+// and is never on the resume card. Wave 1 compiles `builtin/*` only, so these are Wave 2 variants of the restart scenarios.
+const run3 = (generation, resumedAt) => ({
+  run_id: 'run-pl-03', instance: 'docs-lint-01', workflow_id: WF_DOCS, digest_key: `${WF_DOCS}/3`, title: 'Docs lint', status_text: 'Linting docs', autonomy: 'observe_only',
+  status: 'running', lease_state: 'active', generation, node_ref: 0, links: [], lanes: [],
+  log: [L(1, t('15:35:20'), 0, 'run_started', 'ok'), ...resumedAt.map((at, i) => L(i + 2, at, 0, 'run_resumed', 'ok'))]
+});
+def('pl-restart-observe-only', 'pl-restart-paused', 530, t('15:42:30'), 2, 'run-pl-03 (observe_only) auto-resumed at 15:41:06 and is not on the card', R({
+  approvals: [resume2()], runs: [...restartRuns(), run3(6, [t('15:41:06')])], epoch: E2, w2list: true
+}), { variant_of: 'pl-restart-paused' });
+def('pl-restart-twice-observe-only', 'pl-restart-twice', 531, t('15:50'), 2, 'run-pl-03 auto-resumed again at 15:48:06 (generation 9)', R({
+  approvals: [resume2({ status: 'stale' }), P.resumeCard({ id: 'apr-pl-03', runs: batchRuns(10, 11), held: HELD, epoch: E3, expires: t('16:18:30') })], epoch: E3, w2list: true,
+  runs: [...restartRuns({ r1: { log: [...rlog(t('15:33:10')), L(3, t('15:48:00'), 0, 'run_paused', 'ok')] }, r5: { log: [...rlog(t('15:34:10')), L(3, t('15:48:00'), 0, 'run_paused', 'ok')] } }), run3(9, [t('15:41:06'), t('15:48:06')])]
+}), { variant_of: 'pl-restart-twice' });
+
 // ---- generic states ---------------------------------------------------------------------------
 def('empty', null, 400, t('15:30'), 1, 'states sheet: empty', { sandboxes: [], approvals: [], inbox: [], runs: [], noProject: true, noWorkflows: true });
 def('stale', null, 401, t('15:34'), 1, 'states sheet: stale ("updated 4 min ago")', { sandboxes: [], approvals: [], inbox: [], runs: [], noProject: true, noWorkflows: true }, { as_of: t('15:30') });
@@ -236,7 +253,7 @@ function addRuns(F, st, okS) {
   for (const id of st.missingRuns ?? []) F[`query.workflow.run:${id}`] = err('UNAUTHORIZED');
   for (const r of st.runs ?? []) {
     F[`query.workflow.run:${r.run_id}`] = V.runFrame(r, okS);
-    const text = r.status === 'running' ? 'Lane ship in progress' : `Run ${r.status.replaceAll('_', ' ')}`;
+    const text = r.status_text ?? (r.status === 'running' ? 'Lane ship in progress' : `Run ${r.status.replaceAll('_', ' ')}`);
     const count = r.surface_count ?? 2;
     const page = (surface, next) => okS({ run_id: r.run_id, surface_count: count, surface, ...(next ? { next_cursor: pageCursor('surfaces', next) } : {}) });
     F[`query.run.surfaces:${r.run_id}:1`] = page(V.surfaceStatusCard(r, text), count > 1 ? 2 : 0);

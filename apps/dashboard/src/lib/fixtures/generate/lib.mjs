@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { canaryFor } from '../canary.ts';
 import { cleanListed } from '../clean.ts';
 import { sha256Hex } from '../digests.ts';
+import { checkDeclared } from '../patch.ts';
+import { GAP_INFO } from './gaps.mjs';
 
 export { canaryFor } from '../canary.ts';
 
@@ -68,6 +70,8 @@ export const gapUses = [];
 /** Every patch recorded for a frame, in order. */
 export const gapPatches = (frame) => (gapMarks.get(frame) ?? []).flatMap((m) => m.patch);
 export function G(gap, frame, patch) {
+  if (!GAP_INFO[gap]) throw new Error(`gap ${gap} has no description`);
+  checkDeclared(patch, GAP_INFO[gap].touches); // a patch outside what its gap declares fails the generator
   const list = gapMarks.get(frame) ?? [];
   list.push({ gap, patch });
   gapMarks.set(frame, list);

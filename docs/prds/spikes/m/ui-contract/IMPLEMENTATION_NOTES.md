@@ -20,7 +20,7 @@ lane's modules are at 100% line, branch, function and statement coverage.
 | Schema core | `contract/schema/common.schema.json`, `envelope.schema.json`, `queries.schema.json`, `events.schema.json`, `surface.schema.json`, `index.json`, `DIGEST`; `contract/schema-index.ts` and its CLI | 1.1, 1.2, 1.4 to 1.6, 2.1, 2.2, 4.1 |
 | Commands | `contract/schema/commands.schema.json` | 1.3, 4.3 |
 | Parsing and text | `contract/parse.ts`, `contract/unicode.ts`, `contract/schema/unicode-policy.json` | 2.2, 2.5, 4.1 |
-| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema | 3, DP-35 to DP-40 |
+| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema (the Wave 1 snapshot; wave 2 brings it to 157 files from `write-fixtures` and 45 scenarios) | 3, DP-35 to DP-40 |
 
 Not in wave 1: the lint (`contract/lint.ts`, L1 to L12), the generated TypeScript validators and
 types (`contract/generated/`), the conformance corpus (`fixtures/conformance/`), `contract/arming.ts`,
@@ -250,16 +250,23 @@ complete until the semantic layer enforces the rules listed under host question 
   `--check` modes.
 - The conformance corpus (`fixtures/conformance/`), including a depth-17 parse case.
 - The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
-- `contract/arming.ts` (DP-45).
+- done: `contract/arming.ts` (DP-45), with its spec: `ARMING_DWELL_MS`, the trusted-activation rule, and the
+  restore-without-new-activation rule. The foundation lane wires the DOM events (`keydown`, `keyup`, `pointerdown`,
+  `blur`, `click`) and the read cycle to it.
 - Fixture follow-ups:
-  - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
-    or `map` patch could hide a second defect);
+  - done: each gap declares the operations and paths it may touch (`touches` in `schema-gaps.json`,
+    written in `generate/gaps.mjs`). `patch.ts` refuses a step outside them, and also pins values: a
+    `map`'s rewrites, a `relabel`'s old and new value, a `delete`'s dropped value and a `truncate`'s
+    length and dropped elements. A `set` or `default` pins its path only;
   - done: `clean.ts` refuses any path under `conformance/`, which is written by hand,
     including through symlinks; its regression tests stay;
-  - `copy_back.py` proves that some live `run.sh` holds the stage, not that the caller is that
-    run; checking that inherited fd 9 is the stage's `.lock` would bind it to its own run;
-  - `patch.ts` should refuse a `set` at an array index past the end (today it leaves `null` holes,
-    which fail validation, so nothing is hidden);
+  - done: `copy_back.py` requires that its inherited fd 9 is the stage's `.lock` and is the descriptor
+    that holds the lock (same device and inode, and a `LOCK_EX|LOCK_NB` that only that descriptor
+    passes), so it runs only for the `run.sh` that holds the stage. `run.sh` checks only that fd 9 is the
+    same file (`-ef`) before it calls it; that it holds the lock is `copy_back.py`'s check;
+  - done: `patch.ts` refuses a `set` or `default` at an array index past the end, and a `delete` of
+    an array element, which would leave `null` holes;
   - a separate PENDING pair for `resolve.shape.decision-frame`;
-  - the `run-pl-03` restart scenario;
+  - done: the `run-pl-03` restart scenario, as the Wave 2 variants `pl-restart-observe-only` (generation
+    6) and `pl-restart-twice-observe-only` (generation 9);
   - the approval-twin anchors, once the oracle PR lands.
