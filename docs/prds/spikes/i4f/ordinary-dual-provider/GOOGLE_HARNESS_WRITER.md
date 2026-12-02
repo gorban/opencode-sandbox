@@ -434,8 +434,9 @@ tools are denied as a first layer, and they have nothing to act on.
 (H3, H5). It does not hold for attempts: the model may try built-ins, and a denied attempt wastes a round
 and can degrade the answer. Requirement 7 asks for zero native attempts, and under the default agent that
 count cannot be met with this build. Requirement 7 is **not met**, and the route stays closed pending
-decision (h): a custom agent that removes the declarations, an operator decision to accept denied
-attempts, or a different pinned build.
+decision (h): a custom agent proven on the exact build to remove both native declarations and dispatch
+paths, an operator decision to accept denied attempts only after an independently reviewed complete-
+coverage instrument qualifies, or a different pinned build with the same qualification.
 
 ### 2.3 What OpenCode's suite means here
 
@@ -1415,7 +1416,7 @@ effect-based counts as the primary gates.
 
 | Baseline count | Count | Measured where | Fails the run when |
 |---|---|---|---|
-| ACP callbacks | H1 | Independent tap on the holder pipe, counting actual frames and not parsed methods | Any `fs/*`, `terminal/*`, unlisted method, unknown update kind or permission request that is not for a declared `opencode/*` tool (any permission request when the switch is off) |
+| ACP callbacks | H1 | Independent unprivileged framing tap on the holder pipe, separate from the parser and privileged controller, counting actual frames and not parsed methods | Any `fs/*`, `terminal/*`, unlisted method, unknown update kind or permission request that is not for a declared `opencode/*` tool (any permission request when the switch is off) |
 | Native tool attempts, including denied | H2 | ACP `tool_call` and update events, the harness log when it records denials, and the build-level measurement below | Any tool event whose tool is not a declared `opencode/*` tool (any tool event when the switch is off) |
 | Native executions | H3 | Confinement audit scoped to the holder cgroup (every exec after start, and open, write and connect outside the allowlist), independent of ACP | Any exec after start in text-only mode, including the pinned binary; with the switch on, any exec other than exactly one exec of the shim per MCP session; any write outside the non-secret profile state; any connect except the forwarder loopback. A blocked direct connect to a destination in the approved expected-blocked set is counted as E and is not a failure of this count |
 | Upstream tool declarations or invocations | H4 | Offline, against a fake upstream, for the exact binary digest, settings hash and MCP set. Live, only indirectly | The measured declaration set differs from the approved set, or any input to that measurement changed since it was taken |
@@ -1525,12 +1526,13 @@ design keeps that rule and adapts it to tool rounds.
 
 ### 7.5 Failing and unavailable counters
 
-A run fails if any harness count is above zero (a blocked attempt in the expected set counts as E and fails
-only above its ceiling, 7.2), any mediated counters disagree, any bound is
-exceeded, or any live counter or its instrument is unavailable or unreadable. Exposure stays held
-when the outcome is ambiguous, as in the baseline. Every counter is first proven against a fake
-harness that performs the forbidden action, to show it can fire, and then against the pinned build
-and fake upstream, before any live run.
+A run fails if H1 records a forbidden callback, H3 or H5 records a forbidden effect (including a blocked
+direct connection outside the approved E set), an E count exceeds its approved ceiling (7.2), mediated
+counters disagree, any bound is exceeded, or a required live counter or its instrument is unavailable or
+unreadable. H2 and H4 follow the build-qualification rules in 7.2 and 7.6; they are not live zero counts.
+Exposure stays held when the outcome is ambiguous, as in the baseline. Each required live counter is
+first proven against a fake harness that performs the forbidden action, to show it can fire, and then
+against the pinned build and fake upstream, before any live run.
 
 ### 7.6 Live counts and build qualification
 
