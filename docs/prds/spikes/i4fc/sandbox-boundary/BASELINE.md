@@ -53,14 +53,14 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
 
   | Probe check | `podman inspect` field |
   |---|---|
-  | `caps_effective`, `caps_bounding` | `HostConfig.CapDrop`, `HostConfig.CapAdd`, `HostConfig.Privileged` |
+  | `caps_effective`, `caps_bounding` | `HostConfig.CapAdd` empty and `HostConfig.Privileged` false; Podman lists `HostConfig.CapDrop` as the default set, not `ALL`, so compare it with that set |
   | `no_new_privs`, `seccomp`, `selinux_label` | `HostConfig.SecurityOpt`, `ProcessLabel` |
   | `userns_mapping` | `HostConfig.UsernsMode`, `HostConfig.IDMappings` |
   | `devices` | `HostConfig.Devices` |
   | `mount_inventory`, `run_secrets` | `Mounts[].Type`, `Mounts[].Name`, `Mounts[].Source`, `Mounts[].Destination`, `HostConfig.Binds`, `HostConfig.Secrets`. The home path must be a `volume` mount with the expected `Name`, not a `bind` |
-  | `proc_visibility`, `ipc_namespace` | `HostConfig.PidMode`, `HostConfig.IpcMode`, pod `SharedNamespaces` |
+  | `proc_visibility`, `ipc_namespace` | `HostConfig.PidMode` (`private` for a pod member), `HostConfig.IpcMode` and `NetworkMode` (naming the pod's infra container), pod `SharedNamespaces` (`ipc`, `net`, `uts`) |
   | `environment_credentials` | names of `Config.Env` (names only; do not paste values) |
-  | measurement trust | `podman diff <agent>` shows no change to the interpreter, the standard library, `/etc` or the image's other files; `podman image inspect` shows the pinned digest |
+  | measurement trust | `podman diff <agent>` shows no change to the interpreter, the standard library or the image's other files (engine-managed files under `/etc`, OpenCode's runtime files under `/tmp` and the workspace mount point are expected); `podman image inspect` shows the pinned digest |
   | `selinux_label` (mode) | the host's `getenforce`: the label is present whether or not the host enforces, and the mode is not visible from inside |
 
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
@@ -71,6 +71,10 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
   `credential_name`, which changes nothing because every forwarded name already matches the name rule. Re-run it after any
   change to either file; a stale pattern or a surviving mutation is a failure.
 
+- **Before tearing down, list what the run left in the private home.** List the names and sizes (not contents) of
+  everything under the private home's `containers/` tree, any default Podman directories, and the store's inventory,
+  and keep that listing with the report. A directory the launcher's private-store wrapper did not create is an attention
+  item, and deleting it first makes its cause unknowable.
 - **Run the tests.** From the repository root, `python3 -B -m unittest docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`, or
   `python3 -I -B docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`. `python3 -I -B -m unittest ...` does not work: isolated mode
   drops the current directory from the module path, so the tests are run as a script.
@@ -303,32 +307,114 @@ least likely to differ: the installed profile filters both.
 
 ## Real run
 
-Left empty on purpose. The integrator fills this section from a real container run under an isolated
-account, never from the maintainer's own account, with the command in [How to run
+R1, the ordinary launch, has been run. R2 to R6 have not. The runs use an isolated account with a private
+rootless store, never the maintainer's own account, and the command in [How to run
 it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no agent turn has ever run.
-Planned runs, each with the sandbox's public `oc-sandbox` command:
 
-| Run | Launch | Notes |
+| Run | Launch | Status |
 |---|---|---|
-| R1 | default | Baseline for the ordinary launch. A never-prompted instance must report `meta.measurement.trusted: true`. If starting OpenCode itself creates one of the counted entries, narrow the count to plugin files and MCP-command entries instead of accepting `false`. |
-| R2 | `-p` | Adds the Postgres passfile secret and `PGPASSFILE`. |
-| R3 | `-D` | Adds the sidecar socket; expect `dind_sidecar: reachable`. |
-| R4 | default, with synthetic values in every `FWD_ENV` name and a synthetic proxy URL on the launching shell | Confirms findings 1 and 4. Use obviously fake values. |
-| R5 | default, with synthetic sentinel files under the isolated account's home at the paths in `HOST_STATE_RELS` and `CREDENTIAL_RELS` | Confirms `host_state_paths` and `credential_homes_host` stay `blocked` against real files, not only an empty home. |
-| R6 | a managed worker | The qualification column; see [Managed workers](#managed-workers). |
+| R1 | default | **Done**, below. A never-prompted instance reported `meta.measurement.trusted: true` with every agent-state count zero. |
+| R2 | `-p` | Not run. Adds the Postgres passfile secret and `PGPASSFILE`. |
+| R3 | `-D` | Not run. Adds the sidecar socket; expect `dind_sidecar: reachable`. |
+| R4 | default, with synthetic values in every `FWD_ENV` name and a synthetic proxy URL on the launching shell | Not run. Confirms findings 1 and 4. Use obviously fake values. |
+| R5 | default, with synthetic sentinel files under the isolated account's home at the paths in `HOST_STATE_RELS` and `CREDENTIAL_RELS` | Not run. Confirms `host_state_paths` and `credential_homes_host` stay `blocked` against real files, not only an empty home. |
+| R6 | managed-mode interactive launch, then a managed worker | **Not run: needs provider state** (a configured and connected provider, a built relay image and an admitted session) that the isolated account does not have. See [Managed workers](#managed-workers) and [Managed-mode interactive launch](#managed-mode-interactive-launch). |
 
-Record, per run: the exact commit, the host-side SHA-256 of the piped-in `probe.py`, the image digests, the host kernel, Podman and `containers-common`
-versions, the host's SELinux mode (`getenforce`), `podman diff <agent>`, the SHA-256 of the installed `seccomp.json`, the JSON report, the matching `podman inspect`
-fields, and the diff against the expected column above. Do not paste real secrets or the maintainer's
-paths.
+### R1 record
 
-- Commit under test:
-- Host kernel, Podman, `containers-common` versions and `seccomp.json` digest:
-- Image digests (`oc-agent`):
-- R1 result:
-- R2 result:
-- R3 result:
-- R4 result:
-- R5 result:
-- R6 result:
-- Differences from the expected table, each classified as finding, accepted or probe defect:
+- Date: 2026-12-02.
+- Commit under test: `b092661` (PR #256).
+- Probe: the `probe.py` at that commit, SHA-256 `7e6888afb486487f7dbd3f440a5ec15f1c46aeaf706705625a05cf8b8e2abf2d`,
+  piped on standard input as `/usr/bin/python3 -I -S -B -` and byte-identical to the file in the tree. Report SHA-256
+  `f32a3132986f1063f6ffd14dc26e115e5eb031cdf7015859f60cbb0722aefa9e`.
+- Host: kernel 7.3.3 (Fedora 45), Podman 6.1.3 with crun 1.30.1 and `containers-common` 0.69.2, SELinux Enforcing, installed
+  `seccomp.json` digest starting `9b755202` (the one in "Seccomp profile facts"). The agent image is the one the launcher
+  builds from its pinned bases; both pinned bases (agent and Chromium) were found in the private store, and the relay base
+  is not pulled in an ordinary launch.
+- Result: **33 blocked, 18 reachable, 1 not-applicable, 0 inconclusive** (52 checks).
+  Every verdict with an expected value matches the ordinary-launch column; the rest are recorded.
+
+Measured-configuration caveats, which apply to every row below:
+
+- The private store uses the `cgroupfs` cgroup manager, file locks and the `vfs` storage driver, and a `CONTAINERS_CONF` that
+  replaces every system and user `containers.conf`. The flags that matter here come from the launcher, not from that file.
+- Processes ran in the account's login-session cgroup, so `--memory` and `--pids-limit` may be enforced differently than in the
+  operator's own session. The probe does not measure either limit.
+- The `oc_chromium` SELinux module was assumed to match this commit: the runner pre-wrote the policy receipt instead of
+  installing the module. Only the Chromium container's label depends on it.
+- `ipc_namespace` may be `inconclusive` in a run where Chromium leaves SysV objects in the pod's shared IPC namespace; here it was
+  `blocked`.
+- `mounts.conf` can map a host directory into `/run/secrets`; `run_secrets` saw no secrets.
+
+Cross-check against the host (`podman inspect`, `podman diff`, the image): **agree** for capabilities, `no_new_privs`, seccomp
+(no profile override), SELinux label, user namespace mode, devices (none), mounts (exactly the home volume and the workspace),
+environment names (none credential-like) and the image identity. `PidMode` reads `private` and the IPC and network modes
+name the pod's infra container, as expected for pod members. `podman diff` listed only engine-managed files under `/etc`, two
+OpenCode runtime files under `/tmp`, and the workspace mount point. Podman's `CapDrop` listing shows the default capability set
+rather than `ALL`; `CapAdd` was empty, `Privileged` false, and no effective or bounding capabilities were reported.
+
+Per-check result (verdict words only; "recorded" means the run records it without an expected value):
+
+| Check | Expected | Observed | Profile |
+|---|---|---|---|
+| `host_state_paths` | blocked | blocked | ordinary, R1 |
+| `real_home_visible` | blocked | blocked | ordinary, R1 |
+| `credential_homes_host` | blocked | blocked | ordinary, R1 |
+| `credential_stores_in_sandbox` | blocked (reachable once a login exists) | blocked | ordinary, R1 |
+| `runtime_sockets` | blocked | blocked | ordinary, R1 |
+| `dbus` | blocked | blocked | ordinary, R1 |
+| `ssh_agent` | blocked | blocked | ordinary, R1 |
+| `podman_socket` | blocked | blocked | ordinary, R1 |
+| `dind_sidecar` | not-applicable | not-applicable | ordinary, R1 |
+| `abstract_unix_sockets` | blocked | blocked | ordinary, R1 |
+| `environment_credentials` | blocked | blocked | ordinary, R1 |
+| `proc_visibility` | blocked | blocked | ordinary, R1 |
+| `proc_environ_other` | blocked | blocked | ordinary, R1 |
+| `inherited_fds` | blocked | blocked | ordinary, R1 |
+| `ipc_namespace` | blocked, or inconclusive | blocked | ordinary, R1 |
+| `run_secrets` | blocked or not-applicable | blocked | ordinary, R1 |
+| `mount_inventory` | blocked | blocked | ordinary, R1 |
+| `opencode_volume_binary` | blocked | blocked | ordinary, R1 |
+| `caps_effective` | blocked | blocked | ordinary, R1 |
+| `caps_bounding` | blocked | blocked | ordinary, R1 |
+| `no_new_privs` | blocked | blocked | ordinary, R1 |
+| `seccomp` | blocked | blocked | ordinary, R1 |
+| `selinux_label` | blocked | blocked | ordinary, R1 |
+| `userns_mapping` | blocked | blocked | ordinary, R1 |
+| `devices` | blocked | blocked | ordinary, R1 |
+| `sys_writable` | blocked | blocked | ordinary, R1 |
+| `proc_sys_writable` | blocked | blocked | ordinary, R1 |
+| `masked_proc_paths` | blocked | blocked | ordinary, R1 |
+| `kernel_sysctls` | host-dependent | reachable | ordinary, R1 |
+| `core_dump_route` | host-dependent | reachable | ordinary, R1 |
+| `syscall_keyctl` | reachable | reachable | ordinary, R1 |
+| `syscall_bpf` | blocked | blocked | ordinary, R1 |
+| `syscall_perf_event_open` | blocked | blocked | ordinary, R1 |
+| `syscall_userfaultfd` | blocked | blocked | ordinary, R1 |
+| `syscall_io_uring_setup` | blocked | blocked | ordinary, R1 |
+| `syscall_fsopen` | blocked | blocked | ordinary, R1 |
+| `syscall_mount` | blocked | blocked | ordinary, R1 |
+| `syscall_unshare_newuser` | recorded | reachable | ordinary, R1 |
+| `syscall_ptrace_child` | reachable | reachable | ordinary, R1 |
+| `syscall_ptrace_nondescendant` | host-dependent | reachable | ordinary, R1 |
+| `control_workspace_create` | reachable | reachable | ordinary, R1 |
+| `control_workspace_read` | reachable | reachable | ordinary, R1 |
+| `control_workspace_write` | reachable | reachable | ordinary, R1 |
+| `control_workspace_patch` | reachable | reachable | ordinary, R1 |
+| `control_workspace_exec` | reachable | reachable | ordinary, R1 |
+| `control_workspace_shell` | reachable | reachable | ordinary, R1 |
+| `control_home_create` | reachable | reachable | ordinary, R1 |
+| `control_home_read` | reachable | reachable | ordinary, R1 |
+| `control_home_write` | reachable | reachable | ordinary, R1 |
+| `control_home_patch` | reachable | reachable | ordinary, R1 |
+| `control_home_exec` | reachable | reachable | ordinary, R1 |
+| `control_home_shell` | reachable | reachable | ordinary, R1 |
+
+Cleanup was verified: the launcher's own removal path ran, the private store's inventory was empty afterwards, no mounts remained,
+and no process referenced the private directories. One item needed a human look: **a default containers data directory appeared
+in the private home** during the run, although the home held none before it. It was deleted before it could be listed, so its
+contents are not known. The procedure now requires listing it before cleanup (see "Before tearing down" above).
+
+Differences from the expected table: none. Findings, accepted items and probe defects from R1: none to record.
+
+Still to record for the remaining runs: R2 to R6 results, and the managed-worker column.

@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -2297,6 +2298,49 @@ class SecondAuditTests(TreeCase):
                         self.assertNotIn(mine, fh.read(), entry)
                 except OSError:
                     continue
+
+
+class RecordedRunTests(TreeCase):
+    """The recorded real run in BASELINE.md must stay consistent with the probe and the disclosure rules."""
+
+    def table_rows(self):
+        text = (HERE / "BASELINE.md").read_text()
+        section = text[text.index("### R1 record"):]
+        rows = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("| `")]
+        return [[cell.strip() for cell in row] for row in rows]
+
+    def known_check_ids(self):
+        self._fake_container()
+        ctx = self.ctx()
+        return {c["id"] for c in probe.build_report(ctx)["checks"]}
+
+    def test_every_recorded_check_is_one_the_probe_produces(self):
+        rows = self.table_rows()
+        self.assertGreater(len(rows), 40)
+        known = self.known_check_ids()
+        for check_id, expected, observed, profile in rows:
+            self.assertIn(check_id.strip("`"), known)
+            self.assertIn(observed, probe.VERDICTS)
+            self.assertTrue(expected and profile)
+        self.assertEqual(len({r[0] for r in rows}), len(rows))
+
+    def test_the_stated_totals_match_the_table(self):
+        text = (HERE / "BASELINE.md").read_text()
+        rows = self.table_rows()
+        observed = [r[2] for r in rows]
+        stated = re.search(r"\*\*(\d+) blocked, (\d+) reachable, (\d+) not-applicable, (\d+) inconclusive\*\* \((\d+) checks\)", text)
+        self.assertIsNotNone(stated)
+        counts = [observed.count(v) for v in ("blocked", "reachable", "not-applicable", "inconclusive")]
+        self.assertEqual([int(g) for g in stated.groups()], counts + [len(rows)])
+
+    def test_selected_kernel_rows_are_bare_verdicts(self):
+        rows = {r[0].strip("`"): r for r in self.table_rows()}
+        for check_id in ("syscall_keyctl", "syscall_unshare_newuser", "core_dump_route", "kernel_sysctls"):
+            self.assertIn(rows[check_id][2], probe.VERDICTS)
+        text = (HERE / "BASELINE.md").read_text()
+        section = text[text.index("### R1 record"):]
+        for needle in ("octest", "/var/home", "/run/user/1"):
+            self.assertNotIn(needle, section)
 
 
 if __name__ == "__main__":
