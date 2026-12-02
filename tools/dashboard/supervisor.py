@@ -1,5 +1,5 @@
-# Copied whole from tools/ci/supervisor.py at origin commit 23ba920c5577171ed00c848b3169c9fb19d2893e
-# (git blob 4d2808172d8b2b032ef18bae9096e3470f242faa, unchanged since ddb54bd). The dashboard keeps its own
+# Copied whole from tools/ci/supervisor.py: origin commit 23ba920c5577171ed00c848b3169c9fb19d2893e, with the cleanup
+# handler of Supervisor.execute narrowed in PR 235 (git blob 080ec7d7c555a225df323737f159ed2ced81285e; the file at the origin commit was blob 4d2808172d8b2b032ef18bae9096e3470f242faa). The dashboard keeps its own
 # copy so nothing is imported from tools/ci. A later fix to the original is NOT picked up automatically:
 # `toolchain.py ci-notices` prints a notice when the original differs from this origin, and the fix is
 # ported here by hand. The bytes after this header are those of the original and a test pins them.
@@ -147,7 +147,7 @@ class Supervisor:
             if not self.drained:
                 try:
                     self.drain(process)
-                except BaseException as cleanup:
+                except Exception as cleanup:
                     exc.add_note(f'Child cleanup could not be verified: {cleanup}')
             raise
 

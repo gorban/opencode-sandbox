@@ -22,7 +22,6 @@ class); `--explain` and `--full` are local only and refuse when GITHUB_ACTIONS i
 
 import argparse
 import base64
-import binascii
 import concurrent.futures
 import datetime
 import hashlib
@@ -54,6 +53,13 @@ OSV = 'https://api.osv.dev'
 USER_AGENT = 'dashboard-lock-review/1'
 ALLOWED_HOSTS = ('registry.npmjs.org', 'api.osv.dev')
 KEYS_URL = REGISTRY + '/-/npm/v1/keys'
+
+PACKAGE_NAME = 'package.json'
+LOCK_NAME = 'package-lock.json'
+POLICY_NAME = 'review-policy.json'
+STAMP_NAME = 'package-lock.review.json'
+NAME_AT_VERSION = '%s@%s'
+REGISTRY_DETAIL = 'registry %s'
 
 MIN_AGE_DAYS = 7
 WINDOW_DAYS = 3          # a T pull request: today - 3 d <= stamp.review_date <= today
@@ -202,19 +208,22 @@ class Report:
             return 2
         return 0
 
+    @staticmethod
+    def _location(f, ci, base_nvs):
+        """(where, extra) of one finding's line."""
+        if f.rule.startswith(('L-', 'R-')):
+            if ci and f.subject and f.subject in base_nvs:
+                return '-', ' (run --explain locally)'
+            if f.subject:
+                return clean(f.subject), ''
+            return clean(f.key) or '-', ''
+        return clean(f.key or f.subject) or '-', ''
+
     def lines(self, ci=True, explain=False, base_nvs=frozenset()):
         out = []
         for f in self.findings:
-            if f.rule.startswith('L-') or f.rule.startswith('R-'):
-                if ci and f.subject and f.subject in base_nvs:
-                    where, extra = '-', ' (run --explain locally)'
-                elif f.subject:
-                    where, extra = clean(f.subject), ''
-                else:
-                    where, extra = clean(f.key) or '-', ''
-            else:
-                where, extra = clean(f.key or f.subject) or '-', ''
-            line = 'FAIL %s %s: %s%s' % (f.rule, where, RULES[f.rule], extra)
+            where, extra = self._location(f, ci, base_nvs)
+            line ='FAIL %s %s: %s%s' % (f.rule, where, RULES[f.rule], extra)
             if explain and f.detail:
                 line += ' [' + clean(f.detail, 400) + ']'
             out.append(line)
@@ -480,33 +489,52 @@ def cvss3_score(vector):
     return _roundup(min(1.08 * (impact + expl), 10)) if scope_changed else _roundup(min(impact + expl, 10))
 
 
+def _names_malware(doc):
+    """True when the advisory's id or one of its aliases is a malware id (MAL-)."""
+    ids = [doc.get('id')] + [a for a in (doc.get('aliases') or []) if isinstance(a, str)]
+    return any(isinstance(i, str) and i.startswith('MAL-') for i in ids)
+
+
+def _database_severity(sev):
+    """'block' or 'inform' for the severity word of database_specific; None when it is not a word that decides."""
+    if not isinstance(sev, str):
+        return None
+    sev = sev.upper()
+    if sev in ('HIGH', 'CRITICAL'):
+        return 'block'
+    if sev in ('LOW', 'MODERATE', 'MEDIUM'):
+        return 'inform'
+    return None
+
+
+def _best_cvss(items):
+    """The highest CVSS 3 base score among the severity items that can be read, or None."""
+    best = None
+    for item in items or []:
+        if isinstance(item, dict):
+            score = cvss3_score(item.get('score'))
+            if score is not None:
+                best = score if best is None else max(best, score)
+    return best
+
+
 def classify_vuln(doc):
     """'block' (L-ADVISORY), 'inform' (moderate or low) or 'ignore' (withdrawn)."""
     if not isinstance(doc, dict):
         return 'block'
     if doc.get('withdrawn'):
         return 'ignore'
-    ids = [doc.get('id')] + [a for a in (doc.get('aliases') or []) if isinstance(a, str)]
-    if any(isinstance(i, str) and i.startswith('MAL-') for i in ids):
+    if _names_malware(doc):
         return 'block'
     db = doc.get('database_specific')
     db = db if isinstance(db, dict) else {}
     cwes = db.get('cwe_ids')
     if isinstance(cwes, list) and 'CWE-506' in cwes:
         return 'block'
-    sev = db.get('severity')
-    if isinstance(sev, str):
-        sev = sev.upper()
-        if sev in ('HIGH', 'CRITICAL'):
-            return 'block'
-        if sev in ('LOW', 'MODERATE', 'MEDIUM'):
-            return 'inform'
-    best = None
-    for item in doc.get('severity') or []:
-        if isinstance(item, dict):
-            score = cvss3_score(item.get('score'))
-            if score is not None:
-                best = score if best is None else max(best, score)
+    verdict = _database_severity(db.get('severity'))
+    if verdict is not None:
+        return verdict
+    best = _best_cvss(doc.get('severity'))
     if best is not None:
         return 'block' if best >= 7.0 else 'inform'
     return 'block'     # an advisory whose severity cannot be read is not waved through
@@ -545,13 +573,13 @@ class HttpNetwork:
             if exc.code == 404:
                 return None
             raise Unreachable('http status %d' % exc.code)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (OSError, ValueError) as exc:               # URLError is an OSError
             raise Unreachable('request failed: %s' % type(exc).__name__)
         if len(raw) > limit:
             raise Unreachable('response too large')
         try:
             return strict_json(raw, limit)
-        except (ValueError, UnicodeDecodeError):
+        except ValueError:                  # UnicodeDecodeError is a ValueError
             raise Unreachable('response is not JSON')
 
     def packument(self, name):
@@ -580,16 +608,16 @@ class LockInfo:
         self.ok = False
 
 
-def analyse_lock(data, rep, prefix=''):
+def analyse_lock(data, rep):
     """Parse the lock and judge the structural rules over the whole lock. Findings go to rep."""
     info = LockInfo()
     try:
         obj = strict_json(data, LOCK_LIMIT)
-    except (ValueError, UnicodeDecodeError) as exc:
-        rep.fail(S_LOCK_PARSE, 'package-lock.json', detail=str(exc)[:100])
+    except ValueError as exc:                   # UnicodeDecodeError is a ValueError
+        rep.fail(S_LOCK_PARSE, LOCK_NAME, detail=str(exc)[:100])
         return info
     if not isinstance(obj, dict):
-        rep.fail(S_LOCK_PARSE, 'package-lock.json')
+        rep.fail(S_LOCK_PARSE, LOCK_NAME)
         return info
     info.obj = obj
     if type(obj.get('lockfileVersion')) is not int or obj['lockfileVersion'] != 3:
@@ -601,51 +629,68 @@ def analyse_lock(data, rep, prefix=''):
     if not isinstance(pkgs, dict) or not isinstance(pkgs.get(''), dict):
         rep.fail(S_LOCK_SHAPE, 'packages')
         return info
+    _report_case_collisions(rep, pkgs)
+    for key, entry in pkgs.items():
+        if key == '':
+            continue
+        judged = _judge_lock_entry(rep, key, entry)
+        if judged is None:
+            continue
+        name, version = judged
+        info.entries[key] = (name, version, entry)
+        info.names.add(name)
+        info.nvs.add(NAME_AT_VERSION % (name, version))
+    info.ok = True
+    return info
+
+
+def _report_case_collisions(rep, pkgs):
+    """S-LOCK-CASE for each key that differs from an earlier key only in its case."""
     seen_lower = {}
     for key in pkgs:
         low = key.lower()
         if low in seen_lower and seen_lower[low] != key:
             rep.fail(S_LOCK_CASE, key, detail='collides with ' + seen_lower[low])
         seen_lower.setdefault(low, key)
-    for key, entry in pkgs.items():
-        if key == '':
-            continue
-        names = package_names(key) if isinstance(key, str) else None
-        if names is None:
-            rep.fail(S_LOCK_KEY, key)
-            continue
-        if not isinstance(entry, dict):
-            rep.fail(S_ENTRY_KIND, key, detail='not an object')
-            continue
-        name = names[-1]
-        version = entry.get('version')
-        bad = False
-        version_ok = isinstance(version, str) and bool(VERSION_RE.fullmatch(version))
-        if not version_ok:
-            rep.fail(S_ENTRY_VERSION, key)
-            bad = True
-        if entry.get('link') or entry.get('inBundle') or entry.get('bundled') \
-                or 'bundleDependencies' in entry or 'bundledDependencies' in entry \
-                or ('name' in entry and entry['name'] != name):
-            rep.fail(S_ENTRY_KIND, key)
-            bad = True
-        if version_ok and entry.get('resolved') != canonical_resolved(name, version):
-            rep.fail(S_ENTRY_RESOLVED, key)
-            bad = True
-        integ = entry.get('integrity')
-        if not isinstance(integ, str) or not INTEGRITY_RE.fullmatch(integ):
-            rep.fail(S_ENTRY_INTEGRITY, key)
-            bad = True
-        if 'hasInstallScript' in entry and not isinstance(entry['hasInstallScript'], bool):
-            rep.fail(S_ENTRY_KIND, key, detail='hasInstallScript is not a boolean')
-            bad = True
-        if bad:
-            continue
-        info.entries[key] = (name, version, entry)
-        info.names.add(name)
-        info.nvs.add('%s@%s' % (name, version))
-    info.ok = True
-    return info
+
+
+def _entry_is_special(entry, name):
+    """True for a link, a bundled entry, or an entry whose `name` is not the one its path gives."""
+    return bool(entry.get('link') or entry.get('inBundle') or entry.get('bundled')
+                or 'bundleDependencies' in entry or 'bundledDependencies' in entry
+                or ('name' in entry and entry['name'] != name))
+
+
+def _judge_lock_entry(rep, key, entry):
+    """Judge the shape of one lock entry (findings go to rep): (name, version) when it passed every rule, None otherwise."""
+    names = package_names(key) if isinstance(key, str) else None
+    if names is None:
+        rep.fail(S_LOCK_KEY, key)
+        return None
+    if not isinstance(entry, dict):
+        rep.fail(S_ENTRY_KIND, key, detail='not an object')
+        return None
+    name = names[-1]
+    version = entry.get('version')
+    bad = False
+    version_ok = isinstance(version, str) and bool(VERSION_RE.fullmatch(version))
+    if not version_ok:
+        rep.fail(S_ENTRY_VERSION, key)
+        bad = True
+    if _entry_is_special(entry, name):
+        rep.fail(S_ENTRY_KIND, key)
+        bad = True
+    if version_ok and entry.get('resolved') != canonical_resolved(name, version):
+        rep.fail(S_ENTRY_RESOLVED, key)
+        bad = True
+    integ = entry.get('integrity')
+    if not isinstance(integ, str) or not INTEGRITY_RE.fullmatch(integ):
+        rep.fail(S_ENTRY_INTEGRITY, key)
+        bad = True
+    if 'hasInstallScript' in entry and not isinstance(entry['hasInstallScript'], bool):
+        rep.fail(S_ENTRY_KIND, key, detail='hasInstallScript is not a boolean')
+        bad = True
+    return None if bad else (name, version)
 
 
 def lock_counts(info):
@@ -677,7 +722,7 @@ def entry_context(key, name, version, direct, allow):
     carried_keys, never by re-judging the entry (a record cannot decide whether its own package is judged)."""
     return (key == 'node_modules/' + name and name in direct,
             json.dumps(allow.get(name, '<absent>'), sort_keys=True),
-            json.dumps(allow.get('%s@%s' % (name, version), '<absent>'), sort_keys=True))
+            json.dumps(allow.get(NAME_AT_VERSION % (name, version), '<absent>'), sort_keys=True))
 
 
 def context_delta(info, base, head_inputs, base_inputs):
@@ -779,12 +824,12 @@ def load_policy(data, today, rep):
     start = len(rep.findings)
     try:
         obj = strict_json(data, SMALL_LIMIT)
-    except (ValueError, UnicodeDecodeError) as exc:
-        rep.fail(S_POLICY_FORMAT, 'review-policy.json', detail=str(exc)[:100])
+    except ValueError as exc:                   # UnicodeDecodeError is a ValueError
+        rep.fail(S_POLICY_FORMAT, POLICY_NAME, detail=str(exc)[:100])
         return pol
     if not isinstance(obj, dict) or set(obj) != set(POLICY_KEYS) or obj.get('schema') != 1 \
             or isinstance(obj.get('schema'), bool):
-        rep.fail(S_POLICY_FORMAT, 'review-policy.json', detail='keys or schema')
+        rep.fail(S_POLICY_FORMAT, POLICY_NAME, detail='keys or schema')
         return pol
     pol.obj = obj
     lic = obj['licences']
@@ -793,7 +838,14 @@ def load_policy(data, today, rep):
         rep.fail(S_POLICY_FORMAT, 'licences', detail='the licence allowlist is the fixed list of lock_review.py; a licence outside it needs a licence exception record')
     else:
         pol.licences = list(lic)
-    keys = obj['registry_keys']
+    _load_policy_keys(obj['registry_keys'], rep, pol)
+    _load_policy_records(obj['exceptions'], today, rep, pol)
+    pol.ok = len(rep.findings) == start
+    return pol
+
+
+def _load_policy_keys(keys, rep, pol):
+    """The registry keys of the policy into pol.keys; a malformed or repeated key is a finding."""
     if not isinstance(keys, list) or not keys:
         rep.fail(S_POLICY_KEYS, 'registry_keys', detail='empty or not a list')
         keys = []
@@ -807,7 +859,10 @@ def load_policy(data, today, rep):
             continue
         der = base64.b64decode(k['key'])
         pol.keys[k['keyid']] = {'point': spki_point(der), 'expires': k['expires'], 'raw': k}
-    recs = obj['exceptions']
+
+
+def _load_policy_records(recs, today, rep, pol):
+    """The exception records of the policy into pol.records; a malformed, repeated or too long-lived record is a finding."""
     if not isinstance(recs, list):
         rep.fail(S_POLICY_EXC, 'exceptions', detail='not a list')
         recs = []
@@ -824,8 +879,6 @@ def load_policy(data, today, rep):
         pol.records[key] = rec
         if cap is not None and parse_date(rec['expiry']) > cap:
             rep.fail(S_POLICY_EXPIRY, 'exceptions', detail='%s@%s expires %s' % (rec['name'], rec['version'], rec['expiry']))
-    pol.ok = len(rep.findings) == start
-    return pol
 
 
 def registry_key_problem(k):
@@ -837,7 +890,7 @@ def registry_key_problem(k):
         return 'keyid or key is not a string of the expected form'
     try:
         der = base64.b64decode(k['key'], validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:                          # binascii.Error is a ValueError
         return 'key is not base64'
     if spki_point(der) is None:
         return 'key is not a P-256 SubjectPublicKeyInfo on the curve'
@@ -876,12 +929,12 @@ def load_stamp(data, rep):
     st = Stamp()
     try:
         obj = strict_json(data, SMALL_LIMIT)
-    except (ValueError, UnicodeDecodeError) as exc:
-        rep.fail(S_STAMP_FORMAT, 'package-lock.review.json', detail=str(exc)[:100])
+    except ValueError as exc:                   # UnicodeDecodeError is a ValueError
+        rep.fail(S_STAMP_FORMAT, STAMP_NAME, detail=str(exc)[:100])
         return st
     problem = stamp_shape_problem(obj)
     if problem:
-        rep.fail(S_STAMP_FORMAT, 'package-lock.review.json', detail=problem)
+        rep.fail(S_STAMP_FORMAT, STAMP_NAME, detail=problem)
         return st
     st.obj = obj
     st.review_date = parse_date(obj['review_date'])
@@ -898,30 +951,59 @@ def _is_int(x):
 def stamp_shape_problem(obj):
     if not isinstance(obj, dict) or set(obj) != set(STAMP_KEYS):
         return 'keys are not exactly the stamp keys'
+    return (_stamp_number_problem(obj) or _stamp_text_problem(obj) or _stamp_count_problem(obj)
+            or _stamp_list_problem(obj))
+
+
+def _unmatched_text(value, pattern):
+    """True when `value` is not a string that matches `pattern` completely."""
+    return not isinstance(value, str) or not pattern.fullmatch(value)
+
+
+def _stamp_number_problem(obj):
+    """The first problem of the stamp's schema, min_age_days and sha256 fields, or None."""
     if obj['schema'] != 1 or isinstance(obj['schema'], bool):
         return 'schema'
     if obj['min_age_days'] != MIN_AGE_DAYS or isinstance(obj['min_age_days'], bool):
         return 'min_age_days is not %d' % MIN_AGE_DAYS
     for k in ('lock_sha256', 'reviewer_sha256', 'policy_sha256', 'inform_sha256'):
-        if not isinstance(obj[k], str) or not HEX64_RE.fullmatch(obj[k]):
+        if _unmatched_text(obj[k], HEX64_RE):
             return k + ' is not a sha256'
+    return None
+
+
+def _stamp_text_problem(obj):
+    """The first problem of the stamp's date, cut-off, version and time fields, or None."""
     try:
         parse_date(obj['review_date'])
     except ValueError:
         return 'review_date'
-    if not isinstance(obj['before'], str) or not BEFORE_RE.fullmatch(obj['before']):
+    if _unmatched_text(obj['before'], BEFORE_RE):
         return 'before'
     for k in ('npm', 'node'):
-        if not isinstance(obj[k], str) or not VERSION_RE.fullmatch(obj[k]):
+        if _unmatched_text(obj[k], VERSION_RE):
             return k + ' version'
-    if not isinstance(obj['osv_queried'], str) or not STAMP_TIME_RE.fullmatch(obj['osv_queried']):
+    if _unmatched_text(obj['osv_queried'], STAMP_TIME_RE):
         return 'osv_queried'
-    counts = obj['counts']
-    if not isinstance(counts, dict) or set(counts) != set(COUNT_KEYS) or not all(_is_int(v) for v in counts.values()):
+    return None
+
+
+def _count_table_problem(table, keys):
+    """True when `table` is not a dict of exactly `keys` with integer values."""
+    return not isinstance(table, dict) or set(table) != set(keys) or not all(_is_int(v) for v in table.values())
+
+
+def _stamp_count_problem(obj):
+    """The first problem of the stamp's two count tables, or None."""
+    if _count_table_problem(obj['counts'], COUNT_KEYS):
         return 'counts'
-    ic = obj['inform_counts']
-    if not isinstance(ic, dict) or set(ic) != set(INFORM_COUNT_KEYS) or not all(_is_int(v) for v in ic.values()):
+    if _count_table_problem(obj['inform_counts'], INFORM_COUNT_KEYS):
         return 'inform_counts'
+    return None
+
+
+def _stamp_list_problem(obj):
+    """The first problem of the stamp's exception records and sorted name lists, or None."""
     if not isinstance(obj['exceptions'], list):
         return 'exceptions'
     seen = set()
@@ -969,7 +1051,7 @@ def rejudged_nvs(info, base_info, pkg_bytes, base_inputs, head_before):
         return set()
     try:
         pkg = strict_json(pkg_bytes, SMALL_LIMIT)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:                          # UnicodeDecodeError is a ValueError
         return set()
     if not isinstance(pkg, dict):
         return set()
@@ -978,22 +1060,10 @@ def rejudged_nvs(info, base_info, pkg_bytes, base_inputs, head_before):
     return {(info.entries[k][0], info.entries[k][1]) for k in keys}
 
 
-def judge_stamp_only(stamp, base_stamp_bytes, rep, rejudged=frozenset(), exc_policy=None):
-    """A stamp change with the lock unchanged: what later runs carry forward (the exceptions, the --min-release-age-exclude values, the
-    acknowledged names) may be refreshed or narrowed but not ADDED to. Dropping is fine (a lapsed record, the writer's empty list of
-    acknowledged names: the lock did not change, so no name is new). An exception record may be added only for a package this pull
-    request re-judges (`rejudged`, rejudged_nvs: a package.json change that alters a judgment input, or a stamp `before` earlier than
-    base's) and only when it equals a record of the base policy (`exc_policy`; S-STAMP-EXC refuses an expired one); the online L-STAMP-UNUSED rule then decides
-    whether the review used it. An added exclude value must be the name of an added age record. The writer and CI both call this."""
-    key = 'package-lock.review.json'
-    if base_stamp_bytes is None:
-        base = {'exceptions': [], 'exclude_values': [], 'acknowledged_names': stamp.obj['acknowledged_names']}
-    else:
-        parsed = load_stamp(base_stamp_bytes, Report())
-        if not parsed.ok:
-            rep.fail(S_STAMP_ONLY, key, detail='the base stamp is not well-formed')
-            return
-        base = parsed.obj
+def _judge_added_exceptions(stamp, base, rejudged, exc_policy, rep):
+    """S-STAMP-ONLY for each exception record the stamp adds to the base stamp's that is not allowed; the names of the age records
+    that were added and allowed."""
+    key = STAMP_NAME
     held = {record_key(r): r for r in base['exceptions']}
     added_age = set()
     for r in stamp.obj['exceptions']:
@@ -1008,6 +1078,26 @@ def judge_stamp_only(stamp, base_stamp_bytes, rep, rejudged=frozenset(), exc_pol
             rep.fail(S_STAMP_ONLY, key, detail='exceptions adds %s, which is not a record of the base policy' % label)
         elif r['rule'] == 'age':
             added_age.add(r['name'])
+    return added_age
+
+
+def judge_stamp_only(stamp, base_stamp_bytes, rep, rejudged=frozenset(), exc_policy=None):
+    """A stamp change with the lock unchanged: what later runs carry forward (the exceptions, the --min-release-age-exclude values, the
+    acknowledged names) may be refreshed or narrowed but not ADDED to. Dropping is fine (a lapsed record, the writer's empty list of
+    acknowledged names: the lock did not change, so no name is new). An exception record may be added only for a package this pull
+    request re-judges (`rejudged`, rejudged_nvs: a package.json change that alters a judgment input, or a stamp `before` earlier than
+    base's) and only when it equals a record of the base policy (`exc_policy`; S-STAMP-EXC refuses an expired one); the online L-STAMP-UNUSED rule then decides
+    whether the review used it. An added exclude value must be the name of an added age record. The writer and CI both call this."""
+    key = STAMP_NAME
+    if base_stamp_bytes is None:
+        base = {'exceptions': [], 'exclude_values': [], 'acknowledged_names': stamp.obj['acknowledged_names']}
+    else:
+        parsed = load_stamp(base_stamp_bytes, Report())
+        if not parsed.ok:
+            rep.fail(S_STAMP_ONLY, key, detail='the base stamp is not well-formed')
+            return
+        base = parsed.obj
+    added_age = _judge_added_exceptions(stamp, base, rejudged, exc_policy, rep)
     if set(stamp.obj['exclude_values']) - set(base['exclude_values']) - added_age:
         rep.fail(S_STAMP_ONLY, key, detail='exclude_values adds a name that is not an added age record')
     if set(stamp.obj['acknowledged_names']) - set(base['acknowledged_names']):
@@ -1017,7 +1107,7 @@ def judge_stamp_only(stamp, base_stamp_bytes, rep, rejudged=frozenset(), exc_pol
 def judge_stamp(stamp, lock_bytes, info, policy, base_info, today, is_t, before_arg, rep):
     """S rules over the stamp, against the lock, head's policy and the base lock."""
     obj = stamp.obj
-    key = 'package-lock.review.json'
+    key = STAMP_NAME
     if sha256_hex(lock_bytes) != obj['lock_sha256']:
         rep.fail(S_STAMP_LOCK, key)
     expected_before = before_for(obj['review_date'])
@@ -1029,8 +1119,20 @@ def judge_stamp(stamp, lock_bytes, info, policy, base_info, today, is_t, before_
         rep.fail(S_STAMP_COUNTS, key)
     if is_t and not (today - datetime.timedelta(days=WINDOW_DAYS) <= stamp.review_date <= today):
         rep.fail(S_STAMP_WINDOW, key, detail='review date %s, today %s' % (obj['review_date'], today.isoformat()))
-    # Exceptions: equal to the head policy's record, or absent from it with the stamp's copy expired.
-    for rec in obj['exceptions']:
+    _judge_stamp_exceptions(stamp, policy, today, is_t, rep)
+    age_names = {rec['name'] for rec in obj['exceptions'] if rec['rule'] == 'age'}
+    for name in obj['exclude_values']:
+        if not exact_name(name) or name not in age_names:
+            rep.fail(S_STAMP_EXCLUDE, key, detail='exclude value ' + ascii(name))
+    if info.ok:
+        _judge_stamp_names(obj, info, base_info, rep)
+    return rep
+
+
+def _judge_stamp_exceptions(stamp, policy, today, is_t, rep):
+    """Each exception record of the stamp: equal to the head policy's record, or absent from it with the stamp's copy expired."""
+    key = STAMP_NAME
+    for rec in stamp.obj['exceptions']:
         k = record_key(rec)
         expiry = parse_date(rec['expiry'])
         label = '%s@%s %s' % k
@@ -1048,19 +1150,18 @@ def judge_stamp(stamp, lock_bytes, info, policy, base_info, today, is_t, before_
                 rep.fail(S_STAMP_EXC, key, detail=label + ' differs from the policy record')
         elif expiry >= today:
             rep.fail(S_STAMP_EXC, key, detail=label + ' is absent from the policy while still in force')
-    age_names = {rec['name'] for rec in obj['exceptions'] if rec['rule'] == 'age'}
-    for name in obj['exclude_values']:
-        if not exact_name(name) or name not in age_names:
-            rep.fail(S_STAMP_EXCLUDE, key, detail='exclude value ' + ascii(name))
-    if info.ok:
-        base_names = base_info.names if base_info is not None and base_info.ok else set()
-        new_names = info.names - base_names
-        acknowledged = set(obj['acknowledged_names'])
-        if not new_names <= acknowledged or not acknowledged <= info.names:
-            rep.fail(S_STAMP_NAMES, key)
-        if obj['inform_counts']['new_names'] != len(acknowledged):
-            rep.fail(S_STAMP_NAMES, key, detail='inform_counts.new_names is not the number of acknowledged names')
-    return rep
+
+
+def _judge_stamp_names(obj, info, base_info, rep):
+    """The acknowledged names of the stamp: every new package name, and nothing that is not in the lock."""
+    key = STAMP_NAME
+    base_names = base_info.names if base_info is not None and base_info.ok else set()
+    new_names = info.names - base_names
+    acknowledged = set(obj['acknowledged_names'])
+    if not new_names <= acknowledged or not acknowledged <= info.names:
+        rep.fail(S_STAMP_NAMES, key)
+    if obj['inform_counts']['new_names'] != len(acknowledged):
+        rep.fail(S_STAMP_NAMES, key, detail='inform_counts.new_names is not the number of acknowledged names')
 
 
 # ---------------------------------------------------------------------------------------
@@ -1123,51 +1224,55 @@ def spdx_allowed(expr, allowed):
     """SPDX expression of identifiers joined by OR and AND (AND binds tighter), with parentheses. WITH, + and anything else: no."""
     if not isinstance(expr, str):
         return False
-    tokens = re.findall(r'\(|\)|[^\s()]+', expr)
-    pos = 0
+    parser = _SpdxParser(re.findall(r'\(|\)|[^\s()]+', expr), allowed)
+    try:
+        value = parser.parse_or()
+    except ValueError:
+        return False
+    return value if parser.pos == len(parser.tokens) else False
 
-    def peek():
-        return tokens[pos] if pos < len(tokens) else None
 
-    def parse_or():
-        nonlocal pos
-        value = parse_and()
-        while peek() == 'OR':
-            pos += 1
-            rhs = parse_and()
+class _SpdxParser:
+    """Recursive descent over the tokens of an SPDX expression (OR, AND, parentheses, identifiers); ValueError for anything else."""
+
+    def __init__(self, tokens, allowed):
+        self.tokens = tokens
+        self.allowed = allowed
+        self.pos = 0
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def parse_or(self):
+        value = self.parse_and()
+        while self.peek() == 'OR':
+            self.pos += 1
+            rhs = self.parse_and()
             value = value or rhs
         return value
 
-    def parse_and():
-        nonlocal pos
-        value = parse_atom()
-        while peek() == 'AND':
-            pos += 1
-            rhs = parse_atom()
+    def parse_and(self):
+        value = self.parse_atom()
+        while self.peek() == 'AND':
+            self.pos += 1
+            rhs = self.parse_atom()
             value = value and rhs
         return value
 
-    def parse_atom():
-        nonlocal pos
-        tok = peek()
+    def parse_atom(self):
+        tok = self.peek()
         if tok is None:
             raise ValueError('end')
-        pos += 1
+        self.pos += 1
         if tok == '(':
-            value = parse_or()
-            if peek() != ')':
+            value = self.parse_or()
+            if self.peek() != ')':
                 raise ValueError('paren')
-            pos += 1
+            self.pos += 1
             return value
         if tok in (')', 'OR', 'AND', 'WITH') or not SPDX_ID_RE.fullmatch(tok):
             raise ValueError('token')
-        return tok in allowed
-
-    try:
-        value = parse_or()
-    except ValueError:
-        return False
-    return value if pos == len(tokens) else False
+        return tok in self.allowed
 
 
 def has_install_script(vdoc):
@@ -1228,7 +1333,7 @@ def exception_for(ctx, name, version, rule_name):
 def excuse(ctx, rep, rule_id, rule_name, key, name, version, detail):
     """Report a finding of an excusable rule unless an in-force base-policy record clears it (and the stamp records the use)."""
     rec = exception_for(ctx, name, version, rule_name)
-    subject = '%s@%s' % (name, version)
+    subject = NAME_AT_VERSION % (name, version)
     if rec is None:
         rep.fail(rule_id, key, subject, detail)
         return
@@ -1240,7 +1345,7 @@ def excuse(ctx, rep, rule_id, rule_name, key, name, version, detail):
 
 
 def judge_entry(ctx, rep, key, name, version, entry):
-    subject = '%s@%s' % (name, version)
+    subject = NAME_AT_VERSION % (name, version)
     pack = ctx.packs.get(name)
     vdoc = pack.get('versions', {}).get(version) if isinstance(pack, dict) and isinstance(pack.get('versions'), dict) else None
     if not isinstance(vdoc, dict):
@@ -1249,24 +1354,24 @@ def judge_entry(ctx, rep, key, name, version, entry):
     dist = vdoc.get('dist') if isinstance(vdoc.get('dist'), dict) else {}
     integrity = entry.get('integrity')
     if dist.get('integrity') != integrity:
-        rep.fail(L_INTEGRITY, key, subject, 'registry %s' % ascii(dist.get('integrity')))
+        rep.fail(L_INTEGRITY, key, subject, REGISTRY_DETAIL % ascii(dist.get('integrity')))
     if dist.get('tarball') != entry.get('resolved'):
-        rep.fail(L_RESOLVED, key, subject, 'registry %s' % ascii(dist.get('tarball')))
+        rep.fail(L_RESOLVED, key, subject, REGISTRY_DETAIL % ascii(dist.get('tarball')))
     bundled = vdoc.get('bundleDependencies', vdoc.get('bundledDependencies'))
     if bundled:
         rep.fail(L_BUNDLE, key, subject)
     judge_signatures(ctx, rep, key, name, version, dist, integrity, subject, pack)
     registry_scripts = has_install_script(vdoc)
     if registry_scripts != (entry.get('hasInstallScript') is True):
-        rep.fail(L_SCRIPTS, key, subject, 'registry %s' % registry_scripts)
+        rep.fail(L_SCRIPTS, key, subject, REGISTRY_DETAIL % registry_scripts)
     if registry_scripts or entry.get('hasInstallScript') is True:
         allowed = ctx.allow_scripts.get(name, ctx.allow_scripts.get(subject, None))
         if allowed is not False:
             rep.fail(L_ALLOWSCRIPTS, key, subject)
     compare_platform(rep, key, name, subject, entry, vdoc)
     judge_age(ctx, rep, key, name, version, subject, pack)
-    judge_licence(ctx, rep, key, name, version, subject, vdoc)
-    judge_deprecation(ctx, rep, key, name, version, subject, vdoc, entry)
+    judge_licence(ctx, rep, key, name, version, vdoc)
+    judge_deprecation(ctx, rep, key, name, version, subject, vdoc)
     judge_provenance(ctx, rep, key, name, version, subject, pack, vdoc, entry)
     if entry.get('optional') is True and (entry.get('os') or entry.get('cpu') or entry.get('libc')):
         ctx.inform.append(('platform-limited-optional', subject, 'os=%s cpu=%s' % (entry.get('os'), entry.get('cpu'))))
@@ -1280,21 +1385,27 @@ def judge_signatures(ctx, rep, key, name, version, dist, integrity, subject, pac
     published = parse_registry_time((pack.get('time') or {}).get(version)) if isinstance(pack.get('time'), dict) else None
     message = ('%s@%s:%s' % (name, version, integrity)).encode()
     for item in sigs:
-        keyid = item.get('keyid') if isinstance(item, dict) else None
-        known = ctx.policy.keys.get(keyid) if keyid in ctx.accepted_keyids else None
-        if known is None:
-            rep.fail(L_SIGNATURE, key, subject, 'unknown keyid %s' % ascii(keyid))
-            continue
-        exp = parse_registry_time(known['expires']) if known['expires'] else None
-        if exp is not None and (published is None or published > exp):
-            rep.fail(L_SIGNATURE, key, subject, 'key %s expired before publication' % keyid)
-            continue
-        try:
-            raw = base64.b64decode(item.get('sig'), validate=True)
-        except (binascii.Error, ValueError, TypeError):
-            raw = b''
-        if not ecdsa_verify(known['point'], message, raw):
-            rep.fail(L_SIGNATURE, key, subject, 'signature by %s does not verify' % keyid)
+        problem = _signature_problem(ctx, item, published, message)
+        if problem is not None:
+            rep.fail(L_SIGNATURE, key, subject, problem)
+
+
+def _signature_problem(ctx, item, published, message):
+    """Why one signature entry of the registry document is not a good one (unknown key, expired key, bad signature), or None."""
+    keyid = item.get('keyid') if isinstance(item, dict) else None
+    known = ctx.policy.keys.get(keyid) if keyid in ctx.accepted_keyids else None
+    if known is None:
+        return 'unknown keyid %s' % ascii(keyid)
+    exp = parse_registry_time(known['expires']) if known['expires'] else None
+    if exp is not None and (published is None or published > exp):
+        return 'key %s expired before publication' % keyid
+    try:
+        raw = base64.b64decode(item.get('sig'), validate=True)
+    except (ValueError, TypeError):             # binascii.Error is a ValueError
+        raw = b''
+    if not ecdsa_verify(known['point'], message, raw):
+        return 'signature by %s does not verify' % keyid
+    return None
 
 
 def compare_platform(rep, key, name, subject, entry, vdoc):
@@ -1328,13 +1439,13 @@ def judge_age(ctx, rep, key, name, version, subject, pack):
         excuse(ctx, rep, L_PRERELEASE, 'age', key, name, version, 'prerelease')
 
 
-def judge_licence(ctx, rep, key, name, version, subject, vdoc):
+def judge_licence(ctx, rep, key, name, version, vdoc):
     lic = registry_license(vdoc)
     if not spdx_allowed(lic, set(LICENCES)):
         excuse(ctx, rep, L_LICENCE, 'licence', key, name, version, 'licence %s' % ascii(lic))
 
 
-def judge_deprecation(ctx, rep, key, name, version, subject, vdoc, entry):
+def judge_deprecation(ctx, rep, key, name, version, subject, vdoc):
     message = vdoc.get('deprecated')
     if not message:
         return
@@ -1352,26 +1463,35 @@ def judge_deprecation(ctx, rep, key, name, version, subject, vdoc, entry):
 
 def judge_provenance(ctx, rep, key, name, version, subject, pack, vdoc, entry):
     versions = pack.get('versions') or {}
-    prior = None
-    if ctx.base_info is not None and ctx.base_info.ok:
-        older = [v for (n, v, _) in ctx.base_info.entries.values() if n == name and v != version and v in versions]
-        older = [v for v in older if semver_key(v) is not None]
-        if older:
-            prior = max(older, key=semver_key)
+    prior = _prior_version(ctx.base_info, name, version, versions)
     now = has_provenance(vdoc)
     if prior is not None:
-        before_doc = versions[prior]
-        if has_provenance(before_doc) and not now:
-            rep.fail(L_PROVENANCE, key, subject, 'previous %s had provenance' % prior)
-        old_user = (before_doc.get('_npmUser') or {}).get('name')
-        new_user = (vdoc.get('_npmUser') or {}).get('name')
-        if old_user != new_user:
-            ctx.inform.append(('publisher-change', subject, '%s -> %s' % (old_user, new_user)))
-            native = entry.get('hasInstallScript') is True or bool(entry.get('os') or entry.get('cpu') or entry.get('libc'))
-            if native and not now:
-                rep.fail(L_PUBLISHER, key, subject, '%s -> %s' % (old_user, new_user))
+        _judge_against_prior(ctx, rep, key, subject, (prior, versions[prior]), vdoc, entry, now)
     if not now:
         ctx.inform.append(('no-provenance', subject, ''))
+
+
+def _prior_version(base_info, name, version, versions):
+    """The highest other version of `name` that the base lock held and the registry still lists, or None."""
+    if base_info is None or not base_info.ok:
+        return None
+    older = [v for (n, v, _) in base_info.entries.values() if n == name and v != version and v in versions]
+    older = [v for v in older if semver_key(v) is not None]
+    return max(older, key=semver_key) if older else None
+
+
+def _judge_against_prior(ctx, rep, key, subject, prior, vdoc, entry, now):
+    """L-PROVENANCE and L-PUBLISHER of a version against the prior one (`prior` is (version, its registry document))."""
+    prior_version, before_doc = prior
+    if has_provenance(before_doc) and not now:
+        rep.fail(L_PROVENANCE, key, subject, 'previous %s had provenance' % prior_version)
+    old_user = (before_doc.get('_npmUser') or {}).get('name')
+    new_user = (vdoc.get('_npmUser') or {}).get('name')
+    if old_user != new_user:
+        ctx.inform.append(('publisher-change', subject, '%s -> %s' % (old_user, new_user)))
+        native = entry.get('hasInstallScript') is True or bool(entry.get('os') or entry.get('cpu') or entry.get('libc'))
+        if native and not now:
+            rep.fail(L_PUBLISHER, key, subject, '%s -> %s' % (old_user, new_user))
 
 
 # ---------------------------------------------------------------------------------------
@@ -1389,6 +1509,17 @@ def vdoc_shape_problem(vdoc):
     dist = vdoc.get('dist')
     if not isinstance(dist, dict):
         return 'dist is not an object'
+    problem = _dist_shape_problem(dist)
+    if problem is not None:
+        return problem
+    for field, ok in VDOC_FIELD_CHECKS:
+        if field in vdoc and not ok(vdoc[field]):
+            return '%s has an unexpected type' % field
+    return None
+
+
+def _dist_shape_problem(dist):
+    """Why the `dist` object of a registry version document is not the shape the rules read, or None."""
     for field in ('integrity', 'tarball'):
         if field in dist and not isinstance(dist[field], str):
             return 'dist.%s is not a string' % field
@@ -1398,19 +1529,18 @@ def vdoc_shape_problem(vdoc):
         return 'dist.signatures is not a list of {keyid, sig} strings'
     if 'attestations' in dist and not isinstance(dist['attestations'], dict):
         return 'dist.attestations is not an object'
-    checks = (('scripts', lambda v: isinstance(v, dict)), ('hasInstallScript', lambda v: isinstance(v, bool)),
-              ('gypfile', lambda v: isinstance(v, bool)), ('deprecated', lambda v: isinstance(v, (str, bool))),
-              ('license', lambda v: isinstance(v, (str, dict, list))), ('licenses', lambda v: isinstance(v, list)),
-              ('os', lambda v: isinstance(v, str) or _str_list(v)), ('cpu', lambda v: isinstance(v, str) or _str_list(v)),
-              ('libc', lambda v: isinstance(v, str) or _str_list(v)),
-              ('bin', lambda v: isinstance(v, str) or (isinstance(v, dict) and all(isinstance(x, str) for x in v.values()))),
-              ('engines', lambda v: isinstance(v, (dict, list))), ('optionalDependencies', lambda v: isinstance(v, dict)),
-              ('_npmUser', lambda v: isinstance(v, dict)), ('bundleDependencies', lambda v: isinstance(v, (bool, list))),
-              ('bundledDependencies', lambda v: isinstance(v, (bool, list))))
-    for field, ok in checks:
-        if field in vdoc and not ok(vdoc[field]):
-            return '%s has an unexpected type' % field
     return None
+
+
+VDOC_FIELD_CHECKS = (('scripts', lambda v: isinstance(v, dict)), ('hasInstallScript', lambda v: isinstance(v, bool)),
+                     ('gypfile', lambda v: isinstance(v, bool)), ('deprecated', lambda v: isinstance(v, (str, bool))),
+                     ('license', lambda v: isinstance(v, (str, dict, list))), ('licenses', lambda v: isinstance(v, list)),
+                     ('os', lambda v: isinstance(v, str) or _str_list(v)), ('cpu', lambda v: isinstance(v, str) or _str_list(v)),
+                     ('libc', lambda v: isinstance(v, str) or _str_list(v)),
+                     ('bin', lambda v: isinstance(v, str) or (isinstance(v, dict) and all(isinstance(x, str) for x in v.values()))),
+                     ('engines', lambda v: isinstance(v, (dict, list))), ('optionalDependencies', lambda v: isinstance(v, dict)),
+                     ('_npmUser', lambda v: isinstance(v, dict)), ('bundleDependencies', lambda v: isinstance(v, (bool, list))),
+                     ('bundledDependencies', lambda v: isinstance(v, (bool, list))))
 
 
 def check_packument(name, doc, versions):
@@ -1479,29 +1609,47 @@ def osv_lookup(net, pairs):
         if not isinstance(results, list) or len(results) != len(chunk):
             raise Unreachable('OSV batch reply has the wrong shape')
         for pair, query, res in zip(chunk, queries, results):
-            pages = 0
-            while True:
-                if not isinstance(res, dict):
-                    raise Unreachable('OSV result has the wrong shape')
-                vulns = res.get('vulns')
-                if vulns is not None and not (isinstance(vulns, list) and all(isinstance(v, dict) and isinstance(v.get('id'), str)
-                                                                              for v in vulns)):
-                    raise Unreachable('OSV vulns is not a list of records with a string id')
-                found[pair].extend(v['id'] for v in vulns or [])
-                token = res.get('next_page_token')
-                if token is not None and not (isinstance(token, str) and token):
-                    raise Unreachable('OSV next_page_token is not a non-empty string')
-                if token is None:
-                    break
-                pages += 1
-                if pages > 50:
-                    raise Unreachable('OSV pagination did not end')
-                nxt = net.osv_batch([dict(query, page_token=token)])
-                results2 = nxt.get('results') if isinstance(nxt, dict) else None
-                if not isinstance(results2, list) or len(results2) != 1:
-                    raise Unreachable('OSV page reply has the wrong shape')
-                res = results2[0]
+            found[pair].extend(_osv_pair_ids(net, query, res))
     return found
+
+
+def _osv_result(res):
+    """(vuln ids, next page token or None) of one OSV result; Unreachable for a shape the rules do not read."""
+    if not isinstance(res, dict):
+        raise Unreachable('OSV result has the wrong shape')
+    vulns = res.get('vulns')
+    if vulns is not None and not (isinstance(vulns, list) and all(isinstance(v, dict) and isinstance(v.get('id'), str)
+                                                                  for v in vulns)):
+        raise Unreachable('OSV vulns is not a list of records with a string id')
+    ids = [v['id'] for v in vulns or []]
+    token = res.get('next_page_token')
+    if token is not None and not (isinstance(token, str) and token):
+        raise Unreachable('OSV next_page_token is not a non-empty string')
+    return ids, token
+
+
+def _osv_next_page(net, query, token):
+    """The result of the next page of one query."""
+    nxt = net.osv_batch([dict(query, page_token=token)])
+    results = nxt.get('results') if isinstance(nxt, dict) else None
+    if not isinstance(results, list) or len(results) != 1:
+        raise Unreachable('OSV page reply has the wrong shape')
+    return results[0]
+
+
+def _osv_pair_ids(net, query, res):
+    """Every vuln id of one query: the ids of its first result and of the pages that follow (at most 50)."""
+    found = []
+    pages = 0
+    while True:
+        ids, token = _osv_result(res)
+        found.extend(ids)
+        if token is None:
+            return found
+        pages += 1
+        if pages > 50:
+            raise Unreachable('OSV pagination did not end')
+        res = _osv_next_page(net, query, token)
 
 
 def judge_advisories(ctx, rep, entries):
@@ -1518,7 +1666,7 @@ def judge_advisories(ctx, rep, entries):
         check_vuln(doc)
         verdict[vid] = classify_vuln(doc)
     for key, name, version, _ in entries:
-        subject = '%s@%s' % (name, version)
+        subject = NAME_AT_VERSION % (name, version)
         kinds = [verdict[i] for i in ids[(name, version)]]
         if 'block' in kinds:
             rep.fail(L_ADVISORY, key, subject, 'ids ' + ', '.join(sorted(ids[(name, version)])))
@@ -1542,7 +1690,7 @@ def run_live(ctx, rep, entries):
             check_packument(n, ctx.packs[n], sorted(wanted[n]))
     for key, name, version, entry in sorted(entries):
         if ctx.packs.get(name) is None:
-            rep.fail(L_REGISTRY, key, '%s@%s' % (name, version))
+            rep.fail(L_REGISTRY, key, NAME_AT_VERSION % (name, version))
             continue
         judge_entry(ctx, rep, key, name, version, entry)
     judge_advisories(ctx, rep, [e for e in sorted(entries) if ctx.packs.get(e[1]) is not None])
@@ -1561,7 +1709,7 @@ def inform_rows(ctx, info, base_info, delta):
     for key in sorted(delta):
         if key in base_pkgs:
             name, version, _ = info.entries[key]
-            rows.append(('changed-entry', '%s@%s' % (name, version), key))
+            rows.append(('changed-entry', NAME_AT_VERSION % (name, version), key))
     rows.extend((k, s, d) for (k, s, d) in ctx.inform)
     return sorted(rows)
 
@@ -1698,15 +1846,9 @@ def load_optional_lock(path, rep_for_base):
 def main(argv=None, net=None, stdout=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
-    in_ci_env = bool(os.environ.get('GITHUB_ACTIONS'))
-    if not (args.offline or args.online or args.r_check or args.full):
-        return usage_error('one of --offline, --online or --r-check is required')
-    if args.full:
-        args.online = True
-    if args.explain and args.ci:
-        return usage_error('--explain and --ci are exclusive')
-    if (args.explain or args.full or args.write_stamp or args.inform_out) and in_ci_env:
-        return usage_error('--explain, --full, --write-stamp and --inform-out are local only (GITHUB_ACTIONS is set)')
+    problem = _mode_usage_problem(args, bool(os.environ.get('GITHUB_ACTIONS')))
+    if problem is not None:
+        return usage_error(problem)
     try:
         refuse_under_sandbox([str(SCRIPT), os.getcwd()] + [p for p in (args.lock, args.policy, args.stamp, args.package_json,
                               args.base_lock, args.reresolved) if p and p != 'none'])
@@ -1717,20 +1859,46 @@ def main(argv=None, net=None, stdout=None):
         return usage_error('--today must be YYYY-MM-DD')
     if args.r_check:
         return run_r_check(args, out)
-    if today is None:
-        return usage_error('--today is required (the date is an argument; this tool never asks the system for it)')
-    if args.policy is None:
-        return usage_error('--policy is required')
-    if args.before is not None and not BEFORE_RE.fullmatch(args.before):
-        return usage_error('--before must be YYYY-MM-DDT00:00:00Z')
-    if (args.inform_out or args.write_stamp) and not args.online:
-        return usage_error('--inform-out and --write-stamp need --online')
-    if args.inform_out and inside_repository(args.inform_out):
-        return usage_error('--inform-out refuses a path under a repository')
-    if args.write_stamp and (not args.now or not STAMP_TIME_RE.fullmatch(args.now) or not args.now.startswith(args.today)
-                             or not args.npm_version or not args.node_version):
-        return usage_error('--write-stamp needs --now (on --today), --npm-version and --node-version')
+    problem = _review_usage_problem(args, today)
+    if problem is not None:
+        return usage_error(problem)
     return review(args, today, Report(), out, net)
+
+
+def _mode_usage_problem(args, in_ci_env):
+    """The usage error of the mode flags, or None. `--full` implies `--online`."""
+    if not (args.offline or args.online or args.r_check or args.full):
+        return 'one of --offline, --online or --r-check is required'
+    if args.full:
+        args.online = True
+    if args.explain and args.ci:
+        return '--explain and --ci are exclusive'
+    if (args.explain or args.full or args.write_stamp or args.inform_out) and in_ci_env:
+        return '--explain, --full, --write-stamp and --inform-out are local only (GITHUB_ACTIONS is set)'
+    return None
+
+
+def _stamp_arguments_incomplete(args):
+    """True when --write-stamp lacks its --now (on --today), --npm-version or --node-version."""
+    return bool(not args.now or not STAMP_TIME_RE.fullmatch(args.now) or not args.now.startswith(args.today)
+                or not args.npm_version or not args.node_version)
+
+
+def _review_usage_problem(args, today):
+    """The usage error of the arguments of a review (not an R check), or None."""
+    if today is None:
+        return '--today is required (the date is an argument; this tool never asks the system for it)'
+    if args.policy is None:
+        return '--policy is required'
+    if args.before is not None and not BEFORE_RE.fullmatch(args.before):
+        return '--before must be YYYY-MM-DDT00:00:00Z'
+    if (args.inform_out or args.write_stamp) and not args.online:
+        return '--inform-out and --write-stamp need --online'
+    if args.inform_out and inside_repository(args.inform_out):
+        return '--inform-out refuses a path under a repository'
+    if args.write_stamp and _stamp_arguments_incomplete(args):
+        return '--write-stamp needs --now (on --today), --npm-version and --node-version'
+    return None
 
 
 def run_r_check(args, out):
@@ -1746,9 +1914,9 @@ def run_r_check(args, out):
             out.write(line + '\n')
         return 2
     if again != lock:
-        rep.fail(R_RESOLVE, 'package-lock.json')
+        rep.fail(R_RESOLVE, LOCK_NAME)
     if args.ls_status != 0:
-        rep.fail(R_LS, 'package-lock.json')
+        rep.fail(R_LS, LOCK_NAME)
     for line in rep.lines(ci=args.ci, explain=args.explain):
         out.write(line + '\n')
     return rep.exit_code()
@@ -1772,8 +1940,41 @@ def judge_all(args, today, rep, out, net, state):
     if policy_bytes is None:
         raise CannotCheck('--policy must name a file')
     policy = load_policy(policy_bytes, today, rep)
-    # What judges the lock live (licences, registry keys, exceptions) is the BASE policy whenever one is given: a pull request
-    # cannot widen the rules it is judged by. `none` means base has no policy (the bootstrap); an unreadable one fails closed.
+    exc_policy, trusted, base_policy = _base_policy_context(args, policy, today, rep)
+    state['trusted'] = trusted
+    state['head_policy'] = policy
+    _notice_expired_records(policy, today, rep)
+    lock_bytes = read_input(args.lock, LOCK_LIMIT, 'lock')
+    stamp_bytes = read_input(args.stamp, SMALL_LIMIT, 'stamp')
+    base_lock_bytes = read_input(args.base_lock or 'none', LOCK_LIMIT, 'base lock')
+    base_stamp_bytes = read_input(args.base_stamp or 'none', SMALL_LIMIT, 'base stamp')
+    pkg_bytes = read_input(args.package_json, SMALL_LIMIT, PACKAGE_NAME)
+    base_pkg_bytes = read_input(args.base_package_json or 'none', SMALL_LIMIT, 'base package.json')
+    info, base_info = _analyse_locks(lock_bytes, stamp_bytes, base_lock_bytes, rep, state)
+    # T: the pull request changes package.json, the lock or the stamp. Each comparison needs its base file named
+    # (a file or the word none); a base that is not given is not guessed.
+    is_t = args.t_pr or args.online \
+        or (args.base_lock is not None and lock_bytes != base_lock_bytes) \
+        or (args.base_stamp is not None and stamp_bytes != base_stamp_bytes) \
+        or (args.base_package_json is not None and pkg_bytes != base_pkg_bytes)
+    if base_policy is not None and policy.obj is not None:
+        _judge_policy_widening(policy, base_policy, is_t, rep)
+    stamp = None
+    # What makes a pull request stamp-only (the lock equals base's, whatever package.json does): one predicate (is_stamp_only) and one
+    # rule (judge_stamp_only) for CI (below) and the writer (write_stamp). state['base_inputs'] is also what the delta is computed from.
+    state['base_inputs'] = (args.base_package_json is not None, base_pkg_bytes, args.base_stamp is not None, base_stamp_bytes)
+    state['stamp_only_inputs'] = (args.base_lock is not None and lock_bytes == base_lock_bytes, args.base_stamp is not None, base_stamp_bytes)
+    # With --write-stamp the stamp is what this run writes: the S rules judge it after it is built (write_stamp).
+    if lock_bytes is not None and not args.write_stamp:
+        stamp = _judge_stamp_file(args, (stamp_bytes, lock_bytes, pkg_bytes), (info, base_info), (policy, exc_policy), (today, is_t), rep, state)
+    if args.online and lock_bytes is not None:
+        online_phase(args, today, rep, exc_policy, stamp, (info, base_info), (policy_bytes, lock_bytes, pkg_bytes), net, out, state)
+
+
+def _base_policy_context(args, policy, today, rep):
+    """(exc_policy, trusted, base_policy). What judges the lock live (licences, registry keys, exceptions) is the BASE policy whenever
+    one is given: a pull request cannot widen the rules it is judged by. `none` means base has no policy (the bootstrap); an
+    unreadable one fails closed."""
     exc_policy = policy
     trusted = policy
     base_policy = None
@@ -1785,89 +1986,99 @@ def judge_all(args, today, rep, out, net, state):
             if base_policy.ok:
                 exc_policy = trusted = base_policy
             else:
-                rep.fail(S_POLICY_BASE, 'review-policy.json')
+                rep.fail(S_POLICY_BASE, POLICY_NAME)
                 base_policy = None
         else:
             trusted = policy
-    state['trusted'] = trusted
-    state['head_policy'] = policy
+    return exc_policy, trusted, base_policy
+
+
+def _notice_expired_records(policy, today, rep):
+    """A notice for the exception records of the policy that have expired."""
     if policy.ok:
         expired = sum(1 for r in policy.records.values() if parse_date(r['expiry']) < today)
         if expired:
             rep.notice('expired exception records: %d (inert; a later policy PR removes them)' % expired)
-    lock_bytes = read_input(args.lock, LOCK_LIMIT, 'lock')
-    stamp_bytes = read_input(args.stamp, SMALL_LIMIT, 'stamp')
-    base_lock_bytes = read_input(args.base_lock or 'none', LOCK_LIMIT, 'base lock')
-    base_stamp_bytes = read_input(args.base_stamp or 'none', SMALL_LIMIT, 'base stamp')
-    pkg_bytes = read_input(args.package_json, SMALL_LIMIT, 'package.json')
-    base_pkg_bytes = read_input(args.base_package_json or 'none', SMALL_LIMIT, 'base package.json')
+
+
+def _analyse_locks(lock_bytes, stamp_bytes, base_lock_bytes, rep, state):
+    """(info, base_info): the analysis of the lock and of the base lock (None for one that was not given)."""
     info = None
     base_info = None
     if lock_bytes is None and stamp_bytes is not None:
-        rep.fail(S_STAMP_MISSING, 'package-lock.review.json', detail='a stamp without a lock')
+        rep.fail(S_STAMP_MISSING, STAMP_NAME, detail='a stamp without a lock')
     if lock_bytes is not None:
         info = analyse_lock(lock_bytes, rep)
     if base_lock_bytes is not None:
         base_info = analyse_lock(base_lock_bytes, Report())
         if base_info.ok:
             state['base_nvs'] = frozenset(base_info.nvs)
-    # T: the pull request changes package.json, the lock or the stamp. Each comparison needs its base file named
-    # (a file or the word none); a base that is not given is not guessed.
-    is_t = args.t_pr or args.online \
-        or (args.base_lock is not None and lock_bytes != base_lock_bytes) \
-        or (args.base_stamp is not None and stamp_bytes != base_stamp_bytes) \
-        or (args.base_package_json is not None and pkg_bytes != base_pkg_bytes)
-    if base_policy is not None and policy.obj is not None:
-        widened = policy_widening(policy, base_policy)
-        route = []
-        for kind, message in widened:
-            if kind == 'licence' or is_t:
-                rep.fail(S_POLICY_WIDEN, 'review-policy.json', message)
-            else:
-                route.append(message)
-        if route:
-            rep.notice('policy-only change: %d widening(s) of the base policy (keys, exception records), to be judged by a person (the Appendix A route)' % len(route))
-    stamp = None
-    # What makes a pull request stamp-only (the lock equals base's, whatever package.json does): one predicate (is_stamp_only) and one
-    # rule (judge_stamp_only) for CI (below) and the writer (write_stamp). state['base_inputs'] is also what the delta is computed from.
-    state['base_inputs'] = (args.base_package_json is not None, base_pkg_bytes, args.base_stamp is not None, base_stamp_bytes)
-    state['stamp_only_inputs'] = (args.base_lock is not None and lock_bytes == base_lock_bytes, args.base_stamp is not None, base_stamp_bytes)
-    if lock_bytes is not None and args.write_stamp:
-        pass        # the stamp is what this run writes; the S rules judge it after it is built (write_stamp)
-    elif lock_bytes is not None:
-        if stamp_bytes is None:
-            rep.fail(S_STAMP_MISSING, 'package-lock.review.json', detail='a lock without a stamp')
+    return info, base_info
+
+
+def _judge_policy_widening(policy, base_policy, is_t, rep):
+    """What the head policy widens of the base policy: a finding for a licence (or for any widening in a T pull request), otherwise a notice."""
+    route = []
+    for kind, message in policy_widening(policy, base_policy):
+        if kind == 'licence' or is_t:
+            rep.fail(S_POLICY_WIDEN, POLICY_NAME, message)
         else:
-            stamp = load_stamp(stamp_bytes, rep)
-            if stamp.ok:
-                judge_stamp(stamp, lock_bytes, info, policy, base_info, today, is_t, args.before, rep)
-                # lock unchanged and the stamp changed: no additions to what later runs carry forward, except a record for a package
-                # that package.json re-judges (the online run then decides whether it was used)
-                if is_stamp_only(state['stamp_only_inputs'], stamp_bytes):
-                    judge_stamp_only(stamp, base_stamp_bytes, rep, rejudged_nvs(info, base_info, pkg_bytes, state['base_inputs'], stamp.obj['before']),
-                                     exc_policy)
-    if args.online and lock_bytes is not None:
-        online_phase(args, today, rep, state['trusted'], exc_policy, stamp, info, base_info, policy_bytes, lock_bytes, pkg_bytes, net, out, state)
+            route.append(message)
+    if route:
+        rep.notice('policy-only change: %d widening(s) of the base policy (keys, exception records), to be judged by a person (the Appendix A route)' % len(route))
 
 
-def online_phase(args, today, rep, policy, exc_policy, stamp, info, base_info, policy_bytes, lock_bytes, pkg_bytes, net, out, state):
-    """L rules on the delta (the whole lock with --full), then INFORM output and the optional stamp."""
+def _judge_stamp_file(args, files, infos, policies, when, rep, state):
+    """The S rules over the stamp file of a pull request that has a lock; the loaded stamp (None when there is none)."""
+    stamp_bytes, lock_bytes, pkg_bytes = files
+    info, base_info = infos
+    policy, exc_policy = policies
+    today, is_t = when
+    if stamp_bytes is None:
+        rep.fail(S_STAMP_MISSING, STAMP_NAME, detail='a lock without a stamp')
+        return None
+    stamp = load_stamp(stamp_bytes, rep)
+    if stamp.ok:
+        judge_stamp(stamp, lock_bytes, info, policy, base_info, today, is_t, args.before, rep)
+        # lock unchanged and the stamp changed: no additions to what later runs carry forward, except a record for a package
+        # that package.json re-judges (the online run then decides whether it was used)
+        base_inputs = state['base_inputs']
+        if is_stamp_only(state['stamp_only_inputs'], stamp_bytes):
+            judge_stamp_only(stamp, base_inputs[3], rep, rejudged_nvs(info, base_info, pkg_bytes, base_inputs, stamp.obj['before']),
+                             exc_policy)
+    return stamp
+
+
+def _online_package_json(pkg_bytes, rep):
+    """(direct, allow) of the pull request's package.json for the online run; None after an L-INPUT finding."""
+    if pkg_bytes is None:
+        rep.fail(L_INPUT, PACKAGE_NAME)
+        return None
+    try:
+        pkg = strict_json(pkg_bytes, SMALL_LIMIT)
+    except ValueError:
+        rep.fail(L_INPUT, PACKAGE_NAME, detail='not strict JSON')
+        return None
+    if not isinstance(pkg, dict):
+        rep.fail(L_INPUT, PACKAGE_NAME, detail='not an object')
+        return None
+    return package_json_info(pkg)
+
+
+def online_phase(args, today, rep, exc_policy, stamp, infos, files, net, out, state):
+    """L rules on the delta (the whole lock with --full), then INFORM output and the optional stamp. `infos` is (info, base_info),
+    `files` is (policy bytes, lock bytes, package.json bytes); the policy that judges is state['trusted']."""
+    policy = state['trusted']
+    info, base_info = infos
+    policy_bytes, lock_bytes, pkg_bytes = files
     writing = bool(args.write_stamp)
     if not policy.ok or not info.ok or (not writing and (stamp is None or not stamp.ok)):
         rep.cannot('the S rules failed; the L rules were not run')
         return
-    if pkg_bytes is None:
-        rep.fail(L_INPUT, 'package.json')
+    package_info = _online_package_json(pkg_bytes, rep)
+    if package_info is None:
         return
-    try:
-        pkg = strict_json(pkg_bytes, SMALL_LIMIT)
-    except (ValueError, UnicodeDecodeError):
-        rep.fail(L_INPUT, 'package.json', detail='not strict JSON')
-        return
-    if not isinstance(pkg, dict):
-        rep.fail(L_INPUT, 'package.json', detail='not an object')
-        return
-    direct, allow = package_json_info(pkg)
+    direct, allow = package_info
     before = parse_before(before_for(args.today) if writing else stamp.obj['before'])
     base_records = base_context_inputs(state)[2]
     ci_delta = lock_delta(info, base_info, direct, allow, before, state['base_inputs'])
@@ -1885,24 +2096,35 @@ def online_phase(args, today, rep, policy, exc_policy, stamp, info, base_info, p
     # Two categories of recorded exception, and the same rule in the writer and in CI (r11 A.3, an unchanged entry is not re-judged):
     # USED (this review's live rules needed it for a package in the delta) and CARRIED (the base stamp already held it and its package
     # is unchanged since base). CI refuses a record that is neither; the writer writes the used ones and the carried ones still in force.
-    if writing:
-        ctx.carried = carried_in_force(ctx, base_records, info, delta)
-    else:
-        # the stamp is the one this review would write: it records what was used or carried, and nothing else (a recorded exception
-        # that cleared nothing would be carried forward by later runs as an exclude value)
-        used = {record_key(r) for r in ctx.used.values()}
-        for r in unused_records(stamp.obj['exceptions'], used, base_records, info, delta):
-            rep.fail(L_STAMP_UNUSED, 'package-lock.review.json', '%s@%s' % (r['name'], r['version']), 'rule %s' % r['rule'])
+    _judge_recorded_use(ctx, rep, None if writing else stamp, base_records, info, delta)
     rows = inform_rows(ctx, info, base_info, delta)
     table = render_inform(rows)
-    if args.inform_out:
-        try:
-            write_new_file(args.inform_out, table.encode('utf-8'), 0o600)
-        except OSError as exc:
-            raise CannotCheck('cannot write the INFORM table: %s' % exc.strerror)
-        out.write('NOTICE inform sha256=%s rows=%d\n' % (sha256_hex(table.encode('utf-8')), len(rows)))
+    _write_inform_table(args, table, len(rows), out)
     if args.write_stamp and not rep.findings and not rep.unchecked:
         write_stamp(args, ctx, info, base_info, policy_bytes, lock_bytes, pkg_bytes, table, rows, today, rep, state)
+
+
+def _judge_recorded_use(ctx, rep, stamp, base_records, info, delta):
+    """The writer (`stamp` is None) takes the carried records; CI judges that every record of the stamp was used or carried."""
+    if stamp is None:
+        ctx.carried = carried_in_force(ctx, base_records, info, delta)
+        return
+    # the stamp is the one this review would write: it records what was used or carried, and nothing else (a recorded exception
+    # that cleared nothing would be carried forward by later runs as an exclude value)
+    used = {record_key(r) for r in ctx.used.values()}
+    for r in unused_records(stamp.obj['exceptions'], used, base_records, info, delta):
+        rep.fail(L_STAMP_UNUSED, STAMP_NAME, NAME_AT_VERSION % (r['name'], r['version']), 'rule %s' % r['rule'])
+
+
+def _write_inform_table(args, table, row_count, out):
+    """With --inform-out, write the INFORM table to a new file and print its hash and row count."""
+    if not args.inform_out:
+        return
+    try:
+        write_new_file(args.inform_out, table.encode('utf-8'), 0o600)
+    except OSError as exc:
+        raise CannotCheck('cannot write the INFORM table: %s' % exc.strerror)
+    out.write('NOTICE inform sha256=%s rows=%d\n' % (sha256_hex(table.encode('utf-8')), row_count))
 
 
 def carried_in_force(ctx, base_records, info, delta):
@@ -1931,8 +2153,8 @@ def base_context_inputs(state):
                 obj = strict_json(pkg_bytes, SMALL_LIMIT)
                 if isinstance(obj, dict):
                     direct, allow = package_json_info(obj)
-            except (ValueError, UnicodeDecodeError):
-                pass            # unreadable base package.json: nothing was direct or allowed, so every entry is re-judged
+            except ValueError:                  # UnicodeDecodeError is a ValueError
+                pass           # unreadable base package.json: nothing was direct or allowed, so every entry is re-judged
     if stamp_given:
         records = []
         if stamp_bytes is not None:
@@ -2013,7 +2235,7 @@ def write_stamp(args, ctx, info, base_info, policy_bytes, lock_bytes, pkg_bytes,
         # CI does not judge (an unchanged one the base stamp no longer holds), and CI would refuse the stamp that records them
         ci_used = {k for k, paths in ctx.used_at.items() if paths & ci_delta}
         for r in unused_records(parsed.obj['exceptions'], ci_used, base_context_inputs(state)[2], info, ci_delta):
-            check.fail(L_STAMP_UNUSED, 'package-lock.review.json', '%s@%s' % (r['name'], r['version']), 'rule %s' % r['rule'])
+            check.fail(L_STAMP_UNUSED, STAMP_NAME, NAME_AT_VERSION % (r['name'], r['version']), 'rule %s' % r['rule'])
     if check.findings:
         raise CannotCheck('the stamp this review would write fails the %s rules (a stamp CI would refuse is not written)' % ', '.join(check.ids()))
     lapses = lapsing_age_records(ctx, ci_delta)

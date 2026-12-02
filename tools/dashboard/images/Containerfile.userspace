@@ -29,12 +29,21 @@ if [ "$NETWORK_CANARY" = required ]; then
             gateway=$(printf '%d.%d.%d.%d' "0x${hex:6:2}" "0x${hex:4:2}" "0x${hex:2:2}" "0x${hex:0:2}")
         fi
     done < <(tail -n +2 /proc/net/route)
-    for target in 169.254.1.2 127.0.0.1 ${gateway}; do
-        answer=$(timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1" || exit 3; IFS= read -r -t 3 line <&3 || true; printf "connected:%s" "$line"' "$target" "$CANARY_PORT" 2>/dev/null || true)
+    targets=(169.254.1.2 127.0.0.1)
+    if [ -n "$gateway" ]; then
+        targets+=("$gateway")
+    fi
+    for target in "${targets[@]}"; do
+        answer=$(timeout 6 bash -c \
+            'exec 3<>"/dev/tcp/$0/$1" || exit 3; IFS= read -r -t 3 line <&3 || true; printf "connected:%s" "$line"' \
+            "$target" "$CANARY_PORT" 2>/dev/null || true)
         case "$answer" in
             connected:*)
-                echo "network canary: ${target}:${CANARY_PORT} answered (nonce read: $([ "${answer#connected:}" = "$CANARY_NONCE" ] && echo yes || echo no))" >&2
+                echo "network canary: ${target}:${CANARY_PORT} answered" \
+                    "(nonce read: $([ "${answer#connected:}" = "$CANARY_NONCE" ] && echo yes || echo no))" >&2
                 exit 1
+                ;;
+            *)
                 ;;
         esac
     done
@@ -65,9 +74,11 @@ printf '%s\n' \
 apt-get -o Acquire::https::Verify-Peer=false -o Acquire::Languages=none update
 lists=/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_${SNAPSHOT}_dists
 check() {
-    got=$(sha256sum "${lists}_$1_InRelease" | cut -d' ' -f1)
-    if [ "$got" != "$2" ]; then
-        echo "InRelease hash mismatch for $1: $got" >&2
+    local release="$1"
+    local expected="$2"
+    got=$(sha256sum "${lists}_${release}_InRelease" | cut -d' ' -f1)
+    if [ "$got" != "$expected" ]; then
+        echo "InRelease hash mismatch for $release: $got" >&2
         exit 1
     fi
 }
@@ -95,7 +106,8 @@ RUN <<'SCRIPT'
 set -euo pipefail
 lists=/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_${SNAPSHOT}_dists
 mkdir -p /usr/share/oc-dashboard
-set_hash=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+set_hash=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' \
+    | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
 {
     echo "snapshot=$SNAPSHOT"
     for pocket in noble noble-updates noble-security; do
@@ -110,7 +122,10 @@ if [ "$PACKAGE_SET_SHA256" != unlocked ] && [ "$set_hash" != "$PACKAGE_SET_SHA25
     exit 1
 fi
 report=$(dpkg --verify 2>&1 || true)
-changed=$(printf '%s\n' "$report" | grep -v -E '^.{9} c ' | grep -v -E '^missing +(c )?/usr/share/(doc|man|locale|info|lintian)/' | grep -v '^$' || true)
+changed=$(printf '%s\n' "$report" \
+    | grep -v -E '^.{9} c ' \
+    | grep -v -E '^missing +(c )?/usr/share/(doc|man|locale|info|lintian)/' \
+    | grep -v '^$' || true)
 if [ -n "$changed" ]; then
     {
         echo "dpkg --verify reports changed files that are not configuration files:"
@@ -118,7 +133,11 @@ if [ -n "$changed" ]; then
     } >&2
     exit 1
 fi
-find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /ms-playwright -o -path /var/lib/apt -o -path /var/cache -o -path /var/log -o -path /usr/share/oc-dashboard \) -prune -o \( -type f -o -type l \) -print | LC_ALL=C sort > /tmp/all-files
+find / -xdev \
+    \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /ms-playwright \
+    -o -path /var/lib/apt -o -path /var/cache -o -path /var/log -o -path /usr/share/oc-dashboard \) -prune \
+    -o \( -type f -o -type l \) -print \
+    | LC_ALL=C sort > /tmp/all-files
 cat /var/lib/dpkg/info/*.list | LC_ALL=C sort -u > /tmp/owned-files
 comm -23 /tmp/all-files /tmp/owned-files > /usr/share/oc-dashboard/unowned
 rm -f /tmp/all-files /tmp/owned-files

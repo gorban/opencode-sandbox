@@ -339,7 +339,7 @@ class AllowlistDerivationTests(unittest.TestCase):
                 if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     count += 1
                     self.assertTrue(tc._plain_container_target(node, parents, bound, modules), (path, node.lineno))
-        self.assertGreaterEqual(count, 10)
+        self.assertGreaterEqual(count, 8)          # (the walk of the Node root keeps one subscript store since its refactor: the floor says the survey looked at them)
 
 
 class AllowedNamesReachNothingDangerousTests(unittest.TestCase):

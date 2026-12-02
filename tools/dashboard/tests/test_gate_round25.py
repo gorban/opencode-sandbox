@@ -248,7 +248,7 @@ class Backtracking(unittest.TestCase):
     NESTED_OK = {
         r'(?:[A-Za-z0-9_./~+$]|-(?=[A-Za-z0-9_./~+]))[A-Za-z0-9_./~+*$=-]*(?: [A-Za-z0-9_./~+*$=-]+)*':
             'the repeated group starts with a literal space and its body is a class that has no space: the iterations cannot overlap',
-        r'^(\s*(?:-\s+)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([0-9a-f]{40})[ \t]+#[ \t]*(v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.]+)?)[ \t]*\Z':
+        r'v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.]+)?':
             'the repeated group starts with a literal dot and its body is digits: the iterations cannot overlap, and the line is one workflow line',
     }
 
@@ -332,7 +332,7 @@ class TokensAreNeverShown(unittest.TestCase):
             for node in ast.walk(func):
                 if isinstance(node, ast.Constant) and node.value in ('GH_TOKEN', 'GITHUB_TOKEN'):
                     holders.add(func.name)
-        self.assertEqual(holders, {'run'})
+        self.assertEqual(holders, {'_command_workflow_pin'})
         # and no read of the environment takes its name from a variable (a loop over the token names was the path the scanner followed)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get' and ast.unparse(node.func.value) == 'os.environ':

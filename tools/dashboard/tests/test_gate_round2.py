@@ -169,7 +169,7 @@ class TrustedRound2(unittest.TestCase):
 
     def test_the_token_is_read_from_gh_token_first(self):
         import inspect
-        self.assertIn("os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')", inspect.getsource(gate.run))
+        self.assertIn("os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')", inspect.getsource(gate._command_workflow_pin))
 
 
 class ExtraFilesCheck(unittest.TestCase):

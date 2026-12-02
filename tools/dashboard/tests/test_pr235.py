@@ -20,7 +20,7 @@ from unittest import mock
 
 from tools.dashboard import box
 from tools.dashboard.tests import test_podman_guard as guard_tests
-from tools.dashboard.tests.box_support import BoundedTestCase, Scratch
+from tools.dashboard.tests.box_support import BoundedTestCase, Scratch, bind_unix, use_long_temporary_directory
 
 SID = '1' * 32
 
@@ -36,7 +36,7 @@ class UnixSocketsUnderTheKillSwitch(BoundedTestCase):
         self.server_path = str(self.directory / 's.sock')
         self.server = socket.socket(socket.AF_UNIX)
         self.addCleanup(self.server.close)
-        self.server.bind(self.server_path)
+        bind_unix(self.server, self.server_path)
         self.server.listen(4)
 
     def client(self, kind=socket.SOCK_STREAM):
@@ -49,12 +49,13 @@ class UnixSocketsUnderTheKillSwitch(BoundedTestCase):
         self.assertEqual(self.client().connect_ex(self.server_path), 0)
 
     def test_the_podman_api_socket_and_any_path_outside_a_scratch_directory_is_refused_before_the_connection(self):
-        outside = tempfile.mkdtemp(prefix='sock-outside-')
+        use_long_temporary_directory(self)                              # a long TMPDIR must change nothing here
+        outside = tempfile.mkdtemp(prefix='sock-outside-', dir='/tmp')          # short whatever TMPDIR is: the address is judged as written, and a path over 107 bytes fails before the audit hook
         self.addCleanup(shutil.rmtree, outside, True)
         elsewhere = os.path.join(outside, 'x.sock')
         other = socket.socket(socket.AF_UNIX)
         self.addCleanup(other.close)
-        other.bind(elsewhere)
+        bind_unix(other, elsewhere)
         other.listen(1)
         for path in (f'/run/user/{os.getuid()}/podman/podman.sock', '/run/podman/podman.sock', '/var/run/docker.sock', elsewhere, '/tmp/oc-box-scratch-not-made-here/s.sock',
                      os.path.join(str(self.directory), '..', 'x.sock'), self.server_path + '/../s.sock', 'relative.sock'):
@@ -194,7 +195,7 @@ class UnixSocketRefusalCannotBeWalkedAround(BoundedTestCase):
         self.server_path = str(self.directory / 's.sock')
         self.server = socket.socket(socket.AF_UNIX)
         self.addCleanup(self.server.close)
-        self.server.bind(self.server_path)
+        bind_unix(self.server, self.server_path)
         self.server.listen(4)
 
     def test_a_socket_subclass_that_reports_another_family_is_judged_by_its_address(self):

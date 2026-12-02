@@ -319,7 +319,7 @@ class RefreshWindowFollowsTheRelockCheck(unittest.TestCase):
         self.runners = []
 
     def run_main(self, s, argv, day):
-        def runner(root):
+        def runner():
             self.runners.append(FakeRunner())
             return self.runners[-1]
         err = io.StringIO()
@@ -372,7 +372,7 @@ class RederivePrintsBothDates(unittest.TestCase):
             out = io.StringIO()
             argv = ['rederive', '--repo', str(repo), '--head', head, '--verdict-out', str(s.path / 'v.json'),
                     '--sv-version', '1.7.1', '--no-live-check', '--scratch', str(s.path / 'sc2'), '--remote-base', up.remote_base]
-            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(sd.main(argv), 0)
             self.assertIn('review_date=2026-12-04 run_date=%s\n' % TODAY, out.getvalue())

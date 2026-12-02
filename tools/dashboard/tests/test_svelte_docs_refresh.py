@@ -813,7 +813,7 @@ class Cli(unittest.TestCase):
                     '--out', str(s.path / 'out'), '--sv-version', '1.7.1', '--no-live-check',
                     '--scratch', str(s.path / 'scratch'), '--remote-base', up.remote_base]
             out = io.StringIO()
-            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(sd.main(argv), 0)
             text = out.getvalue()
@@ -825,10 +825,10 @@ class Cli(unittest.TestCase):
                      str(s.path / 'app.json'), '--out', str(s.path / 'out2'), '--sv-version', '1.7.1',
                      '--no-live-check', '--require-identical', '--scratch', str(s.path / 'scratch'),
                      '--remote-base', up.remote_base]
-            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(sd.main(argv2), 0)
-            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(sd.main(argv2), 1)      # --out must be absent or empty
 
@@ -837,7 +837,7 @@ class Cli(unittest.TestCase):
         toolchain or the image."""
         with mock.patch.object(box, 'verified_image', side_effect=AssertionError('the image was looked at first')):
             with self.assertRaises(sd.DocsError) as caught:
-                sd.make_runner('/nonexistent')
+                sd.make_runner()
         self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
         self.assertIn('refresh-install', str(caught.exception))
 

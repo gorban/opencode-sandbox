@@ -142,7 +142,7 @@ class Supervisor:
             if not self.drained:
                 try:
                     self.drain(process)
-                except BaseException as cleanup:
+                except Exception as cleanup:
                     exc.add_note(f'Child cleanup could not be verified: {cleanup}')
             raise
 

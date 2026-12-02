@@ -690,3 +690,28 @@ def run_dirs(scratch, session_id='1' * 32):
     path = scratch.base / 'run' / session_id
     path.mkdir(mode=0o700, exist_ok=True)
     return path
+
+
+def bind_unix(sock, path):
+    """Bind an AF_UNIX socket at `path` whatever its length: `sun_path` holds about 108 bytes, so a long temporary directory (a long TMPDIR) fails an absolute bind. From the socket's own directory the name is one short word."""
+    directory, name = os.path.split(str(path))
+    previous = os.getcwd()
+    os.chdir(directory)
+    try:
+        sock.bind(name)
+    finally:
+        os.chdir(previous)
+
+
+def use_long_temporary_directory(test, length=140):
+    """For the rest of `test`, `tempfile` makes its directories below a path of at least `length` characters (a long TMPDIR), removed when the test ends: a test that binds a socket by an absolute path fails here."""
+    base = tempfile.mkdtemp(prefix='long-tmp-')
+    test.addCleanup(shutil.rmtree, base, True)
+    long = base
+    while len(long) < length:
+        long = os.path.join(long, 'long-directory-name-0123456789')
+    os.makedirs(long)
+    patch = mock.patch.object(tempfile, 'tempdir', long)
+    patch.start()
+    test.addCleanup(patch.stop)
+    return long

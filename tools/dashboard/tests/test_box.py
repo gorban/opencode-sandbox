@@ -652,12 +652,13 @@ class VerifyTree(BoundedTestCase):
         refused(self, box.verify_tree, root, entries)
 
     def test_special_files_fail(self):
+        support.use_long_temporary_directory(self)                       # a long TMPDIR: an absolute AF_UNIX bind would fail on its length
         root, entries = self.tree()
         os.mkfifo(root / 'lib' / 'fifo')
         refused(self, box.verify_tree, root, entries)
         (root / 'lib' / 'fifo').unlink()
         sock = socket.socket(socket.AF_UNIX)
-        sock.bind(str(root / 'lib' / 'sock'))
+        support.bind_unix(sock, root / 'lib' / 'sock')
         sock.close()
         refused(self, box.verify_tree, root, entries)
         (root / 'lib' / 'sock').unlink()

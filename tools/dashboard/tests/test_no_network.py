@@ -721,7 +721,7 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
 
     def test_the_regular_expressions_and_splits_of_the_containerfile_parse_are_ascii(self):
         self.assertEqual(len(box.CONTAINERFILE_PATTERNS), 10)
-        for pattern in box.CONTAINERFILE_PATTERNS:
+        for pattern in (*box.CONTAINERFILE_PATTERNS, *box.CONTAINERFILE_COPY_PATTERNS):
             self.assertTrue(pattern.flags & re.ASCII, pattern.pattern)
         self.assertEqual(box.containerfile_words('ADD x　y\tz  w'), ['ADD x　y', 'z', 'w'])
         self.assertEqual(box.containerfile_words(' \tFROM  scratch \r'), ['FROM', 'scratch'])

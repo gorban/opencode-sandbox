@@ -552,12 +552,7 @@ class AsciiAndAnchors(unittest.TestCase):
         r'^(opencode\.jsonc?|copilot-instructions\.md|.*\.agent\.md|.*\.prompt\.md|.*\.instructions\.md|.*\.mdc)$': 'same, the other names',
         r'^```[a-z0-9-]*$': 'a fence opener of a line (lines are split at LF, none ends in one)',
         r'^\s*```[a-z0-9-]*\s*$': 'a fence line; `\\s*` takes a newline anyway',
-        r'"(?:[^"\\]|\\.)*"\s*(.*)$': 'the attribute part of a quoted .gitattributes line (`.` does not match a newline)',
-        r'(>=|<=|>|<|=|\^|~)?\s*(.*)$': 'one token of a range, split on white space',
     }
-
-    DOLLAR_D8 = ('^\\s*`?([@A-Za-z0-9._/-]+)`?\\s*:\\s*`?([^`>\u2192]+?)`?\\s*(?:(?:->|\u2192).*)?$',
-                 'one D8 item of a table cell, split at LF, <br> and `;`')
 
     def patterns(self):
         source = (ROOT / 'tools' / 'dashboard' / 'gate.py').read_text()
@@ -604,12 +599,12 @@ class AsciiAndAnchors(unittest.TestCase):
                 if op == 'AT' and str(av) in ('AT_END', 'AT_END_LINE'):
                     dollar.add(pattern)
         self.assertEqual(digit, [], 'a pattern with \\d or \\D takes any Unicode digit: use [0-9]')
-        allowed = set(self.DOLLAR) | {self.DOLLAR_D8[0]}
+        allowed = set(self.DOLLAR)
         self.assertEqual(sorted(dollar - allowed), [], 'a `$` that is not listed (use \\Z, or list it with its reason)')
         self.assertEqual(sorted(allowed - dollar), [], 'a listed `$` pattern that no longer exists')
 
     def test_the_accepting_patterns_end_in_the_end_of_the_string(self):
-        for name in ('SLUG_RE', 'PAGE_RE', 'LICENSE_RE', 'MOUNT_SRC_RE', 'MOUNT_DST_RE', 'IMAGE_RE', 'ENV_VALUE_RE', 'USES_LINE_RE'):
+        for name in ('SLUG_RE', 'PAGE_RE', 'LICENSE_RE', 'MOUNT_SRC_RE', 'MOUNT_DST_RE', 'IMAGE_RE', 'ENV_VALUE_RE'):
             pattern = getattr(gate, name).pattern
             self.assertTrue(pattern.endswith('\\Z'), name)
         for text in ('/a\n', '/x/y\n'):
@@ -618,9 +613,9 @@ class AsciiAndAnchors(unittest.TestCase):
         self.assertIsNone(gate.ENV_VALUE_RE.match('PATH=/usr/bin\n'))
         self.assertIsNotNone(gate.ENV_VALUE_RE.match('PATH=/usr/bin'))
         line = 'uses: actions/checkout@' + 'a' * 40 + ' # v7.0.1'
-        self.assertIsNotNone(gate.USES_LINE_RE.match(line))
-        self.assertIsNone(gate.USES_LINE_RE.match(line + '\n'))
-        self.assertIsNone(gate.USES_LINE_RE.match(line.replace('v7.0.1', 'v\u0667.0.1')))
+        self.assertIsNotNone(gate.match_uses_line(line))
+        self.assertIsNone(gate.match_uses_line(line + '\n'))
+        self.assertIsNone(gate.match_uses_line(line.replace('v7.0.1', 'v\u0667.0.1')))
 
 
 if __name__ == '__main__':

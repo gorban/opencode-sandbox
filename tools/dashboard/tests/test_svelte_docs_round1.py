@@ -361,7 +361,7 @@ class WindowEdges(unittest.TestCase):
 
             def run(argv, day):
                 err = io.StringIO()
-                with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+                with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                         mock.patch.object(sd, 'utc_today', lambda: day), contextlib.redirect_stdout(io.StringIO()), \
                         contextlib.redirect_stderr(err):
                     return sd.main(argv), err.getvalue()
@@ -387,7 +387,7 @@ class WindowEdges(unittest.TestCase):
                     '--out', str(s.path / 'out'), '--sv-version', '1.7.1', '--no-live-check',
                     '--scratch', str(s.path / 'scratch'), '--remote-base', up.remote_base]
             err = io.StringIO()
-            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
+            with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda: FakeRunner()), \
                     mock.patch.object(sd, 'self_check', lambda *a, **k: ['SD-LOCK: made up']), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                 self.assertEqual(sd.main(argv), 1)

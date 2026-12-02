@@ -106,7 +106,7 @@ class MountSources(StepCase):
         socket_dir = s.root / 'agent'
         socket_dir.mkdir()
         sock = socket.socket(socket.AF_UNIX)
-        sock.bind(str(socket_dir / 'agent.1'))
+        support.bind_unix(sock, socket_dir / 'agent.1')
         sock.close()
         names = ['.claude', '.local/bin', 'code/opencode-sandbox', '.local/share/oc-sandbox', '.cache', '.ssh', '.config',
                  '.gnupg']

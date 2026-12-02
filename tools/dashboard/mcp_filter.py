@@ -30,6 +30,17 @@ MAX_LATE = 4096                        # ids of cancelled requests whose late re
 WRITER_JOIN_TIMEOUT = 5.0                # relay() waits this long in all for the writers to drain after a clean end
 MAX_QUEUED_BYTES = 96 * 1024 * 1024    # per output queue; over it the relay fails closed instead of blocking
 WRITER_FAILED = 'a writer failed'      # the constant a writer records first when it fails, before it tries to format why
+ERR_INT_BEYOND = 'integer beyond 2^53-1'
+
+# The method names the filter's tables are keyed by (each is used in more than one table or rule).
+M_DISCOVER = 'server/discover'
+M_TOOLS_LIST = 'tools/list'
+M_TOOLS_CALL = 'tools/call'
+M_RESOURCES_READ = 'resources/read'
+M_SUBSCRIBE = 'resources/subscribe'
+M_UNSUBSCRIBE = 'resources/unsubscribe'
+M_COMPLETE = 'completion/complete'
+M_LISTEN = 'subscriptions/listen'
 
 CAP_ID = 256
 CAP_METHOD = 128
@@ -120,10 +131,10 @@ def _parse_float(text):
 
 def _parse_int(text):
     if len(text) > 17:
-        raise ValueError('integer beyond 2^53-1')
+        raise ValueError(ERR_INT_BEYOND)
     value = int(text)
     if abs(value) > MAX_SAFE_INT:
-        raise ValueError('integer beyond 2^53-1')
+        raise ValueError(ERR_INT_BEYOND)
     return value
 
 
@@ -158,18 +169,23 @@ def _check_strings(root):
         node, depth = stack.pop()
         if depth > MAX_DEPTH:
             raise ValueError('nesting too deep')
-        kind = type(node)
-        if kind is str:
-            if not node.isascii():
-                node.encode('utf-8')
-        elif kind is dict:
-            for key, value in node.items():
-                if not key.isascii():
-                    key.encode('utf-8')
-                stack.append((value, depth + 1))
-        elif kind is list:
-            for value in node:
-                stack.append((value, depth + 1))
+        _check_node_strings(node, depth, stack)
+
+
+def _check_node_strings(node, depth, stack):
+    """Encode the strings a node holds strictly and push its children (with their depth) on `stack`."""
+    kind = type(node)
+    if kind is str:
+        if not node.isascii():
+            node.encode('utf-8')
+    elif kind is dict:
+        for key, value in node.items():
+            if not key.isascii():
+                key.encode('utf-8')
+            stack.append((value, depth + 1))
+    elif kind is list:
+        for value in node:
+            stack.append((value, depth + 1))
 
 
 def parse_line(raw, client=False):
@@ -203,10 +219,10 @@ def parse_line(raw, client=False):
         raise ParseFail('not an object')
     try:
         _check_strings(value)
-    except (UnicodeEncodeError, ValueError) as exc:
+    except ValueError as exc:                  # UnicodeEncodeError is a ValueError
         raise ParseFail('string or depth: ' + str(exc)[:60], parsed=value) from None
     if client and overflow:
-        raise ParseFail('integer beyond 2^53-1', parsed=value)
+        raise ParseFail(ERR_INT_BEYOND, parsed=value)
     return value
 
 
@@ -355,31 +371,63 @@ def v_obj(keys, required=(), drop=(), name='object'):
     required = tuple(required)
 
     def check(x, c):
-        if type(x) is not dict:
-            raise Kill('%s: expected an object' % name)
-        out = {}
-        extra = []
-        for key, value in x.items():
-            if key == '_meta':
-                kept = v_meta(value, c)
-                if kept:
-                    out['_meta'] = kept
-            elif key in drop:
-                c.changed = True
-            elif key in keys:
-                try:
-                    out[key] = keys[key](value, c)
-                except Kill as exc:
-                    raise Kill('%s.%s: %s' % (name, key, exc.reason)) from None
-            else:
-                extra.append(key)
-        if extra:
-            raise Kill('%s: keys %s' % (name, sorted(extra)))
-        for key in required:
-            if key not in out:
-                raise Kill('%s: missing %s' % (name, key))
-        return out
+        return _check_closed_object(x, c, (keys, required, drop, name))
     return check
+
+
+def _check_closed_object(x, c, shape):
+    """The check of v_obj: `shape` is (keys, required, drop, name)."""
+    keys, required, drop, name = shape
+    if type(x) is not dict:
+        raise Kill('%s: expected an object' % name)
+    out = {}
+    extra = []
+    for key, value in x.items():
+        if key == '_meta':
+            kept = v_meta(value, c)
+            if kept:
+                out['_meta'] = kept
+        elif key in drop:
+            c.changed = True
+        elif key in keys:
+            out[key] = _check_member(keys[key], (name, key), value, c)
+        else:
+            extra.append(key)
+    if extra:
+        raise Kill('%s: keys %s' % (name, sorted(extra)))
+    _require_keys(out, required, name)
+    return out
+
+
+def _check_member(validator, where, value, c):
+    """One member of a closed object through its validator; a refusal names the object and the key (`where` is (name, key))."""
+    try:
+        return validator(value, c)
+    except Kill as exc:
+        raise Kill('%s.%s: %s' % (where[0], where[1], exc.reason)) from None
+
+
+def _require_keys(out, required, name):
+    """Every required key is in the checked object."""
+    for key in required:
+        if key not in out:
+            raise Kill('%s: missing %s' % (name, key))
+
+
+def _pending_info(method, params):
+    """What the filter remembers of a forwarded request to judge its answer: the uri, the tool, the listen filter, the progress token."""
+    info = {}
+    if method in (M_RESOURCES_READ, M_SUBSCRIBE, M_UNSUBSCRIBE):
+        info['uri'] = params['uri']
+    if method == M_TOOLS_CALL:
+        info['tool'] = params['name']
+    if method == M_LISTEN:
+        info['listen'] = params.get('notifications', {})
+        info['acked'] = False
+    token = params.get('_meta', {}).get('progressToken', _NO_ID)
+    if token is not _NO_ID:
+        info['token'] = token
+    return info
 
 
 def v_pinned(tool, field):
@@ -427,7 +475,7 @@ def _result_initialize(x, c):
 _result_discover = v_result({'supportedVersions': v_list(v_str(CAP_VERSION), MAX_SUPPORTED_VERSIONS),
                              'capabilities': V_CAPABILITIES, 'serverInfo': V_SERVER_INFO,
                              'instructions': v_str(CAP_INSTRUCTIONS)},
-                            required=('supportedVersions', 'capabilities'), name='server/discover')
+                            required=('supportedVersions', 'capabilities'), name=M_DISCOVER)
 
 _result_empty = v_result({}, name='result')
 
@@ -446,7 +494,7 @@ TOOL_VALIDATORS = {name: _tool_validator(name) for name in TOOL_NAMES}
 def _result_tools_list(x, c):
     """At most 16 tools, names unique; `playground-link` and any tool that carried a UI `_meta` key are dropped;
     any other name kills (a new tool arrives only through a reviewed tools/dashboard change)."""
-    x = v_result({'tools': lambda tools, cc: tools}, required=('tools',), name='tools/list')(x, c)
+    x = v_result({'tools': lambda tools, cc: tools}, required=('tools',), name=M_TOOLS_LIST)(x, c)
     tools = x['tools']
     if type(tools) is not list:
         raise Kill('tools/list: tools is not a list')
@@ -530,7 +578,7 @@ def _result_resources_read(x, c):
             raise Kill('contents: uri is not the URI that was asked for')
         return item
     return v_result({'contents': v_list(content, MAX_READ_CONTENTS)}, required=('contents',),
-                    name='resources/read')(x, c)
+                    name=M_RESOURCES_READ)(x, c)
 
 
 def _result_tools_call(x, c):
@@ -544,30 +592,30 @@ def _result_tools_call(x, c):
             'isError': v_bool}
     if tool == 'svelte-autofixer':
         keys['structuredContent'] = v_obj(structured, required=tuple(structured), name='structuredContent')
-    return v_result(keys, name='tools/call')(x, c)
+    return v_result(keys, name=M_TOOLS_CALL)(x, c)
 
 
 def _result_completion(x, c):
     return v_result({'completion': v_obj({
         'values': v_list(v_str(256, COMPLETION_RE), MAX_COMPLETION_VALUES), 'total': v_int, 'hasMore': v_bool},
-        required=('values',), name='completion')}, required=('completion',), name='completion/complete')(x, c)
+        required=('values',), name='completion')}, required=('completion',), name=M_COMPLETE)(x, c)
 
 
 # result validators by the method of the pending client request
 RESULT_TABLE = {
     'initialize': _result_initialize,
-    'server/discover': _result_discover,
-    'tools/list': _result_tools_list,
-    'tools/call': _result_tools_call,
+    M_DISCOVER: _result_discover,
+    M_TOOLS_LIST: _result_tools_list,
+    M_TOOLS_CALL: _result_tools_call,
     'resources/list': _result_resources_list,
     'resources/templates/list': _result_templates_list,
-    'resources/read': _result_resources_read,
-    'completion/complete': _result_completion,
+    M_RESOURCES_READ: _result_resources_read,
+    M_COMPLETE: _result_completion,
     'ping': _result_empty,
     'logging/setLevel': _result_empty,
-    'subscriptions/listen': _result_empty,
-    'resources/subscribe': _result_empty,
-    'resources/unsubscribe': _result_empty,
+    M_LISTEN: _result_empty,
+    M_SUBSCRIBE: _result_empty,
+    M_UNSUBSCRIBE: _result_empty,
 }
 
 V_ERROR = v_obj({'code': v_int, 'message': v_str(CAP_ERROR)}, required=('code', 'message'), drop=('data',),
@@ -628,15 +676,10 @@ def _c_obj(keys, required=(), name='params'):
             if key == '_meta':
                 out[key] = _client_meta(value, c)
             elif key in keys:
-                try:
-                    out[key] = keys[key](value, c)
-                except Kill as exc:
-                    raise Kill('%s.%s: %s' % (name, key, exc.reason)) from None
+                out[key] = _check_member(keys[key], (name, key), value, c)
             else:
                 c.changed = True
-        for key in required:
-            if key not in out:
-                raise Kill('%s: missing %s' % (name, key))
+        _require_keys(out, required, name)
         return out
     return check
 
@@ -689,21 +732,21 @@ _PAGED = _c_obj({'cursor': v_str(CAP_ID)})
 CLIENT_PARAMS = {
     'initialize': _c_obj({'protocolVersion': v_str(CAP_VERSION), 'capabilities': _client_caps,
                           'clientInfo': _client_info}),
-    'server/discover': _c_obj({}),
+    M_DISCOVER: _c_obj({}),
     'ping': _c_obj({}),
-    'tools/list': _PAGED,
+    M_TOOLS_LIST: _PAGED,
     'resources/list': _PAGED,
     'resources/templates/list': _PAGED,
-    'tools/call': _c_obj({'name': _tool_name, 'arguments': _any_object}, required=('name',)),
-    'resources/read': _c_obj({'uri': v_uri}, required=('uri',)),
-    'resources/subscribe': _c_obj({'uri': v_uri}, required=('uri',)),
-    'resources/unsubscribe': _c_obj({'uri': v_uri}, required=('uri',)),
-    'completion/complete': _c_obj({
+    M_TOOLS_CALL: _c_obj({'name': _tool_name, 'arguments': _any_object}, required=('name',)),
+    M_RESOURCES_READ: _c_obj({'uri': v_uri}, required=('uri',)),
+    M_SUBSCRIBE: _c_obj({'uri': v_uri}, required=('uri',)),
+    M_UNSUBSCRIBE: _c_obj({'uri': v_uri}, required=('uri',)),
+    M_COMPLETE: _c_obj({
         'ref': _template_ref,
         'argument': _c_obj({'name': v_str(CAP_NAME), 'value': v_str(4096)}, required=('name', 'value'), name='argument'),
         'context': _c_obj({'arguments': _string_map}, name='context')}, required=('ref', 'argument')),
     'logging/setLevel': _c_obj({'level': v_enum(SYSLOG_LEVELS)}, required=('level',)),
-    'subscriptions/listen': _c_obj({'notifications': _LISTEN_FILTER}, required=('notifications',)),
+    M_LISTEN: _c_obj({'notifications': _LISTEN_FILTER}, required=('notifications',)),
 }
 FORWARDED_REQUESTS = tuple(CLIENT_PARAMS)
 FILTER_ANSWERED_REQUESTS = ('prompts/list', 'prompts/get')
@@ -811,16 +854,10 @@ class Filter:
         ident = msg['id']
         if not _id_ok(ident):
             return Out(note='client request with an unusable id dropped')
-        if method == 'prompts/list':
-            result = {'prompts': []}
-            if self._per_request(msg):
-                result['resultType'] = 'complete'
-            return Out(to_client=[_reply(ident, result)])
-        if method == 'prompts/get':
-            return Out(to_client=[_reply(ident, error=(-32602, 'Unknown prompt'))])
+        local = self._local_reply(msg, ident, method)
+        if local is not None:
+            return local
         spec = CLIENT_PARAMS.get(method)
-        if spec is None:
-            return Out(to_client=[_reply(ident, error=(-32601, 'Method not found'))])
         key = _key(ident)
         if key in self.pending or key in self.late:
             return Out(to_client=[_reply(ident, error=(-32600, 'Invalid Request: duplicate id'))])
@@ -833,24 +870,26 @@ class Filter:
         except Kill as exc:
             text = 'Unknown tool' if 'unknown tool' in exc.reason else 'Invalid params: ' + exc.reason[:200]
             return Out(to_client=[_reply(ident, error=(-32602, text))])
-        info = {}
-        if method in ('resources/read', 'resources/subscribe', 'resources/unsubscribe'):
-            info['uri'] = params['uri']
-        if method == 'tools/call':
-            info['tool'] = params['name']
-        if method == 'subscriptions/listen':
-            info['listen'] = params.get('notifications', {})
-            info['acked'] = False
-        token = params.get('_meta', {}).get('progressToken', _NO_ID)
-        if token is not _NO_ID:
-            info['token'] = token
-        self.pending[key] = (method, info)
+        self.pending[key] = (method, _pending_info(method, params))
         out = {'jsonrpc': '2.0', 'id': ident, 'method': method}
         if 'params' in msg:
             out['params'] = params
         if ctx.changed or set(msg) - {'jsonrpc', 'id', 'method', 'params'}:
             return Out(to_server=[dump(out)], note='client request filtered')
         return Out(to_server=[None])      # None: forward the line byte for byte
+
+    def _local_reply(self, msg, ident, method):
+        """The reply the filter gives itself to a request it never forwards (the prompts methods, a method it does not know); None otherwise."""
+        if method == 'prompts/list':
+            result = {'prompts': []}
+            if self._per_request(msg):
+                result['resultType'] = 'complete'
+            return Out(to_client=[_reply(ident, result)])
+        if method == 'prompts/get':
+            return Out(to_client=[_reply(ident, error=(-32602, 'Unknown prompt'))])
+        if CLIENT_PARAMS.get(method) is None:
+            return Out(to_client=[_reply(ident, error=(-32601, 'Method not found'))])
+        return None
 
     @staticmethod
     def _protocol_of(msg):
@@ -973,11 +1012,11 @@ class Filter:
         if subscription is None:
             return False
         if subscription is _NO_ID:
-            listens = [info for method, info in self.pending.values() if method == 'subscriptions/listen']
+            listens = [info for method, info in self.pending.values() if method == M_LISTEN]
             target = listens[0] if len(listens) == 1 else None
         else:
             entry = self.pending.get(_key(subscription))
-            target = entry[1] if entry is not None and entry[0] == 'subscriptions/listen' else None
+            target = entry[1] if entry is not None and entry[0] == M_LISTEN else None
         if target is None or target.get('acked'):
             return False
         asked = target.get('listen', {})
@@ -1028,16 +1067,21 @@ def post_check(message, meta_keep=None):
     while stack:
         node = stack.pop()
         if type(node) is dict:
-            for key, value in node.items():
-                if key in FORBIDDEN_KEYS or (key == '_meta' and not (META_KEEP if meta_keep is None else meta_keep)):
-                    raise Kill('post-check: forbidden key ' + key)
-                stack.append(value)
-            if 'uri' in node and not uri_ok(node['uri']):
-                raise Kill('post-check: uri fails the predicate')
-            if 'uriTemplate' in node and node['uriTemplate'] != TEMPLATE:
-                raise Kill('post-check: uriTemplate is not the one template')
+            _post_check_object(node, stack, meta_keep)
         elif type(node) is list:
             stack.extend(node)
+
+
+def _post_check_object(node, stack, meta_keep):
+    """The keys, `uri` and `uriTemplate` of one object of a filtered message; its values go on `stack`."""
+    for key, value in node.items():
+        if key in FORBIDDEN_KEYS or (key == '_meta' and not (META_KEEP if meta_keep is None else meta_keep)):
+            raise Kill('post-check: forbidden key ' + key)
+        stack.append(value)
+    if 'uri' in node and not uri_ok(node['uri']):
+        raise Kill('post-check: uri fails the predicate')
+    if 'uriTemplate' in node and node['uriTemplate'] != TEMPLATE:
+        raise Kill('post-check: uriTemplate is not the one template')
 
 
 # ---- framing and the relay (the only I/O) ----
@@ -1113,27 +1157,35 @@ class _Writer:
         this call set it. The record is also what lets relay() see a writer that fails after a clean end was already recorded
         (on_error then finds the status set and does nothing)."""
         mine = False
+        reason = WRITER_FAILED
+        try:
+            mine = self._mark_failed()
+            reason = _described(describe)
+        finally:                       # an interrupt (SystemExit and the like) in a step does not skip the next ones; it goes on after them
+            try:
+                self._replace_marker(mine, reason)
+            finally:
+                _call_quietly(self.on_error, reason)
+
+    def _mark_failed(self):
+        """Record the constant marker under the lock; True when this call set it."""
         try:
             with self.cond:
                 if self.failed is None:
                     self.failed = WRITER_FAILED
-                    mine = True
-        except BaseException:
+                    return True
+        except (Exception, KeyboardInterrupt):
             pass
-        try:
-            reason = describe()
-        except BaseException:
-            reason = WRITER_FAILED
+        return False
+
+    def _replace_marker(self, mine, reason):
+        """The reason replaces the marker this call set (never one another call recorded)."""
         try:
             if mine:
                 with self.cond:
                     if self.failed is WRITER_FAILED:
                         self.failed = reason
-        except BaseException:
-            pass
-        try:
-            self.on_error(reason)
-        except BaseException:
+        except (Exception, KeyboardInterrupt):
             pass
 
     def state(self):
@@ -1149,8 +1201,12 @@ class _Writer:
         clean = False
         try:
             clean = self._work() is True
-        except BaseException:
+        except (Exception, KeyboardInterrupt):
             self._fail(lambda: 'writer crashed')
+        except BaseException:                  # SystemExit and the like: recorded (by _work when it saw it), then it ends the thread
+            if self.failed is None:
+                self._fail(lambda: 'writer crashed')
+            raise
         finally:
             with self.cond:
                 self.clean = clean
@@ -1174,13 +1230,18 @@ class _Writer:
             clean = True
         except (OSError, ValueError) as exc:
             self._fail(lambda: 'write failed: %s' % type(exc).__name__)
-        except BaseException as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             # Any other death of this thread (RuntimeError, MemoryError, a stream wrapper that raises something
-            # unexpected, even KeyboardInterrupt or SystemExit raised by the stream) must fail the session: C.6,
-            # "any exception in a relay thread kills the child and exits non-zero". A thread cannot pass an exception
-            # to the process (threading drops SystemExit and prints the rest), so nothing is re-raised: the failure
-            # is recorded, the child is killed and relay() returns non-zero, the same as the two reader loops.
+            # unexpected, even a KeyboardInterrupt raised by the stream) must fail the session: C.6, "any exception in a
+            # relay thread kills the child and exits non-zero". A thread cannot pass an exception to the process, so
+            # nothing is re-raised: the failure is recorded, the child is killed and relay() returns non-zero, the same
+            # as the two reader loops.
             self._fail(lambda: 'writer crashed: %s' % type(exc).__name__)
+        except BaseException as exc:
+            # SystemExit (or another exit that is not an Exception): the same record, and then it goes on, which only ends
+            # this thread (threading ignores SystemExit).
+            self._fail(lambda: 'writer crashed: %s' % type(exc).__name__)
+            raise
         finally:
             try:
                 if self.close_stream:
@@ -1189,10 +1250,234 @@ class _Writer:
                     self.stream.flush()
             except (OSError, ValueError):
                 pass
-            except BaseException as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 clean = False
                 self._fail(lambda: 'writer crashed closing its stream: %s' % type(exc).__name__)
+            # a SystemExit from close() is not caught here: it ends the thread, and _run records it
         return clean
+
+
+def _call_quietly(callback, *args):
+    """Call a callback of the caller (the log, on_kill, on_error) and drop whatever it raises: an Exception, a KeyboardInterrupt and,
+    off the main thread, SystemExit. A relay thread promises never to raise (C.6; the R3-N2 and R4-N2 tests send SystemExit and
+    KeyboardInterrupt through every callback and require that nothing escapes a relay thread, that the writers are still stopped and
+    that the status stays non-zero), and off the main thread a SystemExit cannot end the process anyway (threading ignores it). On the
+    main thread (mcp_filter.main calls relay() there) a SystemExit would end the process, so it is raised again: the callers run the
+    steps that must still follow in finally clauses first. Any other exit that is not an Exception (GeneratorExit and the like) is
+    not caught."""
+    try:
+        callback(*args)
+    except (Exception, KeyboardInterrupt):
+        pass
+    except SystemExit:
+        if threading.current_thread() is threading.main_thread():
+            raise
+
+
+def _described(describe):
+    """The reason `describe()` returns; the constant marker when it cannot (a MemoryError while formatting, a type whose name cannot be read)."""
+    try:
+        return describe()
+    except (Exception, KeyboardInterrupt):
+        return WRITER_FAILED
+
+
+def _guarded(body, record):
+    """Run the body of a relay thread. An Exception or a KeyboardInterrupt that leaves it is recorded with `record(exc)` and goes
+    no further (a thread cannot pass it on). SystemExit, or any other exit that is not an Exception, is recorded and then raised again,
+    which only ends the thread (threading ignores SystemExit): the session fails closed either way."""
+    try:
+        body()
+    except (Exception, KeyboardInterrupt) as exc:
+        record(exc)
+    except BaseException as exc:
+        record(exc)
+        raise
+
+
+def _reader_failure(side, exc):
+    """The reason a reader thread records: `<side> reader` for an I/O or value error, `<side> thread crashed` for anything else."""
+    label = 'reader' if isinstance(exc, (OSError, ValueError)) else 'thread crashed'
+    return _why('%s %s' % (side, label), exc)
+
+
+def _why(text, exc):
+    """`text: TypeName`, and never raises: the type of a failure can fail to be read (a MemoryError, a hostile name), and a
+    handler that raises before it reports leaves the relay with no status (R5-N1)."""
+    try:
+        return '%s: %s' % (text, type(exc).__name__)
+    except (Exception, KeyboardInterrupt):
+        return text
+
+
+class _RelaySession:
+    """The state, the threads and the end of one relay() call: the locks, the events and the order of what happens are those of the
+    relay's closures, held as methods."""
+
+    def __init__(self, streams, on_kill, log, eof_grace, meta_keep):
+        self.client_in, self.client_out, self.server_in, self.server_out = streams
+        self.on_kill = on_kill
+        self.log = log
+        self.eof_grace = eof_grace
+        self.state = {'status': None}
+        self.done = threading.Event()
+        self.server_done = threading.Event()
+        self.client_eof = threading.Event()
+        self.lock = threading.Lock()           # one lock over the filter state; no I/O is done under it
+        self.filt = Filter(meta_keep=meta_keep)
+        self.writers = {}
+
+    def note(self, text):
+        if self.log is not None:
+            _call_quietly(self.log, text)          # a log callback belongs to the caller: whatever it raises never stops a relay thread
+
+    def finish(self, status, reason=''):
+        with self.lock:
+            if self.state['status'] is not None:
+                return
+            self.state['status'] = status
+        try:
+            if status != EXIT_OK:
+                self.kill_and_stop(status, reason)
+        finally:
+            self.done.set()                    # whatever went wrong above, relay() must return
+
+    def kill_and_stop(self, status, reason):
+        """On a non-zero status: log it, call on_kill, and for a kill or an error discard what the writers still hold."""
+        try:
+            _call_quietly(lambda: self.note('relay: %s (status %d)' % (reason, status)))      # a log callback that raises must not stop the kill
+        finally:
+            try:
+                if self.on_kill is not None:
+                    _call_quietly(self.on_kill)        # the status is already recorded and non-zero; a callback that raises must not skip the rest
+            finally:
+                if status in (EXIT_KILL, EXIT_ERROR):
+                    for w in list(self.writers.values()):
+                        w.stop()
+
+    def send(self, name, line):
+        if self.writers[name].put(line) is None:
+            self.finish(EXIT_ERROR, 'output backlog over %d bytes' % MAX_QUEUED_BYTES)
+
+    def handle(self, out, line):
+        if out.note:
+            self.note('relay: ' + out.note)
+        for item in out.to_client:
+            self.send('client', line if item is None else item)
+        for item in out.to_server:
+            self.send('server', line if item is None else item)
+
+    def client_loop(self):
+        """The client reader thread: a failure of its body is recorded with the side's name (see _guarded)."""
+        _guarded(self._client_pass, lambda exc: self.finish(EXIT_ERROR, _reader_failure('client', exc)))
+
+    def _client_pass(self):
+        seen = set()
+        first_logged = False
+        while not self.done.is_set():
+            try:
+                line = read_line(self.client_in, MAX_LINE)
+            except Kill as exc:
+                self.finish(EXIT_KILL, 'client: ' + exc.reason)
+                return
+            if line is None:
+                break
+            with self.lock:
+                out = self.filt.from_client(line)
+                new = self.filt.client_methods - seen
+                seen |= new
+                first = self.filt.first_client
+            if first is not None and not first_logged:
+                first_logged = True
+                self.note('relay: first client message: method=%s protocolVersion=%s' % first)
+            for method in sorted(new):
+                self.note('relay: client method ' + method[:60])
+            self.handle(out, line)
+        self.client_eof.set()
+        self.writers['server'].close()                 # the child sees EOF on stdin after the queued lines
+        self.server_done.wait(self.eof_grace)
+        self.finish(EXIT_OK)
+
+    def server_loop(self):
+        """The server reader thread: a failure of its body is recorded with the side's name (see _guarded)."""
+        _guarded(self._server_pass, lambda exc: self.finish(EXIT_ERROR, _reader_failure('server', exc)))
+
+    def _server_pass(self):
+        while not self.done.is_set():
+            try:
+                line = read_line(self.server_out, MAX_LINE)
+            except Kill as exc:
+                self.finish(EXIT_KILL, 'server: ' + exc.reason)
+                return
+            if line is None:
+                break
+            with self.lock:
+                out = self.filt.from_server(line)
+            if out.kill is not None:
+                self.finish(EXIT_KILL, 'server message refused: ' + out.kill)
+                return
+            self.handle(out, line)
+        self.server_done.set()
+        if self.client_eof.is_set():
+            self.finish(EXIT_OK)
+        else:
+            self.finish(EXIT_SERVER_EOF, 'the server closed its stdout')
+
+    def reader_thread(self, target):
+        def run():
+            # a handler of the loop raised before it could report: still a failure, never a silent end
+            _guarded(target, lambda exc: self.finish(EXIT_ERROR, 'a reader thread crashed'))
+        return run
+
+    def run(self):
+        """Start the writers and the two reader threads, wait for the end, and return the exit status."""
+        try:
+            self.writers['client'] = _Writer(self.client_out, lambda r: self.finish(EXIT_ERROR, r), False)
+            self.writers['server'] = _Writer(self.server_in, lambda r: self.finish(EXIT_ERROR, r), True)
+            for target in (self.client_loop, self.server_loop):
+                threading.Thread(target=self.reader_thread(target), daemon=True).start()
+            self.done.wait()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.finish(EXIT_ERROR, _why('relay crashed', exc))
+        except BaseException as exc:
+            # SystemExit in this thread: the failure is recorded and the child killed, and then it goes on to the caller
+            # (box.py's worker records it and raises it again; mcp_filter.main kills the child in its finally)
+            self.finish(EXIT_ERROR, _why('relay crashed', exc))
+            raise
+        status =self.state['status'] if self.state['status'] is not None else EXIT_ERROR
+        if status in (EXIT_OK, EXIT_SERVER_EOF):
+            status = self.close_writers(status)
+        return status
+
+    def close_writers(self, status):
+        """After a clean end or the server's: close the writers and join them; a clean end is turned into an error when a writer failed."""
+        for w in self.writers.values():
+            w.close()
+        deadline = time.monotonic() + WRITER_JOIN_TIMEOUT
+        for w in self.writers.values():
+            w.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if status == EXIT_OK:
+            return self.check_writers(status)
+        return status
+
+    def check_writers(self, status):
+        """A clean end is only clean when the writers also ended cleanly: one that failed after the status was recorded
+        (its on_error then did nothing) or that is still blocked after the join lost output. C.6: kill and exit non-zero.
+        One atomic read of each writer's (failed, exited): reading the two separately let a writer that failed and
+        exited in between be seen as neither (R4-N1)."""
+        states = [w.state() for w in self.writers.values()]
+        # A writer that exited without a recorded clean end failed, whether or not its handler recorded why (R5-N1).
+        failed = [reason if reason is not None else WRITER_FAILED for reason, exited, clean in states
+                  if reason is not None or (exited and not clean)]
+        stuck = any(not exited for _, exited, _ in states)
+        if not (failed or stuck):
+            return status
+        status = EXIT_ERROR
+        with self.lock:
+            self.state['status'] = status
+        reason = failed[0] if failed else 'a writer is still blocked after %gs' % WRITER_JOIN_TIMEOUT
+        self.kill_and_stop(status, reason)
+        return status
 
 
 def relay(client_in, client_out, server_in, server_out, on_kill=None, log=None, eof_grace=5.0, meta_keep=None):
@@ -1203,171 +1488,7 @@ def relay(client_in, client_out, server_in, server_out, on_kill=None, log=None, 
     crashed or an output could not be written, EXIT_SERVER_EOF when the server closed first. On every non-zero
     status `on_kill()` is called (box.py passes the child's kill) and the child's stdin is closed. `log(text)` gets
     one line per kill, refusal and new client method (never message bodies)."""
-    state = {'status': None}
-    done = threading.Event()
-    server_done = threading.Event()
-    client_eof = threading.Event()
-    lock = threading.Lock()                # one lock over the filter state; no I/O is done under it
-    filt = Filter(meta_keep=meta_keep)
-    writers = {}
-
-    def note(text):
-        if log is not None:
-            try:
-                log(text)
-            except Exception:
-                pass
-
-    def why(text, exc):
-        """`text: TypeName`, and never raises: the type of a failure can fail to be read (a MemoryError, a hostile name), and a
-        handler that raises before it reports leaves the relay with no status (R5-N1)."""
-        try:
-            return '%s: %s' % (text, type(exc).__name__)
-        except BaseException:
-            return text
-
-    def finish(status, reason=''):
-        with lock:
-            if state['status'] is not None:
-                return
-            state['status'] = status
-        try:
-            if status != EXIT_OK:
-                try:
-                    note('relay: %s (status %d)' % (reason, status))
-                except BaseException:          # a log callback that raises must not stop the kill
-                    pass
-                if on_kill is not None:
-                    try:
-                        on_kill()
-                    except BaseException:      # the status is already recorded and non-zero; a callback that raises must not skip the rest
-                        pass
-                if status in (EXIT_KILL, EXIT_ERROR):
-                    for w in list(writers.values()):
-                        w.stop()
-        finally:
-            done.set()                         # whatever went wrong above, relay() must return
-
-    def send(name, line):
-        if writers[name].put(line) is None:
-            finish(EXIT_ERROR, 'output backlog over %d bytes' % MAX_QUEUED_BYTES)
-
-    def handle(out, line):
-        if out.note:
-            note('relay: ' + out.note)
-        for item in out.to_client:
-            send('client', line if item is None else item)
-        for item in out.to_server:
-            send('server', line if item is None else item)
-
-    def client_loop():
-        try:
-            seen = set()
-            first_logged = False
-            while not done.is_set():
-                try:
-                    line = read_line(client_in, MAX_LINE)
-                except Kill as exc:
-                    finish(EXIT_KILL, 'client: ' + exc.reason)
-                    return
-                if line is None:
-                    break
-                with lock:
-                    out = filt.from_client(line)
-                    new = filt.client_methods - seen
-                    seen |= new
-                    first = filt.first_client
-                if first is not None and not first_logged:
-                    first_logged = True
-                    note('relay: first client message: method=%s protocolVersion=%s' % first)
-                for method in sorted(new):
-                    note('relay: client method ' + method[:60])
-                handle(out, line)
-            client_eof.set()
-            writers['server'].close()                  # the child sees EOF on stdin after the queued lines
-            server_done.wait(eof_grace)
-            finish(EXIT_OK)
-        except (OSError, ValueError) as exc:
-            finish(EXIT_ERROR, why('client reader', exc))
-        except BaseException as exc:
-            finish(EXIT_ERROR, why('client thread crashed', exc))
-
-    def server_loop():
-        try:
-            while not done.is_set():
-                try:
-                    line = read_line(server_out, MAX_LINE)
-                except Kill as exc:
-                    finish(EXIT_KILL, 'server: ' + exc.reason)
-                    return
-                if line is None:
-                    break
-                with lock:
-                    out = filt.from_server(line)
-                if out.kill is not None:
-                    finish(EXIT_KILL, 'server message refused: ' + out.kill)
-                    return
-                handle(out, line)
-            server_done.set()
-            if client_eof.is_set():
-                finish(EXIT_OK)
-            else:
-                finish(EXIT_SERVER_EOF, 'the server closed its stdout')
-        except (OSError, ValueError) as exc:
-            finish(EXIT_ERROR, why('server reader', exc))
-        except BaseException as exc:
-            finish(EXIT_ERROR, why('server thread crashed', exc))
-
-    def reader_thread(target):
-        def run():
-            try:
-                target()
-            except BaseException:              # a handler of the loop raised before it could report: still a failure, never a silent end
-                finish(EXIT_ERROR, 'a reader thread crashed')
-        return run
-
-    try:
-        writers['client'] = _Writer(client_out, lambda r: finish(EXIT_ERROR, r), False)
-        writers['server'] = _Writer(server_in, lambda r: finish(EXIT_ERROR, r), True)
-        for target in (client_loop, server_loop):
-            threading.Thread(target=reader_thread(target), daemon=True).start()
-        done.wait()
-    except BaseException as exc:
-        finish(EXIT_ERROR, why('relay crashed', exc))
-    status = state['status'] if state['status'] is not None else EXIT_ERROR
-    if status in (EXIT_OK, EXIT_SERVER_EOF):
-        for w in writers.values():
-            w.close()
-        deadline = time.monotonic() + WRITER_JOIN_TIMEOUT
-        for w in writers.values():
-            w.thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if status == EXIT_OK:
-            # A clean end is only clean when the writers also ended cleanly: one that failed after the status was recorded
-            # (its on_error then did nothing) or that is still blocked after the join lost output. C.6: kill and exit non-zero.
-            # One atomic read of each writer's (failed, exited): reading the two separately let a writer that failed and
-            # exited in between be seen as neither (R4-N1).
-            states = [w.state() for w in writers.values()]
-            # A writer that exited without a recorded clean end failed, whether or not its handler recorded why (R5-N1).
-            failed = [reason if reason is not None else WRITER_FAILED for reason, exited, clean in states
-                      if reason is not None or (exited and not clean)]
-            stuck = any(not exited for _, exited, _ in states)
-            if failed or stuck:
-                status = EXIT_ERROR
-                with lock:
-                    state['status'] = status
-                reason = failed[0] if failed else 'a writer is still blocked after %gs' % WRITER_JOIN_TIMEOUT
-                try:
-                    note('relay: %s (status %d)' % (reason, status))
-                except BaseException:
-                    pass
-                if on_kill is not None:
-                    try:
-                        on_kill()
-                    except BaseException:
-                        pass
-                for w in list(writers.values()):
-                    w.stop()
-    return status
+    return _RelaySession((client_in, client_out, server_in, server_out), on_kill, log, eof_grace, meta_keep).run()
 
 
 ENGINE_WORD = re.compile(r'podman|buildah|skopeo|docker|nerdctl|crictl|distrobox|host-spawn|flatpak-spawn|systemd-run|nsenter', re.IGNORECASE)

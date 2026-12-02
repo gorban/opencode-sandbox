@@ -136,6 +136,20 @@ def _entry(dir_fd, name, path):
     return _record(path, 'file', again, again.st_size, digest, attributes), None
 
 
+def _scan_directory(fd, prefix, depth, lines, pending):
+    """Append the lines of what `fd` holds to `lines`, and the directories found (opened, to be closed by the caller) to `pending`."""
+    if depth > MAX_DEPTH:
+        raise TreeHashError(f'tree deeper than {MAX_DEPTH} levels: {ascii(prefix)}')
+    for name in os.listdir(fd):
+        path = prefix + name
+        line, child = _entry(fd, name, path)
+        lines.append((os.fsencode(path), line))
+        if len(lines) > MAX_ENTRIES:
+            raise TreeHashError(f'more than {MAX_ENTRIES} entries')
+        if child is not None:
+            pending.append((child, path + '/', depth + 1, True))
+
+
 def _entries_from(root_fd):
     root_info = os.fstat(root_fd)
     lines = [(b'.', _record('.', 'dir', root_info, 0, '', _xattrs(root_fd)))]
@@ -144,16 +158,7 @@ def _entries_from(root_fd):
         while pending:
             fd, prefix, depth, owned = pending.pop()
             try:
-                if depth > MAX_DEPTH:
-                    raise TreeHashError(f'tree deeper than {MAX_DEPTH} levels: {ascii(prefix)}')
-                for name in os.listdir(fd):
-                    path = prefix + name
-                    line, child = _entry(fd, name, path)
-                    lines.append((os.fsencode(path), line))
-                    if len(lines) > MAX_ENTRIES:
-                        raise TreeHashError(f'more than {MAX_ENTRIES} entries')
-                    if child is not None:
-                        pending.append((child, path + '/', depth + 1, True))
+                _scan_directory(fd, prefix, depth, lines, pending)
             finally:
                 if owned:
                     os.close(fd)

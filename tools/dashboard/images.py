@@ -43,8 +43,13 @@ KINDS = ('userspace', 'browsers')
 PODMAN = '/usr/bin/podman'
 HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
 
-LOCK_PATH = _REPO / 'tools' / 'dashboard' / 'images.lock'
-PLAYWRIGHT_LOCK_PATH = _REPO / 'apps' / 'dashboard' / 'playwright-image.lock'
+IMAGES_LOCK = 'images.lock'
+PLAYWRIGHT_LOCK = 'playwright-image.lock'
+IMAGES_JSON = 'images.json'
+WHAT_IMAGE_ID = 'image id'
+WHAT_TREE_HASH = 'tree hash'
+LOCK_PATH = _REPO / 'tools' / 'dashboard' / IMAGES_LOCK
+PLAYWRIGHT_LOCK_PATH = _REPO / 'apps' / 'dashboard' / PLAYWRIGHT_LOCK
 APP_MODULES = _REPO / 'apps' / 'dashboard' / 'node_modules'
 CONTAINERFILES = {kind: _REPO / 'tools' / 'dashboard' / 'images' / f'Containerfile.{kind}' for kind in KINDS}
 BUILD_RECORD = 'usr/share/oc-dashboard/build-record'
@@ -95,7 +100,7 @@ def _reject_constant(name):
 def load_json(data, what):
     try:
         return json.loads(data.decode('utf-8'), object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except ValueError as exc:                        # (UnicodeDecodeError and json.JSONDecodeError are ValueErrors)
         raise CheckError(f'{what} is not valid JSON: {exc}') from exc
 
 
@@ -117,8 +122,8 @@ def _inrelease(value, what):
 
 
 def parse_images_lock(data):
-    lock = load_json(data, 'images.lock')
-    _keys(lock, ('schema', 'base', 'userspace'), 'images.lock')
+    lock = load_json(data, IMAGES_LOCK)
+    _keys(lock, ('schema', 'base', 'userspace'), IMAGES_LOCK)
     if lock['schema'] != 1 or type(lock['schema']) is not int:
         raise CheckError('images.lock has an unknown schema')
     base = _keys(lock['base'], ('image', 'index_digest'), 'images.lock base')
@@ -138,9 +143,9 @@ def read_images_lock(path=None):
 
 def read_playwright_lock(data):
     """The data lock of the browsers image (PR 2 writes it; no image ID, only reproducible content)."""
-    lock = load_json(data, 'playwright-image.lock')
+    lock = load_json(data, PLAYWRIGHT_LOCK)
     _keys(lock, ('schema', 'snapshot', 'inrelease', 'playwright_version', 'package_set_sha256',
-                 'browser_tree_sha256', 'note'), 'playwright-image.lock')
+                 'browser_tree_sha256', 'note'), PLAYWRIGHT_LOCK)
     if lock['schema'] != 1 or type(lock['schema']) is not int:
         raise CheckError('playwright-image.lock has an unknown schema')
     _text(lock['snapshot'], SNAPSHOT, 'playwright-image.lock snapshot')
@@ -247,23 +252,15 @@ PARSER_DIRECTIVE = re.compile(r'^\s*#\s*(syntax|escape|check)\s*=', re.IGNORECAS
 DIGEST_REFERENCE = re.compile(r'\S+@sha256:[0-9a-f]{64}')
 # sha256 of the exact bytes of each Containerfile: the rules below explain a refusal, this pin is the backstop
 # that makes any edit (a changed check body, a reordered step, a new option) a reviewed change to this table.
-CONTAINERFILE_SHA256 = {'userspace': '91e8a343f342a518a0905372ddd7381f201a09f92281c720fe25bc28ad52551a',
-                        'browsers': '43e47abae5710b9d87115bf490c740d2f11424f72df335c23ff065d2e068a740'}
+CONTAINERFILE_SHA256 = {'userspace': 'a6f39e29a28601bc34dedcf5b517e6a57e85787e8dc1173d37c38a98ffb25823',
+                        'browsers': 'afa251d32f9bb1f5d1736f0f10a70611252e4db329b3307c3bdde842f75c23a7'}
 
 
 def code_lines(text):
     return [line for line in text.split('\n') if not line.lstrip().startswith('#')]
 
 
-def rule_problems(kind, text, lock=None):
-    """Every rule the Containerfile must satisfy by itself; the list is empty when it does."""
-    problems = []
-    lines = code_lines(text)
-    code = '\n'.join(lines)
-    lowered = code.lower()
-    steps = instructions(text)
-    if PARSER_DIRECTIVE.search(text):
-        problems.append('a parser directive (syntax, escape or check) is not allowed: it can pull a frontend image by tag')
+def _from_problems(kind, steps, code, lock, problems):
     expected = base_reference(lock)
     froms = [whole.split()[1:] for keyword, whole in steps if keyword == 'FROM']
     allowed = [[expected]] + ([['scratch', 'AS', 'src']] if kind == 'browsers' else [])
@@ -273,9 +270,17 @@ def rule_problems(kind, text, lock=None):
     for source in re.findall(r'(?:--mount=[^\s]*?\bfrom=|--from=)([^\s,]+)', code):
         if source not in stages and not DIGEST_REFERENCE.fullmatch(source):
             problems.append(f'from={source} is neither a stage of this file nor a digest-pinned image')
-    for word in FORBIDDEN_WORDS:
-        if word in lowered:
-            problems.append(f'forbidden text {word!r}')
+
+
+def _run_flag_problem(kind, whole):
+    flags = re.findall(r'^RUN\s+((?:--\S+\s+)*)', whole)
+    flags = flags[0].split() if flags else []
+    if flags and not (kind == 'browsers' and flags == [INSTALLER_MOUNT] and 'install --with-deps' in whole):
+        return f'RUN flags are not allowed here: {flags}'
+    return None
+
+
+def _step_problems(kind, steps, problems):
     for keyword, whole in steps:
         if keyword not in ALLOWED_KEYWORDS[kind]:
             problems.append(f'{keyword} is not allowed')
@@ -286,13 +291,12 @@ def rule_problems(kind, text, lock=None):
         if keyword == 'LABEL' and whole.strip() != f'LABEL oc-dashboard-image={kind}':
             problems.append(f'LABEL must be exactly oc-dashboard-image={kind}')
         if keyword == 'RUN':
-            flags = re.findall(r'^RUN\s+((?:--\S+\s+)*)', whole)
-            flags = flags[0].split() if flags else []
-            if flags and not (kind == 'browsers' and flags == [INSTALLER_MOUNT] and 'install --with-deps' in whole):
-                problems.append(f'RUN flags are not allowed here: {flags}')
-    if kind == 'browsers' and [w.strip() for k, w in steps if k == 'COPY'] != list(ALLOWED_COPY):
-        problems.append('the src stage must contain exactly the two COPY lines')
-    runs = [whole for keyword, whole in steps if keyword == 'RUN']
+            problem = _run_flag_problem(kind, whole)
+            if problem:
+                problems.append(problem)
+
+
+def _apt_problems(code, lines, problems):
     if sorted(re.findall(r'/etc/apt[^\s\'"]*', code)) != sorted(APT_PATHS):
         problems.append(f'only these apt paths may appear, once each: {APT_PATHS}')
     if code.count(APT_SOURCE_BLOCK) != 1:
@@ -307,24 +311,35 @@ def rule_problems(kind, text, lock=None):
     for match in re.finditer(r'(?<![\w/.-])(apt|dpkg)\s+\S+', code):
         if match.group(0) not in ('dpkg --verify',):
             problems.append(f'{match.group(0)!r} is not allowed')
+
+
+def _apt_run_problems(runs, cert, problems):
+    """The one RUN that installs ca-certificates: update, the three InRelease checks, install, the Date window, and the canary RUN before it."""
+    step = runs[cert[0]]
+    update = step.find('apt-get -o Acquire::https::Verify-Peer=false -o Acquire::Languages=none update')
+    install = step.find('apt-get -o Acquire::https::Verify-Peer=false install')
+    checks = [step.find(f'check {pocket} "$') for pocket in POCKETS]
+    if min(checks + [update, install]) < 0:
+        problems.append('the apt RUN must update, check all three InRelease hashes and then install')
+    elif update >= min(checks) or max(checks) >= install:
+        problems.append('the three InRelease checks must come after the first update and before the first install')
+    if 'Date:' not in step or '172800' not in step:
+        problems.append('the apt RUN does not check the Date of the moving pockets against the two-day window')
+    canary = [position for position, whole in enumerate(runs) if CANARY_ADDRESS in whole]
+    if len(canary) != 1 or canary[0] >= cert[0]:
+        problems.append(f'a RUN with the {CANARY_ADDRESS} canary must come before the apt RUN')
+
+
+def _verify_peer_problems(runs, problems):
     cert = [position for position, whole in enumerate(runs) if re.search(r'install\b.*\bca-certificates', whole, re.S)]
     peer_runs = [position for position, whole in enumerate(runs) if 'Verify-Peer' in whole]
     if len(cert) != 1 or peer_runs != cert:
         problems.append('Verify-Peer=false may appear only in the one RUN that installs ca-certificates')
     if cert:
-        step = runs[cert[0]]
-        update = step.find('apt-get -o Acquire::https::Verify-Peer=false -o Acquire::Languages=none update')
-        install = step.find('apt-get -o Acquire::https::Verify-Peer=false install')
-        checks = [step.find(f'check {pocket} "$') for pocket in POCKETS]
-        if min(checks + [update, install]) < 0:
-            problems.append('the apt RUN must update, check all three InRelease hashes and then install')
-        elif not update < min(checks) or not max(checks) < install:
-            problems.append('the three InRelease checks must come after the first update and before the first install')
-        if 'Date:' not in step or '172800' not in step:
-            problems.append('the apt RUN does not check the Date of the moving pockets against the two-day window')
-        canary = [position for position, whole in enumerate(runs) if CANARY_ADDRESS in whole]
-        if len(canary) != 1 or canary[0] >= cert[0]:
-            problems.append(f'a RUN with the {CANARY_ADDRESS} canary must come before the apt RUN')
+        _apt_run_problems(runs, cert, problems)
+
+
+def _error_exit_problems(lines, steps, problems):
     for position, line in enumerate(lines):
         if '>&2' in line:
             following = next((later.strip() for later in lines[position + 1:] if later.strip()), '')
@@ -333,21 +348,51 @@ def rule_problems(kind, text, lock=None):
     for keyword, whole in steps:
         if keyword == 'RUN' and '<<' in whole and 'set -euo pipefail' not in whole.split('\n')[:4]:
             problems.append('a RUN script must start with set -euo pipefail')
-    if code.count('if [ "$NETWORK_CANARY" = required ]; then') != 1 or '/proc/net/route' not in code or '127.0.0.1' not in code:
-        problems.append('the canary must run when NETWORK_CANARY=required and probe 169.254.1.2, the gateway and 127.0.0.1')
-    for name in ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
-                 'PACKAGE_SET_SHA256', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE') + (
-                     ('PLAYWRIGHT_VERSION',) if kind == 'browsers' else ()):
+
+
+def _arg_problems(kind, steps, problems):
+    names = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
+             'PACKAGE_SET_SHA256', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE') + (('PLAYWRIGHT_VERSION',) if kind == 'browsers' else ())
+    for name in names:
         if not any(keyword == 'ARG' and whole.split('=')[0].split()[1] == name for keyword, whole in steps):
             problems.append(f'missing ARG {name}')
+
+
+def _browsers_problems(runs, code, problems):
+    installs = [whole for whole in runs if 'install --with-deps' in whole]
+    if len(installs) != 1 or INSTALLER_MOUNT not in installs[0]:
+        problems.append('Playwright must be installed by one RUN that bind-mounts only the src stage read-only')
+    if 'playwright_version=' not in code:
+        problems.append('the build record does not name the Playwright version')
+
+
+def rule_problems(kind, text, lock=None):
+    """Every rule the Containerfile must satisfy by itself; the list is empty when it does."""
+    problems = []
+    lines = code_lines(text)
+    code = '\n'.join(lines)
+    steps = instructions(text)
+    if PARSER_DIRECTIVE.search(text):
+        problems.append('a parser directive (syntax, escape or check) is not allowed: it can pull a frontend image by tag')
+    _from_problems(kind, steps, code, lock, problems)
+    lowered = code.lower()
+    for word in FORBIDDEN_WORDS:
+        if word in lowered:
+            problems.append(f'forbidden text {word!r}')
+    _step_problems(kind, steps, problems)
+    if kind == 'browsers' and [w.strip() for k, w in steps if k == 'COPY'] != list(ALLOWED_COPY):
+        problems.append('the src stage must contain exactly the two COPY lines')
+    runs = [whole for keyword, whole in steps if keyword == 'RUN']
+    _apt_problems(code, lines, problems)
+    _verify_peer_problems(runs, problems)
+    _error_exit_problems(lines, steps, problems)
+    if code.count('if [ "$NETWORK_CANARY" = required ]; then') != 1 or '/proc/net/route' not in code or '127.0.0.1' not in code:
+        problems.append('the canary must run when NETWORK_CANARY=required and probe 169.254.1.2, the gateway and 127.0.0.1')
+    _arg_problems(kind, steps, problems)
     if 'libatomic1' not in code:
         problems.append('the image must install libatomic1 (Node 26 needs libatomic.so.1)')
     if kind == 'browsers':
-        installs = [whole for whole in runs if 'install --with-deps' in whole]
-        if len(installs) != 1 or INSTALLER_MOUNT not in installs[0]:
-            problems.append('Playwright must be installed by one RUN that bind-mounts only the src stage read-only')
-        if 'playwright_version=' not in code:
-            problems.append('the build record does not name the Playwright version')
+        _browsers_problems(runs, code, problems)
     for needle in ('/usr/share/oc-dashboard/build-record', 'package_set_sha256=', 'dpkg --verify', '/usr/share/oc-dashboard/unowned'):
         if needle not in code:
             problems.append(f'the build record step is missing {needle!r}')
@@ -494,7 +539,7 @@ def expected_browser_dirs(browsers_json):
 def browser_dirs(lines):
     found = set()
     for line in lines:
-        path, kind = json.loads(line)[:2]
+        path, _ = json.loads(line)[:2]
         parts = path.split('/')
         if len(parts) == 2 and parts[0] == 'ms-playwright' and not parts[1].startswith('.'):
             found.add(parts[1])
@@ -516,7 +561,7 @@ BROWSER_FIELDS = ('browser_tree_sha256', 'playwright_version')
 
 
 def images_json_path(directory):
-    return Path(directory) / 'images.json'
+    return Path(directory) / IMAGES_JSON
 
 
 def read_images_json(directory):
@@ -524,8 +569,8 @@ def read_images_json(directory):
         data = toolchain.config_bytes(images_json_path(directory), JSON_LIMIT)
     except CheckError as exc:
         raise ImageMissing(f'No images.json ({exc}). Run: {build_command("userspace")}') from exc
-    document = load_json(data, 'images.json')
-    _keys(document, ('schema', 'images'), 'images.json')
+    document = load_json(data, IMAGES_JSON)
+    _keys(document, ('schema', 'images'), IMAGES_JSON)
     if type(document['schema']) is not int or document['schema'] != 1 or not isinstance(document['images'], dict) \
             or set(document['images']) - set(KINDS):
         raise CheckError('images.json has an unexpected shape')
@@ -647,11 +692,11 @@ def inspect_id(host, reference):
     result = host.podman(['image', 'inspect', '--format', '{{.Id}}', reference], timeout=60)
     if result.status != 0:
         return None
-    return _text(single_line(result.stdout, 'podman image inspect').removeprefix('sha256:'), HEX64, 'image id')
+    return _text(single_line(result.stdout, 'podman image inspect').removeprefix('sha256:'), HEX64, WHAT_IMAGE_ID)
 
 
 def mount_image(host, image_id_value):
-    _text(image_id_value, HEX64, 'image id')
+    _text(image_id_value, HEX64, WHAT_IMAGE_ID)
     output = host_ok(host.podman(['unshare', PODMAN, 'image', 'mount', image_id_value], timeout=180), 'podman image mount')
     path = single_line(output, 'podman image mount')
     if not path.startswith('/'):
@@ -665,8 +710,8 @@ def unmount_image(host, image_id_value):
 
 def hash_mounted(host, mount, *, under=None):
     mode = f'--under {under}' if under else ''
-    output = host_ok(host.tree_hash(mode, mount, timeout=1800), 'tree hash')
-    return _text(single_line(output, 'tree hash'), HEX64, 'tree hash')
+    output = host_ok(host.tree_hash(mode, mount, timeout=1800), WHAT_TREE_HASH)
+    return _text(single_line(output, WHAT_TREE_HASH), HEX64, WHAT_TREE_HASH)
 
 
 def entries_mounted(host, mount):
@@ -683,7 +728,7 @@ def cat_mounted(host, mount, relative):
 
 def config_hash(host, image_id_value):
     """sha256 of the canonical JSON of the image config (Env, Entrypoint, Cmd, User, WorkingDir, Volumes, Labels)."""
-    _text(image_id_value, HEX64, 'image id')
+    _text(image_id_value, HEX64, WHAT_IMAGE_ID)
     output = host_ok(host.podman(['image', 'inspect', '--format', '{{json .Config}}', image_id_value], timeout=60),
                      'podman image inspect of the config')
     config = load_json(output, 'the image config')
@@ -879,14 +924,20 @@ class CanaryListener:
             time.sleep(0.05)
         return False
 
+    def _why_it_did_not_start(self):
+        error = self.directory / 'error'
+        if error.exists():
+            return error.read_text()
+        if self.failure is not None:
+            return str(self.failure)
+        return self.result.stderr[-300:].decode('utf-8', 'replace') if self.result else 'no answer'
+
     def __enter__(self):
         self.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         for _attempt in range(3):
             if self._launch():
                 return self
-            reason = (self.directory / 'error').read_text() if (self.directory / 'error').exists() else (
-                str(self.failure) if self.failure is not None else
-                (self.result.stderr[-300:].decode('utf-8', 'replace') if self.result else 'no answer'))
+            reason = self._why_it_did_not_start()
             self.finish()
             if 'cannot listen' not in reason:
                 raise CheckError(f'The canary listener could not start: {ascii(reason)}')
@@ -1068,6 +1119,13 @@ def listing_difference(first, second, volatile=VOLATILE_PATHS):
     return sorted(path for path in set(one) | set(two) if one.get(path) != two.get(path) and path not in volatile)
 
 
+def _unowned_check(kind, unowned):
+    extra = unowned_problems(kind, unowned)
+    if extra:
+        raise CheckError('Files that no package owns, outside the closed allowance: ' +
+                         ', '.join(ascii(name) for name in extra[:10]) + (' ...' if len(extra) > 10 else ''))
+
+
 def examine(kind, host, identifier, values, *, playwright_version=None, browsers_json=None, initialize=False):
     """Mount a built image and read everything that matters from it, without running anything in it."""
     mount = mount_image(host, identifier)
@@ -1077,11 +1135,7 @@ def examine(kind, host, identifier, values, *, playwright_version=None, browsers
         status = cat_mounted(host, mount, DPKG_STATUS)
         if package_set_hash(status) != record['package_set_sha256']:
             raise CheckError('The package set read from the dpkg status file differs from the one the build recorded')
-        unowned = cat_mounted(host, mount, UNOWNED_LIST).decode('utf-8', 'replace')
-        extra = unowned_problems(kind, unowned)
-        if extra:
-            raise CheckError('Files that no package owns, outside the closed allowance: ' +
-                             ', '.join(ascii(name) for name in extra[:10]) + (' ...' if len(extra) > 10 else ''))
+        _unowned_check(kind, cat_mounted(host, mount, UNOWNED_LIST).decode('utf-8', 'replace'))
         lines = entries_mounted(host, mount)
         result = {'record': record, 'lines': lines, 'tree_hash': digest_of(lines),
                   'config_sha256': config_hash(host, identifier)}
@@ -1237,6 +1291,65 @@ def playwright_version_of(modules):
     return _text(value, VERSION, 'the playwright package version')
 
 
+def _browsers_inputs(directory, lock, playwright_lock, browsers_json, modules, initialize, inventory):
+    """The browsers build's own inputs (the app's modules, the install inventory, the data lock, browsers.json) and the lock values it is judged by."""
+    modules = Path(modules) if modules else APP_MODULES
+    if inventory is None:
+        inventory = read_inventory(directory)
+    effective = playwright_lock
+    if effective is None and not initialize:
+        effective = read_playwright_lock_file()
+    version = playwright_version_of(modules)
+    if effective is not None and effective['playwright_version'] != version:
+        raise CheckError(f'The locked Playwright is {version} but playwright-image.lock says '
+                         f"{effective['playwright_version']}; update the lock")
+    if browsers_json is None:
+        browsers_json = toolchain.config_bytes(modules / 'playwright-core' / 'browsers.json', 1024 * 1024)
+    expected_browser_dirs(browsers_json)
+    arguments = effective or {'snapshot': lock['userspace']['snapshot'], 'package_set_sha256': UNLOCKED,
+                              'inrelease': lock['userspace']['inrelease'], 'playwright_version': version,
+                              'browser_tree_sha256': UNLOCKED, 'note': ''}
+    return {'modules': modules, 'inventory': inventory, 'effective': effective, 'version': version, 'browsers_json': browsers_json,
+            'arguments': arguments, 'values': lock_values('browsers', lock, arguments)}
+
+
+def _equal_builds(first, other):
+    """The second build of the browsers image must be the first one again, outside nothing: tree, package set, listing and config."""
+    if other.get('browser_tree_sha256') != first.get('browser_tree_sha256'):
+        raise CheckError('Two builds of the browsers image gave different browser tree hashes '
+                         f"({first['browser_tree_sha256'][:12]} and {other['browser_tree_sha256'][:12]}); "
+                         'no lock was written')
+    if other['record']['package_set_sha256'] != first['record']['package_set_sha256']:
+        raise CheckError('Two builds gave different package sets; no lock was written')
+    differing = listing_difference(first['lines'], other['lines'])
+    if differing:
+        raise CheckError('Two builds of the browsers image differ outside the browser tree: ' +
+                         ', '.join(ascii(path) for path in differing[:10]) + '; no lock was written')
+    if other['config_sha256'] != first['config_sha256']:
+        raise CheckError('Two builds gave different image configs; no lock was written')
+
+
+def _build_record(kind, first, version):
+    record = {'id': first['id'], 'tree_hash': first['tree_hash'], 'config_sha256': first['config_sha256'],
+              'snapshot': first['record']['snapshot'], 'package_set_sha256': first['record']['package_set_sha256'],
+              'inrelease': {pocket: first['record'][f'inrelease.{pocket}'] for pocket in POCKETS}}
+    if kind == 'browsers':
+        record.update(browser_tree_sha256=first['browser_tree_sha256'], playwright_version=version)
+    return record
+
+
+def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created):
+    results = []
+    for _attempt in range(builds or (2 if kind == 'browsers' else 1)):
+        identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
+                                     playwright_lock=arguments, created=created)
+        outcome = examine(kind, host, identifier, values, playwright_version=version,
+                          browsers_json=browsers_json, initialize=initialize)
+        outcome['id'] = identifier
+        results.append(outcome)
+    return results
+
+
 def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browsers_json=None, modules=None,
           initialize=False, builds=None, inventory=None):
     """Build `kind` with no network, check it against its lock, record it in images.json and return the record.
@@ -1255,31 +1368,15 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         directory = toolchain.persistent_dir(create=True)
         toolchain.ensure_marker(directory)
     containerfile_bytes = read_containerfile(kind, lock)
-    effective = playwright_lock
-    version = None
+    inputs, effective, version, arguments = None, playwright_lock, None, None
     if kind == 'browsers':
-        modules = Path(modules) if modules else APP_MODULES
-        if inventory is None:
-            inventory = read_inventory(directory)
-        if effective is None and not initialize:
-            effective = read_playwright_lock_file()
-        version = playwright_version_of(modules)
-        if effective is not None and effective['playwright_version'] != version:
-            raise CheckError(f'The locked Playwright is {version} but playwright-image.lock says '
-                             f"{effective['playwright_version']}; update the lock")
-        if browsers_json is None:
-            browsers_json = toolchain.config_bytes(modules / 'playwright-core' / 'browsers.json', 1024 * 1024)
-        expected_browser_dirs(browsers_json)
-        arguments = effective or {'snapshot': lock['userspace']['snapshot'], 'package_set_sha256': UNLOCKED,
-                                  'inrelease': lock['userspace']['inrelease'], 'playwright_version': version,
-                                  'browser_tree_sha256': UNLOCKED, 'note': ''}
-        values = lock_values(kind, lock, arguments)
+        inputs = _browsers_inputs(directory, lock, playwright_lock, browsers_json, modules, initialize, inventory)
+        effective, version, arguments, values = inputs['effective'], inputs['version'], inputs['arguments'], inputs['values']
+        browsers_json = inputs['browsers_json']
     else:
-        arguments = None
         values = lock_values(kind, lock)
-    previous = None
     try:
-        previous = read_images_json(directory)['images'].get(kind)
+        read_images_json(directory)                  # an images.json that is there must be a valid one before anything is built
     except ImageMissing:
         pass
     # `podman build` applies the host's mounts.conf to every RUN step just as `podman create` does, so a mounts.conf that adds a mount the argv
@@ -1291,41 +1388,18 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
     try:
         containerfile.write_bytes(containerfile_bytes)
         os.chmod(containerfile, 0o600)
-        if kind == 'browsers':
-            prepare_browsers_context(context, directory=directory, modules=modules, inventory=inventory)
-        results = []
-        for _attempt in range(builds or (2 if kind == 'browsers' else 1)):
-            identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
-                                         playwright_lock=arguments, created=created)
-            outcome = examine(kind, host, identifier, values, playwright_version=version,
-                              browsers_json=browsers_json, initialize=initialize)
-            outcome['id'] = identifier
-            results.append(outcome)
+        if inputs is not None:
+            prepare_browsers_context(context, directory=directory, modules=inputs['modules'], inventory=inputs['inventory'])
+        results = _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created)
         first = results[0]
         for other in results[1:]:
-            if other.get('browser_tree_sha256') != first.get('browser_tree_sha256'):
-                raise CheckError('Two builds of the browsers image gave different browser tree hashes '
-                                 f"({first['browser_tree_sha256'][:12]} and {other['browser_tree_sha256'][:12]}); "
-                                 'no lock was written')
-            if other['record']['package_set_sha256'] != first['record']['package_set_sha256']:
-                raise CheckError('Two builds gave different package sets; no lock was written')
-            differing = listing_difference(first['lines'], other['lines'])
-            if differing:
-                raise CheckError('Two builds of the browsers image differ outside the browser tree: ' +
-                                 ', '.join(ascii(path) for path in differing[:10]) + '; no lock was written')
-            if other['config_sha256'] != first['config_sha256']:
-                raise CheckError('Two builds gave different image configs; no lock was written')
+            _equal_builds(first, other)
         if kind == 'browsers' and effective is not None and first['browser_tree_sha256'] != effective['browser_tree_sha256']:
             raise CheckError('The browser tree hash differs from playwright-image.lock '
                              f"({first['browser_tree_sha256'][:12]} against {effective['browser_tree_sha256'][:12]})")
-        keep = first['id']
-        created.remove([result['id'] for result in results[1:] if result['id'] != keep])
-        record = {'id': keep, 'tree_hash': first['tree_hash'], 'config_sha256': first['config_sha256'],
-                  'snapshot': first['record']['snapshot'], 'package_set_sha256': first['record']['package_set_sha256'],
-                  'inrelease': {pocket: first['record'][f'inrelease.{pocket}'] for pocket in POCKETS}}
-        if kind == 'browsers':
-            record.update(browser_tree_sha256=first['browser_tree_sha256'], playwright_version=version)
-        host_ok(host.podman(['tag', keep, tag_for(kind)], timeout=60), 'podman tag')
+        created.remove([result['id'] for result in results[1:] if result['id'] != first['id']])
+        record = _build_record(kind, first, version)
+        host_ok(host.podman(['tag', first['id'], tag_for(kind)], timeout=60), 'podman tag')
         for tag in created.tags:
             host.podman(['rmi', tag], timeout=60)
         write_record(directory, kind, record, first['lines'])

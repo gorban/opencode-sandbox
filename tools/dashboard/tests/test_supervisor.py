@@ -10,7 +10,7 @@ from tools.dashboard.supervisor import CheckError
 from tools.dashboard import box
 
 ROOT = Path(__file__).resolve().parents[3]
-ORIGINAL_SHA256 = '3c12ded90ac598a165fcdb3d65fbb722e3e14aa072d90a49ca0f28129f5d2bfb'
+ORIGINAL_SHA256 = 'c2fd0522e9c5f92edbd7d82af5e3ae841de8ae5bb5d7dc797cb9346c9c3f7f3a'
 
 
 class CopyTests(unittest.TestCase):
@@ -45,6 +45,23 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(CheckError('x').status, 1)
         self.assertEqual(CheckError('x', 124).status, 124)
         self.assertTrue(issubclass(CheckError, RuntimeError))
+
+
+class CleanupHandlerTests(unittest.TestCase):
+    """The copy never runs `Supervisor.execute` under test (the Podman safety scan allows only toolchain.py to call it), so the handler is read from the source; its behaviour is tested on the original in tests/test_ci_supervisor.py, and the copy is the same bytes."""
+
+    def handler_types(self):
+        tree = ast.parse((ROOT / 'tools/dashboard/supervisor.py').read_text())
+        execute = next(node for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef) and cls.name == 'Supervisor'
+                       for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == 'execute')
+        return {handler.name: ast.unparse(handler.type) for handler in ast.walk(execute) if isinstance(handler, ast.ExceptHandler)}
+
+    def test_the_error_is_caught_as_anything_and_the_cleanup_only_as_an_exception(self):
+        self.assertEqual(self.handler_types(), {'exc': 'BaseException', 'cleanup': 'Exception'})
+
+    def test_the_cleanup_failure_is_a_note_and_the_error_is_raised_again(self):
+        source = (ROOT / 'tools/dashboard/supervisor.py').read_text()
+        self.assertIn("exc.add_note(f'Child cleanup could not be verified: {cleanup}')\n            raise\n", source)
 
 
 class CleanProcessTests(unittest.TestCase):

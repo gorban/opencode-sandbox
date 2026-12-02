@@ -59,6 +59,42 @@ LFS_POINTER_PREFIXES = (b'version https://git-lfs.github.com/spec/v1', b'version
 
 APP = 'apps/dashboard'
 
+# Names that several checks use, written once. File and directory names of the repository, the wording of a message that more than one check
+# gives, and the few command and option strings that the workflow rules compare.
+FILE_AGENTS_MD = 'AGENTS.md'
+FILE_DEVIATIONS_MD = 'DEVIATIONS.md'
+FILE_GENERATOR_MANIFEST = 'GENERATOR.manifest'
+FILE_PACKAGE_JSON = 'package.json'
+FILE_PACKAGE_LOCK = 'package-lock.json'
+FILE_LOCK_STAMP = 'package-lock.review.json'
+FILE_NPMRC = '.npmrc'
+FILE_GITIGNORE = '.gitignore'
+FILE_SONARCLOUD = '.sonarcloud.properties'
+EXT_JSON = '.json'
+DIR_CLAUDE = '.claude'
+DIR_SVELTE_DOCS = 'svelte-docs/'
+NODE_MODULES_PREFIX = 'node_modules/'
+APP_NPMRC = APP + '/' + FILE_NPMRC
+APP_DEVIATIONS = APP + '/' + FILE_DEVIATIONS_MD
+TOOLS_CI_PREFIX = 'tools/ci/'
+TOOLS_CI_TOOLCHAIN = 'tools/ci/toolchain.py'
+TOOLS_GATE_PY = 'tools/dashboard/gate.py'
+TOOLS_TOOLCHAIN_PY = 'tools/dashboard/toolchain.py'
+TOOLS_MISE_TOML = 'tools/dashboard/mise.toml'
+TOOLS_MISE_LOCK = 'tools/dashboard/mise.lock'
+NEXT_SUFFIX = '.next'
+HOW_MODE_CHANGED = 'mode changed'
+MSG_BLOB_TOO_LARGE = 'blob too large: '
+MSG_DIFFERS_FROM_ALLOWED = 'differs from allowed name '
+MSG_NOT_ALLOWED = ' is not allowed'
+MSG_OVER_BYTES = 'over %d bytes'
+ACTIONS_CHECKOUT = 'actions/checkout'
+ARG_NO_WORKSPACES = '--workspaces=false'
+EXTRA_FILES_COMMAND = '/bin/sh /pins/extra-files.sh'
+PINS_MOUNT = '$RUNNER_TEMP/pins:/pins:ro'
+GITHUB_SHA_EXPR = '${{ github.sha }}'
+REV_MERGE_ARG = '--rev "$MERGE_SHA"'
+
 # ---------------------------------------------------------------------------------------
 # Constants that the design pins in code (never read from the tree under judgment).
 # ---------------------------------------------------------------------------------------
@@ -128,7 +164,7 @@ BOX_FORM_RE = re.compile(r' mcp-cli (%s)(?=\s|\Z)' % '|'.join(BOX_SUBCOMMANDS)) 
 
 SKILLS = ('svelte-code-writer', 'svelte-core-bestpractices')
 AGENT_FILE = 'svelte-file-editor'
-APP_MD_ALLOWED = ('README.md', 'AGENTS.md', 'GENERATOR.md', 'DEVIATIONS.md', 'STYLE_GUIDE.md')
+APP_MD_ALLOWED = ('README.md', FILE_AGENTS_MD, 'GENERATOR.md', FILE_DEVIATIONS_MD, 'STYLE_GUIDE.md')
 
 WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml', 'sonar-coverage.yml', 'sonar-analysis.yml')
 GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.github/renovate.json')
@@ -146,8 +182,8 @@ GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.
 # in the same head. A later relaxation of that rule (a root workspace) must face this question first.
 RENOVATE_ACCEPTED = '.github/renovate.json'
 RENOVATE_REFUSED = frozenset(
-    [d + 'renovate' + ext for d in ('', '.github/', '.gitlab/') for ext in ('.json', '.jsonc', '.json5')]
-    + ['.renovaterc' + ext for ext in ('', '.json', '.jsonc', '.json5')]) - {RENOVATE_ACCEPTED}
+    [d + 'renovate' + ext for d in ('', '.github/', '.gitlab/') for ext in (EXT_JSON, '.jsonc', '.json5')]
+    + ['.renovaterc' + ext for ext in ('', EXT_JSON, '.jsonc', '.json5')]) - {RENOVATE_ACCEPTED}
 
 # A Renovate `extends` entry resolves from a preset source. The only source that cannot reach another file is the built-in one:
 # `:name` or `<group>:name` with one of the groups of `lib/config/presets/internal/index.ts`. Every other spelling is another source
@@ -169,8 +205,8 @@ RENOVATE_REMOTE_KEYS = ('extends', 'globalextends')
 RENOVATE_BRANCH_KEYS = ('usebasebranchconfig', 'basebranchpatterns', 'basebranches')
 
 BENIGN_DOT_FILES = (
-    '.gitignore', '.gitattributes', '.sonarcloud.properties',
-    APP + '/.prettierignore', APP + '/.npmrc',
+    FILE_GITIGNORE, '.gitattributes', FILE_SONARCLOUD,
+    APP + '/.prettierignore', APP_NPMRC,
 )
 
 # Casefolded basenames that a version manager or task runner reads on entering a directory.
@@ -179,7 +215,7 @@ TOOL_BASENAMES = (
     'gnumakefile', 'taskfile.yml', 'taskfile.yaml', 'rust-toolchain', 'rust-toolchain.toml',
 )
 TOOL_EXACT_PATHS = (
-    'tools/ci/mise.toml', 'tools/ci/mise.lock', 'tools/dashboard/mise.toml', 'tools/dashboard/mise.lock',
+    'tools/ci/mise.toml', 'tools/ci/mise.lock', TOOLS_MISE_TOML, TOOLS_MISE_LOCK,
     'docs/prds/spikes/f/mise.toml', 'docs/prds/spikes/f/mise.lock', 'docs/prds/spikes/m/web-ui/mise.toml',
 )
 # A pattern that ACCEPTS something ends in \Z (a `$` also matches before a trailing newline, and a path or a value can end in one). The three
@@ -200,7 +236,7 @@ STAMP = APP + '/package-lock.review.json'
 APP_LOCK = APP + '/package-lock.json'
 APP_PKG = APP + '/package.json'
 DOCS_LOCK = SVELTE_DOCS_DIR + '/svelte-docs.lock'
-TOOLCHAIN_FILES = ('tools/dashboard/toolchain.py', 'tools/dashboard/mise.toml', 'tools/dashboard/mise.lock')
+TOOLCHAIN_FILES = (TOOLS_TOOLCHAIN_PY, TOOLS_MISE_TOML, TOOLS_MISE_LOCK)
 IMAGE_PREFIXES = ('tools/dashboard/images/',)
 IMAGE_FILES = ('tools/dashboard/images.lock',)
 MISE_CONSTANTS = ('MISE_URL', 'MISE_ARCHIVE_SHA', 'MISE_BINARY_SHA', 'MISE_MEMBER', 'MISE_BINARY_SIZE')
@@ -329,7 +365,7 @@ class Tree:
         return None if e is None else e.oid
 
     def close(self):
-        pass
+        """Nothing is held open."""
 
 
 class MemTree(Tree):
@@ -357,9 +393,9 @@ class MemTree(Tree):
         return out
 
     def read(self, entry, limit=MAX_BLOB):
-        mode, data = self._files[entry.path]
+        _mode, data = self._files[entry.path]
         if len(data) > limit:
-            raise CannotCheck('blob too large: ' + ascii(entry.path))
+            raise CannotCheck(MSG_BLOB_TOO_LARGE + ascii(entry.path))
         return data
 
 
@@ -372,6 +408,32 @@ class DirTree(Tree):
         self.skip_root_git = skip_root_git
         self._entries = None
 
+    @staticmethod
+    def _children(directory):
+        """The entries of a directory, sorted by the bytes of their names."""
+        try:
+            with os.scandir(directory) as it:
+                return sorted(it, key=lambda d: d.name.encode('utf-8', 'surrogateescape'))
+        except OSError as exc:
+            raise CannotCheck('cannot list directory: %s' % exc)
+
+    @staticmethod
+    def _lstat(child, rel):
+        try:
+            return child.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise CannotCheck('cannot stat %s: %s' % (ascii(rel), exc))
+
+    @staticmethod
+    def _entry_of(rel, st):
+        """The Entry of a path that is not a directory: a link, a regular file (mode by the execute bits) or anything else."""
+        if stat.S_ISLNK(st.st_mode):
+            return Entry(rel, '120000', None, st.st_size)
+        if stat.S_ISREG(st.st_mode):
+            mode = '100755' if st.st_mode & 0o111 else '100644'
+            return Entry(rel, mode, None, st.st_size)
+        return Entry(rel, '000000', None, 0)
+
     def entries(self):
         if self._entries is not None:
             return self._entries
@@ -379,28 +441,15 @@ class DirTree(Tree):
         stack = [(self.root, '')]
         while stack:
             directory, prefix = stack.pop()
-            try:
-                with os.scandir(directory) as it:
-                    children = sorted(it, key=lambda d: d.name.encode('utf-8', 'surrogateescape'))
-            except OSError as exc:
-                raise CannotCheck('cannot list directory: %s' % exc)
-            for child in children:
+            for child in self._children(directory):
                 rel = prefix + child.name
                 if not prefix and child.name == '.git' and self.skip_root_git:
                     continue
-                try:
-                    st = child.stat(follow_symlinks=False)
-                except OSError as exc:
-                    raise CannotCheck('cannot stat %s: %s' % (ascii(rel), exc))
+                st = self._lstat(child, rel)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append((pathlib.Path(child.path), rel + '/'))
-                elif stat.S_ISLNK(st.st_mode):
-                    out.append(Entry(rel, '120000', None, st.st_size))
-                elif stat.S_ISREG(st.st_mode):
-                    mode = '100755' if st.st_mode & 0o111 else '100644'
-                    out.append(Entry(rel, mode, None, st.st_size))
                 else:
-                    out.append(Entry(rel, '000000', None, 0))
+                    out.append(self._entry_of(rel, st))
                 if len(out) > MAX_ENTRIES:
                     raise CannotCheck('more than %d entries' % MAX_ENTRIES)
         out.sort(key=lambda e: e.path.encode('utf-8', 'surrogateescape'))
@@ -419,7 +468,7 @@ class DirTree(Tree):
             if not stat.S_ISREG(st.st_mode):
                 raise CannotCheck('not a regular file: ' + ascii(entry.path))
             if st.st_size > limit:
-                raise CannotCheck('blob too large: ' + ascii(entry.path))
+                raise CannotCheck(MSG_BLOB_TOO_LARGE + ascii(entry.path))
             data = b''
             while True:
                 chunk = os.read(fd, 1 << 20)
@@ -427,7 +476,7 @@ class DirTree(Tree):
                     break
                 data += chunk
                 if len(data) > limit:
-                    raise CannotCheck('blob too large: ' + ascii(entry.path))
+                    raise CannotCheck(MSG_BLOB_TOO_LARGE + ascii(entry.path))
         finally:
             os.close(fd)
         if entry.oid is None and entry.is_blob():
@@ -512,30 +561,34 @@ class GitTree(Tree):
             raise CannotCheck('truncated file list')
         out = []
         for record in raw.split(b'\0')[:-1] if raw else []:
-            try:
-                meta, path_bytes = record.split(b'\t', 1)
-            except ValueError:
-                raise CannotCheck('malformed file list record')
-            fields = meta.split()
-            if tree is None:
-                if len(fields) != 3:
-                    raise CannotCheck('malformed index record')
-                mode, oid, stage = (f.decode() for f in fields)
-                if stage != '0':
-                    raise CannotCheck('unmerged index entry')
-            else:
-                if len(fields) != 3:
-                    raise CannotCheck('malformed tree record')
-                mode, kind, oid = (f.decode() for f in fields)
-                if kind not in ('blob', 'commit'):
-                    raise CannotCheck('unexpected tree entry type')
-            path = path_bytes.decode('utf-8', 'surrogateescape')
-            out.append(Entry(path, mode, oid, None))
+            out.append(self._parse_record(record, tree is None))
             if len(out) > MAX_ENTRIES:
                 raise CannotCheck('more than %d entries' % MAX_ENTRIES)
         self._fill_sizes(out)
         self._entries = out
         return out
+
+    @staticmethod
+    def _parse_record(record, from_index):
+        """One record of `ls-files -z -s` (from_index) or `ls-tree -r -z` as an Entry."""
+        try:
+            meta, path_bytes = record.split(b'\t', 1)
+        except ValueError:
+            raise CannotCheck('malformed file list record')
+        fields = meta.split()
+        if from_index:
+            if len(fields) != 3:
+                raise CannotCheck('malformed index record')
+            mode, oid, stage = (f.decode() for f in fields)
+            if stage != '0':
+                raise CannotCheck('unmerged index entry')
+        else:
+            if len(fields) != 3:
+                raise CannotCheck('malformed tree record')
+            mode, kind, oid = (f.decode() for f in fields)
+            if kind not in ('blob', 'commit'):
+                raise CannotCheck('unexpected tree entry type')
+        return Entry(path_bytes.decode('utf-8', 'surrogateescape'), mode, oid, None)
 
     def _fill_sizes(self, entries):
         blobs = [e for e in entries if e.mode != '160000']
@@ -556,7 +609,7 @@ class GitTree(Tree):
 
     def read(self, entry, limit=MAX_BLOB):
         if entry.size is not None and entry.size > limit:
-            raise CannotCheck('blob too large: ' + ascii(entry.path))
+            raise CannotCheck(MSG_BLOB_TOO_LARGE + ascii(entry.path))
         if self._batch is None:
             box = _box()
             try:
@@ -573,7 +626,7 @@ class GitTree(Tree):
                 raise CannotCheck('object missing: ' + ascii(entry.path))
             size = int(header[2])
             if size > limit:
-                raise CannotCheck('blob too large: ' + ascii(entry.path))
+                raise CannotCheck(MSG_BLOB_TOO_LARGE + ascii(entry.path))
             data = p.stdout.read(size)
             p.stdout.read(1)
         except (OSError, ValueError) as exc:
@@ -676,7 +729,7 @@ def bad_path_chars(path):
 
 def positive_files():
     """Exact-spelling paths of agent configuration that are allowed."""
-    out = ['AGENTS.md', APP + '/AGENTS.md', APP + '/.mcp.json', APP + '/.claude/CLAUDE.md',
+    out = [FILE_AGENTS_MD, APP + '/AGENTS.md', APP + '/.mcp.json', APP + '/.claude/CLAUDE.md',
            APP + '/.claude/agents/%s.md' % AGENT_FILE]
     for skill in SKILLS:
         out.append(APP + '/.claude/skills/%s/SKILL.md' % skill)
@@ -723,20 +776,25 @@ def check_paths(tree, rep, entries=None):
         if np in seen and seen[np] != p:
             rep.fail(R_PATH_COLLIDE, p, 'collides with ' + ascii(seen[np]))
         seen.setdefault(np, p)
-        if e.mode == '120000':
-            rep.fail(R_SYMLINK, p, 'symbolic links are not allowed')
-        elif e.mode == '160000':
-            rep.fail(R_GITLINK, p, 'gitlinks are not allowed')
-        elif e.mode not in ('100644', '100755'):
-            rep.fail(R_MODE, p, 'mode %s' % e.mode)
-        if base == '.gitmodules':
-            rep.fail(R_GITMODULES, p, '.gitmodules is not allowed')
-        if e.mode == '100755' and '.claude' in ncomps:
-            rep.fail(R_EXEC, p, 'executable files under .claude are not allowed')
-        _classify(e, p, comps, ncomps, np, base, allowed_dot, rep)
+        _mode_problems(e, p, base, ncomps, rep)
+        _classify(p, comps, ncomps, np, base, allowed_dot, rep)
 
 
-def _classify(e, p, comps, ncomps, np, base, allowed_dot, rep):
+def _mode_problems(e, p, base, ncomps, rep):
+    """The findings about the mode of an entry and about a .gitmodules name."""
+    if e.mode == '120000':
+        rep.fail(R_SYMLINK, p, 'symbolic links are not allowed')
+    elif e.mode == '160000':
+        rep.fail(R_GITLINK, p, 'gitlinks are not allowed')
+    elif e.mode not in ('100644', '100755'):
+        rep.fail(R_MODE, p, 'mode %s' % e.mode)
+    if base == '.gitmodules':
+        rep.fail(R_GITMODULES, p, '.gitmodules is not allowed')
+    if e.mode == '100755' and DIR_CLAUDE in ncomps:
+        rep.fail(R_EXEC, p, 'executable files under .claude are not allowed')
+
+
+def _classify(p, comps, ncomps, np, base, allowed_dot, rep):
     if ncomps[:2] in (['apps', 'dashboard'], ['tools', 'dashboard']) and comps[:2] != ncomps[:2]:
         rep.fail(R_PATH_SPELLING, p, 'differs from the directory name ' + '/'.join(ncomps[:2]))
         return
@@ -746,46 +804,56 @@ def _classify(e, p, comps, ncomps, np, base, allowed_dot, rep):
         return
     # Workflows: a closed list.
     if ncomps[:2] == ['.github', 'workflows']:
-        if p in allowed_dot_files():
-            return
-        if np in allowed_dot:
-            rep.fail(R_PATH_SPELLING, p, 'differs from allowed name ' + ascii(allowed_dot[np]))
-        else:
-            rep.fail(R_WORKFLOW, p, 'workflow files are a closed list')
+        _classify_workflow(p, np, allowed_dot, rep)
         return
-    if re.fullmatch(r'settings(\.[^/]*)?\.json', base) and '.claude' in ncomps:
+    if re.fullmatch(r'settings(\.[^/]*)?\.json', base) and DIR_CLAUDE in ncomps:
         rep.fail(R_SETTINGS, p, 'Claude settings files are not allowed')
     if any(c.startswith('.') for c in ncomps):
-        if p in allowed_dot_files() or skill_reference(p):
-            return
-        if np in allowed_dot:
-            rep.fail(R_PATH_SPELLING, p, 'differs from allowed name ' + ascii(allowed_dot[np]))
-            return
-        if comps[-1] == '.gitignore' and not any(c.startswith('.') for c in ncomps[:-1]):
-            return
-        parts = p.split('/')
-        if p.startswith(APP + '/.claude/skills/') and len(parts) > 5:
-            if parts[4] in SKILLS:
-                rep.fail(R_SKILL_FILE, p, 'only SKILL.md and references/*.md are allowed in a skill directory')
-            else:
-                rep.fail(R_SKILL_FILE, p, 'skill ' + ascii(parts[4]) + ' is not on the list')
-            return
-        rep.fail(R_DOT, p, 'dot entry is not on the allowed lists')
+        _classify_dot(p, comps, ncomps, np, allowed_dot, rep)
         return
     # No dot component.
+    _classify_plain(p, comps, ncomps, np, base, allowed_dot, rep)
+
+
+def _classify_workflow(p, np, allowed_dot, rep):
+    if p in allowed_dot_files():
+        return
+    if np in allowed_dot:
+        rep.fail(R_PATH_SPELLING, p, MSG_DIFFERS_FROM_ALLOWED + ascii(allowed_dot[np]))
+    else:
+        rep.fail(R_WORKFLOW, p, 'workflow files are a closed list')
+
+
+def _classify_dot(p, comps, ncomps, np, allowed_dot, rep):
+    if p in allowed_dot_files() or skill_reference(p):
+        return
+    if np in allowed_dot:
+        rep.fail(R_PATH_SPELLING, p, MSG_DIFFERS_FROM_ALLOWED + ascii(allowed_dot[np]))
+        return
+    if comps[-1] == FILE_GITIGNORE and not any(c.startswith('.') for c in ncomps[:-1]):
+        return
+    parts = p.split('/')
+    if p.startswith(APP + '/.claude/skills/') and len(parts) > 5:
+        if parts[4] in SKILLS:
+            rep.fail(R_SKILL_FILE, p, 'only SKILL.md and references/*.md are allowed in a skill directory')
+        else:
+            rep.fail(R_SKILL_FILE, p, 'skill ' + ascii(parts[4]) + ' is not on the list')
+        return
+    rep.fail(R_DOT, p, 'dot entry is not on the allowed lists')
+
+
+def _classify_plain(p, comps, ncomps, np, base, allowed_dot, rep):
     if np in allowed_dot:
         if p != allowed_dot[np]:
-            rep.fail(R_PATH_SPELLING, p, 'differs from allowed name ' + ascii(allowed_dot[np]))
+            rep.fail(R_PATH_SPELLING, p, MSG_DIFFERS_FROM_ALLOWED + ascii(allowed_dot[np]))
         return
-    if not base.endswith('.example'):
-        if INSTR_MD_RE.match(base) or INSTR_OTHER_RE.match(base):
-            rep.fail(R_INSTR, p, 'instruction or agent configuration file is not on the positive set')
+    if not base.endswith('.example') and (INSTR_MD_RE.match(base) or INSTR_OTHER_RE.match(base)):
+        rep.fail(R_INSTR, p, 'instruction or agent configuration file is not on the positive set')
     if (base in TOOL_BASENAMES or MISE_ENV_RE.match(base)) and p not in TOOL_EXACT_PATHS:
         rep.fail(R_MISE, p, 'version-manager or task-runner file outside the closed list')
     elif base.endswith('.toml') and any(c in ('mise', 'conf.d') for c in ncomps[:-1]):
         rep.fail(R_MISE, p, 'toml file inside a directory named mise or conf.d')
-    if len(comps) == 3 and comps[:2] == ['apps', 'dashboard'] and base.endswith('.md') \
-            and comps[2] not in APP_MD_ALLOWED:
+    if len(comps) == 3 and comps[:2] == ['apps', 'dashboard'] and base.endswith('.md') and comps[2] not in APP_MD_ALLOWED:
         rep.fail(R_APPMD, p, 'only README.md, AGENTS.md, GENERATOR.md, DEVIATIONS.md and STYLE_GUIDE.md')
 
 
@@ -870,18 +938,10 @@ def line_code_spans(line):
     if '<' in line or '|' in line:
         return []
     runs = []
-    i = 0
-    while i < len(line):
-        if line[i] == '`':
-            j = i
-            while j < len(line) and line[j] == '`':
-                j += 1
-            if j - i != 1 or (i and line[i - 1] == '\\'):
-                return []
-            runs.append(i)
-            i = j
-        else:
-            i += 1
+    for run in re.finditer('`+', line):
+        if run.end() - run.start() != 1 or (run.start() and line[run.start() - 1] == '\\'):
+            return []
+        runs.append(run.start())
     if len(runs) % 2:
         return []
     return [(runs[k], runs[k + 1] + 1) for k in range(0, len(runs), 2)]
@@ -925,6 +985,22 @@ def _token_hits_text(text, first_line):
     return []
 
 
+FENCE_KIND_MESSAGES = {'tilde': 'tilde fence', 'indented': 'indented fence', 'malformed': 'nested or malformed fence line'}
+
+
+def _fence_kind(line, open_at):
+    """What a fence-like line is, given the line of the open fence (None when none is open): tilde, indented, open, close or malformed."""
+    if line.lstrip().startswith('~~~'):
+        return 'tilde'
+    if line[0] in ' \t':
+        return 'indented'
+    if open_at is None and FENCE_OPENER_RE.match(line):
+        return 'open'
+    if open_at is not None and line == '```':
+        return 'close'
+    return 'malformed'
+
+
 def fence_states(lines, executable):
     """Restricted fence grammar for the files Claude expands (not the root AGENTS.md): the opener is exactly three
     backticks at column 0 with an optional lowercase [a-z0-9-]* info string, the closer is exactly three backticks,
@@ -943,20 +1019,15 @@ def fence_states(lines, executable):
         info = line.lstrip().lstrip('`~').lstrip()
         if executable and info.startswith('!'):
             problems.append((R_BANG, i + 1, 'fence info string starts with !'))
-        if line.lstrip().startswith('~~~'):
-            problems.append((R_FENCE, i + 1, 'tilde fence'))
-            tracking = False
-        elif line[0] in ' \t':
-            problems.append((R_FENCE, i + 1, 'indented fence'))
-            tracking = False
-        elif open_at is None and FENCE_OPENER_RE.match(line):
+        kind = _fence_kind(line, open_at)
+        if kind == 'open':
             open_at = i
             inside[i] = True
-        elif open_at is not None and line == '```':
+        elif kind == 'close':
             inside[i] = True
             open_at = None
         else:
-            problems.append((R_FENCE, i + 1, 'nested or malformed fence line'))
+            problems.append((R_FENCE, i + 1, FENCE_KIND_MESSAGES[kind]))
             tracking = False
     if open_at is not None:
         problems.append((R_FENCE, len(lines), 'unbalanced fence'))
@@ -969,21 +1040,26 @@ def _at_problems(lines, inside, allowed_lines, spans_by_line):
     for n, line in enumerate(lines, 1):
         if inside[n - 1] or line in allowed_lines:
             continue
-        spans = spans_by_line[n - 1]
-        for idx, ch in enumerate(line):
-            if ch != '@':
-                continue
-            nxt = line[idx + 1:idx + 2]
-            if nxt == '' or nxt.isspace():
-                continue
-            prev = line[idx - 1] if idx else ''
-            if prev and prev.isascii() and prev.isalnum():
-                continue
-            if any(s <= idx < e for s, e in spans):
-                continue
+        if _has_import(line, spans_by_line[n - 1]):
             problems.append((R_AT, n, 'import syntax outside a fence'))
-            break
     return problems
+
+
+def _has_import(line, spans):
+    """Whether a line has an `@` that starts an import: followed by a non-space, not after an ASCII letter or digit, not inside a span."""
+    for idx, ch in enumerate(line):
+        if ch != '@':
+            continue
+        nxt = line[idx + 1:idx + 2]
+        if nxt == '' or nxt.isspace():
+            continue
+        prev = line[idx - 1] if idx else ''
+        if prev and prev.isascii() and prev.isalnum():
+            continue
+        if any(s <= idx < e for s, e in spans):
+            continue
+        return True
+    return False
 
 
 def scan_markdown(text, kind, allowed_lines=()):
@@ -1016,6 +1092,25 @@ def scan_markdown(text, kind, allowed_lines=()):
     return problems
 
 
+FRONTMATTER_LINE_RE = re.compile(r'([A-Za-z][A-Za-z0-9_-]*): +(\S.*)')
+
+
+def _frontmatter_line(raw, seen, problems):
+    """One line of the frontmatter: a single-line `key: value` pair (the value without its trailing spaces) with no duplicate and an allowed key."""
+    m = FRONTMATTER_LINE_RE.fullmatch(raw)
+    if not m:
+        problems.append('line is not a single-line key: value pair: ' + ascii(raw[:60]))
+        return
+    key, value = m.group(1), m.group(2).rstrip(' ')
+    if key in seen:
+        problems.append('duplicate key ' + ascii(key))
+    seen[key] = value
+    if key not in ('name', 'description'):
+        problems.append('key ' + ascii(key) + MSG_NOT_ALLOWED)
+    if value[0] in FRONTMATTER_INDICATORS:
+        problems.append('value of ' + ascii(key) + ' starts with a YAML indicator')
+
+
 def frontmatter_problems(text, expected_name):
     """The closed frontmatter shape of SKILL.md and agent files."""
     lines = text.split('\n')
@@ -1028,18 +1123,7 @@ def frontmatter_problems(text, expected_name):
     problems = []
     seen = {}
     for raw in lines[1:end]:
-        m = re.fullmatch(r'([A-Za-z][A-Za-z0-9_-]*):[ ]+(\S.*?)[ ]*', raw)
-        if not m:
-            problems.append('line is not a single-line key: value pair: ' + ascii(raw[:60]))
-            continue
-        key, value = m.group(1), m.group(2)
-        if key in seen:
-            problems.append('duplicate key ' + ascii(key))
-        seen[key] = value
-        if key not in ('name', 'description'):
-            problems.append('key ' + ascii(key) + ' is not allowed')
-        if value[0] in FRONTMATTER_INDICATORS:
-            problems.append('value of ' + ascii(key) + ' starts with a YAML indicator')
+        _frontmatter_line(raw, seen, problems)
     for key in ('name', 'description'):
         if key not in seen:
             problems.append('missing key ' + key)
@@ -1050,7 +1134,7 @@ def frontmatter_problems(text, expected_name):
 
 def agent_kind(path):
     """Kind of agent-readable file at an exact allowed path, else None."""
-    if path == 'AGENTS.md':
+    if path == FILE_AGENTS_MD:
         return 'root-agents'
     if path == APP + '/AGENTS.md':
         return 'app-agents'
@@ -1108,7 +1192,7 @@ def _check_boxpy(path, kind, text, rep):
 def strict_json(data, limit=EXACT_FILE_LIMIT):
     """Strict JSON: UTF-8, no BOM, bounded, duplicate keys and NaN or Infinity rejected."""
     if len(data) > limit:
-        raise ValueError('over %d bytes' % limit)
+        raise ValueError(MSG_OVER_BYTES % limit)
     if data.startswith(b'\xef\xbb\xbf'):
         raise ValueError('byte order mark')
     text = data.decode('utf-8')
@@ -1147,47 +1231,60 @@ def mcp_problems(obj):
         reasons.append('package-runner text')
     if re.search(r'"(url|headers|cwd)"|https?://|\$\{|://', text):
         reasons.append('url, headers, cwd or variable expansion')
-    server = obj.get('mcpServers') if isinstance(obj, dict) else None
-    if not isinstance(server, dict) or list(server.keys()) != ['svelte']:
-        reasons.append('mcpServers must hold exactly the server svelte')
-    else:
-        entry = server['svelte']
-        if not isinstance(entry, dict) or list(entry.keys()) != ['type', 'command', 'args']:
-            reasons.append('server keys must be exactly type, command, args in that order')
-        else:
-            if entry['command'] != MCP_EXPECTED['mcpServers']['svelte']['command']:
-                reasons.append('command must be /usr/bin/python3')
-            if entry['args'] != MCP_EXPECTED['mcpServers']['svelte']['args']:
-                reasons.append('args must be the one expected list')
+    reasons.extend(_mcp_server_problems(obj))
     return reasons or ['differs from the one expected object']
 
 
-def check_exact_content(tree, rep, entries=None):
-    sonar = tree.get('.sonarcloud.properties')
-    if sonar is None:
-        rep.fail(R_SONAR, '.sonarcloud.properties', 'missing')
-    elif not sonar.is_blob():
-        pass
-    else:
-        data = _read(tree, sonar, EXACT_FILE_LIMIT, rep, R_SONAR)
-        if data is not None and data != SONARCLOUD_PROPERTIES:
-            rep.fail(R_SONAR, sonar.path, 'bytes differ from the expected content (a tools PR must accept the next content first)')
-    npmrc = tree.get(APP + '/.npmrc')
+def _mcp_server_problems(obj):
+    """The reasons that the mcpServers entry of an .mcp.json object is not the one expected server."""
+    server = obj.get('mcpServers') if isinstance(obj, dict) else None
+    if not isinstance(server, dict) or list(server.keys()) != ['svelte']:
+        return ['mcpServers must hold exactly the server svelte']
+    entry = server['svelte']
+    if not isinstance(entry, dict) or list(entry.keys()) != ['type', 'command', 'args']:
+        return ['server keys must be exactly type, command, args in that order']
+    reasons = []
+    if entry['command'] != MCP_EXPECTED['mcpServers']['svelte']['command']:
+        reasons.append('command must be /usr/bin/python3')
+    if entry['args'] != MCP_EXPECTED['mcpServers']['svelte']['args']:
+        reasons.append('args must be the one expected list')
+    return reasons
+
+
+def check_exact_content(tree, rep):
+    _check_sonar_properties(tree, rep)
+    npmrc = tree.get(APP_NPMRC)
     if npmrc is not None and npmrc.is_blob():
         check_npmrc(tree, npmrc, rep, R_NPMRC)
     elif tree.get(APP_PKG) is not None:
-        rep.fail(R_NPMRC, APP + '/.npmrc', 'missing while package.json exists')
+        rep.fail(R_NPMRC, APP_NPMRC, 'missing while package.json exists')
+    _check_mcp_json(tree, rep)
+
+
+def _check_sonar_properties(tree, rep):
+    sonar = tree.get(FILE_SONARCLOUD)
+    if sonar is None:
+        rep.fail(R_SONAR, FILE_SONARCLOUD, 'missing')
+    elif sonar.is_blob():
+        data = _read(tree, sonar, EXACT_FILE_LIMIT, rep, R_SONAR)
+        if data is not None and data != SONARCLOUD_PROPERTIES:
+            rep.fail(R_SONAR, sonar.path, 'bytes differ from the expected content (a tools PR must accept the next content first)')
+
+
+def _check_mcp_json(tree, rep):
     mcp = tree.get(APP + '/.mcp.json')
-    if mcp is not None and mcp.is_blob():
-        data = _read(tree, mcp, EXACT_FILE_LIMIT, rep, R_MCP_PARSE)
-        if data is not None:
-            try:
-                obj = strict_json(data)
-            except (ValueError, UnicodeDecodeError) as exc:
-                rep.fail(R_MCP_PARSE, mcp.path, str(exc)[:120])
-                return
-            if not strict_equal(obj, MCP_EXPECTED):
-                rep.fail(R_MCP, mcp.path, '; '.join(mcp_problems(obj)))
+    if mcp is None or not mcp.is_blob():
+        return
+    data = _read(tree, mcp, EXACT_FILE_LIMIT, rep, R_MCP_PARSE)
+    if data is None:
+        return
+    try:
+        obj = strict_json(data)
+    except ValueError as exc:
+        rep.fail(R_MCP_PARSE, mcp.path, str(exc)[:120])
+        return
+    if not strict_equal(obj, MCP_EXPECTED):
+        rep.fail(R_MCP, mcp.path, '; '.join(mcp_problems(obj)))
 
 
 def check_npmrc(tree, entry, rep, rule_id):
@@ -1198,13 +1295,13 @@ def check_npmrc(tree, entry, rep, rule_id):
 
 def _read(tree, entry, limit, rep, rule_id):
     if entry.size is not None and entry.size > limit:
-        rep.fail(rule_id, entry.path, 'over %d bytes' % limit)
+        rep.fail(rule_id, entry.path, MSG_OVER_BYTES % limit)
         return None
     try:
         return tree.read(entry, limit)
     except CannotCheck as exc:
         if 'too large' in str(exc):
-            rep.fail(rule_id, entry.path, 'over %d bytes' % limit)
+            rep.fail(rule_id, entry.path, MSG_OVER_BYTES % limit)
             return None
         raise
 
@@ -1218,19 +1315,34 @@ def gitattributes_problems(text):
         if line.startswith('[attr]'):
             problems.append('line %d: macro definitions are not allowed' % n)
             continue
-        if line.startswith('"'):
-            m = re.match(r'"(?:[^"\\]|\\.)*"\s*(.*)$', line)
-            attrs = m.group(1) if m else ''
-        else:
-            parts = line.split(None, 1)
-            attrs = parts[1] if len(parts) > 1 else ''
-        for word in attrs.split():
-            name = word.lstrip('-!').split('=', 1)[0]
-            if name in ('filter', 'working-tree-encoding', 'ident', 'text', 'eol', 'crlf', 'export-ignore', 'export-subst', 'binary'):
-                problems.append('line %d: attribute %s is not allowed' % (n, name))
-            elif name != 'diff' and not name.startswith('linguist-'):
-                problems.append('line %d: attribute %s is not on the allowed list (diff, linguist-*)' % (n, name))
+        for word in _gitattributes_attrs(line).split():
+            problem = _attribute_problem(n, word)
+            if problem:
+                problems.append(problem)
     return problems
+
+
+GITATTRIBUTES_QUOTED_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+GITATTRIBUTES_REFUSED = ('filter', 'working-tree-encoding', 'ident', 'text', 'eol', 'crlf', 'export-ignore', 'export-subst', 'binary')
+
+
+def _gitattributes_attrs(line):
+    """The attribute text of a .gitattributes line (the pattern, quoted or not, is dropped)."""
+    if line.startswith('"'):
+        m = GITATTRIBUTES_QUOTED_RE.match(line)
+        return line[m.end():].lstrip() if m else ''
+    parts = line.split(None, 1)
+    return parts[1] if len(parts) > 1 else ''
+
+
+def _attribute_problem(n, word):
+    """The message for one attribute word of line n, or None when it is allowed (diff, linguist-*)."""
+    name = word.lstrip('-!').split('=', 1)[0]
+    if name in GITATTRIBUTES_REFUSED:
+        return 'line %d: attribute %s is not allowed' % (n, name)
+    if name != 'diff' and not name.startswith('linguist-'):
+        return 'line %d: attribute %s is not on the allowed list (diff, linguist-*)' % (n, name)
+    return None
 
 
 def sections_json_problems(obj):
@@ -1243,22 +1355,33 @@ def sections_json_problems(obj):
     else:
         return ['top level must be an object or a list']
     for i, value in enumerate(values):
-        tag = 'entry %d' % i
-        if not isinstance(value, dict) or set(value.keys()) != {'metadata', 'slug'}:
-            problems.append(tag + ': keys must be exactly metadata and slug')
-            continue
-        meta = value['metadata']
-        if not isinstance(meta, dict) or set(meta.keys()) != {'title'}:
-            problems.append(tag + ': metadata must hold exactly title')
-        else:
-            title = meta['title']
-            if not isinstance(title, str) or not title or len(title) > SECTION_TITLE_CAP:
-                problems.append(tag + ': title must be a string of 1 to %d characters' % SECTION_TITLE_CAP)
-            elif hidden_char_problems(title):
-                problems.append(tag + ': title holds a hidden character')
-        slug = value['slug']
-        if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
-            problems.append(tag + ': slug does not match the pattern')
+        problems.extend(_section_entry_problems('entry %d' % i, value))
+    return problems
+
+
+def _section_title_problem(tag, title):
+    if not isinstance(title, str) or not title or len(title) > SECTION_TITLE_CAP:
+        return tag + ': title must be a string of 1 to %d characters' % SECTION_TITLE_CAP
+    if hidden_char_problems(title):
+        return tag + ': title holds a hidden character'
+    return None
+
+
+def _section_entry_problems(tag, value):
+    """The problems of one value of sections.json: exactly {metadata: {title}, slug}."""
+    if not isinstance(value, dict) or set(value.keys()) != {'metadata', 'slug'}:
+        return [tag + ': keys must be exactly metadata and slug']
+    problems = []
+    meta = value['metadata']
+    if not isinstance(meta, dict) or set(meta.keys()) != {'title'}:
+        problems.append(tag + ': metadata must hold exactly title')
+    else:
+        title_problem = _section_title_problem(tag, meta['title'])
+        if title_problem:
+            problems.append(title_problem)
+    slug = value['slug']
+    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
+        problems.append(tag + ': slug does not match the pattern')
     return problems
 
 
@@ -1273,28 +1396,33 @@ def check_svelte_docs_dir(tree, rep, entries):
         if not ok:
             rep.fail(R_SNAP_PATH, e.path, 'closed data directory: only the lock, manifest.json, sections.json, pages/docs/<topic>/<name>.txt and LICENSES/<repo>.txt')
             continue
-        if not e.is_blob():
-            continue
-        data = _read(tree, e, MAX_BLOB, rep, R_SIZE)
-        if data is None:
-            continue
-        text = check_hidden(data, e.path, rep)
-        if text is None:
-            continue
-        if rest.endswith('.json') or rest.endswith('.lock'):
-            try:
-                obj = strict_json(data, MAX_BLOB)
-            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-                rep.fail(R_SNAP_PARSE, e.path, 'not strict JSON: ' + str(exc)[:80])
-                continue
-            for s in _json_strings(obj):
-                hits = hidden_char_problems(s, 1)
-                if hits:
-                    rep.fail(R_HIDDEN, e.path, 'a JSON string holds a hidden character (' + hits[0] + ')')
-                    break
-            if rest == 'sections.json':
-                for message in sections_json_problems(obj):
-                    rep.fail(R_SNAP_SECTIONS, e.path, message)
+        if e.is_blob():
+            _check_snapshot_file(tree, e, rest, rep)
+
+
+def _check_snapshot_file(tree, e, rest, rep):
+    """The content rules of one regular file of the snapshot directory (`rest` is its path below the directory)."""
+    data = _read(tree, e, MAX_BLOB, rep, R_SIZE)
+    if data is None or check_hidden(data, e.path, rep) is None:
+        return
+    if rest.endswith((EXT_JSON, '.lock')):
+        _check_snapshot_json(e, rest, data, rep)
+
+
+def _check_snapshot_json(e, rest, data, rep):
+    try:
+        obj = strict_json(data, MAX_BLOB)
+    except (ValueError, RecursionError) as exc:
+        rep.fail(R_SNAP_PARSE, e.path, 'not strict JSON: ' + str(exc)[:80])
+        return
+    for s in _json_strings(obj):
+        hits = hidden_char_problems(s, 1)
+        if hits:
+            rep.fail(R_HIDDEN, e.path, 'a JSON string holds a hidden character (' + hits[0] + ')')
+            break
+    if rest == 'sections.json':
+        for message in sections_json_problems(obj):
+            rep.fail(R_SNAP_SECTIONS, e.path, message)
 
 
 def _json_strings(obj):
@@ -1340,18 +1468,9 @@ def renovate_config_problems(data):
     byte and no non-ASCII string after unescaping, bounded, not nested beyond the parser), and every `extends` anywhere in the object
     (the top level, `packageRules`, any nested object) a list of built-in presets only; `globalExtends` is refused. The file's keys are
     compared after NFKC and case folding, so a spelling Renovate would not read cannot hide one it does."""
-    if len(data) > RENOVATE_FILE_LIMIT:
-        return [(R_RENOVATE_JSON, 'over %d bytes' % RENOVATE_FILE_LIMIT)]
-    try:
-        data.decode('ascii')
-    except UnicodeDecodeError as exc:
-        return [(R_RENOVATE_JSON, 'byte %d is not ASCII' % exc.start)]
-    try:
-        obj = strict_json(data, RENOVATE_FILE_LIMIT)
-    except (ValueError, RecursionError) as exc:
-        return [(R_RENOVATE_JSON, 'not strict JSON: ' + clean(str(exc))[:100])]
-    if not isinstance(obj, dict):
-        return [(R_RENOVATE_JSON, 'the top level is not an object')]
+    obj, early = _renovate_object(data)
+    if early:
+        return early
     problems = []
     stack = [('', obj)]
     seen = 0
@@ -1366,28 +1485,52 @@ def renovate_config_problems(data):
         elif isinstance(cur, list):
             stack.extend(('%s[%d]' % (where, i), v) for i, v in enumerate(cur))
         elif isinstance(cur, dict):
-            for key, value in cur.items():
-                here = where + '.' + key
-                if not key.isascii():
-                    problems.append((R_RENOVATE_JSON, 'a non-ASCII key at ' + clean(where or 'the top level')))
-                    continue
-                folded = unicodedata.normalize('NFKC', key).casefold()
-                if folded in RENOVATE_BRANCH_KEYS:
-                    problem = renovate_branch_problem(folded, value)
-                    if problem:
-                        problems.append((R_RENOVATE_EXTENDS, clean(here) + ' ' + problem))
-                    continue
-                if folded not in RENOVATE_REMOTE_KEYS:
-                    stack.append((here, value))
-                elif key != 'extends':
-                    problems.append((R_RENOVATE_EXTENDS, clean(here) + ' is a preset source other than the built-in ones'))
-                elif not isinstance(value, list):
-                    problems.append((R_RENOVATE_EXTENDS, clean(here) + ' is not a list'))
-                else:
-                    for i, entry in enumerate(value):
-                        if not isinstance(entry, str) or RENOVATE_PRESET_RE.fullmatch(entry) is None:
-                            problems.append((R_RENOVATE_EXTENDS, '%s[%d] is not a built-in preset: %s' % (clean(here), i, ascii(entry)[:80])))
+            _renovate_dict(where, cur, stack, problems)
     return problems
+
+
+def _renovate_object(data):
+    """(object, None) for the bytes of a renovate.json that are bounded ASCII strict JSON with an object on top, else (None, [(rule, message)])."""
+    if len(data) > RENOVATE_FILE_LIMIT:
+        return None, [(R_RENOVATE_JSON, MSG_OVER_BYTES % RENOVATE_FILE_LIMIT)]
+    try:
+        data.decode('ascii')
+    except UnicodeDecodeError as exc:
+        return None, [(R_RENOVATE_JSON, 'byte %d is not ASCII' % exc.start)]
+    try:
+        obj = strict_json(data, RENOVATE_FILE_LIMIT)
+    except (ValueError, RecursionError) as exc:
+        return None, [(R_RENOVATE_JSON, 'not strict JSON: ' + clean(str(exc))[:100])]
+    if not isinstance(obj, dict):
+        return None, [(R_RENOVATE_JSON, 'the top level is not an object')]
+    return obj, None
+
+
+def _renovate_dict(where, cur, stack, problems):
+    """The keys of one object of renovate.json: a branch-reading key is judged, a preset-source key is judged, every other value is walked on."""
+    for key, value in cur.items():
+        here = where + '.' + key
+        if not key.isascii():
+            problems.append((R_RENOVATE_JSON, 'a non-ASCII key at ' + clean(where or 'the top level')))
+            continue
+        folded = unicodedata.normalize('NFKC', key).casefold()
+        if folded in RENOVATE_BRANCH_KEYS:
+            problem = renovate_branch_problem(folded, value)
+            if problem:
+                problems.append((R_RENOVATE_EXTENDS, clean(here) + ' ' + problem))
+        elif folded not in RENOVATE_REMOTE_KEYS:
+            stack.append((here, value))
+        else:
+            problems.extend(_renovate_remote_problems(here, key, value))
+
+
+def _renovate_remote_problems(here, key, value):
+    if key != 'extends':
+        return [(R_RENOVATE_EXTENDS, clean(here) + ' is a preset source other than the built-in ones')]
+    if not isinstance(value, list):
+        return [(R_RENOVATE_EXTENDS, clean(here) + ' is not a list')]
+    return [(R_RENOVATE_EXTENDS, '%s[%d] is not a built-in preset: %s' % (clean(here), i, ascii(entry)[:80]))
+            for i, entry in enumerate(value) if not isinstance(entry, str) or RENOVATE_PRESET_RE.fullmatch(entry) is None]
 
 
 def check_renovate_config(tree, entry, rep):
@@ -1400,42 +1543,58 @@ def check_renovate_config(tree, entry, rep):
 def check_content(tree, rep, entries=None):
     entries = tree.entries() if entries is None else entries
     for e in entries:
-        if not e.is_blob():
-            continue
-        np = norm_path(e.path)
-        agent = agent_kind(e.path)
-        if e.size is not None and e.size < LFS_POINTER_LIMIT and e.size > 0:
-            data = _read(tree, e, LFS_POINTER_LIMIT, rep, R_SIZE)
-            if data is not None and data.startswith(LFS_POINTER_PREFIXES):
-                rep.fail(R_LFS, e.path, 'Git LFS pointer')
-        if agent is not None:
-            data = _read(tree, e, AGENT_FILE_LIMIT, rep, R_SIZE)
-            if data is not None:
-                check_agent_file(e.path, agent, data, rep)
-        base_name = norm_component(e.path.rsplit('/', 1)[-1])
-        if re.fullmatch(r'settings(\.[^/]*)?\.json', base_name) and '.claude' in [norm_component(c) for c in e.path.split('/')]:
-            data = _read(tree, e, EXACT_FILE_LIMIT, rep, R_SIZE)
-            if data is not None:
-                try:
-                    obj = strict_json(data)
-                except (ValueError, UnicodeDecodeError):
-                    obj = None
-                names = [k for k in ('enabledPlugins', 'extraKnownMarketplaces') if isinstance(obj, dict) and k in obj]
-                if names:
-                    rep.fail(R_SETTINGS, e.path, 'the file sets ' + ', '.join(names))
-        if e.path == RENOVATE_ACCEPTED:
-            check_renovate_config(tree, e, rep)
-        if e.path == '.gitattributes':
-            data = _read(tree, e, EXACT_FILE_LIMIT, rep, R_ATTR)
-            if data is not None:
-                text = check_hidden(data, e.path, rep)
-                if text is not None:
-                    for message in gitattributes_problems(text):
-                        rep.fail(R_ATTR, e.path, message)
-        if np.startswith('tools/dashboard/') or np.startswith(APP + '/'):
-            data = _read(tree, e, MAX_BLOB, rep, R_SIZE)
-            if data is not None and has_suppression(data):
-                rep.fail(R_SUPPRESS, e.path, 'in-code suppression comments are not allowed here')
+        if e.is_blob():
+            _check_content_entry(tree, e, rep)
+
+
+def _check_lfs_pointer(tree, e, rep):
+    if e.size is not None and e.size < LFS_POINTER_LIMIT and e.size > 0:
+        data = _read(tree, e, LFS_POINTER_LIMIT, rep, R_SIZE)
+        if data is not None and data.startswith(LFS_POINTER_PREFIXES):
+            rep.fail(R_LFS, e.path, 'Git LFS pointer')
+
+
+def _check_content_entry(tree, e, rep):
+    """The content rules of one regular file, in the order of the report."""
+    np = norm_path(e.path)
+    agent = agent_kind(e.path)
+    _check_lfs_pointer(tree, e, rep)
+    if agent is not None:
+        data = _read(tree, e, AGENT_FILE_LIMIT, rep, R_SIZE)
+        if data is not None:
+            check_agent_file(e.path, agent, data, rep)
+    base_name = norm_component(e.path.rsplit('/', 1)[-1])
+    if re.fullmatch(r'settings(\.[^/]*)?\.json', base_name) and DIR_CLAUDE in [norm_component(c) for c in e.path.split('/')]:
+        _check_claude_settings(tree, e, rep)
+    if e.path == RENOVATE_ACCEPTED:
+        check_renovate_config(tree, e, rep)
+    if e.path == '.gitattributes':
+        _check_gitattributes(tree, e, rep)
+    if np.startswith(('tools/dashboard/', APP + '/')):
+        data = _read(tree, e, MAX_BLOB, rep, R_SIZE)
+        if data is not None and has_suppression(data):
+            rep.fail(R_SUPPRESS, e.path, 'in-code suppression comments are not allowed here')
+
+
+def _check_claude_settings(tree, e, rep):
+    data = _read(tree, e, EXACT_FILE_LIMIT, rep, R_SIZE)
+    if data is None:
+        return
+    try:
+        obj = strict_json(data)
+    except ValueError:
+        obj = None
+    names = [k for k in ('enabledPlugins', 'extraKnownMarketplaces') if isinstance(obj, dict) and k in obj]
+    if names:
+        rep.fail(R_SETTINGS, e.path, 'the file sets ' + ', '.join(names))
+
+
+def _check_gitattributes(tree, e, rep):
+    data = _read(tree, e, EXACT_FILE_LIMIT, rep, R_ATTR)
+    text = check_hidden(data, e.path, rep) if data is not None else None
+    if text is not None:
+        for message in gitattributes_problems(text):
+            rep.fail(R_ATTR, e.path, message)
 
 
 def agent_config(tree, rep):
@@ -1443,7 +1602,7 @@ def agent_config(tree, rep):
     if len(entries) > MAX_ENTRIES:
         raise CannotCheck('too many entries')
     check_paths(tree, rep, entries)
-    check_exact_content(tree, rep, entries)
+    check_exact_content(tree, rep)
     check_svelte_docs_dir(tree, rep, entries)
     check_content(tree, rep, entries)
 
@@ -1521,6 +1680,20 @@ def parse_version(text):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre)
 
 
+def _cmp_identifier(x, y):
+    """0 for two equal prerelease identifiers, else -1 or 1: a number is below text, numbers by value, text by its characters."""
+    if x == y:
+        return 0
+    xn, yn = x.isdigit(), y.isdigit()
+    if xn and yn:
+        return -1 if int(x) < int(y) else 1
+    if xn:
+        return -1
+    if yn:
+        return 1
+    return -1 if x < y else 1
+
+
 def _cmp_pre(a, b):
     if a == b:
         return 0
@@ -1529,16 +1702,9 @@ def _cmp_pre(a, b):
     if not b:
         return -1
     for x, y in zip(a, b):
-        if x == y:
-            continue
-        xn, yn = x.isdigit(), y.isdigit()
-        if xn and yn:
-            return -1 if int(x) < int(y) else 1
-        if xn:
-            return -1
-        if yn:
-            return 1
-        return -1 if x < y else 1
+        c = _cmp_identifier(x, y)
+        if c:
+            return c
     return -1 if len(a) < len(b) else 1
 
 
@@ -1548,23 +1714,61 @@ def compare_versions(a, b):
     return _cmp_pre(a[3], b[3])
 
 
+TERM_NUMBER_RE = re.compile(r'[0-9]+|[xX*]')
+TERM_IDENTIFIERS_RE = re.compile(r'[0-9A-Za-z.-]+')
+
+
+def _split_term(text):
+    """(numbers, pre) of a range term `n[.n[.n]][-pre][+build]` (n a number, x, X or *; the build is dropped), or None when text is not one."""
+    head, plus, build = text.partition('+')
+    if plus and not TERM_IDENTIFIERS_RE.fullmatch(build):
+        return None
+    core, dash, pre = head.partition('-')
+    if dash and not TERM_IDENTIFIERS_RE.fullmatch(pre):
+        return None
+    numbers = core.split('.')
+    if len(numbers) > 3 or not all(TERM_NUMBER_RE.fullmatch(n) for n in numbers):
+        return None
+    return numbers, (pre if dash else None)
+
+
 def _partial(text):
     """Parse 1, 1.2, 1.2.3, 1.x, * into (major, minor, patch, pre) with None for wildcards."""
     text = text.strip().lstrip('v=')
     if text in ('', '*', 'x', 'X'):
         return (None, None, None, ())
-    m = re.fullmatch(r'([0-9]+|[xX*])(?:\.([0-9]+|[xX*]))?(?:\.([0-9]+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?', text)
-    if not m:
+    term = _split_term(text)
+    if term is None:
         raise ValueError('bad range term ' + text)
-    parts = []
-    for g in m.groups()[:3]:
-        parts.append(None if g is None or g in 'xX*' else int(g))
+    numbers, pre_text = term
+    parts = [None if g is None or g in 'xX*' else int(g) for g in (numbers + [None, None])[:3]]
     if parts[0] is None:
         return (None, None, None, ())
     if parts[1] is None:
         parts[2] = None
-    pre = tuple(m.group(4).split('.')) if m.group(4) else ()
+    pre = tuple(pre_text.split('.')) if pre_text else ()
     return (parts[0], parts[1], parts[2], pre)
+
+
+def _next_bound(ma, mi, pa):
+    """The first version above a partial term (1 is below 2.0.0, 1.2 below 1.3.0), or None for a full term."""
+    if mi is None:
+        return (ma + 1, 0, 0, ())
+    if pa is None:
+        return (ma, mi + 1, 0, ())
+    return None
+
+
+def _caret_limit(ma, mi, pa):
+    if ma > 0 or mi is None:
+        return (ma + 1, 0, 0, ())
+    if mi > 0 or pa is None:
+        return (0, mi + 1, 0, ())
+    return (0, 0, pa + 1, ())
+
+
+def _tilde_limit(ma, mi):
+    return (ma, (mi or 0) + 1, 0, ()) if mi is not None else (ma + 1, 0, 0, ())
 
 
 def _bounds(op, term):
@@ -1572,27 +1776,19 @@ def _bounds(op, term):
     lo = (ma or 0, mi or 0, pa or 0, pre)
     if ma is None:
         return [('>=', (0, 0, 0, ()))]
-    if mi is None:
-        up = (ma + 1, 0, 0, ())
-    elif pa is None:
-        up = (ma, mi + 1, 0, ())
-    else:
-        up = None
+    up = _next_bound(ma, mi, pa)
     if op in ('', '='):
         if up is None:
             return [('>=', lo), ('<=', lo)]
         return [('>=', lo), ('<', up)]
     if op == '^':
-        if ma > 0 or mi is None:
-            hi = (ma + 1, 0, 0, ())
-        elif mi > 0 or pa is None:
-            hi = (0, mi + 1, 0, ())
-        else:
-            hi = (0, 0, pa + 1, ())
-        return [('>=', lo), ('<', hi)]
+        return [('>=', lo), ('<', _caret_limit(ma, mi, pa))]
     if op == '~':
-        hi = (ma, (mi or 0) + 1, 0, ()) if mi is not None else (ma + 1, 0, 0, ())
-        return [('>=', lo), ('<', hi)]
+        return [('>=', lo), ('<', _tilde_limit(ma, mi))]
+    return _comparison_bounds(op, lo, up)
+
+
+def _comparison_bounds(op, lo, up):
     if op == '>=':
         return [('>=', lo)]
     if op == '>':
@@ -1613,24 +1809,41 @@ def satisfies(version, spec):
         tokens = alternative.split()
         if not tokens:
             tokens = ['*']
-        if len(tokens) == 3 and tokens[1] == '-':
-            comps = _bounds('>=', tokens[0]) + _bounds('<=', tokens[2])
-        else:
-            comps = []
-            for tok in tokens:
-                m = re.match(r'(>=|<=|>|<|=|\^|~)?\s*(.*)$', tok)
-                comps.extend(_bounds(m.group(1) or '', m.group(2)))
-        ok = True
-        for op, bound in comps:
-            c = compare_versions(v, bound)
-            if (op == '>=' and c < 0) or (op == '>' and c <= 0) or (op == '<' and c >= 0) or (op == '<=' and c > 0):
-                ok = False
-                break
-        if ok and v[3]:
-            ok = any(b[3] and b[:3] == v[:3] for _, b in comps)
-        if ok:
+        if _within(v, _alternative_components(tokens)):
             return True
     return False
+
+
+RANGE_OPERATORS = ('>=', '<=', '>', '<', '=', '^', '~')
+
+
+def _split_operator(tok):
+    """(operator, term) of one token of a range: the operator is the first of RANGE_OPERATORS that the token starts with, or ''."""
+    for op in RANGE_OPERATORS:
+        if tok.startswith(op):
+            return op, tok[len(op):]
+    return '', tok
+
+
+def _alternative_components(tokens):
+    if len(tokens) == 3 and tokens[1] == '-':
+        return _bounds('>=', tokens[0]) + _bounds('<=', tokens[2])
+    comps = []
+    for tok in tokens:
+        op, term = _split_operator(tok)
+        comps.extend(_bounds(op, term))
+    return comps
+
+
+def _within(v, comps):
+    """Whether version v is inside every bound; a prerelease only when a bound names a prerelease of the same major.minor.patch."""
+    for op, bound in comps:
+        c = compare_versions(v, bound)
+        if (op == '>=' and c < 0) or (op == '>' and c <= 0) or (op == '<' and c >= 0) or (op == '<=' and c > 0):
+            return False
+    if v[3]:
+        return any(b[3] and b[:3] == v[:3] for _, b in comps)
+    return True
 
 
 # ---------------------------------------------------------------------------------------
@@ -1654,9 +1867,9 @@ PKG_ALLOWED_KEYS = ('name', 'version', 'private', 'type', 'description', 'licens
 PKG_DEP_SECTIONS = ('dependencies', 'devDependencies', 'optionalDependencies')
 PKG_LIFECYCLE = ('preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare',
                  'prepublishOnly', 'prepack', 'postpack', 'publish', 'postpublish', 'dependencies')
-MANIFEST_NAMES = ('package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
-                  'pnpm-workspace.yaml', 'deno.lock', '.npmrc')
-LOCKFILE_NAMES = ('package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
+MANIFEST_NAMES = (FILE_PACKAGE_JSON, FILE_PACKAGE_LOCK, 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
+                  'pnpm-workspace.yaml', 'deno.lock', FILE_NPMRC)
+LOCKFILE_NAMES = (FILE_PACKAGE_LOCK, 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
                   'deno.lock')
 
 
@@ -1698,44 +1911,54 @@ def app_dependency_problem(path):
 
 def check_forbidden_files(entries, rep):
     for e in entries:
-        comps = [norm_component(c) for c in e.path.split('/')]
-        base = comps[-1]
-        if base.startswith('.npm-extension.') or base.startswith('.pnpmfile.'):
-            rep.fail(R_EP_FORBIDDEN, e.path, 'npm or pnpm hook file')
-            continue
-        in_app = comps[:2] == ['apps', 'dashboard']
-        if base == '.npmrc' and e.path != APP + '/.npmrc':
-            rep.fail(R_EP_FORBIDDEN, e.path, 'only apps/dashboard/.npmrc may exist')
-            continue
-        problem = app_dependency_problem(e.path) if in_app else None
-        if problem is None and 'node_modules' in comps:
-            problem = 'a node_modules path component anywhere in the repository: a committed copy of a package, outside the lockfile and the lock review'
-        if problem is not None and not (_is_lock_name(base) and 'node_modules' not in comps):      # a nested lockfile is EP-SECOND-LOCKFILE, below
-            rep.fail(R_EP_FORBIDDEN, e.path, problem)
-            continue
-        if not _is_manifest_name(base):
-            continue
-        if in_app:
-            if _is_lock_name(base) and e.path not in (APP_LOCK,):
-                rep.fail(R_EP_LOCKFILE, e.path, 'second lockfile or workspace file in the app')
-        elif len(comps) == 1 or comps[0] == 'apps':
-            # repository root, apps/, and anything under apps/ outside apps/dashboard/.
-            rep.fail(R_EP_FORBIDDEN, e.path, 'a parent manifest or lockfile changes what npm treats as the project root')
+        found = _forbidden_file(e.path, [norm_component(c) for c in e.path.split('/')])
+        if found is not None:
+            rep.fail(found[0], e.path, found[1])
+
+
+def _dependency_path_problem(path, comps, in_app):
+    problem = app_dependency_problem(path) if in_app else None
+    if problem is None and 'node_modules' in comps:
+        problem = 'a node_modules path component anywhere in the repository: a committed copy of a package, outside the lockfile and the lock review'
+    return problem
+
+
+def _forbidden_file(path, comps):
+    """(rule, message) when a path (with its normalised components) is a file that exact-pins refuses, else None."""
+    base = comps[-1]
+    if base.startswith(('.npm-extension.', '.pnpmfile.')):
+        return R_EP_FORBIDDEN, 'npm or pnpm hook file'
+    in_app = comps[:2] == ['apps', 'dashboard']
+    if base == FILE_NPMRC and path != APP_NPMRC:
+        return R_EP_FORBIDDEN, 'only apps/dashboard/.npmrc may exist'
+    problem = _dependency_path_problem(path, comps, in_app)
+    if problem is not None and not (_is_lock_name(base) and 'node_modules' not in comps):      # a nested lockfile is EP-SECOND-LOCKFILE, below
+        return R_EP_FORBIDDEN, problem
+    if not _is_manifest_name(base):
+        return None
+    if in_app:
+        if _is_lock_name(base) and path not in (APP_LOCK,):
+            return R_EP_LOCKFILE, 'second lockfile or workspace file in the app'
+        return None
+    if len(comps) == 1 or comps[0] == 'apps':
+        # repository root, apps/, and anything under apps/ outside apps/dashboard/.
+        return R_EP_FORBIDDEN, 'a parent manifest or lockfile changes what npm treats as the project root'
+    return None
 
 
 def read_pins(tree):
     """Node version from head's mise.toml and mise.lock, npm version from head's toolchain.py (data only)."""
     import tomllib
     pins = {}
-    toml_entry = tree.get('tools/dashboard/mise.toml')
-    lock_entry = tree.get('tools/dashboard/mise.lock')
-    tc_entry = tree.get('tools/dashboard/toolchain.py')
+    toml_entry = tree.get(TOOLS_MISE_TOML)
+    lock_entry = tree.get(TOOLS_MISE_LOCK)
+    tc_entry = tree.get(TOOLS_TOOLCHAIN_PY)
     if toml_entry is None or lock_entry is None or tc_entry is None:
         raise CannotCheck('head has no tools/dashboard/mise.toml, mise.lock or toolchain.py to read the pins from')
     try:
         manifest = tomllib.loads(tree.read(toml_entry, 16384).decode('utf-8'))
         lock = tomllib.loads(tree.read(lock_entry, 16384).decode('utf-8'))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise CannotCheck('cannot parse the mise files: %s' % str(exc)[:80])
     tools = manifest.get('tools')
     if not isinstance(tools, dict):
@@ -1757,12 +1980,22 @@ def read_pins(tree):
 
 def package_json_problems(obj, pins):
     """Return (rule, message) problems for a parsed package.json."""
-    out = []
     if not isinstance(obj, dict):
         return [(R_EP_PKG_PARSE, 'top level must be an object')]
-    for key in obj:
-        if key not in PKG_ALLOWED_KEYS:
-            out.append((R_EP_PKG_KEYS, 'key ' + ascii(key) + ' is not allowed'))
+    out = [(R_EP_PKG_KEYS, 'key ' + ascii(key) + MSG_NOT_ALLOWED) for key in obj if key not in PKG_ALLOWED_KEYS]
+    out.extend(_pkg_dependency_problems(obj))
+    out.extend(_pkg_overrides_problems(obj))
+    out.extend(_pkg_scripts_problems(obj))
+    allow = obj.get('allowScripts')
+    if allow is not None and (not isinstance(allow, dict) or any(v is not False for v in allow.values())):
+        out.append((R_EP_PKG_ALLOW, 'allowScripts may hold only false'))
+    if pins is not None:
+        out.extend(_pkg_engines_problems(obj, pins))
+    return out
+
+
+def _pkg_dependency_problems(obj):
+    out = []
     for section in PKG_DEP_SECTIONS:
         deps = obj.get(section)
         if deps is None:
@@ -1773,39 +2006,44 @@ def package_json_problems(obj, pins):
         for name, spec in deps.items():
             if not isinstance(spec, str) or not EXACT_SPEC_RE.fullmatch(spec):
                 out.append((R_EP_PKG_SPEC, '%s: %s is not an exact version' % (ascii(name), ascii(spec))))
-
-    def walk_overrides(node, trail):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                walk_overrides(v, trail + '/' + k)
-        elif not isinstance(node, str) or not EXACT_SPEC_RE.fullmatch(node):
-            out.append((R_EP_PKG_SPEC, 'overrides%s: %s is not an exact version' % (ascii(trail), ascii(node))))
-
-    if 'overrides' in obj:
-        if not isinstance(obj['overrides'], dict):
-            out.append((R_EP_PKG_SPEC, 'overrides must be an object'))
-        else:
-            walk_overrides(obj['overrides'], '')
-    scripts = obj.get('scripts')
-    if scripts is not None:
-        if not isinstance(scripts, dict) or not all(isinstance(v, str) for v in scripts.values()):
-            out.append((R_EP_PKG_SCRIPTS, 'scripts must be an object of strings'))
-        else:
-            for name in scripts:
-                if name in PKG_LIFECYCLE:
-                    out.append((R_EP_PKG_SCRIPTS, 'root lifecycle script ' + ascii(name)))
-    allow = obj.get('allowScripts')
-    if allow is not None:
-        if not isinstance(allow, dict) or any(v is not False for v in allow.values()):
-            out.append((R_EP_PKG_ALLOW, 'allowScripts may hold only false'))
-    if pins is not None:
-        engines = obj.get('engines')
-        if pins['node_manifest'] != pins['node_lock'] or not isinstance(pins['node_manifest'], str):
-            out.append((R_EP_ENGINES, 'mise.toml and mise.lock do not agree on one Node version'))
-        elif not isinstance(engines, dict) or set(engines.keys()) != {'node', 'npm'} \
-                or engines.get('node') != pins['node_manifest'] or engines.get('npm') != pins['npm']:
-            out.append((R_EP_ENGINES, 'engines must be exactly {node: %s, npm: %s}' % (pins['node_manifest'], pins['npm'])))
     return out
+
+
+def _walk_overrides(node, trail, out):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            _walk_overrides(v, trail + '/' + k, out)
+    elif not isinstance(node, str) or not EXACT_SPEC_RE.fullmatch(node):
+        out.append((R_EP_PKG_SPEC, 'overrides%s: %s is not an exact version' % (ascii(trail), ascii(node))))
+
+
+def _pkg_overrides_problems(obj):
+    if 'overrides' not in obj:
+        return []
+    if not isinstance(obj['overrides'], dict):
+        return [(R_EP_PKG_SPEC, 'overrides must be an object')]
+    out = []
+    _walk_overrides(obj['overrides'], '', out)
+    return out
+
+
+def _pkg_scripts_problems(obj):
+    scripts = obj.get('scripts')
+    if scripts is None:
+        return []
+    if not isinstance(scripts, dict) or not all(isinstance(v, str) for v in scripts.values()):
+        return [(R_EP_PKG_SCRIPTS, 'scripts must be an object of strings')]
+    return [(R_EP_PKG_SCRIPTS, 'root lifecycle script ' + ascii(name)) for name in scripts if name in PKG_LIFECYCLE]
+
+
+def _pkg_engines_problems(obj, pins):
+    engines = obj.get('engines')
+    if pins['node_manifest'] != pins['node_lock'] or not isinstance(pins['node_manifest'], str):
+        return [(R_EP_ENGINES, 'mise.toml and mise.lock do not agree on one Node version')]
+    if not isinstance(engines, dict) or set(engines.keys()) != {'node', 'npm'} \
+            or engines.get('node') != pins['node_manifest'] or engines.get('npm') != pins['npm']:
+        return [(R_EP_ENGINES, 'engines must be exactly {node: %s, npm: %s}' % (pins['node_manifest'], pins['npm']))]
+    return []
 
 
 NPM_WORD = r'(?<![A-Za-z0-9_-])npm\s+(?:%s)(?![A-Za-z0-9_-])'
@@ -1834,38 +2072,55 @@ def forbidden_workflow_strings(text):
 def exact_pins(tree, rep):
     entries = tree.entries()
     check_forbidden_files(entries, rep)
-    npmrc = tree.get(APP + '/.npmrc')
+    npmrc = tree.get(APP_NPMRC)
     if npmrc is not None and npmrc.is_blob():
         check_npmrc(tree, npmrc, rep, R_EP_NPMRC)
     elif tree.get(APP_PKG) is not None:
-        rep.fail(R_EP_NPMRC, APP + '/.npmrc', 'missing while package.json exists')
+        rep.fail(R_EP_NPMRC, APP_NPMRC, 'missing while package.json exists')
+    _check_package_json(tree, rep)
+    _check_workflow_strings(tree, rep)
+    _check_policy_records(tree, rep)
+
+
+def _check_package_json(tree, rep):
     pkg = tree.get(APP_PKG)
-    if pkg is not None and pkg.is_blob():
-        data = _read(tree, pkg, MAX_BLOB, rep, R_EP_PKG_PARSE)
-        if data is not None:
-            try:
-                obj = strict_json(data, MAX_BLOB)
-            except (ValueError, UnicodeDecodeError) as exc:
-                rep.fail(R_EP_PKG_PARSE, pkg.path, str(exc)[:100])
-            else:
-                for rule_id, message in package_json_problems(obj, read_pins(tree)):
-                    rep.fail(rule_id, pkg.path, message)
+    if pkg is None or not pkg.is_blob():
+        return
+    data = _read(tree, pkg, MAX_BLOB, rep, R_EP_PKG_PARSE)
+    if data is None:
+        return
+    try:
+        obj = strict_json(data, MAX_BLOB)
+    except ValueError as exc:
+        rep.fail(R_EP_PKG_PARSE, pkg.path, str(exc)[:100])
+        return
+    for rule_id, message in package_json_problems(obj, read_pins(tree)):
+        rep.fail(rule_id, pkg.path, message)
+
+
+def _check_workflow_strings(tree, rep):
     wf = tree.get('.github/workflows/dashboard.yml')
-    if wf is not None and wf.is_blob():
-        data = _read(tree, wf, MAX_BLOB, rep, R_EP_WF_STRINGS)
-        if data is not None:
-            for label in forbidden_workflow_strings(data.decode('utf-8', 'replace')):
-                rep.fail(R_EP_WF_STRINGS, wf.path, 'forbidden: ' + label)
+    if wf is None or not wf.is_blob():
+        return
+    data = _read(tree, wf, MAX_BLOB, rep, R_EP_WF_STRINGS)
+    if data is not None:
+        for label in forbidden_workflow_strings(data.decode('utf-8', 'replace')):
+            rep.fail(R_EP_WF_STRINGS, wf.path, 'forbidden: ' + label)
+
+
+def _check_policy_records(tree, rep):
     policy = tree.get('tools/dashboard/review-policy.json')
-    if policy is not None and policy.is_blob():
-        data = _read(tree, policy, MAX_BLOB, rep, R_EP_POLICY)
-        if data is not None:
-            try:
-                obj = strict_json(data, MAX_BLOB)
-            except (ValueError, UnicodeDecodeError):
-                obj = None
-            for message in policy_duplicate_problems(obj):
-                rep.fail(R_EP_POLICY, policy.path, message)
+    if policy is None or not policy.is_blob():
+        return
+    data = _read(tree, policy, MAX_BLOB, rep, R_EP_POLICY)
+    if data is None:
+        return
+    try:
+        obj = strict_json(data, MAX_BLOB)
+    except ValueError:
+        obj = None
+    for message in policy_duplicate_problems(obj):
+        rep.fail(R_EP_POLICY, policy.path, message)
 
 
 def policy_duplicate_problems(obj):
@@ -1899,8 +2154,8 @@ R_RG_FOUNDATION = rule('RG-FOUNDATION', 'foundation path missing or without its 
 R_RG_DEPS = rule('RG-DEPENDENCY-PATH', 'a node_modules path component or a manifest below the app root under apps/dashboard (pre-seed and seeded)')
 R_RG_D8 = rule('RG-D8', 'D8 pin outside its generated range, or a lockstep pair that differs')
 
-APP_RECORDS = ('GENERATOR.md', 'GENERATOR.manifest', 'DEVIATIONS.md')
-APP_EXEMPT = APP_RECORDS + ('package-lock.json', 'package-lock.review.json')
+APP_RECORDS = ('GENERATOR.md', FILE_GENERATOR_MANIFEST, FILE_DEVIATIONS_MD)
+APP_EXEMPT = APP_RECORDS + (FILE_PACKAGE_LOCK, FILE_LOCK_STAMP)
 APP_FOUNDATION_ADD = ('src/routes/+layout.ts', 'playwright-image.lock')
 APP_FOUNDATION_OPTIONAL = ('STYLE_GUIDE.md',)
 ROW_KINDS = ('add', 'edit', 'remove', 'note')
@@ -1922,15 +2177,15 @@ GENERATED_PATHS = (
     '.claude/skills/svelte-core-bestpractices/references/render.md',
     '.claude/skills/svelte-core-bestpractices/references/snippet.md',
     '.claude/skills/svelte-core-bestpractices/references/svelte-reactivity.md',
-    '.gitignore',
+    FILE_GITIGNORE,
     '.mcp.json',
-    '.npmrc',
+    FILE_NPMRC,
     '.prettierignore',
     '.vscode/extensions.json',
-    'AGENTS.md',
+    FILE_AGENTS_MD,
     'README.md',
     'eslint.config.js',
-    'package.json',
+    FILE_PACKAGE_JSON,
     'playwright.config.ts',
     'prettier.config.js',
     'src/app.d.ts',
@@ -1970,6 +2225,22 @@ def manifest_headers(node_version, lts):
     ]
 
 
+def _manifest_entry(n, line, entries, problems, last):
+    """One entry line of the manifest, recorded in `entries`; returns the byte key of the path (the next `last`), or `last` for a line that is no entry."""
+    m = MANIFEST_LINE_RE.fullmatch(line)
+    if not m:
+        problems.append('line %d: not a manifest entry' % n)
+        return last
+    path = m.group(4)
+    if path in entries:
+        problems.append('line %d: duplicate path' % n)
+    key = path.encode('utf-8', 'surrogatepass')
+    if last is not None and key < last:
+        problems.append('line %d: paths are not sorted by bytes' % n)
+    entries[path] = m.group(1)
+    return key
+
+
 def parse_manifest(text):
     """GENERATOR.manifest as strictly as generate.manifest_problems reads it (the validator S5 owns): LF text with one final newline,
     the six header lines of the generator, only before the entries, then sha256<TAB>size<TAB>mode<TAB>path lines sorted by path bytes,
@@ -1986,19 +2257,8 @@ def parse_manifest(text):
             if entries:
                 problems.append('line %d: a header line after the entries' % n)
             headers.append(line)
-            continue
-        m = MANIFEST_LINE_RE.fullmatch(line)
-        if not m:
-            problems.append('line %d: not a manifest entry' % n)
-            continue
-        path = m.group(4)
-        if path in entries:
-            problems.append('line %d: duplicate path' % n)
-        key = path.encode('utf-8', 'surrogatepass')
-        if last is not None and key < last:
-            problems.append('line %d: paths are not sorted by bytes' % n)
-        last = key
-        entries[path] = m.group(1)
+        else:
+            last = _manifest_entry(n, line, entries, problems, last)
     node = MANIFEST_NODE_RE.fullmatch(headers[3]) if len(headers) > 3 else None
     if node is None or headers != manifest_headers(node.group(1), node.group(2)):
         problems.append('the manifest headers are not the ones the generator writes')
@@ -2027,35 +2287,73 @@ def parse_deviations(text):
     for i, line in enumerate(lines):
         if not line.lstrip().startswith('|'):
             continue
-        cells = [c.lower().strip('` ') for c in split_cells(line)]
-        if 'id' in cells and 'kind' in cells and 'file' in cells and any('committed' in c for c in cells):
-            col = {name: cells.index(name) for name in ('id', 'kind', 'file')}
-            col['committed'] = next(j for j, c in enumerate(cells) if 'committed' in c)
-            col['change'] = next((j for j, c in enumerate(cells) if c.startswith('change')), None)
-            if i + 1 >= len(lines) or not re.fullmatch(r'\s*\|?[\s:|-]+\|?\s*', lines[i + 1]):
-                return None, ['the table header has no separator row']
-            rows = []
-            for line2 in lines[i + 2:]:
-                if not line2.lstrip().startswith('|'):
-                    break
-                c = split_cells(line2)
-                if len(c) <= max(v for v in col.values() if v is not None):
-                    return None, ['a table row has too few cells']
-                rows.append({
-                    'ids': re.findall(r'[A-Za-z]+[0-9]+[a-z]?', c[col['id']]),
-                    'kind': c[col['kind']].strip('` ').lower(),
-                    'file': c[col['file']].strip('` '),
-                    'committed': c[col['committed']].strip('` ').lower(),
-                    'change': c[col['change']] if col['change'] is not None else '',
-                })
-            return rows, []
+        col = _register_columns([c.lower().strip('` ') for c in split_cells(line)])
+        if col is None:
+            continue
+        # a separator row: one or more of white space, colons, bars and dashes (the whole line)
+        if i + 1 >= len(lines) or not re.fullmatch(r'[\s:|-]+', lines[i + 1]):
+            return None, ['the table header has no separator row']
+        return _register_rows(lines[i + 2:], col)
     return None, ['no register table found']
+
+
+def _register_columns(cells):
+    """The column numbers (id, kind, file, committed, change) when the cells are the header of the register table, else None."""
+    if not ('id' in cells and 'kind' in cells and 'file' in cells and any('committed' in c for c in cells)):
+        return None
+    col = {name: cells.index(name) for name in ('id', 'kind', 'file')}
+    col['committed'] = next(j for j, c in enumerate(cells) if 'committed' in c)
+    col['change'] = next((j for j, c in enumerate(cells) if c.startswith('change')), None)
+    return col
+
+
+def deviation_ids(text):
+    """The IDs in a cell of the register (letters, digits, one optional lower-case letter: D8, D14, D2b), as re.findall(r'[A-Za-z]+[0-9]+[a-z]?')
+    finds them, in one pass: a run of letters that no digits follow cannot start a match at any of its letters, so it is skipped whole."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        j = i
+        while j < n and text[j].isascii() and text[j].isalpha():
+            j += 1
+        if j == i:
+            i += 1
+            continue
+        k = j
+        while k < n and '0' <= text[k] <= '9':
+            k += 1
+        if k == j:
+            i = j
+            continue
+        end = k + 1 if k < n and 'a' <= text[k] <= 'z' else k
+        out.append(text[i:end])
+        i = end
+    return out
+
+
+def _register_rows(lines, col):
+    """(rows, []) for the rows of the register table that follow its separator row, or (None, [problem])."""
+    rows = []
+    for line in lines:
+        if not line.lstrip().startswith('|'):
+            break
+        c = split_cells(line)
+        if len(c) <= max(v for v in col.values() if v is not None):
+            return None, ['a table row has too few cells']
+        rows.append({
+            'ids': deviation_ids(c[col['id']]),
+            'kind': c[col['kind']].strip('` ').lower(),
+            'file': c[col['file']].strip('` '),
+            'committed': c[col['committed']].strip('` ').lower(),
+            'change': c[col['change']] if col['change'] is not None else '',
+        })
+    return rows, []
 
 
 def lane_owned(path):
     if path.startswith('src-tauri/'):
         return True
-    if path.startswith('src/routes/') or path.startswith('src/lib/'):
+    if path.startswith(('src/routes/', 'src/lib/')):
         return not re.fullmatch(r'src/routes/\+layout\.[^/]*|src/routes/\+page\.svelte|src/lib/index\.ts', path)
     return False
 
@@ -2065,11 +2363,63 @@ def config_or_dot(path):
     `*.config.*` name, an `.env*` name."""
     parts = [norm_component(p) for p in path.split('/')]
     base = parts[-1]
-    return any(p.startswith('.') for p in parts) or bool(re.fullmatch(r'[^/]*\.config\.[^/]*', base)) \
-        or base.startswith('.env')
+    return any(p.startswith('.') for p in parts) or '.config.' in base or base.startswith('.env')
 
 
-D8_ITEM_RE = re.compile(r'^\s*`?([@A-Za-z0-9._/-]+)`?\s*:\s*`?([^`>→]+?)`?\s*(?:(?:->|→).*)?$')
+D8_HEAD_RE = re.compile(r'\s*`?([@A-Za-z0-9._/-]+)`?\s*:')
+D8_NOTE_STARTS = ('->', '→')
+
+
+def d8_item(item):
+    """(name, range) of one D8 item `name: range` (the name and the range optionally in backticks, a `-> note` after the range), or None.
+
+    This is the match of ^\\s*`?(name)`?\\s*:\\s*`?([^`>→]+?)`?\\s*(?:(?:->|→).*)?$ with its backtracking done by hand in one pass: the range is the
+    shortest run of characters other than a backtick, `>` and `→` after which only an optional backtick, white space and an optional note
+    remain; when no such run starts at the first non-space character, the one white-space character before it is the range (the regex takes
+    it by giving back one space), which reads as an empty range."""
+    head = D8_HEAD_RE.match(item)
+    if head is None:
+        return None
+    rest = item[head.end():]
+    n = len(rest)
+    ws_end = [n] * (n + 1)              # ws_end[i]: the index after the white space that starts at i (i itself when there is none)
+    for i in range(n - 1, -1, -1):
+        ws_end[i] = ws_end[i + 1] if rest[i].isspace() else i
+
+    def tail_ok(e):
+        p = ws_end[e + 1 if rest.startswith('`', e) else e]
+        return p == n or rest.startswith(D8_NOTE_STARTS, p)
+
+    first = ws_end[0]
+    start = first + 1 if rest.startswith('`', first) else first
+    for i in range(start, n):
+        if rest[i] in '`>→':
+            break
+        if tail_ok(i + 1):
+            return head.group(1), rest[start:i + 1].strip()
+    if first > 0 and tail_ok(first):
+        return head.group(1), ''
+    return None
+
+
+def _d8_row_problems(row, deps):
+    """The messages for the D8 items of one register row against the dependencies of package.json."""
+    out = []
+    for item in re.split(r'<br\s*/?>|;|\n', row['change']):
+        parsed = d8_item(item) if item.strip() else None
+        if parsed is None:
+            continue
+        name, spec_range = parsed
+        if name not in deps:
+            out.append(ascii(name) + ' is not a dependency of package.json')
+            continue
+        try:
+            ok = satisfies(deps[name], spec_range)
+        except ValueError:
+            ok = False
+        if not ok:
+            out.append('%s %s is outside its generated range %s' % (ascii(name), ascii(deps[name]), ascii(spec_range)))
+    return out
 
 
 def check_d8(rows, pkg_obj, rep, where):
@@ -2079,22 +2429,8 @@ def check_d8(rows, pkg_obj, rep, where):
         if isinstance(pkg_obj, dict) and isinstance(pkg_obj.get(section), dict):
             deps.update(pkg_obj[section])
     for row in d8:
-        for item in re.split(r'<br\s*/?>|;|\n', row['change']):
-            if not item.strip():
-                continue
-            m = D8_ITEM_RE.match(item)
-            if not m:
-                continue
-            name, spec_range = m.group(1), m.group(2).strip()
-            if name not in deps:
-                rep.fail(R_RG_D8, where, ascii(name) + ' is not a dependency of package.json')
-                continue
-            try:
-                ok = satisfies(deps[name], spec_range)
-            except ValueError:
-                ok = False
-            if not ok:
-                rep.fail(R_RG_D8, where, '%s %s is outside its generated range %s' % (ascii(name), ascii(deps[name]), ascii(spec_range)))
+        for message in _d8_row_problems(row, deps):
+            rep.fail(R_RG_D8, where, message)
     for a, b in (('playwright', '@playwright/test'), ('vitest', '@vitest/browser-playwright')):
         if a in deps and b in deps and deps[a] != deps[b]:
             rep.fail(R_RG_D8, where, 'lockstep pair %s and %s differ' % (a, b))
@@ -2105,7 +2441,7 @@ def check_d8(rows, pkg_obj, rep, where):
 # package.json and no lockfile exists, and every path is a regular file of mode 100644 (no executable) that a lane owns and that is not a dot or a config file. Anything
 # else without the records (a package.json, a dot file, a path outside the lane space, a single record, a directory entry that is not a
 # file) is the seed done wrongly or half done and stays red. Once GENERATOR.manifest exists, every rule below applies unchanged.
-PRE_SEED_ABSENT = APP_RECORDS + ('package.json', 'package-lock.json', 'package-lock.review.json')
+PRE_SEED_ABSENT = APP_RECORDS + (FILE_PACKAGE_JSON, FILE_PACKAGE_LOCK, FILE_LOCK_STAMP)
 
 
 def pre_seed(rel):
@@ -2129,112 +2465,152 @@ def register(tree, rep):
     if not refused and pre_seed(rel):
         rep.info.append('%s holds only lane-owned files (%d): the generator has not been seeded yet' % (APP, len(rel)))
         return
-    hashes = {}
+    _RegisterCheck(tree, rep, rel).run()
 
-    def sha(path):
-        if path not in hashes:
-            e = rel[path]
-            hashes[path] = hashlib.sha256(tree.read(e, MAX_BLOB)).hexdigest() if e.is_blob() else None
-        return hashes[path]
 
-    for path in APP_RECORDS + ('package-lock.json', 'package-lock.review.json') + APP_FOUNDATION_ADD:
-        if path not in rel:
-            rep.fail(R_RG_FOUNDATION, APP + '/' + path, 'missing')
-    if 'GENERATOR.manifest' not in rel or 'DEVIATIONS.md' not in rel:
-        return
-    wrong_mode = False
-    for path in APP_RECORDS:        # S5's commit_check: the three records are regular, non-executable files (mode 100644), nothing else
-        if path in rel and rel[path].mode != '100644':
-            rep.fail(R_RG_FORMAT, APP + '/' + path, 'a record file is mode 100644 (this one is %s)' % ascii(rel[path].mode))
-            wrong_mode = True
-    if wrong_mode:
-        return
-    try:
-        manifest, problems = parse_manifest(tree.read(rel['GENERATOR.manifest'], MAX_BLOB).decode('utf-8'))
-        rows, rproblems = parse_deviations(tree.read(rel['DEVIATIONS.md'], MAX_BLOB).decode('utf-8'))
-    except UnicodeDecodeError:
-        rep.fail(R_RG_FORMAT, APP, 'a record is not valid UTF-8')
-        return
-    for message in problems:
-        rep.fail(R_RG_FORMAT, APP + '/GENERATOR.manifest', message)
-    for message in rproblems:
-        rep.fail(R_RG_FORMAT, APP + '/DEVIATIONS.md', message)
-    if rows is None:
-        return
-    seen_ids = set()
-    by_path = {}
-    for row in rows:
-        for rid in row['ids']:
-            if rid in seen_ids:
-                rep.fail(R_RG_DUP, APP + '/DEVIATIONS.md', 'ID ' + ascii(rid) + ' appears twice')
-            seen_ids.add(rid)
-        if row['kind'] not in ROW_KINDS:
-            rep.fail(R_RG_KIND, APP + '/DEVIATIONS.md', 'unknown kind ' + ascii(row['kind']))
-            continue
-        if row['kind'] == 'note':
-            continue
+class _RegisterCheck:
+    """The register judge for a seeded apps/dashboard: the manifest, the deviation rows and the files, in the order of the report."""
+
+    def __init__(self, tree, rep, rel):
+        self.tree, self.rep, self.rel = tree, rep, rel
+        self.hashes = {}
+        self.manifest = {}
+        self.by_path = {}
+
+    def sha(self, path):
+        if path not in self.hashes:
+            e = self.rel[path]
+            self.hashes[path] = hashlib.sha256(self.tree.read(e, MAX_BLOB)).hexdigest() if e.is_blob() else None
+        return self.hashes[path]
+
+    def has_add(self, path):
+        return any(r['kind'] == 'add' and (r['committed'] == self.sha(path) if not path.endswith('/') else True)
+                   for r in self.by_path.get(path, []))
+
+    def run(self):
+        rel, rep = self.rel, self.rep
+        for path in APP_RECORDS + (FILE_PACKAGE_LOCK, FILE_LOCK_STAMP) + APP_FOUNDATION_ADD:
+            if path not in rel:
+                rep.fail(R_RG_FOUNDATION, APP + '/' + path, 'missing')
+        if FILE_GENERATOR_MANIFEST not in rel or FILE_DEVIATIONS_MD not in rel or self._record_modes_wrong():
+            return
+        rows = self._read_records()
+        if rows is None:
+            return
+        self._index_rows(rows)
+        self._manifest_paths()
+        self._rows_against_files()
+        self._added_paths()
+        self._foundation_adds()
+        self._package_json(rows)
+
+    def _record_modes_wrong(self):
+        wrong_mode = False
+        for path in APP_RECORDS:        # S5's commit_check: the three records are regular, non-executable files (mode 100644), nothing else
+            if path in self.rel and self.rel[path].mode != '100644':
+                self.rep.fail(R_RG_FORMAT, APP + '/' + path, 'a record file is mode 100644 (this one is %s)' % ascii(self.rel[path].mode))
+                wrong_mode = True
+        return wrong_mode
+
+    def _read_records(self):
+        """The rows of DEVIATIONS.md (None when the records cannot be judged further); the manifest is kept in self.manifest."""
+        rel, rep = self.rel, self.rep
+        try:
+            manifest, problems = parse_manifest(self.tree.read(rel[FILE_GENERATOR_MANIFEST], MAX_BLOB).decode('utf-8'))
+            rows, rproblems = parse_deviations(self.tree.read(rel[FILE_DEVIATIONS_MD], MAX_BLOB).decode('utf-8'))
+        except UnicodeDecodeError:
+            rep.fail(R_RG_FORMAT, APP, 'a record is not valid UTF-8')
+            return None
+        self.manifest = manifest
+        for message in problems:
+            rep.fail(R_RG_FORMAT, APP + '/GENERATOR.manifest', message)
+        for message in rproblems:
+            rep.fail(R_RG_FORMAT, APP_DEVIATIONS, message)
+        return rows
+
+    def _index_rows(self, rows):
+        """The rows by path (note rows and rows with a bad kind or path are reported and left out), each ID once."""
+        seen_ids = set()
+        for row in rows:
+            for rid in row['ids']:
+                if rid in seen_ids:
+                    self.rep.fail(R_RG_DUP, APP_DEVIATIONS, 'ID ' + ascii(rid) + ' appears twice')
+                seen_ids.add(rid)
+            if row['kind'] not in ROW_KINDS:
+                self.rep.fail(R_RG_KIND, APP_DEVIATIONS, 'unknown kind ' + ascii(row['kind']))
+            elif row['kind'] != 'note':
+                self._index_row(row)
+
+    def _index_row(self, row):
         path = row['file']
         if not path or path.startswith('/') or '..' in path.split('/') or path.startswith('./'):
-            rep.fail(R_RG_KIND, APP + '/DEVIATIONS.md', 'row path ' + ascii(path) + ' is not a relative path inside the app')
-            continue
-        by_path.setdefault(path, []).append(row)
+            self.rep.fail(R_RG_KIND, APP_DEVIATIONS, 'row path ' + ascii(path) + ' is not a relative path inside the app')
+        else:
+            self.by_path.setdefault(path, []).append(row)
 
-    # 1. Every manifest path: equal hash, or an edit row with the committed hash, or a remove row.
-    for path, want in manifest.items():
-        kinds = {r['kind'] for r in by_path.get(path, [])}
-        if path not in rel:
-            if 'remove' not in kinds:
-                rep.fail(R_RG_REMOVE, APP + '/' + path, 'generated file is missing and no remove row exists')
-            continue
-        if 'add' in kinds:
-            rep.fail(R_RG_KIND, APP + '/' + path, 'an add row names a generated path')
-        if sha(path) == want:
-            continue
-        if not any(r['kind'] == 'edit' and r['committed'] == sha(path) for r in by_path.get(path, [])):
-            rep.fail(R_RG_UNREG, APP + '/' + path, 'differs from the manifest without an edit row holding its committed hash')
-    # Rows against files.
-    for path, prow in by_path.items():
-        for row in prow:
-            if row['kind'] == 'remove':
-                if path in rel:
-                    rep.fail(R_RG_REMOVE, APP + '/' + path, 'a remove row names a path that exists')
-                continue
-            if path.endswith('/'):
-                if not any(p.startswith(path) for p in rel):
-                    rep.fail(R_RG_ABSENT, APP + '/' + path, 'row for a directory with no files')
-                continue
+    def _manifest_paths(self):
+        """1. Every manifest path: equal hash, or an edit row with the committed hash, or a remove row."""
+        rel, rep = self.rel, self.rep
+        for path, want in self.manifest.items():
+            kinds = {r['kind'] for r in self.by_path.get(path, [])}
             if path not in rel:
-                rep.fail(R_RG_ABSENT, APP + '/' + path, 'row for an absent path')
-            elif row['kind'] == 'edit' and path not in manifest:
-                rep.fail(R_RG_KIND, APP + '/' + path, 'an edit row names a path outside the manifest')
-            elif sha(path) != row['committed']:
-                rep.fail(R_RG_HASH, APP + '/' + path, 'row hash differs from the committed blob')
+                if 'remove' not in kinds:
+                    rep.fail(R_RG_REMOVE, APP + '/' + path, 'generated file is missing and no remove row exists')
+                continue
+            if 'add' in kinds:
+                rep.fail(R_RG_KIND, APP + '/' + path, 'an add row names a generated path')
+            if self.sha(path) == want:
+                continue
+            if not any(r['kind'] == 'edit' and r['committed'] == self.sha(path) for r in self.by_path.get(path, [])):
+                rep.fail(R_RG_UNREG, APP + '/' + path, 'differs from the manifest without an edit row holding its committed hash')
 
-    def has_add(path):
-        return any(r['kind'] == 'add' and (r['committed'] == sha(path) if not path.endswith('/') else True)
-                   for r in by_path.get(path, []))
+    def _rows_against_files(self):
+        for path, prow in self.by_path.items():
+            for row in prow:
+                self._row_against_file(path, row)
 
-    # 2, 3, 4. Foundation paths, lane space, everything else.
-    for path in sorted(rel):
-        if path in manifest or path in APP_EXEMPT or path.startswith('svelte-docs/'):
-            continue
-        if lane_owned(path) and not config_or_dot(path):
-            continue
-        if not has_add(path):
-            rep.fail(R_RG_UNREG, APP + '/' + path, 'added path has no add row with its committed hash')
-    for path in APP_FOUNDATION_ADD + APP_FOUNDATION_OPTIONAL:
-        if path in rel and path not in manifest and not has_add(path):
-            rep.fail(R_RG_FOUNDATION, APP + '/' + path, 'foundation path has no add row')
-    if any(p.startswith('svelte-docs/') for p in rel) and 'svelte-docs/' not in by_path:
-        rep.fail(R_RG_FOUNDATION, APP + '/svelte-docs/', 'the snapshot directory has no add row')
-    pkg = rel.get('package.json')
-    if pkg is not None and pkg.is_blob():
+    def _row_against_file(self, path, row):
+        rel, rep = self.rel, self.rep
+        if row['kind'] == 'remove':
+            if path in rel:
+                rep.fail(R_RG_REMOVE, APP + '/' + path, 'a remove row names a path that exists')
+        elif path.endswith('/'):
+            if not any(p.startswith(path) for p in rel):
+                rep.fail(R_RG_ABSENT, APP + '/' + path, 'row for a directory with no files')
+        elif path not in rel:
+            rep.fail(R_RG_ABSENT, APP + '/' + path, 'row for an absent path')
+        elif row['kind'] == 'edit' and path not in self.manifest:
+            rep.fail(R_RG_KIND, APP + '/' + path, 'an edit row names a path outside the manifest')
+        elif self.sha(path) != row['committed']:
+            rep.fail(R_RG_HASH, APP + '/' + path, 'row hash differs from the committed blob')
+
+    def _added_paths(self):
+        """2, 3, 4. Foundation paths, lane space, everything else: a path outside the manifest needs an add row."""
+        for path in sorted(self.rel):
+            if path in self.manifest or path in APP_EXEMPT or path.startswith(DIR_SVELTE_DOCS):
+                continue
+            if lane_owned(path) and not config_or_dot(path):
+                continue
+            if not self.has_add(path):
+                self.rep.fail(R_RG_UNREG, APP + '/' + path, 'added path has no add row with its committed hash')
+
+    def _foundation_adds(self):
+        for path in APP_FOUNDATION_ADD + APP_FOUNDATION_OPTIONAL:
+            if path in self.rel and path not in self.manifest and not self.has_add(path):
+                self.rep.fail(R_RG_FOUNDATION, APP + '/' + path, 'foundation path has no add row')
+        if any(p.startswith(DIR_SVELTE_DOCS) for p in self.rel) and DIR_SVELTE_DOCS not in self.by_path:
+            self.rep.fail(R_RG_FOUNDATION, APP + '/svelte-docs/', 'the snapshot directory has no add row')
+
+    def _package_json(self, rows):
+        pkg = self.rel.get(FILE_PACKAGE_JSON)
+        if pkg is None or not pkg.is_blob():
+            return
         try:
-            obj = strict_json(tree.read(pkg, MAX_BLOB), MAX_BLOB)
-        except (ValueError, UnicodeDecodeError):
-            obj = None
+            obj = strict_json(self.tree.read(pkg, MAX_BLOB), MAX_BLOB)
+        except ValueError:
+            return
         if obj is not None:
-            check_d8(rows, obj, rep, APP + '/package.json')
+            check_d8(rows, obj, self.rep, APP + '/package.json')
 
 
 # ---------------------------------------------------------------------------------------
@@ -2256,17 +2632,17 @@ R_TC_MISE = rule('TC-MISE', 'a watched tools/ci file (TC_WATCHED_PATHS) differs 
 # tuple). Widening it is an edit of this tuple only. The five constants are read only from TC_CONSTANTS_PATH, and only to name
 # which of them changed: the decision never depends on that reading.
 TC_WATCHED_PATHS = (
-    'tools/ci/toolchain.py',
+    TOOLS_CI_TOOLCHAIN,
     'tools/ci/run.py',
     'tools/ci/supervisor.py',
     'tools/ci/mise.toml',
     'tools/ci/mise.lock',
 )
-TC_CONSTANTS_PATH = 'tools/ci/toolchain.py'
+TC_CONSTANTS_PATH = TOOLS_CI_TOOLCHAIN
 # A path under one of these prefixes that is in head and not in base is a red TC-MISE too, whatever it is (any depth, any name, any entry
 # type: file, executable, symlink, submodule). Paths are compared exactly as git spells them; a rename into or within the directory is an
 # add. Edits to existing files outside TC_WATCHED_PATHS and removals stay quiet.
-TC_ADDED_PREFIXES = ('tools/ci/',)
+TC_ADDED_PREFIXES = (TOOLS_CI_PREFIX,)
 
 MCP_LOCK_KEY = 'node_modules/@sveltejs/mcp'
 MCP_BASELINE_FIELD = 'bundle_surface_baseline'
@@ -2300,7 +2676,7 @@ def engines_only_change(base, head):
     try:
         bp, hp = _json_of(base, APP_PKG), _json_of(head, APP_PKG)
         bl, hl = _json_of(base, APP_LOCK), _json_of(head, APP_LOCK)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:
         return False
     if None in (bp, hp, bl, hl) or not all(isinstance(x, dict) for x in (bp, hp, bl, hl)):
         return False
@@ -2322,7 +2698,7 @@ def engines_only_change(base, head):
 def mcp_version(tree):
     try:
         lock = _json_of(tree, APP_LOCK)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:
         raise CannotCheck('the lock does not parse')
     if not isinstance(lock, dict):
         return None
@@ -2342,34 +2718,44 @@ def plan(base, head, rep):
     t_all = t_dep or _blob_changed(base, head, STAMP)
     toolchain = changed_files(base, head, exact=TOOLCHAIN_FILES)
     tools = changed_files(base, head, prefix='tools/dashboard/')
-    bump = False
-    if t_dep and toolchain:
-        bump = engines_only_change(base, head)
-        if not bump:
-            rep.fail(R_PL_TOOLCHAIN, APP, 'package.json or the lock changed together with %s; a toolchain change and a '
-                     'dependency change are separate PRs (only the engines-only Node or npm bump may combine)'
-                     % ', '.join(ascii(p) for p in toolchain))
-    elif t_dep:
-        bump = False
+    bump = _toolchain_with_dependencies(base, head, rep, t_dep, toolchain)
     if head.get(APP_PKG) is not None and (head.get(APP_LOCK) is None or head.get(STAMP) is None):
         rep.fail(R_PL_LOCK, APP_PKG, 'package.json is present without the lock and the stamp')
+    _mcp_tripwire(base, head, rep)
+    return {'t_dep': t_dep, 't': t_all, 'toolchain_changed': bool(toolchain), 'node_bump': bump,
+            'changed_tool_files': tools}
+
+
+def _toolchain_with_dependencies(base, head, rep, t_dep, toolchain):
+    """Whether a change of package.json or the lock together with toolchain files is the engines-only bump; red when it is not."""
+    if not (t_dep and toolchain):
+        return False
+    bump = engines_only_change(base, head)
+    if not bump:
+        rep.fail(R_PL_TOOLCHAIN, APP, 'package.json or the lock changed together with %s; a toolchain change and a '
+                 'dependency change are separate PRs (only the engines-only Node or npm bump may combine)'
+                 % ', '.join(ascii(p) for p in toolchain))
+    return bump
+
+
+def _mcp_tripwire(base, head, rep):
+    """The version of @sveltejs/mcp may change only when base holds a bundle-surface baseline."""
     try:
         before, after = mcp_version(base), mcp_version(head)
     except CannotCheck:
         rep.fail(R_PL_JSON, APP_LOCK, 'the lock does not parse')
-        before = after = None
-    if before is not None and before != after:
+        return
+    if before is None or before == after:
+        return
+    baseline = None
+    try:
+        stamp = _json_of(base, STAMP)
+        baseline = stamp.get(MCP_BASELINE_FIELD) if isinstance(stamp, dict) else None
+    except ValueError:
         baseline = None
-        try:
-            stamp = _json_of(base, STAMP)
-            baseline = stamp.get(MCP_BASELINE_FIELD) if isinstance(stamp, dict) else None
-        except (ValueError, UnicodeDecodeError):
-            baseline = None
-        if not baseline:
-            rep.fail(R_PL_MCP, MCP_LOCK_KEY, '@sveltejs/mcp %s changes to %s while no baseline exists in base' % (
-                ascii(before), ascii(after)))
-    return {'t_dep': t_dep, 't': t_all, 'toolchain_changed': bool(toolchain), 'node_bump': bump,
-            'changed_tool_files': tools}
+    if not baseline:
+        rep.fail(R_PL_MCP, MCP_LOCK_KEY, '@sveltejs/mcp %s changes to %s while no baseline exists in base' % (
+            ascii(before), ascii(after)))
 
 
 def format_plan(result):
@@ -2393,7 +2779,7 @@ def read_origin_blobs(source):
     """ORIGIN_BLOBS of the copied helpers: a module-level dict literal {tools/ci path: 40-hex git blob id}."""
     try:
         module = ast.parse(source if isinstance(source, str) else source.decode('utf-8'))
-    except (SyntaxError, ValueError, UnicodeDecodeError):
+    except (SyntaxError, ValueError):
         return None
     found = [n for n in module.body if isinstance(n, ast.Assign) and len(n.targets) == 1
              and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'ORIGIN_BLOBS']
@@ -2417,28 +2803,16 @@ def tc_watched_changes(base, head):
     paths = set(changed_files(base, head, exact=exact))
     for prefix in (p for p in TC_WATCHED_PATHS if p.endswith('/')):
         paths.update(changed_files(base, head, prefix=prefix))
-    out = []
-    for path in sorted(paths):
-        b, h = base.get(path), head.get(path)
-        if b is None:
-            how = 'added'
-        elif h is None:
-            how = 'removed'
-        elif base.blob_id(path) == head.blob_id(path):
-            how = 'mode changed'
-        else:
-            how = 'content changed'
-        out.append((path, how))
+    out = [(path, _how_changed(base, head, path, base.get(path), head.get(path), 'content changed')) for path in sorted(paths)]
     known = set(paths)
     base_paths = base.by_path()
     for entry in head.entries():
         if entry.path in known or entry.path in base_paths:
             continue
-        for prefix in TC_ADDED_PREFIXES:
-            if entry.path.startswith(prefix):
-                known.add(entry.path)
-                out.append((entry.path, 'added under ' + prefix))
-                break
+        prefix = next((p for p in TC_ADDED_PREFIXES if entry.path.startswith(p)), None)
+        if prefix is not None:
+            known.add(entry.path)
+            out.append((entry.path, 'added under ' + prefix))
     return sorted(out)
 
 
@@ -2480,6 +2854,22 @@ def toolchain_changed(base, head, rep):
 
     SA-CHANGED (advisory, by object id and mode only): the pinned consumer copy, its next copy or the consumer workflow differs; one
     finding per file that says which of the three changed."""
+    _report_watched_changes(base, head, rep)
+    for where, what, kind, meaning in pinned_changes(base, head):
+        rep.fail(R_SA_CHANGED, where, '%s: %s; read it as a privileged workflow, not as a toolchain file (advisory: it does not block the '
+                 'required check)' % (what, meaning))
+    for path in changed_files(base, head, prefix='', exact=TOOLCHAIN_FILES) + \
+            list(changed_files(base, head, prefix=IMAGE_PREFIXES[0])) + \
+            changed_files(base, head, exact=IMAGE_FILES):
+        rep.fail(R_TC_FILES, path, 'toolchain files changed: checks-job judgments are advisory; read the toolchain diff')
+    ci_entry, dash_entry = head.get(TC_CONSTANTS_PATH), head.get(TOOLS_TOOLCHAIN_PY)
+    if dash_entry is not None:
+        _origin_notices(head, rep, dash_entry)
+        _compare_mise_constants(head, rep, ci_entry, dash_entry)
+
+
+def _report_watched_changes(base, head, rep):
+    """(1) A TC-MISE finding for every watched path that changed, recorded before any file is read; the constants file adds its note."""
     for path, how in tc_watched_changes(base, head):
         message = '%s %s between base and head: read the diff of this file and re-pin the dashboard copy if needed' % (path, how)
         rep.fail(R_TC_MISE, path, message)
@@ -2491,51 +2881,50 @@ def toolchain_changed(base, head, rep):
                 rep.fail(R_TC_MISE, path, 'the five constants could not be read (%s); counts as different' % _reason(exc))
             else:
                 rep.findings[index] = (R_TC_MISE, path, message + '; ' + note)
-    for where, what, kind, meaning in pinned_changes(base, head):
-        rep.fail(R_SA_CHANGED, where, '%s: %s; read it as a privileged workflow, not as a toolchain file (advisory: it does not block the '
-                 'required check)' % (what, meaning))
-    for path in changed_files(base, head, prefix='', exact=TOOLCHAIN_FILES) + \
-            [p for p in changed_files(base, head, prefix=IMAGE_PREFIXES[0])] + \
-            changed_files(base, head, exact=IMAGE_FILES):
-        rep.fail(R_TC_FILES, path, 'toolchain files changed: checks-job judgments are advisory; read the toolchain diff')
-    ci_entry, dash_entry = head.get(TC_CONSTANTS_PATH), head.get('tools/dashboard/toolchain.py')
-    if dash_entry is not None:
-        try:
-            origins = read_origin_blobs(head.read(dash_entry, MAX_BLOB))
-        except CannotCheck as exc:
-            origins = None
-            rep.fail(R_TC_MISE, 'tools/dashboard/toolchain.py', 'cannot be read (%s); unreadable counts as different' % _reason(exc))
-        else:
-            if origins is None:
-                rep.notice('tools/dashboard/toolchain.py has no readable ORIGIN_BLOBS; the tools/ci originals cannot be compared')
-        for target in (('tools/ci/toolchain.py', 'tools/ci/supervisor.py') if origins is not None else ()):
-            if target not in origins:
-                rep.notice('%s is not named in ORIGIN_BLOBS' % target)
-            elif head.get(target) is None:
-                rep.notice('%s is absent in head; the copied helpers name it as their origin' % target)
-            elif origins[target] != head.blob_id(target):
-                rep.notice('%s differs from the origin recorded in the copied helpers: port any fix by hand' % target)
-    if dash_entry is not None:
-        if ci_entry is None:
-            rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'missing: the five constants cannot be read')
-        elif not ci_entry.is_blob() or not dash_entry.is_blob():
-            rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'the five constants are unreadable: a file is not a regular file; unreadable counts as different')
-        else:
-            try:
-                ci_source, dash_source = head.read(ci_entry, MAX_BLOB), head.read(dash_entry, MAX_BLOB)
-            except CannotCheck as exc:
-                rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'the five constants cannot be read (%s); unreadable counts as different' % _reason(exc))
-            else:
-                ci_vals, ci_prob = read_constants(ci_source, MISE_CONSTANTS, MISE_KINDS)
-                d_vals, d_prob = read_constants(dash_source, MISE_CONSTANTS, MISE_KINDS)
-                for name in MISE_CONSTANTS:
-                    if name in ci_prob:
-                        rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, '%s is unreadable (%s); unreadable counts as different' % (name, ci_prob[name]))
-                    elif name in d_prob:
-                        rep.fail(R_TC_MISE, 'tools/dashboard/toolchain.py', '%s is unreadable (%s)' % (name, d_prob[name]))
-                    elif ci_vals[name] != d_vals[name]:
-                        rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, '%s differs from the dashboard copy: read the tools/ci diff and re-pin the dashboard copy'
-                                 ' (one of the five constants)' % name)
+
+
+def _origin_notices(head, rep, dash_entry):
+    """(3) The notices about the copied helpers and the tools/ci originals they name."""
+    try:
+        origins = read_origin_blobs(head.read(dash_entry, MAX_BLOB))
+    except CannotCheck as exc:
+        rep.fail(R_TC_MISE, TOOLS_TOOLCHAIN_PY, 'cannot be read (%s); unreadable counts as different' % _reason(exc))
+        return
+    if origins is None:
+        rep.notice('tools/dashboard/toolchain.py has no readable ORIGIN_BLOBS; the tools/ci originals cannot be compared')
+        return
+    for target in (TOOLS_CI_TOOLCHAIN, 'tools/ci/supervisor.py'):
+        if target not in origins:
+            rep.notice('%s is not named in ORIGIN_BLOBS' % target)
+        elif head.get(target) is None:
+            rep.notice('%s is absent in head; the copied helpers name it as their origin' % target)
+        elif origins[target] != head.blob_id(target):
+            rep.notice('%s differs from the origin recorded in the copied helpers: port any fix by hand' % target)
+
+
+def _compare_mise_constants(head, rep, ci_entry, dash_entry):
+    """(4) Head's five constants in the tools/ci file against the dashboard copy; unreadable counts as different."""
+    if ci_entry is None:
+        rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'missing: the five constants cannot be read')
+        return
+    if not ci_entry.is_blob() or not dash_entry.is_blob():
+        rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'the five constants are unreadable: a file is not a regular file; unreadable counts as different')
+        return
+    try:
+        ci_source, dash_source = head.read(ci_entry, MAX_BLOB), head.read(dash_entry, MAX_BLOB)
+    except CannotCheck as exc:
+        rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, 'the five constants cannot be read (%s); unreadable counts as different' % _reason(exc))
+        return
+    ci_vals, ci_prob = read_constants(ci_source, MISE_CONSTANTS, MISE_KINDS)
+    d_vals, d_prob = read_constants(dash_source, MISE_CONSTANTS, MISE_KINDS)
+    for name in MISE_CONSTANTS:
+        if name in ci_prob:
+            rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, '%s is unreadable (%s); unreadable counts as different' % (name, ci_prob[name]))
+        elif name in d_prob:
+            rep.fail(R_TC_MISE, TOOLS_TOOLCHAIN_PY, '%s is unreadable (%s)' % (name, d_prob[name]))
+        elif ci_vals[name] != d_vals[name]:
+            rep.fail(R_TC_MISE, TC_CONSTANTS_PATH, '%s differs from the dashboard copy: read the tools/ci diff and re-pin the dashboard copy'
+                     ' (one of the five constants)' % name)
 
 
 # ---------------------------------------------------------------------------------------
@@ -2595,53 +2984,84 @@ def _read_json_nofollow(path):
     return strict_json(data, 4 * 1024 * 1024)
 
 
+def _walk_nm(nm, prefix, found, rep):
+    """The package directories of one node_modules directory (and the ones nested in them), reporting stray entries."""
+    try:
+        names = sorted(os.listdir(nm))
+    except OSError as exc:
+        rep.fail(R_TI_EXTRA, prefix or 'node_modules', 'cannot list: %s' % exc)
+        return
+    for name in names:
+        full = os.path.join(nm, name)
+        rel = (prefix + NODE_MODULES_PREFIX + name)
+        st = os.lstat(full)
+        if name.startswith('.'):
+            if name not in HIDDEN_ALLOWED_IN_NODE_MODULES:
+                rep.fail(R_TI_EXTRA, rel, 'unexpected dot entry in node_modules')
+        elif not stat.S_ISDIR(st.st_mode):
+            rep.fail(R_TI_SPECIAL if stat.S_ISLNK(st.st_mode) else R_TI_EXTRA, rel, 'not a package directory')
+        elif name.startswith('@'):
+            _walk_scope(full, rel, found, rep)
+        else:
+            _walk_package(rel, full, found, rep)
+
+
+def _walk_scope(full, rel, found, rep):
+    """The packages of a scope directory (@scope/name)."""
+    for sub in sorted(os.listdir(full)):
+        sfull = os.path.join(full, sub)
+        srel = rel + '/' + sub
+        sst = os.lstat(sfull)
+        if not stat.S_ISDIR(sst.st_mode) or sub.startswith('.'):
+            rep.fail(R_TI_SPECIAL if stat.S_ISLNK(sst.st_mode) else R_TI_EXTRA, srel, 'not a package directory')
+            continue
+        found[srel] = sfull
+        inner = os.path.join(sfull, 'node_modules')
+        if os.path.isdir(inner) and not os.path.islink(inner):
+            _walk_nm(inner, srel + '/', found, rep)
+
+
+def _walk_package(rel, full, found, rep):
+    found[rel] = full
+    inner = os.path.join(full, 'node_modules')
+    if os.path.lexists(inner):
+        if os.path.islink(inner) or not os.path.isdir(inner):
+            rep.fail(R_TI_SPECIAL, rel + '/node_modules', 'not a directory')
+        else:
+            _walk_nm(inner, rel + '/', found, rep)
+
+
 def walk_installed(root, rep):
     """Return {lock-style key: absolute dir} for package directories, reporting stray entries."""
     found = {}
-
-    def walk_nm(nm, prefix):
-        try:
-            names = sorted(os.listdir(nm))
-        except OSError as exc:
-            rep.fail(R_TI_EXTRA, prefix or 'node_modules', 'cannot list: %s' % exc)
-            return
-        for name in names:
-            full = os.path.join(nm, name)
-            rel = (prefix + 'node_modules/' + name)
-            st = os.lstat(full)
-            if name.startswith('.'):
-                if name not in HIDDEN_ALLOWED_IN_NODE_MODULES:
-                    rep.fail(R_TI_EXTRA, rel, 'unexpected dot entry in node_modules')
-                continue
-            if not stat.S_ISDIR(st.st_mode):
-                rep.fail(R_TI_SPECIAL if stat.S_ISLNK(st.st_mode) else R_TI_EXTRA, rel, 'not a package directory')
-                continue
-            if name.startswith('@'):
-                for sub in sorted(os.listdir(full)):
-                    sfull = os.path.join(full, sub)
-                    srel = rel + '/' + sub
-                    sst = os.lstat(sfull)
-                    if not stat.S_ISDIR(sst.st_mode) or sub.startswith('.'):
-                        rep.fail(R_TI_SPECIAL if stat.S_ISLNK(sst.st_mode) else R_TI_EXTRA, srel, 'not a package directory')
-                        continue
-                    found[srel] = sfull
-                    inner = os.path.join(sfull, 'node_modules')
-                    if os.path.isdir(inner) and not os.path.islink(inner):
-                        walk_nm(inner, srel + '/')
-                continue
-            found[rel] = full
-            inner = os.path.join(full, 'node_modules')
-            if os.path.lexists(inner):
-                if os.path.islink(inner) or not os.path.isdir(inner):
-                    rep.fail(R_TI_SPECIAL, rel + '/node_modules', 'not a directory')
-                else:
-                    walk_nm(inner, rel + '/')
-
     nm = os.path.join(root, 'node_modules')
     if not os.path.isdir(nm) or os.path.islink(nm):
         raise CannotCheck('no node_modules directory in the scratch tree')
-    walk_nm(nm, '')
+    _walk_nm(nm, '', found, rep)
     return found
+
+
+def _file_digest(full):
+    h = hashlib.sha256()
+    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def _tree_manifest_entry(rel, full, st):
+    """The manifest record of one path that is not a directory."""
+    if stat.S_ISLNK(st.st_mode):
+        return {'path': rel, 'type': 'symlink', 'target': os.readlink(full)}
+    if stat.S_ISREG(st.st_mode):
+        return {'path': rel, 'type': 'file', 'size': st.st_size, 'sha256': _file_digest(full)}
+    return {'path': rel, 'type': 'special'}
 
 
 def collect_tree_manifest(root):
@@ -2658,22 +3078,8 @@ def collect_tree_manifest(root):
             if stat.S_ISDIR(st.st_mode):
                 entries.append({'path': rel, 'type': 'dir'})
                 stack.append(full)
-            elif stat.S_ISLNK(st.st_mode):
-                entries.append({'path': rel, 'type': 'symlink', 'target': os.readlink(full)})
-            elif stat.S_ISREG(st.st_mode):
-                h = hashlib.sha256()
-                fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                try:
-                    while True:
-                        chunk = os.read(fd, 1 << 20)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                finally:
-                    os.close(fd)
-                entries.append({'path': rel, 'type': 'file', 'size': st.st_size, 'sha256': h.hexdigest()})
             else:
-                entries.append({'path': rel, 'type': 'special'})
+                entries.append(_tree_manifest_entry(rel, full, st))
     entries.sort(key=lambda e: e['path'].encode('utf-8', 'surrogateescape'))
     return {'version': 1, 'root': 'node_modules', 'entries': entries}
 
@@ -2681,11 +3087,11 @@ def collect_tree_manifest(root):
 def tree_inventory(root, lock_obj, rep):
     root = str(root)
     if not isinstance(lock_obj, dict) or not isinstance(lock_obj.get('packages'), dict):
-        rep.fail(R_TI_LOCK, 'package-lock.json', 'no packages object')
+        rep.fail(R_TI_LOCK, FILE_PACKAGE_LOCK, 'no packages object')
         return None
-    packages = {k: v for k, v in lock_obj['packages'].items() if k.startswith('node_modules/') and isinstance(v, dict)}
+    packages = {k: v for k, v in lock_obj['packages'].items() if k.startswith(NODE_MODULES_PREFIX) and isinstance(v, dict)}
     installed = walk_installed(root, rep)
-    for key, directory in installed.items():
+    for key in installed:
         if key not in packages:
             rep.fail(R_TI_EXTRA, key, 'package directory has no lock entry')
     for key, entry in packages.items():
@@ -2693,45 +3099,68 @@ def tree_inventory(root, lock_obj, rep):
             if not platform_skipped(entry):
                 rep.fail(R_TI_MISSING, key, 'lock entry is missing from the tree')
             continue
-        directory = installed[key]
-        try:
-            manifest = _read_json_nofollow(os.path.join(directory, 'package.json'))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            rep.fail(R_TI_VERSION, key, 'package.json cannot be read: %s' % str(exc)[:80])
-            continue
-        if not isinstance(manifest, dict):
-            rep.fail(R_TI_VERSION, key, 'package.json is not an object')
-            continue
-        lock_name = key.split('node_modules/')[-1]
-        if manifest.get('name') != lock_name or manifest.get('version') != entry.get('version'):
-            rep.fail(R_TI_VERSION, key, 'installed %s@%s but the lock has %s@%s' % (
-                ascii(manifest.get('name')), ascii(manifest.get('version')), ascii(lock_name), ascii(entry.get('version'))))
-        scripts = manifest.get('scripts') if isinstance(manifest.get('scripts'), dict) else {}
-        has_script = any(scripts.get(k) for k in ('preinstall', 'install', 'postinstall')) \
-            or os.path.lexists(os.path.join(directory, 'binding.gyp'))
-        if bool(entry.get('hasInstallScript')) != has_script:
-            rep.fail(R_TI_SCRIPTS, key, 'install scripts: tree %s, lock %s' % (has_script, bool(entry.get('hasInstallScript'))))
-        if normalize_bin(manifest.get('bin'), lock_name) != normalize_bin(entry.get('bin'), lock_name):
-            rep.fail(R_TI_FIELDS, key, 'bin differs from the lock')
-        for field in ('os', 'cpu', 'libc'):
-            if manifest.get(field) != entry.get(field):
-                rep.fail(R_TI_FIELDS, key, field + ' differs from the lock')
-        for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
-            if dirpath == directory:
-                dirnames[:] = [d for d in dirnames if d != 'node_modules']
-            for name in dirnames + filenames:
-                st = os.lstat(os.path.join(dirpath, name))
-                if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                    rep.fail(R_TI_SPECIAL, os.path.relpath(os.path.join(dirpath, name), root), 'link, device, FIFO or socket in the tree')
+        _check_installed_package(root, key, entry, installed[key], rep)
     check_bin_links(root, packages, installed, rep)
     return collect_tree_manifest(root)
 
 
+def _check_installed_package(root, key, entry, directory, rep):
+    """One installed package directory against its lock entry: the manifest, the install scripts, bin, os, cpu, libc, and no special file inside."""
+    try:
+        manifest = _read_json_nofollow(os.path.join(directory, FILE_PACKAGE_JSON))
+    except (OSError, ValueError) as exc:
+        rep.fail(R_TI_VERSION, key, 'package.json cannot be read: %s' % str(exc)[:80])
+        return
+    if not isinstance(manifest, dict):
+        rep.fail(R_TI_VERSION, key, 'package.json is not an object')
+        return
+    lock_name = key.split(NODE_MODULES_PREFIX)[-1]
+    if manifest.get('name') != lock_name or manifest.get('version') != entry.get('version'):
+        rep.fail(R_TI_VERSION, key, 'installed %s@%s but the lock has %s@%s' % (
+            ascii(manifest.get('name')), ascii(manifest.get('version')), ascii(lock_name), ascii(entry.get('version'))))
+    scripts = manifest.get('scripts') if isinstance(manifest.get('scripts'), dict) else {}
+    has_script = any(scripts.get(k) for k in ('preinstall', 'install', 'postinstall')) \
+        or os.path.lexists(os.path.join(directory, 'binding.gyp'))
+    if bool(entry.get('hasInstallScript')) != has_script:
+        rep.fail(R_TI_SCRIPTS, key, 'install scripts: tree %s, lock %s' % (has_script, bool(entry.get('hasInstallScript'))))
+    if normalize_bin(manifest.get('bin'), lock_name) != normalize_bin(entry.get('bin'), lock_name):
+        rep.fail(R_TI_FIELDS, key, 'bin differs from the lock')
+    for field in ('os', 'cpu', 'libc'):
+        if manifest.get(field) != entry.get(field):
+            rep.fail(R_TI_FIELDS, key, field + ' differs from the lock')
+    _special_entries(root, directory, rep)
+
+
+def _special_entries(root, directory, rep):
+    """A link, device, FIFO or socket anywhere inside a package directory (its own node_modules is judged on its own)."""
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        if dirpath == directory:
+            dirnames[:] = [d for d in dirnames if d != 'node_modules']
+        for name in dirnames + filenames:
+            st = os.lstat(os.path.join(dirpath, name))
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                rep.fail(R_TI_SPECIAL, os.path.relpath(os.path.join(dirpath, name), root), 'link, device, FIFO or socket in the tree')
+
+
 def check_bin_links(root, packages, installed, rep):
     """Every .bin link resolves inside its own package; no collision on the named tools; svelte-mcp is canonical."""
+    _check_bin_declarations(packages, rep)
+    bin_dirs = [os.path.join(root, 'node_modules', '.bin')]
+    for directory in installed.values():
+        bin_dirs.append(os.path.join(directory, 'node_modules', '.bin'))
+    for bin_dir in bin_dirs:
+        if not os.path.isdir(bin_dir) or os.path.islink(bin_dir):
+            continue
+        owner_dir = os.path.dirname(bin_dir)
+        for name in sorted(os.listdir(bin_dir)):
+            _check_bin_link(root, bin_dir, owner_dir, name, packages, installed, rep)
+
+
+def _check_bin_declarations(packages, rep):
+    """The names that the lock gives to more than one package, and the one canonical declaration of svelte-mcp."""
     declared = {}
     for key, entry in packages.items():
-        for name in normalize_bin(entry.get('bin'), key.split('node_modules/')[-1]):
+        for name in normalize_bin(entry.get('bin'), key.split(NODE_MODULES_PREFIX)[-1]):
             declared.setdefault(name, []).append(key)
     for name in BIN_COLLISION_NAMES:
         keys = declared.get(name, [])
@@ -2740,42 +3169,37 @@ def check_bin_links(root, packages, installed, rep):
     mcp_keys = declared.get('svelte-mcp', [])
     if mcp_keys != [MCP_LOCK_KEY]:
         rep.fail(R_TI_MCP, 'svelte-mcp', 'exactly one lock entry, @sveltejs/mcp, must declare the svelte-mcp bin (found %d)' % len(mcp_keys))
-    else:
-        entry = packages[MCP_LOCK_KEY]
-        want = 'https://registry.npmjs.org/@sveltejs/mcp/-/mcp-%s.tgz' % entry.get('version')
-        if entry.get('resolved') != want:
-            rep.fail(R_TI_MCP, MCP_LOCK_KEY, 'resolved is not the canonical URL for its version')
-    bin_dirs = [os.path.join(root, 'node_modules', '.bin')]
-    for key, directory in installed.items():
-        bin_dirs.append(os.path.join(directory, 'node_modules', '.bin'))
-    for bin_dir in bin_dirs:
-        if not os.path.isdir(bin_dir) or os.path.islink(bin_dir):
-            continue
-        owner_dir = os.path.dirname(bin_dir)
-        for name in sorted(os.listdir(bin_dir)):
-            link = os.path.join(bin_dir, name)
-            rel = os.path.relpath(link, root)
-            if not os.path.islink(link):
-                rep.fail(R_TI_BIN, rel, 'not a link')
-                continue
-            target = os.readlink(link)
-            if os.path.isabs(target):
-                rep.fail(R_TI_BIN, rel, 'absolute link target')
-                continue
-            resolved = os.path.normpath(os.path.join(bin_dir, target))
-            holders = [k for k, d in installed.items() if os.path.dirname(owner_dir) != '' and
-                       (resolved == d or resolved.startswith(d + os.sep))]
-            holder = max(holders, key=lambda k: len(installed[k])) if holders else None
-            if holder is None:
-                rep.fail(R_TI_BIN, rel, 'link does not resolve inside a package')
-                continue
-            wanted = normalize_bin(packages[holder].get('bin'), holder.split('node_modules/')[-1]).get(name)
-            if wanted is None or os.path.normpath(os.path.join(installed[holder], wanted)) != resolved:
-                rep.fail(R_TI_BIN, rel, 'link is not the bin the lock declares for its package')
-            if name == 'svelte-mcp' and bin_dir == os.path.join(root, 'node_modules', '.bin'):
-                canonical = os.path.join(root, 'node_modules', '@sveltejs', 'mcp', 'dist', 'index.mjs')
-                if os.path.realpath(link) != os.path.realpath(canonical):
-                    rep.fail(R_TI_MCP, rel, 'readlink -f does not equal node_modules/@sveltejs/mcp/dist/index.mjs')
+        return
+    entry = packages[MCP_LOCK_KEY]
+    want = 'https://registry.npmjs.org/@sveltejs/mcp/-/mcp-%s.tgz' % entry.get('version')
+    if entry.get('resolved') != want:
+        rep.fail(R_TI_MCP, MCP_LOCK_KEY, 'resolved is not the canonical URL for its version')
+
+
+def _check_bin_link(root, bin_dir, owner_dir, name, packages, installed, rep):
+    link = os.path.join(bin_dir, name)
+    rel = os.path.relpath(link, root)
+    if not os.path.islink(link):
+        rep.fail(R_TI_BIN, rel, 'not a link')
+        return
+    target = os.readlink(link)
+    if os.path.isabs(target):
+        rep.fail(R_TI_BIN, rel, 'absolute link target')
+        return
+    resolved = os.path.normpath(os.path.join(bin_dir, target))
+    holders = [k for k, d in installed.items() if os.path.dirname(owner_dir) != '' and
+               (resolved == d or resolved.startswith(d + os.sep))]
+    holder = max(holders, key=lambda k: len(installed[k])) if holders else None
+    if holder is None:
+        rep.fail(R_TI_BIN, rel, 'link does not resolve inside a package')
+        return
+    wanted = normalize_bin(packages[holder].get('bin'), holder.split(NODE_MODULES_PREFIX)[-1]).get(name)
+    if wanted is None or os.path.normpath(os.path.join(installed[holder], wanted)) != resolved:
+        rep.fail(R_TI_BIN, rel, 'link is not the bin the lock declares for its package')
+    if name == 'svelte-mcp' and bin_dir == os.path.join(root, 'node_modules', '.bin'):
+        canonical = os.path.join(root, 'node_modules', '@sveltejs', 'mcp', 'dist', 'index.mjs')
+        if os.path.realpath(link) != os.path.realpath(canonical):
+            rep.fail(R_TI_MCP, rel, 'readlink -f does not equal node_modules/@sveltejs/mcp/dist/index.mjs')
 
 
 # ---------------------------------------------------------------------------------------
@@ -2794,7 +3218,7 @@ PLAIN_KEY_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]*')
 # One plain scalar inside a flow collection: words, digits and a few path characters, single spaces between words. No `: `, `#`, `?`, quote,
 # anchor, tag, alias, indicator or reserved character can start or occur in it, so it reads the same in every parser.
 FLOW_PLAIN_RE = re.compile(r'(?:[A-Za-z0-9_./~+$]|-(?=[A-Za-z0-9_./~+]))[A-Za-z0-9_./~+*$=-]*(?: [A-Za-z0-9_./~+*$=-]+)*')
-BLOCK_HEADER_RE = re.compile(r'[|>][-+]?(?:[ ]+#.*|[ ]*)')
+BLOCK_HEADER_RE = re.compile(r'[|>][-+]?(?: +#.*| *)')
 INT_RE = re.compile(r'-?(?:0|[1-9][0-9]{0,17})')
 
 
@@ -2829,6 +3253,12 @@ class _Yaml:
             return i
         return None
 
+
+    @staticmethod
+    def _is_dash(content):
+        """Whether a line (without its indentation) starts a sequence item: a lone dash or a dash and a space."""
+        return content == '-' or content.startswith('- ')
+
     def _indent(self, i):
         raw = self.lines[i]
         return len(raw) - len(raw.lstrip(' '))
@@ -2852,7 +3282,7 @@ class _Yaml:
         if i is None or self._indent(i) != indent:
             raise YamlError('bad indentation near line %d' % ((i or 0) + 1))
         content = self.lines[i][indent:]
-        if content == '-' or content.startswith('- '):
+        if self._is_dash(content):
             return self._sequence(indent)
         if self._split_key(content) is not None:
             return self._mapping(indent)
@@ -2868,61 +3298,76 @@ class _Yaml:
             if self._indent(i) > indent:
                 raise YamlError('bad indentation at line %d' % (i + 1))
             content = self.lines[i][indent:]
-            if not (content == '-' or content.startswith('- ')):
+            if not self._is_dash(content):
                 return out
             rest = content[1:]
             lead = len(rest) - len(rest.lstrip(' '))
-            rest = rest.lstrip(' ')
-            if rest == '' or rest.startswith('#'):
-                self.pos = i + 1
-                j = self._sig()
-                if j is not None and self._indent(j) > indent:
-                    out.append(self._block(self._indent(j)))
-                else:
-                    out.append(None)
-                continue
-            offset = indent + 1 + lead
-            if rest[0] in '|>' and BLOCK_HEADER_RE.fullmatch(rest):
-                self.pos = i + 1
-                out.append(self._block_scalar(rest, indent))
-                continue
-            if self._split_key(rest) is not None and rest[0] not in '\'"[{':
-                self.lines[i] = ' ' * offset + rest
-                out.append(self._mapping(offset))
-                continue
+            out.append(self._sequence_item(i, indent, lead, rest.lstrip(' ')))
+
+    def _sequence_item(self, i, indent, lead, rest):
+        """The value of the sequence item on line i (`rest` is what follows `- `, `lead` the spaces that were dropped before it)."""
+        if rest == '' or rest.startswith('#'):
             self.pos = i + 1
-            out.append(self._inline(rest, i))
+            j = self._sig()
+            if j is not None and self._indent(j) > indent:
+                return self._block(self._indent(j))
+            return None
+        offset = indent + 1 + lead
+        if rest[0] in '|>' and BLOCK_HEADER_RE.fullmatch(rest):
+            self.pos = i + 1
+            return self._block_scalar(rest, indent)
+        if self._split_key(rest) is not None and rest[0] not in '\'"[{':
+            self.lines[i] = ' ' * offset + rest
+            return self._mapping(offset)
+        self.pos = i + 1
+        return self._inline(rest, i)
 
     def _split_key(self, content):
         """(key, rest of the line) when `content` starts a mapping entry, None when it does not (then `_inline` or `_mapping` refuses a `?`,
         a `,` and the other starts that are no scalar), YamlError for an anchor, a tag, an alias or a directive. A plain key is
         [A-Za-z_][A-Za-z0-9_-]*."""
         if content[0] in '\'"':
-            q = content[0]
-            j = 1
-            while j < len(content):
-                if content[j] == q:
-                    if q == "'" and content[j + 1:j + 2] == "'":
-                        j += 2
-                        continue
-                    break
-                if q == '"' and content[j] == '\\':
-                    j += 2
-                    continue
-                j += 1
-            if j >= len(content) or content[j + 1:j + 2] != ':':
-                return None
-            if content[j + 2:j + 3] not in ('', ' '):
-                return None
-            return self._quoted(content[:j + 1], 0)[0], content[j + 2:].strip()
+            return self._split_quoted_key(content)
         if content[0] in '&*!%@`':
             raise YamlError('unsupported YAML construct: ' + content[:20])
-        if content[0] in '[{|>#,]}:' or content == '-' or content.startswith('- '):
+        if content[0] in '[{|>#,]}:' or self._is_dash(content):
             return None
-        m = re.fullmatch(r'(.*?)[ ]*:(?:[ ]+(.*))?', content)
-        if not m or not PLAIN_KEY_RE.fullmatch(m.group(1)):
+        # the key ends at the first colon that is the last character or is followed by a space (the spaces before that colon are not the key)
+        colon = content.find(':')
+        while colon != -1 and content[colon + 1:colon + 2] not in ('', ' '):
+            colon = content.find(':', colon + 1)
+        if colon == -1:
             return None
-        return m.group(1), (m.group(2) or '').strip()
+        key = content[:colon].rstrip(' ')
+        if not PLAIN_KEY_RE.fullmatch(key):
+            return None
+        return key, content[colon + 1:].strip()
+
+    def _split_quoted_key(self, content):
+        """(key, rest) for a mapping entry whose key is a quoted scalar (the closing quote is followed by `:` and a space or the end), else None."""
+        j = self._quote_end(content)
+        if j >= len(content) or content[j + 1:j + 2] != ':':
+            return None
+        if content[j + 2:j + 3] not in ('', ' '):
+            return None
+        return self._quoted(content[:j + 1], 0)[0], content[j + 2:].strip()
+
+    @staticmethod
+    def _quote_end(content):
+        """The index of the closing quote of the quoted scalar that starts content (len(content) when there is none)."""
+        q = content[0]
+        j = 1
+        while j < len(content):
+            if content[j] == q:
+                if q == "'" and content[j + 1:j + 2] == "'":
+                    j += 2
+                    continue
+                break
+            if q == '"' and content[j] == '\\':
+                j += 2
+                continue
+            j += 1
+        return j
 
     def _mapping(self, indent):
         out = {}
@@ -2935,29 +3380,34 @@ class _Yaml:
             content = self.lines[i][indent:]
             kv = self._split_key(content)
             if kv is None:
-                if content == '-' or content.startswith('- '):
+                if self._is_dash(content):
                     return out
                 raise YamlError('not a mapping entry at line %d' % (i + 1))
             key, rest = kv
-            if key == '<<':
-                raise YamlError('merge key at line %d' % (i + 1))
-            if key in out:
-                raise YamlError('duplicate key %s at line %d' % (ascii(key), i + 1))
+            self._new_key(key, out, i)
             self.pos = i + 1
-            if rest == '' or rest.startswith('#'):
-                j = self._sig()
-                if j is not None and self._indent(j) > indent:
-                    out[key] = self._block(self._indent(j))
-                elif j is not None and self._indent(j) == indent and \
-                        (self.lines[j][indent:] == '-' or self.lines[j][indent:].startswith('- ')):
-                    out[key] = self._sequence(indent)
-                else:
-                    out[key] = None
-                continue
-            if BLOCK_HEADER_RE.fullmatch(rest):
-                out[key] = self._block_scalar(rest, indent)
-                continue
-            out[key] = self._inline(rest, i)
+            out[key] = self._mapping_value(i, indent, rest)
+
+    @staticmethod
+    def _new_key(key, out, i):
+        """The key of the mapping entry on line i: no merge key and no key twice."""
+        if key == '<<':
+            raise YamlError('merge key at line %d' % (i + 1))
+        if key in out:
+            raise YamlError('duplicate key %s at line %d' % (ascii(key), i + 1))
+
+    def _mapping_value(self, i, indent, rest):
+        """The value of the mapping entry on line i (`rest` is what follows the colon)."""
+        if rest == '' or rest.startswith('#'):
+            j = self._sig()
+            if j is not None and self._indent(j) > indent:
+                return self._block(self._indent(j))
+            if j is not None and self._indent(j) == indent and self._is_dash(self.lines[j][indent:]):
+                return self._sequence(indent)
+            return None
+        if BLOCK_HEADER_RE.fullmatch(rest):
+            return self._block_scalar(rest, indent)
+        return self._inline(rest, i)
 
     def _block_scalar(self, header, parent_indent):
         """A literal or folded block scalar as YAML 1.2 defines it (the folding rules of the spec: a line break between two lines that
@@ -2965,22 +3415,32 @@ class _Yaml:
         space or tab keeps its line breaks). No explicit indentation indicator (BLOCK_HEADER_RE does not match it)."""
         style = header[0]
         chomp = header[1] if len(header) > 1 and header[1] in '-+' else ''
+        lines = self._block_scalar_lines(parent_indent)
+        trailing = 0
+        while lines and lines[-1] == '':
+            lines.pop()
+            trailing += 1
+        text = '\n'.join(lines) if style == '|' else self._fold_lines(lines)
+        if not lines:
+            return ''
+        if chomp == '-':
+            return text
+        if chomp == '+':
+            return text + '\n' * (trailing + 1)
+        return text + '\n'
+
+    def _block_scalar_lines(self, parent_indent):
+        """The lines of a block scalar (the content indentation is that of its first non-blank line), consumed from self.pos."""
         lines = []
         content_indent = None
         leading_blank = 0
         while self.pos < len(self.lines):
             raw = self.lines[self.pos]
-            lead = len(raw) - len(raw.lstrip(' '))
             if raw.strip(' ') == '':
-                if content_indent is None:
-                    leading_blank = max(leading_blank, len(raw))
-                    lines.append('')
-                elif len(raw) > content_indent:
-                    lines.append(raw[content_indent:])           # spaces beyond the indentation are content
-                else:
-                    lines.append('')
+                leading_blank = self._blank_scalar_line(raw, content_indent, leading_blank, lines)
                 self.pos += 1
                 continue
+            lead = len(raw) - len(raw.lstrip(' '))
             if content_indent is None:
                 if lead <= parent_indent:
                     break
@@ -2991,39 +3451,40 @@ class _Yaml:
                 break
             lines.append(raw[content_indent:])
             self.pos += 1
-        trailing = 0
-        while lines and lines[-1] == '':
-            lines.pop()
-            trailing += 1
-        if style == '|':
-            text = '\n'.join(lines)
-        else:
-            parts = []
-            previous = None
+        return lines
+
+    @staticmethod
+    def _blank_scalar_line(raw, content_indent, leading_blank, lines):
+        """A blank line of a block scalar: kept as an empty line, spaces beyond the indentation are content. Returns the longest leading blank."""
+        if content_indent is None:
+            lines.append('')
+            return max(leading_blank, len(raw))
+        lines.append(raw[content_indent:] if len(raw) > content_indent else '')
+        return leading_blank
+
+    @staticmethod
+    def _fold_lines(lines):
+        """The folded form of the lines of a `>` scalar: one space between two ordinary lines, k empty lines are k line breaks, and a line that
+        starts with a space or a tab keeps its line breaks."""
+        parts = []
+        previous = None
+        empty = 0
+        for ln in lines:
+            if ln == '':
+                empty += 1
+                continue
+            if previous is None:
+                parts.append('\n' * empty)
+            elif ln[0] in ' \t' or previous[0] in ' \t':
+                parts.append('\n' * (empty + 1))
+            elif empty == 0:
+                parts.append(' ')
+            else:
+                parts.append('\n' * empty)
+            parts.append(ln)
+            previous = ln
             empty = 0
-            for ln in lines:
-                if ln == '':
-                    empty += 1
-                    continue
-                if previous is None:
-                    parts.append('\n' * empty)
-                elif ln[0] in ' \t' or previous[0] in ' \t':
-                    parts.append('\n' * (empty + 1))
-                elif empty == 0:
-                    parts.append(' ')
-                else:
-                    parts.append('\n' * empty)
-                parts.append(ln)
-                previous = ln
-                empty = 0
-            text = ''.join(parts)
-        if not lines:
-            return ''
-        if chomp == '-':
-            return text
-        if chomp == '+':
-            return text + '\n' * (trailing + 1)
-        return text + '\n'
+        return ''.join(parts)
 
     # --- inline values ------------------------------------------------------------------
     @staticmethod
@@ -3037,7 +3498,7 @@ class _Yaml:
 
     def _inline(self, text, lineno):
         text = text.strip()
-        if text[0] in '&*!%@`?,]}' or text == '-' or text.startswith('- '):
+        if text[0] in '&*!%@`?,]}' or self._is_dash(text):
             raise YamlError('unsupported YAML construct at line %d' % (lineno + 1))
         if text[0] in '|>':
             raise YamlError('a block scalar header this reader does not model at line %d' % (lineno + 1))
@@ -3061,6 +3522,18 @@ class _Yaml:
         value, end = self._quoted_at(text, 0, lineno)
         return value, text[end:]
 
+    YAML_ESCAPES = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', '/': '/', '0': '\0', ' ': ' ', 'r': '\r'}
+
+    @staticmethod
+    def _escape_at(text, i, lineno):
+        """The character of the escape that starts at text[i] (a backslash in a double-quoted scalar) and the index after it."""
+        nxt = text[i + 1:i + 2]
+        if nxt in _Yaml.YAML_ESCAPES:
+            return _Yaml.YAML_ESCAPES[nxt], i + 2
+        if nxt == 'u' and re.fullmatch(r'[0-9a-fA-F]{4}', text[i + 2:i + 6]):
+            return chr(int(text[i + 2:i + 6], 16)), i + 6
+        raise YamlError('unsupported escape at line %d' % (lineno + 1))
+
     def _quoted_at(self, text, start, lineno):
         """A quoted scalar that starts at text[start]: its value and the index after the closing quote. Nothing is copied: the items of a long
         flow collection are read in one pass."""
@@ -3078,17 +3551,9 @@ class _Yaml:
             if q == '"' and c == '"':
                 return ''.join(out), i + 1
             if q == '"' and c == '\\':
-                nxt = text[i + 1:i + 2]
-                table = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', '/': '/', '0': '\0', ' ': ' ', 'r': '\r'}
-                if nxt in table:
-                    out.append(table[nxt])
-                    i += 2
-                    continue
-                if nxt == 'u' and re.fullmatch(r'[0-9a-fA-F]{4}', text[i + 2:i + 6]):
-                    out.append(chr(int(text[i + 2:i + 6], 16)))
-                    i += 6
-                    continue
-                raise YamlError('unsupported escape at line %d' % (lineno + 1))
+                char, i = self._escape_at(text, i, lineno)
+                out.append(char)
+                continue
             out.append(c)
             i += 1
         raise YamlError('unterminated quoted scalar at line %d' % (lineno + 1))
@@ -3109,34 +3574,48 @@ class _Yaml:
         while True:
             i = self._skip_ws(text, i)
             if i >= len(text):
-                raise YamlError('unterminated flow %s at line %d' % ('sequence' if sequence else 'mapping', lineno + 1))
+                raise self._unterminated(sequence, lineno)
             if text[i] == close:
                 return out, i + 1
             if sequence:
                 item, i = self._flow_item(text, i, lineno)
                 out.append(item)
             else:
-                key, i = self._flow_key(text, i, lineno)
-                if key == '<<':
-                    raise YamlError('merge key in a flow mapping at line %d' % (lineno + 1))
-                i = self._skip_ws(text, i)
-                if i >= len(text) or text[i] != ':':
-                    raise YamlError('flow mapping entry without a value at line %d' % (lineno + 1))
-                i += 1
-                if i < len(text) and text[i] != ' ':
-                    raise YamlError('a ":" in a flow mapping must be followed by a space (line %d)' % (lineno + 1))
-                i = self._skip_ws(text, i)
-                value, i = self._flow_item(text, i, lineno, allow_empty=True)
-                if key in out:
-                    raise YamlError('duplicate key in a flow mapping at line %d' % (lineno + 1))
-                out[key] = value
-            i = self._skip_ws(text, i)
-            if i >= len(text):
-                raise YamlError('unterminated flow %s at line %d' % ('sequence' if sequence else 'mapping', lineno + 1))
-            if text[i] == ',':
-                i += 1
-            elif text[i] != close:
-                raise YamlError('missing "," in a flow collection at line %d' % (lineno + 1))
+                i = self._flow_entry(text, i, lineno, out)
+            i = self._after_flow_item(text, i, close, sequence, lineno)
+
+    @staticmethod
+    def _unterminated(sequence, lineno):
+        return YamlError('unterminated flow %s at line %d' % ('sequence' if sequence else 'mapping', lineno + 1))
+
+    def _after_flow_item(self, text, i, close, sequence, lineno):
+        """The index after the comma that follows a flow item (or at the closing bracket): nothing else may follow an item."""
+        i = self._skip_ws(text, i)
+        if i >= len(text):
+            raise self._unterminated(sequence, lineno)
+        if text[i] == ',':
+            return i + 1
+        if text[i] != close:
+            raise YamlError('missing "," in a flow collection at line %d' % (lineno + 1))
+        return i
+
+    def _flow_entry(self, text, i, lineno, out):
+        """One `key: value` entry of a flow mapping, stored in `out`; returns the index after the value."""
+        key, i = self._flow_key(text, i, lineno)
+        if key == '<<':
+            raise YamlError('merge key in a flow mapping at line %d' % (lineno + 1))
+        i = self._skip_ws(text, i)
+        if i >= len(text) or text[i] != ':':
+            raise YamlError('flow mapping entry without a value at line %d' % (lineno + 1))
+        i += 1
+        if i < len(text) and text[i] != ' ':
+            raise YamlError('a ":" in a flow mapping must be followed by a space (line %d)' % (lineno + 1))
+        i = self._skip_ws(text, i)
+        value, i = self._flow_item(text, i, lineno, allow_empty=True)
+        if key in out:
+            raise YamlError('duplicate key in a flow mapping at line %d' % (lineno + 1))
+        out[key] = value
+        return i
 
     def _flow_key(self, text, i, lineno):
         if text[i] in '\'"':
@@ -3224,9 +3703,37 @@ GITHUB_DIR = '.github'
 R_WF_OTHER_CHARS = rule('WF-OTHER-CHARS', 'a file under .github/ other than the two dashboard workflows (another workflow, a bot configuration, anything else) holds a byte other than printable ASCII and LF')
 JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', 'svelte-docs', 'plan')
 PR_TYPES = ['opened', 'synchronize', 'reopened', 'edited']
-USES_LINE_RE = re.compile(r'^(\s*(?:-\s+)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([0-9a-f]{40})[ \t]+#[ \t]*(v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.]+)?)[ \t]*\Z')
 SHA_MASK = '<SHA>'
 TAG_MASK = '<TAG>'
+USES_KEY_RE = re.compile(r'\s*(?:-\s+)?uses:\s*')
+USES_ACTION_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+')
+USES_SHA_RE = re.compile(r'[0-9a-f]{40}')
+USES_VERSION_RE = re.compile(r'v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.]+)?')
+
+
+def match_uses_line(line):
+    """(key, action, sha, version) of a pinned `uses:` line, or None: the key (`uses:` with an optional `- ` before it and the spaces after
+    it), `owner/repo` up to the first `@`, exactly 40 lower-case hex digits, white space (space or tab), `#`, a `vX.Y.Z[-pre]` version and
+    nothing else but spaces and tabs. The line is read in steps, each with a small pattern that is used with fullmatch on a piece that the
+    previous step cut off; this is the line that one pattern used to match, and a test holds the two equal."""
+    key = USES_KEY_RE.match(line)
+    if key is None:
+        return None
+    rest = line[key.end():]
+    at = rest.find('@')
+    if at <= 0 or USES_ACTION_RE.fullmatch(rest[:at]) is None:
+        return None
+    tail = rest[at + 1:]
+    if USES_SHA_RE.fullmatch(tail[:40]) is None:
+        return None
+    after_sha = tail[40:]
+    comment = after_sha.lstrip(' \t')
+    if len(comment) == len(after_sha) or not comment.startswith('#'):
+        return None
+    version = comment[1:].strip(' \t')
+    if USES_VERSION_RE.fullmatch(version) is None:
+        return None
+    return key.group(0), rest[:at], tail[:40], version
 
 
 def mask_workflow(text):
@@ -3234,10 +3741,10 @@ def mask_workflow(text):
     out = []
     pins = []
     for line in text.split('\n'):
-        m = USES_LINE_RE.match(line)
+        m = match_uses_line(line)
         if m:
-            out.append('%s%s@%s # %s' % (m.group(1), m.group(2), SHA_MASK, TAG_MASK))
-            pins.append((m.group(2), m.group(3), m.group(4)))
+            out.append('%s%s@%s # %s' % (m[0], m[1], SHA_MASK, TAG_MASK))
+            pins.append((m[1], m[2], m[3]))
         else:
             out.append(line)
     return '\n'.join(out), pins
@@ -3294,18 +3801,22 @@ def check_pin_tags(pins, rep, token=None, fetch=None, where=WORKFLOW_PATH):
     for owner_repo, sha, tag in pins:
         key = (owner_repo, tag)
         if key not in seen:
-            try:
-                seen[key] = tag_commit(owner_repo, tag, token, fetch)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    rep.fail(R_WF_TAG, where, '%s tag %s does not exist upstream' % (ascii(owner_repo), ascii(tag)))
-                    seen[key] = None
-                    continue
-                raise CannotCheck('GitHub API error %s' % exc.code)
-            except (OSError, ValueError, KeyError) as exc:
-                raise CannotCheck('GitHub tag lookup failed: %s' % type(exc).__name__)       # the type only: the text of a call that carries a token may hold it
+            seen[key] = _lookup_tag(owner_repo, tag, token, fetch, rep, where)
         if seen[key] is not None and seen[key] != sha:
             rep.fail(R_WF_TAG, where, '%s@%s does not equal the commit of tag %s' % (ascii(owner_repo), sha[:12], ascii(tag)))
+
+
+def _lookup_tag(owner_repo, tag, token, fetch, rep, where):
+    """The commit of a tag, or None after a finding when the tag does not exist upstream."""
+    try:
+        return tag_commit(owner_repo, tag, token, fetch)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            rep.fail(R_WF_TAG, where, '%s tag %s does not exist upstream' % (ascii(owner_repo), ascii(tag)))
+            return None
+        raise CannotCheck('GitHub API error %s' % exc.code)
+    except (OSError, ValueError, KeyError) as exc:
+        raise CannotCheck('GitHub tag lookup failed: %s' % type(exc).__name__)       # the type only: the text of a call that carries a token may hold it
 
 
 def _walk(node):
@@ -3407,16 +3918,19 @@ def _uses_checks(doc, rep, where, uses_rule, checkout_rule):
         if isinstance(job, dict) and 'uses' in job:
             rep.fail(uses_rule, where, 'job %s has a job-level uses' % ascii(job_id))
         for step in _steps(job):
-            if 'uses' not in step:
-                continue
-            uses = step['uses']
-            m = re.fullmatch(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})', str(uses))
-            if not m or m.group(1) != 'actions/checkout':
-                rep.fail(uses_rule, where, 'step uses %s: only actions/checkout pinned by a 40-hex SHA is allowed' % ascii(uses))
-                continue
-            with_ = step.get('with') if isinstance(step.get('with'), dict) else {}
-            if with_.get('persist-credentials') is not False:
-                rep.fail(checkout_rule, where, 'actions/checkout without persist-credentials: false')
+            if 'uses' in step:
+                _step_uses_problem(step, rep, where, uses_rule, checkout_rule)
+
+
+def _step_uses_problem(step, rep, where, uses_rule, checkout_rule):
+    uses = step['uses']
+    m = re.fullmatch(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})', str(uses))
+    if not m or m.group(1) != ACTIONS_CHECKOUT:
+        rep.fail(uses_rule, where, 'step uses %s: only actions/checkout pinned by a 40-hex SHA is allowed' % ascii(uses))
+        return
+    with_ = step.get('with') if isinstance(step.get('with'), dict) else {}
+    if with_.get('persist-credentials') is not False:
+        rep.fail(checkout_rule, where, 'actions/checkout without persist-credentials: false')
 
 
 def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
@@ -3430,15 +3944,7 @@ def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
         rep.fail(R_WF_FORBIDDEN, where, 'forbidden command string: ' + label)
     for key in run_expression_problems(doc):
         rep.fail(R_WF_FORBIDDEN, where, 'a ${{ }} expression inside a %s string (comment lines included): pass the value through env instead' % key)
-    for job_id, job in (doc.get('jobs') or {}).items() if isinstance(doc.get('jobs'), dict) else ():
-        for step in _steps(job):
-            run = _run(step)
-            if '\\\n' in run:
-                rep.fail(R_WF_FORBIDDEN, where, 'a backslash continuation in a run script of job %s' % ascii(job_id))
-            for line in run.split('\n'):
-                if '#' in line and not line.strip().startswith('#'):
-                    rep.fail(R_WF_FORBIDDEN, where, 'a # inside a run line (only whole-line comments are allowed) in job %s' % ascii(job_id))
-                    break
+    _run_script_problems(doc, rep, where)
     if NODE_ASSIGN_RE.search(text):
         rep.fail(R_WF_NODE_ENV, where, 'a NODE_* variable is set')
     want_on = {'pull_request': {'branches': ['main'], 'types': PR_TYPES}}
@@ -3451,19 +3957,49 @@ def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
         rep.fail(R_WF_JOBS, where, 'jobs must be exactly gate, toolchain-changed, policy-changed, checks and required')
         return
     _uses_checks(doc, rep, where, R_WF_USES, R_WF_CHECKOUT)
+    _job_shape_problems(jobs, rep, where)
+    _needs_problems(jobs, rep, where)
+    _check_judge_order(_steps(jobs['gate']), rep, where)
+    _check_checks_job(jobs['checks'], rep, where)
+    _workspace_problems(jobs, rep, where)
+
+
+def _run_script_problems(doc, rep, where):
+    """No backslash continuation in a run script, and no `#` after the start of a run line."""
+    jobs = doc.get('jobs')
+    for job_id, job in (jobs.items() if isinstance(jobs, dict) else ()):
+        for step in _steps(job):
+            run = _run(step)
+            if '\\\n' in run:
+                rep.fail(R_WF_FORBIDDEN, where, 'a backslash continuation in a run script of job %s' % ascii(job_id))
+            for line in run.split('\n'):
+                if '#' in line and not line.strip().startswith('#'):
+                    rep.fail(R_WF_FORBIDDEN, where, 'a # inside a run line (only whole-line comments are allowed) in job %s' % ascii(job_id))
+                    break
+
+
+def _job_shape_problems(jobs, rep, where):
+    """Every job is a mapping with a timeout, read-only permissions and the hosted runner."""
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             rep.fail(R_WF_JOBS, where, 'job %s is not a mapping' % ascii(job_id))
-            continue
-        want = 25 if job_id == 'checks' else None
-        timeout = job.get('timeout-minutes')
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0 or (want and timeout != want):
-            rep.fail(R_WF_TIMEOUT, where, 'job %s needs timeout-minutes%s' % (ascii(job_id), ' %d' % want if want else ''))
-        if job.get('permissions') not in ({}, {'contents': 'read'}):
-            rep.fail(R_WF_PERMS, where, 'job %s permissions must be {} or contents: read' % ascii(job_id))
-        runs_on = job.get('runs-on')
-        if runs_on != HOSTED_RUNNER:
-            rep.fail(R_WF_JOBS, where, 'job %s must run on %s exactly' % (ascii(job_id), HOSTED_RUNNER))
+        else:
+            _job_shape(job_id, job, rep, where)
+
+
+def _job_shape(job_id, job, rep, where):
+    want = 25 if job_id == 'checks' else None
+    timeout = job.get('timeout-minutes')
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0 or (want and timeout != want):
+        rep.fail(R_WF_TIMEOUT, where, 'job %s needs timeout-minutes%s' % (ascii(job_id), ' %d' % want if want else ''))
+    if job.get('permissions') not in ({}, {'contents': 'read'}):
+        rep.fail(R_WF_PERMS, where, 'job %s permissions must be {} or contents: read' % ascii(job_id))
+    if job.get('runs-on') != HOSTED_RUNNER:
+        rep.fail(R_WF_JOBS, where, 'job %s must run on %s exactly' % (ascii(job_id), HOSTED_RUNNER))
+
+
+def _needs_problems(jobs, rep, where):
+    """The `needs` of required, toolchain-changed and policy-changed, and the aggregator's name, condition and result lines."""
     required = jobs['required']
     if required.get('name') != 'oc-sandbox dashboard / required':
         rep.fail(R_WF_NEEDS, where, 'the required job must be named "oc-sandbox dashboard / required"')
@@ -3479,17 +4015,24 @@ def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
     pc_lines = [l for st in _steps(jobs['policy-changed']) for l in significant_lines(_run(st))]
     if (pc_needs if isinstance(pc_needs, list) else [pc_needs]) != ['gate'] or pc_lines != [POLICY_CHANGED_LINE]:
         rep.fail(R_WF_NEEDS, where, 'policy-changed must need only gate and run exactly the one policy-changed line')
-    _check_judge_order(_steps(jobs['gate']), rep, where)
-    _check_checks_job(jobs['checks'], rep, where)
+
+
+def _workspace_problems(jobs, rep, where):
+    """Every npm call of every run line names --workspaces=false."""
     for job_id, job in jobs.items():
         for step in _steps(job):
             for line in logical_lines(_run(step)):
-                for part in re.split(r'&&|\|\||;|\|', line):
-                    if re.search(r'\bnpm\s+(ci|install|i|ls|audit)\b', part) and '--workspaces=false' not in part:
-                        rep.fail(R_WF_WORKSPACES, where, 'npm call without --workspaces=false in job ' + ascii(job_id))
+                for _part in _npm_calls_without_workspaces(line):
+                    rep.fail(R_WF_WORKSPACES, where, 'npm call without --workspaces=false in job ' + ascii(job_id))
 
 
-CHECKOUT_PIN = ('actions/checkout', '3d3c42e5aac5ba805825da76410c181273ba90b1', 'v7.0.1')
+def _npm_calls_without_workspaces(line):
+    """The parts of a run line (split at && || ; |) that call npm ci, install, i, ls or audit without --workspaces=false."""
+    return [part for part in re.split(r'&&|\|\||;|\|', line)
+            if re.search(r'\bnpm\s+(ci|install|i|ls|audit)\b', part) and ARG_NO_WORKSPACES not in part]
+
+
+CHECKOUT_PIN = (ACTIONS_CHECKOUT, '3d3c42e5aac5ba805825da76410c181273ba90b1', 'v7.0.1')
 HOSTED_RUNNER = 'ubuntu-24.04'
 MERGE_ASSERT_LINE = ('[[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" '
                      '&& "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]] || { printf \'The merge commit or its first parent is not '
@@ -3555,35 +4098,40 @@ def classify_gate_line(line):
     return 'head'
 
 
+def _gate_line_kind(k, line, lines, step, rep, where):
+    """judge, neutral or head for one line of a step of the gate job; a bootstrap head judge line must follow the guard and carry no token."""
+    if line not in BOOTSTRAP_HEAD_LINES:
+        return classify_gate_line(line)
+    guarded = k > 0 and lines[k - 1] == BOOTSTRAP_GUARD_LINE
+    if not guarded:
+        rep.fail(R_WF_BOOTSTRAP, where, 'a head gate.py judge line must follow the exact fail-closed guard line immediately')
+    if any('TOKEN' in str(key).upper() for key in (step.get('env') or {})):
+        rep.fail(R_WF_BOOTSTRAP, where, 'the bootstrap head step must carry no token')
+    return 'neutral' if guarded else 'head'
+
+
+def _judge_order_step(i, step, rep, where, state):
+    """One step of the gate job: where the first run step, the first head code and each base judge are."""
+    run = _run(step)
+    lines = significant_lines(run)
+    kinds = [_gate_line_kind(k, line, lines, step, rep, where) for k, line in enumerate(lines)]
+    if run and state['first_run'] is None:
+        state['first_run'] = i
+    if ('working-directory' in step or 'shell' in step or 'head' in kinds) and state['first_head'] is None:
+        state['first_head'] = i
+    for line in lines:
+        name = judge_of(line)
+        if name:
+            state['judge_steps'][name].append(i)
+    if re.search(r'head/tools/dashboard/gate\.py', run) and not any(l in BOOTSTRAP_HEAD_LINES for l in lines):
+        rep.fail(R_WF_BOOTSTRAP, where, 'head gate.py appears outside an exact bootstrap judge line')
+
+
 def _check_judge_order(steps, rep, where):
-    first_head = None
-    judge_steps = {name: [] for name in JUDGES}
-    first_run = None
+    state = {'first_head': None, 'first_run': None, 'judge_steps': {name: [] for name in JUDGES}}
     for i, step in enumerate(steps):
-        run = _run(step)
-        lines = significant_lines(run)
-        kinds = []
-        for k, line in enumerate(lines):
-            if line in BOOTSTRAP_HEAD_LINES:
-                guarded = k > 0 and lines[k - 1] == BOOTSTRAP_GUARD_LINE
-                if not guarded:
-                    rep.fail(R_WF_BOOTSTRAP, where, 'a head gate.py judge line must follow the exact fail-closed guard line immediately')
-                if any('TOKEN' in str(key).upper() for key in (step.get('env') or {})):
-                    rep.fail(R_WF_BOOTSTRAP, where, 'the bootstrap head step must carry no token')
-                kinds.append('neutral' if guarded else 'head')
-            else:
-                kinds.append(classify_gate_line(line))
-        if run and first_run is None:
-            first_run = i
-        if 'working-directory' in step or 'shell' in step or 'head' in kinds:
-            if first_head is None:
-                first_head = i
-        for line in lines:
-            name = judge_of(line)
-            if name:
-                judge_steps[name].append(i)
-        if re.search(r'head/tools/dashboard/gate\.py', run) and not any(l in BOOTSTRAP_HEAD_LINES for l in lines):
-            rep.fail(R_WF_BOOTSTRAP, where, 'head gate.py appears outside an exact bootstrap judge line')
+        _judge_order_step(i, step, rep, where, state)
+    first_head, first_run, judge_steps = state['first_head'], state['first_run'], state['judge_steps']
     if first_run is None or significant_lines(_run(steps[first_run])) != [MERGE_ASSERT_LINE]:
         rep.fail(R_WF_MERGE_SHA, where, 'the first run step of gate must be exactly the merge-commit assertion')
     for name in JUDGES:
@@ -3602,6 +4150,19 @@ def _check_checks_job(job, rep, where):
         rep.fail(R_WF_PLAN, where, 'the first run step of checks must be exactly the plan judge from base')
     if re.search(r'needs\.gate|steps\.[A-Za-z0-9_-]+\.outputs', json.dumps(job)):
         rep.fail(R_WF_PLAN, where, 'checks reads an output of the gate job or of a step')
+    first_pkg = _first_package_step(steps, rep, where)
+    if first_pkg is None:
+        return
+    cleanup_ok = False
+    for i in range(first_pkg + 1, len(steps)):
+        if _after_package_step(i, steps, rep, where):
+            cleanup_ok = True
+    if not cleanup_ok:
+        rep.fail(R_WF_ORDER, where, 'the fixed cleanup step is missing')
+
+
+def _first_package_step(steps, rep, where):
+    """Judge every docker line of the steps; the index of the first step that runs package code in a container (None when none does)."""
     first_pkg = None
     for i, step in enumerate(steps):
         for line in significant_lines(_run(step)):
@@ -3611,25 +4172,24 @@ def _check_checks_job(job, rep, where):
             _check_docker(inv, rep, where)
             if inv['sub'] == 'run' and inv['package_code'] and first_pkg is None:
                 first_pkg = i
-    if first_pkg is None:
-        return
-    cleanup_ok = False
-    for i in range(first_pkg + 1, len(steps)):
-        step = steps[i]
-        lines = significant_lines(_run(step))
-        extra = {'working-directory', 'shell', 'uses', 'continue-on-error'} & set(step)
-        if len(lines) == 1 and not extra and lines[0] == CLEANUP_LINE:
-            if str(step.get('if')).replace('${{', '').replace('}}', '').strip() != 'always()':
-                rep.fail(R_WF_ORDER, where, 'the cleanup step must run if always()')
-            if i != len(steps) - 1:
-                rep.fail(R_WF_ORDER, where, 'the cleanup step must be last')
-            cleanup_ok = True
-            continue
-        inv = parse_docker(lines[0]) if len(lines) == 1 else None
-        if extra or inv is None or inv['sub'] != 'run' or inv['compound'] or 'timeout' not in inv or not inv['package_code']:
-            rep.fail(R_WF_ORDER, where, 'step %d runs something other than a package-code container after the first one' % (i + 1))
-    if not cleanup_ok:
-        rep.fail(R_WF_ORDER, where, 'the fixed cleanup step is missing')
+    return first_pkg
+
+
+def _after_package_step(i, steps, rep, where):
+    """A step after the first package-code container: the fixed cleanup (True) or another package-code container, nothing else."""
+    step = steps[i]
+    lines = significant_lines(_run(step))
+    extra = {'working-directory', 'shell', 'uses', 'continue-on-error'} & set(step)
+    if len(lines) == 1 and not extra and lines[0] == CLEANUP_LINE:
+        if str(step.get('if')).replace('${{', '').replace('}}', '').strip() != 'always()':
+            rep.fail(R_WF_ORDER, where, 'the cleanup step must run if always()')
+        if i != len(steps) - 1:
+            rep.fail(R_WF_ORDER, where, 'the cleanup step must be last')
+        return True
+    inv = parse_docker(lines[0]) if len(lines) == 1 else None
+    if extra or inv is None or inv['sub'] != 'run' or inv['compound'] or 'timeout' not in inv or not inv['package_code']:
+        rep.fail(R_WF_ORDER, where, 'step %d runs something other than a package-code container after the first one' % (i + 1))
+    return False
 
 
 CLEANUP_LINE = '/usr/bin/docker ps -aq --filter label=dashboard-run=$GITHUB_RUN_ID | /usr/bin/xargs -r /usr/bin/docker rm -f'
@@ -3643,11 +4203,10 @@ MOUNT_DST_RE = re.compile(r'^/[A-Za-z0-9._/-]*\Z')
 IMAGE_RE = re.compile(r'^(\$\{?image_id\}?|dashboard-userspace:ci)\Z')
 PACKAGE_CODE_COMMANDS = ('node_modules/.bin/svelte-kit sync', 'npm run lint --workspaces=false', 'npm run check --workspaces=false',
                          'node_modules/.bin/vitest run --project server', '/usr/bin/sha256sum --check --quiet /manifest',
-                         '/bin/sh /pins/extra-files.sh')
+                         EXTRA_FILES_COMMAND)
 # The hygiene check that the writable /app holds no file the manifest does not list: one fixed script, written by the
 # host from the reviewed workflow text before any container runs, run with exactly these three read-only mounts.
-EXTRA_FILES_COMMAND = '/bin/sh /pins/extra-files.sh'
-EXTRA_FILES_MOUNTS = ('$RUNNER_TEMP/app:/app:ro', '$RUNNER_TEMP/manifest:/manifest:ro', '$RUNNER_TEMP/pins:/pins:ro')
+EXTRA_FILES_MOUNTS = ('$RUNNER_TEMP/app:/app:ro', '$RUNNER_TEMP/manifest:/manifest:ro', PINS_MOUNT)
 NODE_CHECK_COMMAND = '/opt/node/bin/node /pins/check-versions.js'
 RECORD_COPY_COMMAND = '/bin/cp /usr/share/oc-dashboard/build-record /out/build-record'
 INSPECTION_COMMANDS = (NODE_CHECK_COMMAND, RECORD_COPY_COMMAND)
@@ -3663,12 +4222,12 @@ def npm_command_ok(tokens):
         return False
     sub, rest = tokens[1], tokens[2:]
     if sub == 'audit':
-        return rest == ['signatures', '--workspaces=false']
+        return rest == ['signatures', ARG_NO_WORKSPACES]
     if sub == 'ls':
-        return rest == ['--all', '--package-lock-only', '--workspaces=false']
+        return rest == ['--all', '--package-lock-only', ARG_NO_WORKSPACES]
     if sub not in ('ci', 'install'):
         return False
-    fixed = {'--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund', '--engine-strict=false'}
+    fixed = {ARG_NO_WORKSPACES, '--ignore-scripts', '--no-audit', '--no-fund', '--engine-strict=false'}
     if sub == 'install':
         fixed.add('--package-lock-only')
     seen = set()
@@ -3679,14 +4238,36 @@ def npm_command_ok(tokens):
             continue
         else:
             return False
-    need = {'--workspaces=false', '--ignore-scripts'} | ({'--package-lock-only'} if sub == 'install' else set())
+    need = {ARG_NO_WORKSPACES, '--ignore-scripts'} | ({'--package-lock-only'} if sub == 'install' else set())
     return need <= seen and len(seen) == len([t for t in rest if t in fixed])
 EXACT_MOUNT_SETS = {
-    '/bin/sh /pins/extra-files.sh': ('$RUNNER_TEMP/app:/app:ro', '$RUNNER_TEMP/manifest:/manifest:ro', '$RUNNER_TEMP/pins:/pins:ro'),
-    NODE_CHECK_COMMAND: ('$RUNNER_TEMP/node:/opt/node:ro', '$RUNNER_TEMP/pins:/pins:ro'),
+    EXTRA_FILES_COMMAND: ('$RUNNER_TEMP/app:/app:ro', '$RUNNER_TEMP/manifest:/manifest:ro', PINS_MOUNT),
+    NODE_CHECK_COMMAND: ('$RUNNER_TEMP/node:/opt/node:ro', PINS_MOUNT),
     RECORD_COPY_COMMAND: ('$RUNNER_TEMP/record:/out',),
 }
 USER_FORMS = ('--user "$(id -u):$(id -g)"', '--user $(id -u):$(id -g)')
+
+
+def _docker_run_flags(rest, inv):
+    """The flags of `docker run` up to the image: bools, value flags (`--name value` or `--name=value`) and the command after the image."""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if not tok.startswith('-'):
+            inv['image'] = tok
+            inv['command'] = rest[i + 1:]
+            break
+        name, eq, value = tok.partition('=')
+        if name in DOCKER_BOOL_FLAGS and not eq:
+            inv['bool'].add(name)
+        elif name in DOCKER_VALUE_FLAGS:
+            if not eq:
+                i += 1
+                value = rest[i] if i < len(rest) else ''
+            inv['flags'].setdefault(name, []).append(value)
+        else:
+            inv['bad'].append('flag %s is not allowed' % ascii(name))
+        i += 1
 
 
 def parse_docker(line):
@@ -3720,82 +4301,99 @@ def parse_docker(line):
         return inv
     if inv['sub'] != 'run':
         return inv
-    rest = tokens[idx + 2:]
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if not tok.startswith('-'):
-            inv['image'] = tok
-            inv['command'] = rest[i + 1:]
-            break
-        name, eq, value = tok.partition('=')
-        if name in DOCKER_BOOL_FLAGS and not eq:
-            inv['bool'].add(name)
-        elif name in DOCKER_VALUE_FLAGS:
-            if not eq:
-                i += 1
-                value = rest[i] if i < len(rest) else ''
-            inv['flags'].setdefault(name, []).append(value)
-        else:
-            inv['bad'].append('flag %s is not allowed' % ascii(name))
-        i += 1
+    _docker_run_flags(tokens[idx + 2:], inv)
     inv['command_text'] = ' '.join(inv['command'])
     inv['package_code'] = inv['command_text'] in PACKAGE_CODE_COMMANDS
     return inv
 
 
 def _check_docker(inv, rep, where):
-    def fail(message):
+    messages = list(inv['bad'])
+    if inv['sub'] == 'run':
+        messages.extend(_docker_run_problems(inv))
+    for message in messages:
         rep.fail(R_WF_DOCKER, where, message)
-    for message in inv['bad']:
-        fail(message)
-    if inv['sub'] != 'run':
-        return
+
+
+def _docker_run_problems(inv):
+    """The messages for one `docker run`, in the order of the report."""
+    out = []
     if inv['compound']:
-        fail('docker run inside a compound command')
+        out.append('docker run inside a compound command')
     if 'timeout' not in inv:
-        fail('docker run lacks timeout --signal=KILL')
-    if '--rm' not in inv['bool']:
-        fail('docker run lacks --rm')
-    if '--read-only' not in inv['bool'] or '--tmpfs' not in inv['flags']:
-        fail('docker run lacks --read-only with --tmpfs')
-    labels = inv['flags'].get('--label', [])
-    if not any(re.fullmatch(r'dashboard-run=\$\{?GITHUB_RUN_ID\}?', v) for v in labels):
-        fail('docker run lacks --label dashboard-run=$GITHUB_RUN_ID')
-    if inv['flags'].get('--cap-drop') != ['all']:
-        fail('docker run lacks --cap-drop=all')
-    if inv['flags'].get('--security-opt') not in (['no-new-privileges'], ['no-new-privileges:true']):
-        fail('docker run lacks exactly --security-opt no-new-privileges')
-    if not all(re.fullmatch(r'[0-9]+', v) for v in inv['flags'].get('--pids-limit', ['x'])) or '--pids-limit' not in inv['flags']:
-        fail('docker run lacks --pids-limit')
-    if not all(re.fullmatch(r'[0-9]+[bkmg]', v) for v in inv['flags'].get('--memory', ['x'])) or '--memory' not in inv['flags']:
-        fail('docker run lacks --memory')
-    if inv['flags'].get('--user') != ['USERIDS']:
-        fail('docker run needs exactly --user "$(id -u):$(id -g)"')
-    if inv['image'] is None or not IMAGE_RE.match(inv['image']):
-        fail('the image of a docker run must be "$image_id" or dashboard-userspace:ci')
+        out.append('docker run lacks timeout --signal=KILL')
+    out.extend(_docker_isolation_problems(inv))
+    out.extend(_docker_limit_problems(inv))
     command = inv.get('command_text', '')
     networks = inv['flags'].get('--network', [])
+    out.extend(_docker_command_problems(inv, command, networks))
+    out.extend(_docker_env_problems(inv))
+    out.extend(_docker_mount_problems(inv, command, networks))
+    return out
+
+
+def _docker_isolation_problems(inv):
+    out = []
+    if '--rm' not in inv['bool']:
+        out.append('docker run lacks --rm')
+    if '--read-only' not in inv['bool'] or '--tmpfs' not in inv['flags']:
+        out.append('docker run lacks --read-only with --tmpfs')
+    labels = inv['flags'].get('--label', [])
+    if not any(re.fullmatch(r'dashboard-run=\$\{?GITHUB_RUN_ID\}?', v) for v in labels):
+        out.append('docker run lacks --label dashboard-run=$GITHUB_RUN_ID')
+    if inv['flags'].get('--cap-drop') != ['all']:
+        out.append('docker run lacks --cap-drop=all')
+    if inv['flags'].get('--security-opt') not in (['no-new-privileges'], ['no-new-privileges:true']):
+        out.append('docker run lacks exactly --security-opt no-new-privileges')
+    return out
+
+
+def _docker_limit_problems(inv):
+    out = []
+    if not all(re.fullmatch(r'[0-9]+', v) for v in inv['flags'].get('--pids-limit', ['x'])) or '--pids-limit' not in inv['flags']:
+        out.append('docker run lacks --pids-limit')
+    if not all(re.fullmatch(r'[0-9]+[bkmg]', v) for v in inv['flags'].get('--memory', ['x'])) or '--memory' not in inv['flags']:
+        out.append('docker run lacks --memory')
+    if inv['flags'].get('--user') != ['USERIDS']:
+        out.append('docker run needs exactly --user "$(id -u):$(id -g)"')
+    if inv['image'] is None or not IMAGE_RE.match(inv['image']):
+        out.append('the image of a docker run must be "$image_id" or dashboard-userspace:ci')
+    return out
+
+
+def _docker_command_problems(inv, command, networks):
     if networks == ['none']:
         if command not in PACKAGE_CODE_COMMANDS and command not in INSPECTION_COMMANDS:
-            fail('a container with no network may run only the exact allowlisted package-code or inspection commands')
+            return ['a container with no network may run only the exact allowlisted package-code or inspection commands']
     elif networks or not npm_command_ok(inv['command']):
-        fail('a container with a network may run only the exact npm argv forms (ci, the lock resolve, audit signatures, ls)')
+        return ['a container with a network may run only the exact npm argv forms (ci, the lock resolve, audit signatures, ls)']
+    return []
+
+
+def _docker_env_problems(inv):
+    out = []
     for value in inv['flags'].get('-e', []) + inv['flags'].get('--env', []):
         if not ENV_VALUE_RE.match(value) or (value.startswith('npm_config_ignore_scripts=') and value != 'npm_config_ignore_scripts=true') \
                 or (value.startswith('npm_config_engine_strict=') and value != 'npm_config_engine_strict=true'):
-            fail('environment entry %s is not on the closed list (PATH, HOME, a few npm_config_*)' % ascii(value))
+            out.append('environment entry %s is not on the closed list (PATH, HOME, a few npm_config_*)' % ascii(value))
+    return out
+
+
+def _docker_mount_problems(inv, command, networks):
+    out = []
+    values = inv['flags'].get('-v', []) + inv['flags'].get('--volume', [])
     if command in EXACT_MOUNT_SETS:
-        mounts = sorted(v.replace('${RUNNER_TEMP}', '$RUNNER_TEMP') for v in inv['flags'].get('-v', []) + inv['flags'].get('--volume', []))
+        mounts = sorted(v.replace('${RUNNER_TEMP}', '$RUNNER_TEMP') for v in values)
         if mounts != sorted(EXACT_MOUNT_SETS[command]) or networks != ['none']:
-            fail('this command runs with no network and exactly its fixed mounts: %s' % ', '.join(EXACT_MOUNT_SETS[command]))
-    for value in inv['flags'].get('-v', []) + inv['flags'].get('--volume', []):
+            out.append('this command runs with no network and exactly its fixed mounts: %s' % ', '.join(EXACT_MOUNT_SETS[command]))
+    for value in values:
         parts = value.split(':')
         src, dst, opts = parts[0], parts[1] if len(parts) > 1 else '', parts[2].split(',') if len(parts) > 2 else []
         if len(parts) > 3 or not MOUNT_SRC_RE.match(src) or not MOUNT_DST_RE.match(dst) or set(opts) - {'ro', 'rw', 'z', 'Z', 'O'}:
-            fail('mount %s is not one of the named $RUNNER_TEMP directories at an absolute path' % ascii(value))
-        elif not src.rsplit('/', 1)[-1].rstrip('}') in WRITABLE_MOUNTS and 'ro' not in opts:
-            fail('mount %s must be read-only (:ro): only app, inst, rcheck and record may be writable' % ascii(value))
+            out.append('mount %s is not one of the named $RUNNER_TEMP directories at an absolute path' % ascii(value))
+        elif src.rsplit('/', 1)[-1].rstrip('}') not in WRITABLE_MOUNTS and 'ro' not in opts:
+            out.append('mount %s must be read-only (:ro): only app, inst, rcheck and record may be writable' % ascii(value))
+    return out
 
 
 def _unmask(text):
@@ -3847,21 +4445,33 @@ def check_pinned_workflow(head, rep, templates, workflow_path, template_rule, st
     if entry is None:
         rep.fail(template_rule, workflow_path, 'the workflow is missing from head (deleted or renamed) while base has a template')
     else:
-        raw = head.read(entry, MAX_BLOB)
-        _check_chars(raw, rep, chars_rule, workflow_path)
-        text = raw.decode('utf-8', 'replace')
-        masked, pins = mask_workflow(text)
-        if masked not in templates.accepted():
-            rep.fail(template_rule, workflow_path, 'text differs from the accepted templates after masking SHAs and version comments')
-        for i, line in enumerate(text.split('\n')):
-            if re.match(r'^\s*(-\s+)?uses:', line) and not USES_LINE_RE.match(line):
-                rep.fail(uses_rule, workflow_path, 'line %d: uses is not pinned by a 40-hex SHA with a # vX.Y.Z comment' % (i + 1))
-        for pin in pins:
-            if pin != CHECKOUT_PIN:
-                rep.fail(uses_rule, workflow_path, 'the checkout pin must be the one constant pair of gate.py (actions/checkout, its SHA and tag)')
-        _judge_text(text, rep, workflow_path, structure, parse_rule)
-        if not skip_tags and pins and all(pin == CHECKOUT_PIN for pin in pins):
-            check_pin_tags([CHECKOUT_PIN], rep, token, fetch, where=workflow_path)     # one lookup, only for a pin that passed
+        _check_workflow_text(head.read(entry, MAX_BLOB), rep, templates, workflow_path, template_rule, structure, parse_rule, uses_rule,
+                             (token, fetch, skip_tags), chars_rule)
+    _check_head_templates(head, rep, templates, template_rule, structure, parse_rule, chars_rule)
+
+
+def _check_workflow_text(raw, rep, templates, workflow_path, template_rule, structure, parse_rule, uses_rule, lookup, chars_rule):
+    """The bytes of the workflow in head against the accepted templates, the pin lines, the structure and (with `lookup` = token, fetch,
+    skip_tags) the one tag lookup."""
+    token, fetch, skip_tags = lookup
+    _check_chars(raw, rep, chars_rule, workflow_path)
+    text = raw.decode('utf-8', 'replace')
+    masked, pins = mask_workflow(text)
+    if masked not in templates.accepted():
+        rep.fail(template_rule, workflow_path, 'text differs from the accepted templates after masking SHAs and version comments')
+    for i, line in enumerate(text.split('\n')):
+        if re.match(r'^\s*(-\s+)?uses:', line) and not match_uses_line(line):
+            rep.fail(uses_rule, workflow_path, 'line %d: uses is not pinned by a 40-hex SHA with a # vX.Y.Z comment' % (i + 1))
+    for pin in pins:
+        if pin != CHECKOUT_PIN:
+            rep.fail(uses_rule, workflow_path, 'the checkout pin must be the one constant pair of gate.py (actions/checkout, its SHA and tag)')
+    _judge_text(text, rep, workflow_path, structure, parse_rule)
+    if not skip_tags and pins and all(pin == CHECKOUT_PIN for pin in pins):
+        check_pin_tags([CHECKOUT_PIN], rep, token, fetch, where=workflow_path)     # one lookup, only for a pin that passed
+
+
+def _check_head_templates(head, rep, templates, template_rule, structure, parse_rule, chars_rule):
+    """Head's own copies of the templates: present when base has the current one, held to the same bytes, shape-judged when they changed."""
     for tpath, base_text in ((templates.current_path, templates.current), (templates.next_path, templates.next)):
         if tpath is None:
             continue
@@ -3916,8 +4526,8 @@ TRUSTED_TEMPLATE_PATH = 'tools/dashboard/dashboard-trusted.yml.template'
 TRUSTED_CONCURRENCY_GROUP = 'oc-sandbox-dashboard-trusted-${{ github.event.pull_request.number }}'
 # The judge is main's code at the commit the event ran for: for pull_request_target github.sha is the current tip of
 # the base branch. The pull request is never checked out; its merge into that commit is built as git objects only.
-TRUSTED_CHECKOUT_REFS = ('${{ github.sha }}',)
-TRUSTED_CHECKOUT_WITH = {'ref': '${{ github.sha }}', 'persist-credentials': False, 'fetch-depth': 0}
+TRUSTED_CHECKOUT_REFS = (GITHUB_SHA_EXPR,)
+TRUSTED_CHECKOUT_WITH = {'ref': GITHUB_SHA_EXPR, 'persist-credentials': False, 'fetch-depth': 0}
 TRUSTED_TOP_KEYS = ('name', 'on', 'permissions', 'jobs')
 TRUSTED_JOB_KEYS = ('name', 'runs-on', 'permissions', 'timeout-minutes', 'concurrency', 'env', 'steps')
 TRUSTED_STEP_KEYS = ('name', 'uses', 'with', 'run')       # no step env: the job holds no token and no value but the closed job env
@@ -3943,7 +4553,7 @@ TRUSTED_ENV = {
     'GIT_AUTHOR_EMAIL': 'dashboard-trusted@invalid',
     'GIT_COMMITTER_NAME': 'dashboard-trusted',
     'GIT_COMMITTER_EMAIL': 'dashboard-trusted@invalid',
-    'MAIN_SHA': '${{ github.sha }}',
+    'MAIN_SHA': GITHUB_SHA_EXPR,
     'PR_HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
     'PR_NUMBER': '${{ github.event.pull_request.number }}',
 }
@@ -3970,18 +4580,21 @@ TRUSTED_JUDGES = JUDGES + ('lock-review',)
 # meet the 60-an-hour limit of shared runner addresses), and the lookup only ever judged main's own constant CHECKOUT_PIN, which
 # dashboard.yml's base judge (with its own token) still looks up.
 TRUSTED_JUDGE_ARGS = {
-    'agent-config': '--rev "$MERGE_SHA"', 'exact-pins': '--rev "$MERGE_SHA"', 'workflow-pin': '--rev "$MERGE_SHA" --no-tag-lookup',
-    'register': '--rev "$MERGE_SHA"',
+    'agent-config': REV_MERGE_ARG, 'exact-pins': REV_MERGE_ARG, 'workflow-pin': '--rev "$MERGE_SHA" --no-tag-lookup',
+    'register': REV_MERGE_ARG,
     'svelte-docs': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA" --summary "$GITHUB_STEP_SUMMARY"',
     'plan': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"', 'lock-review': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"',
 }
 # The only ${{ }} expressions of the file: the whole stripped line, and the parsed string the line makes, each exactly once. A name,
 # a comment, a run string or a second expression anywhere is not on this list.
-TRUSTED_EXPR_LINES = tuple(sorted(
-    ['group: ' + TRUSTED_CONCURRENCY_GROUP, 'ref: ' + TRUSTED_CHECKOUT_WITH['ref']]
-    + ['%s: %s' % (k, v) for k, v in TRUSTED_ENV.items() if isinstance(v, str) and '${{' in v]))
-TRUSTED_EXPR_VALUES = tuple(sorted(
-    [TRUSTED_CONCURRENCY_GROUP, TRUSTED_CHECKOUT_WITH['ref']] + [v for v in TRUSTED_ENV.values() if isinstance(v, str) and '${{' in v]))
+_EXPR_LINES = ['group: ' + TRUSTED_CONCURRENCY_GROUP, 'ref: ' + TRUSTED_CHECKOUT_WITH['ref']]
+_EXPR_LINES += ['%s: %s' % (k, v) for k, v in TRUSTED_ENV.items() if isinstance(v, str) and '${{' in v]
+_EXPR_LINES.sort()
+TRUSTED_EXPR_LINES = tuple(_EXPR_LINES)
+_EXPR_VALUES = [TRUSTED_CONCURRENCY_GROUP, TRUSTED_CHECKOUT_WITH['ref']]
+_EXPR_VALUES += [v for v in TRUSTED_ENV.values() if isinstance(v, str) and '${{' in v]
+_EXPR_VALUES.sort()
+TRUSTED_EXPR_VALUES = tuple(_EXPR_VALUES)
 
 
 def trusted_expression_problems(doc, text):
@@ -4038,9 +4651,21 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
     if not isinstance(doc, dict):
         rep.fail(R_WT_PARSE, where, 'top level is not a mapping')
         return
+    _trusted_top_problems(doc, text, rep, where)
+    jobs = doc.get('jobs')
+    if not isinstance(jobs, dict) or set(jobs) != {'required'} or not isinstance(jobs['required'], dict):
+        rep.fail(R_WT_NAME, where, 'the workflow has exactly one job, required, and it holds the judges')
+        return
+    job = jobs['required']
+    _trusted_job_problems(job, rep, where)
+    _trusted_job_body(job, rep, where)
+
+
+def _trusted_top_problems(doc, text, rep, where):
+    """The top level of dashboard-trusted.yml: keys, forbidden words, expressions, trigger, permissions and name."""
     for field in doc:
         if field not in TRUSTED_TOP_KEYS:
-            rep.fail(R_WT_FORBIDDEN, where, 'top-level key ' + ascii(field) + ' is not allowed')
+            rep.fail(R_WT_FORBIDDEN, where, 'top-level key ' + ascii(field) + MSG_NOT_ALLOWED)
     for field, _ in _walk(doc):
         if field in COMMON_FORBIDDEN_KEYS and field not in ('pull_request_target',):
             rep.fail(R_WT_FORBIDDEN, where, 'forbidden key ' + ascii(field))
@@ -4056,16 +4681,15 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
         rep.fail(R_WT_PERMS, where, 'top-level permissions must be {}')
     if doc.get('name') != 'oc-sandbox dashboard-trusted':
         rep.fail(R_WT_NAME, where, 'the workflow name must be oc-sandbox dashboard-trusted')
-    jobs = doc.get('jobs')
-    if not isinstance(jobs, dict) or set(jobs) != {'required'} or not isinstance(jobs['required'], dict):
-        rep.fail(R_WT_NAME, where, 'the workflow has exactly one job, required, and it holds the judges')
-        return
-    job = jobs['required']
+
+
+def _trusted_job_problems(job, rep, where):
+    """The one job: name, keys, permissions, timeout, concurrency and runner."""
     if job.get('name') != 'oc-sandbox dashboard-trusted / required':
         rep.fail(R_WT_NAME, where, 'the job required must be named "oc-sandbox dashboard-trusted / required"')
     for field in job:
         if field not in TRUSTED_JOB_KEYS:
-            rep.fail(R_WT_FORBIDDEN, where, 'job key ' + ascii(field) + ' is not allowed')
+            rep.fail(R_WT_FORBIDDEN, where, 'job key ' + ascii(field) + MSG_NOT_ALLOWED)
     if job.get('permissions') != {'contents': 'read'}:
         rep.fail(R_WT_PERMS, where, 'job permissions must be exactly contents: read')
     timeout = job.get('timeout-minutes')
@@ -4077,10 +4701,8 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
         rep.fail(R_WT_CONCURRENCY, where, 'the concurrency group must be exactly ' + TRUSTED_CONCURRENCY_GROUP)
     elif set(conc) != {'group', 'cancel-in-progress'} or conc.get('cancel-in-progress') is not False:
         rep.fail(R_WT_CONCURRENCY, where, 'concurrency must be exactly the group and cancel-in-progress: false (an edit queues the required run)')
-    runs_on = job.get('runs-on')
-    if runs_on != HOSTED_RUNNER:
+    if job.get('runs-on') != HOSTED_RUNNER:
         rep.fail(R_WT_PARSE, where, 'the job must run on %s exactly' % HOSTED_RUNNER)
-    _trusted_job_body(job, rep, where)
 
 
 def _trusted_job_body(job, rep, where):
@@ -4097,53 +4719,76 @@ def _trusted_job_body(job, rep, where):
     if not isinstance(raw_steps, list) or len(raw_steps) != 2 or len(steps) != 2 or 'uses' not in steps[0] or 'run' in steps[0] \
             or 'run' not in steps[1] or 'uses' in steps[1]:
         rep.fail(R_WT_RUN, where, 'the job is exactly two steps: the checkout of main, then one run step that holds every line')
-    seen = []
-    git_seen = []
-    record_seen = []
-    order = []
+    state = {'seen': [], 'git_seen': [], 'record_seen': [], 'order': []}
     for step in steps:
-        for field in step:
-            if field not in TRUSTED_STEP_KEYS:
-                rep.fail(R_WT_FORBIDDEN, where, 'step key ' + ascii(field) + ' is not allowed')
-        if 'with' in step and 'uses' not in step:
-            rep.fail(R_WT_FORBIDDEN, where, 'step key with belongs to the checkout step only (the run step takes no input)')
-        if 'uses' in step:
-            m = re.fullmatch(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})', str(step['uses']))
-            if not m or m.group(1) != 'actions/checkout':
-                rep.fail(R_WT_CHECKOUT, where, 'step uses %s: only actions/checkout pinned by SHA is allowed' % ascii(step['uses']))
-                continue
-            with_ = step.get('with') if isinstance(step.get('with'), dict) else {}
-            if with_.get('persist-credentials') is not False:
-                rep.fail(R_WT_CHECKOUT, where, 'checkout without persist-credentials: false')
-            if set(with_) != set(TRUSTED_CHECKOUT_WITH):
-                rep.fail(R_WT_CHECKOUT, where, 'checkout options must be exactly ref, persist-credentials and fetch-depth')
-            if with_.get('ref') not in TRUSTED_CHECKOUT_REFS:
-                rep.fail(R_WT_CHECKOUT, where, 'checkout ref must be ${{ github.sha }}, the current commit of main')
-            depth = with_.get('fetch-depth')
-            if depth != 0 or isinstance(depth, bool) or not isinstance(depth, int):
-                rep.fail(R_WT_CHECKOUT, where, 'checkout needs fetch-depth: 0 so the merge base of main and the head exists')
-        if 'run' in step:
-            if 'uses' in step or not isinstance(step['run'], str):
-                rep.fail(R_WT_RUN, where, 'a step is either uses or run')
-                continue
-            if '\\\n' in step['run']:
-                rep.fail(R_WT_RUN, where, 'a backslash continuation is not allowed in a trusted run script')
-            for line in logical_lines(step['run'])[:-1] if step['run'].endswith('\n') else logical_lines(step['run']):
-                if line.strip() == '' or line.lstrip().startswith('#'):
-                    rep.fail(R_WT_RUN, where, 'a comment or blank line inside the run block (the block is exactly the closed lines; explain in YAML comments outside it)')
-            for line in significant_lines(step['run']):
-                problems, judge = exact_line_problems(line)
-                for rule_id, message in problems:
-                    rep.fail(rule_id, where, message)
-                if line in TRUSTED_GIT_LINES:
-                    git_seen.append(line)
-                    order.append('git')
-                if line == TRUSTED_RECORD_LINE:
-                    record_seen.append(line)
-                    order.append('record')
-                if judge:
-                    seen.append(judge)
-                    order.append('judge')
+        _trusted_step(step, rep, where, state)
+    _trusted_order_problems(state, rep, where)
+
+
+def _trusted_step(step, rep, where, state):
+    """One step of the job: its keys, the checkout rules for a `uses` step, the line rules for a `run` step."""
+    for field in step:
+        if field not in TRUSTED_STEP_KEYS:
+            rep.fail(R_WT_FORBIDDEN, where, 'step key ' + ascii(field) + MSG_NOT_ALLOWED)
+    if 'with' in step and 'uses' not in step:
+        rep.fail(R_WT_FORBIDDEN, where, 'step key with belongs to the checkout step only (the run step takes no input)')
+    if 'uses' in step and not _trusted_checkout(step, rep, where):
+        return
+    if 'run' in step:
+        _trusted_run_step(step, rep, where, state)
+
+
+def _trusted_checkout(step, rep, where):
+    """The checkout step: only actions/checkout by SHA with the exact options. False when the step is not the checkout at all."""
+    m = re.fullmatch(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})', str(step['uses']))
+    if not m or m.group(1) != ACTIONS_CHECKOUT:
+        rep.fail(R_WT_CHECKOUT, where, 'step uses %s: only actions/checkout pinned by SHA is allowed' % ascii(step['uses']))
+        return False
+    with_ = step.get('with') if isinstance(step.get('with'), dict) else {}
+    if with_.get('persist-credentials') is not False:
+        rep.fail(R_WT_CHECKOUT, where, 'checkout without persist-credentials: false')
+    if set(with_) != set(TRUSTED_CHECKOUT_WITH):
+        rep.fail(R_WT_CHECKOUT, where, 'checkout options must be exactly ref, persist-credentials and fetch-depth')
+    if with_.get('ref') not in TRUSTED_CHECKOUT_REFS:
+        rep.fail(R_WT_CHECKOUT, where, 'checkout ref must be ${{ github.sha }}, the current commit of main')
+    depth = with_.get('fetch-depth')
+    if depth != 0 or isinstance(depth, bool) or not isinstance(depth, int):
+        rep.fail(R_WT_CHECKOUT, where, 'checkout needs fetch-depth: 0 so the merge base of main and the head exists')
+    return True
+
+
+def _trusted_run_text_problems(run, rep, where):
+    """No backslash continuation, and no comment or blank line inside the run block."""
+    if '\\\n' in run:
+        rep.fail(R_WT_RUN, where, 'a backslash continuation is not allowed in a trusted run script')
+    for line in logical_lines(run)[:-1] if run.endswith('\n') else logical_lines(run):
+        if line.strip() == '' or line.lstrip().startswith('#'):
+            rep.fail(R_WT_RUN, where, 'a comment or blank line inside the run block (the block is exactly the closed lines; explain in YAML comments outside it)')
+
+
+def _trusted_run_step(step, rep, where, state):
+    if 'uses' in step or not isinstance(step['run'], str):
+        rep.fail(R_WT_RUN, where, 'a step is either uses or run')
+        return
+    _trusted_run_text_problems(step['run'], rep, where)
+    for line in significant_lines(step['run']):
+        problems, judge = exact_line_problems(line)
+        for rule_id, message in problems:
+            rep.fail(rule_id, where, message)
+        if line in TRUSTED_GIT_LINES:
+            state['git_seen'].append(line)
+            state['order'].append('git')
+        if line == TRUSTED_RECORD_LINE:
+            state['record_seen'].append(line)
+            state['order'].append('record')
+        if judge:
+            state['seen'].append(judge)
+            state['order'].append('judge')
+
+
+def _trusted_order_problems(state, rep, where):
+    """The record line, the five git lines and the seven judges, each once and in order."""
+    seen, git_seen, record_seen, order = state['seen'], state['git_seen'], state['record_seen'], state['order']
     if record_seen != [TRUSTED_RECORD_LINE] or tuple(order[:4]) != ('git',) * 3 + ('record',):
         rep.fail(R_WT_RUN, where, 'the record line `judged pr_head=... base=...` is required once, exactly after the third git line (the check of the fetched head) and before the merge')
     first_judge = order.index('judge') if 'judge' in order else None
@@ -4178,7 +4823,7 @@ def check_trusted_workflow(head, rep, templates=None, token=None, fetch=None, sk
             if pin != CHECKOUT_PIN:
                 rep.fail(R_WT_CHECKOUT, TRUSTED_PATH, 'the checkout pin must be the one constant pair of gate.py (actions/checkout, its SHA and tag)')
         for i, line in enumerate(text.split('\n')):
-            if re.match(r'^\s*(-\s+)?uses:', line) and not USES_LINE_RE.match(line):
+            if re.match(r'^\s*(-\s+)?uses:', line) and not match_uses_line(line):
                 rep.fail(R_WT_CHECKOUT, TRUSTED_PATH, 'line %d: uses is not pinned by a 40-hex SHA with a # vX.Y.Z comment' % (i + 1))
         return
     check_pinned_workflow(head, rep, templates, TRUSTED_PATH, R_WT_TEMPLATE, trusted_workflow_structure, R_WT_PARSE, R_WT_CHECKOUT,
@@ -4211,18 +4856,7 @@ def run_svelte_docs(tree, rep, repo_root, rev, today, summary=None, base_rev=Non
         raise CannotCheck('svelte_docs is not importable: %s' % exc)
     try:
         notes = []
-        extra = {}
-        try:
-            if base_rev and 'base_rev' in inspect.signature(svelte_docs.gate_check).parameters:
-                extra['base_rev'] = base_rev
-        except (TypeError, ValueError):
-            pass
-        reviewed = []
-        try:
-            if 'reviewed' in inspect.signature(svelte_docs.gate_check).parameters:
-                extra['reviewed'] = reviewed
-        except (TypeError, ValueError):
-            pass
+        extra, reviewed = _svelte_gate_arguments(svelte_docs, base_rev)
         messages = svelte_docs.gate_check(repo_root, tree=tree, rev=rev, today=today, notices=notes, **extra)
     except CannotCheck:
         raise
@@ -4235,12 +4869,32 @@ def run_svelte_docs(tree, rep, repo_root, rev, today, summary=None, base_rev=Non
     if reviewed:
         rep.notice('reviewed pages (%d): %s' % (len(reviewed), ', '.join(ascii(p) for p in reviewed[:20])))
     if summary and (notes or reviewed):
-        text_of = getattr(svelte_docs, 'summary_text', None)
-        if text_of:
-            _append(summary, text_of(reviewed, notes))         # it quotes every line itself: never re-quote
-        else:
-            block = getattr(svelte_docs, 'summary_block', None)
-            _append(summary, (block(notes) if block else '```\n' + '\n'.join(clean(n) for n in notes) + '\n```\n'))
+        _append(summary, _svelte_summary(svelte_docs, reviewed, notes))
+
+
+def _svelte_gate_arguments(svelte_docs, base_rev):
+    """(the extra keyword arguments, the list that collects the reviewed pages) for gate_check, by the parameters that it takes."""
+    extra = {}
+    try:
+        if base_rev and 'base_rev' in inspect.signature(svelte_docs.gate_check).parameters:
+            extra['base_rev'] = base_rev
+    except (TypeError, ValueError):
+        pass
+    reviewed = []
+    try:
+        if 'reviewed' in inspect.signature(svelte_docs.gate_check).parameters:
+            extra['reviewed'] = reviewed
+    except (TypeError, ValueError):
+        pass
+    return extra, reviewed
+
+
+def _svelte_summary(svelte_docs, reviewed, notes):
+    text_of = getattr(svelte_docs, 'summary_text', None)
+    if text_of:
+        return text_of(reviewed, notes)         # it quotes every line itself: never re-quote
+    block = getattr(svelte_docs, 'summary_block', None)
+    return block(notes) if block else '```\n' + '\n'.join(clean(n) for n in notes) + '\n```\n'
 
 
 # ---------------------------------------------------------------------------------------
@@ -4317,31 +4971,37 @@ def sonar_analysis_problems(doc):
     for job_id, job in (jobs.items() if isinstance(jobs, dict) else ()):
         perms = job.get('permissions') if isinstance(job, dict) else None
         if job_id == SONAR_RETRY_JOB:
-            if retry_job_hash(job) not in [h for h in SONAR_RETRY_JOB_HASHES if h is not None]:
-                out.append('job %s: differs from main\'s retry job, which is held exactly (its steps, scripts, env, permissions and every other key): the change is listed in '
-                           'SONAR_RETRY_JOB_HASHES by a tools change first' % ascii(job_id))
-            if perms != SONAR_RETRY_PERMISSIONS:
-                out.append('job %s: permissions must be exactly actions: write and pull-requests: read' % ascii(job_id))
-        elif perms is None or perms in ({}, 'read-all'):
-            pass
-        elif not isinstance(perms, dict):
-            out.append('job %s: permissions must be a mapping of read values' % ascii(job_id))
+            out.extend(_sonar_retry_shape_problems(job_id, job, perms))
         else:
-            for key, value in perms.items():
-                if value == 'none' or (value == 'read' and key != 'id-token'):
-                    continue
-                out.append('job %s: permission %s: %s writes or is not a read value' % (ascii(job_id), ascii(key), ascii(value)))
+            out.extend(_sonar_read_permission_problems(job_id, perms))
         if isinstance(job, dict):
             out.extend(_sonar_job_problems(job_id, job))
     return out
 
 
-def _sonar_job_problems(job_id, job):
-    """The environment, the secret and the retry job's commands: each held by one job only. The same rules as scope_problems hold for every
-    job of the consumer, except the one place where `scan` has them: keys `environment` and `secrets` at any depth (compared after NFKC and
-    case folding), expressions of any scalar and the bare expression of an `if:` at any depth that name the secrets or environment context."""
+def _sonar_retry_shape_problems(job_id, job, perms):
+    """The retry job equals main's job (by hash) and holds exactly its two permissions."""
     out = []
-    env_job, env_name = SONAR_ENVIRONMENT_JOB
+    if retry_job_hash(job) not in [h for h in SONAR_RETRY_JOB_HASHES if h is not None]:
+        out.append('job %s: differs from main\'s retry job, which is held exactly (its steps, scripts, env, permissions and every other key): the change is listed in '
+                   'SONAR_RETRY_JOB_HASHES by a tools change first' % ascii(job_id))
+    if perms != SONAR_RETRY_PERMISSIONS:
+        out.append('job %s: permissions must be exactly actions: write and pull-requests: read' % ascii(job_id))
+    return out
+
+
+def _sonar_read_permission_problems(job_id, perms):
+    """A job other than retry has no permissions, none, read-all or a mapping of read (or none) values."""
+    if perms is None or perms in ({}, 'read-all'):
+        return []
+    if not isinstance(perms, dict):
+        return ['job %s: permissions must be a mapping of read values' % ascii(job_id)]
+    return ['job %s: permission %s: %s writes or is not a read value' % (ascii(job_id), ascii(key), ascii(value))
+            for key, value in perms.items() if not (value == 'none' or (value == 'read' and key != 'id-token'))]
+
+
+def _job_keys_and_ifs(job):
+    """([(depth, key, folded key)] of every mapping key of the job at any depth, the string value of every `if` key at any depth)."""
     keys, bare_ifs = [], []
     stack = [(job, 0)]
     while stack:
@@ -4350,15 +5010,20 @@ def _sonar_job_problems(job_id, job):
             for key, value in node.items():
                 folded = _fold(key).strip() if isinstance(key, str) else ''
                 keys.append((depth, key, folded))
-                if folded == 'if' and isinstance(value, str):
+                if _is_bare_if(folded, value):
                     bare_ifs.append(value)
                 stack.append((value, depth + 1))
         elif isinstance(node, list):
             stack.extend((value, depth + 1) for value in node)
-    is_env_job = job_id == env_job
-    env_keys = sorted((depth, repr(key)) for depth, key, folded in keys if folded == 'environment')
-    if env_keys != ([(0, repr('environment'))] if is_env_job else []) or (is_env_job and job.get('environment') != env_name):
-        out.append('job %s: the environment %s belongs to the job %s alone, as the one key environment of the job' % (ascii(job_id), ascii(env_name), ascii(env_job)))
+    return keys, bare_ifs
+
+
+def _is_bare_if(folded, value):
+    return folded == 'if' and isinstance(value, str)
+
+
+def _context_bodies(job, bare_ifs):
+    """The expressions (and bare `if` values) of a job that name the secrets or the environment context."""
     bodies = []
     for text in _strings(job):
         for body in expression_bodies(text):
@@ -4371,8 +5036,22 @@ def _sonar_job_problems(job_id, job):
         names = _context_names(text)
         if 'secrets' in names or 'environment' in names:
             bodies.append('a bare if: ' + text.strip())
+    return bodies
+
+
+def _sonar_job_problems(job_id, job):
+    """The environment, the secret and the retry job's commands: each held by one job only. The same rules as scope_problems hold for every
+    job of the consumer, except the one place where `scan` has them: keys `environment` and `secrets` at any depth (compared after NFKC and
+    case folding), expressions of any scalar and the bare expression of an `if:` at any depth that name the secrets or environment context."""
+    out = []
+    env_job, env_name = SONAR_ENVIRONMENT_JOB
+    keys, bare_ifs = _job_keys_and_ifs(job)
+    is_env_job = job_id == env_job
+    env_keys = sorted((depth, repr(key)) for depth, key, folded in keys if folded == 'environment')
+    if env_keys != ([(0, repr('environment'))] if is_env_job else []) or (is_env_job and job.get('environment') != env_name):
+        out.append('job %s: the environment %s belongs to the job %s alone, as the one key environment of the job' % (ascii(job_id), ascii(env_name), ascii(env_job)))
     wanted = [SONAR_SCOPE_BODY] if is_env_job else []
-    if sorted(bodies) != wanted or any(folded == 'secrets' for _depth, _key, folded in keys):
+    if sorted(_context_bodies(job, bare_ifs)) != wanted or any(folded == 'secrets' for _depth, _key, folded in keys):
         out.append('job %s: the secrets context belongs to the job %s alone, once, as %s (no secrets key at any depth, no bare if, no environment context)'
                    % (ascii(job_id), ascii(env_job), ascii(SONAR_SCOPE_BODY)))
     if job_id == SONAR_RETRY_JOB:
@@ -4416,33 +5095,41 @@ def expression_spans(text):
     spans = []
     position = text.find('${{')
     while position >= 0:
-        cursor = position + 3
-        end, terminated = len(text), False
-        close = text.find('}}', cursor)
-        while True:
-            if close >= 0 and close < cursor:              # a string ran past it: look again, from here (each `}}` is looked for once)
-                close = text.find('}}', cursor)
-            quote = text.find("'", cursor, close if close >= 0 else len(text))
-            if quote < 0:
-                if close >= 0:
-                    end, terminated = close + 2, True
-                break
-            cursor = quote + 1                     # inside a string literal: find its end, skipping `''`
-            while True:
-                close_quote = text.find("'", cursor)
-                if close_quote < 0:
-                    cursor = len(text)
-                    break
-                if text.startswith("''", close_quote):
-                    cursor = close_quote + 2
-                    continue
-                cursor = close_quote + 1
-                break
-            if cursor >= len(text):
-                break
+        end, terminated = _expression_end(text, position)
         spans.append((position, end, terminated))
         position = text.find('${{', end) if terminated else -1
     return spans
+
+
+def _skip_string_literal(text, cursor):
+    """The index after the string literal whose content starts at `cursor` (the end of the text when it never closes); `''` is an escaped quote."""
+    while True:
+        close_quote = text.find("'", cursor)
+        if close_quote < 0:
+            return len(text)
+        if text.startswith("''", close_quote):
+            cursor = close_quote + 2
+            continue
+        return close_quote + 1
+
+
+def _expression_end(text, position):
+    """(end, terminated) of the expression that opens at text[position:position + 3] == '${{' (see expression_spans)."""
+    cursor = position + 3
+    end, terminated = len(text), False
+    close = text.find('}}', cursor)
+    while True:
+        if close >= 0 and close < cursor:              # a string ran past it: look again, from here (each `}}` is looked for once)
+            close = text.find('}}', cursor)
+        quote = text.find("'", cursor, close if close >= 0 else len(text))
+        if quote < 0:
+            if close >= 0:
+                end, terminated = close + 2, True
+            break
+        cursor = _skip_string_literal(text, quote + 1)     # inside a string literal: find its end, skipping `''`
+        if cursor >= len(text):
+            break
+    return end, terminated
 
 
 def mask_expressions(text, mask='X'):
@@ -4473,23 +5160,27 @@ def scope_problems(doc, text):
     problems = set()
     stack = [doc]
     while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            for field, value in node.items():
-                folded = _fold(field).strip()
-                if folded in ('environment', 'secrets'):
-                    problems.add('the key %s' % ascii(field))
-                if folded == 'if' and isinstance(value, str):
-                    problems.update('an if expression names %s' % n for n in _context_names(value))
-                stack.append(value)
-        elif isinstance(node, list):
-            stack.extend(node)
-        elif isinstance(node, str):
-            for body in expression_bodies(node):
-                problems.update('an expression names %s' % n for n in _context_names(body))
+        _scope_node(stack.pop(), stack, problems)
     for body in expression_bodies(text):
         problems.update('an expression in the file text names %s' % n for n in _context_names(body))
     return sorted(problems)
+
+
+def _scope_node(node, stack, problems):
+    """One node of the parsed workflow: its keys, its `if` values and its expressions; the children go on the stack."""
+    if isinstance(node, dict):
+        for field, value in node.items():
+            folded = _fold(field).strip()
+            if folded in ('environment', 'secrets'):
+                problems.add('the key %s' % ascii(field))
+            if folded == 'if' and isinstance(value, str):
+                problems.update('an if expression names %s' % n for n in _context_names(value))
+            stack.append(value)
+    elif isinstance(node, list):
+        stack.extend(node)
+    elif isinstance(node, str):
+        for body in expression_bodies(node):
+            problems.update('an expression names %s' % n for n in _context_names(body))
 
 
 def _on_triggers(doc):
@@ -4568,39 +5259,48 @@ def check_pinned_files(head, rep, templates_of=None):
         accepted = [t.encode('utf-8') for t in templates.accepted()]
         entry = head.get(path)
         if entry is not None:
-            if entry.mode != '100644':
-                rep.fail(R_SA_PIN, path, 'the pinned workflow must be a regular file (mode 100644), not mode %s' % ascii(entry.mode))
-            elif not accepted:
-                rep.fail(R_SA_PIN, path, 'main holds no pinned copy of this workflow, so no version of it is accepted')
-            elif head.read(entry, MAX_BLOB) not in accepted:
-                rep.fail(R_SA_PIN, path, 'differs from the pinned copies of main (current and next), byte for byte: change the pin in a tools '
-                         'pull request first, then the workflow in a later one')
-        for tpath, base_text in ((template_path, templates.current), (template_path + '.next', templates.next)):
-            he = head.get(tpath)
-            if he is not None and he.mode != '100644':
-                rep.fail(R_SA_PIN, tpath, 'the pinned copy must be a regular file (mode 100644), not mode %s: the gate refuses it' % ascii(he.mode))
-                continue
-            if he is None:
-                if tpath == template_path and base_text is not None and head.get(path) is not None:
-                    # the current copy is what main compares the workflow with; deleting it while the workflow stays would leave every later pull request red
-                    # (the next copy may be removed: that is the promotion of `.next`)
-                    rep.fail(R_SA_PIN, tpath, 'the current pinned copy is in main and missing from head (deleted or renamed)')
-                continue
-            raw = head.read(he, MAX_BLOB)
-            problem = chars_problem(raw)
-            if problem is not None:
-                rep.fail(R_SA_PIN, tpath, 'the pinned copy %s (the workflow it becomes is held to printable ASCII and LF)' % problem)
-                continue
-            htext = raw.decode('utf-8', 'replace')
-            if htext == base_text:
-                continue
-            try:
-                doc = parse_yaml(htext)
-            except YamlError:
-                rep.fail(R_SA_PIN, tpath, 'the new pinned copy cannot be read by the restricted YAML reader')
-                continue
-            for problem in (sonar_analysis_problems(doc) if isinstance(doc, dict) else ['the new pinned copy is not a mapping']):
-                rep.fail(R_SA_PIN, tpath, 'the new pinned copy: ' + problem)
+            _check_pinned_workflow_bytes(head, rep, path, entry, accepted)
+        for tpath, base_text in ((template_path, templates.current), (template_path + NEXT_SUFFIX, templates.next)):
+            _check_pinned_copy(head, rep, path, template_path, tpath, base_text)
+
+
+def _check_pinned_workflow_bytes(head, rep, path, entry, accepted):
+    if entry.mode != '100644':
+        rep.fail(R_SA_PIN, path, 'the pinned workflow must be a regular file (mode 100644), not mode %s' % ascii(entry.mode))
+    elif not accepted:
+        rep.fail(R_SA_PIN, path, 'main holds no pinned copy of this workflow, so no version of it is accepted')
+    elif head.read(entry, MAX_BLOB) not in accepted:
+        rep.fail(R_SA_PIN, path, 'differs from the pinned copies of main (current and next), byte for byte: change the pin in a tools '
+                 'pull request first, then the workflow in a later one')
+
+
+def _check_pinned_copy(head, rep, path, template_path, tpath, base_text):
+    """One of head's pinned copies (current or next): a regular file, printable ASCII and LF, and shape-judged when it differs from base's."""
+    he = head.get(tpath)
+    if he is not None and he.mode != '100644':
+        rep.fail(R_SA_PIN, tpath, 'the pinned copy must be a regular file (mode 100644), not mode %s: the gate refuses it' % ascii(he.mode))
+        return
+    if he is None:
+        if tpath == template_path and base_text is not None and head.get(path) is not None:
+            # the current copy is what main compares the workflow with; deleting it while the workflow stays would leave every later pull request red
+            # (the next copy may be removed: that is the promotion of `.next`)
+            rep.fail(R_SA_PIN, tpath, 'the current pinned copy is in main and missing from head (deleted or renamed)')
+        return
+    raw = head.read(he, MAX_BLOB)
+    problem = chars_problem(raw)
+    if problem is not None:
+        rep.fail(R_SA_PIN, tpath, 'the pinned copy %s (the workflow it becomes is held to printable ASCII and LF)' % problem)
+        return
+    htext = raw.decode('utf-8', 'replace')
+    if htext == base_text:
+        return
+    try:
+        doc = parse_yaml(htext)
+    except YamlError:
+        rep.fail(R_SA_PIN, tpath, 'the new pinned copy cannot be read by the restricted YAML reader')
+        return
+    for problem in (sonar_analysis_problems(doc) if isinstance(doc, dict) else ['the new pinned copy is not a mapping']):
+        rep.fail(R_SA_PIN, tpath, 'the new pinned copy: ' + problem)
 
 
 R_SA_CHANGED = rule('SA-CHANGED', 'a pull request changes the Sonar consumer workflow, or a copy that decides which version of it main accepts '
@@ -4608,16 +5308,34 @@ R_SA_CHANGED = rule('SA-CHANGED', 'a pull request changes the Sonar consumer wor
                                   'that runs with the Sonar token)')
 
 
+def _how_changed(base, head, path, b, h, changed='changed'):
+    """How a path differs between base (entry b) and head (entry h): added, removed, mode changed (the same object id) or changed."""
+    if b is None:
+        return 'added'
+    if h is None:
+        return 'removed'
+    return HOW_MODE_CHANGED if base.blob_id(path) == head.blob_id(path) else changed
+
+
+def _table_change(mine, theirs, added, removed, other):
+    """The wording for a row of a pin table that main's gate has (mine) and head's gate has (theirs): absent from main's, absent from head's, or different."""
+    if mine is None:
+        return added
+    if theirs is None:
+        return removed
+    return other
+
+
 def pinned_changes(base, head):
     """(path, what, kind, meaning) for each of three files that differ between base and head: the consumer workflow (kind `workflow`) and its current
     and next pinned copies (kind `copy`). Decided by object id and mode only, never by reading. It names these three files and no others."""
     out = []
     for path, template_path in PINNED_WORKFLOWS:
-        for where, label in ((template_path, 'the pinned copy'), (template_path + '.next', 'the next pinned copy'), (path, 'the workflow')):
+        for where, label in ((template_path, 'the pinned copy'), (template_path + NEXT_SUFFIX, 'the next pinned copy'), (path, 'the workflow')):
             if not changed_files(base, head, exact=(where,)):
                 continue
             b, h = base.get(where), head.get(where)
-            how = 'added' if b is None else 'removed' if h is None else 'mode changed' if base.blob_id(where) == head.blob_id(where) else 'changed'
+            how = _how_changed(base, head, where, b, h)
             kind = 'workflow' if where == path else 'copy'
             out.append((where, '%s %s' % (label, how), kind, _pinned_meaning(kind, how, b, h)))
     out.extend(_pinned_code_changes(base, head))
@@ -4627,48 +5345,72 @@ def pinned_changes(base, head):
 def _pinned_code_changes(base, head):
     """The pinned code files (main's SONAR_CODE_PINS) that differ between base and head, and the paths whose accepted versions differ
     between main's table and the table in head's gate.py (read as data)."""
+    out = _pinned_file_changes(base, head)
+    entry = head.get(TOOLS_GATE_PY)
+    if entry is None or base.blob_id(TOOLS_GATE_PY) == head.blob_id(TOOLS_GATE_PY):
+        return out                       # no gate.py in head, or the same file as base: the table cannot differ from main's
+    source = head.read(entry, MAX_BLOB) if entry.is_blob() else None
+    retry = _retry_hash_changes(source) if source is not None else []
+    table = read_pin_table(source) if source is not None else None
+    if table is None:
+        out.append((TOOLS_GATE_PY, 'the pin table', 'table', 'the table of pinned Sonar code files cannot be read from head\'s gate.py as one '
+                                                                         'dict literal, so which versions main will accept cannot be compared'))
+        return out + retry
+    out.extend(_pin_table_changes(table))
+    listing = read_pin_table(source, 'SONAR_CI_LISTING')
+    if listing is None:
+        out.append((TOOLS_GATE_PY, 'the admitted listing of tools/ci', 'table', 'the table of paths that main\'s gate admits under tools/ci/ cannot be '
+                                                                                            'read from head\'s gate.py as one dict literal, so which paths main will admit cannot be compared'))
+        return out + retry
+    out.extend(_listing_changes(listing))
+    return out + retry
+
+
+def _pinned_file_changes(base, head):
+    """One row for every pinned code file that differs between base and head."""
     out = []
     for path in sorted(SONAR_CODE_PINS):
         if not changed_files(base, head, exact=(path,)):
             continue
         b, h = base.get(path), head.get(path)
-        how = 'added' if b is None else 'removed' if h is None else 'mode changed' if base.blob_id(path) == head.blob_id(path) else 'changed'
-        if how == 'mode changed':
+        how = _how_changed(base, head, path, b, h)
+        if how == HOW_MODE_CHANGED:
             meaning = ('its mode changed from %s to %s and its content did not; the required check (SA-CODE) accepts it only if main\'s table lists '
                        'this mode' % (ascii(b.mode), ascii(h.mode)))
         else:
             meaning = ('the code that the Sonar consumer workflow runs from main\'s checkout changes after merge; the required check (SA-CODE) '
                        'accepts it only if main\'s table already lists this version')
         out.append((path, 'the pinned code file %s' % how, 'code', meaning))
-    entry = head.get('tools/dashboard/gate.py')
-    if entry is None or base.blob_id('tools/dashboard/gate.py') == head.blob_id('tools/dashboard/gate.py'):
-        return out                       # no gate.py in head, or the same file as base: the table cannot differ from main's
-    table = read_pin_table(head.read(entry, MAX_BLOB)) if entry.is_blob() else None
-    retry = _retry_hash_changes(head.read(entry, MAX_BLOB)) if entry.is_blob() else []
-    if table is None:
-        out.append(('tools/dashboard/gate.py', 'the pin table', 'table', 'the table of pinned Sonar code files cannot be read from head\'s gate.py as one '
-                                                                         'dict literal, so which versions main will accept cannot be compared'))
-        return out + retry
+    return out
+
+
+def _norm_versions(pin):
+    """A row of a pin table as a tuple (None stays None, and so does a missing version inside it), so that a list and a tuple compare equal."""
+    if pin is None:
+        return None
+    return tuple(None if v is None else (tuple(v) if isinstance(v, (list, tuple)) else v) for v in pin)
+
+
+def _pin_table_changes(table):
+    """One row for every path whose accepted versions differ between main's SONAR_CODE_PINS and head's table."""
+    out = []
     for path in sorted(set(SONAR_CODE_PINS) | set(table)):
         mine, theirs = SONAR_CODE_PINS.get(path), table.get(path)
-        norm = lambda pin: None if pin is None else tuple(None if v is None else tuple(v) for v in pin)      # noqa: E731
-        if norm(mine) != norm(theirs):
-            what = 'the pin table: the pinned code file %s' % ('added to the table' if mine is None else 'removed from the table' if theirs is None
-                                                                else 'has other accepted versions')
+        if _norm_versions(mine) != _norm_versions(theirs):
+            what = 'the pin table: the pinned code file %s' % _table_change(mine, theirs, 'added to the table', 'removed from the table', 'has other accepted versions')
             out.append((path, what, 'table', 'the versions of this file that main\'s gate will accept change'))
-    listing = read_pin_table(head.read(entry, MAX_BLOB), 'SONAR_CI_LISTING')
-    if listing is None:
-        out.append(('tools/dashboard/gate.py', 'the admitted listing of tools/ci', 'table', 'the table of paths that main\'s gate admits under tools/ci/ cannot be '
-                                                                                            'read from head\'s gate.py as one dict literal, so which paths main will admit cannot be compared'))
-        return out + retry
+    return out
+
+
+def _listing_changes(listing):
+    """One row for every path whose admitted type differs between main's SONAR_CI_LISTING and head's."""
+    out = []
     for path in sorted(set(SONAR_CI_LISTING) | set(listing)):
         mine, theirs = SONAR_CI_LISTING.get(path), listing.get(path)
-        norm = lambda pin: None if pin is None else tuple(pin)      # noqa: E731
-        if norm(mine) != norm(theirs):
-            what = 'the admitted listing of tools/ci: the path %s' % ('added to the listing' if mine is None else 'removed from the listing' if theirs is None
-                                                                      else 'has another admitted type')
-            out.append(('tools/ci/' + path, what, 'table', 'the paths that main\'s gate admits under tools/ci/ change'))
-    return out + retry
+        if _norm_versions(mine) != _norm_versions(theirs):
+            what = 'the admitted listing of tools/ci: the path %s' % _table_change(mine, theirs, 'added to the listing', 'removed from the listing', 'has another admitted type')
+            out.append((TOOLS_CI_PREFIX + path, what, 'table', 'the paths that main\'s gate admits under tools/ci/ change'))
+    return out
 
 
 def _pinned_meaning(kind, how, b, h):
@@ -4677,7 +5419,7 @@ def _pinned_meaning(kind, how, b, h):
     if h is not None and h.mode != '100644':
         return ('its mode is %s: the gate refuses a pinned %s that is not a regular file of mode 100644 (SA-PIN)'
                 % (ascii(h.mode), 'workflow' if kind == 'workflow' else 'copy'))
-    if how == 'mode changed':
+    if how == HOW_MODE_CHANGED and b is not None:
         return ('its mode changed from %s to %s and its content did not: %s'
                 % (ascii(b.mode), ascii(h.mode), 'the workflow is the same text' if kind == 'workflow'
                    else 'the versions of the Sonar consumer workflow that main\'s gate will accept do not change'))
@@ -4755,7 +5497,43 @@ SONAR_CI_LISTING = {
 
 def _sonar_files(tree):
     """The names of the files directly under tools/ci/ in `tree`."""
-    return {e.path[len('tools/ci/'):] for e in tree.entries() if e.path.startswith('tools/ci/') and '/' not in e.path[len('tools/ci/'):]}
+    return {e.path[len(TOOLS_CI_PREFIX):] for e in tree.entries() if e.path.startswith(TOOLS_CI_PREFIX) and '/' not in e.path[len(TOOLS_CI_PREFIX):]}
+
+
+def _import_refs(node, stems):
+    """The tools/ci files that an `import a.b` statement names."""
+    found = set()
+    for alias in node.names:
+        parts = alias.name.split('.')
+        if parts[0] in stems:
+            found.add(parts[0] + '.py')
+        elif parts[:2] == ['tools', 'ci'] and len(parts) > 2 and parts[2] in stems:
+            found.add(parts[2] + '.py')
+    return found
+
+
+def _import_from_names(node):
+    """The module names that a `from x import y` statement may bring in (a relative import, tools.ci.x, or a top-level module)."""
+    base = (node.module or '').split('.')
+    if node.level >= 1 and not node.module:
+        return [a.name for a in node.names]
+    if node.level >= 1:
+        return [base[0]]
+    if base[:2] == ['tools', 'ci']:
+        return [base[2]] if len(base) > 2 else [a.name for a in node.names]
+    if base == ['tools']:
+        return []
+    return [base[0]]
+
+
+def _literal_ref(text, files, exists, found, other):
+    """A string literal that is a sibling's file name or `tools/ci/<name>` (found), or the path of an existing file elsewhere (other)."""
+    if text in files:
+        found.add(text)
+    elif text.startswith(TOOLS_CI_PREFIX) and text[len(TOOLS_CI_PREFIX):] in files:
+        found.add(text[len(TOOLS_CI_PREFIX):])
+    elif '.' in text and 0 < len(text) < 200 and not re.search(r'[\s*?\[\]{}$]', text) and not text.startswith('/') and exists(text):
+        other.add(text)
 
 
 def _sonar_refs(source, files, exists):
@@ -4766,33 +5544,11 @@ def _sonar_refs(source, files, exists):
     module = ast.parse(source)
     for node in ast.walk(module):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                parts = alias.name.split('.')
-                if parts[0] in stems:
-                    found.add(parts[0] + '.py')
-                elif parts[:2] == ['tools', 'ci'] and len(parts) > 2 and parts[2] in stems:
-                    found.add(parts[2] + '.py')
+            found.update(_import_refs(node, stems))
         elif isinstance(node, ast.ImportFrom):
-            base = (node.module or '').split('.')
-            if node.level >= 1 and not node.module:
-                names = [a.name for a in node.names]
-            elif node.level >= 1:
-                names = [base[0]]
-            elif base[:2] == ['tools', 'ci']:
-                names = [base[2]] if len(base) > 2 else [a.name for a in node.names]
-            elif base == ['tools']:
-                names = []
-            else:
-                names = [base[0]]
-            found.update(n + '.py' for n in names if n in stems)
+            found.update(n + '.py' for n in _import_from_names(node) if n in stems)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            text = node.value
-            if text in files:
-                found.add(text)
-            elif text.startswith('tools/ci/') and text[len('tools/ci/'):] in files:
-                found.add(text[len('tools/ci/'):])
-            elif '.' in text and 0 < len(text) < 200 and not re.search(r'[\s*?\[\]{}$]', text) and not text.startswith('/') and exists(text):
-                other.add(text)
+            _literal_ref(node.value, files, exists, found, other)
     for node in module.body:
         if (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'MODULES' for t in node.targets)
                 and isinstance(node.value, (ast.Tuple, ast.List)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.value.elts)):
@@ -4824,7 +5580,7 @@ def sonar_code_closure(tree, entry=SONAR_CODE_ENTRY):
             problems.append('%s cannot be parsed (%s)' % (ascii(path), type(exc).__name__))
             continue
         other.update(outside)
-        queue.extend('tools/ci/' + name for name in sorted(found))
+        queue.extend(TOOLS_CI_PREFIX + name for name in sorted(found))
     return seen, other, problems
 
 
@@ -4850,7 +5606,7 @@ def _listing_kind(entry):
 
 def sonar_ci_listing(tree):
     """{path relative to tools/ci/: kind} for every non-directory entry under tools/ci/, at any depth."""
-    prefix = 'tools/ci/'
+    prefix = TOOLS_CI_PREFIX
     return {e.path[len(prefix):]: _listing_kind(e) for e in tree.entries() if e.path.startswith(prefix)}
 
 
@@ -4931,9 +5687,9 @@ def check_ci_listing(head, rep, listing=None, pins=None):
     reserved = set(sys.stdlib_module_names)
     if head.get(SONAR_CODE_ENTRY) is not None:
         reserved |= sonar_imported_names(head)
-    pinned_files = {p[len('tools/ci/'):] for p in pins if p.startswith('tools/ci/') and _accepted(pins[p])}
+    pinned_files = {p[len(TOOLS_CI_PREFIX):] for p in pins if p.startswith(TOOLS_CI_PREFIX) and _accepted(pins[p])}
     for rel, kind in sorted(sonar_ci_listing(head).items()):
-        path = 'tools/ci/' + rel
+        path = TOOLS_CI_PREFIX + rel
         admitted = _accepted(listing.get(rel, (None, None)))
         if kind not in admitted:
             rep.fail(R_SA_LISTING, path, 'is %s under tools/ci/ and main\'s admitted listing does not have it with this type (current and next): '
@@ -4985,16 +5741,26 @@ def _retry_hash_changes(source):
         return []                        # a gate.py that does not parse is named once, by the table line
     theirs = read_retry_hashes(source)
     if theirs is None:
-        return [('tools/dashboard/gate.py', 'the retry job hashes', 'table', 'SONAR_RETRY_JOB_HASHES cannot be read from head\'s gate.py as a tuple of two '
+        return [(TOOLS_GATE_PY, 'the retry job hashes', 'table', 'SONAR_RETRY_JOB_HASHES cannot be read from head\'s gate.py as a tuple of two '
                                                                              'hashes (or None), so which versions of the retry job main will accept cannot be compared')]
     if tuple(theirs) == tuple(SONAR_RETRY_JOB_HASHES):
         return []
-    return [('tools/dashboard/gate.py', 'the retry job hashes: the accepted versions of the retry job differ from main\'s',
+    return [(TOOLS_GATE_PY, 'the retry job hashes: the accepted versions of the retry job differ from main\'s',
              'table', 'the versions of the retry job that main\'s gate will accept change')]
 
 
 def _accepted(pin):
     return [v for v in pin if v is not None]
+
+
+def _check_pinned_code_file(head, rep, path, entry, accepted):
+    if not entry.is_blob():
+        rep.fail(R_SA_CODE, path, 'the pinned file must be a regular file, not mode %s' % ascii(entry.mode))
+        return
+    version = (hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode)
+    if tuple(version) not in [tuple(a) for a in accepted]:
+        rep.fail(R_SA_CODE, path, 'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
+                 'tools pull request first, then this file in a later one')
 
 
 def check_pinned_code(head, rep, pins=None):
@@ -5005,15 +5771,8 @@ def check_pinned_code(head, rep, pins=None):
     for path in sorted(pins):
         accepted = _accepted(pins[path])
         entry = head.get(path)
-        if entry is None or not accepted:
-            continue
-        if not entry.is_blob():
-            rep.fail(R_SA_CODE, path, 'the pinned file must be a regular file, not mode %s' % ascii(entry.mode))
-            continue
-        version = (hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode)
-        if tuple(version) not in [tuple(a) for a in accepted]:
-            rep.fail(R_SA_CODE, path, 'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
-                     'tools pull request first, then this file in a later one')
+        if entry is not None and accepted:
+            _check_pinned_code_file(head, rep, path, entry, accepted)
     if head.get(SONAR_CODE_ENTRY) is not None:
         paths, _other, problems = sonar_code_closure(head)
         for problem in problems:
@@ -5054,6 +5813,18 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
     check_pinned_files(head, rep, None if sonar_templates is None else (lambda path: sonar_templates))
     check_pinned_code(head, rep)
     check_ci_listing(head, rep)
+    refused = _other_chars_refused(head, rep)
+    for e in head.entries():
+        if not e.is_blob() or e.path in refused or not re.fullmatch(r'\.github/workflows/[^/]+\.ya?ml', e.path, re.IGNORECASE):
+            continue
+        if e.path == TRUSTED_PATH:
+            _check_trusted_unchanged(head, e, rep, trusted_templates)
+            continue
+        _spoof_workflow(head, e, rep)
+
+
+def _other_chars_refused(head, rep):
+    """Every blob under .github/ other than the two dashboard workflows is printable ASCII plus LF; the paths that are not (reported) are returned."""
     refused = set()
     for e in head.entries():
         if e.is_blob() and e.path.startswith(GITHUB_DIR + '/') and e.path not in (WORKFLOW_PATH, TRUSTED_PATH):
@@ -5061,69 +5832,90 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
             if message is not None:
                 rep.fail(R_WF_OTHER_CHARS, e.path, message)
                 refused.add(e.path)
-    for e in head.entries():
-        if not e.is_blob() or e.path in refused or not re.fullmatch(r'\.github/workflows/[^/]+\.ya?ml', e.path, re.IGNORECASE):
+    return refused
+
+
+def _spoof_workflow(head, e, rep):
+    """One workflow other than dashboard-trusted.yml: control names, permissions, triggers, the workflow name and each job."""
+    owner = e.path == WORKFLOW_PATH
+    text = head.read(e, MAX_BLOB).decode('utf-8', 'replace')
+    if not owner:
+        _spoof_control_names(text, e.path, rep)
+    try:
+        doc = parse_yaml(text)
+    except YamlError:
+        rep.fail(R_WF_SPOOF, e.path, 'the workflow cannot be read by the restricted YAML reader, so its names cannot be checked')
+        return
+    if not isinstance(doc, dict):
+        return
+    _spoof_permissions(doc, e.path, rep)
+    sonar_shape = e.path == SONAR_ANALYSIS_PATH       # this file is held to its one shape whatever its trigger
+    if sonar_shape:
+        for problem in sonar_analysis_problems(doc):
+            rep.fail(R_WF_SPOOF, e.path, problem)
+    if e.path != SONAR_ANALYSIS_PATH:
+        for problem in scope_problems(doc, text):
+            rep.fail(R_WF_SONAR_SCOPE, e.path, problem)
+    _spoof_triggers(doc, e.path, sonar_shape, rep)
+    wname = doc.get('name')
+    _spoof_workflow_name(e.path, wname, rep)
+    jobs = doc.get('jobs') if isinstance(doc.get('jobs'), dict) else {}
+    for job_id, job in jobs.items():
+        if isinstance(job, dict):
+            _spoof_job(e.path, job_id, job, wname, owner, rep)
+
+
+def _spoof_control_names(text, path, rep):
+    """No workflow but the owner's holds a part of a control's check name in its text (after the folding)."""
+    folded = _fold(text)
+    for part in CONTROL_NAME_PARTS:
+        if part in folded:
+            rep.fail(R_WF_SPOOF, path, 'the file text holds %s' % ascii(part))
+
+
+def _spoof_permissions(doc, path, rep):
+    """The top-level permissions: read-only values and the key itself (a missing key is the repository default)."""
+    for problem in _permission_problems(doc.get('permissions')):
+        rep.fail(R_WF_SPOOF, path, 'top-level ' + problem)
+    if 'permissions' not in doc or doc.get('permissions') not in ({}, 'read-all') and not (
+            isinstance(doc.get('permissions'), dict) and all(v in ('read', 'none') for v in doc['permissions'].values())):
+        rep.fail(R_WF_SPOOF, path, 'a top-level permissions key with {} or read-only values is required')
+
+
+def _spoof_triggers(doc, path, sonar_shape, rep):
+    """pull_request_target and workflow_run are reserved for the trusted workflow, except the consumer in its one shape."""
+    for trigger in _on_triggers(doc):
+        if trigger == 'workflow_run' and sonar_shape and doc.get('on') == SONAR_ANALYSIS_ON:
             continue
-        if e.path == TRUSTED_PATH:
-            _check_trusted_unchanged(head, e, rep, trusted_templates)
-            continue
-        owner = e.path == WORKFLOW_PATH
-        raw = head.read(e, MAX_BLOB)
-        text = raw.decode('utf-8', 'replace')
-        folded = _fold(text)
-        for part in CONTROL_NAME_PARTS if not owner else ():
-            if part in folded:
-                rep.fail(R_WF_SPOOF, e.path, 'the file text holds %s' % ascii(part))
-        try:
-            doc = parse_yaml(text)
-        except YamlError:
-            rep.fail(R_WF_SPOOF, e.path, 'the workflow cannot be read by the restricted YAML reader, so its names cannot be checked')
-            continue
-        if not isinstance(doc, dict):
-            continue
-        for problem in _permission_problems(doc.get('permissions')):
-            rep.fail(R_WF_SPOOF, e.path, 'top-level ' + problem)
-        if 'permissions' not in doc or doc.get('permissions') not in ({}, 'read-all') and not (
-                isinstance(doc.get('permissions'), dict) and all(v in ('read', 'none') for v in doc['permissions'].values())):
-            rep.fail(R_WF_SPOOF, e.path, 'a top-level permissions key with {} or read-only values is required')
-        sonar_shape = e.path == SONAR_ANALYSIS_PATH       # this file is held to its one shape whatever its trigger
-        if sonar_shape:
-            for problem in sonar_analysis_problems(doc):
-                rep.fail(R_WF_SPOOF, e.path, problem)
-        if e.path != SONAR_ANALYSIS_PATH:
-            for problem in scope_problems(doc, text):
-                rep.fail(R_WF_SONAR_SCOPE, e.path, problem)
-        for trigger in _on_triggers(doc):
-            if trigger == 'workflow_run' and sonar_shape and doc.get('on') == SONAR_ANALYSIS_ON:
-                continue
-            if trigger in ('pull_request_target', 'workflow_run'):
-                rep.fail(R_WF_SPOOF, e.path, 'the trigger %s is reserved for the trusted workflow' % ascii(trigger))
-        wname = doc.get('name')
-        if wname is not None and (not isinstance(wname, str) or '${{' in wname):
-            rep.fail(R_WF_SPOOF, e.path, 'the workflow name must be a literal')
-        if isinstance(wname, str) and e.path != SONAR_COVERAGE_PATH and _squash(wname) == _squash(SONAR_COVERAGE_NAME):
-            rep.fail(R_WF_SPOOF, e.path, 'the workflow name %s is reserved for sonar-coverage.yml, the one workflow sonar-analysis.yml listens for' % ascii(wname))
-        if e.path == SONAR_COVERAGE_PATH and wname != SONAR_COVERAGE_NAME:
-            rep.fail(R_WF_SPOOF, e.path, 'the workflow name must be exactly %s' % ascii(SONAR_COVERAGE_NAME))
-        jobs = doc.get('jobs') if isinstance(doc.get('jobs'), dict) else {}
-        for job_id, job in jobs.items():
-            if not isinstance(job, dict):
-                continue
-            jname = job.get('name', job_id)
-            allowed = ALLOWED_DYNAMIC_JOB_NAMES.get((e.path, job_id))
-            if not isinstance(jname, str) or ('${{' in jname and jname != allowed):
-                rep.fail(R_WF_SPOOF, e.path, 'the name of job %s must be a literal' % ascii(job_id))
-            reported = {_fold(jname), _fold(job_id)}
-            if isinstance(wname, str):
-                reported.add(_fold('%s / %s' % (wname, jname)))
-            if any(_fold(n) in reported for n in (TRUSTED_CHECK_NAME,) + (() if owner else (DASHBOARD_CHECK_NAME,))):
-                rep.fail(R_WF_SPOOF, e.path, 'job %s reports a required-check name' % ascii(job_id))
-            if 'uses' in job and (e.path, job_id, job['uses']) not in ALLOWED_JOB_USES:
-                rep.fail(R_WF_SPOOF, e.path, 'job %s calls a reusable workflow' % ascii(job_id))
-            for problem in _job_permission_problems(e.path, job_id, job.get('permissions')):
-                rep.fail(R_WF_SPOOF, e.path, 'job %s: %s' % (ascii(job_id), problem))
-            if isinstance(job.get('strategy'), dict) and 'matrix' in job['strategy'] and 'name' not in job:
-                rep.fail(R_WF_SPOOF, e.path, 'job %s is a matrix job without an explicit name' % ascii(job_id))
+        if trigger in ('pull_request_target', 'workflow_run'):
+            rep.fail(R_WF_SPOOF, path, 'the trigger %s is reserved for the trusted workflow' % ascii(trigger))
+
+
+def _spoof_workflow_name(path, wname, rep):
+    if wname is not None and (not isinstance(wname, str) or '${{' in wname):
+        rep.fail(R_WF_SPOOF, path, 'the workflow name must be a literal')
+    if isinstance(wname, str) and path != SONAR_COVERAGE_PATH and _squash(wname) == _squash(SONAR_COVERAGE_NAME):
+        rep.fail(R_WF_SPOOF, path, 'the workflow name %s is reserved for sonar-coverage.yml, the one workflow sonar-analysis.yml listens for' % ascii(wname))
+    if path == SONAR_COVERAGE_PATH and wname != SONAR_COVERAGE_NAME:
+        rep.fail(R_WF_SPOOF, path, 'the workflow name must be exactly %s' % ascii(SONAR_COVERAGE_NAME))
+
+
+def _spoof_job(path, job_id, job, wname, owner, rep):
+    jname = job.get('name', job_id)
+    allowed = ALLOWED_DYNAMIC_JOB_NAMES.get((path, job_id))
+    if not isinstance(jname, str) or ('${{' in jname and jname != allowed):
+        rep.fail(R_WF_SPOOF, path, 'the name of job %s must be a literal' % ascii(job_id))
+    reported = {_fold(jname), _fold(job_id)}
+    if isinstance(wname, str):
+        reported.add(_fold('%s / %s' % (wname, jname)))
+    if any(_fold(n) in reported for n in (TRUSTED_CHECK_NAME,) + (() if owner else (DASHBOARD_CHECK_NAME,))):
+        rep.fail(R_WF_SPOOF, path, 'job %s reports a required-check name' % ascii(job_id))
+    if 'uses' in job and (path, job_id, job['uses']) not in ALLOWED_JOB_USES:
+        rep.fail(R_WF_SPOOF, path, 'job %s calls a reusable workflow' % ascii(job_id))
+    for problem in _job_permission_problems(path, job_id, job.get('permissions')):
+        rep.fail(R_WF_SPOOF, path, 'job %s: %s' % (ascii(job_id), problem))
+    if isinstance(job.get('strategy'), dict) and 'matrix' in job['strategy'] and 'name' not in job:
+        rep.fail(R_WF_SPOOF, path, 'job %s is a matrix job without an explicit name' % ascii(job_id))
 
 
 # ---------------------------------------------------------------------------------------
@@ -5135,7 +5927,7 @@ R_LR_INPUT = rule('LR-INPUT', 'a file the offline lock review needs is missing i
 R_LR_WIDEN = rule('LR-POLICY-WIDEN', "head's review policy adds or changes licences, registry keys or exceptions in a PR that also changes the lock, stamp or package.json")
 
 POLICY_PATH = 'tools/dashboard/review-policy.json'
-LOCK_REVIEW_FILES = (('package-lock.json', APP_LOCK, 'lock'), ('package-lock.review.json', STAMP, 'stamp'), ('package.json', APP_PKG, 'package-json'))
+LOCK_REVIEW_FILES = ((FILE_PACKAGE_LOCK, APP_LOCK, 'lock'), (FILE_LOCK_STAMP, STAMP, 'stamp'), (FILE_PACKAGE_JSON, APP_PKG, 'package-json'))
 
 
 def policy_widening(base_obj, head_obj):
@@ -5171,7 +5963,7 @@ def policy_inputs(base, head):
             continue
         try:
             objs.append(strict_json(tree.read(entry, MAX_BLOB), MAX_BLOB))
-        except (ValueError, UnicodeDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             objs.append(False)
     return objs[0], objs[1]
 
@@ -5201,70 +5993,90 @@ def run_lock_review(base, head, rep, today, script=None):
         raise CannotCheck('lock_review.py is not present in this checkout')
     scratch = tempfile.mkdtemp(prefix='gate-lock-review-')
     try:
-        def put(tree, path, where, name):
-            entry = tree.get(path)
-            if entry is None:
-                return None
-            if not entry.is_blob():
-                rep.fail(R_LR_INPUT, path, 'a symbolic link, gitlink or other non-file entry is not a review input')
-                return None
-            target = os.path.join(scratch, where, name)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd, tree.read(entry, MAX_BLOB))
-            finally:
-                os.close(fd)
-            return target
-        policy = put(head, POLICY_PATH, 'head', 'review-policy.json')
-        if policy is None:
-            if head.get(POLICY_PATH) is None:
-                rep.fail(R_LR_INPUT, POLICY_PATH, 'missing in head')
-            return
-        base_policy = put(base, POLICY_PATH, 'base', 'review-policy.json')
-        argv = ['/usr/bin/python3', '-I', '-B', str(script), '--offline', '--ci', '--today', today, '--policy', policy]
-        if base_policy is not None:
-            argv += ['--base-policy', base_policy]
-        unchanged = True
-        for name, path, option in LOCK_REVIEW_FILES:
-            head_file, base_file = put(head, path, 'head', name), put(base, path, 'base', name)
-            argv += ['--' + option, head_file or 'none', '--base-' + option, base_file or 'none']
-            if base.blob_id(path) != head.blob_id(path):
-                unchanged = False
-        if base_policy is not None:
-            try:
-                with open(base_policy, 'rb') as base_fh, open(policy, 'rb') as head_fh:
-                    widening = policy_widening(strict_json(base_fh.read(), MAX_BLOB), strict_json(head_fh.read(), MAX_BLOB))
-            except (ValueError, UnicodeDecodeError, OSError):
-                widening = [('exception', 'a policy is not strict JSON')]
-                unchanged = False
-            kinds = {k for k, _ in widening}
-            if not widening:
-                pass
-            elif 'licence' in kinds or not unchanged:
-                for kind, message in widening:
-                    if kind == 'licence' or not unchanged:
-                        rep.fail(R_LR_WIDEN, POLICY_PATH, message + (' (a blanket licence addition fails in every PR; use a per-package exception record)'
-                                                                   if kind == 'licence' else ' in a PR that also changes the lock, stamp or package.json'))
-            if unchanged and any(k != 'licence' for k in kinds):
-                rep.notice('policy-only change: %d widening(s) (%s): the reviewed route of Appendix A; nothing in it is used by itself, '
-                           'the lock is judged from base' % (len(widening), '; '.join(m for k, m in widening if k != 'licence')))
-        box = _box()
-        try:
-            proc = box.run_program(argv, cwd=scratch, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, stdin=box.DEVNULL,
-                                   stdout=box.PIPE, stderr=box.PIPE, timeout=300)
-        except (OSError, box.SubprocessError, box.BoxError) as exc:
-            raise CannotCheck('lock_review.py could not run: %s' % exc)
-        out = proc.stdout.decode('utf-8', 'replace').splitlines()
-        if proc.returncode == 0:
-            return
-        if proc.returncode != 1:
-            raise CannotCheck('lock_review.py exited %d: %s' % (proc.returncode, ' | '.join(out[:3])[:160]))
-        lines = [l for l in out if l.startswith('FAIL ')] or ['FAIL (no detail)']
-        for line in lines[:50]:
-            rep.fail(R_LR_BLOCK, 'lock_review', line[:200])
+        _lock_review_in(base, head, rep, today, script, scratch)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _stage_review_input(rep, scratch, tree, path, where, name):
+    """Copy one blob of a tree into the scratch directory as a data file (None when it is absent or not a regular file)."""
+    entry = tree.get(path)
+    if entry is None:
+        return None
+    if not entry.is_blob():
+        rep.fail(R_LR_INPUT, path, 'a symbolic link, gitlink or other non-file entry is not a review input')
+        return None
+    target = os.path.join(scratch, where, name)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, tree.read(entry, MAX_BLOB))
+    finally:
+        os.close(fd)
+    return target
+
+
+def _lock_review_in(base, head, rep, today, script, scratch):
+    policy = _stage_review_input(rep, scratch, head, POLICY_PATH, 'head', 'review-policy.json')
+    if policy is None:
+        if head.get(POLICY_PATH) is None:
+            rep.fail(R_LR_INPUT, POLICY_PATH, 'missing in head')
+        return
+    base_policy = _stage_review_input(rep, scratch, base, POLICY_PATH, 'base', 'review-policy.json')
+    argv = ['/usr/bin/python3', '-I', '-B', str(script), '--offline', '--ci', '--today', today, '--policy', policy]
+    if base_policy is not None:
+        argv += ['--base-policy', base_policy]
+    unchanged = True
+    for name, path, option in LOCK_REVIEW_FILES:
+        head_file = _stage_review_input(rep, scratch, head, path, 'head', name)
+        base_file = _stage_review_input(rep, scratch, base, path, 'base', name)
+        argv += ['--' + option, head_file or 'none', '--base-' + option, base_file or 'none']
+        if base.blob_id(path) != head.blob_id(path):
+            unchanged = False
+    if base_policy is not None:
+        _policy_widening_report(rep, base_policy, policy, unchanged)
+    _lock_review_program(rep, argv, scratch)
+
+
+def _widening_findings(rep, widening, unchanged):
+    for kind, message in widening:
+        if kind == 'licence' or not unchanged:
+            rep.fail(R_LR_WIDEN, POLICY_PATH, message + (' (a blanket licence addition fails in every PR; use a per-package exception record)'
+                                                       if kind == 'licence' else ' in a PR that also changes the lock, stamp or package.json'))
+
+
+def _policy_widening_report(rep, base_policy, policy, unchanged):
+    """The findings and the notice about a head policy that widens base's; a policy that is not strict JSON counts as a widening of the lock-changing kind."""
+    try:
+        with open(base_policy, 'rb') as base_fh, open(policy, 'rb') as head_fh:
+            widening = policy_widening(strict_json(base_fh.read(), MAX_BLOB), strict_json(head_fh.read(), MAX_BLOB))
+    except (ValueError, OSError):
+        widening = [('exception', 'a policy is not strict JSON')]
+        unchanged = False
+    kinds = {k for k, _ in widening}
+    if widening and ('licence' in kinds or not unchanged):
+        _widening_findings(rep, widening, unchanged)
+    if unchanged and any(k != 'licence' for k in kinds):
+        rep.notice('policy-only change: %d widening(s) (%s): the reviewed route of Appendix A; nothing in it is used by itself, '
+                   'the lock is judged from base' % (len(widening), '; '.join(m for k, m in widening if k != 'licence')))
+
+
+def _lock_review_program(rep, argv, scratch):
+    """Run main's lock_review.py over the staged files; its FAIL lines become findings."""
+    box = _box()
+    try:
+        proc = box.run_program(argv, cwd=scratch, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, stdin=box.DEVNULL,
+                               stdout=box.PIPE, stderr=box.PIPE, timeout=300)
+    except (OSError, box.SubprocessError, box.BoxError) as exc:
+        raise CannotCheck('lock_review.py could not run: %s' % exc)
+    out = proc.stdout.decode('utf-8', 'replace').splitlines()
+    if proc.returncode == 0:
+        return
+    if proc.returncode != 1:
+        raise CannotCheck('lock_review.py exited %d: %s' % (proc.returncode, ' | '.join(out[:3])[:160]))
+    lines = [l for l in out if l.startswith('FAIL ')] or ['FAIL (no detail)']
+    for line in lines[:50]:
+        rep.fail(R_LR_BLOCK, 'lock_review', line[:200])
 
 
 # ---------------------------------------------------------------------------------------
@@ -5282,8 +6094,8 @@ def open_tree(args, which='head'):
 
 def load_templates(current_arg, next_arg, relative):
     current_path = current_arg or str(REPO_ROOT / relative)
-    next_path = next_arg or current_path + '.next'
-    return Templates(read_template(current_path), read_template(next_path), relative, relative + '.next')
+    next_path = next_arg or current_path + NEXT_SUFFIX
+    return Templates(read_template(current_path), read_template(next_path), relative, relative + NEXT_SUFFIX)
 
 
 def build_parser():
@@ -5335,81 +6147,149 @@ def absolute_arguments(args):
     return args
 
 
+def read_file_nofollow(path, limit):
+    """The bytes of a regular file, at most `limit` of them, opened without following a symbolic link at its last component."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+    except OSError as exc:
+        raise CannotCheck('cannot open %s: %s' % (ascii(str(path)), exc.strerror or type(exc).__name__))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise CannotCheck('%s is not a regular file of at most %d bytes' % (ascii(str(path)), limit))
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise CannotCheck('%s grew past %d bytes while it was read' % (ascii(str(path)), limit))
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_file_replacing(path, data):
+    """Write `data` to a new private file in the directory of `path` and rename it over `path`: a symbolic link at `path` is replaced by the
+    file, never written through, and an existing file is replaced whole (no half-written output is ever visible at `path`)."""
+    directory = os.path.dirname(path) or '.'
+    try:
+        fd, temporary = tempfile.mkstemp(prefix='.gate-output-', dir=directory)
+    except OSError as exc:
+        raise CannotCheck('cannot write %s: %s' % (ascii(str(path)), exc.strerror or type(exc).__name__))
+    done = False
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+        os.replace(temporary, path)
+        done = True
+    except OSError as exc:
+        raise CannotCheck('cannot write %s: %s' % (ascii(str(path)), exc.strerror or type(exc).__name__))
+    finally:
+        if not done:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _command_workflow_template(args):
+    if not args.source:
+        raise CannotCheck('--source is required')
+    masked, _ = mask_workflow(read_file_nofollow(args.source, MAX_BLOB).decode('utf-8'))
+    if args.out:
+        write_file_replacing(args.out, masked.encode('utf-8'))
+    else:
+        sys.stdout.write(masked)
+
+
+def _command_tree_inventory(args, rep):
+    if not args.root or not args.lock:
+        raise CannotCheck('--root and --lock are required')
+    lock = strict_json(read_file_nofollow(args.lock, 64 * 1024 * 1024), 64 * 1024 * 1024)
+    manifest = tree_inventory(args.root, lock, rep)
+    if manifest is not None and not rep.findings and args.manifest_out:
+        write_file_replacing(args.manifest_out, (json.dumps(manifest, sort_keys=True, indent=0) + '\n').encode('utf-8'))
+
+
+def _command_workflow_pin(args, head, base, rep):
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    trusted = load_templates(args.trusted_template, args.trusted_template_next, TRUSTED_TEMPLATE_PATH)
+    check_name_spoofing(head, rep, trusted)
+    check_workflow_pin(head, rep, load_templates(args.template, args.template_next, TEMPLATE_PATH), token=token,
+                       skip_tags=args.no_tag_lookup)
+    check_trusted_workflow(head, rep, trusted, token=token, skip_tags=args.no_tag_lookup)
+
+
+def _command_sonar_pins(args, head, base, rep):
+    rep.info.extend(format_sonar_pins(sonar_code_table(head)))
+    rep.info.extend(format_sonar_listing(sonar_ci_listing(head)))
+    rep.info.extend(format_retry_hashes(head))
+
+
+def _command_plan(args, head, base, rep):
+    if args.toolchain_changed:
+        toolchain_changed(base, head, rep)
+        return
+    result = plan(base, head, rep)
+    rep.info.extend(format_plan(result))
+    if args.summary:
+        _append(args.summary, plan_summary(result))
+    if args.output:
+        _append(args.output, '\n'.join(format_plan(result)) + '\n')
+
+
+# command -> what it does with (args, head tree, base tree, report); the commands in BASE_COMMANDS are given a base tree too
+HEAD_COMMANDS = {
+    'agent-config': lambda args, head, base, rep: agent_config(head, rep),
+    'exact-pins': lambda args, head, base, rep: exact_pins(head, rep),
+    'register': lambda args, head, base, rep: register(head, rep),
+    'workflow-pin': _command_workflow_pin,
+    'svelte-docs': lambda args, head, base, rep: run_svelte_docs(head, rep, str(args.repo or REPO_ROOT), args.rev, args.today or utc_today(),
+                                                                 args.summary, args.base_rev),
+    'sonar-pins': _command_sonar_pins,
+    'policy-changed': lambda args, head, base, rep: policy_changed(base, head, rep),
+    'lock-review': lambda args, head, base, rep: run_lock_review(base, head, rep, args.today or utc_today()),
+    'plan': _command_plan,
+}
+BASE_COMMANDS = ('policy-changed', 'lock-review', 'plan')
+
+
+def _run_command(args, rep, trees):
+    """The command of `args`: returns the exit status of a command that has its own (workflow-template: 0), else None."""
+    guard = [REPO_ROOT, os.getcwd(), args.repo or REPO_ROOT, args.dir or REPO_ROOT, args.root or REPO_ROOT,
+             args.source or REPO_ROOT, args.out or REPO_ROOT, args.lock or REPO_ROOT, args.manifest_out or REPO_ROOT]
+    refuse_under_sandbox(guard)
+    if args.today is not None and parse_iso_day(args.today) is None:
+        raise CannotCheck('--today must be a calendar day YYYY-MM-DD')
+    cmd = args.command
+    if args.no_tag_lookup and cmd != 'workflow-pin':
+        raise CannotCheck('--no-tag-lookup belongs to workflow-pin only')
+    if cmd == 'workflow-template':
+        _command_workflow_template(args)
+        return 0
+    if cmd == 'tree-inventory':
+        _command_tree_inventory(args, rep)
+        return None
+    head = open_tree(args)
+    trees.append(head)
+    base = None
+    if cmd in BASE_COMMANDS:
+        base = open_tree(args, 'base')
+        trees.append(base)
+    HEAD_COMMANDS[cmd](args, head, base, rep)
+    return None
+
+
 def run(args):
     rep = Report()
     trees = []
+    code = None
     absolute_arguments(args)
     try:
-        guard = [REPO_ROOT, os.getcwd(), args.repo or REPO_ROOT, args.dir or REPO_ROOT, args.root or REPO_ROOT]
-        refuse_under_sandbox(guard)
-        if args.today is not None and parse_iso_day(args.today) is None:
-            raise CannotCheck('--today must be a calendar day YYYY-MM-DD')
-        cmd = args.command
-        if args.no_tag_lookup and cmd != 'workflow-pin':
-            raise CannotCheck('--no-tag-lookup belongs to workflow-pin only')
-        if cmd == 'workflow-template':
-            if not args.source:
-                raise CannotCheck('--source is required')
-            with open(args.source, encoding='utf-8') as fh:
-                masked, _ = mask_workflow(fh.read())
-            if args.out:
-                with open(args.out, 'w', encoding='utf-8', newline='\n') as fh:
-                    fh.write(masked)
-            else:
-                sys.stdout.write(masked)
-            return rep, 0
-        if cmd == 'tree-inventory':
-            if not args.root or not args.lock:
-                raise CannotCheck('--root and --lock are required')
-            with open(args.lock, 'rb') as fh:
-                lock = strict_json(fh.read(), 64 * 1024 * 1024)
-            manifest = tree_inventory(args.root, lock, rep)
-            if manifest is not None and not rep.findings and args.manifest_out:
-                with open(args.manifest_out, 'w', encoding='utf-8') as fh:
-                    json.dump(manifest, fh, sort_keys=True, indent=0)
-                    fh.write('\n')
-            return rep, None
-        head = open_tree(args)
-        trees.append(head)
-        if cmd == 'agent-config':
-            agent_config(head, rep)
-        elif cmd == 'exact-pins':
-            exact_pins(head, rep)
-        elif cmd == 'register':
-            register(head, rep)
-        elif cmd == 'workflow-pin':
-            token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
-            trusted = load_templates(args.trusted_template, args.trusted_template_next, TRUSTED_TEMPLATE_PATH)
-            check_name_spoofing(head, rep, trusted)
-            check_workflow_pin(head, rep, load_templates(args.template, args.template_next, TEMPLATE_PATH), token=token,
-                               skip_tags=args.no_tag_lookup)
-            check_trusted_workflow(head, rep, trusted, token=token, skip_tags=args.no_tag_lookup)
-        elif cmd == 'svelte-docs':
-            run_svelte_docs(head, rep, str(args.repo or REPO_ROOT), args.rev, args.today or utc_today(), args.summary, args.base_rev)
-        elif cmd == 'sonar-pins':
-            rep.info.extend(format_sonar_pins(sonar_code_table(head)))
-            rep.info.extend(format_sonar_listing(sonar_ci_listing(head)))
-            rep.info.extend(format_retry_hashes(head))
-        elif cmd == 'policy-changed':
-            base = open_tree(args, 'base')
-            trees.append(base)
-            policy_changed(base, head, rep)
-        elif cmd == 'lock-review':
-            base = open_tree(args, 'base')
-            trees.append(base)
-            run_lock_review(base, head, rep, args.today or utc_today())
-        elif cmd == 'plan':
-            base = open_tree(args, 'base')
-            trees.append(base)
-            if args.toolchain_changed:
-                toolchain_changed(base, head, rep)
-            else:
-                result = plan(base, head, rep)
-                rep.info.extend(format_plan(result))
-                if args.summary:
-                    _append(args.summary, plan_summary(result))
-                if args.output:
-                    _append(args.output, '\n'.join(format_plan(result)) + '\n')
+        code = _run_command(args, rep, trees)
     except CannotCheck as exc:
         rep.cannot(scrub(exc))
     except Exception as exc:
@@ -5417,7 +6297,7 @@ def run(args):
     finally:
         for t in trees:
             t.close()
-    return rep, None
+    return rep, code
 
 
 def main(argv=None):

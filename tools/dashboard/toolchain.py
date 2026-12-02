@@ -5,7 +5,8 @@ validate | provision node | lock | relock-check | clean | ci-notices | verify-no
 
 Helpers copied from tools/ci/toolchain.py (bounded_regular, extract_mise, bootstrap_mise,
 mise_environment, unique_json_object, verify_effective_config in shape) come from origin commit
-23ba920c5577171ed00c848b3169c9fb19d2893e (git blobs ORIGIN_BLOBS below, unchanged since ddb54bd).
+23ba920c5577171ed00c848b3169c9fb19d2893e (git blobs ORIGIN_BLOBS below: tools/ci/toolchain.py is as at that commit;
+tools/ci/supervisor.py is as at that commit with the cleanup handler of Supervisor.execute narrowed in PR 235).
 They differ from the originals only in the exception class (supervisor.CheckError), the local
 bounded runner `run` in place of tools.ci.run.run, and the interrupt check. Nothing is imported
 from tools/ci. A later security fix to the originals is NOT picked up: `ci-notices` prints a
@@ -54,8 +55,10 @@ MISE_BINARY_SIZE = 175698560
 ORIGIN_COMMIT = '23ba920c5577171ed00c848b3169c9fb19d2893e'
 ORIGIN_BLOBS = {
     'tools/ci/toolchain.py': '75f24a404d68b661c1c6fd9470343e1dc57ef9e4',
-    'tools/ci/supervisor.py': '4d2808172d8b2b032ef18bae9096e3470f242faa',
+    'tools/ci/supervisor.py': '080ec7d7c555a225df323737f159ed2ced81285e',
 }
+CI_TOOLCHAIN = 'tools/ci/toolchain.py'          # (the keys of ORIGIN_BLOBS above stay literals: the gate reads them)
+CI_SUPERVISOR = 'tools/ci/supervisor.py'
 CI_MISE_NAMES = ('MISE_URL', 'MISE_ARCHIVE_SHA', 'MISE_BINARY_SHA', 'MISE_MEMBER', 'MISE_BINARY_SIZE')
 
 NODE_SIGNER = '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356'
@@ -66,6 +69,7 @@ NODE_SYMLINKS = ('bin/npm', 'bin/npx')
 PLATFORM = 'linux-x64'
 MANIFEST_NAME = 'mise.toml'
 LOCK_NAME = 'mise.lock'
+CURL_HTTPS_ONLY = ('--proto', '=https', '--proto-redir', '=https')          # a download may follow only https links
 ARCHIVE_LIMIT = 64 * 1024 * 1024
 CONFIG_LIMIT = 16 * 1024
 SOURCE_LIMIT = 1024 * 1024
@@ -221,10 +225,10 @@ AREGTYPE ArgumentParser Assign AsyncFunctionDef Attribute BoxError BytesIO Call 
 FunctionDef Global HTTPRedirectHandler Import ImportFrom LOCK_EX LOCK_NB Lambda List ListComp Load M MatchAs MatchClass MatchMapping MatchStar Module Mount
 NODE_VERSION Name Nonlocal O_CLOEXEC O_CREAT O_DIRECTORY O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR O_WRONLY Path ProxyHandler REGTYPE ROOT
 Request RunSpec SHELLCHECK_VERSION STEPS SUPPRESS SYSTEM_PATH S_IFDIR S_IFLNK S_IFMT S_IFREG S_IMODE S_ISDIR S_ISLNK S_ISREG S_ISVTX Session
-Set SetComp Store Subscript TOMLDecodeError TOOL_TIMEOUT TarError TemporaryFile URLError X_OK __name__ __notes__ abspath access add
+Set SetComp Store Subscript TOMLDecodeError TOOL_TIMEOUT TarError TemporaryFile X_OK __name__ __notes__ abspath access add
 add_argument add_mutually_exclusive_group add_note add_parser add_subparsers app append arg asname attr avoids_symlink_attacks b64encode
 body build_opener cache check_interrupted chmod ci_pin_notice close command count ctx decode default_persistent detect_encoding digest
-dirname drained dump dumps encode endswith env environ error escape execute exists exit expected_env extend extractfile fdopen fetch file_digest
+dirname drained dump dumps encode endswith env environ escape execute exists exit expected_env extend extractfile fdopen fetch file_digest
 fileno finish finish_session flock flush fsdecode fsencode fstat fsync fullmatch func get getcwd getmembers getpid getpwuid getuid git_command
 git_subject github_path glob group hexdigest hosted hostname id image_id into is_absolute is_dir is_file is_relative_to is_symlink isdir
 isfile islink isreg issparse items iter_child_nodes join keyring keys keyword kwd_attrs level lexists listdir ljust loads local_record
@@ -341,6 +345,17 @@ def _fresh_container(value, bound_anywhere):
             and value.func.id not in bound_anywhere)
 
 
+def _rebinds(inner, identifier):
+    """Whether `inner` binds `identifier` in a way that is not a plain assignment (an argument, a def or class, an import, global or nonlocal, an except or match target)."""
+    return ((isinstance(inner, ast.arg) and inner.arg == identifier)
+            or (isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and inner.name == identifier)
+            or (isinstance(inner, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split('.')[0]) == identifier for a in inner.names))
+            or (isinstance(inner, (ast.Global, ast.Nonlocal)) and identifier in inner.names)
+            or (isinstance(inner, ast.ExceptHandler) and inner.name == identifier)
+            or (isinstance(inner, (ast.MatchAs, ast.MatchStar)) and inner.name == identifier)
+            or (isinstance(inner, ast.MatchMapping) and inner.rest == identifier))
+
+
 def _plain_container_target(node, parents, bound_anywhere, modules):
     """A subscript store or delete is allowed only on a name bound, in this function and only here, to a fresh container."""
     target = node.value
@@ -353,16 +368,75 @@ def _plain_container_target(node, parents, bound_anywhere, modules):
             continue
         if isinstance(inner, ast.Name) and inner.id == target.id and isinstance(inner.ctx, (ast.Store, ast.Del)):
             stores.append(inner)
-        elif ((isinstance(inner, ast.arg) and inner.arg == target.id)
-              or (isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and inner.name == target.id)
-              or (isinstance(inner, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split('.')[0]) == target.id for a in inner.names))
-              or (isinstance(inner, (ast.Global, ast.Nonlocal)) and target.id in inner.names)
-              or (isinstance(inner, ast.ExceptHandler) and inner.name == target.id)
-              or (isinstance(inner, (ast.MatchAs, ast.MatchStar)) and inner.name == target.id)
-              or (isinstance(inner, ast.MatchMapping) and inner.rest == target.id)):
+        elif _rebinds(inner, target.id):
             return False
     return bool(stores) and all(isinstance(parents.get(store), ast.Assign) and store in parents[store].targets
                                 and _fresh_container(parents[store].value, bound_anywhere) for store in stores)
+
+
+def _name_readable(node, name, parents, modules, found):
+    if node.id in DYNAMIC_NAMES or (node.id.startswith('__') and node.id not in PLAIN_DUNDER_NAMES):
+        return False
+    if node.id in modules:
+        # an imported module is only ever the left side of `.attribute`: it is never handed over as a value
+        parent = parents.get(node)
+        if not isinstance(node.ctx, ast.Load) or not isinstance(parent, ast.Attribute) or parent.value is not node:
+            return False
+    if node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+        found.append(node)
+    return True
+
+
+def _attribute_readable(node, name, found):
+    if (node.attr in DYNAMIC_ATTRIBUTES or node.attr in GATEWAY_ATTRIBUTES or node.attr not in READABLE_ATTRIBUTES
+            or (node.attr.startswith('_') and node.attr not in PLAIN_DUNDER_ATTRIBUTES)):
+        return False
+    if node.attr == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+        found.append(node)
+    return True
+
+
+def _import_readable(node, name, found):
+    if isinstance(node, ast.Import):
+        allowed = all(alias.name in READABLE_IMPORTS for alias in node.names)
+    else:
+        module = '.' * node.level + (node.module or '')
+        allowed = all((module, alias.name) in READABLE_FROM_IMPORTS for alias in node.names)
+    if not allowed:
+        return False
+    for alias in node.names:
+        if (alias.asname or alias.name.split('.')[0]) == name:
+            found.append(node)
+    return True
+
+
+def _binder(node, name, found):
+    """A node that binds `name` without being a name or an attribute (an argument, a def, a class, global, nonlocal, an except or match target)."""
+    if ((isinstance(node, ast.arg) and node.arg == name)
+            or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name)
+            or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
+            or (isinstance(node, ast.ExceptHandler) and node.name == name)
+            or (isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name)
+            or (isinstance(node, ast.MatchMapping) and node.rest == name)):
+        found.append(node)
+
+
+def _node_readable(node, name, parents, modules, bound_anywhere, found):
+    """False when this node makes the module not analysable; otherwise True, with every binding of `name` it holds added to `found`."""
+    if isinstance(node, ast.Name):
+        return _name_readable(node, name, parents, modules, found)
+    if isinstance(node, ast.Attribute):
+        return _attribute_readable(node, name, found)
+    if isinstance(node, ast.keyword):
+        return node.arg is not None and node.arg in READABLE_KEYWORDS
+    if isinstance(node, ast.MatchClass):
+        return not any(attribute not in READABLE_ATTRIBUTES for attribute in node.kwd_attrs)
+    if isinstance(node, ast.Subscript):
+        return not (isinstance(node.ctx, (ast.Store, ast.Del)) and not _plain_container_target(node, parents, bound_anywhere, modules))
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return _import_readable(node, name, found)
+    _binder(node, name, found)
+    return True
 
 
 def _bindings(tree, name):
@@ -372,54 +446,8 @@ def _bindings(tree, name):
     modules = _imported_modules(tree)
     bound_anywhere = _names_bound_anywhere(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            if node.id in DYNAMIC_NAMES or (node.id.startswith('__') and node.id not in PLAIN_DUNDER_NAMES):
-                return None
-            if node.id in modules:
-                # an imported module is only ever the left side of `.attribute`: it is never handed over as a value
-                parent = parents.get(node)
-                if not isinstance(node.ctx, ast.Load) or not isinstance(parent, ast.Attribute) or parent.value is not node:
-                    return None
-            if node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
-                found.append(node)
-        elif isinstance(node, ast.Attribute):
-            if (node.attr in DYNAMIC_ATTRIBUTES or node.attr in GATEWAY_ATTRIBUTES or node.attr not in READABLE_ATTRIBUTES
-                    or (node.attr.startswith('_') and node.attr not in PLAIN_DUNDER_ATTRIBUTES)):
-                return None
-            if node.attr == name and isinstance(node.ctx, (ast.Store, ast.Del)):
-                found.append(node)
-        elif isinstance(node, ast.keyword):
-            if node.arg is None or node.arg not in READABLE_KEYWORDS:
-                return None
-        elif isinstance(node, ast.MatchClass):
-            if any(attribute not in READABLE_ATTRIBUTES for attribute in node.kwd_attrs):
-                return None
-        elif isinstance(node, ast.Subscript):
-            if isinstance(node.ctx, (ast.Store, ast.Del)) and not _plain_container_target(node, parents, bound_anywhere, modules):
-                return None
-        elif isinstance(node, ast.arg) and node.arg == name:
-            found.append(node)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
-            found.append(node)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            if isinstance(node, ast.Import):
-                allowed = all(alias.name in READABLE_IMPORTS for alias in node.names)
-            else:
-                module = '.' * node.level + (node.module or '')
-                allowed = all((module, alias.name) in READABLE_FROM_IMPORTS for alias in node.names)
-            if not allowed:
-                return None
-            for alias in node.names:
-                if (alias.asname or alias.name.split('.')[0]) == name:
-                    found.append(node)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
-            found.append(node)
-        elif isinstance(node, ast.ExceptHandler) and node.name == name:
-            found.append(node)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
-            found.append(node)
-        elif isinstance(node, ast.MatchMapping) and node.rest == name:
-            found.append(node)
+        if not _node_readable(node, name, parents, modules, bound_anywhere, found):
+            return None
     return found
 
 
@@ -482,12 +510,13 @@ def ci_pin_differences(source):
 
 def origin_notices(ci_toolchain, ci_supervisor):
     notices = []
-    for path, data in (('tools/ci/toolchain.py', ci_toolchain), ('tools/ci/supervisor.py', ci_supervisor)):
+    for path, data in ((CI_TOOLCHAIN, ci_toolchain), (CI_SUPERVISOR, ci_supervisor)):
         if data is None:
             notices.append(f'origin: {path} is missing; the dashboard copy comes from {ORIGIN_COMMIT[:12]}')
         elif blob_id(data) != ORIGIN_BLOBS[path]:
-            notices.append(f'origin: {path} differs from commit {ORIGIN_COMMIT[:12]} named in the header of '
-                           'tools/dashboard/toolchain.py; read the diff and port a fix by hand')
+            notices.append(f'origin: {path} differs from the blob recorded in ORIGIN_BLOBS of tools/dashboard/toolchain.py '
+                           f'(origin commit {ORIGIN_COMMIT[:12]}; tools/ci/supervisor.py with its cleanup handler narrowed in PR 235); '
+                           'read the diff and port a fix by hand')
     return notices
 
 
@@ -500,8 +529,8 @@ def _read_optional(path, limit):
 
 def ci_notices(repo_root):
     root = Path(repo_root)
-    toolchain = _read_optional(root / 'tools/ci/toolchain.py', SOURCE_LIMIT)
-    supervisor_source = _read_optional(root / 'tools/ci/supervisor.py', SOURCE_LIMIT)
+    toolchain = _read_optional(root / CI_TOOLCHAIN, SOURCE_LIMIT)
+    supervisor_source = _read_optional(root / CI_SUPERVISOR, SOURCE_LIMIT)
     notices = []
     if toolchain is None:
         notices.append('mise pin: tools/ci/toolchain.py is missing or unreadable')
@@ -551,7 +580,7 @@ def validate(root=None, *, ci_pin_notice=False):
     validated_inputs(root)
     notices = []
     try:
-        source = config_bytes(root / 'tools/ci/toolchain.py', SOURCE_LIMIT)
+        source = config_bytes(root / CI_TOOLCHAIN, SOURCE_LIMIT)
         reasons = [f'mise pin: {reason}' for reason in ci_pin_differences(source)]
     except CheckError as exc:
         reasons = [f'mise pin: {exc}']
@@ -639,7 +668,7 @@ def bounded_download(url, destination, limit, supervisor, env, scratch):
     """Not a copied helper: the same bounded curl for the two small signature inputs of relock-check."""
     command = (SYSTEM_PYTHON, '-I', '-B', '-c', FILE_LIMITED_EXEC, str(limit),
                '/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error', '--location',
-               '--proto', '=https', '--proto-redir', '=https', '--max-redirs', '5',
+               *CURL_HTTPS_ONLY, '--max-redirs', '5',
                '--connect-timeout', '10', '--max-time', '60', '--max-filesize', str(limit),
                '--output', str(destination), '--', url)
     run(command, env, 65, supervisor, scratch=scratch)
@@ -902,6 +931,44 @@ def _safe_link(path, target):
     return not (resolved == '..' or resolved.startswith('../') or resolved.startswith('/'))
 
 
+def _directory_entry(fd, name, path, info, mode):
+    """(the entry, the open descriptor) of a directory opened without following links and compared with what was listed."""
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    again = os.fstat(child)
+    if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+        os.close(child)
+        raise CheckError(f'Directory was replaced while the root was read: {ascii(path)}')
+    return {'path': path, 'type': 'dir', 'mode': mode}, child
+
+
+def _link_entry(fd, name, path):
+    target = os.fsdecode(os.readlink(name, dir_fd=fd))
+    if not _safe_link(path, target):
+        raise CheckError(f'Symlink leaves the root: {ascii(path)}')
+    return {'path': path, 'type': 'symlink', 'target': target}
+
+
+def _list_directory(fd, prefix, hash_files, pending):
+    """[(path, entry)] of what `fd` holds; the directories found are appended to `pending` with their descriptors (opened, to be closed by the caller)."""
+    found = []
+    for name in os.listdir(fd):
+        path = prefix + name
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        kind = stat.S_IFMT(info.st_mode)
+        mode = stat.S_IMODE(info.st_mode)
+        if kind == stat.S_IFDIR:
+            entry, child = _directory_entry(fd, name, path, info, mode)
+            found.append((path, entry))
+            pending.append((child, path + '/', True))
+        elif kind == stat.S_IFLNK:
+            found.append((path, _link_entry(fd, name, path)))
+        elif kind == stat.S_IFREG:
+            found.append((path, _file_entry(fd, name, path, info, mode, hash_files)))
+        else:
+            raise CheckError(f'Device, FIFO or socket in the Node root: {ascii(path)}')
+    return found
+
+
 def walk_tree(root_fd, *, hash_files):
     """Entries of the tree below `root_fd` by lstat and O_NOFOLLOW: {path: entry}. No path is followed."""
     entries = {}
@@ -910,28 +977,8 @@ def walk_tree(root_fd, *, hash_files):
         while pending:
             fd, prefix, owned = pending.pop()
             try:
-                for name in os.listdir(fd):
-                    path = prefix + name
-                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    kind = stat.S_IFMT(info.st_mode)
-                    mode = stat.S_IMODE(info.st_mode)
-                    if kind == stat.S_IFDIR:
-                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
-                        again = os.fstat(child)
-                        if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
-                            os.close(child)
-                            raise CheckError(f'Directory was replaced while the root was read: {ascii(path)}')
-                        entries[path] = {'path': path, 'type': 'dir', 'mode': mode}
-                        pending.append((child, path + '/', True))
-                    elif kind == stat.S_IFLNK:
-                        target = os.fsdecode(os.readlink(name, dir_fd=fd))
-                        if not _safe_link(path, target):
-                            raise CheckError(f'Symlink leaves the root: {ascii(path)}')
-                        entries[path] = {'path': path, 'type': 'symlink', 'target': target}
-                    elif kind == stat.S_IFREG:
-                        entries[path] = _file_entry(fd, name, path, info, mode, hash_files)
-                    else:
-                        raise CheckError(f'Device, FIFO or socket in the Node root: {ascii(path)}')
+                for path, entry in _list_directory(fd, prefix, hash_files, pending):
+                    entries[path] = entry
             finally:
                 if owned:
                     os.close(fd)
@@ -984,7 +1031,7 @@ def read_manifest(directory):
     data = config_bytes(node_manifest_path(directory), MANIFEST_LIMIT)
     try:
         manifest = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_pairs)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except ValueError as exc:                    # (UnicodeDecodeError and json.JSONDecodeError are ValueErrors)
         raise CheckError(f'The Node manifest is not valid JSON: {exc}') from exc
     if (not isinstance(manifest, dict) or set(manifest) != {'schema', 'node', 'entries'} or type(manifest['schema']) is not int or manifest['schema'] != 1
             or manifest['node'] != NODE_VERSION or not isinstance(manifest['entries'], list)):
@@ -1094,7 +1141,7 @@ def check_not_provisioning(directory):
         raise CheckError(f'Cannot examine the provisioning sentinel: {exc.strerror}') from exc
     try:
         named = json.loads(config_bytes(path, 256).decode('utf-8'))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except ValueError as exc:
         raise CheckError(f'The provisioning sentinel is not valid: {PROVISIONING_SENTINEL}') from exc
     if isinstance(named, dict) and named == json.loads(_sentinel_text()) and directory in ACTIVE_PROVISIONS:
         return                                   # this process, provisioning right now: the probe's own check of the root
@@ -1112,7 +1159,7 @@ def sentinel_owner(path):
 def _read_sentinel(path):
     try:
         named = json.loads(config_bytes(path, 256).decode('utf-8'))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except ValueError as exc:
         raise CheckError(f'The provisioning sentinel is not valid: {ascii(str(path))}') from exc
     if (not isinstance(named, dict) or set(named) != {'schema', 'pid', 'start'} or any(type(value) is not int for value in named.values())
             or named['schema'] != 1 or named['pid'] < 1 or named['start'] < 0):
@@ -1241,13 +1288,7 @@ def empty_directory_or_absent(path):
         raise CheckError(f'--into must be mode 0700 when it exists: {ascii(str(path))}')
 
 
-def check_into(into, persistent):
-    """Validate --into; returns the mise installs directory (the part before node/<version>)."""
-    into = Path(into)
-    if not into.is_absolute() or into.parts[-3:] != ('installs', 'node', NODE_VERSION) or '..' in into.parts:
-        raise CheckError(f'--into must be an absolute path ending in installs/node/{NODE_VERSION}')
-    installs = into.parents[1]
-    top = installs.parent
+def _check_into_ancestors(into, top, installs, persistent):
     sandbox = Path(os.path.realpath(sandbox_dir()))
     for candidate in (into, top):
         resolved = Path(os.path.realpath(candidate))
@@ -1259,6 +1300,16 @@ def check_into(into, persistent):
     for ancestor in (top, installs, into.parent):
         if os.path.lexists(ancestor):
             _owned_private(ancestor, exact_mode=0o700 if ancestor == top and persistent else None)
+
+
+def check_into(into, persistent):
+    """Validate --into; returns the mise installs directory (the part before node/<version>)."""
+    into = Path(into)
+    if not into.is_absolute() or into.parts[-3:] != ('installs', 'node', NODE_VERSION) or '..' in into.parts:
+        raise CheckError(f'--into must be an absolute path ending in installs/node/{NODE_VERSION}')
+    installs = into.parents[1]
+    top = installs.parent
+    _check_into_ancestors(into, top, installs, persistent)
     for ancestor in (into, *into.parents):
         if os.path.lexists(ancestor / SCRATCH_MARKER):
             raise CheckError(f'--into must not be inside a scratch directory, which `clean` and the end of a command remove: {ascii(str(ancestor))}')
@@ -1335,6 +1386,45 @@ def provision_node(supervisor, *, into=None, persistent=False, github_path=False
         end_provisioning(directory)
 
 
+def _remove_after_failure(exc, scratch, identity, supervisor):
+    """The scratch directory goes with a failed command. A failure of the removal becomes a note on the error that is raised; an interrupt is not swallowed."""
+    try:
+        remove_scratch(scratch, identity, supervisor)
+    except Exception as cleanup:
+        exc.add_note(str(cleanup))
+
+
+def _prepare_installs(installs, default):
+    """The mise installs directory: the one asked for (made private), or `default`, the scratch directory's own."""
+    if installs is None:
+        return Path(default)
+    installs.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    installs.mkdir(mode=0o700, exist_ok=True)
+    return installs
+
+
+def _probe_installed_node(bins, supervisor, scratch, env, directory, persistent, github_target):
+    # For the persistent root the executor's `box.verify_node_root` (called by probe_versions) holds the root to the marker and the manifest
+    # on disk, so they are written first and taken away again if anything after them fails: no record may outlive a provision that failed.
+    written = write_persistent_records(directory) if persistent else []
+    try:
+        probe_versions(bins, supervisor, scratch, base_environment_for_probe(env))
+        if github_target:
+            with open(github_target, 'a', encoding='utf-8') as target:
+                target.write(f'{bins[0]}\n')
+    except BaseException:
+        remove_persistent_records(written)
+        raise
+
+
+def _announce_node(kept, bins):
+    if kept:
+        print(f'Pinned Node v{NODE_VERSION}, npm {NPM_VERSION} at {bins[0].parent}', flush=True)
+    else:
+        print(f'Verified Node v{NODE_VERSION}, npm {NPM_VERSION} in a scratch directory that was removed with this command; '
+              'pass --into DIR to keep the install', flush=True)
+
+
 def install_node(supervisor, files, installs, *, directory, github_target):
     persistent = directory is not None
     kept = installs is not None                 # without --into the install lives in the scratch directory and goes with it
@@ -1352,12 +1442,10 @@ def install_node(supervisor, files, installs, *, directory, github_target):
         empty_config.touch()
         env = dict(mise_environment(scratch, env, empty_config))
         env['MISE_NODE_DEFAULT_PACKAGES_FILE'] = str(empty_config)
-        if installs is not None:
-            installs.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            installs.mkdir(mode=0o700, exist_ok=True)
+        asked = installs is not None
+        installs = _prepare_installs(installs, env['MISE_INSTALLS_DIR'] if not asked else None)
+        if asked:
             env['MISE_INSTALLS_DIR'] = str(installs)
-        else:
-            installs = Path(env['MISE_INSTALLS_DIR'])
 
         def call(*args, timeout=30, print_output=True):
             command = (str(mise), '--cd', str(project), *args)
@@ -1382,27 +1470,10 @@ def install_node(supervisor, files, installs, *, directory, github_target):
         check_config()
         bins = check_bin_paths(call('bin-paths', 'node', print_output=False), installs)
         check_config()
-        # For the persistent root the executor's `box.verify_node_root` (called by probe_versions) holds the root to the marker and the manifest
-        # on disk, so they are written first and taken away again if anything after them fails: no record may outlive a provision that failed.
-        written = write_persistent_records(directory) if persistent else []
-        try:
-            probe_versions(bins, supervisor, scratch, base_environment_for_probe(env))
-            if github_target:
-                with open(github_target, 'a', encoding='utf-8') as target:
-                    target.write(f'{bins[0]}\n')
-        except BaseException:
-            remove_persistent_records(written)
-            raise
-        if kept:
-            print(f'Pinned Node v{NODE_VERSION}, npm {NPM_VERSION} at {bins[0].parent}', flush=True)
-        else:
-            print(f'Verified Node v{NODE_VERSION}, npm {NPM_VERSION} in a scratch directory that was removed with this command; '
-                  'pass --into DIR to keep the install', flush=True)
+        _probe_installed_node(bins, supervisor, scratch, env, directory, persistent, github_target)
+        _announce_node(kept, bins)
     except BaseException as exc:
-        try:
-            remove_scratch(scratch, identity, supervisor)
-        except BaseException as cleanup:
-            exc.add_note(str(cleanup))
+        _remove_after_failure(exc, scratch, identity, supervisor)
         raise
     else:
         remove_scratch(scratch, identity, supervisor)
@@ -1466,10 +1537,7 @@ def lock_scratch(supervisor, root):
         if config_bytes(project / MANIFEST_NAME) != files[MANIFEST_NAME]:
             raise CheckError('Private mise manifest changed during lock')
     except BaseException as exc:
-        try:
-            remove_scratch(scratch, identity, supervisor)
-        except BaseException as cleanup:
-            exc.add_note(str(cleanup))
+        _remove_after_failure(exc, scratch, identity, supervisor)
         raise
     remove_scratch(scratch, identity, supervisor)
     return generated
@@ -1502,15 +1570,19 @@ def lock_command(supervisor, root=None):
     print(f'Wrote tools/dashboard/{LOCK_NAME} ({len(generated)} bytes)', flush=True)
 
 
+SHASUMS_NAME = 'SHASUMS256.txt'
+GNUPG_STATUS = '[GNUPG:]'
+GNUPG_BAD_STATUSES = ('BADSIG', 'ERRSIG', 'EXPKEYSIG', 'REVKEYSIG')
+
+
 def parse_signature_status(status_text, signer):
     """Require exactly one VALIDSIG by `signer` (as the signing key or its primary key) and no BADSIG."""
     valid = []
     for line in status_text.splitlines():
         fields = line.split()
-        if fields[:2] in (['[GNUPG:]', 'BADSIG'], ['[GNUPG:]', 'ERRSIG'], ['[GNUPG:]', 'EXPKEYSIG'],
-                          ['[GNUPG:]', 'REVKEYSIG']):
+        if fields[:1] == [GNUPG_STATUS] and fields[1:2] and fields[1] in GNUPG_BAD_STATUSES:
             raise CheckError(f'gpg reported {fields[1]}')
-        if fields[:2] == ['[GNUPG:]', 'VALIDSIG']:
+        if fields[:2] == [GNUPG_STATUS, 'VALIDSIG']:
             valid.append(fields)
     if len(valid) != 1:
         raise CheckError(f'Expected exactly one valid signature, found {len(valid)}')
@@ -1571,19 +1643,16 @@ def relock_check(supervisor, root=None, keyring=None):
         home = scratch / 'gnupg'
         home.mkdir(mode=0o700)
         base = f'https://nodejs.org/dist/v{NODE_VERSION}'
-        for name in ('SHASUMS256.txt', 'SHASUMS256.txt.sig'):
+        for name in (SHASUMS_NAME, SHASUMS_NAME + '.sig'):
             bounded_download(f'{base}/{name}', scratch / name, 1024 * 1024, supervisor, env, scratch)
         command = (gpg, '--batch', '--no-default-keyring', '--keyring', str(keyring), '--homedir', str(home),
-                   '--status-fd', '1', '--verify', str(scratch / 'SHASUMS256.txt.sig'), str(scratch / 'SHASUMS256.txt'))
+                   '--status-fd', '1', '--verify', str(scratch / (SHASUMS_NAME + '.sig')), str(scratch / SHASUMS_NAME))
         status = run(command, env, 60, supervisor, scratch=scratch, print_output=False)
         parse_signature_status(status, NODE_SIGNER)
-        shasums_line((scratch / 'SHASUMS256.txt').read_text(), f'node-v{NODE_VERSION}-linux-x64.tar.gz', checksum)
+        shasums_line((scratch / SHASUMS_NAME).read_text(), f'node-v{NODE_VERSION}-linux-x64.tar.gz', checksum)
         print(f'SHASUMS256.txt signed by {NODE_SIGNER}; its line for the archive equals the checksum in the lock', flush=True)
     except BaseException as exc:
-        try:
-            remove_scratch(scratch, identity, supervisor)
-        except BaseException as cleanup:
-            exc.add_note(str(cleanup))
+        _remove_after_failure(exc, scratch, identity, supervisor)
         raise
     remove_scratch(scratch, identity, supervisor)
 
@@ -1726,6 +1795,9 @@ def _clean_node_locked(directory):
 # ---------------------------------------------------------------------------------------------
 # Command line
 
+OK_REMOVED = 'OK removed'
+
+
 def safe_text(text):
     """Printable ASCII only, so no hostile string can start a line of its own or inject a workflow command."""
     return ''.join(ch if ' ' <= ch <= '~' else ascii(ch)[1:-1] for ch in str(text))
@@ -1785,7 +1857,7 @@ def run_plain(action):
     return 0
 
 
-def main(argv=None):
+def _build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--repo-root', type=Path, default=_REPO, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1809,41 +1881,60 @@ def main(argv=None):
                       help='recover from a provision that did not finish: remove only the Node install, its manifest and the sentinel')
     verify = commands.add_parser('verify-node')
     verify.add_argument('--quick', action='store_true')
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _clean_node_action():
+    removed = clean_node()
+    for path in removed:
+        emit(OK_REMOVED, path)
+    if not removed:
+        emit('OK', 'nothing to remove: no Node install, manifest or provisioning sentinel')
+    print(f'Provision again with: {PROVISION_COMMAND}', flush=True)
+
+
+def _clean_persistent_action():
+    emit(OK_REMOVED, clean_persistent())
+    print('Stop any dashboard session first: podman ps --filter label=oc-dashboard-mcp', flush=True)
+    print('The dashboard images stay in Podman storage until: podman rmi <id from images.json>', flush=True)
+
+
+def _clean_scratch_action():
+    for path in clean_scratch():
+        emit(OK_REMOVED, path)
+
+
+def _clean_action(args):
+    if args.node:
+        return _clean_node_action
+    if args.persistent:
+        return _clean_persistent_action
+    return _clean_scratch_action
+
+
+def _validate_action(root, ci_pin_notice):
+    for notice in validate(root, ci_pin_notice=ci_pin_notice):
+        emit('NOTICE', notice)
+    print('OK toolchain validate', flush=True)
+
+
+def _ci_notices_action(root):
+    for notice in ci_notices(root):
+        emit('NOTICE', notice)
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
     root = args.repo_root
 
     if args.command == 'validate':
-        def action():
-            for notice in validate(root, ci_pin_notice=args.ci_pin_notice):
-                emit('NOTICE', notice)
-            print('OK toolchain validate', flush=True)
-        return run_plain(action)
+        return run_plain(lambda: _validate_action(root, args.ci_pin_notice))
     if args.command == 'ci-notices':
-        def action():
-            for notice in ci_notices(root):
-                emit('NOTICE', notice)
-        return run_plain(action)
+        return run_plain(lambda: _ci_notices_action(root))
     if args.command == 'verify-node':
-        def action():
-            emit('OK', node_dir('quick' if args.quick else 'full'))
-        return run_plain(action)
+        return run_plain(lambda: emit('OK', node_dir('quick' if args.quick else 'full')))
     if args.command == 'clean':
-        def action():
-            if args.node:
-                removed = clean_node()
-                for path in removed:
-                    emit('OK removed', path)
-                if not removed:
-                    emit('OK', 'nothing to remove: no Node install, manifest or provisioning sentinel')
-                print(f'Provision again with: {PROVISION_COMMAND}', flush=True)
-            elif args.persistent:
-                emit('OK removed', clean_persistent())
-                print('Stop any dashboard session first: podman ps --filter label=oc-dashboard-mcp', flush=True)
-                print('The dashboard images stay in Podman storage until: podman rmi <id from images.json>', flush=True)
-            else:
-                for path in clean_scratch():
-                    emit('OK removed', path)
-        return run_plain(action)
+        return run_plain(_clean_action(args))
     if args.command == 'provision':
         return run_supervised(lambda sup: provision_node(
             sup, into=args.into, persistent=args.persistent, github_path=args.github_path, root=root))

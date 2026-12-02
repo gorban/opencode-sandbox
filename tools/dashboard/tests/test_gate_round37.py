@@ -6,6 +6,7 @@ with `--no-tag-lookup`, as the line of dashboard-trusted.yml does (the pin is st
 keeps the lookup. The gate's expected bootstrap lines (`bootstrap_judge_line`), `dashboard.yml` and its template change together. No other judge
 makes a network call.
 """
+import ast
 import pathlib
 import re
 import sys
@@ -85,13 +86,19 @@ class NoOtherJudgeCallsTheNetwork(unittest.TestCase):
     def test_the_one_open_of_a_url_is_in_fetch_json_and_only_the_tag_lookup_reaches_it(self):
         source = (ROOT / 'tools/dashboard/gate.py').read_text()
         self.assertEqual(len(re.findall(r'\bopener\.open\(|urlopen\(', source)), 1)
-        run = source[source.index('def run(args):'):]
-        for command in ('agent-config', 'exact-pins', 'register', 'svelte-docs', 'plan', 'lock-review', 'policy-changed', 'sonar-pins'):
-            block = run[run.index("cmd == '%s'" % command):]
-            block = block[:block.index('elif cmd ==') if 'elif cmd ==' in block else len(block)]
-            self.assertNotIn('check_pin_tags', block)
-            self.assertNotIn('fetch_json', block)
-            self.assertNotIn('token', block)
+        tree = ast.parse(source)
+        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        table = next(n.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') == 'HEAD_COMMANDS' for t in n.targets))
+        handlers = {k.value: v for k, v in zip(table.keys, table.values)}
+        self.assertEqual(sorted(handlers), sorted(('agent-config', 'exact-pins', 'register', 'svelte-docs', 'plan', 'lock-review', 'policy-changed',
+                                                   'sonar-pins', 'workflow-pin')))
+        for command, handler in handlers.items():
+            if command == 'workflow-pin':
+                continue
+            body = functions[handler.id] if isinstance(handler, ast.Name) else handler
+            names = {n.id for n in ast.walk(body) if isinstance(n, ast.Name)} | {n.value for n in ast.walk(body) if isinstance(n, ast.Constant)
+                                                                              and isinstance(n.value, str)}
+            self.assertFalse(names & {'check_pin_tags', 'fetch_json', 'tag_commit', 'check_workflow_pin', 'GH_TOKEN', 'GITHUB_TOKEN', 'token'}, command)
 
 
 if __name__ == '__main__':

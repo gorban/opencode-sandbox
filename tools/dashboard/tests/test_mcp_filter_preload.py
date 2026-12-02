@@ -67,6 +67,21 @@ class PreloadSourceTests(unittest.TestCase):
         self.assertIn(r'[A-Za-z0-9$@_-][A-Za-z0-9$@_.-]*)\.txt$/', self.TEXT)
         self.assertIn('(cli|kit|svelte)', self.TEXT)
 
+    def test_every_case_of_the_probe_is_read_by_the_gated_class(self):
+        """The probe class is skipped without OC_DASHBOARD_PODMAN=1; a case that it runs but never reads would pass unseen when the gate is set."""
+        source = pathlib.Path(__file__).read_text(encoding='utf-8')
+        gated = source.split('\nclass PreloadPodmanProbe(unittest.TestCase):', 1)[1].split('\nclass RealServerThroughTheFilter', 1)[0]
+        names = re.findall(r"attempt\('([^']+)'", PROBE)
+        self.assertEqual(len(names), len(set(names)))
+        for name in ('request post', 'url object delete', 'init get over request post', 'no url', 'undefined'):
+            self.assertIn(name, names)
+        for name in names:
+            with self.subTest(name):
+                self.assertIn("'%s'" % name, gated)
+
+    def test_the_probe_class_is_skipped_unless_the_gate_is_set(self):
+        self.assertTrue(getattr(PreloadPodmanProbe, '__unittest_skip__', False) or PODMAN_ON)
+
     def test_it_says_it_is_not_the_network_control(self):
         self.assertIn('NOT a network control', self.TEXT)
 
@@ -112,6 +127,11 @@ await attempt('fragment', async () => text(await fetch('https://svelte.dev/docs/
 await attempt('playground', async () => text(await fetch('https://svelte.dev/playground/embed')));
 await attempt('dotdot', async () => text(await fetch('https://svelte.dev/docs/svelte/../../etc/passwd/llms.txt')));
 await attempt('not a url', async () => text(await fetch('not a url')));
+await attempt('request post', async () => text(await fetch(new Request('https://svelte.dev/docs/experimental/sections.json', { method: 'POST', body: 'x' }))));
+await attempt('url object delete', async () => text(await fetch(new URL('https://svelte.dev/docs/experimental/sections.json'), { method: 'DELETE' })));
+await attempt('init get over request post', async () => text(await fetch(new Request('https://svelte.dev/docs/experimental/sections.json', { method: 'POST', body: 'x' }), { method: 'get' })));
+await attempt('no url', async () => text(await fetch({})));
+await attempt('undefined', async () => text(await fetch(undefined)));
 console.log(JSON.stringify(results));
 '''
 
@@ -204,6 +224,8 @@ class PreloadPodmanProbe(unittest.TestCase):
         self.assertEqual(r['sections']['body'].encode(), (docs / 'snapshot' / 'sections.json').read_bytes())
         self.assertEqual(r['sections url object']['body'], r['sections']['body'])
         self.assertEqual(r['sections request object']['body'], r['sections']['body'])
+        self.assertEqual(r['init get over request post']['body'], r['sections']['body'])
+        self.assertEqual(r['init get over request post']['status'], 200)
         self.assertEqual(r['page state']['body'], '# $state\n\nthe state page\n')
         self.assertEqual(r['page state']['type'], 'text/plain; charset=utf-8')
         self.assertEqual(r['page load']['body'], '# load\n\nthe load page\n')
@@ -217,7 +239,7 @@ class PreloadPodmanProbe(unittest.TestCase):
     def test_every_other_global_fetch_throws(self):
         r = self.results(self.make_docs())
         for key in ('post', 'other host', 'subdomain', 'http scheme', 'port', 'credentials', 'query', 'fragment',
-                    'playground', 'not a url'):
+                    'playground', 'not a url', 'request post', 'url object delete', 'no url', 'undefined'):
             with self.subTest(key=key):
                 self.assertRefused(r[key])
 

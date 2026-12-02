@@ -52,12 +52,24 @@ TOPICS = gate.SVELTE_DOCS_TOPICS            # a constant of gate.py, never a fie
 ALL_TOPICS = ('ai',) + TOPICS               # the sync output also holds the `ai` topic, which is dropped
 CLASSES = ('opt2', 'raw', 'reviewed')
 
+SVELTE_DEV_NAME = 'svelte.dev'      # the svelte.dev repository's name: its checkout directory, its key in the commit tables, its host
+KIT_PACKAGE = '@sveltejs/kit'
+MCP_PACKAGE = '@sveltejs/mcp'
+PNPM_LOCK_FILE = 'pnpm-lock.yaml'
+PACKAGE_JSON = 'package.json'
+EQUAL_NO = 'equal=NO'
+NOTICE_PREFIX = 'NOTICE '
+DOCS_PREFIX = 'docs/'
+PAGES_PREFIX = 'pages/'
+LICENSE_PATTERN = 'LICENSES/%s.txt'
+NAME_AT_VERSION = '%s@%s'
+
 # Source repositories: (key in the lock, GitHub repo, npm name, docs topic in svelte.dev's content/docs)
 SOURCES = (
     ('svelte', 'sveltejs/svelte', 'svelte', 'svelte'),
-    ('kit', 'sveltejs/kit', '@sveltejs/kit', 'kit'),
+    ('kit', 'sveltejs/kit', KIT_PACKAGE, 'kit'),
     ('cli', 'sveltejs/cli', 'sv', 'cli'),
-    ('ai-tools', 'sveltejs/ai-tools', '@sveltejs/mcp', 'ai'),
+    ('ai-tools', 'sveltejs/ai-tools', MCP_PACKAGE, 'ai'),
 )
 SOURCE_KEYS = tuple(s[0] for s in SOURCES)
 SOURCE_REPO = {s[0]: s[1] for s in SOURCES}
@@ -163,7 +175,7 @@ def before_for(review_day):
 def strict_load(data, limit, what):
     try:
         return gate.strict_json(data, limit)
-    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:                  # UnicodeDecodeError is a ValueError
         raise DocsError('%s is not strict JSON: %s' % (what, str(exc)[:80]))
 
 
@@ -187,7 +199,9 @@ PREFIX_RE = re.compile(r'(^|/)[0-9-]+-', re.ASCII)
 INDEX_RE = re.compile(r'(/index)?\.md$')
 SECTION_RE = re.compile(r'/[^/]+(/[^/]+)$')
 LLM_IGNORE_RE = re.compile(r'<!--\s*llm-ignore-start\s*-->[\s\S]*?<!--\s*llm-ignore-end\s*-->')
-PLAYGROUND_RE = re.compile(r'\[([^\]]+)\]\((https://svelte\.dev)?/playground' + JS_DOT + r'+\)')
+LINE_END_RE = re.compile('[\n\r  ]')           # the four characters JavaScript's `.` does not match
+PLAYGROUND_HOST = 'https://svelte.dev'
+PLAYGROUND_WORD = '/playground'
 INCLUDE_RE = re.compile(r'^@include[ \t]+([^\n]*?)[ \t]*$', re.M)
 MAX_INCLUDE_DEPTH = 3
 
@@ -227,8 +241,74 @@ def remove_llm_ignore_blocks(text):
     return LLM_IGNORE_RE.sub('', text)
 
 
+class _PlaygroundScan:
+    """The links of upstream's pattern `\\[([^\\]]+)\\]\\((https://svelte\\.dev)?/playground.+\\)` (`.` is any character but a line
+    terminator), found left to right in time linear in the text. A link is `[` text `]` `(` an optional host `/playground`, then one
+    or more characters of the same line up to the LAST `)` of that line; the text is everything up to the first `]` after the `[`
+    (and has at least one character). What the pattern does by backtracking is done by looking each place up once: the first `]`
+    after a position and the last `)` of a line are remembered, so a line with many `[` is not rescanned for each of them."""
+
+    def __init__(self, text):
+        self.text = text
+        self.at = 0                    # the next attempt starts at the first `[` from here
+        self.close = -1                # the first `]` found for an earlier attempt (valid for a later start while it is still ahead)
+        self.line = None               # (index of the end of a line, index of the last `)` found at or after the body it was made for)
+
+    def next(self):
+        """(start of the `[`, index of its `]`, index of the closing `)`) of the next link, or None."""
+        while True:
+            start = self.text.find('[', self.at)
+            if start < 0:
+                return None
+            self.at = start + 1
+            if self.close < start + 1:
+                self.close = self.text.find(']', start + 1)
+            if self.close < 0:
+                return None                # no `]` anywhere after: no later `[` can begin a link either
+            if self.close < start + 2:
+                continue                   # `[]`: the text needs one character
+            end = self._link_end(self.close)
+            if end >= 0:
+                self.at = end + 1
+                return start, self.close, end
+
+    def _link_end(self, close):
+        text = self.text
+        pos = close + 1
+        if not text.startswith('(', pos):
+            return -1
+        pos += 1
+        if text.startswith(PLAYGROUND_HOST, pos):
+            pos += len(PLAYGROUND_HOST)
+        if not text.startswith(PLAYGROUND_WORD, pos):
+            return -1
+        return self._last_paren(pos + len(PLAYGROUND_WORD))
+
+    def _last_paren(self, body):
+        """The last `)` of the line that holds `body`, with one character or more between `body` and it; -1 if there is none."""
+        if self.line is None or body > self.line[0]:
+            found = LINE_END_RE.search(self.text, body)
+            end = found.start() if found else len(self.text)
+            self.line = (end, self.text.rfind(')', body, end))
+        last = self.line[1]
+        return last if last >= body + 1 else -1
+
+
 def remove_playground_links(text):
-    return PLAYGROUND_RE.sub(r'\1', text)
+    """`[words](/playground/...)` and `[words](https://svelte.dev/playground/...)` become `words`."""
+    scan = _PlaygroundScan(text)
+    pieces = []
+    pos = 0
+    while True:
+        link = scan.next()
+        if link is None:
+            break
+        start, close, end = link
+        pieces.append(text[pos:start])
+        pieces.append(text[start + 1:close])
+        pos = end + 1
+    pieces.append(text[pos:])
+    return ''.join(pieces)
 
 
 def page_text(body):
@@ -283,7 +363,7 @@ def doc_keys(files, topics):
             continue
         if any(p.startswith('.') for p in parts) or '+assets' in rel:
             continue
-        keys.append('docs/' + rel)
+        keys.append(DOCS_PREFIX + rel)
     return sorted(keys)
 
 
@@ -293,7 +373,7 @@ def render_docs(files, topics=TOPICS, include_from=None):
     its keys are the same root-relative paths."""
     content = {}
     for key in doc_keys(files, topics):
-        rel = key[len('docs/'):]
+        rel = key[len(DOCS_PREFIX):]
         text = decode_utf8(files[rel], rel)
         if include_from is not None:
             text = resolve_includes(text, rel, include_from)
@@ -302,31 +382,47 @@ def render_docs(files, topics=TOPICS, include_from=None):
         if not meta.get('title'):
             raise DocsError('missing title in %s' % clean(key))
         content[slug] = {'slug': slug, 'file': key, 'title': meta['title'], 'body': body, 'children': []}
+    _attach_children(content)
+    pages = _collect_pages(content)
+    sections = {slug: {'metadata': {'title': p['title']}, 'slug': slug} for slug, p in pages.items()}
+    texts = {slug: page_text(p['body']) for slug, p in pages.items()}
+    return sections, texts
+
+
+def _attach_children(content):
+    """Each document is a child of the document one path level up (unless its slug marks it as excluded with `xx-`)."""
     for slug, doc in content.items():
         parts = slug.split('/')
         parts.pop()
         parent = content.get('/'.join(parts))
         if parent is not None and 'xx-' not in slug:
             parent['children'].append(doc)
+
+
+def _collect_pages(content):
+    """{output slug: page}: the pages two levels below each topic; two pages with one output slug are refused."""
     pages = {}
     for slug, topic in content.items():
-        if slug.count('/') == 1 and slug.startswith('docs/'):
-            for section in topic['children']:
-                for page in section['children']:
-                    out = remove_section(page['slug'])
-                    if out in pages:
-                        raise DocsError('%s conflicts with %s' % (clean(pages[out]['file']), clean(page['file'])))
-                    pages[out] = page
-    sections = {slug: {'metadata': {'title': p['title']}, 'slug': slug} for slug, p in pages.items()}
-    texts = {slug: page_text(p['body']) for slug, p in pages.items()}
-    return sections, texts
+        if slug.count('/') == 1 and slug.startswith(DOCS_PREFIX):
+            _add_topic_pages(pages, topic)
+    return pages
+
+
+def _add_topic_pages(pages, topic):
+    """Add the pages of one topic (the children of its sections) to `pages`, keyed by output slug."""
+    for section in topic['children']:
+        for page in section['children']:
+            out = remove_section(page['slug'])
+            if out in pages:
+                raise DocsError('%s conflicts with %s' % (clean(pages[out]['file']), clean(page['file'])))
+            pages[out] = page
 
 
 def page_path(slug):
     """docs/<topic>/<name> -> pages/docs/<topic>/<name>.txt (the preload's layout)."""
     if not gate.SLUG_RE.fullmatch(slug):
         raise DocsError('slug outside the allowed pattern: %s' % clean(slug))
-    return 'pages/' + slug + '.txt'
+    return PAGES_PREFIX + slug + '.txt'
 
 
 def render_files(sections, texts):
@@ -430,7 +526,7 @@ LOCK_TOP_KEYS = ('schema', 'review_date', 'before', 'refresh_node', 'resolved', 
                  'osv', 'registry_time_check', 'port_check', 'licenses', 'source_resolution_sha256', 'manifest_sha256',
                  'report_sha256')
 # The licence notices are exactly these four files, named by upstream repository; the lock records each one's sha256.
-LICENSE_FILES = tuple('LICENSES/%s.txt' % key for key in SOURCE_KEYS)
+LICENSE_FILES = tuple(LICENSE_PATTERN % key for key in SOURCE_KEYS)
 SOURCE_KEYS_FIELDS = ('repo', 'tag', 'commit', 'registry_time')
 SVELTE_DEV_FIELDS = ('repo', 'commit', 'date', 'committer', 'verified', 'reason', 'compare_status', 'behind_by')
 GITHUB_COMMITTER = 'GitHub'
@@ -458,6 +554,19 @@ def lock_problems(lock):
             missing = sorted(set(LOCK_TOP_KEYS) - set(lock))
             problems.append('lock keys: extra %s, missing %s' % (extra[:5], missing[:5]))
         return problems
+    _lock_scalar_problems(lock, problems)
+    _lock_resolved_problems(lock['resolved'], problems)
+    _lock_sources_problems(lock['sources'], problems)
+    _lock_svelte_dev_problems(lock['svelte_dev'], problems)
+    _lock_pnpm_problems(lock['pnpm'], problems)
+    _lock_osv_problems(lock['osv'], problems)
+    _lock_registry_check_problems(lock['registry_time_check'], problems)
+    _lock_port_check_problems(lock['port_check'], problems)
+    _lock_hash_problems(lock, problems)
+    return problems
+
+
+def _lock_scalar_problems(lock, problems):
     if type(lock['schema']) is not int or lock['schema'] != 1:
         problems.append('schema must be the integer 1')
     if parse_day(lock['review_date']) is None:
@@ -466,74 +575,100 @@ def lock_problems(lock):
         problems.append('before must be an ISO UTC time')
     if not isinstance(lock['refresh_node'], str) or not VERSION_RE.match(lock['refresh_node']):
         problems.append('refresh_node must be x.y.z')
-    resolved = lock['resolved']
+
+
+def _lock_resolved_problems(resolved, problems):
     if _obj(resolved, RESOLVED_NAMES, 'resolved', problems):
         for name, value in resolved.items():
             if not isinstance(value, str) or not SEMVER_EXACT.match(value):
                 problems.append('resolved version of %s is not exact' % clean(name))
-    sources = lock['sources']
+
+
+def _lock_source_problems(key, entry, problems):
+    if entry['repo'] != SOURCE_REPO[key]:
+        problems.append('sources.%s.repo must be %s' % (key, SOURCE_REPO[key]))
+    if not isinstance(entry['tag'], str) or not entry['tag']:
+        problems.append('sources.%s.tag must be a string' % key)
+    if not isinstance(entry['commit'], str) or not HEX40.match(entry['commit']):
+        problems.append('sources.%s.commit must be 40 hex digits' % key)
+    if parse_time(entry['registry_time']) is None:
+        problems.append('sources.%s.registry_time must be an ISO UTC time' % key)
+
+
+def _lock_sources_problems(sources, problems):
     if _obj(sources, SOURCE_KEYS, 'sources', problems):
         for key, entry in sources.items():
             if _obj(entry, SOURCE_KEYS_FIELDS, 'sources.' + key, problems):
-                if entry['repo'] != SOURCE_REPO[key]:
-                    problems.append('sources.%s.repo must be %s' % (key, SOURCE_REPO[key]))
-                if not isinstance(entry['tag'], str) or not entry['tag']:
-                    problems.append('sources.%s.tag must be a string' % key)
-                if not isinstance(entry['commit'], str) or not HEX40.match(entry['commit']):
-                    problems.append('sources.%s.commit must be 40 hex digits' % key)
-                if parse_time(entry['registry_time']) is None:
-                    problems.append('sources.%s.registry_time must be an ISO UTC time' % key)
-    dev = lock['svelte_dev']
-    if _obj(dev, SVELTE_DEV_FIELDS, 'svelte_dev', problems):
-        if dev['repo'] != SVELTE_DEV:
-            problems.append('svelte_dev.repo must be %s' % SVELTE_DEV)
-        if not isinstance(dev['commit'], str) or not HEX40.match(dev['commit']):
-            problems.append('svelte_dev.commit must be 40 hex digits')
-        if parse_time(dev['date']) is None:
-            problems.append('svelte_dev.date must be an ISO UTC time')
-        if not isinstance(dev['committer'], str) or not isinstance(dev['reason'], str) \
-                or not isinstance(dev['compare_status'], str):
-            problems.append('svelte_dev committer, reason and compare_status must be strings')
-        if not isinstance(dev['verified'], bool):
-            problems.append('svelte_dev.verified must be a boolean')
-        if not _is_int(dev['behind_by']):
-            problems.append('svelte_dev.behind_by must be an integer')
-    pnpm = lock['pnpm']
-    if _obj(pnpm, ('version', 'tarball_sha512', 'registry_time'), 'pnpm', problems):
-        if parse_time(pnpm['registry_time']) is None:
-            problems.append('pnpm.registry_time must be an ISO UTC time')
-        if not isinstance(pnpm['version'], str) or not PNPM_VERSION_RE.match(pnpm['version']):
-            problems.append('pnpm.version must be x.y.z')
-        if not isinstance(pnpm['tarball_sha512'], str) or not HEX128.match(pnpm['tarball_sha512']):
-            problems.append('pnpm.tarball_sha512 must be 128 hex digits')
-    osv = lock['osv']
-    if _obj(osv, ('mal', 'packages', 'pnpm_lock_sha256', 'result_sha256'), 'osv', problems):
-        if osv['mal'] not in ('none', 'HIT'):
-            problems.append('osv.mal must be none or HIT')
-        if not _is_int(osv['packages']):
-            problems.append('osv.packages must be an integer')
-        for field in ('pnpm_lock_sha256', 'result_sha256'):
-            if not isinstance(osv[field], str) or not HEX64.match(osv[field]):
-                problems.append('osv.%s must be 64 hex digits' % field)
-    reg = lock['registry_time_check']
-    if _obj(reg, ('count', 'newest', 'newest_time', 'sha256'), 'registry_time_check', problems):
-        if not _is_int(reg['count']) or reg['count'] < 1:
-            problems.append('registry_time_check.count must be a positive integer')
-        if not isinstance(reg['newest'], str) or not reg['newest']:
-            problems.append('registry_time_check.newest must be a name@version')
-        if parse_time(reg['newest_time']) is None:
-            problems.append('registry_time_check.newest_time must be an ISO UTC time')
-        if not isinstance(reg['sha256'], str) or not HEX64.match(reg['sha256']):
-            problems.append('registry_time_check.sha256 must be 64 hex digits')
-    port = lock['port_check']
-    if _obj(port, ('inputs_sha256', 'outputs_sha256', 'live_checked', 'live_equal'), 'port_check', problems):
-        for field in ('inputs_sha256', 'outputs_sha256'):
-            if not isinstance(port[field], str) or not HEX64.match(port[field]):
-                problems.append('port_check.%s must be 64 hex digits' % field)
-        if not isinstance(port['live_checked'], bool):
-            problems.append('port_check.live_checked must be a boolean')
-        if not isinstance(port['live_equal'], bool):
-            problems.append('port_check.live_equal must be a boolean')
+                _lock_source_problems(key, entry, problems)
+
+
+def _lock_svelte_dev_problems(dev, problems):
+    if not _obj(dev, SVELTE_DEV_FIELDS, 'svelte_dev', problems):
+        return
+    if dev['repo'] != SVELTE_DEV:
+        problems.append('svelte_dev.repo must be %s' % SVELTE_DEV)
+    if not isinstance(dev['commit'], str) or not HEX40.match(dev['commit']):
+        problems.append('svelte_dev.commit must be 40 hex digits')
+    if parse_time(dev['date']) is None:
+        problems.append('svelte_dev.date must be an ISO UTC time')
+    if not isinstance(dev['committer'], str) or not isinstance(dev['reason'], str) \
+            or not isinstance(dev['compare_status'], str):
+        problems.append('svelte_dev committer, reason and compare_status must be strings')
+    if not isinstance(dev['verified'], bool):
+        problems.append('svelte_dev.verified must be a boolean')
+    if not _is_int(dev['behind_by']):
+        problems.append('svelte_dev.behind_by must be an integer')
+
+
+def _lock_pnpm_problems(pnpm, problems):
+    if not _obj(pnpm, ('version', 'tarball_sha512', 'registry_time'), 'pnpm', problems):
+        return
+    if parse_time(pnpm['registry_time']) is None:
+        problems.append('pnpm.registry_time must be an ISO UTC time')
+    if not isinstance(pnpm['version'], str) or not PNPM_VERSION_RE.match(pnpm['version']):
+        problems.append('pnpm.version must be x.y.z')
+    if not isinstance(pnpm['tarball_sha512'], str) or not HEX128.match(pnpm['tarball_sha512']):
+        problems.append('pnpm.tarball_sha512 must be 128 hex digits')
+
+
+def _lock_osv_problems(osv, problems):
+    if not _obj(osv, ('mal', 'packages', 'pnpm_lock_sha256', 'result_sha256'), 'osv', problems):
+        return
+    if osv['mal'] not in ('none', 'HIT'):
+        problems.append('osv.mal must be none or HIT')
+    if not _is_int(osv['packages']):
+        problems.append('osv.packages must be an integer')
+    for field in ('pnpm_lock_sha256', 'result_sha256'):
+        if not isinstance(osv[field], str) or not HEX64.match(osv[field]):
+            problems.append('osv.%s must be 64 hex digits' % field)
+
+
+def _lock_registry_check_problems(reg, problems):
+    if not _obj(reg, ('count', 'newest', 'newest_time', 'sha256'), 'registry_time_check', problems):
+        return
+    if not _is_int(reg['count']) or reg['count'] < 1:
+        problems.append('registry_time_check.count must be a positive integer')
+    if not isinstance(reg['newest'], str) or not reg['newest']:
+        problems.append('registry_time_check.newest must be a name@version')
+    if parse_time(reg['newest_time']) is None:
+        problems.append('registry_time_check.newest_time must be an ISO UTC time')
+    if not isinstance(reg['sha256'], str) or not HEX64.match(reg['sha256']):
+        problems.append('registry_time_check.sha256 must be 64 hex digits')
+
+
+def _lock_port_check_problems(port, problems):
+    if not _obj(port, ('inputs_sha256', 'outputs_sha256', 'live_checked', 'live_equal'), 'port_check', problems):
+        return
+    for field in ('inputs_sha256', 'outputs_sha256'):
+        if not isinstance(port[field], str) or not HEX64.match(port[field]):
+            problems.append('port_check.%s must be 64 hex digits' % field)
+    if not isinstance(port['live_checked'], bool):
+        problems.append('port_check.live_checked must be a boolean')
+    if not isinstance(port['live_equal'], bool):
+        problems.append('port_check.live_equal must be a boolean')
+
+
+def _lock_hash_problems(lock, problems):
     licenses = lock['licenses']
     if _obj(licenses, SOURCE_KEYS, 'licenses', problems):
         for key, value in licenses.items():
@@ -542,12 +677,11 @@ def lock_problems(lock):
     for field in ('source_resolution_sha256', 'manifest_sha256', 'report_sha256'):
         if not isinstance(lock[field], str) or not HEX64.match(lock[field]):
             problems.append('%s must be 64 hex digits' % field)
-    return problems
 
 
 def expected_tag(key, version):
     """The tag a source key and a recorded version imply: `<name>@<version>`."""
-    return '%s@%s' % (SOURCE_NPM[key], version)
+    return NAME_AT_VERSION % (SOURCE_NPM[key], version)
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -572,7 +706,7 @@ class Findings:
         self.notices.append(clean(text))
 
 
-def _tree_text(tree, entry, limit, found, code):
+def _tree_text(tree, entry, limit, found):
     """Read one entry strictly as UTF-8 text without hidden characters; None (and a failure) otherwise."""
     try:
         data = tree.read(entry, limit)
@@ -721,6 +855,66 @@ def _gate_check(repo_root, tree, today, window, notices, app_lock, reviewed=None
     entries = [e for e in tree.entries() if e.path.startswith(prefix)]
     if not entries:
         return []
+    by_rel = _closed_set_entries(entries, prefix, found)
+    for name in gate.SVELTE_DOCS_FIXED:
+        if name not in by_rel:
+            found.fail('SD-SET', 'missing ' + name)
+    if any(name not in by_rel for name in gate.SVELTE_DOCS_FIXED):
+        return found.failures
+
+    raw = _read_snapshot_files(tree, by_rel, found)
+    _check_total_size(entries, prefix, raw, found)
+
+    lock = _read_lock(raw, found)
+    if lock is not None:
+        _check_manifest_hash(raw, lock, found)
+        _check_licence_files(raw, lock, found)
+
+    files = _check_manifest(raw, by_rel, found)
+    if lock is not None and MANIFEST_FILE in raw:
+        _check_report_hash(raw[MANIFEST_FILE], lock, found)
+    if SECTIONS_FILE in raw:
+        _check_sections(raw[SECTIONS_FILE], files, found)
+    if files is not None:
+        _check_topics(files, found)
+        _note_reviewed(files, reviewed, found)
+    if lock is not None:
+        _check_lock_semantics(lock, tree, repo_root, today, window, found, app_lock)
+    return found.failures
+
+
+def _check_total_size(entries, prefix, raw, found):
+    """Every file counted, the unread ones by their listed size, is within MAX_TOTAL_BYTES."""
+    sizes = [e.size if e.size is not None else len(raw.get(e.path[len(prefix):], b'')) for e in entries]
+    total_all = sum(sizes)
+    if total_all > MAX_TOTAL_BYTES:
+        found.fail('SD-SIZE', 'svelte-docs/ holds %d bytes (bound %d, every file counted)' % (total_all, MAX_TOTAL_BYTES))
+
+
+def _check_manifest_hash(raw, lock, found):
+    """The manifest file is the one the lock hashes."""
+    if MANIFEST_FILE not in raw:
+        return
+    manifest_hash = sha256_hex(raw[MANIFEST_FILE])
+    if lock['manifest_sha256'] != manifest_hash:
+        found.fail('SD-MANIFEST', 'sha256(manifest.json) %s is not the lock\'s manifest_sha256' % manifest_hash)
+
+
+def _read_snapshot_files(tree, by_rel, found):
+    """Every file: strict UTF-8, no hidden character, within its size bound. The lock, manifest and sections are read once and kept."""
+    raw = {}
+    for rest, entry in sorted(by_rel.items()):
+        if entry.size is not None and entry.size > MAX_PAGE_BYTES:
+            found.fail('SD-SIZE', '%s is %d bytes (bound %d)' % (entry.path, entry.size, MAX_PAGE_BYTES))
+            continue
+        data, _ = _tree_text(tree, entry, MAX_PAGE_BYTES, found)
+        if data is not None:
+            raw[rest] = data
+    return raw
+
+
+def _closed_set_entries(entries, prefix, found):
+    """{path below the snapshot directory: entry} of the entries inside the closed set of regular files (mode 100644)."""
     by_rel = {}
     for e in entries:
         rest = e.path[len(prefix):]
@@ -734,85 +928,65 @@ def _gate_check(repo_root, tree, today, window, notices, app_lock, reviewed=None
             found.fail('SD-SET', 'must be a regular file of mode 100644 (no link, no executable bit): ' + e.path)
             continue
         by_rel[rest] = e
-    for name in gate.SVELTE_DOCS_FIXED:
-        if name not in by_rel:
-            found.fail('SD-SET', 'missing ' + name)
-    if any(name not in by_rel for name in gate.SVELTE_DOCS_FIXED):
-        return found.failures
-
-    # Every file: strict UTF-8, no hidden character, within its size bound. The lock, manifest and sections are
-    # read once and kept.
-    raw = {}
-    for rest, entry in sorted(by_rel.items()):
-        if entry.size is not None and entry.size > MAX_PAGE_BYTES:
-            found.fail('SD-SIZE', '%s is %d bytes (bound %d)' % (entry.path, entry.size, MAX_PAGE_BYTES))
-            continue
-        data, _ = _tree_text(tree, entry, MAX_PAGE_BYTES, found, 'SD-CONTENT')
-        if data is not None:
-            raw[rest] = data
-
-    sizes = [e.size if e.size is not None else len(raw.get(e.path[len(prefix):], b'')) for e in entries]
-    total_all = sum(sizes)
-    if total_all > MAX_TOTAL_BYTES:
-        found.fail('SD-SIZE', 'svelte-docs/ holds %d bytes (bound %d, every file counted)' % (total_all, MAX_TOTAL_BYTES))
-
-    lock = manifest = sections = None
-    if LOCK_FILE in raw:
-        try:
-            lock = strict_load(raw[LOCK_FILE], MAX_LOCK_BYTES, LOCK_FILE)
-        except DocsError as exc:
-            found.fail('SD-LOCK', str(exc))
-        if lock is not None:
-            shape = lock_problems(lock)
-            for problem in shape:
-                found.fail('SD-LOCK', problem)
-            if shape:
-                lock = None
-            elif pretty_bytes(lock) != raw[LOCK_FILE]:
-                found.fail('SD-LOCK', 'the lock is not in the canonical form (sorted keys, one-space indent, one LF)')
-    manifest_hash = sha256_hex(raw[MANIFEST_FILE]) if MANIFEST_FILE in raw else None
-    if lock is not None and manifest_hash is not None and lock['manifest_sha256'] != manifest_hash:
-        found.fail('SD-MANIFEST', 'sha256(manifest.json) %s is not the lock\'s manifest_sha256' % manifest_hash)
-
-    if lock is not None:
-        for key, name in zip(SOURCE_KEYS, LICENSE_FILES):
-            if name not in raw:
-                found.fail('SD-LICENSE', 'missing the licence file ' + name)
-            elif sha256_hex(raw[name]) != lock['licenses'][key]:
-                found.fail('SD-LICENSE', '%s is not the notice the lock records (sha256 differs)' % name)
-            elif mit_notice_problem(raw[name]) is not None:
-                found.fail('SD-LICENSE', '%s is not the MIT notice (an optional title, copyright lines of a closed form, the '
-                           'MIT text, nothing else): %s' % (name, mit_notice_problem(raw[name])))
-
-    files = _check_manifest(raw, by_rel, found)
-    if lock is not None and MANIFEST_FILE in raw:
-        # the lock's report hash is the one value the second party's re-derivation reproduces; it must be what the
-        # committed manifest entries and licence hashes imply, or an edit of either keeps the honest hash
-        try:
-            derived = derived_report_sha256(raw[MANIFEST_FILE], lock['licenses'])
-        except DocsError:
-            derived = None                    # an unusable manifest is already a failure
-        if derived is not None and derived != lock['report_sha256']:
-            found.fail('SD-LOCK', 'report_sha256 is not the hash of the report that manifest.json and the lock\'s licenses '
-                       'imply (%s)' % derived)
-    if SECTIONS_FILE in raw:
-        _check_sections(raw[SECTIONS_FILE], files, found)
-    if files is not None:
-        _check_topics(files, found)
-        marked = sorted(e['path'] for e in files if e['class'] == 'reviewed')
-        if reviewed is not None:
-            reviewed.extend(marked)
-        if marked:
-            found.notice('%d page(s) of class reviewed need a person\'s reading (see the job summary)' % len(marked))
-    if lock is not None:
-        _check_lock_semantics(lock, tree, repo_root, today, window, found, app_lock)
-    return found.failures
+    return by_rel
 
 
-def _check_manifest(raw, by_rel, found):
-    data = raw.get(MANIFEST_FILE)
-    if data is None:
+def _read_lock(raw, found):
+    """The parsed lock when it is strict JSON of the closed shape and in the canonical form, else None (with findings)."""
+    if LOCK_FILE not in raw:
         return None
+    lock = None
+    try:
+        lock = strict_load(raw[LOCK_FILE], MAX_LOCK_BYTES, LOCK_FILE)
+    except DocsError as exc:
+        found.fail('SD-LOCK', str(exc))
+    if lock is None:
+        return None
+    shape = lock_problems(lock)
+    for problem in shape:
+        found.fail('SD-LOCK', problem)
+    if shape:
+        return None
+    if pretty_bytes(lock) != raw[LOCK_FILE]:
+        found.fail('SD-LOCK', 'the lock is not in the canonical form (sorted keys, one-space indent, one LF)')
+    return lock
+
+
+def _check_licence_files(raw, lock, found):
+    """Each of the four licence files is present, is the notice the lock records and is the MIT notice."""
+    for key, name in zip(SOURCE_KEYS, LICENSE_FILES):
+        if name not in raw:
+            found.fail('SD-LICENSE', 'missing the licence file ' + name)
+        elif sha256_hex(raw[name]) != lock['licenses'][key]:
+            found.fail('SD-LICENSE', '%s is not the notice the lock records (sha256 differs)' % name)
+        elif mit_notice_problem(raw[name]) is not None:
+            found.fail('SD-LICENSE', '%s is not the MIT notice (an optional title, copyright lines of a closed form, the '
+                       'MIT text, nothing else): %s' % (name, mit_notice_problem(raw[name])))
+
+
+def _check_report_hash(manifest_bytes, lock, found):
+    """The lock's report hash is the one value the second party's re-derivation reproduces; it must be what the
+    committed manifest entries and licence hashes imply, or an edit of either keeps the honest hash."""
+    try:
+        derived = derived_report_sha256(manifest_bytes, lock['licenses'])
+    except DocsError:
+        derived = None                    # an unusable manifest is already a failure
+    if derived is not None and derived != lock['report_sha256']:
+        found.fail('SD-LOCK', 'report_sha256 is not the hash of the report that manifest.json and the lock\'s licenses '
+                   'imply (%s)' % derived)
+
+
+def _note_reviewed(files, reviewed, found):
+    """The pages of class reviewed go to the caller's list and into a notice."""
+    marked = sorted(e['path'] for e in files if e['class'] == 'reviewed')
+    if reviewed is not None:
+        reviewed.extend(marked)
+    if marked:
+        found.notice('%d page(s) of class reviewed need a person\'s reading (see the job summary)' % len(marked))
+
+
+def _manifest_object(data, found):
+    """The parsed manifest when it is strict JSON of the shape {"files": [1 to MAX_FILES entries]}, else None (with a finding)."""
     try:
         obj = strict_load(data, MAX_MANIFEST_BYTES, MANIFEST_FILE)
     except DocsError as exc:
@@ -825,32 +999,35 @@ def _check_manifest(raw, by_rel, found):
     if len(entries) < 1 or len(entries) > MAX_FILES:
         found.fail('SD-MANIFEST', 'manifest.json lists %d files (1 to %d allowed)' % (len(entries), MAX_FILES))
         return None
-    ok = []
-    seen = set()
-    for item in entries:
-        if not isinstance(item, dict) or set(item) != {'bytes', 'class', 'path', 'sha256'}:
-            found.fail('SD-MANIFEST', 'a manifest entry must hold exactly bytes, class, path and sha256')
-            return None
-        path = item['path']
-        if not isinstance(path, str) or not (path == SECTIONS_FILE or gate.PAGE_RE.fullmatch(path)):
-            found.fail('SD-NAMES', 'manifest path outside the entry pattern: ' + ascii(path))
-            continue
-        if path in seen:
-            found.fail('SD-MANIFEST', 'duplicate manifest path ' + path)
-            continue
-        seen.add(path)
-        ok.append(item)            # a declared page stays declared when its own entry is wrong (no cascade into sections)
-        if not _is_int(item['bytes']) or not isinstance(item['sha256'], str) or not HEX64.match(item['sha256']):
-            found.fail('SD-MANIFEST', 'bad size or digest for ' + path)
-            continue
-        if item['class'] not in CLASSES:
-            found.fail('SD-CLASS', '%s has class %s (opt2, raw or reviewed)' % (path, ascii(item['class'])))
-        content = raw.get(path)
-        if content is None:
-            found.fail('SD-MANIFEST', 'manifest entry has no file: ' + path)
-            continue
-        if len(content) != item['bytes'] or sha256_hex(content) != item['sha256']:
-            found.fail('SD-MANIFEST', 'file differs from its manifest entry (size or sha256): ' + path)
+    return obj
+
+
+def _check_manifest_entry(item, raw, seen, ok, found):
+    """One manifest entry against its file: the path, the size and digest, the class."""
+    path = item['path']
+    if not isinstance(path, str) or not (path == SECTIONS_FILE or gate.PAGE_RE.fullmatch(path)):
+        found.fail('SD-NAMES', 'manifest path outside the entry pattern: ' + ascii(path))
+        return
+    if path in seen:
+        found.fail('SD-MANIFEST', 'duplicate manifest path ' + path)
+        return
+    seen.add(path)
+    ok.append(item)            # a declared page stays declared when its own entry is wrong (no cascade into sections)
+    if not _is_int(item['bytes']) or not isinstance(item['sha256'], str) or not HEX64.match(item['sha256']):
+        found.fail('SD-MANIFEST', 'bad size or digest for ' + path)
+        return
+    if item['class'] not in CLASSES:
+        found.fail('SD-CLASS', '%s has class %s (opt2, raw or reviewed)' % (path, ascii(item['class'])))
+    content = raw.get(path)
+    if content is None:
+        found.fail('SD-MANIFEST', 'manifest entry has no file: ' + path)
+        return
+    if len(content) != item['bytes'] or sha256_hex(content) != item['sha256']:
+        found.fail('SD-MANIFEST', 'file differs from its manifest entry (size or sha256): ' + path)
+
+
+def _check_manifest_listing(by_rel, seen, found):
+    """The manifest lists sections.json and every page of the snapshot (the lock, the manifest and the licence files excepted)."""
     if SECTIONS_FILE not in seen:
         found.fail('SD-MANIFEST', 'the manifest has no sections.json entry')
     for rest in by_rel:
@@ -858,6 +1035,24 @@ def _check_manifest(raw, by_rel, found):
             continue
         if rest not in seen:
             found.fail('SD-MANIFEST', 'file not listed in the manifest: ' + rest)
+
+
+def _check_manifest(raw, by_rel, found):
+    data = raw.get(MANIFEST_FILE)
+    if data is None:
+        return None
+    obj = _manifest_object(data, found)
+    if obj is None:
+        return None
+    entries = obj['files']
+    ok = []
+    seen = set()
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {'bytes', 'class', 'path', 'sha256'}:
+            found.fail('SD-MANIFEST', 'a manifest entry must hold exactly bytes, class, path and sha256')
+            return None
+        _check_manifest_entry(item, raw, seen, ok, found)
+    _check_manifest_listing(by_rel, seen, found)
     if [e['path'] for e in entries] != sorted(e['path'] for e in entries) or pretty_bytes(obj) != raw[MANIFEST_FILE]:
         found.fail('SD-MANIFEST', 'manifest.json is not in the canonical form (sorted entries and keys, one LF)')
     return ok
@@ -880,7 +1075,7 @@ def _check_sections(data, files, found):
         if isinstance(value, dict) and value.get('slug') != key:
             found.fail('SD-SECTIONS', 'key and slug differ: ' + ascii(key))
     if files is not None:
-        manifest_slugs = {e['path'][len('pages/'):-len('.txt')] for e in files if e['path'] != SECTIONS_FILE}
+        manifest_slugs = {e['path'][len(PAGES_PREFIX):-len('.txt')] for e in files if e['path'] != SECTIONS_FILE}
         if set(obj) != manifest_slugs:
             only_s = sorted(set(obj) - manifest_slugs)[:3]
             only_m = sorted(manifest_slugs - set(obj))[:3]
@@ -901,47 +1096,60 @@ def _check_lock_semantics(lock, tree, repo_root, today, window, found, app_lock)
         want = expected_tag(key, resolved[SOURCE_NPM[key]])
         if lock['sources'][key]['tag'] != want:
             found.fail('SD-TAGS', 'sources.%s.tag is %s, expected %s' % (key, ascii(lock['sources'][key]['tag']), want))
+    _check_app_versions(resolved, tree, app_lock, found)
+    pin, why = generator_pin(tree, repo_root)
+    if pin is None:
+        found.notice('sv: the generator pin is not readable (%s); the docs lock records %s' % (why, resolved['sv']))
+    elif pin != resolved['sv']:
+        found.notice('sv drift: generator pin %s, docs lock %s' % (pin, resolved['sv']))
+    _check_cooldown(lock, today, window, found)
+    _check_recorded_facts(lock, found)
+
+
+def _check_app_versions(resolved, tree, app_lock, found):
+    """The docs lock's versions against the app lock's: @sveltejs/mcp exactly, svelte and kit in major and minor."""
     if app_lock is not None:
         versions, problem = versions_from_app_lock(app_lock)
     else:
         versions, problem = app_lock_versions(tree)
     if problem:
         found.fail('SD-APPLOCK', problem)
-    else:
-        mcp = '@sveltejs/mcp'
-        if resolved[mcp] != versions[mcp]:
-            found.fail('SD-VERSIONS', '@sveltejs/mcp %s differs from the app lock\'s %s (exact match required)'
-                       % (resolved[mcp], versions[mcp]))
-        for name in ('svelte', '@sveltejs/kit'):
-            if resolved[name] == versions[name]:
-                continue
-            if minor_key(resolved[name]) != minor_key(versions[name]):
-                found.fail('SD-VERSIONS', '%s %s differs from the app lock\'s %s in minor or major'
-                           % (name, resolved[name], versions[name]))
-            else:
-                found.notice('patch drift: %s docs lock %s, app lock %s' % (name, resolved[name], versions[name]))
-    pin, why = generator_pin(tree, repo_root)
-    if pin is None:
-        found.notice('sv: the generator pin is not readable (%s); the docs lock records %s' % (why, resolved['sv']))
-    elif pin != resolved['sv']:
-        found.notice('sv drift: generator pin %s, docs lock %s' % (pin, resolved['sv']))
+        return
+    if resolved[MCP_PACKAGE] != versions[MCP_PACKAGE]:
+        found.fail('SD-VERSIONS', '@sveltejs/mcp %s differs from the app lock\'s %s (exact match required)'
+                   % (resolved[MCP_PACKAGE], versions[MCP_PACKAGE]))
+    for name in ('svelte', KIT_PACKAGE):
+        if resolved[name] == versions[name]:
+            continue
+        if minor_key(resolved[name]) != minor_key(versions[name]):
+            found.fail('SD-VERSIONS', '%s %s differs from the app lock\'s %s in minor or major'
+                       % (name, resolved[name], versions[name]))
+        else:
+            found.notice('patch drift: %s docs lock %s, app lock %s' % (name, resolved[name], versions[name]))
 
-    # cooldown: one rule, the docs lock's own review date and before
+
+def _check_run_window(review, today, window, found):
+    """The review date is not after the run date and, with `window`, within WINDOW_DAYS before it."""
+    run_day = parse_day(today)
+    day = parse_day(review)
+    if run_day is None:
+        found.fail('SD-COOLDOWN', 'the run date is not a YYYY-MM-DD day')
+    elif day > run_day:
+        found.fail('SD-COOLDOWN', 'review date %s is after the run date %s' % (review, today))
+    elif window and (run_day - day).days > WINDOW_DAYS:
+        found.fail('SD-COOLDOWN', 'review date %s is not within %d days before the run date %s'
+                   % (review, WINDOW_DAYS, today))
+
+
+def _check_cooldown(lock, today, window, found):
+    """The cooldown: one rule, the docs lock's own review date and before."""
     review = lock['review_date']
     before = parse_time(lock['before'])
     if lock['before'] != before_for(review):
         found.fail('SD-COOLDOWN', 'before %s is not 00:00Z of the review date minus 7 days (%s)'
                    % (lock['before'], before_for(review)))
     if today is not None:
-        run_day = parse_day(today)
-        day = parse_day(review)
-        if run_day is None:
-            found.fail('SD-COOLDOWN', 'the run date is not a YYYY-MM-DD day')
-        elif day > run_day:
-            found.fail('SD-COOLDOWN', 'review date %s is after the run date %s' % (review, today))
-        elif window and (run_day - day).days > WINDOW_DAYS:
-            found.fail('SD-COOLDOWN', 'review date %s is not within %d days before the run date %s'
-                       % (review, WINDOW_DAYS, today))
+        _check_run_window(review, today, window, found)
     pnpm_time = parse_time(lock['pnpm']['registry_time'])
     if before is not None and pnpm_time > before:
         found.fail('SD-COOLDOWN', 'pnpm %s was published %s, after before %s'
@@ -951,6 +1159,11 @@ def _check_lock_semantics(lock, tree, repo_root, today, window, found, app_lock)
         if before is not None and when > before:
             found.fail('SD-COOLDOWN', 'sources.%s registry time %s is after before %s'
                        % (key, lock['sources'][key]['registry_time'], lock['before']))
+    _check_dev_cooldown(lock, before, review, found)
+
+
+def _check_dev_cooldown(lock, before, review, found):
+    """The svelte.dev commit and the newest package of its lock against the cut-off."""
     dev = lock['svelte_dev']
     dev_date = parse_time(dev['date'])
     exempt = gate.cooldown_exception_applies(SVELTE_DEV, dev['commit'], 'sync-docs', review)
@@ -965,7 +1178,11 @@ def _check_lock_semantics(lock, tree, repo_root, today, window, found, app_lock)
     if newest > dev_date:
         found.fail('SD-COOLDOWN', 'a package of svelte.dev\'s lock (%s) was published after the svelte.dev commit date'
                    % ascii(reg['newest']))
-    # the recorded GitHub facts (the live ones are checked at refresh and by the second party)
+
+
+def _check_recorded_facts(lock, found):
+    """The recorded GitHub facts (the live ones are checked at refresh and by the second party), the OSV result and the port check."""
+    dev = lock['svelte_dev']
     if dev['committer'] != GITHUB_COMMITTER or dev['verified'] is not True or dev['reason'] != 'valid':
         found.fail('SD-GITHUB', 'the svelte.dev commit must be committed by GitHub with a verified signature')
     if dev['compare_status'] not in COMPARE_OK or dev['behind_by'] != 0:
@@ -988,7 +1205,7 @@ def versions_from_app_lock(data):
     if not isinstance(packages, dict):
         return {}, 'the app lock has no packages object'
     out = {}
-    for name in ('svelte', '@sveltejs/kit', '@sveltejs/mcp'):
+    for name in ('svelte', KIT_PACKAGE, MCP_PACKAGE):
         item = packages.get('node_modules/' + name)
         version = item.get('version') if isinstance(item, dict) else None
         if not isinstance(version, str) or not SEMVER_EXACT.match(version):
@@ -1001,7 +1218,7 @@ def versions_from_app_lock(data):
 # Network: one small client (https only, no environment proxies, no credentials, no redirects, generic User-Agent)
 # --------------------------------------------------------------------------------------------------------
 
-ALLOWED_HOSTS = ('api.github.com', 'registry.npmjs.org', 'api.osv.dev', 'svelte.dev')
+ALLOWED_HOSTS = ('api.github.com', 'registry.npmjs.org', 'api.osv.dev', SVELTE_DEV_NAME)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1034,7 +1251,7 @@ class Net:
                 if exc.code < 500:
                     return exc.code, self._read(exc, limit)
                 last = exc
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            except OSError as exc:                  # URLError and TimeoutError are OSErrors
                 last = exc
             time.sleep(1.0 + attempt)
         raise CannotCheck('request failed: %s: %s' % (clean(url), clean(last)))
@@ -1207,7 +1424,7 @@ def source_registry_times(net, resolved):
 def parse_pnpm_lock_packages(data):
     """name@version pairs of the `packages:` section of a pnpm lockfile (v9 layout: two-space keys). Anything that is
     not a plain registry name@exact-version (a git, tarball or link spec) is refused."""
-    text = decode_utf8(data, 'pnpm-lock.yaml')
+    text = decode_utf8(data, PNPM_LOCK_FILE)
     out = []
     inside = False
     for line in text.split('\n'):
@@ -1220,21 +1437,26 @@ def parse_pnpm_lock_packages(data):
             continue
         if not line.strip() or line.lstrip().startswith('#') or line.startswith('    '):
             continue                                  # blank, comment, or inside an entry (four spaces or more)
-        m = re.match(r"^  ('?)([^\s'][^']*?)\1:\s*$", line)
-        if not m:
-            # a flow-style entry or any other shape: pnpm would install it and this reader would not see it
-            raise DocsError('unreadable line in the packages section of the pnpm lock: ' + clean(line[:80]))
-        key = m.group(2)
-        at = key.rfind('@')
-        if at <= 0:
-            raise DocsError('unreadable pnpm lock key: ' + clean(key))
-        name, version = key[:at], key[at + 1:]
-        if not re.fullmatch(r'(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*', name) or not SEMVER_EXACT.match(version):
-            raise DocsError('the pnpm lock holds an exotic entry: ' + clean(key))
-        out.append((name, version))
+        out.append(_pnpm_lock_entry(line))
     if not out:
         raise DocsError('the pnpm lock has no packages section')
     return sorted(set(out))
+
+
+def _pnpm_lock_entry(line):
+    """(name, version) of one two-space key line of the packages section; anything else is refused."""
+    m = re.match(r"^ {2}('?)([^\s'][^']*?)\1:\s*$", line)
+    if not m:
+        # a flow-style entry or any other shape: pnpm would install it and this reader would not see it
+        raise DocsError('unreadable line in the packages section of the pnpm lock: ' + clean(line[:80]))
+    key = m.group(2)
+    at = key.rfind('@')
+    if at <= 0:
+        raise DocsError('unreadable pnpm lock key: ' + clean(key))
+    name, version = key[:at], key[at + 1:]
+    if not re.fullmatch(r'(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*', name) or not SEMVER_EXACT.match(version):
+        raise DocsError('the pnpm lock holds an exotic entry: ' + clean(key))
+    return name, version
 
 
 def registry_time_check(net, pairs, before, dev_date):
@@ -1248,7 +1470,7 @@ def registry_time_check(net, pairs, before, dev_date):
         times = registry_times(net, name, versions)
         for version in versions:
             when = parse_time(times[version])
-            label = '%s@%s' % (name, version)
+            label = NAME_AT_VERSION % (name, version)
             if when > before:
                 raise DocsError('%s was published %s, after the cooldown instant' % (clean(label), times[version]))
             if when > dev_date:
@@ -1282,26 +1504,30 @@ def _osv_page(result, mal):
     return token
 
 
+def _osv_chunk(net, chunk, mal):
+    """Query OSV for up to 500 name@version pairs and follow each package's result pages; the MAL- ids go to `mal`."""
+    queries = [{'package': {'ecosystem': 'npm', 'name': n}, 'version': v} for n, v in chunk]
+    reply = fetch_json(net, OSV_API + '/v1/querybatch', method='POST', payload={'queries': queries})
+    results = reply.get('results') if isinstance(reply, dict) else None
+    if not isinstance(results, list) or len(results) != len(chunk):
+        raise CannotCheck('OSV answered a result list of the wrong length')
+    for query, result in zip(queries, results):
+        while True:
+            token = _osv_page(result, mal)
+            if token is None:
+                break
+            follow = dict(query)
+            follow['page_token'] = token
+            result = fetch_json(net, OSV_API + '/v1/query', method='POST', payload=follow)
+
+
 def osv_check(net, pairs, pnpm_lock_bytes):
     """One-time OSV query of every name@version. Returns the lock record {mal, packages, pnpm_lock_sha256,
     result_sha256}; the hash covers the package list and the MAL- ids only, never advisory text."""
     mal = set()
     for start in range(0, len(pairs), 500):
-        chunk = pairs[start:start + 500]
-        queries = [{'package': {'ecosystem': 'npm', 'name': n}, 'version': v} for n, v in chunk]
-        reply = fetch_json(net, OSV_API + '/v1/querybatch', method='POST', payload={'queries': queries})
-        results = reply.get('results') if isinstance(reply, dict) else None
-        if not isinstance(results, list) or len(results) != len(chunk):
-            raise CannotCheck('OSV answered a result list of the wrong length')
-        for query, result in zip(queries, results):
-            while True:
-                token = _osv_page(result, mal)
-                if token is None:
-                    break
-                follow = dict(query)
-                follow['page_token'] = token
-                result = fetch_json(net, OSV_API + '/v1/query', method='POST', payload=follow)
-    names = ['%s@%s' % p for p in pairs]
+        _osv_chunk(net, pairs[start:start + 500], mal)
+    names = [NAME_AT_VERSION % p for p in pairs]
     digest = sha256_hex(canonical_bytes({'mal_ids': sorted(mal), 'packages': names, 'schema': 1}))
     return {'mal': 'HIT' if mal else 'none', 'packages': len(pairs), 'pnpm_lock_sha256': sha256_hex(pnpm_lock_bytes),
             'result_sha256': digest}, sorted(mal)
@@ -1445,13 +1671,7 @@ def pristine_files(bare, commit, subpath, suffix='.md', entries=None):
         for mode, oid, path in entries:
             if not path.startswith(prefix):
                 continue
-            if mode in ('120000', '160000'):
-                raise DocsError('a link or submodule under %s is refused: %s' % (subpath, ascii(path)))
-            if mode not in ('100644', '100755'):
-                raise DocsError('unexpected mode %s under %s' % (mode, subpath))
-            rel = path[len(prefix):]
-            if not safe_relpath(rel):
-                raise DocsError('unsafe path under %s: %s' % (subpath, ascii(path)))
+            rel = _pristine_relpath(mode, path, prefix, subpath)
             if suffix and not rel.endswith(suffix):
                 continue
             data = reader.read(oid, 4 * 1024 * 1024)
@@ -1460,6 +1680,18 @@ def pristine_files(bare, commit, subpath, suffix='.md', entries=None):
                 raise DocsError('too many or too large documents under ' + subpath)
             out[rel] = data
     return out
+
+
+def _pristine_relpath(mode, path, prefix, subpath):
+    """The path below `prefix` of one tree entry; a link, a submodule, an unexpected mode or an unsafe path is refused."""
+    if mode in ('120000', '160000'):
+        raise DocsError('a link or submodule under %s is refused: %s' % (subpath, ascii(path)))
+    if mode not in ('100644', '100755'):
+        raise DocsError('unexpected mode %s under %s' % (mode, subpath))
+    rel = path[len(prefix):]
+    if not safe_relpath(rel):
+        raise DocsError('unsafe path under %s: %s' % (subpath, ascii(path)))
+    return rel
 
 
 def refuse_svelte_dev_tree(bare, commit, pnpm_version, entries=None):
@@ -1474,30 +1706,44 @@ def refuse_svelte_dev_tree(bare, commit, pnpm_version, entries=None):
     with blob_reader(bare) as reader:
         workspace = by_path.get('pnpm-workspace.yaml')
         if workspace is not None:
-            text = decode_utf8(reader.read(workspace[1], 1024 * 1024), 'pnpm-workspace.yaml')
-            for line in text.split('\n'):
-                m = re.match(r'^\s*([A-Za-z0-9_.\-"\']+)\s*:', line)
-                if m and not line.lstrip().startswith('#'):
-                    key = re.sub(r'[^a-z]', '', m.group(1).lower())
-                    if any(bad in key for bad in FORBIDDEN_WORKSPACE_KEYS):
-                        raise DocsError('pnpm-workspace.yaml sets %s' % clean(m.group(1)))
-        package = by_path.get('package.json')
+            _refuse_workspace_keys(decode_utf8(reader.read(workspace[1], 1024 * 1024), 'pnpm-workspace.yaml'))
+        package = by_path.get(PACKAGE_JSON)
         if package is None:
             raise DocsError('the svelte.dev commit has no root package.json')
         try:
-            pkg = strict_load(reader.read(package[1], 1024 * 1024), 1024 * 1024, 'package.json')
+            pkg = strict_load(reader.read(package[1], 1024 * 1024), 1024 * 1024, PACKAGE_JSON)
         except DocsError as exc:
             raise DocsError('svelte.dev ' + str(exc))
+    _refuse_package_manager_drift(pkg, pnpm_version)
+
+
+def _refuse_workspace_keys(text):
+    """pnpm-workspace.yaml may not set pnpmfile, configDependencies or hooks."""
+    for line in text.split('\n'):
+        m = re.match(r'^\s*([A-Za-z0-9_.\-"\']+)\s*:', line)
+        if m and not line.lstrip().startswith('#'):
+            key = re.sub(r'[^a-z]', '', m.group(1).lower())
+            if any(bad in key for bad in FORBIDDEN_WORKSPACE_KEYS):
+                raise DocsError('pnpm-workspace.yaml sets %s' % clean(m.group(1)))
+
+
+def _refuse_dev_engines_drift(dev, pnpm_version):
+    """devEngines.packageManager (one object or a list of them) must be the pnpm pin."""
+    pm = dev.get('packageManager') if isinstance(dev, dict) else None
+    names = pm if isinstance(pm, list) else [pm]
+    for item in names:
+        if not isinstance(item, dict) or item.get('name') != 'pnpm' or item.get('version') != pnpm_version:
+            raise DocsError('devEngines.packageManager differs from the pnpm pin')
+
+
+def _refuse_package_manager_drift(pkg, pnpm_version):
+    """The root package.json's packageManager and devEngines are the pnpm pin, and its `pnpm` object sets no hook."""
     want = 'pnpm@' + pnpm_version
     if not isinstance(pkg, dict) or pkg.get('packageManager') != want:
         raise DocsError('package.json packageManager is %s, the pin is %s' % (clean(pkg.get('packageManager')), want))
     dev = pkg.get('devEngines')
     if dev is not None:
-        pm = dev.get('packageManager') if isinstance(dev, dict) else None
-        names = pm if isinstance(pm, list) else [pm]
-        for item in names:
-            if not isinstance(item, dict) or item.get('name') != 'pnpm' or item.get('version') != pnpm_version:
-                raise DocsError('devEngines.packageManager differs from the pnpm pin')
+        _refuse_dev_engines_drift(dev, pnpm_version)
     pn = pkg.get('pnpm')
     if isinstance(pn, dict):
         for key in pn:
@@ -1576,20 +1822,23 @@ def verify_checkout(root, entries, exact):
             problems.append('(more)')
             return problems
     if exact:
-        seen = 0
-        for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
-            for name in dirnames + filenames:
-                full = os.path.join(dirpath, name)
-                info = os.lstat(full)
-                if stat.S_ISDIR(info.st_mode):
-                    continue
-                rel = os.path.relpath(full, str(root)).replace(os.sep, '/')
-                seen += 1
-                if rel not in want:
-                    problems.append('extra file not in the commit tree: ' + ascii(rel))
-                    if len(problems) >= 20:
-                        return problems
+        _note_extra_files(root, want, problems)
     return problems
+
+
+def _note_extra_files(root, want, problems):
+    """Add a problem for each file under `root` that is not a tracked path of the commit (at most 20 problems in all)."""
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        for name in dirnames + filenames:
+            full = os.path.join(dirpath, name)
+            info = os.lstat(full)
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            rel = os.path.relpath(full, str(root)).replace(os.sep, '/')
+            if rel not in want:
+                problems.append('extra file not in the commit tree: ' + ascii(rel))
+                if len(problems) >= 20:
+                    return
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -1629,29 +1878,47 @@ def extract_pnpm(data, version, dest):
         raise DocsError('the pnpm tarball is not readable: %s' % clean(exc))
     with archive:
         for member in archive:
-            name = member.name
-            if not name.startswith('package/') or not safe_relpath(name):
-                raise DocsError('pnpm tarball member outside package/: ' + ascii(name))
-            rel = name[len('package/'):]
+            rel = _pnpm_member_path(member.name)
             if member.isdir():
                 (root / rel).mkdir(mode=0o755, parents=True, exist_ok=True)
                 continue
             if not member.isreg():
-                raise DocsError('pnpm tarball member is not a regular file: ' + ascii(name))
+                raise DocsError('pnpm tarball member is not a regular file: ' + ascii(member.name))
             count += 1
             total += member.size
             if count > PNPM_MAX_FILES or total > PNPM_MAX_BYTES:
                 raise DocsError('the pnpm tarball is too large')
-            target = root / rel
-            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if member.mode & 0o111 else 0o644)
-            with os.fdopen(fd, 'wb') as out:
-                shutil.copyfileobj(archive.extractfile(member), out)
-    manifest = strict_load(read_regular_file(root / 'package.json', 1024 * 1024), 1024 * 1024, 'pnpm package.json')
+            _write_pnpm_member(archive, member, root / rel)
+    return _pnpm_entry_point(root, version)
+
+
+def _pnpm_member_path(name):
+    """The path of a tarball member below package/: it is inside package/ and has no absolute, `.` or `..` part."""
+    if not name.startswith('package/') or not safe_relpath(name):
+        raise DocsError('pnpm tarball member outside package/: ' + ascii(name))
+    return name[len('package/'):]
+
+
+def _write_pnpm_member(archive, member, target):
+    """Write one regular member as a new file (O_EXCL, never through a link), executable only when the member is."""
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if member.mode & 0o111 else 0o644)
+    with os.fdopen(fd, 'wb') as out:
+        shutil.copyfileobj(archive.extractfile(member), out)
+
+
+def _pnpm_entry_point(root, version):
+    """The bin.pnpm of the extracted package after checking that it is pnpm@version and the one entry point the box accepts."""
+    manifest = strict_load(read_regular_file(root / PACKAGE_JSON, 1024 * 1024), 1024 * 1024, 'pnpm package.json')
     if not isinstance(manifest, dict) or manifest.get('name') != 'pnpm' or manifest.get('version') != version:
         raise DocsError('the pnpm tarball is not pnpm@' + version)
     bins = manifest.get('bin')
-    entry = bins.get('pnpm') if isinstance(bins, dict) else (bins if isinstance(bins, str) else None)
+    if isinstance(bins, dict):
+        entry = bins.get('pnpm')
+    elif isinstance(bins, str):
+        entry = bins
+    else:
+        entry = None
     if entry != PNPM_ENTRY_REL or not (root / entry).is_file():
         raise DocsError('the pnpm tarball\'s bin.pnpm is not %s (the only entry point the box accepts)' % PNPM_ENTRY_REL)
     return entry
@@ -1692,7 +1959,7 @@ def install_mounts(scratch, node_root):
     s = pathlib.Path(scratch)
     return (box.Mount(str(node_root), '/opt/node', 'ro,z'),
             box.Mount(str(s / 'pnpm'), '/opt/pnpm', 'ro,Z'),
-            box.Mount(str(s / 'src' / 'svelte.dev'), WORK_SVELTE_DEV, 'rw,Z'))
+            box.Mount(str(s / 'src' / SVELTE_DEV_NAME), WORK_SVELTE_DEV, 'rw,Z'))
 
 
 def sync_mounts(scratch, node_root):
@@ -1701,7 +1968,7 @@ def sync_mounts(scratch, node_root):
     from tools.dashboard import box
     s = pathlib.Path(scratch)
     mounts = [box.Mount(str(node_root), '/opt/node', 'ro,z'),
-              box.Mount(str(s / 'src' / 'svelte.dev'), WORK_SVELTE_DEV, 'O')]
+              box.Mount(str(s / 'src' / SVELTE_DEV_NAME), WORK_SVELTE_DEV, 'O')]
     for key, name in REPO_LINK.items():
         mounts.append(box.Mount(str(s / 'src' / key), REPOS_DIR + '/' + name, 'ro,Z'))
     mounts.append(box.Mount(str(s / 'out'), OUT_DIR, 'rw,Z'))
@@ -1791,35 +2058,55 @@ def read_output_tree(root, topics=ALL_TOPICS):
     files = {}
     total = 0
     base = pathlib.Path(root)
-    for name in sorted(os.listdir(str(base))):
-        info = os.lstat(str(base / name))
-        if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
-            raise DocsError('the sync output holds a link or special file: ' + ascii(name))
+    _refuse_special_top_entries(base)
     for topic in topics:
         top = base / topic
         if not top.exists():
             continue
-        stack = [(top, topic)]
-        while stack:
-            directory, rel = stack.pop()
-            for name in sorted(os.listdir(str(directory))):
-                path = directory / name
-                info = os.lstat(str(path))
-                child = rel + '/' + name
-                if stat.S_ISDIR(info.st_mode):
-                    stack.append((path, child))
-                elif stat.S_ISREG(info.st_mode):
-                    if not safe_relpath(child):
-                        raise DocsError('unsafe name in the sync output: ' + ascii(child))
-                    if name.endswith('.md') and not any(p.startswith('.') for p in child.split('/')):
-                        data = read_regular_file(path, 4 * 1024 * 1024)
-                        total += len(data)
-                        if len(files) >= 5000 or total > 64 * 1024 * 1024:
-                            raise DocsError('the sync output is too large')
-                        files[child] = data
-                else:
-                    raise DocsError('the sync output holds a link or special file: ' + ascii(child))
+        for child, path, name in _walk_output_files(top, topic):
+            data = _read_output_page(child, path, name)
+            if data is None:
+                continue
+            total += len(data)
+            if len(files) >= 5000 or total > 64 * 1024 * 1024:
+                raise DocsError('the sync output is too large')
+            files[child] = data
     return files
+
+
+def _refuse_special_top_entries(base):
+    """Everything directly under the output root is a directory or a regular file."""
+    for name in sorted(os.listdir(str(base))):
+        info = os.lstat(str(base / name))
+        if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
+            raise DocsError('the sync output holds a link or special file: ' + ascii(name))
+
+
+def _walk_output_files(top, topic):
+    """(child, path, name) of each regular file under `top`, `child` being its path below the output root; a link,
+    device, FIFO or socket is refused."""
+    stack = [(top, topic)]
+    while stack:
+        directory, rel = stack.pop()
+        for name in sorted(os.listdir(str(directory))):
+            path = directory / name
+            info = os.lstat(str(path))
+            child = rel + '/' + name
+            if stat.S_ISDIR(info.st_mode):
+                stack.append((path, child))
+            elif stat.S_ISREG(info.st_mode):
+                yield child, path, name
+            else:
+                raise DocsError('the sync output holds a link or special file: ' + ascii(child))
+
+
+def _read_output_page(child, path, name):
+    """The bytes of a `.md` file of the sync output that has no hidden path part; None for any other file."""
+    if not safe_relpath(child):
+        raise DocsError('unsafe name in the sync output: ' + ascii(child))
+    if name.endswith('.md') and not any(p.startswith('.') for p in child.split('/')):
+        return read_regular_file(path, 4 * 1024 * 1024)
+    return None
 
 
 def files_digest(files):
@@ -1834,7 +2121,7 @@ def live_port_check(net, opt2_files):
     sections, texts = render_docs(opt2_files, ALL_TOPICS)
     rendered = {SECTIONS_FILE: js_json(sections)}
     for slug, text in texts.items():
-        rendered['pages/' + slug + '.txt'] = text.encode('utf-8')
+        rendered[PAGES_PREFIX + slug + '.txt'] = text.encode('utf-8')
     equal = True
     status, live = net.fetch(LIVE_DOCS + '/experimental/sections.json')
     if status != 200:
@@ -1845,7 +2132,7 @@ def live_port_check(net, opt2_files):
         status, live = net.fetch('https://svelte.dev/' + slug + '/llms.txt', headers={'Accept': 'text/plain'})
         if status != 200:
             raise CannotCheck('svelte.dev answered %d for %s' % (status, clean(slug)))
-        if live != rendered['pages/' + slug + '.txt']:
+        if live != rendered[PAGES_PREFIX + slug + '.txt']:
             equal = False
     return {'inputs_sha256': files_digest(opt2_files), 'live_checked': True, 'live_equal': equal,
             'outputs_sha256': files_digest(rendered)}
@@ -1855,7 +2142,7 @@ def offline_port_check(opt2_files):
     sections, texts = render_docs(opt2_files, ALL_TOPICS)
     rendered = {SECTIONS_FILE: js_json(sections)}
     for slug, text in texts.items():
-        rendered['pages/' + slug + '.txt'] = text.encode('utf-8')
+        rendered[PAGES_PREFIX + slug + '.txt'] = text.encode('utf-8')
     return {'inputs_sha256': files_digest(opt2_files), 'live_checked': False, 'live_equal': False,
             'outputs_sha256': files_digest(rendered)}
 
@@ -1919,8 +2206,8 @@ def resolved_versions(app_lock_bytes, sv_version):
     versions, problem = versions_from_app_lock(app_lock_bytes)
     if problem:
         raise DocsError(problem)
-    return {'svelte': versions['svelte'], '@sveltejs/kit': versions['@sveltejs/kit'], 'sv': sv_version,
-            '@sveltejs/mcp': versions['@sveltejs/mcp']}
+    return {'svelte': versions['svelte'], KIT_PACKAGE: versions[KIT_PACKAGE], 'sv': sv_version,
+            MCP_PACKAGE: versions[MCP_PACKAGE]}
 
 
 def make_scratch(runner, scratch_root):
@@ -2051,6 +2338,28 @@ def run_refresh(inputs, app_lock_bytes, sv_version, *, net, runner, scratch_root
     before_text = before_for(review)
     before = parse_time(before_text)
     clock = utc_today()
+    _check_run_date(review, clock, window)
+
+    # step 0: source binding (network, GitHub API without authentication)
+    log('step 0: binding the sources to upstream')
+    bound = _bind_sources(inputs, resolved, net, (before, before_text), review)
+
+    result = Refresh()
+    result.review_date, result.run_date = review, clock
+    scratch, remove = make_scratch(runner, scratch_root)
+    try:
+        _pipeline(result, inputs, resolved, bound, (before, before_text), scratch, (net, runner),
+                  (remote_base, live_check, node_version), log)
+    finally:
+        if keep_scratch:
+            result.notes.append('scratch kept at ' + str(scratch))
+        else:
+            remove()
+    return result
+
+
+def _check_run_date(review, clock, window):
+    """The review date is not after this run's UTC date and, with `window`, within WINDOW_DAYS before it."""
     run_day, day = parse_day(clock), parse_day(review)
     if run_day is None:
         raise DocsError('the system clock gave no usable date')
@@ -2059,8 +2368,11 @@ def run_refresh(inputs, app_lock_bytes, sv_version, *, net, runner, scratch_root
     if window and (run_day - day).days > WINDOW_DAYS:
         raise DocsError('review_date %s is not within %d days before %s' % (review, WINDOW_DAYS, clock))
 
-    # step 0: source binding (network, GitHub API without authentication)
-    log('step 0: binding the sources to upstream')
+
+def _bind_sources(inputs, resolved, net, cut, review):
+    """Step 0: the tags resolve to the commits of the inputs, and every source (pnpm too) is at or before the cooldown instant.
+    Returns (record, api_hash, times, pnpm_time, dev)."""
+    before, before_text = cut
     record, api_hash = source_resolution(net, resolved, inputs['svelte_dev_commit'])
     for key in SOURCE_KEYS:
         if record['sources'][key]['commit'] != inputs['commits'][key]:
@@ -2082,38 +2394,27 @@ def run_refresh(inputs, app_lock_bytes, sv_version, *, net, runner, scratch_root
     if parse_time(pnpm_time) > before:
         raise DocsError('pnpm %s was published %s, after the cooldown instant %s'
                         % (inputs['pnpm']['version'], pnpm_time, before_text))
-
-    result = Refresh()
-    result.review_date, result.run_date = review, clock
-    scratch, remove = make_scratch(runner, scratch_root)
-    try:
-        _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev, before, before_text, scratch, net,
-                  runner, remote_base, live_check, node_version, log)
-    finally:
-        if keep_scratch:
-            result.notes.append('scratch kept at ' + str(scratch))
-        else:
-            remove()
-    return result
+    return record, api_hash, times, pnpm_time, dev
 
 
-def _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev, before, before_text, scratch, net,
-              runner, remote_base, live_check, node_version, log):
+def _fetch_sources(inputs, scratch, net, remote_base, log):
+    """Step 1 (host, network): the five commits by SHA, objects only; pnpm by tarball hash. Returns (sha_of, bare, trees, pnpm_bin)."""
     sha_of = dict(inputs['commits'])
-    sha_of['svelte.dev'] = inputs['svelte_dev_commit']
+    sha_of[SVELTE_DEV_NAME] = inputs['svelte_dev_commit']
     repo_of = {key: SOURCE_REPO[key] for key in SOURCE_KEYS}
-    repo_of['svelte.dev'] = SVELTE_DEV
+    repo_of[SVELTE_DEV_NAME] = SVELTE_DEV
     bare = {key: scratch / 'objects' / (key + '.git') for key in sha_of}
-
-    # step 1 (host, network): the five commits by SHA, objects only; pnpm by tarball hash
     log('step 1: fetching five commits by SHA')
     (scratch / 'objects').mkdir(mode=0o700)
     for key in sha_of:
         fetch_commit(bare[key], repo_of[key], sha_of[key], remote_base)
     trees = {key: list_tree(bare[key], sha_of[key]) for key in sha_of}
     pnpm_bin = fetch_pnpm(net, inputs['pnpm']['version'], inputs['pnpm']['tarball_sha512'], scratch / 'pnpm')
+    return sha_of, bare, trees, pnpm_bin
 
-    # pristine copies, from git objects, in memory: nothing a box can edit
+
+def _read_pristine(bare, sha_of, trees):
+    """The pristine copies, from git objects, in memory (nothing a box can edit): (raw tag markdown, licence notices, svelte.dev's own rendering)."""
     raw = {}
     licenses = {}
     for key in SOURCE_KEYS:
@@ -2121,28 +2422,36 @@ def _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev,
         for rel, data in pristine_files(bare[key], sha_of[key], DOCS_SUBDIR, entries=trees[key]).items():
             raw[topic + '/' + rel] = data
         with blob_reader(bare[key]) as reader:
-            licenses['LICENSES/%s.txt' % key] = read_license(trees[key], reader, SOURCE_REPO[key])
-    opt2 = pristine_files(bare['svelte.dev'], sha_of['svelte.dev'], SVELTE_DEV_DOCS, entries=trees['svelte.dev'])
+            licenses[LICENSE_PATTERN % key] = read_license(trees[key], reader, SOURCE_REPO[key])
+    opt2 = pristine_files(bare[SVELTE_DEV_NAME], sha_of[SVELTE_DEV_NAME], SVELTE_DEV_DOCS, entries=trees[SVELTE_DEV_NAME])
+    return raw, licenses, opt2
 
-    # step 2: refusal checks on the svelte.dev commit (nothing has run yet)
+
+def _check_pnpm_lock(result, bound, cut, net, source, log):
+    """Steps 2 and 3 before any package runs, from git objects: the refusal checks on the svelte.dev commit, then registry time and
+    OSV over the pnpm lock's package set. Returns (registry check record, OSV record)."""
+    dev = bound[4]
+    bare, sha_of, trees, pnpm_version = source
     log('step 2: refusal checks')
-    refuse_svelte_dev_tree(bare['svelte.dev'], sha_of['svelte.dev'], inputs['pnpm']['version'], trees['svelte.dev'])
-
-    # step 3 (before any package runs, from git objects): registry time and OSV over the pnpm lock's package set
+    refuse_svelte_dev_tree(bare[SVELTE_DEV_NAME], sha_of[SVELTE_DEV_NAME], pnpm_version, trees[SVELTE_DEV_NAME])
     log('step 3: registry time and OSV for the pnpm lock')
-    with blob_reader(bare['svelte.dev']) as reader:
-        oids = {path: oid for mode, oid, path in trees['svelte.dev']}
-        if 'pnpm-lock.yaml' not in oids:
+    with blob_reader(bare[SVELTE_DEV_NAME]) as reader:
+        oids = {path: oid for mode, oid, path in trees[SVELTE_DEV_NAME]}
+        if PNPM_LOCK_FILE not in oids:
             raise DocsError('the svelte.dev commit has no pnpm-lock.yaml')
-        pnpm_lock = reader.read(oids['pnpm-lock.yaml'], 16 * 1024 * 1024)
+        pnpm_lock = reader.read(oids[PNPM_LOCK_FILE], 16 * 1024 * 1024)
     pairs = parse_pnpm_lock_packages(pnpm_lock)
-    reg = registry_time_check(net, pairs, before, parse_time(dev['date']))
+    reg = registry_time_check(net, pairs, cut[0], parse_time(dev['date']))
     osv, mal_ids = osv_check(net, pairs, pnpm_lock)
     result.mal, result.mal_ids = osv['mal'], mal_ids
     if mal_ids:
         raise DocsError('OSV reports a MAL- advisory for the pnpm lock (%d); stopping' % len(mal_ids))
+    return reg, osv
 
-    # the checkouts, written from objects; the box mount points are made empty
+
+def _materialise_checkouts(result, scratch, source, log):
+    """The checkouts, written from objects; the box mount points are made empty."""
+    bare, sha_of, trees = source
     log('materialising the checkouts')
     (scratch / 'src').mkdir(mode=0o755)
     links = gitlinks = 0
@@ -2154,9 +2463,28 @@ def _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev,
         result.notes.append('%d link entries written as plain files, %d submodule entries skipped' % (links, gitlinks))
     # sync-docs finds its inputs under repos/<name>/; the doc checkouts are mounted there, so the mount points exist
     for name in REPO_LINK.values():
-        (scratch / 'src' / 'svelte.dev' / 'apps' / 'svelte.dev' / 'repos' / name).mkdir(parents=True, exist_ok=True)
-    (scratch / 'src' / 'svelte.dev' / 'apps' / 'svelte.dev' / 'content' / 'docs').mkdir(parents=True, exist_ok=True)
+        (scratch / 'src' / SVELTE_DEV_NAME / 'apps' / SVELTE_DEV_NAME / 'repos' / name).mkdir(parents=True, exist_ok=True)
+    (scratch / 'src' / SVELTE_DEV_NAME / 'apps' / SVELTE_DEV_NAME / 'content' / 'docs').mkdir(parents=True, exist_ok=True)
     (scratch / 'out').mkdir(mode=0o755)
+
+
+def _verify_checkouts(scratch, sha_of, trees):
+    """Step 5 (host, no network): the tracked blobs of all five checkouts against their commit trees."""
+    for key in sha_of:
+        bad = verify_checkout(scratch / 'src' / key, trees[key], exact=(key != SVELTE_DEV_NAME))
+        if bad:
+            raise DocsError('%s: the checkout differs from its commit tree after the boxes: %s' % (key, '; '.join(bad[:5])))
+
+
+def _pipeline(result, inputs, resolved, bound, cut, scratch, tools, options, log):
+    """C.2 steps 1 to 5 after step 0. `bound` is (record, api_hash, times, pnpm_time, dev), `cut` is (before, before_text),
+    `tools` is (net, runner), `options` is (remote_base, live_check, node_version)."""
+    net, runner = tools
+    remote_base, live_check, node_version = options
+    sha_of, bare, trees, pnpm_bin = _fetch_sources(inputs, scratch, net, remote_base, log)
+    raw, licenses, opt2 = _read_pristine(bare, sha_of, trees)
+    reg, osv = _check_pnpm_lock(result, bound, cut, net, (bare, sha_of, trees, inputs['pnpm']['version']), log)
+    _materialise_checkouts(result, scratch, (bare, sha_of, trees), log)
 
     # step 3 (box, network on): the only install form
     log('step 3: pnpm install in a box with the network')
@@ -2165,29 +2493,18 @@ def _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev,
     log('step 4: sync-docs in a box without the network')
     runner.run('sync', scratch, pnpm_bin)
 
-    # step 5 (host, no network): the tracked blobs of all five checkouts against their commit trees, then render
+    # step 5: re-verify, then render
     log('step 5: re-verifying tracked blobs')
-    for key in sha_of:
-        bad = verify_checkout(scratch / 'src' / key, trees[key], exact=(key != 'svelte.dev'))
-        if bad:
-            raise DocsError('%s: the checkout differs from its commit tree after the boxes: %s' % (key, '; '.join(bad[:5])))
-    option1_files = read_output_tree(scratch / 'out')
-    sections1, texts1 = render_docs(option1_files, ALL_TOPICS)
-    sections2, texts2 = render_docs(opt2, ALL_TOPICS)
-    sectionsr, textsr = render_docs(raw, ALL_TOPICS, include_from=raw)
-    one = render_files(sections1, texts1)
-    two = render_files(sections2, texts2)
-    rw = render_files(sectionsr, textsr)
-    classes = classify(one, two, rw)
-    if not any(p != SECTIONS_FILE for p in one):
-        raise DocsError('the rendering holds no pages')
+    _verify_checkouts(scratch, sha_of, trees)
+    one, classes = _render_snapshot(read_output_tree(scratch / 'out'), opt2, raw)
     manifest = build_manifest(one, classes)
-    license_hashes = {key: sha256_hex(licenses['LICENSES/%s.txt' % key]) for key in SOURCE_KEYS}
+    license_hashes = {key: sha256_hex(licenses[LICENSE_PATTERN % key]) for key in SOURCE_KEYS}
     report = build_report(one, classes, license_hashes)
     port = live_port_check(net, opt2) if live_check else offline_port_check(opt2)
 
+    record, api_hash, times, pnpm_time, dev = bound
     lock = {
-        'schema': 1, 'review_date': inputs['review_date'], 'before': before_text,
+        'schema': 1, 'review_date': inputs['review_date'], 'before': cut[1],
         'refresh_node': node_version or _node_version(),
         'resolved': resolved,
         'sources': {key: {'repo': SOURCE_REPO[key], 'tag': record['sources'][key]['tag'],
@@ -2209,6 +2526,20 @@ def _pipeline(result, inputs, resolved, record, api_hash, times, pnpm_time, dev,
     result.files[MANIFEST_FILE] = manifest
     result.files[LOCK_FILE] = result.lock_bytes
     result.reviewed = sorted(p for p, c in classes.items() if c == 'reviewed')
+
+
+def _render_snapshot(option1_files, opt2, raw):
+    """The three renderings (the box output, svelte.dev's own, the raw tag markdown) and the class of each file of the first."""
+    sections1, texts1 = render_docs(option1_files, ALL_TOPICS)
+    sections2, texts2 = render_docs(opt2, ALL_TOPICS)
+    sectionsr, textsr = render_docs(raw, ALL_TOPICS, include_from=raw)
+    one = render_files(sections1, texts1)
+    two = render_files(sections2, texts2)
+    rw = render_files(sectionsr, textsr)
+    classes = classify(one, two, rw)
+    if not any(p != SECTIONS_FILE for p in one):
+        raise DocsError('the rendering holds no pages')
+    return one, classes
 
 
 def _node_version():
@@ -2351,6 +2682,41 @@ def licence_reasons(values):
     return reasons
 
 
+def _read_verdict(verdict_path, verdict_sha256, lines, reasons):
+    """The parsed verdict file, or None; the file's hash against the operator's goes to `lines` and `reasons`."""
+    try:
+        data = read_regular_file(verdict_path, VERDICT_LIMIT)
+    except DocsError as exc:
+        reasons.append('verdict file: ' + clean(exc))
+        return None
+    actual = sha256_hex(data)
+    lines.append('verdict file sha256 %s' % actual)
+    lines.append('operator\'s hash      %s' % clean(verdict_sha256))
+    if verdict_sha256 != actual:
+        reasons.append('the verdict file\'s sha256 differs from the hash copied from the second session')
+    verdict, problems = parse_verdict(data)
+    reasons.extend('verdict: ' + p for p in problems)
+    return verdict
+
+
+def _compare_verdict(verdict, values, lines, reasons):
+    """The verdict's values against the ones the head commits."""
+    # the verdict file was written by another session: whatever it holds is data, printed ascii-escaped, never raw
+    lines.append('verdict head SHA    %s' % clean(verdict['head_sha']))
+    lines.append('verdict lock sha256 %s' % clean(verdict['lock_sha256']))
+    if verdict['head_sha'] != values['head_sha']:
+        reasons.append('the verdict was made for another head')
+    if verdict['lock_sha256'] != values['lock_sha256']:
+        reasons.append('the verdict was made for another lock')
+    for key in ('manifest_sha256', 'report_sha256', 'source_resolution_sha256'):
+        lines.append('%-20s head %s  verdict %s' % (key, values[key], clean(verdict[key])))
+        if verdict[key] != values[key]:
+            reasons.append('%s differs' % key)
+    lines.append('%-20s head %s  verdict %s' % ('mal', values['mal'], clean(verdict['mal'])))
+    if verdict['mal'] != 'none' or values['mal'] != 'none':
+        reasons.append('mal=HIT')
+
+
 def compare(repo, head, verdict_path, verdict_sha256):
     """The operator's merge command. Returns (equal, lines). `equal` is True only when the verdict file hashes to the
     value the operator copied from the second session's screen, is canonical, names this head and this lock, and every
@@ -2358,42 +2724,16 @@ def compare(repo, head, verdict_path, verdict_sha256):
     lines = []
     reasons = []
     try:
-        values, resolved = head_values(repo, head)
+        values, _ = head_values(repo, head)
     except (DocsError, CannotCheck, gate.CannotCheck) as exc:
-        return False, ['head: ' + clean(exc), 'equal=NO']
+        return False, ['head: ' + clean(exc), EQUAL_NO]
     lines.append('head (git objects)  %s' % values['head_sha'])
     lines.append('head lock sha256    %s' % values['lock_sha256'])
     if not isinstance(verdict_sha256, str) or not HEX64.match(verdict_sha256):
         reasons.append('--verdict-sha256 is missing or is not 64 hex digits (copy it from the second session\'s screen)')
-    try:
-        data = read_regular_file(verdict_path, VERDICT_LIMIT)
-    except DocsError as exc:
-        data = None
-        reasons.append('verdict file: ' + clean(exc))
-    verdict = None
-    if data is not None:
-        actual = sha256_hex(data)
-        lines.append('verdict file sha256 %s' % actual)
-        lines.append('operator\'s hash      %s' % clean(verdict_sha256))
-        if verdict_sha256 != actual:
-            reasons.append('the verdict file\'s sha256 differs from the hash copied from the second session')
-        verdict, problems = parse_verdict(data)
-        reasons.extend('verdict: ' + p for p in problems)
+    verdict = _read_verdict(verdict_path, verdict_sha256, lines, reasons)
     if verdict is not None:
-        # the verdict file was written by another session: whatever it holds is data, printed ascii-escaped, never raw
-        lines.append('verdict head SHA    %s' % clean(verdict['head_sha']))
-        lines.append('verdict lock sha256 %s' % clean(verdict['lock_sha256']))
-        if verdict['head_sha'] != values['head_sha']:
-            reasons.append('the verdict was made for another head')
-        if verdict['lock_sha256'] != values['lock_sha256']:
-            reasons.append('the verdict was made for another lock')
-        for key in ('manifest_sha256', 'report_sha256', 'source_resolution_sha256'):
-            lines.append('%-20s head %s  verdict %s' % (key, values[key], clean(verdict[key])))
-            if verdict[key] != values[key]:
-                reasons.append('%s differs' % key)
-        lines.append('%-20s head %s  verdict %s' % ('mal', values['mal'], clean(verdict['mal'])))
-        if verdict['mal'] != 'none' or values['mal'] != 'none':
-            reasons.append('mal=HIT')
+        _compare_verdict(verdict, values, lines, reasons)
     if values['manifest_blob_sha256'] != values['manifest_sha256']:
         reasons.append('sha256(manifest.json) at the head is not the lock\'s manifest_sha256')
     reasons.extend(licence_reasons(values))
@@ -2465,7 +2805,7 @@ def print_lines(lines, out=None):
     out.flush()
 
 
-def make_runner(scratch_root):
+def make_runner():
     """The runner of the real refresh boxes. The first of them, the install box, has a network, and no networked step runs until
     the egress relay lands (docs/prds/prd_l1.md): this refuses with box.py's one message before the refresh asks the network
     anything (`refresh` and `rederive` build the runner as an argument of the pipeline, ahead of its first fetch; only
@@ -2497,8 +2837,26 @@ def utc_today():
     return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
 
 
+class _ParserExit(Exception):
+    """argparse wanted to end the program (a usage error, `--help`): `status` is the exit status it asked for."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse with its exit turned into an exception of its own, so that main() converts the status without catching SystemExit
+    (the messages are written exactly as argparse writes them; sub-parsers are of this class too)."""
+
+    def exit(self, status=0, message=None):
+        if message:
+            self._print_message(message, sys.stderr)
+        raise _ParserExit(status)
+
+
 def build_parser():
-    p = argparse.ArgumentParser(prog='svelte_docs.py', description=__doc__.split('\n')[0])
+    p = _Parser(prog='svelte_docs.py', description=__doc__.split('\n')[0])
     sub = p.add_subparsers(dest='command')
 
     r = sub.add_parser('resolve', help='step 0 only: derive the tags, resolve them, print an inputs file')
@@ -2588,7 +2946,7 @@ def cmd_refresh(args):
     # after the review date) has no window. Every other refresh writes what CI will judge with the 3-day window, so a
     # stale one fails here, before the boxes run, never after them with output that CI refuses.
     window = not args.require_identical
-    result = run_refresh(inputs, app_lock, sv_version_from(args.sv_version), net=Net(), runner=make_runner(scratch_root),
+    result = run_refresh(inputs, app_lock, sv_version_from(args.sv_version), net=Net(), runner=make_runner(),
                          scratch_root=scratch_root, remote_base=args.remote_base, window=window,
                          live_check=not args.no_live_check, keep_scratch=args.keep_scratch, log=lambda t: print(t, flush=True))
     problems = self_check(result, app_lock, window=window)
@@ -2598,7 +2956,7 @@ def cmd_refresh(args):
         raise DocsError('relock-check: the refreshed lock differs from the input lock')
     write_output(args.out, result)
     for note in result.notes:
-        print('NOTICE ' + clean(note))
+        print(NOTICE_PREFIX + clean(note))
     print('manifest_sha256=' + result.lock['manifest_sha256'])
     print('report_sha256=' + result.lock['report_sha256'])
     print('source_resolution_sha256=' + result.lock['source_resolution_sha256'])
@@ -2612,12 +2970,12 @@ def cmd_rederive(args):
     refuse_in_sandbox(REPO_ROOT, __file__, os.getcwd(), scratch_root, args.repo, args.verdict_out)
     if not HEX40.match(args.head):
         raise DocsError('--head must be a 40-hex commit SHA')
-    data, result = rederive(args.repo, args.head, args.verdict_out, net=Net(), runner=make_runner(scratch_root),
+    data, result = rederive(args.repo, args.head, args.verdict_out, net=Net(), runner=make_runner(),
                             scratch_root=scratch_root, sv_version=sv_version_from(args.sv_version),
                             remote_base=args.remote_base, live_check=not args.no_live_check,
                             keep_scratch=args.keep_scratch, log=lambda t: print(t, flush=True))
     for note in result.notes:
-        print('NOTICE ' + clean(note))
+        print(NOTICE_PREFIX + clean(note))
     print('review_date=%s run_date=%s' % (result.review_date, result.run_date))
     parsed, _ = parse_verdict(data)
     for key in sorted(parsed):
@@ -2626,19 +2984,24 @@ def cmd_rederive(args):
     return 0
 
 
+def _check_refresh_report(args):
+    """`check --refresh-report`: the report is canonical, matches the lock's hash when a lock is given, and lists its reviewed pages."""
+    data = read_regular_file(args.refresh_report, MAX_MANIFEST_BYTES)
+    report = strict_load(data, MAX_MANIFEST_BYTES, 'the report')
+    if not isinstance(report, dict) or not isinstance(report.get('files'), list) or canonical_bytes(report) != data:
+        raise DocsError('the report is not in the canonical form')
+    if args.lock:
+        lock = strict_load(read_regular_file(args.lock, MAX_LOCK_BYTES), MAX_LOCK_BYTES, 'the lock')
+        if not isinstance(lock, dict) or lock.get('report_sha256') != sha256_hex(data):
+            raise DocsError('the report\'s sha256 is not the lock\'s report_sha256')
+    paths = sorted(e['path'] for e in report['files'] if isinstance(e, dict) and e.get('class') == 'reviewed')
+    print(summary_block(paths))
+    return 0
+
+
 def cmd_check(args):
     if args.refresh_report:
-        data = read_regular_file(args.refresh_report, MAX_MANIFEST_BYTES)
-        report = strict_load(data, MAX_MANIFEST_BYTES, 'the report')
-        if not isinstance(report, dict) or not isinstance(report.get('files'), list) or canonical_bytes(report) != data:
-            raise DocsError('the report is not in the canonical form')
-        if args.lock:
-            lock = strict_load(read_regular_file(args.lock, MAX_LOCK_BYTES), MAX_LOCK_BYTES, 'the lock')
-            if not isinstance(lock, dict) or lock.get('report_sha256') != sha256_hex(data):
-                raise DocsError('the report\'s sha256 is not the lock\'s report_sha256')
-        paths = sorted(e['path'] for e in report['files'] if isinstance(e, dict) and e.get('class') == 'reviewed')
-        print(summary_block(paths))
-        return 0
+        return _check_refresh_report(args)
     if bool(args.dir) == bool(args.repo):
         raise DocsError('give --repo (with --rev) or --dir')
     today = None if args.no_window else (args.today or utc_today())
@@ -2657,7 +3020,7 @@ def cmd_check(args):
     for line in failures:
         print('FAIL SD-GATE-CHECK %s: %s' % (ascii(DOCS_REL), line))
     for line in notices:
-        print('NOTICE ' + line)
+        print(NOTICE_PREFIX + line)
     if reviewed:
         print(summary_block(reviewed))
     return 1 if failures else 0
@@ -2675,9 +3038,9 @@ def main(argv=None):
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return 2 if exc.code else 0
-    handlers = {'resolve': cmd_resolve, 'refresh': cmd_refresh, 'rederive': cmd_rederive, 'check': cmd_check,
+    except _ParserExit as exc:
+        return 2 if exc.status else 0
+    handlers ={'resolve': cmd_resolve, 'refresh': cmd_refresh, 'rederive': cmd_rederive, 'check': cmd_check,
                 'compare': cmd_compare}
     if args.command not in handlers:
         parser.print_usage(sys.stderr)
@@ -2687,12 +3050,12 @@ def main(argv=None):
     except DocsError as exc:
         print('svelte_docs.py: refused: %s' % clean(exc), file=sys.stderr)
         if args.command == 'compare':
-            print('equal=NO')
+            print(EQUAL_NO)
         return 1
     except (CannotCheck, gate.CannotCheck, OSError) as exc:
         print('svelte_docs.py: could not check: %s' % clean(exc), file=sys.stderr)
         if args.command == 'compare':
-            print('equal=NO')
+            print(EQUAL_NO)
         return 2
 
 

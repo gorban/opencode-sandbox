@@ -127,26 +127,38 @@ if (!haveLock && !haveSnap) {
 const respond = (body, type, status = 200) =>
   new Response(body, { status, headers: { 'content-type': type } });
 
-globalThis.fetch = async function fetch(input, init) {
+function requestOf(input, init) {
   let raw;
   let method = 'GET';
   if (typeof input === 'string') raw = input;
   else if (input instanceof URL) raw = input.href;
-  else if (input && typeof input.url === 'string') {
+  else if (typeof input?.url === 'string') {
     raw = input.url;
     if (typeof input.method === 'string') method = input.method;
   }
   if (init && init.method !== undefined) method = String(init.method);
-  method = method.toUpperCase();
-  let u = null;
+  return { raw, method: method.toUpperCase() };
+}
+
+function parsedUrl(raw) {
   try {
-    u = new URL(raw);
+    return new URL(raw);
   } catch {
-    u = null;
+    return null;
   }
-  const ok =
+}
+
+function isPlainSvelteGet(u, method) {
+  return (
     u !== null && method === 'GET' && u.protocol === 'https:' && u.hostname === 'svelte.dev' &&
-    u.port === '' && u.username === '' && u.password === '' && u.search === '' && u.hash === '';
+    u.port === '' && u.username === '' && u.password === '' && u.search === '' && u.hash === ''
+  );
+}
+
+globalThis.fetch = async function fetch(input, init) {
+  const { raw, method } = requestOf(input, init);
+  const u = parsedUrl(raw);
+  const ok = isPlainSvelteGet(u, method);
   if (ok && u.pathname === SECTIONS_URL_PATH) {
     return respond(sectionsBody, 'application/json; charset=utf-8');
   }

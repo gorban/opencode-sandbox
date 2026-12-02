@@ -291,3 +291,39 @@ class SupervisorTests(unittest.TestCase):
                 with fixture_scratch(watchdog):
                     pass
             self.assertTrue((root / 'receipt').is_file())
+
+
+class FailedStartCleanupTest(unittest.TestCase):
+    """A failure while a command runs is raised after the cleanup; only an ordinary cleanup failure becomes a note."""
+
+    def failing_start(self, start_error, drain_error=None):
+        supervisor = Supervisor()
+        drain = patch.object(Supervisor, 'drain', side_effect=drain_error)
+        with patch.object(subprocess, 'Popen', side_effect=start_error), drain as drained:
+            with self.assertRaises(BaseException) as caught:
+                supervisor.execute(['/bin/true'], cwd='/', env={}, log=None, timeout=1)
+        return caught.exception, drained
+
+    def test_the_error_is_raised_after_the_cleanup_ran(self):
+        error, drained = self.failing_start(RuntimeError('start failed'))
+        self.assertEqual(str(error), 'start failed')
+        drained.assert_called_once()
+        self.assertEqual(getattr(error, '__notes__', []), [])
+
+    def test_an_ordinary_cleanup_failure_is_a_note_on_the_error(self):
+        error, _ = self.failing_start(RuntimeError('start failed'), RuntimeError('cleanup failed'))
+        self.assertEqual(str(error), 'start failed')
+        self.assertEqual(error.__notes__, ['Child cleanup could not be verified: cleanup failed'])
+
+    def test_an_interrupt_is_raised_as_it_was_and_the_cleanup_still_runs(self):
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt.__name__):
+                error, drained = self.failing_start(interrupt())
+                self.assertIsInstance(error, interrupt)
+                drained.assert_called_once()
+
+    def test_an_interrupt_during_the_cleanup_is_not_swallowed(self):
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt.__name__):
+                error, _ = self.failing_start(RuntimeError('start failed'), interrupt())
+                self.assertIsInstance(error, interrupt)

@@ -194,7 +194,7 @@ def dashboard_semantic_problems(text):
          'the head reviewer runs only when the reviewer or the policy changed (online only when the reviewer changed)')
     # the userspace image: base's Containerfile unless images/ or images.lock differ, then the record is checked
     image = script_of(doc, 'checks', 'Build the userspace image')
-    need(in_order(image, ['src=head', 'if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then', ('tools/dashboard/images"', 'tools/dashboard/images.lock', '&&'),
+    need(in_order(image, ['src=head', ('if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml && ', 'tools/dashboard/images"', 'tools/dashboard/images.lock', '&&'),
                           'src=base', 'build-args userspace', ('docker build', '--tag dashboard-userspace:ci'),
                           'docker images --no-trunc --quiet dashboard-userspace:ci', '/bin/cp /usr/share/oc-dashboard/build-record /out/build-record',
                           'images.py" check-record userspace']),
@@ -400,7 +400,7 @@ DASHBOARD_DAMAGE = {
     'the online review is never run': lambda t: replace_once(t, '"$src/tools/dashboard/lock_review.py" --online', '"$src/tools/dashboard/lock_review.py" --offline'),
     'the online review runs without a dependency change': lambda t: after_step(t, 'Review the lock online', lambda s: s.replace("grep -qx 't_dep=true'", "grep -qx 't_dep=false'", 1)),
     'the head reviewer runs on every pull request': lambda t: after_step(t, 'Review the lock with the head reviewer', lambda s: s.replace('script_changed=no', 'script_changed=yes', 1)),
-    'the image is always built from the head': lambda t: after_step(t, 'Build the userspace image', lambda s: s.replace('              src=base\n', '              src=head\n', 1)),
+    'the image is always built from the head': lambda t: after_step(t, 'Build the userspace image', lambda s: s.replace('            src=base\n', '            src=head\n', 1)),
     'the toolchain is always the head\'s': lambda t: after_step(t, 'Provision the pinned Node', lambda s: s.replace('          src=base\n', '          src=head\n', 1)),
     'the stamp before is no longer given to the re-resolve': lambda t: remove_line(t, "            printf 'before=%s\\n' \"$before\"\n"),
     'the stamp exclusions are no longer given to the re-resolve': lambda t: replace_once(t, "printf 'min-release-age-exclude[]=%s\\n' \"$name\"", 'true'),
@@ -2126,7 +2126,7 @@ jobs:
             printf 'Bootstrap pull request: the head reviewer judges itself\n'
             src=head
           fi
-          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          pick() { local name="$1"; if [ -f "$dir/$name" ]; then printf '%s' "$dir/$name"; else printf none; fi; }
           /usr/bin/python3 -I -B "$src/tools/dashboard/lock_review.py" --offline --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$(pick base/review-policy.json)" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
       - name: Review the lock online with the base reviewer when the dependencies changed
         run: |
@@ -2143,7 +2143,7 @@ jobs:
             src=head
             policy="$dir/head/review-policy.json"
           fi
-          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          pick() { local name="$1"; if [ -f "$dir/$name" ]; then printf '%s' "$dir/$name"; else printf none; fi; }
           /usr/bin/python3 -I -B "$src/tools/dashboard/lock_review.py" --online --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$policy" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
       - name: Review the lock with the head reviewer when the reviewer or the policy changed
         run: |
@@ -2161,7 +2161,7 @@ jobs:
           fi
           today="$(date -u +%F)"
           dir="$RUNNER_TEMP/lock-files"
-          pick() { if [ -f "$dir/$1" ]; then printf '%s' "$dir/$1"; else printf none; fi; }
+          pick() { local name="$1"; if [ -f "$dir/$name" ]; then printf '%s' "$dir/$name"; else printf none; fi; }
           /usr/bin/python3 -I -B head/tools/dashboard/lock_review.py --offline --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$(pick base/review-policy.json)" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
           if [ "$script_changed" = yes ] && grep -qx 't_dep=true' "$RUNNER_TEMP/plan.env"; then
             /usr/bin/python3 -I -B head/tools/dashboard/lock_review.py --online --ci --today "$today" --policy "$dir/head/review-policy.json" --base-policy "$dir/base/review-policy.json" --lock "$(pick head/package-lock.json)" --stamp "$(pick head/package-lock.review.json)" --package-json "$(pick head/package.json)" --base-lock "$(pick base/package-lock.json)" --base-stamp "$(pick base/package-lock.review.json)" --base-package-json "$(pick base/package.json)"
@@ -2286,10 +2286,8 @@ jobs:
       - name: Build the userspace image
         run: |
           src=head
-          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
-            if [ "$(git -C base rev-parse HEAD:tools/dashboard/images 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images")" ] && [ "$(git -C base rev-parse HEAD:tools/dashboard/images.lock 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images.lock")" ]; then
-              src=base
-            fi
+          if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml && [ "$(git -C base rev-parse HEAD:tools/dashboard/images 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images")" ] && [ "$(git -C base rev-parse HEAD:tools/dashboard/images.lock 2>/dev/null || printf none)" = "$(git -C head rev-parse "$HEAD:tools/dashboard/images.lock")" ]; then
+            src=base
           fi
           if [ "$src" = head ]; then
             printf 'The image files come from the head (the base lacks them or they differ): the toolchain-changed job reports it\n'

@@ -69,6 +69,14 @@ TARBALLS = (
      'size': UTILS_SIZE, 'dest': ('node_modules', '@sveltejs', 'sv-utils'), 'file': 'sv-utils-1.1.4.tgz'},
 )
 
+GENERATOR_MANIFEST = 'GENERATOR.manifest'
+GENERATOR_MD = 'GENERATOR.md'
+PACKAGE_JSON = 'package.json'
+VITE_CONFIG = 'vite.config.ts'
+NPMRC = '.npmrc'
+PRETTIER_NOTE = 'formatted by the project prettier in the box'
+NO_INSTALL_NOTE = '`--no-install` skips sv formatter'
+
 # The one argv of `sv create` (the node and bin.mjs words are the launcher's business). Any other argv is refused first.
 TARGET = 'apps/dashboard'
 ARGV = (
@@ -85,18 +93,18 @@ EXPECTED_PATHS = tuple(sorted((
     '.claude/skills/svelte-core-bestpractices/SKILL.md',
     *('.claude/skills/svelte-core-bestpractices/references/%s.md' % n for n in (
         'attach', 'await-expressions', 'bind', 'each', 'hydratable', 'inspect', 'render', 'snippet', 'svelte-reactivity')),
-    '.gitignore', '.mcp.json', '.npmrc', '.prettierignore', '.vscode/extensions.json', 'AGENTS.md', 'README.md',
-    'eslint.config.js', 'package.json', 'playwright.config.ts', 'prettier.config.js',
+    '.gitignore', '.mcp.json', NPMRC, '.prettierignore', '.vscode/extensions.json', 'AGENTS.md', 'README.md',
+    'eslint.config.js', PACKAGE_JSON, 'playwright.config.ts', 'prettier.config.js',
     'src/app.d.ts', 'src/app.html', 'src/lib/assets/favicon.svg', 'src/lib/index.ts',
     'src/lib/vitest-examples/Welcome.svelte', 'src/lib/vitest-examples/Welcome.svelte.spec.ts',
     'src/lib/vitest-examples/greet.spec.ts', 'src/lib/vitest-examples/greet.ts',
     'src/routes/+layout.svelte', 'src/routes/+page.svelte', 'src/routes/page.svelte.e2e.ts',
-    'static/robots.txt', 'tsconfig.json', 'vite.config.ts',
+    'static/robots.txt', 'tsconfig.json', VITE_CONFIG,
 ), key=lambda p: p.encode()))
 
-RECORD_FILES = ('GENERATOR.manifest', 'GENERATOR.md', 'DEVIATIONS.md')
-ANCESTOR_FORBIDDEN = ('package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb',
-                      'deno.lock', 'pnpm-workspace.yaml', '.npmrc', 'node_modules')     # bun.lock* is matched by prefix in the launcher
+RECORD_FILES = (GENERATOR_MANIFEST, GENERATOR_MD, 'DEVIATIONS.md')
+ANCESTOR_FORBIDDEN = (PACKAGE_JSON, 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb',
+                      'deno.lock', 'pnpm-workspace.yaml', NPMRC, 'node_modules')     # bun.lock* is matched by prefix in the launcher
 OUTPUT_REQUIRED = ('Project created',
                    'Successfully setup add-ons: eslint, prettier, vitest, playwright, sveltekit-adapter, ai-tools',
                    "You're all set!")
@@ -205,7 +213,7 @@ def http_fetch(url, cap=TARBALL_CAP):
     try:
         with opener.open(req, timeout=60) as resp:
             data = resp.read(cap + 1)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (OSError, ValueError) as exc:              # URLError is an OSError
         raise CannotCheck('cannot fetch %s: %s' % (url, type(exc).__name__))
     if len(data) > cap:
         raise GenError('tarball over %d bytes: %s' % (cap, url))
@@ -216,13 +224,7 @@ def verified_tarballs(fetch=http_fetch, cache=None):
     """[(spec, bytes)] for both tarballs, each checked against its pinned SRI before anything touches it."""
     out = []
     for spec in TARBALLS:
-        data = None
-        if cache is not None:
-            path = pathlib.Path(cache) / spec['file']
-            if path.is_file() and not path.is_symlink():
-                data = path.read_bytes()[:TARBALL_CAP + 1]
-                if len(data) > TARBALL_CAP:
-                    raise GenError('cached tarball too large: ' + spec['file'])
+        data = _cached_tarball(cache, spec)
         if data is None:
             data = fetch(spec['url'])
         if sri_of(data) != spec['sri']:
@@ -231,6 +233,19 @@ def verified_tarballs(fetch=http_fetch, cache=None):
             raise GenError('%s %s: sha256 differs from the recorded value' % (spec['name'], spec['version']))
         out.append((spec, data))
     return out
+
+
+def _cached_tarball(cache, spec):
+    """The bytes of the cached copy of a tarball, or None when the cache has no regular file for it (a link is never read)."""
+    if cache is None:
+        return None
+    path = pathlib.Path(cache) / spec['file']
+    if not path.is_file() or path.is_symlink():
+        return None
+    data = path.read_bytes()[:TARBALL_CAP + 1]
+    if len(data) > TARBALL_CAP:
+        raise GenError('cached tarball too large: ' + spec['file'])
+    return data
 
 
 def safe_members(data):
@@ -250,34 +265,51 @@ def safe_members(data):
         if len(infos) > MAX_MEMBERS:
             raise GenError('too many members')
         for info in infos:
-            name = info.name
-            if not name or name.startswith('/') or '\\' in name or '\0' in name or name in ('package', 'package/'):
-                if name in ('package', 'package/') and info.isdir():
-                    continue
-                raise GenError('bad member name %s' % ascii(name))
-            parts = name.split('/')
-            if parts[0] != 'package' or any(p in ('', '.', '..') for p in parts):
-                raise GenError('member outside package/: %s' % ascii(name))
-            rel = tuple(parts[1:])
+            rel = _member_path(info)
+            if rel is None:
+                continue
             if rel in seen:
-                raise GenError('duplicate member %s' % ascii(name))
+                raise GenError('duplicate member %s' % ascii(info.name))
             seen.add(rel)
             if info.isdir():
                 members.append((rel, True, None))
                 continue
-            if not info.isreg() or info.issparse():
-                raise GenError('member %s is not a regular file or directory' % ascii(name))
-            if info.size > MAX_FILE:
-                raise GenError('member too large: %s' % ascii(name))
+            _check_regular_member(info)
             total += info.size
             if total > MAX_UNPACKED:
                 raise GenError('unpacked size over %d bytes' % MAX_UNPACKED)
-            fh = tar.extractfile(info)
-            body = fh.read(info.size + 1) if fh is not None else b''
-            if len(body) != info.size:
-                raise GenError('member %s is truncated' % ascii(name))
-            members.append((rel, False, body))
+            members.append((rel, False, _read_member(tar, info)))
     return members
+
+
+def _member_path(info):
+    """The path parts of a member below package/; None for the package directory itself; GenError for any other bad name."""
+    name = info.name
+    if not name or name.startswith('/') or '\\' in name or '\0' in name or name in ('package', 'package/'):
+        if name in ('package', 'package/') and info.isdir():
+            return None
+        raise GenError('bad member name %s' % ascii(name))
+    parts = name.split('/')
+    if parts[0] != 'package' or any(p in ('', '.', '..') for p in parts):
+        raise GenError('member outside package/: %s' % ascii(name))
+    return tuple(parts[1:])
+
+
+def _check_regular_member(info):
+    """A member that is not a directory is a regular, non-sparse file of at most MAX_FILE bytes."""
+    if not info.isreg() or info.issparse():
+        raise GenError('member %s is not a regular file or directory' % ascii(info.name))
+    if info.size > MAX_FILE:
+        raise GenError('member too large: %s' % ascii(info.name))
+
+
+def _read_member(tar, info):
+    """The bytes of one regular member; a member that is shorter or longer than its header says is refused."""
+    fh = tar.extractfile(info)
+    body = fh.read(info.size + 1) if fh is not None else b''
+    if len(body) != info.size:
+        raise GenError('member %s is truncated' % ascii(info.name))
+    return body
 
 
 def extract_to(members, dest):
@@ -344,46 +376,54 @@ def collect_tree(root):
     """(entries, problems): [(rel, sha256, size, mode)] for a generated tree. Modes normalised to 644 or 755; mtimes ignored."""
     entries = []
     problems = []
-
-    def walk(directory, rel):
-        try:
-            names = sorted(os.listdir(directory), key=lambda n: os.fsencode(n))
-        except OSError as exc:
-            problems.append('cannot list %s: %s' % (ascii(rel or '.'), exc.strerror))
-            return
-        if not names and rel:
-            problems.append('empty directory %s' % ascii(rel))
-        for name in names:
-            path = os.path.join(directory, name)
-            relname = rel + '/' + name if rel else name
-            try:
-                raw = os.fsencode(relname)
-                raw.decode('utf-8')
-            except UnicodeError:
-                problems.append('a path is not UTF-8: %s' % ascii(relname))
-                continue
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode):
-                problems.append('symlink %s' % ascii(relname))
-            elif stat.S_ISDIR(st.st_mode):
-                walk(path, relname)
-            elif stat.S_ISREG(st.st_mode):
-                if st.st_size > MAX_FILE:
-                    problems.append('file too large %s' % ascii(relname))
-                    continue
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-                with os.fdopen(fd, 'rb') as fh:
-                    data = fh.read(st.st_size + 1)
-                entries.append((relname, sha256_hex(data), len(data), '755' if st.st_mode & 0o111 else '644'))
-            else:
-                problems.append('not a regular file: %s' % ascii(relname))
-            if len(entries) > MAX_ENTRIES:
-                problems.append('too many entries')
-                return
-
-    walk(root, '')
+    _walk_tree(root, '', entries, problems)
     entries.sort(key=lambda e: e[0].encode())
     return entries, problems
+
+
+def _walk_tree(directory, rel, entries, problems):
+    """Add the entries of one directory (and below it) to `entries`, what is wrong with the tree to `problems`."""
+    try:
+        names = sorted(os.listdir(directory), key=lambda n: os.fsencode(n))
+    except OSError as exc:
+        problems.append('cannot list %s: %s' % (ascii(rel or '.'), exc.strerror))
+        return
+    if not names and rel:
+        problems.append('empty directory %s' % ascii(rel))
+    for name in names:
+        path = os.path.join(directory, name)
+        relname = rel + '/' + name if rel else name
+        if not _scan_tree_entry(path, relname, entries, problems):
+            continue
+        if len(entries) > MAX_ENTRIES:
+            problems.append('too many entries')
+            return
+
+
+def _scan_tree_entry(path, relname, entries, problems):
+    """Judge one entry of the tree; False for one that is skipped before the entry limit is looked at."""
+    try:
+        raw = os.fsencode(relname)
+        raw.decode('utf-8')
+    except UnicodeError:
+        problems.append('a path is not UTF-8: %s' % ascii(relname))
+        return False
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        problems.append('symlink %s' % ascii(relname))
+    elif stat.S_ISDIR(st.st_mode):
+        _walk_tree(path, relname, entries, problems)
+    elif stat.S_ISREG(st.st_mode):
+        if st.st_size > MAX_FILE:
+            problems.append('file too large %s' % ascii(relname))
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as fh:
+            data = fh.read(st.st_size + 1)
+        entries.append((relname, sha256_hex(data), len(data), '755' if st.st_mode & 0o111 else '644'))
+    else:
+        problems.append('not a regular file: %s' % ascii(relname))
+    return True
 
 
 def check_expected_paths(entries):
@@ -477,7 +517,7 @@ def manifest_path_problems(paths):
     listed = list(paths)
     problems = []
     if len(set(listed)) != len(listed):
-        problems.extend('manifest path listed twice: ' + ascii(p) for p in sorted(set(p for p in listed if listed.count(p) > 1)))
+        problems.extend('manifest path listed twice: ' + ascii(p) for p in sorted({p for p in listed if listed.count(p) > 1}))
     have = set(listed)
     expected = set(EXPECTED_PATHS)
     problems.extend('manifest lacks a generated path: ' + ascii(p) for p in EXPECTED_PATHS if p not in have)
@@ -666,7 +706,7 @@ def write_new(path, data, mode=0o644):
 def run_generator(repo, ctx, out):
     """The `run` command. Returns the exit status."""
     app = pathlib.Path(repo) / 'apps' / 'dashboard'
-    manifest_path = app / 'GENERATOR.manifest'
+    manifest_path = app / GENERATOR_MANIFEST
     first = not os.path.lexists(app)
     if not first and not os.path.lexists(manifest_path):
         raise GenError('apps/dashboard exists and has no GENERATOR.manifest; the first run needs it absent')
@@ -684,7 +724,7 @@ def run_generator(repo, ctx, out):
                 return 1
             copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app))
             write_new(str(manifest_path), render_manifest(headers, entries).encode())
-            write_new(str(app / 'GENERATOR.md'), generator_md(ctx.node_version).encode())
+            write_new(str(app / GENERATOR_MD), generator_md(ctx.node_version).encode())
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
         try:
@@ -728,9 +768,9 @@ def read_tracked(repo, rev):
     unmerged = []
     tracked = {}
     if rev is None:
-        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', 'apps/dashboard'])
+        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', TARGET])
     else:
-        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', 'apps/dashboard'])
+        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', TARGET])
     for rec in raw.split(b'\0'):
         if not rec:
             continue
@@ -764,44 +804,76 @@ def commit_check(repo, rev=None):
     tracked, unmerged = read_tracked(repo, rev)
     problems.extend('unmerged index entry: ' + ascii(p) for p in unmerged)
     rel_tracked = {p[len(prefix):]: v for p, v in tracked.items() if p.startswith(prefix)}
-    if 'GENERATOR.manifest' not in rel_tracked:
-        return problems + ['GENERATOR.manifest is not %s' % ('staged' if rev is None else 'in the commit')]
-    # the record files are plain, non-executable files in both modes: a symlink whose target is the exact text has the right blob and
-    # checks out as a link (or not at all), and an executable record is not what the generator writes. The modes are read before any
-    # blob: a gitlink (160000) names a commit of another repository, no blob can be read for it, and it is the mode FAIL it is, not a
-    # git failure
-    mode_problems = [mode_problem(r, rel_tracked[r][0], rev) for r in RECORD_FILES if r in rel_tracked and rel_tracked[r][0] != '100644']
-    if rel_tracked['GENERATOR.manifest'][0] == GITLINK_MODE:
+    where = 'staged' if rev is None else 'in the commit'
+    if GENERATOR_MANIFEST not in rel_tracked:
+        return problems + ['GENERATOR.manifest is not %s' % where]
+    mode_problems = _record_mode_problems(rel_tracked, rev)
+    if rel_tracked[GENERATOR_MANIFEST][0] == GITLINK_MODE:
         return problems + mode_problems
-    manifest_blob = git_lines(repo, ['cat-file', 'blob', rel_tracked['GENERATOR.manifest'][1]])
-    try:
-        text = manifest_blob.decode('utf-8')
-    except UnicodeDecodeError:
-        raise GenError('the staged manifest is not UTF-8')
-    headers, manifest = parse_manifest(text)
+    manifest_blob = git_lines(repo, ['cat-file', 'blob', rel_tracked[GENERATOR_MANIFEST][1]])
+    headers, manifest = parse_manifest(_manifest_text(manifest_blob))
     node = re.fullmatch(r'# node ([0-9]+\.[0-9]+\.[0-9]+) lts=([A-Za-z]+)', headers[3]) if len(headers) > 3 else None
     # the manifest is held to what r11 fixes about it: the generator's headers and exactly the 38 Appendix B paths (so no glob, no
     # empty manifest, no swapped or hand-added path), whatever the git objects hold
     problems.extend(manifest_content_problems(headers, manifest))
-    if 'GENERATOR.md' not in rel_tracked:
-        problems.append('GENERATOR.md is not %s' % ('staged' if rev is None else 'in the commit'))
+    if GENERATOR_MD not in rel_tracked:
+        problems.append('GENERATOR.md is not %s' % where)
     problems.extend(mode_problems)
     if rev is None:
-        try:
-            working = pathlib.Path(repo, 'apps', 'dashboard', 'GENERATOR.manifest').read_bytes()
-        except OSError:
-            working = None
-        if working != manifest_blob:
-            problems.append('the staged GENERATOR.manifest differs from the working-tree copy')
-        # every manifest path is compared with what the index lists, as a plain string: never as a git pathspec, which would match
-        # a glob or a directory name and say nothing for a path that is not tracked
-        problems.extend('manifest path is not tracked: ' + ascii(p) for p in sorted(manifest, key=path_key) if p not in rel_tracked)
-        # A manifest path that the index does not hold but the working tree does is untracked or ignored (a global excludes file may
-        # ignore it). No `git status` here: it refreshes the index and runs the repository's own filters, which this check never
-        # lets run; the working tree is only looked at with lstat, and every content comes from git objects.
-        for rel in sorted(manifest):
-            if rel not in rel_tracked and os.path.lexists(os.path.join(repo, 'apps', 'dashboard', rel)):
-                problems.append('untracked or ignored manifest path: ' + ascii(rel))
+        _index_problems(repo, manifest_blob, manifest, rel_tracked, problems)
+    _manifest_content_problems(repo, manifest, rel_tracked, rev, problems)
+    _record_problems(repo, manifest, rel_tracked, node, problems)
+    return problems
+
+
+def _record_mode_problems(rel_tracked, rev):
+    """The record files are plain, non-executable files in both modes: a symlink whose target is the exact text has the right blob and
+    checks out as a link (or not at all), and an executable record is not what the generator writes. The modes are read before any
+    blob: a gitlink (160000) names a commit of another repository, no blob can be read for it, and it is the mode FAIL it is, not a
+    git failure."""
+    return [mode_problem(r, rel_tracked[r][0], rev) for r in RECORD_FILES if r in rel_tracked and rel_tracked[r][0] != '100644']
+
+
+def _manifest_text(manifest_blob):
+    """The staged manifest as text; one that is not UTF-8 is refused."""
+    try:
+        return manifest_blob.decode('utf-8')
+    except UnicodeDecodeError:
+        raise GenError('the staged manifest is not UTF-8')
+
+
+def _record_problems(repo, manifest, rel_tracked, node, problems):
+    """GENERATOR.md is the record the generator writes (for the manifest's Node), and nothing else is tracked outside the manifest."""
+    if node is not None and GENERATOR_MD in rel_tracked and rel_tracked[GENERATOR_MD][0] != GITLINK_MODE:
+        record = git_lines(repo, ['cat-file', 'blob', rel_tracked[GENERATOR_MD][1]])
+        if record != generator_md(node.group(1)).encode():
+            problems.append('GENERATOR.md is not the record the generator writes')
+    for path in sorted(rel_tracked):
+        if path not in manifest and path not in RECORD_FILES:
+            problems.append('tracked path outside the manifest: ' + ascii(path))
+
+
+def _index_problems(repo, manifest_blob, manifest, rel_tracked, problems):
+    """The staged-index side of the check: the staged manifest equals the working-tree copy, and every manifest path is tracked."""
+    try:
+        working = pathlib.Path(repo, 'apps', 'dashboard', GENERATOR_MANIFEST).read_bytes()
+    except OSError:
+        working = None
+    if working != manifest_blob:
+        problems.append('the staged GENERATOR.manifest differs from the working-tree copy')
+    # every manifest path is compared with what the index lists, as a plain string: never as a git pathspec, which would match
+    # a glob or a directory name and say nothing for a path that is not tracked
+    problems.extend('manifest path is not tracked: ' + ascii(p) for p in sorted(manifest, key=path_key) if p not in rel_tracked)
+    # A manifest path that the index does not hold but the working tree does is untracked or ignored (a global excludes file may
+    # ignore it). No `git status` here: it refreshes the index and runs the repository's own filters, which this check never
+    # lets run; the working tree is only looked at with lstat, and every content comes from git objects.
+    for rel in sorted(manifest):
+        if rel not in rel_tracked and os.path.lexists(os.path.join(repo, 'apps', 'dashboard', rel)):
+            problems.append('untracked or ignored manifest path: ' + ascii(rel))
+
+
+def _manifest_content_problems(repo, manifest, rel_tracked, rev, problems):
+    """Each manifest entry against the tracked blob: the path is there, its mode and its content are the manifest's."""
     for path, (sha, size, mode) in sorted(manifest.items(), key=lambda kv: path_key(kv[0])):
         got = rel_tracked.get(path)
         if got is None:
@@ -816,14 +888,6 @@ def commit_check(repo, rev=None):
         data = git_lines(repo, ['cat-file', 'blob', oid])
         if sha256_hex(data) != sha or len(data) != size:
             problems.append('content differs: ' + ascii(path))
-    if node is not None and 'GENERATOR.md' in rel_tracked and rel_tracked['GENERATOR.md'][0] != GITLINK_MODE:
-        record = git_lines(repo, ['cat-file', 'blob', rel_tracked['GENERATOR.md'][1]])
-        if record != generator_md(node.group(1)).encode():
-            problems.append('GENERATOR.md is not the record the generator writes')
-    for path in sorted(rel_tracked):
-        if path not in manifest and path not in RECORD_FILES:
-            problems.append('tracked path outside the manifest: ' + ascii(path))
-    return problems
 
 
 # ---------------------------------------------------------------------------------------
@@ -867,25 +931,25 @@ def generator_md(node_version):
 # that touches several files has one lettered row per file (D11a, D11b). Every row of a path holds that path's final blob hash.
 # D18 (svelte-docs/) is PR 3's row; D16 names the records, which need no row.
 DEPARTURES = (
-    ('D1', 'edit', 'vite.config.ts', '`experimental: { async: true }` in `sveltekit({ compilerOptions })`; no `svelte.config.*`', 'PRD async; Kit 3 location'),
+    ('D1', 'edit', VITE_CONFIG, '`experimental: { async: true }` in `sveltekit({ compilerOptions })`; no `svelte.config.*`', 'PRD async; Kit 3 location'),
     ('D2', 'add', 'src/routes/+layout.ts', '`export const ssr = false;`', 'SPA, Tauri guide'),
-    ('D3', 'edit', 'vite.config.ts', "`adapter({ fallback: 'index.html' })`", 'Tauri `frontendDist` entry; nothing prerendered'),
-    ('D4', 'edit', 'vite.config.ts', 'WebKit instance beside Chromium in the `client` project', 'PRD two engines'),
-    ('D5', 'edit', 'package.json', '`@sveltejs/mcp` exact devDependency (0.1.31)', 'local installed MCP'),
+    ('D3', 'edit', VITE_CONFIG, "`adapter({ fallback: 'index.html' })`", 'Tauri `frontendDist` entry; nothing prerendered'),
+    ('D4', 'edit', VITE_CONFIG, 'WebKit instance beside Chromium in the `client` project', 'PRD two engines'),
+    ('D5', 'edit', PACKAGE_JSON, '`@sveltejs/mcp` exact devDependency (0.1.31)', 'local installed MCP'),
     ('D6', 'edit', '.mcp.json', 'whole file: `mcpServers.svelte` runs `/usr/bin/python3 -I -B ../../tools/dashboard/box.py mcp`, no `env`',
      'no runner, no search-path lookup; the server runs in the box'),
     ('D7', 'edit', 'AGENTS.md', 'plain-text precedence lines first and one line `@../../AGENTS.md`', 'root `AGENTS.md` wins; `.claude/CLAUDE.md` exists'),
-    ('D8', 'edit', 'package.json', 'every range exact, lockstep `playwright` = `@playwright/test`, `vitest` = `@vitest/browser-playwright`', 'PRD exact pins'),
-    ('D9', 'edit', 'package.json', '`test:e2e` = `playwright test`', 'install is separate; browsers from our own image'),
+    ('D8', 'edit', PACKAGE_JSON, 'every range exact, lockstep `playwright` = `@playwright/test`, `vitest` = `@vitest/browser-playwright`', 'PRD exact pins'),
+    ('D9', 'edit', PACKAGE_JSON, '`test:e2e` = `playwright test`', 'install is separate; browsers from our own image'),
     ('D10', 'edit', '.prettierignore', 'add `/.claude/`', 'vendored Markdown fails `prettier --check`'),
     ('D11a', 'edit', '.claude/skills/svelte-code-writer/SKILL.md', 'each `npx @sveltejs/mcp` call becomes the exact `box.py mcp-cli` form', 'they tell the agent to fetch unpinned code'),
     ('D11b', 'edit', '.claude/agents/svelte-file-editor.md', 'each `npx @sveltejs/mcp` call becomes the exact `box.py mcp-cli` form', 'they tell the agent to fetch unpinned code'),
-    ('D12a', 'edit', 'eslint.config.js', 'formatted by the project prettier in the box', '`--no-install` skips sv formatter'),
-    ('D12b', 'edit', 'tsconfig.json', 'formatted by the project prettier in the box', '`--no-install` skips sv formatter'),
-    ('D12c', 'edit', 'src/lib/vitest-examples/Welcome.svelte.spec.ts', 'formatted by the project prettier in the box', '`--no-install` skips sv formatter'),
-    ('D12d', 'edit', 'vite.config.ts', 'formatted by the project prettier in the box', '`--no-install` skips sv formatter'),
-    ('D14', 'edit', 'package.json', '`engines` {node: 26.13.1, npm: 11.20.0}; remove `prepare`', 'engine-strict; root scripts are forbidden'),
-    ('D15', 'edit', '.npmrc', 'exactly the eleven lines of the closed list', 'local installs match CI'),
+    ('D12a', 'edit', 'eslint.config.js', PRETTIER_NOTE, NO_INSTALL_NOTE),
+    ('D12b', 'edit', 'tsconfig.json', PRETTIER_NOTE, NO_INSTALL_NOTE),
+    ('D12c', 'edit', 'src/lib/vitest-examples/Welcome.svelte.spec.ts', PRETTIER_NOTE, NO_INSTALL_NOTE),
+    ('D12d', 'edit', VITE_CONFIG, PRETTIER_NOTE, NO_INSTALL_NOTE),
+    ('D14', 'edit', PACKAGE_JSON, '`engines` {node: 26.13.1, npm: 11.20.0}; remove `prepare`', 'engine-strict; root scripts are forbidden'),
+    ('D15', 'edit', NPMRC, 'exactly the eleven lines of the closed list', 'local installs match CI'),
     ('D17', 'remove', '.vscode/extensions.json', 'removed', 'extensions run `node_modules` code on the host'),
     ('D19', 'note', '-', 'the `ai` topic is omitted, so `list-sections` differs from stock', 'instruction-shaped text about the tool itself'),
     ('D20', 'note', '-', '`playground-link` and every MCP Apps item are removed by the launcher stdio filter', 'the client may frame svelte.dev'),
@@ -918,26 +982,38 @@ def render_table(columns, rows):
     return '\n'.join([line(columns), '| ' + ' | '.join('-' * w for w in widths) + ' |'] + [line(r) for r in cells]) + '\n'
 
 
-def register_skeleton(app_dir=None):
-    """DEVIATIONS.md text: the table gate.py register reads (ID, Kind, File, Change, Reason, hashes). Hashes come from app_dir if given."""
+def _read_app_records(app_dir):
+    """(manifest, package.json text) of the app directory; empty or None for what is not there."""
     manifest = {}
     package_text = None
     if app_dir is not None:
-        mpath = os.path.join(app_dir, 'GENERATOR.manifest')
+        mpath = os.path.join(app_dir, GENERATOR_MANIFEST)
         if os.path.isfile(mpath):
             _, manifest = parse_manifest(pathlib.Path(mpath).read_text(encoding='utf-8'))
-        ppath = os.path.join(app_dir, 'package.json')
+        ppath = os.path.join(app_dir, PACKAGE_JSON)
         if os.path.isfile(ppath):
             package_text = pathlib.Path(ppath).read_text(encoding='utf-8')
+    return manifest, package_text
+
+
+def _committed_hash(app_dir, kind, path):
+    """The sha256 of the file a departure of kind add or edit names, or '' when there is no regular file for it."""
+    if app_dir is None or kind not in ('add', 'edit'):
+        return ''
+    target = os.path.join(app_dir, path)
+    if os.path.isfile(target) and not os.path.islink(target):
+        return sha256_hex(pathlib.Path(target).read_bytes())
+    return ''
+
+
+def register_skeleton(app_dir=None):
+    """DEVIATIONS.md text: the table gate.py register reads (ID, Kind, File, Change, Reason, hashes). Hashes come from app_dir if given."""
+    manifest, package_text = _read_app_records(app_dir)
     rows = []
     for rid, kind, path, change, reason in DEPARTURES:
         if rid == 'D8' and package_text is not None:
             change = d8_change(package_text) or change
-        committed = ''
-        if app_dir is not None and kind in ('add', 'edit'):
-            target = os.path.join(app_dir, path)
-            if os.path.isfile(target) and not os.path.islink(target):
-                committed = sha256_hex(pathlib.Path(target).read_bytes())
+        committed = _committed_hash(app_dir, kind, path)
         rows.append((rid, kind, '`%s`' % path if path != '-' else '-', change, reason,
                      manifest.get(path, ('',))[0] if path in manifest else '', committed))
     return '\n'.join([
@@ -978,6 +1054,19 @@ def default_context(args):
     return Context(node_dir, image_id, toolchain.NODE_VERSION, persistent=box.default_persistent(), cache=args.cache)
 
 
+def _run_commit_check(args, out):
+    """The `commit-check` command. Returns the exit status."""
+    from tools.dashboard import box
+    # git runs only in a normalised absolute repository the lane owns; a checkout given by --repo is recorded as a subject
+    # of this judgment (read only: box.git_subject refuses the sandbox home, a link, a home directory and a Podman store)
+    problems = commit_check(box.git_subject(os.path.abspath(args.repo)), args.rev)
+    for p in problems:
+        out.write('FAIL commit-check: %s\n' % p)
+    if not problems:
+        out.write('OK the generator output is committed exactly as the manifest says\n')
+    return 1 if problems else 0
+
+
 def main(argv=None, stdout=None, context=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
@@ -996,14 +1085,7 @@ def main(argv=None, stdout=None, context=None):
             ctx = context if context is not None else default_context(args)
             return run_generator(args.repo, ctx, out)
         if args.command == 'commit-check':
-            # git runs only in a normalised absolute repository the lane owns; a checkout given by --repo is recorded as a subject
-            # of this judgment (read only: box.git_subject refuses the sandbox home, a link, a home directory and a Podman store)
-            problems = commit_check(box.git_subject(os.path.abspath(args.repo)), args.rev)
-            for p in problems:
-                out.write('FAIL commit-check: %s\n' % p)
-            if not problems:
-                out.write('OK the generator output is committed exactly as the manifest says\n')
-            return 1 if problems else 0
+            return _run_commit_check(args, out)
     except GenError as exc:
         out.write('FAIL %s\n' % str(exc).replace('\n', ' '))
         return 1

@@ -398,7 +398,7 @@ class ContainerfileTests(Base):
 
     def test_check_bodies_keep_their_failing_exit(self):
         for label, old, new in (
-                ('InRelease mismatch', '        echo "InRelease hash mismatch for $1: $got" >&2\n        exit 1', '        echo "InRelease hash mismatch for $1: $got" >&2\n        true'),
+                ('InRelease mismatch', '        echo "InRelease hash mismatch for $release: $got" >&2\n        exit 1', '        echo "InRelease hash mismatch for $release: $got" >&2\n        true'),
                 ('Date window', '        echo "InRelease Date of $pocket lies outside the two days before the snapshot" >&2\n        exit 1', '        echo "InRelease Date of $pocket lies outside the two days before the snapshot" >&2\n        true'),
                 ('missing argument', '        echo "missing build argument $name" >&2\n        exit 1', '        echo "missing build argument $name" >&2'),
                 ('canary', '                exit 1\n                ;;', '                true\n                ;;'),
@@ -415,7 +415,7 @@ class ContainerfileTests(Base):
         for label, old, new in (
                 ('never required', 'if [ "$NETWORK_CANARY" = required ]; then', 'if [ "$NETWORK_CANARY" = never ]; then'),
                 ('no gateway', '/proc/net/route', '/proc/net/dev'),
-                ('no loopback', '127.0.0.1 ${gateway}', '${gateway}'),
+                ('no loopback', 'targets=(169.254.1.2 127.0.0.1)', 'targets=(169.254.1.2)'),
                 ('canary after apt', 'if [ "$NETWORK_CANARY" = required ]; then', 'if [ "$NETWORK_CANARY" = required ]; then\n    :')):
             with self.subTest(label):
                 text = self.text().replace(old, new, 1)
