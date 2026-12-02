@@ -7,7 +7,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from oc_google import native_namespace
 from oc_google.native_artifacts import StagedNativeBuild
 from oc_google.native_namespace import (
     NativeNamespaceError, _OPEN_REPLICA, _REPLICA_FD, prepare_cold_namespace,
@@ -249,3 +251,75 @@ class NativeNamespaceTest(unittest.TestCase):
                     "/usr/bin/python3", "-IBS", "/run/oc-native/metadata-proxy.py", "enroll",
                 ),
             )
+
+
+class NativeNamespaceRefusalTest(unittest.TestCase):
+    certificate = NativeNamespaceTest.certificate
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root.chmod(0o700)
+        (self.root / "native").mkdir(mode=0o700)
+        self.build = StagedNativeBuild(self.root / "native/agy_acp_server.par", "fixture")
+
+    def mounts(self, *, browser=False):
+        profile = self.root / "profile"
+        profile.mkdir(mode=0o700)
+        cert = self.root / "ca.pem"
+        cert.write_bytes(self.certificate)
+        cert.chmod(0o600)
+        connector = self.root / "metadata.sock"
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(str(connector))
+        values = {"profile": profile, "connector": connector, "ca": cert, "mount_source": None}
+        if browser:
+            values["browser"] = self.root / "browser.sock"
+        return values
+
+    def test_staging_root_must_be_private_and_its_trees_new(self):
+        self.root.chmod(0o750)
+        with self.assertRaisesRegex(NativeNamespaceError, "Unverified"):
+            prepare_signed_out_namespace(self.root, self.build)
+        self.root.chmod(0o700)
+        (self.root / "etc").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "unavailable"):
+            prepare_signed_out_namespace(self.root, self.build)
+        with patch.object(native_namespace, "_private", return_value=False), \
+                self.assertRaisesRegex(NativeNamespaceError, "not private"):
+            native_namespace._new_tree(self.root / "fresh")
+
+    def test_a_reserved_unit_name_must_have_the_fixed_shape(self):
+        with self.assertRaisesRegex(NativeNamespaceError, "unit name"):
+            prepare_cold_namespace(self.root, self.build, unit="other.service", **self.mounts())
+
+    def test_signed_out_staging_refuses_an_existing_isolation_check(self):
+        (self.root / "native/metadata-proxy.py").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "isolation check"):
+            prepare_signed_out_namespace(self.root, self.build)
+
+    def test_metadata_mounts_need_real_sockets_and_a_fresh_public_certificate(self):
+        mounts = self.mounts()
+        (self.root / "native-public-ca.pem").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "metadata relay"):
+            prepare_cold_namespace(self.root, self.build, **mounts)
+
+    def test_a_plain_file_is_not_a_metadata_or_callback_socket(self):
+        mounts = self.mounts(browser=True)
+        mounts["browser"].write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "callback mount"):
+            prepare_enrollment_namespace(self.root, self.build, **mounts)
+        for tree in ("etc", "work"):
+            (self.root / tree).rename(self.root / f"used-{tree}")
+        mounts["connector"].unlink()
+        mounts["connector"].write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "metadata mounts"):
+            prepare_cold_namespace(self.root, self.build, **{k: v for k, v in mounts.items() if k != "browser"})
+
+    def test_certificate_must_be_a_protected_regular_file(self):
+        pem = self.root / "shared.pem"
+        pem.write_bytes(self.certificate)
+        pem.chmod(0o622)
+        with self.assertRaisesRegex(NativeNamespaceError, "not trusted"):
+            public_certificate(pem)
+        with self.assertRaisesRegex(NativeNamespaceError, "unavailable"):
+            public_certificate(self.root / "missing.pem")

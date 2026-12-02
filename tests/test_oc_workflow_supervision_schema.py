@@ -1,0 +1,749 @@
+"""Wave 2A supervision schema, coupled route pools, compiler digests, and controller boundary tests."""
+
+from dataclasses import replace
+import tempfile
+import unittest
+from pathlib import Path
+
+from oc_workflow import (
+    BUILTIN_FIRSTMATE_SUPERVISOR_ID,
+    BUILTIN_FIRSTMATE_SUPERVISOR_SKILL_MD,
+    BUILTIN_FIRSTMATE_SUPERVISOR_TOML,
+    ControllerWorkflowLeasePort,
+    EffectiveTargetScope,
+    FakeClock,
+    InMemorySupervisionModelCatalog,
+    InMemoryWorkflowLeasePort,
+    LaneCaps,
+    METERED_AUTO_RESUME_WARNING,
+    OperatorDisplayConfirmation,
+    Principal,
+    Role,
+    SupervisionModelCatalogEntry,
+    WorkflowPolicyError,
+    WorkflowRunLeaseRequest,
+    WorkflowSchemaError,
+    build_wave2a_offline_catalog,
+    compile_builtin_firstmate_supervisor,
+    compile_supervision_plan,
+    open_workflow_store,
+    parse_and_validate_supervision_toml,
+    verify_supervision_snapshot_integrity,
+)
+from oc_workflow.canonical import canonical_json_str, compute_run_parameters_digest
+from oc_workflow.controller_adapter import (
+    _PendingLeaseProposal,
+    _reconciled_grant_matches_pending_request,
+    build_workflow_run_lease_body,
+)
+from oc_workflow.errors import (
+    ERR_CANARY_POLICY_MISMATCH,
+    ERR_CHOICE_CLASS_INVALID,
+    ERR_EXCERPT_DISCLOSURE_FORBIDDEN,
+    ERR_ROUTE_POOL_INVALID,
+    ERR_SCHEMA_DEPRECATED_KEY,
+    ERR_WAVE2B_CONTROLLER_REQUIRED,
+    WorkflowAuthError,
+    WorkflowLeaseError,
+)
+from oc_workflow.ports import (
+    OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
+    SEMANTICS_VERSION_WAVE1,
+    SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    WorkflowLeaseProposalReceipt,
+    WorkflowRunLeaseGrant,
+)
+
+
+def _live_catalog() -> InMemorySupervisionModelCatalog:
+    return InMemorySupervisionModelCatalog(
+        (
+            SupervisionModelCatalogEntry(
+                route_id="decisions:local-rules-v1",
+                capability="decisions",
+                egress_kind="local_offline",
+                provider_egress_tier="local_offline",
+                supported_reasoning_efforts=frozenset({"none"}),
+                estimated_unit_cost_microusd=0,
+            ),
+            SupervisionModelCatalogEntry(
+                route_id="decisions:claude-haiku",
+                capability="decisions",
+                egress_kind="live_upstream",
+                provider_egress_tier="external_api",
+                supported_reasoning_efforts=frozenset({"none", "low"}),
+                input_token_microusd_per_1k=800,
+                output_token_microusd_per_1k=4000,
+                estimated_unit_cost_microusd=5000,
+            ),
+            SupervisionModelCatalogEntry(
+                route_id="decisions:codex-luna",
+                capability="decisions",
+                egress_kind="live_upstream",
+                provider_egress_tier="external_api",
+                supported_reasoning_efforts=frozenset({"low", "medium", "high", "max"}),
+                input_token_microusd_per_1k=1000,
+                output_token_microusd_per_1k=5000,
+                estimated_unit_cost_microusd=8000,
+            ),
+            SupervisionModelCatalogEntry(
+                route_id="synthetic:blind-verifier-v1",
+                capability="tool_calling",
+                egress_kind="local_offline",
+                provider_egress_tier="local_offline",
+                supported_reasoning_efforts=frozenset({"none", "low"}),
+                estimated_unit_cost_microusd=0,
+            ),
+            SupervisionModelCatalogEntry(
+                route_id="openai:terra",
+                capability="tool_calling",
+                egress_kind="live_upstream",
+                provider_egress_tier="external_api",
+                supported_reasoning_efforts=frozenset({"low", "medium"}),
+                input_token_microusd_per_1k=3000,
+                output_token_microusd_per_1k=12000,
+                estimated_unit_cost_microusd=20000,
+            ),
+        )
+    )
+
+
+def _metered_toml(
+    *,
+    auto_resume: bool = False,
+    disclosure_mode: str = "none",
+    canary_enabled: bool = False,
+    allowed_routes: str = "[]",
+    sources: str = "[]",
+    uses: str = "[]",
+    max_bytes: int = 0,
+    s1_policy: str = "host_auto_fallback",
+) -> str:
+    return f"""\
+schema_version = "workflow@1"
+kind = "workflow"
+id = "user/metered-supervisor"
+mode = "supervision"
+description = "Metered observe-only supervisor"
+autonomy = "observe_only"
+orchestrator_skill = "user/metered-supervisor/SKILL.md"
+
+[restart]
+auto_resume_metered_observe_only = {"true" if auto_resume else "false"}
+
+[limits]
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = 500000
+fleet_max_concurrent_checks = 2
+fleet_max_checks_per_hour = 20
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = 1000000
+
+[supervision.excerpt_disclosure]
+mode = "{disclosure_mode}"
+sources = {sources}
+allowed_routes = {allowed_routes}
+permitted_uses = {uses}
+max_bytes = {max_bytes}
+
+[supervision.system1]
+decision_type = "choice"
+rubric = "Evaluate trusted host lane metrics."
+choices = ["healthy", "suspected_stall", "escalate_fault"]
+healthy_choice = "healthy"
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+canary_enabled = {"true" if canary_enabled else "false"}
+
+[supervision.system1.choice_class]
+healthy = "none"
+suspected_stall = "check"
+escalate_fault = "escalate"
+
+[supervision.system1.route_pool]
+selection_policy = "{s1_policy}"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:claude-haiku"
+reasoning_effort = "low"
+max_reasoning_effort = "low"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:codex-luna"
+reasoning_effort = "max"
+max_reasoning_effort = "max"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+max_output_tokens = 128
+allowed_categories = ["lane_stalled", "workspace_churn_loop"]
+allowed_reason_codes = ["lane_stalled"]
+allowed_template_ids = ["status_ping"]
+
+[supervision.blind_check.route_pool]
+selection_policy = "host_auto_fallback"
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "openai:terra"
+reasoning_effort = "medium"
+max_reasoning_effort = "medium"
+"""
+
+
+class TestSupervisionSchemaAndCompiler(unittest.TestCase):
+    def test_builtin_firstmate_supervisor_compiles_offline_zero_dollar(self) -> None:
+        plan = compile_builtin_firstmate_supervisor()
+        self.assertEqual(plan.workflow_id, BUILTIN_FIRSTMATE_SUPERVISOR_ID)
+        self.assertEqual(plan.semantics_version, SEMANTICS_VERSION_WAVE2_SUPERVISION)
+        self.assertFalse(plan.is_metered)
+        self.assertEqual(plan.route_kind, "synthetic")
+        self.assertTrue(plan.reachable_effects <= OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS)
+        self.assertNotIn(METERED_AUTO_RESUME_WARNING, plan.display_summary)
+        lock_json = canonical_json_str(plan.to_lock_dict())
+        self.assertTrue(
+            verify_supervision_snapshot_integrity(
+                lock_json,
+                expected_plan_digest=plan.workflow_plan_digest,
+                expected_spec_digest=plan.spec_digest,
+                expected_workflow_id=plan.workflow_id,
+                expected_route_kind=plan.route_kind,
+                expected_semantics_version=plan.semantics_version,
+                expected_autonomy="observe_only",
+            )
+        )
+        # Tampering with plan_body fails cryptographic verification.
+        tampered = plan.to_lock_dict()
+        tampered["plan_body"]["is_metered"] = True
+        self.assertFalse(
+            verify_supervision_snapshot_integrity(
+                tampered,
+                expected_plan_digest=plan.workflow_plan_digest,
+                expected_spec_digest=plan.spec_digest,
+                expected_workflow_id=plan.workflow_id,
+                expected_route_kind=plan.route_kind,
+                expected_semantics_version=plan.semantics_version,
+                expected_autonomy="observe_only",
+            )
+        )
+
+    def test_deprecated_keys_rejected(self) -> None:
+        with self.assertRaises(WorkflowSchemaError) as ctx:
+            parse_and_validate_supervision_toml(
+                "survives_restart = true\n" + BUILTIN_FIRSTMATE_SUPERVISOR_TOML,
+                workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID,
+                is_builtin=True,
+            )
+        self.assertEqual(ctx.exception.code, ERR_SCHEMA_DEPRECATED_KEY)
+
+        bad_abstain = BUILTIN_FIRSTMATE_SUPERVISOR_TOML.replace(
+            'healthy_choice = "healthy"',
+            'healthy_choice = "healthy"\nabstain_default = "healthy"',
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx2:
+            parse_and_validate_supervision_toml(
+                bad_abstain, workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID, is_builtin=True
+            )
+        self.assertEqual(ctx2.exception.code, ERR_SCHEMA_DEPRECATED_KEY)
+
+        bad_scalar_disc = BUILTIN_FIRSTMATE_SUPERVISOR_TOML.replace(
+            "canary_enabled = false",
+            'canary_enabled = false\nexcerpt_disclosure = "none"',
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx3:
+            parse_and_validate_supervision_toml(
+                bad_scalar_disc, workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID, is_builtin=True
+            )
+        self.assertEqual(ctx3.exception.code, ERR_SCHEMA_DEPRECATED_KEY)
+
+    def test_route_pool_capabilities_coupling_and_policy_rules(self) -> None:
+        # Supervision pools forbid orchestrator_pick_from_pool.
+        with self.assertRaises(WorkflowPolicyError) as ctx:
+            parse_and_validate_supervision_toml(
+                _metered_toml(s1_policy="orchestrator_pick_from_pool"),
+                workflow_id="user/metered-supervisor",
+            )
+        self.assertEqual(ctx.exception.code, ERR_ROUTE_POOL_INVALID)
+
+        # Bad route_id syntax rejected.
+        bad_route = _metered_toml().replace("decisions:claude-haiku", "INVALID ROUTE!")
+        with self.assertRaises(WorkflowSchemaError) as ctx2:
+            parse_and_validate_supervision_toml(bad_route, workflow_id="user/metered-supervisor")
+        self.assertEqual(ctx2.exception.code, ERR_ROUTE_POOL_INVALID)
+
+        # Mutually exclusive catalog capability enforced at compile time.
+        swapped_cap = _metered_toml().replace("decisions:claude-haiku", "openai:terra")
+        spec_swapped = parse_and_validate_supervision_toml(
+            swapped_cap, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx3:
+            compile_supervision_plan(
+                spec_swapped, model_catalog=_live_catalog(), skill_bytes=b"# skill"
+            )
+        self.assertEqual(ctx3.exception.code, ERR_ROUTE_POOL_INVALID)
+
+        # Unsupported reasoning effort rejected.
+        bad_effort = _metered_toml().replace(
+            'route_id = "openai:terra"\nreasoning_effort = "medium"\nmax_reasoning_effort = "medium"',
+            'route_id = "openai:terra"\nreasoning_effort = "max"\nmax_reasoning_effort = "max"',
+        )
+        spec_effort = parse_and_validate_supervision_toml(
+            bad_effort, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx4:
+            compile_supervision_plan(
+                spec_effort, model_catalog=_live_catalog(), skill_bytes=b"# skill"
+            )
+        self.assertEqual(ctx4.exception.code, ERR_ROUTE_POOL_INVALID)
+
+    def test_choice_class_canary_tier0_and_audit_budget_invariants(self) -> None:
+        # Two labels mapped to 'none' rejected.
+        bad_cc = BUILTIN_FIRSTMATE_SUPERVISOR_TOML.replace(
+            'suspected_stall = "check"', 'suspected_stall = "none"'
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx:
+            parse_and_validate_supervision_toml(
+                bad_cc, workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID, is_builtin=True
+            )
+        self.assertEqual(ctx.exception.code, ERR_CHOICE_CLASS_INVALID)
+
+        # Canary must be false when mode='none' and true when mode='error_excerpt'.
+        with self.assertRaises(WorkflowSchemaError) as ctx2:
+            parse_and_validate_supervision_toml(
+                _metered_toml(disclosure_mode="none", canary_enabled=True),
+                workflow_id="user/metered-supervisor",
+            )
+        self.assertEqual(ctx2.exception.code, ERR_CANARY_POLICY_MISMATCH)
+
+        with self.assertRaises(WorkflowSchemaError) as ctx3:
+            parse_and_validate_supervision_toml(
+                _metered_toml(
+                    disclosure_mode="error_excerpt",
+                    canary_enabled=False,
+                    allowed_routes='["decisions:claude-haiku"]',
+                    sources='["safe_run_stderr"]',
+                    uses='["live"]',
+                    max_bytes=256,
+                ),
+                workflow_id="user/metered-supervisor",
+            )
+        self.assertEqual(ctx3.exception.code, ERR_CANARY_POLICY_MISMATCH)
+
+        # Disallowed route in excerpt_disclosure.allowed_routes rejected.
+        with self.assertRaises(WorkflowSchemaError) as ctx4:
+            parse_and_validate_supervision_toml(
+                _metered_toml(
+                    disclosure_mode="error_excerpt",
+                    canary_enabled=True,
+                    allowed_routes='["decisions:unlisted"]',
+                    sources='["safe_run_stderr"]',
+                    uses='["live"]',
+                    max_bytes=256,
+                ),
+                workflow_id="user/metered-supervisor",
+            )
+        self.assertEqual(ctx4.exception.code, ERR_EXCERPT_DISCLOSURE_FORBIDDEN)
+
+        # max_busy_stall_s < hard_stall_s rejected.
+        bad_busy = BUILTIN_FIRSTMATE_SUPERVISOR_TOML.replace(
+            "max_busy_stall_s = 3600", "max_busy_stall_s = 1200"
+        )
+        with self.assertRaises(WorkflowSchemaError):
+            parse_and_validate_supervision_toml(
+                bad_busy, workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID, is_builtin=True
+            )
+
+        # fleet_audit_checks_per_hour outside [25%, 50%] rejected.
+        bad_audit = BUILTIN_FIRSTMATE_SUPERVISOR_TOML.replace(
+            "fleet_audit_checks_per_hour = 6", "fleet_audit_checks_per_hour = 2"
+        )
+        with self.assertRaises(WorkflowSchemaError):
+            parse_and_validate_supervision_toml(
+                bad_audit, workflow_id=BUILTIN_FIRSTMATE_SUPERVISOR_ID, is_builtin=True
+            )
+
+    def test_metered_auto_resume_warning_and_digest_pinning(self) -> None:
+        spec_no_auto = parse_and_validate_supervision_toml(
+            _metered_toml(auto_resume=False), workflow_id="user/metered-supervisor"
+        )
+        spec_auto = parse_and_validate_supervision_toml(
+            _metered_toml(auto_resume=True), workflow_id="user/metered-supervisor"
+        )
+        p1 = compile_supervision_plan(spec_no_auto, model_catalog=_live_catalog(), skill_bytes=b"s")
+        p2 = compile_supervision_plan(spec_auto, model_catalog=_live_catalog(), skill_bytes=b"s")
+        self.assertTrue(p1.is_metered)
+        self.assertNotIn(METERED_AUTO_RESUME_WARNING, p1.display_summary)
+        self.assertIn(METERED_AUTO_RESUME_WARNING, p2.display_summary)
+        self.assertNotEqual(p1.supervision_policy_digest, p2.supervision_policy_digest)
+        self.assertNotEqual(p1.workflow_plan_digest, p2.workflow_plan_digest)
+
+    def test_auto_observer_lease_four_conditions_and_controller_port_refusal(self) -> None:
+        clock = FakeClock()
+        offline_plan = compile_builtin_firstmate_supervisor(build_wave2a_offline_catalog())
+        metered_spec = parse_and_validate_supervision_toml(
+            _metered_toml(
+                disclosure_mode="error_excerpt",
+                canary_enabled=True,
+                allowed_routes='["decisions:claude-haiku"]',
+                sources='["safe_run_stderr"]',
+                uses='["live"]',
+                max_bytes=256,
+            ),
+            workflow_id="user/metered-supervisor",
+        )
+        metered_plan = compile_supervision_plan(
+            metered_spec,
+            model_catalog=_live_catalog(),
+            skill_bytes=BUILTIN_FIRSTMATE_SUPERVISOR_SKILL_MD.encode("utf-8"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                inmem = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                actor = Principal(Role.OPERATOR, "op_user", channel="local_cli_attended")
+                # 1. Offline $0 with disclosure='none' succeeds.
+                req_ok = offline_plan.build_lease_request(
+                    run_id="sup_run_ok",
+                    instance_name="default",
+                    owner_principal="op_user",
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                with store.write_tx() as conn:
+                    grant = inmem.mint_auto_observer_lease(
+                        conn,
+                        actor,
+                        req_ok,
+                        clock.wall_us(),
+                        boottime_us=clock.boottime_us(),
+                        boot_id=clock.boot_id(),
+                    )
+                self.assertTrue(grant.run_id.startswith("wfrun_"))
+
+                # 2. Metered plan refused by mint_auto_observer_lease.
+                req_metered = metered_plan.build_lease_request(
+                    run_id="sup_run_metered",
+                    instance_name="default",
+                    owner_principal="op_user",
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                with self.assertRaises(WorkflowLeaseError):
+                    with store.write_tx() as conn:
+                        inmem.mint_auto_observer_lease(conn, actor, req_metered, clock.wall_us())
+
+                # 3. Even $0 with excerpt_disclosure_mode != 'none' is refused by mint_auto_observer_lease.
+                req_disc = replace(req_ok, run_id="sup_run_disc", excerpt_disclosure_mode="error_excerpt")
+                with self.assertRaises(WorkflowLeaseError):
+                    with store.write_tx() as conn:
+                        inmem.mint_auto_observer_lease(conn, actor, req_disc, clock.wall_us())
+
+                # 4. Production ControllerWorkflowLeasePort refuses wave2-supervision-v1 on ALL 3 entry points.
+                cport, _ = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id="op_user",
+                    store=store,
+                    clock=clock,
+                    daemon_incarnation="a" * 64,
+                )
+                with self.assertRaises(WorkflowPolicyError) as p1:
+                    cport.propose_run_lease(
+                        actor, req_ok, expected_workflow_plan_digest=req_ok.workflow_plan_digest
+                    )
+                self.assertEqual(p1.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+
+                with self.assertRaises(WorkflowPolicyError) as p2:
+                    with store.write_tx() as conn:
+                        cport.mint_auto_observer_lease(conn, actor, req_ok, clock.wall_us())
+                self.assertEqual(p2.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+
+                disp = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req_ok.workflow_plan_digest,
+                    spec_digest=req_ok.spec_digest,
+                    reachable_effects=req_ok.reachable_effects,
+                    route_kind=req_ok.route_kind,
+                    run_parameters_digest=req_ok.run_parameters_digest,
+                    limits_digest=req_ok.limits_digest or "",
+                    confirmed_by="op_user",
+                    confirmed_at_us=clock.wall_us(),
+                )
+                with self.assertRaises(WorkflowPolicyError) as p3:
+                    with store.write_tx() as conn:
+                        cport.mint_operator_lease(
+                            conn, actor, req_ok, display_confirmation=disp, now_us=clock.wall_us()
+                        )
+                self.assertEqual(p3.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+
+                # Wave 1D P3 regression: revoke_lease validates actor.identifier upfront.
+                bad_actor = Principal(Role.OPERATOR, "bad actor\nnewline", channel="local_cli_attended")
+                with self.assertRaises(WorkflowAuthError):
+                    cport.revoke_lease(bad_actor, "run_any", "test")
+            finally:
+                store.close()
+
+    def test_wave1d_p3_reconciled_grant_matcher_checks_scope_caps_and_deadlines(self) -> None:
+        scope = EffectiveTargetScope(target_selector="bound_targets", bound_targets=("lane_a",))
+        caps = LaneCaps(max_turns=10, max_review_rounds=3, max_spawns=2)
+        req = WorkflowRunLeaseRequest(
+            run_id="run_p3",
+            workflow_id="builtin/test",
+            spec_digest="a" * 64,
+            workflow_plan_digest="b" * 64,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind="synthetic",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            autonomy="observe_only",
+            requested_target_scope=scope,
+            run_parameters_digest="c" * 64,
+            reachable_effects=frozenset({"read_metrics"}),
+            lane_caps=caps,
+            max_decisions_spend_microusd=0,
+            max_blind_check_spend_microusd=0,
+            requested_ttl_us=1_000_000,
+        )
+        grant = WorkflowRunLeaseGrant(
+            lease_request_id="req_p3",
+            run_id="run_p3",
+            workflow_id="builtin/test",
+            spec_digest="a" * 64,
+            workflow_plan_digest="b" * 64,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind="synthetic",
+            instance_name="default",
+            run_parameters_digest="c" * 64,
+            grant_generation=1,
+            daemon_incarnation="d" * 64,
+            owner_principal="op1",
+            owner_role="operator",
+            autonomy="observe_only",
+            effective_target_scope=scope,
+            lane_caps=caps,
+            allowed_orchestrator_signals=frozenset(),
+            issued_at_us=100,
+            expires_at_us=1_000_100,
+            nudge_caps_json='{"max_total":0}',
+            decisions_caps_json='{"max_spend_microusd":0}',
+            blind_check_caps_json='{"max_spend_microusd":0}',
+            boottime_expires_at_us=5_000_000,
+            boot_id="boot-1",
+        )
+        p_actor = Principal(Role.OPERATOR, "op1", channel="local_cli_attended")
+        receipt = WorkflowLeaseProposalReceipt(
+            request_id="req_p3", workflow_plan_digest="b" * 64, snapshot_seq=1
+        )
+        pending = _PendingLeaseProposal(
+            request_id="req_p3",
+            req=req,
+            actor=p_actor,
+            propose_boot_id="boot-1",
+            covered_lease_expires_at_ms=2_000,
+            covered_lease_boottime_expires_at_us=5_000_000,
+            receipt=receipt,
+        )
+        self.assertTrue(_reconciled_grant_matches_pending_request(grant, pending))
+        # Scope mismatch fails closed.
+        bad_scope_grant = replace(
+            grant,
+            effective_target_scope=EffectiveTargetScope(target_selector="launched_targets"),
+        )
+        self.assertFalse(_reconciled_grant_matches_pending_request(bad_scope_grant, pending))
+        # LaneCaps mismatch fails closed.
+        bad_caps_grant = replace(grant, lane_caps=LaneCaps(max_turns=99, max_review_rounds=3, max_spawns=2))
+        self.assertFalse(_reconciled_grant_matches_pending_request(bad_caps_grant, pending))
+        # Decisions spend cap mismatch fails closed.
+        bad_dec_grant = replace(grant, decisions_caps_json='{"max_spend_microusd":999}')
+        self.assertFalse(_reconciled_grant_matches_pending_request(bad_dec_grant, pending))
+        # Boottime expiry overshoot fails closed.
+        tighter = _PendingLeaseProposal(
+            request_id="req_p3",
+            req=req,
+            actor=p_actor,
+            propose_boot_id="boot-1",
+            covered_lease_expires_at_ms=2_000,
+            covered_lease_boottime_expires_at_us=4_000_000,
+            receipt=receipt,
+        )
+        self.assertFalse(_reconciled_grant_matches_pending_request(grant, tighter))
+        # S-P3-7 regressions: allowed_orchestrator_signals, wall expiry, boot_id, nudge_caps, blind_check_caps.
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, allowed_orchestrator_signals=frozenset({"extra_sig"})), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, expires_at_us=2_000_001), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, boot_id="boot-other"), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, nudge_caps_json='{"max_total":99}'), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, blind_check_caps_json='{"max_spend_microusd":999}'), pending
+            )
+        )
+
+        # S-P3-6 regression: Wave 1 request naming Wave 2 supervision effects is rejected.
+        w1_inputs = {
+            "base_commit_sha": "a" * 40,
+            "instance_name": "default",
+            "repo_id": "oc-sandbox",
+            "task_brief_md": "brief",
+            "task_title": "title",
+        }
+        bad_wave1_req = replace(
+            req,
+            reachable_effects=frozenset({"call_decisions_model"}),
+            inputs=w1_inputs,
+            run_parameters_digest=compute_run_parameters_digest(w1_inputs),
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_w1:
+            build_workflow_run_lease_body(
+                p_actor, bad_wave1_req, covered_lease_expires_at_ms=2_000
+            )
+        self.assertEqual(e_w1.exception.code, "DISALLOWED_REACHABLE_EFFECT")
+
+    def test_gate2_5987_schema_live_zero_cap_scope_elevation_and_skill_traversal(self) -> None:
+        from oc_workflow.ports import EffectiveTargetScope
+
+        # S-P1-2: Live metered plan with 0 spend cap on live role is rejected at compile time.
+        zero_dec_toml = _metered_toml().replace(
+            "max_decisions_spend_microusd = 500000", "max_decisions_spend_microusd = 0"
+        )
+        spec_zero_dec = parse_and_validate_supervision_toml(
+            zero_dec_toml, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_zd:
+            compile_supervision_plan(spec_zero_dec, model_catalog=_live_catalog(), skill_bytes=b"# s")
+        self.assertEqual(e_zd.exception.code, "INVALID_SPEND_CAP")
+
+        zero_bc_toml = _metered_toml().replace(
+            "max_blind_check_spend_microusd = 1000000", "max_blind_check_spend_microusd = 0"
+        )
+        spec_zero_bc = parse_and_validate_supervision_toml(
+            zero_bc_toml, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_zb:
+            compile_supervision_plan(spec_zero_bc, model_catalog=_live_catalog(), skill_bytes=b"# s")
+        self.assertEqual(e_zb.exception.code, "INVALID_SPEND_CAP")
+
+        # S-P1-3: target_scope override cannot widen allow_remote_workers or bound_targets,
+        # and allow_remote_workers is pinned in run_parameters_digest.
+        bound_toml = _metered_toml().replace(
+            "[restart]",
+            '[scope]\ntarget_selector = "bound_targets"\nbound_targets = ["lane_a"]\nallow_remote_workers = false\n\n[restart]',
+        )
+        plan_bound = compile_supervision_plan(
+            parse_and_validate_supervision_toml(bound_toml, workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_rem:
+            plan_bound.build_lease_request(
+                run_id="r_rem",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets",
+                    bound_targets=("lane_a",),
+                    allow_remote_workers=True,
+                ),
+            )
+        self.assertEqual(e_rem.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        with self.assertRaises(WorkflowPolicyError) as e_wide:
+            plan_bound.build_lease_request(
+                run_id="r_wide",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets",
+                    bound_targets=("lane_a", "lane_b"),
+                    allow_remote_workers=False,
+                ),
+            )
+        self.assertEqual(e_wide.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        with self.assertRaises(WorkflowPolicyError) as e_sel:
+            plan_bound.build_lease_request(
+                run_id="r_sel",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="launched_targets",
+                    bound_targets=(),
+                    allow_remote_workers=False,
+                ),
+            )
+        self.assertEqual(e_sel.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        # allow_remote_workers changes run_parameters_digest.
+        rem_plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _metered_toml().replace(
+                    "[restart]",
+                    '[scope]\ntarget_selector = "launched_targets"\nallow_remote_workers = true\n\n[restart]',
+                ),
+                workflow_id="user/metered-supervisor",
+            ),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        req_rem_true = rem_plan.build_lease_request(
+            run_id="r_d1",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+            target_scope=EffectiveTargetScope(
+                target_selector="launched_targets", bound_targets=(), allow_remote_workers=True
+            ),
+        )
+        req_rem_false = rem_plan.build_lease_request(
+            run_id="r_d2",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+            target_scope=EffectiveTargetScope(
+                target_selector="launched_targets", bound_targets=(), allow_remote_workers=False
+            ),
+        )
+        self.assertNotEqual(req_rem_true.run_parameters_digest, req_rem_false.run_parameters_digest)
+
+        # S-P2-4: orchestrator_skill rejects traversal / absolute / backslash paths.
+        for bad_skill in (
+            "../escape/SKILL.md",
+            "/etc/passwd",
+            "user/foo\\bar/SKILL.md",
+            "./SKILL.md",
+            "user/../SKILL.md",
+        ):
+            bad_toml = _metered_toml().replace(
+                'orchestrator_skill = "user/metered-supervisor/SKILL.md"',
+                f'orchestrator_skill = "{bad_skill}"',
+            )
+            with self.assertRaises(WorkflowSchemaError, msg=bad_skill):
+                parse_and_validate_supervision_toml(
+                    bad_toml, workflow_id="user/metered-supervisor"
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
