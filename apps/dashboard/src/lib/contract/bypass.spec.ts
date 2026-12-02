@@ -8,13 +8,17 @@ const verdict = (code: string): string[] => [...emittedProblems(code, new Set())
 
 const MEMBER = 'a "." that is not a member access';
 const BRACKET = 'a bracket access that is not one Ajv writes';
-const ASSIGN = 'which the module does not declare with let, const or var';
+const ASSIGN = 'which the module does not declare with let or var';
 const MEMBER_ASSIGN = 'an assignment to a member of';
 const STEP = 'an increment or decrement of a member';
 const GLOBAL_CALL = 'isNaN or isFinite used other than as';
 const NON_ASCII = 'a character outside printable ASCII';
 const SIGNATURE = 'a function that does not have the one signature Ajv writes';
-const LABEL = 'a label (';
+const LABEL = 'a label or case (';
+const STRUCTURE_KEY = 'an object literal key followed by';
+const STRUCTURE_ENTRY = 'an object literal entry that is not a key';
+const STRUCTURE_BRACE = 'a { after';
+const PAREN = 'a ( that starts a statement or follows ), ] or }';
 const UNCLOSED = 'a const, let or var with a ( [ or { still open at the end of the text';
 const IDENT = 'an identifier that is not on the list';
 const SIG = 'function validate9999(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){}';
@@ -148,7 +152,7 @@ describe('the ways past the lexical check that a review found', () => {
       ['with(data){}', [IDENT]],
       ['err1: if(err0){break err1;}', [LABEL]],
       ['let err0; err0 = 1; err1: for(;;){break err1;}', [LABEL]],
-      ['let err0; err0 = 1;}err1: err0 = 2;', [LABEL]],
+      ['let err0; if(err0){}err1: err0 = 2;', [LABEL]],
       ['err1: err0 = 2;', [LABEL]],
       ['let err0; err0 = import("x");', ['import(']],
       ['let err0; err0 = eval("1");', ['eval(']],
@@ -208,7 +212,7 @@ describe('the ways past the lexical check that a review found', () => {
 
   it('the declaration scan is one pass: 100,000 characters of unclosed openers take milliseconds, not seconds', () => {
     const n = 100_000;
-    const inputs = [`${'let err1 = ('.repeat(n / 12)}`, `${'const data('.repeat(n / 11)}`, `let err0 = ${'['.repeat(n)}`, `${'let err1 = {'.repeat(n / 12)}`, `${'let err1 = 1, '.repeat(n / 14)}`, `${'let err1 = 1; '.repeat(n / 14)}`];
+    const inputs = [`${'let err1 = ('.repeat(400_000 / 12)}`, `${'let err1 = ('.repeat(n / 12)}`, `${'const data('.repeat(n / 11)}`, `let err0 = ${'['.repeat(n)}`, `${'let err1 = {'.repeat(n / 12)}`, `${'let err1 = 1, '.repeat(n / 14)}`, `${'let err1 = 1; '.repeat(n / 14)}`];
     for (const input of inputs) {
       const started = performance.now();
       const problems = verdict(input);
@@ -216,6 +220,189 @@ describe('the ways past the lexical check that a review found', () => {
       expect(Array.isArray(problems)).toBe(true);
       expect(took, `${input.slice(0, 24)}: ${took} ms`).toBeLessThan(500);
     }
+  });
+
+  it('a const name is never assigned, compounded or stepped: only a let or var name is a target', () => {
+    refuses([
+      ['const schema28 = 1; schema28 = null;', [ASSIGN]],
+      ['const err0 = 1; err0++;', [ASSIGN]],
+      ['const err0 = 1; --err0;', [ASSIGN]],
+      ['const err0 = 1; err0 += 1;', [ASSIGN]],
+      ['const err0 = 1; err0 ||= 1;', [ASSIGN]],
+      ['const err0 = 1, err1 = 2; err1 = 3;', [ASSIGN]],
+      ['let err0 = 1, err1 = 2; const err2 = 3; err2 = err0;', [ASSIGN]],
+      ['for(const key0 of Object.keys(data)){ key0 = 1; }', [ASSIGN]],
+      ['export const requestValidators = 1; requestValidators = 2;', [ASSIGN]]
+    ]);
+    for (const code of [
+      'let err0 = 1; err0 = 2; err0++; --err0; err0 += 1;',
+      'var err0 = 1; err0 = 2;',
+      'let err0 = 1, err1 = 2; err1 = 3; const err2 = 3; err0 = err2;',
+      'const err0 = {a: 1}, err1 = 2; let err2; err2 = err1;'
+    ]) expect(verdict(code), code).toEqual([]);
+  });
+
+  it('a ( that starts a statement, or follows ), ] or }, is refused: Ajv never calls the result of an expression', () => {
+    refuses([
+      [`${SIG.replace('){}', '){\n  return true;\n}')}(schema28);`, [PAREN]],
+      [`${SIG}(schema28);`, [PAREN]],
+      ['let err0; if(err0){}(err0);', [PAREN]],
+      ['let err0; if(err0){}\n(err0);', [PAREN]],
+      ['let err0; err0 = isNaN(data)(1);', [PAREN]],
+      ['let err0; err0 = (isNaN)(data);', [PAREN]],
+      ['let err0; err0 = data1[err0](1);', [PAREN, BRACKET]],
+      ['let err0; err0 = {}(1);', [PAREN]],
+      ['let err0; err0 = 1;(err0);', [PAREN]],
+      ['let err0; err0 = 1; {(err0);}', [PAREN]],
+      ['(isNaN)(data);', [PAREN]],
+      ['  \n (data);', [PAREN]]
+    ]);
+    for (const code of ['let err0; err0 = isNaN(data) && isFinite(data1);', 'let err0; if(err0){ err0 = (1); } for(let i0=0; i0<err0; i0++){}']) {
+      expect(verdict(code).filter((p) => p.includes(PAREN)), code).toEqual([]);
+    }
+  });
+
+  it('a hostile file with hundreds of thousands of problems is reported, not a RangeError from a spread', () => {
+    // each problem list is appended with a loop: `out.push(...list)` throws "Maximum call stack size exceeded" beyond about 125,000 items
+    for (const code of ['a['.repeat(200_000), 'a[k];'.repeat(130_000), `let err0; err0 = ${'[a]['.repeat(100_000)}`]) {
+      let problems: string[] = [];
+      expect(() => {
+        problems = verdict(code);
+      }, code.slice(0, 12)).not.toThrow();
+      expect(problems.filter((p) => p.includes(BRACKET)).length, code.slice(0, 12)).toBeGreaterThanOrEqual(100_000);
+    }
+  });
+
+  it('S-P2-1 (object literals): a { is a block or an object literal, an entry is key: value or a shorthand key, so no method binds a parameter', () => {
+    const call = ' const err1 = err0.x(err0.x, "constr" + "uctor"); export const err2 = err1("return 6 * 7")();';
+    refuses([
+      [`const err0 = { ["x"](data0, i0) { return data0[i0]; } };${call}`, [STRUCTURE_ENTRY]],
+      [`const err0 = { "x"(data0, i0) { return data0[i0]; } };${call}`, [STRUCTURE_KEY]],
+      ['const err0 = { 1(data0, i0) { return data0[i0]; } };', [STRUCTURE_KEY]],
+      ['const err0 = { if(data0, i0) { return data0[i0]; } }; const err1 = err0.if(err0.if, "constr" + "uctor"); export const err2 = err1("return 6 * 7")();', [STRUCTURE_KEY]],
+      ['const err0 = { for(data0, i0) { return data0[i0]; } }; const err1 = err0.for(err0.for, "constr" + "uctor"); export const err2 = err1("return 6 * 7")();', [STRUCTURE_KEY]],
+      [`const err0 = { *"x"(data0, i0) { return data0[i0]; } };${call}`, [STRUCTURE_ENTRY]],
+      ['const err0 = { ["x"](data0, i0) { return data0[i0]; } }; const err1 = { "y"(props0, props1) { Object.assign(props0, props1); } }; err1.y(err0.x({}, "__pro" + "to__"), { polluted: true });', [STRUCTURE_ENTRY]],
+      ['const err1 = { "y"(props0, props1) { Object.assign(props0, props1); } }; err1.y(err0.x({}, "__pro" + "to__"), { polluted: true });', [STRUCTURE_KEY]]
+    ]);
+  });
+
+  it('S-P2-2a: a `$` is a name character wherever a name is scanned', () => {
+    refuses([
+      ['err0.$pwn = 1;', [MEMBER_ASSIGN]],
+      ['err0.a$b = 2;', [MEMBER_ASSIGN]],
+      ['err0.$pwn++;', [STEP]],
+      ['++err0.$pwn;', [STEP]],
+      ['data.$pwn = 1;', [MEMBER_ASSIGN]],
+      ['data.$ = 1;', [MEMBER_ASSIGN]],
+      ['let err0; err0 = Object.$x;', ['is not a built-in member Ajv writes']],
+      ['let err0; err0 = Object.keys$(data);', ['is not a built-in member Ajv writes']],
+      ['$const err0 = 1;', [IDENT]]
+    ]);
+  });
+
+  it('S-P2-2b: RegExp is written exactly `new RegExp(`, and every RegExp token is counted against the pattern sites', () => {
+    refuses([
+      ['const err0 = new  RegExp("(a+)+$", "g");', ['new before anything other than RegExp', 'RegExp used other than as new RegExp(...)', 'site(s) are not new RegExp(<pattern>, "u")']],
+      ['const err0 = new RegExp ("(b+)+$", "i");', ['new before anything other than RegExp', 'RegExp used other than as new RegExp(...)', 'site(s) are not new RegExp(<pattern>, "u")']],
+      ['const err0 = new\nRegExp("(c+)+$", "g");', ['new before anything other than RegExp', 'site(s) are not new RegExp(<pattern>, "u")']],
+      ['const err0 = new\tRegExp("(c+)+$", "g");', ['new before anything other than RegExp', 'site(s) are not new RegExp(<pattern>, "u")']],
+      ['const err0 = RegExp("(d+)+$", "g");', ['RegExp used other than as new RegExp(...)', 'site(s) are not new RegExp(<pattern>, "u")']]
+    ]);
+    // the one form Ajv writes is exactly counted, and a RegExp inside a string literal is no token
+    expect(emittedProblems('let err0; err0 = new RegExp("^a$", "u"); err0 = "RegExp new RegExp(";', new Set(['^a$']))).toEqual([]);
+  });
+
+  it('S-P3-1: a `name:` in a block, or after else, is a label; only an object key is a key', () => {
+    refuses([
+      ['if (err0) { err1: break err1; }', [LABEL]],
+      ['let err0; if(err0){} else err2: break err2;', [LABEL]],
+      ['else err2: break err2;', [LABEL]],
+      ['let err0; if(err0){ arbitraryUnlistedName: err0 = 2; }', [LABEL]],
+      ['{ arbitraryUnlistedName: err0 = 2; }', [IDENT, STRUCTURE_BRACE]],
+      ['let err0; err0 = 1;\narbitraryUnlistedName: err0 = 2;', [LABEL]],
+      ['let err0; err0 = {a: arbitraryUnlistedName};', [IDENT]]
+    ]);
+    // an object key is still not a free identifier, and a ternary's colon is not a label
+    expect(verdict('let err0; err0 = {instancePath: 1, schemaPath: "#", params: {limit: 1}}; err0 = err0 ? 1 : 2;')).toEqual([]);
+  });
+
+  it('the sweep of every other way to make a callable or to mistake a { for a block or an object', () => {
+    refuses([
+      ['const err0 = class {};', [STRUCTURE_BRACE]],
+      ['const err0 = class extends err1 { err2() {} };', [IDENT]],
+      ['const err0 = { get err1() { return 1; } };', [STRUCTURE_KEY]],
+      ['const err0 = { set err1(err2) {} };', [STRUCTURE_KEY]],
+      ['const err0 = { async err1() {} };', [STRUCTURE_KEY]],
+      ['const err0 = { *err1() {} };', [STRUCTURE_ENTRY]],
+      ['const err0 = async function validate1(data) {};', [SIGNATURE]],
+      ['function* validate1(data){}', [SIGNATURE]],
+      ['const err0 = { err1: () => 1 };', ['an arrow function']],
+      ['const err0 = { err1: err2 => 1 };', ['an arrow function']],
+      ['const err0 = { err1: function(data0){ return data0; } };', [SIGNATURE]],
+      ['let err0; err0 = 1\n{ err1: err0 = 2; }', [STRUCTURE_BRACE]],
+      ['let err0; if(err0){ return\n{ err1: err0 = 2; } }', [STRUCTURE_BRACE]],
+      ['let err0; if(err0){ case err0: err0 = 2; }', [LABEL]],
+      ['let err0; if(err0){ default: err0 = 2; }', [LABEL]],
+      ['let err0; do { err0 = 2; } while(err0);', [STRUCTURE_BRACE]],
+      ['let err0; { err0 = 2; }', [STRUCTURE_BRACE]],
+      ['let err0; err0 = 1; { err0 = 2; }', [STRUCTURE_BRACE]],
+      ['let err0; while(err0){ err0 = 2; }', [STRUCTURE_BRACE]],
+      ['let err0; switch(err0){ case err0: }', [STRUCTURE_BRACE]],
+      ['try { } catch (err0) { }', [STRUCTURE_BRACE]],
+      ['let err0; with(err0){ }', [STRUCTURE_BRACE]],
+      ['let err0; err0 = isNaN({a: 1});', [STRUCTURE_BRACE]],
+      ['let err0; err0 = {...err0};', [STRUCTURE_ENTRY]],
+      ['let err0; err0 = {[err0]: 1};', [STRUCTURE_ENTRY]],
+      ['let err0; err0 = {1(){}};', [STRUCTURE_KEY]],
+      ['let err0; err0 = 1\nif(err0){ err0 = 2; }', [STRUCTURE_BRACE]],
+      ['let err0; err0 = { a: 1', ['a bracket that is never closed']],
+      ['let err0; err0 = 1 }', ['closes nothing, or the wrong bracket']]
+    ]);
+    for (const code of [
+      'let err0; err0 = {}; err0 = {get: 1, set: 2}; err0 = err0 ? 1 : {a: 1}; err0 = err0 || {};',
+      'let err0; if(err0){ err0 = 2; } else if(err0){ err0 = 3; } else { err0 = 4; } if(err0) err0 = 5; for(const key0 of Object.keys(data)){ err0 = 1; }',
+      `${SIG.replace('){}', '){\n  let err0 = 1;\n  if(err0){ err0 = 2; }\n  return true;\n}')}`
+    ]) expect(verdict(code), code).toEqual([]);
+  });
+
+  it('the structure scan is linear: 400,000 characters of nested objects, keys, blocks, parens and ternaries take well under a second or two', () => {
+    const n = 400_000;
+    const inputs = [
+      `let err0; err0 = ${'{a:'.repeat(n / 3)}`,
+      `let err0; err0 = {${'a:1,'.repeat(n / 4)}}`,
+      `let err0; ${'if(err0){ err0 = 1; } else '.repeat(n / 28)}{ err0 = 2; }`,
+      `let err0; err0 = ${'('.repeat(n)}`,
+      `let err0; err0 = ${'err0 ? 1 : '.repeat(n / 10)}2`
+    ];
+    for (const input of inputs) {
+      const started = performance.now();
+      expect(Array.isArray(verdict(input))).toBe(true);
+      const took = performance.now() - started;
+      expect(took, `${input.slice(0, 30)}: ${took} ms`).toBeLessThan(2500);
+    }
+  });
+
+  it('a matcher and the counter beside it agree: hasOwnProperty, the length function, isNaN, isFinite, Object.keys and Array.isArray are written exactly as Ajv writes them', () => {
+    const fine = 'const func0 = Object.prototype.hasOwnProperty; let err0; err0 = func0.call(data, "a") && Array.isArray(data1) && Array.isArray(data) && isNaN(data) && isFinite(data1);';
+    expect(verdict(fine), fine).toEqual([]);
+    const refused = (code: string): void => {
+      expect(verdict(code), code).not.toEqual([]);
+    };
+    for (const code of [
+      'let err0; err0 = Object.prototype.hasOwnProperty;',
+      'const  func0 = Object.prototype.hasOwnProperty;',
+      'const func0 =  Object.prototype.hasOwnProperty;',
+      'const func0 = Object.prototype.hasOwnProperty ;\nlet err0; err0 = func0 .call(data, "a");',
+      'const func0 = Object.prototype.hasOwnProperty; let err0; err0 = func0.call (data, "a");',
+      'const func0 = Object.prototype.hasOwnProperty; let err0; err0 = func0.call(data, "a" );',
+      'let err0; err0 = isNaN (data);',
+      'let err0; err0 = isNaN( data);',
+      'let err0; err0 = isFinite(data, 1);',
+      'let err0; err0 = Object.keys (data);',
+      'let err0; err0 = Array.isArray(data1 );',
+      'let err0; err0 = func63 (data);'
+    ]) refused(code);
   });
 
   it('the member scan is linear: 100,000 segments take a few tens of milliseconds, not a minute', () => {
@@ -228,6 +415,10 @@ describe('the ways past the lexical check that a review found', () => {
       `schema1${'.oneOf[0]'.repeat(n)} = 1;`,
       `${'(data).x.y '.repeat(n / 10)}`,
       `${'a: '.repeat(n / 3)}`,
+      `let err0; err0 = ${'{a:'.repeat(n / 3)}`,
+      `${'{a:'.repeat(n / 3)}1${'}'.repeat(n / 3)}`,
+      `let err0 = 1; ${'err0 = Object.prototype.hasOwnProperty; '.repeat(n / 40)}`,
+      `let err0 = 1; ${'err0 = new RegExp("a", "u"); '.repeat(n / 30)}`,
       `x = ${'\u00aa'.repeat(n)}`
     ];
     for (const input of inputs) {

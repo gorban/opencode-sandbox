@@ -58,11 +58,11 @@ export function isObject(value: JsonValue | undefined): value is JsonObject {
 export function childSchemas(node: JsonObject): JsonValue[] {
   const out: JsonValue[] = [];
   const properties = node['properties'];
-  if (isObject(properties)) out.push(...Object.values(properties));
+  if (isObject(properties)) for (const child of Object.values(properties)) out.push(child); // not push(...list): a call spreads onto the stack, and a schema can have very many
   const items = node['items'];
   if (items !== undefined) out.push(items);
   const branches = node['oneOf'];
-  if (Array.isArray(branches)) out.push(...branches);
+  if (Array.isArray(branches)) for (const branch of branches) out.push(branch);
   const extra = node['additionalProperties'];
   if (isObject(extra)) out.push(extra);
   return out;

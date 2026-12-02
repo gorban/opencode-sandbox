@@ -960,10 +960,10 @@ describe('the validators generator', () => {
     // the gadget rule reads the raw text, where a string literal still shows; the text rule reads outside string literals
     for (const gadget of ['x["constructor"]["constructor"]', '(()=>1)["constructor"]("return 1")()']) {
       expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(expect.arrayContaining([GADGET])); // the bracket accesses and the arrow are refused as well
-      expect(emittedProblems(`${site} ${gadget};`, want).filter((p) => p !== GADGET && !p.startsWith('a bracket access') && !p.startsWith('an arrow function')), gadget).toEqual([]);
+      expect(emittedProblems(`${site} ${gadget};`, want).filter((p) => p !== GADGET && !p.startsWith('a bracket access') && !p.startsWith('an arrow function') && !p.startsWith('a ( that starts')), gadget).toEqual([]);
     }
     for (const gadget of ['x.constructor.constructor("y")()', 'constructor.constructor', 'constructor("y")', 'x.constructor ("y")']) {
-      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual([GADGET, CONSTRUCTOR_TEXT]);
+      expect(emittedProblems(`${site} ${gadget};`, want).filter((p) => !p.startsWith('a ( that starts')), gadget).toEqual([GADGET, CONSTRUCTOR_TEXT]); // `)()` is refused too, as a call of a result
     }
     for (const gadget of ["x['constructor'].constructor", "x['constructor' ]('y')", 'x[`constructor`]("y")']) {
       expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(expect.arrayContaining([GADGET, QUOTE_OUTSIDE]));
@@ -1025,7 +1025,7 @@ describe('the validators generator', () => {
     // the same characters inside a double-quoted string are literals, and an escaped quote does not end it
     expect(emittedProblems(`${site} x = "a/b 'c' \`d\` import(e) // f \\" / '";`, want).filter((p) => p === QUOTE_OUTSIDE || p === IMPORT_WORD)).toEqual([]);
     expect(emittedProblems(`${site} x = "a\\\\" / "b";`, want)).toEqual([QUOTE_OUTSIDE]);
-    expect(emittedProblems(`${site} export { a };`, want)).toEqual(['a re-export in the generated validators', EXPORT_OTHER]);
+    expect(emittedProblems(`${site} export { a };`, want)).toEqual(['a re-export in the generated validators', EXPORT_OTHER, expect.stringContaining('a { after "export"')]);
     // the plain property read Ajv would write for a property called constructor is refused too: the loader refuses such a property name
     expect(emittedProblems(`${site} if (data.constructor !== undefined) { key0 === "constructor"; }`, want)).toEqual([CONSTRUCTOR_TEXT]);
     expect(emittedProblems(`${site} x = { "constructor": 1, "prototype": 2 }; let y; y = "__proto__";`, want)).toEqual([]); // inside string literals the words are data
@@ -1076,7 +1076,7 @@ describe('the validators generator', () => {
       ];
       for (const [line, names] of lines) expect(problemsOf(line), line).toEqual([NOT_LISTED(names)]);
       // a member name after a dot is free, and so is a key before a colon, but not a name after a dot that follows another call or a space
-      expect(problemsOf('data.window; data.self; ({fetch: 1}); x?.y;')).toEqual([NOT_LISTED('x')]);
+      expect(problemsOf('data.window; data.self; x = {fetch: 1}; x?.y;')).toEqual([NOT_LISTED('x')]);
       expect(problemsOf('data . self;')).toEqual([NOT_LISTED('self')]); // a space between the dot and the name makes it a free read: refused, which is the cautious side
     });
 

@@ -63,6 +63,11 @@ describe('isObject and childSchemas', () => {
     expect(childSchemas({ type: 'string', additionalProperties: false })).toEqual([]);
     expect(childSchemas({ properties: 5, oneOf: 5 })).toEqual([]);
   });
+  it('lists hundreds of thousands of children without spreading them onto the stack', () => {
+    const leaf = { type: 'null' };
+    const properties = Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`p${i}`, leaf]));
+    expect(childSchemas({ properties, oneOf: Array.from({ length: 200_000 }, () => leaf) })).toHaveLength(400_000);
+  });
 });
 
 describe('subsetProblems', () => {

@@ -69,6 +69,14 @@ export function reachablePatterns(contract: Contract, entries: readonly DefAddr[
 }
 
 /**
+ * Append every item of each list to TARGET. Not `target.push(...list)`: a call spreads its arguments onto the stack, and a hostile file can make a list of
+ * hundreds of thousands of problems (200,000 `a[`), which throws "Maximum call stack size exceeded" from the check that was to report them.
+ */
+function pushAll<T>(target: T[], ...lists: readonly (readonly T[])[]): void {
+  for (const list of lists) for (const item of list) target.push(item);
+}
+
+/**
  * A double-quoted literal on one line. A backslash before a line break is a line continuation in JavaScript but is not matched here,
  * which is why the stripped text is checked for a leftover `"` or `\`: a literal this cannot consume leaves its quote behind.
  */
@@ -129,15 +137,15 @@ function builtinProblems(bare: string, members: readonly string[]): string[] {
     const root = match[1]!;
     const after = bare.slice(match.index + root.length);
     if (root === 'RegExp') {
-      if (!/\bnew\s+$/.test(bare.slice(0, match.index)) || !/^\s*\(/.test(after)) out.push('RegExp used other than as new RegExp(...)');
+      if (!/(?<![\w$.])new $/.test(bare.slice(Math.max(0, match.index - 40), match.index)) || !after.startsWith('(')) out.push('RegExp used other than as new RegExp(...)'); // `new RegExp(` with one space, as Ajv writes it
       continue;
     }
-    const chain = /^(?:\.\w+)*/.exec(after)![0];
+    const chain = /^(?:\.[\w$]+)*/.exec(after)![0];
     const member = `${root}${chain}`;
     const rest = after.slice(chain.length);
     if (!members.includes(member)) out.push(`${member} is not a built-in member Ajv writes`);
     else if (!ARGUMENT_PINS[member]?.test(rest)) out.push(`${member}( with an argument Ajv does not write`); // a member with no pinned form is refused too
-    else if (member === 'Object.prototype.hasOwnProperty' && !/\bconst func\d+ = $/.test(bare.slice(0, match.index))) out.push(`${member} read other than in \`const funcN = ...;\``);
+    else if (member === 'Object.prototype.hasOwnProperty' && !/\bconst func\d+ = $/.test(bare.slice(Math.max(0, match.index - 40), match.index))) out.push(`${member} read other than in \`const funcN = ...;\``);
   }
   return out;
 }
@@ -169,7 +177,7 @@ const PINNED_ASSIGNMENTS: readonly { target: string; value: RegExp }[] = [
  * Three small patterns, not one: the call with its subject taken as the run of name characters up to the comma, then the subject checked on its own.
  */
 const LENGTH_CALL = /^\(data\d*\)/;
-const PROPERTY_CALL = /^\.call\(([\w.[\]]+), ( 0 |key\d+)\)/;
+const PROPERTY_CALL = /^\.call\(([\w$.[\]]+), ( 0 |key\d+)\)/;
 const CALL_SUBJECT = /^(?:data\d*|schema\d+(?:\.\w+|\[\d+\])*)$/;
 
 function isFuncCall(rest: string): boolean {
@@ -188,7 +196,7 @@ function aliasProblems(bare: string): string[] {
   }
   for (const match of bare.matchAll(/(?<![\w$.])func\d+\b/g)) {
     const rest = bare.slice(match.index + match[0].length);
-    const declaration = rest.startsWith(' = Object.prototype.hasOwnProperty;') && /\bconst $/.test(bare.slice(0, match.index));
+    const declaration = rest.startsWith(' = Object.prototype.hasOwnProperty;') && /\bconst $/.test(bare.slice(Math.max(0, match.index - 8), match.index));
     if (!declaration && !isFuncCall(rest)) out.push(`${match[0]} used other than as its declaration or as a call, ${match[0]}.call( or ${match[0]}( (an alias of a built-in or of the imported length function)`);
   }
   return out;
@@ -202,7 +210,7 @@ function aliasProblems(bare: string): string[] {
  */
 const SEGMENTS = String.raw`(?:\.${PROPERTY_NAME.source.slice(1, -1)})*\.oneOf$`;
 const ONE_OF_ROOT = new RegExp(String.raw`^schema\d+${SEGMENTS}`);
-const ONE_OF_TAIL = new RegExp(String.raw`^${SEGMENTS}`);
+const ONE_OF_TAIL = new RegExp(`^${SEGMENTS}`);
 
 /**
  * Computed keys. A bracket access reads a built key: `data[k]` with `k = "constr" + "uctor"`, then `data[k][k]("...")`. Ajv writes exactly two,
@@ -260,11 +268,14 @@ function shapeProblems(bare: string): string[] {
   const out: string[] = [];
   if (bare.includes('=>')) out.push('an arrow function (=>) in the generated validators (Ajv emits none)');
   if (/\?\.\s*\(/.test(bare)) out.push('an optional call (?.( ) in the generated validators (Ajv emits none: it would call something that may be absent)');
-  if (/(?<![\w$.])new\b(?!\s+RegExp\b)/.test(bare)) out.push('new before anything other than RegExp in the generated validators (Ajv emits none: it would construct a function the module declares)');
+  if (/(?<![\w$.])new(?![\w$])(?! RegExp\()/.test(bare)) out.push('new before anything other than RegExp in the generated validators (Ajv emits none: it would construct a function the module declares)');
   if (/[{,]\s*(?!(?:if|for)\b)[A-Za-z_$][\w$]*\s*\(/.test(bare)) out.push('a method shorthand or a call right after { or , (it can bind parameters; Ajv emits none)');
   if (LOOP_VARIABLE_WRITE.test(bare.replace(LOOP_HEAD, 'for(){'))) out.push('a loop variable (keyN, iN) written outside its for head: it must stay the loop key or counter');
   const access = bracketProblems(bare);
-  out.push(...labelProblems(bare), ...memberProblems(bare, access.closes), ...access.problems);
+  if (/[)\]}]\s*\(/.test(bare) || /^\s*\(/.test(bare) || /[;{]\s*\(/.test(bare)) out.push('a ( that starts a statement or follows ), ] or } (a call of an expression\'s result, or a parenthesised statement: Ajv emits none)');
+  const structure = structureScan(bare).problem;
+  if (structure !== null) out.push(structure);
+  pushAll(out, memberProblems(bare, access.closes), access.problems);
   return out;
 }
 
@@ -277,18 +288,6 @@ function shapeProblems(bare: string): string[] {
 function memberProblems(bare: string, closes: ReadonlySet<number>): string[] {
   for (let i = bare.indexOf('.'); i !== -1; i = bare.indexOf('.', i + 1)) {
     if (!isMemberDot(bare, i, closes)) return [`a "." that is not a member access in a form Ajv writes (${bare.slice(Math.max(0, i - 12), i + 12).trim()}): no receiver but a name or a pinned bracket access, and no space before or after`];
-  }
-  return [];
-}
-
-/** A label (`name:` where a statement starts, after `;`, `}` or `)` or at the start of the text) gives `break name` somewhere to go; Ajv writes none. Object keys follow `{` or `,`, and a ternary's `:` follows an expression. */
-const LABEL = /(?<![\w$.])[A-Za-z_$][\w$]*(?=\s*:)/g;
-
-function labelProblems(bare: string): string[] {
-  for (const match of bare.matchAll(LABEL)) {
-    let end = match.index;
-    while (end > 0 && /\s/.test(bare[end - 1]!)) end--;
-    if (end === 0 || ';})'.includes(bare[end - 1]!)) return [`a label (${match[0]}:) in the generated validators (Ajv emits none)`];
   }
   return [];
 }
@@ -311,7 +310,8 @@ function isMemberDot(bare: string, dot: number, closes: ReadonlySet<number>): bo
  * chain is and however many brackets are nested in it.
  */
 const ROOT = /(?<![\w$])(?<![\w$\]]\.)[A-Za-z_$][\w$]*/g;
-const WORD = /\w+/y;
+const NAME_CHAR = String.raw`[\w$]`; // the one definition of a name character: ASCII letters, digits, `_` and `$`
+const WORD = new RegExp(`${NAME_CHAR}+`, 'y');
 const ASSIGN_AFTER = new RegExp(String.raw`\s*${ASSIGNMENT}`, 'y');
 const STEP_AFTER = /\s*(?:\+\+|--)/y;
 
@@ -375,20 +375,35 @@ function tamperingProblems(bare: string): string[] {
 const ASSIGNED_NAME = new RegExp(String.raw`(?<![\w$.])([A-Za-z_$][\w$]*)\s*${ASSIGNMENT}`, 'g');
 const STEPPED_AFTER = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\+\+|--)/g;
 const STEPPED_BEFORE = /(?:\+\+|--)\s*([A-Za-z_$][\w$]*)/g;
-const DECLARED_NAME = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+const DECLARED_NAME = /(?<![\w$])(const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+
+/** The names declared with let or var (a const name is never a target), and where each declared name stands in its own declaration (`const x = 1` declares x, it does not assign it). */
+function declaredNames(bare: string): { assignable: Set<string>; heads: Set<number> } {
+  const assignable = new Set<string>();
+  const heads = new Set<number>();
+  for (const match of bare.matchAll(DECLARED_NAME)) {
+    if (match[1] !== 'const') assignable.add(match[2]!);
+    heads.add(match.index + match[0].length - match[2]!.length);
+  }
+  for (const declarator of declarators(bare).list) {
+    const found = nameOf(bare, declarator);
+    if (found === null) continue;
+    if (declarator.kind !== 'const') assignable.add(found.name);
+    heads.add(declarator.start + found.lead);
+  }
+  return { assignable, heads };
+}
 
 function assignmentProblems(code: string): string[] {
   const bare = code.replace(SIGNATURE, ''); // the defaults of the one signature (`rootData=data`) are not assignments
-  const declared = new Set<string>([...bare.matchAll(DECLARED_NAME)].map((m) => m[1]!));
-  for (const declarator of declarators(bare).list) {
-    const name = /^\s*([A-Za-z_$][\w$]*)/.exec(declarator)?.[1];
-    if (name !== undefined) declared.add(name);
-  }
+  const { assignable, heads } = declaredNames(bare);
   const unknown = new Set<string>();
   for (const pattern of [ASSIGNED_NAME, STEPPED_AFTER, STEPPED_BEFORE]) {
-    for (const match of bare.matchAll(pattern)) if (!declared.has(match[1]!)) unknown.add(match[1]!);
+    for (const match of bare.matchAll(pattern)) {
+      if (!assignable.has(match[1]!) && !heads.has(match.index + match[0].indexOf(match[1]!))) unknown.add(match[1]!);
+    }
   }
-  return [...unknown].sort(byCodeUnit).map((name) => `an assignment to, or an increment of, ${name}, which the module does not declare with let, const or var (Ajv writes only to its own locals: a global such as isNaN, a parameter or the import is never a target)`);
+  return [...unknown].sort(byCodeUnit).map((name) => `an assignment to, or an increment of, ${name}, which the module does not declare with let or var (Ajv assigns only to its own let locals: a const name, a global such as isNaN, a parameter or the import is never a target)`);
 }
 
 /** `isNaN` and `isFinite` are the allowed globals that can be called; Ajv calls them on the input only, `isNaN(data1)`. Any other use (an alias, a read, `isNaN["k"]`) is refused. */
@@ -451,7 +466,7 @@ function lexicalProblems(code: string, members: readonly string[]): string[] {
   if (/import/.test(bare)) out.push('the text import in the generated validators, even fused into a word (the one import is added after this check)');
   if (/export(?! const )/.test(bare)) out.push('an export that is not `export const` in the generated validators');
   // Assignment targets and built-in calls are checked on the text as it stands, before the one allowed read is taken out of it, so that read cannot hide a target.
-  out.push(...targetProblems(bare), ...builtinProblems(bare, members), ...aliasProblems(bare), ...shapeProblems(bare), ...tamperingProblems(bare), ...assignmentProblems(bare), ...globalCallProblems(bare));
+  pushAll(out, targetProblems(bare), builtinProblems(bare, members), aliasProblems(bare), shapeProblems(bare), tamperingProblems(bare), assignmentProblems(bare), globalCallProblems(bare));
   // Reaching a constructor, a prototype or the old accessor hooks needs no string trick: `Object.constructor?.("...")()`, `Object.getPrototypeOf(f).constructor`,
   // `Object.prototype.polluted = true`. Ajv writes none of these words outside a string literal, so each is refused as a whole token, member positions included
   // (`data.prototype_id` is a property of another name and passes).
@@ -466,7 +481,7 @@ function lexicalProblems(code: string, members: readonly string[]): string[] {
 function patternProblems(code: string, patterns: ReadonlySet<string>): string[] {
   const out: string[] = [];
   const sites = [...code.matchAll(REGEXP_SITE)];
-  const all = code.split('new RegExp(').length - 1;
+  const all = [...code.replace(STRING_LITERAL, ' 0 ').matchAll(/(?<![\w$.])RegExp(?![\w$])/g)].length; // every RegExp token, however it is spaced, not only the literal `new RegExp(`
   if (sites.length !== all) out.push(`${all - sites.length} new RegExp( site(s) are not new RegExp(<pattern>, "u")`);
   for (const site of sites) if (site[2] !== '"u"') out.push(`new RegExp( with flags ${site[2]}, want "u" exactly`);
   const emitted = new Set(sites.map((site) => JSON.parse(site[1]!) as string));
@@ -500,11 +515,11 @@ export const PINNED_LISTS = {
  */
 function freeIdentifiers(bare: string): Set<string> {
   const free = new Set<string>();
+  const { keys } = structureScan(bare);
   for (const match of bare.matchAll(IDENTIFIER)) {
     const start = match.index;
     if (bare[start - 1] === '.' && bare[start - 2] !== '.') continue;
-    const before = bare.slice(0, start).trimEnd();
-    if (bare[start + match[0].length] === ':' && (before.endsWith('{') || before.endsWith(','))) continue;
+    if (keys.has(start) && bare[start + match[0].length] === ':') continue; // an object key, as structureScan found it: not a label, not a ternary's branch
     free.add(match[0]);
   }
   return free;
@@ -524,8 +539,8 @@ export function listProblems(list: IdentifierList): string[] {
   return out;
 }
 
-const FUNCTION_NAME = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
-const DECLARATION = /\b(?:const|let|var)\s+/g;
+const FUNCTION_NAME = /(?<![\w$])function\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+const DECLARATION = /(?<![\w$])(?:const|let|var)\s+/g;
 
 /** True when the text before INDEX ends in `for(` (whitespace may stand around the paren): looked at from INDEX back, so a long text is not scanned for each declaration. */
 function opensFor(bare: string, index: number): boolean {
@@ -545,62 +560,80 @@ function opensFor(bare: string, index: number): boolean {
  */
 interface Run {
   base: number; // the bracket depth of the declarations in this run
-  firsts: number[]; // where each declaration that has not met a comma yet began
+  firsts: { start: number; kind: string }[]; // where each declaration that has not met a comma yet began, and with which keyword
   shared: number | null; // where the segment after the last comma began: the same for every declaration of the run
+  kinds: Set<string>; // the keywords (`const`, `let`, `var`) of the declarations of the run
+}
+/** One declarator: where it starts and ends in the text (never a copy of the text between), and the keyword of its statement. */
+interface Declarator {
+  start: number;
+  end: number;
+  kind: string;
 }
 interface Declarators {
-  list: string[];
+  list: Declarator[];
   unclosed: boolean;
 }
 
-function joinRun(runs: Run[], depth: number, start: number): void {
+function joinRun(runs: Run[], depth: number, start: number, kind: string): void {
   const top = runs.at(-1);
-  if (top?.base === depth) top.firsts.push(start);
-  else runs.push({ base: depth, firsts: [start], shared: null });
+  if (top?.base === depth) {
+    top.firsts.push({ start, kind });
+    top.kinds.add(kind);
+  } else runs.push({ base: depth, firsts: [{ start, kind }], shared: null, kinds: new Set([kind]) });
 }
 
-function emitRun(run: Run, end: number, bare: string, list: string[]): void {
-  for (const start of run.firsts) list.push(bare.slice(start, end));
-  if (run.shared !== null) list.push(bare.slice(run.shared, end));
+function emitRun(run: Run, end: number, list: Declarator[]): void {
+  for (const { start, kind } of run.firsts) list.push({ start, end, kind });
+  if (run.shared !== null) for (const kind of run.kinds) list.push({ start: run.shared, end, kind });
   run.firsts = [];
 }
 
 /** A `,` at the depth of the top run ends its segment and starts the next. */
-function splitRun(runs: Run[], depth: number, at: number, bare: string, list: string[]): void {
+function splitRun(runs: Run[], depth: number, at: number, list: Declarator[]): void {
   const top = runs.at(-1);
   if (top?.base !== depth) return;
-  emitRun(top, at, bare, list);
+  emitRun(top, at, list);
   top.shared = at + 1;
 }
 
 /** A `;` or a closing bracket at the depth of the top run ends it. */
-function endRun(runs: Run[], depth: number, at: number, bare: string, list: string[]): void {
+function endRun(runs: Run[], depth: number, at: number, list: Declarator[]): void {
   const top = runs.at(-1);
   if (top?.base !== depth) return;
-  emitRun(top, at, bare, list);
+  emitRun(top, at, list);
   runs.pop();
 }
 
 function declarators(bare: string): Declarators {
-  const list: string[] = [];
-  const starts = [...bare.matchAll(DECLARATION)].filter((m) => !opensFor(bare, m.index)).map((m) => m.index + m[0].length);
+  const list: Declarator[] = [];
+  const starts = [...bare.matchAll(DECLARATION)].filter((m) => !opensFor(bare, m.index)).map((m) => ({ at: m.index + m[0].length, kind: m[0].trim() }));
   const runs: Run[] = [];
   let depth = 0;
   let next = 0;
   for (let i = 0; i < bare.length; i++) {
-    for (; starts[next] === i; next++) joinRun(runs, depth, i);
+    for (; starts[next]?.at === i; next++) joinRun(runs, depth, i, starts[next]!.kind);
     const ch = bare[i]!;
     if ('([{'.includes(ch)) depth++;
     else if (')]}'.includes(ch)) {
-      endRun(runs, depth, i, bare, list);
+      endRun(runs, depth, i, list);
       depth = Math.max(0, depth - 1);
-    } else if (ch === ';') endRun(runs, depth, i, bare, list);
-    else if (ch === ',') splitRun(runs, depth, i, bare, list);
+    } else if (ch === ';') endRun(runs, depth, i, list);
+    else if (ch === ',') splitRun(runs, depth, i, list);
   }
-  for (; next < starts.length; next++) joinRun(runs, depth, bare.length); // a declaration that begins at the very end is an empty declarator
+  for (; next < starts.length; next++) joinRun(runs, depth, bare.length, starts[next]!.kind); // a declaration that begins at the very end is an empty declarator
   const unclosed = runs.length > 0 && depth > runs[0]!.base;
-  for (const run of runs.reverse()) emitRun(run, bare.length, bare, list);
+  for (const run of runs.reverse()) emitRun(run, bare.length, list);
   return { list, unclosed };
+}
+
+const NAME_AT = /(\s*)([A-Za-z_$][\w$]*)/y;
+
+/** The name a declarator declares, and how much space comes before it, matched at its start: the delimiter that ends a declarator is no name or space character, so the match cannot run past it. */
+function nameOf(bare: string, declarator: Declarator): { lead: number; name: string } | null {
+  NAME_AT.lastIndex = declarator.start;
+  const found = NAME_AT.exec(bare);
+  return found === null ? null : { lead: found[1]!.length, name: found[2]! };
 }
 
 /** Every declarator, not only the first: a plain name that is a generated local or a declared export, never a loop variable or a function name, and no pattern. */
@@ -609,7 +642,7 @@ function declarationProblems(bare: string, locals: RegExp, declarable: ReadonlyS
   const { list, unclosed } = declarators(bare);
   if (unclosed) out.push('a const, let or var with a ( [ or { still open at the end of the text: the declaration never ends');
   for (const declarator of list) {
-    const name = /^\s*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(declarator)?.[1];
+    const name = nameOf(bare, declarator)?.name;
     if (name === undefined) out.push('a const, let or var that does not declare a plain name (a destructuring pattern)');
     else if (/^(?:key|i|validate)\d+$/.test(name)) out.push(`a declaration of ${name}: a loop variable or a function name is not declared as a variable`);
     else if (!locals.test(name) && !declarable.has(name)) out.push(`a declaration of ${name}, which is neither a generated local nor a declared export`);
@@ -618,6 +651,141 @@ function declarationProblems(bare: string, locals: RegExp, declarable: ReadonlyS
 }
 /** The one signature Ajv writes, at the start of a line: a function keyword anywhere else (an expression, a statement after something else) is not a validator and is refused. */
 const SIGNATURE = /^function validate\d+\(data, \{instancePath= 0 , parentData, parentDataProperty, rootData=data, dynamicAnchors=\{\}\}=\{\}\)\{/gm;
+
+/**
+ * The structure of the text, in one pass over its tokens. Every `{` is a statement block or an object literal, and nothing else: a block follows the signature, the
+ * `)` of a `for` head or of an `if` at the start of a statement, or `else`; an object literal follows one of `=`, `[`, `,`, `:` and `||`, which are the only tokens Ajv
+ * writes before a `{` that opens an object (measured on the committed validators and the broad fixture). Inside an object literal an entry is `key: value` or a
+ * shorthand `key`, a key being a name or a number (a string key is a number once its literal is stripped); so a computed `[` key, a `*`, a key followed by `(` (a
+ * method), a getter, a setter and an async or generator method are refused. A `:` is a ternary's (after a `?`) or an object entry's; any other is a label or a `case`.
+ */
+const STRUCT_TOKEN = new RegExp(`${SIGNATURE.source}|[A-Za-z_$][\\w$]*|\\d[\\w.]*|\\?\\?=?|\\|\\||&&|\\?\\.|=>|\\.\\.\\.|\\S`, 'gm');
+const OBJECT_PREV = new Set(['=', '[', ',', ':', '||']);
+const NAME_TOKEN = /^[A-Za-z_$][\w$]*$/;
+
+interface Frame {
+  kind: 'block' | 'object' | 'paren' | 'bracket';
+  head: string; // for a paren: what it opened after (if, for, other)
+  pending: number; // the `?` still waiting for their `:`
+  expect: 'key' | 'after' | 'value'; // for an object: the state of its entry
+  keyAt: number; // for an object: where the key is, when it is a name
+}
+interface Scan {
+  frames: Frame[];
+  prev: string;
+  statement: boolean; // a statement may start here
+  ifStatement: boolean; // the last `if` started a statement
+  closed: string; // what the paren that closed last had opened after
+  keys: Set<number>; // where the names that are object keys start
+}
+
+const frameOf = (kind: Frame['kind'], head = ''): Frame => ({ kind, head, pending: 0, expect: 'key', keyAt: -1 });
+
+/** The end of an object literal. */
+function closeObject(scan: Scan): void {
+  scan.frames.pop();
+  scan.statement = false;
+}
+
+/** A token where an object expects a key: a name or a number, or the `}` that ends the object. */
+function keyEntry(scan: Scan, top: Frame, token: string, at: number): string | null {
+  if (token === '}') {
+    closeObject(scan);
+    return null;
+  }
+  const isName = NAME_TOKEN.test(token);
+  if (!isName && !/^\d/.test(token)) return `an object literal entry that is not a key (a computed [, a *, a spread or a { at the key): ${JSON.stringify(token)}`;
+  top.expect = 'after';
+  top.keyAt = isName ? at : -1;
+  return null;
+}
+
+/** What follows a key: `:` and a value, or, after a name, a `,` or `}` (a shorthand entry, `{instancePath, schemaPath: ...}`). Nothing else: a `(` would be a method. */
+function afterKey(scan: Scan, top: Frame, token: string): string | null {
+  if (token === ':') {
+    top.expect = 'value';
+    if (top.keyAt >= 0) scan.keys.add(top.keyAt);
+    return null;
+  }
+  if ((token === ',' || token === '}') && top.keyAt >= 0) {
+    top.expect = 'key';
+    if (token === '}') closeObject(scan);
+    return null;
+  }
+  return `an object literal key followed by ${JSON.stringify(token)}, not ":" (a method, a getter, a setter or an async or generator method; Ajv writes only key: value and shorthand keys)`;
+}
+
+/** An opening `{`: a block after the signature, an if or for head, or else; an object literal after a token Ajv writes one after; nothing else. */
+function brace(scan: Scan): string | null {
+  if (scan.prev === ')' && !['if', 'for'].includes(scan.closed)) return 'a { after a ) that is not the signature, a for head or an if at the start of a statement (a function or method body, a while, a catch, a with)';
+  if (scan.prev === 'else' || scan.prev === ')') {
+    scan.frames.push(frameOf('block'));
+    scan.statement = true;
+  } else if (OBJECT_PREV.has(scan.prev)) {
+    scan.frames.push(frameOf('object'));
+    scan.statement = false;
+  } else return `a { after ${JSON.stringify(scan.prev)}: it is neither a block nor an object literal in a form Ajv writes`;
+  return null;
+}
+
+const CLOSES: Readonly<Record<string, readonly Frame['kind'][]>> = { ')': ['paren'], ']': ['bracket'], '}': ['block', 'object'] };
+
+/** A closing `)`, `]` or `}`, which must close the bracket it matches. */
+function closeBracket(scan: Scan, token: string): string | null {
+  const top = scan.frames.at(-1)!;
+  if (scan.frames.length === 1 || !CLOSES[token]!.includes(top.kind)) return `a ${token} that closes nothing, or the wrong bracket`;
+  scan.frames.pop();
+  scan.closed = top.head;
+  scan.statement = top.kind === 'block' || (top.kind === 'paren' && ['if', 'for'].includes(top.head));
+  return null;
+}
+
+function parenHead(scan: Scan): string {
+  if (scan.prev === 'if' && scan.ifStatement) return 'if';
+  return scan.prev === 'for' ? 'for' : 'other';
+}
+
+/** The tokens that are not names or numbers, in a place where an object does not expect a key. */
+function punctuation(scan: Scan, top: Frame, token: string): string | null {
+  if (token === '{') return brace(scan);
+  if (token === ')' || token === ']' || token === '}') return closeBracket(scan, token);
+  if (token === '(') scan.frames.push(frameOf('paren', parenHead(scan)));
+  else if (token === '[') scan.frames.push(frameOf('bracket'));
+  else if (token === '?') top.pending++;
+  else if (token === ':') {
+    if (top.pending === 0) return 'a label or case (a `name:` that starts a statement): Ajv writes none';
+    top.pending--;
+  } else if (token === ',') top.expect = 'key';
+  scan.statement = token === ';';
+  return null;
+}
+
+function feed(scan: Scan, token: string, at: number): string | null {
+  const top = scan.frames.at(-1)!;
+  let problem: string | null = null;
+  if (token.startsWith('function ')) {
+    // the one signature, its `{` included
+    scan.frames.push(frameOf('block'));
+    scan.statement = true;
+  } else if (top.kind === 'object' && top.expect === 'key') problem = keyEntry(scan, top, token, at);
+  else if (top.kind === 'object' && top.expect === 'after') problem = afterKey(scan, top, token);
+  else if (/^[\w$]/.test(token)) {
+    if (token === 'if') scan.ifStatement = scan.statement;
+    scan.statement = token === 'else';
+  } else problem = punctuation(scan, top, token);
+  scan.prev = token;
+  return problem;
+}
+
+/** The first thing in BARE that is not a structure Ajv writes (or null), and where the names are that are object keys. */
+function structureScan(bare: string): { problem: string | null; keys: Set<number> } {
+  const scan: Scan = { frames: [frameOf('block')], prev: '', statement: true, ifStatement: false, closed: '', keys: new Set() };
+  for (const match of bare.matchAll(STRUCT_TOKEN)) {
+    const problem = feed(scan, match[0], match.index);
+    if (problem !== null) return { problem, keys: scan.keys };
+  }
+  return { problem: scan.frames.length === 1 ? null : 'a bracket that is never closed', keys: scan.keys };
+}
 
 /** The lists of generated-identifiers.json. */
 export type IdentifierList = typeof identifierList;
@@ -651,9 +819,9 @@ export function identifierProblems(code: string, derived: ReadonlySet<string>, l
   for (const [, name] of bare.matchAll(FUNCTION_NAME)) {
     if (!locals.test(name!) && !declarable.has(name!)) out.push(`a declaration of ${name}, which is neither a generated local nor a declared export`);
   }
-  out.push(...declarationProblems(bare, locals, declarable));
+  pushAll(out, declarationProblems(bare, locals, declarable));
   if ([...bare.matchAll(/\bfunction\b/g)].length !== [...bare.matchAll(SIGNATURE)].length) out.push('a function that does not have the one signature Ajv writes');
-  out.push(...listProblems(list)); // last: a problem of the code comes before a problem of the list
+  pushAll(out, listProblems(list)); // last: a problem of the code comes before a problem of the list
   return out;
 }
 

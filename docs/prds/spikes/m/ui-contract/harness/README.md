@@ -99,7 +99,10 @@ directory, read-write in its place, so the container cannot replace any ancestor
     line, a bare name is only assigned, compounded or stepped if the module declares it with `let`, `const` or `var` (so never `isNaN`, `undefined`, a
     parameter or the import), `isNaN` and `isFinite` are only called on the input, a label is refused, and so is any character outside printable ASCII
     (outside a string literal). Assignments to and steps of a member chain are found by one left-to-right scan that parses each chain once, so a chain of
-    100,000 segments takes a few tens of milliseconds. `bypass.spec.ts` and `test_generated.py` hold both checks to the same payloads. `types.ts` is read as a structure: no `///` directive or `@ts-` pragma, a property only
+    100,000 segments takes a few tens of milliseconds. The structure of the text is read in one pass over its tokens: every `{` is a statement block (after the signature, a `for` head or an `if` at the start of a
+    statement, or `else`) or an object literal (after `=`, `[`, `,`, `:` or `||`, the only tokens Ajv writes before one), an object entry is `key: value` or a
+    shorthand key (so no computed key, `*`, method, getter, setter or async method can bind a parameter), and a `:` is a ternary's or an object entry's, never a label.
+    `RegExp` is written exactly `new RegExp(` and every `RegExp` token is counted, and `$` is a name character everywhere a name is scanned. `bypass.spec.ts` and `test_generated.py` hold both checks to the same payloads. `types.ts` is read as a structure: no `///` directive or `@ts-` pragma, a property only
     inside an open type, a union row only after a union (one may open after `=`, `:` or `Array<`), each name once.
     **A broad scratch schema stands behind these pins**: `broad-fixture/schema/` uses every shape of the portable subset (an inline `items` of every type,
     nested arrays, a `oneOf` and a long `enum` inside an array, long unions as properties, nested closed objects, optional and required properties), and
