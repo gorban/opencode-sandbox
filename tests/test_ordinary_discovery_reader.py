@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 import fcntl
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ from oc_providers.config import (
     ProviderConfigError, _parse_standing_policy_config, load_managed_provider_config_with_digest,
 )
 from oc_providers.contracts import PersistedSelection, ProviderIntegrityError, SelectionState
+from oc_providers.exposure_accounting import OutstandingDebit, PoolBinding, PoolSnapshot, project_exposure
 from oc_providers.ordinary_discovery_reader import (
     CanonicalScopeBinding, DiscoveryReadAuthority, OrdinaryDiscoveryReader, ProfileReadback,
 )
@@ -28,7 +29,7 @@ from oc_providers.standing_policy import Proposal, StandingPolicyStore, _control
 from oc_providers.standing_policy_fs import ProtectedConfig, StoreIdentity
 from oc_providers.standing_policy_records import (
     Billing, BillingConsent, ChargeTerms, ConfigObservation, ConfigSeal, CredentialIdentity,
-    ExposureLimits, ExposureObservation, PolicyError, Registration, RouteRule,
+    ExposureLimits, ExposureObservation, PolicyError, Registration, RouteRule, canonical, digest,
 )
 from tests.test_standing_policy import Assent, FakeContinuity, FakeObservations, no_op
 
@@ -263,6 +264,58 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
     def assert_no_scope_calls(self):
         self.assertEqual(self.local.scope_calls(), [])
         self.assertEqual(self.local.opened_scopes, [])
+
+    def install_projected_pool(self, limits, *, outstanding=(), held=False, revision=7):
+        pool_limits = limits[0]
+        snapshot_digest = digest(canonical([held, [asdict(debit) for debit in outstanding]]))
+        binding = PoolBinding(pool_limits.scope, pool_limits.units, pool_limits.window, 2, revision, snapshot_digest)
+        snapshot = PoolSnapshot(binding, (), outstanding, held)
+
+        def observe(name, scope):
+            if (name, scope) == ("exposure", pool_limits.scope):
+                self.local.exposures[scope] = project_exposure(
+                    pool_limits, expected=binding, rule_limits=limits, snapshot=snapshot,
+                )
+
+        self.local.hook = observe
+
+    def test_projection_supplies_one_debited_shared_scope_to_both_aliases(self):
+        personal, work = self.make_rule(PERSONAL), self.make_rule(WORK)
+        self.approve(personal, work)
+        for target in GOOGLE, CLAUDE:
+            self.local.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.UNQUALIFIED, None, ())
+        active = OutstandingDebit("a" * 64, 2, 4, 12, False)
+        limits = (personal.exposure, work.exposure)
+        self.install_projected_pool(limits, outstanding=(active,))
+        catalog = self.read()
+        self.assertEqual({row.target for row in catalog.rows}, {
+            replace(PERSONAL, model=MODEL), replace(WORK, model=MODEL),
+        })
+        self.assertEqual(self.local.values("exposure"), [EXPOSURE_SCOPE])
+        self.assertEqual(self.local.exposures[EXPOSURE_SCOPE], ExposureObservation(personal.exposure, False, 1, 1, 8))
+
+        self.local.calls.clear()
+        self.install_projected_pool(limits, outstanding=(replace(active, attempts=5),), revision=8)
+        self.assert_refusal("no_discovery_rows")
+        self.assertEqual(self.local.values("exposure"), [EXPOSURE_SCOPE])
+        self.assertEqual(self.local.exposures[EXPOSURE_SCOPE], ExposureObservation(personal.exposure, False, 0, 1, 8))
+
+    def test_narrowed_alias_observes_projected_sibling_hold_and_refuses_absent_scope(self):
+        personal, work = self.make_rule(PERSONAL), self.make_rule(WORK)
+        self.approve(personal, work)
+        # The unselected sibling has an unresolved claim in the canonical pool.
+        unresolved = OutstandingDebit("a" * 64, 2, 1, 4, True)
+        self.install_projected_pool((personal.exposure, work.exposure), outstanding=(unresolved,))
+        self.assert_refusal("discovery_target_unavailable", provider_filter=PERSONAL_FILTER)
+        self.assertEqual(self.local.values("profile"), [PERSONAL])
+        self.assertEqual(self.local.values("exposure"), [EXPOSURE_SCOPE])
+        self.assertEqual(self.local.exposures[EXPOSURE_SCOPE], ExposureObservation(personal.exposure, True, 0, 0, 0))
+
+        self.local.calls.clear()
+        self.local.hook = no_op
+        del self.local.exposures[EXPOSURE_SCOPE]
+        self.assert_refusal(provider_filter=PERSONAL_FILTER)
+        self.assertEqual(self.local.values("exposure"), [EXPOSURE_SCOPE])
 
     def test_mixed_catalog_uses_shared_scopes_and_hides_private_evidence(self):
         self.configure(CONFIG + b'\n[launch]\ndefault_provider = "google/personal"\n' + DORMANT)

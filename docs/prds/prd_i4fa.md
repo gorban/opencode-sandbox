@@ -278,6 +278,12 @@ canonical exposure lock. Its private anchor binds the exact journal bytes, and c
 reserves space for maximum supported terminal usage, including overage. Scratch tests cover
 contention, interruption, stale and partial publications, and exact settlement.
 
+- [x] Project one attested ordinary pool window into a shared
+  [exposure observation](../../oc_providers/exposure_accounting.py)
+  (`codex/ordinary-exposure-accounting`). Synthetic checks cover retained attempt and usage
+  debits, cross-window holds, and the same bounded headroom across aliases in the protected
+  reader. The protected ledger source, continuity, and shared enforcement for named-set and
+  ordinary sends remain open.
 - [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
   rollback or loss of both files before wiring any public dispatch path. Require separate review
   of shared enforcement across existing and named sends.
