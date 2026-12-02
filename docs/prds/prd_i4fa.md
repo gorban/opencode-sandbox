@@ -146,6 +146,11 @@ configuration and policy. One provider can reach this milestone while the others
     stage reads once, retains each scoped model and redacted suggestion, and carries no
     launch or dispatch authority. Full and Mini stock rendering, verified isolation and
     foreground ownership remain open.
+  - [x] Exercise the [managed admission handoff](../../oc_openai/session_admission.py) with
+    an injected foreground owner on `codex/ordinary-foreground-admission`. Synthetic
+    OpenAI, Google and Claude profiles go through the protected reader and keyless
+    builder. Tests preserve the original request and deadline and refuse stale evidence
+    before delivery. Public owner deployment, stock execution and provider turns remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
