@@ -26,6 +26,17 @@ up on the next start.
       systemd-resolved routing domain + user DNS responder, `NAME.oc-sandbox.internal`.
 - [ ] The same name inside the pod: `--add-host feat-a.<suffix>:127.0.0.1` on pod creation, so the pod
       and the host use an identical URL.
+- [ ] Logical source names for brokered data sources (for example `sql-auth.feat-a.<suffix>`,
+      each on its own pod-loopback address through `--add-host`) follow the same naming and
+      forwarding rules, so that certificates can be constrained to them
+      ([prd_l1a](prd_l1a.md#names-and-certificates)). Open until that PRD's broker decision is made.
+- [ ] If agent pods lose their pasta uplink for the common egress relay
+      ([prd_l1a](prd_l1a.md#pod-network-features-that-must-keep-working)), host-to-pod
+      forwarding must keep working with no uplink. prd_d1 proves entering a pod's namespace and applying rules from the
+      host, not an inbound forwarder, so the spike measures the options.
+      Position in the order ([prd_l1a](prd_l1a.md#ordering-and-cross-links)): logical names follow
+      the prd_d1 implementation and come before the credential adapters; the inbound spike comes
+      before any agent-pod migration.
 - [ ] `-l` shows each instance's address and name; `-P` stays for explicit host ports.
 - [ ] Tests in `tests/parallel.sh`: two instances on the same internal port, reached by name from the
       host and from each pod's Chromium; the name is gone after `-d`, and a stale entry is removed after
