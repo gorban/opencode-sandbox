@@ -19,11 +19,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from oc_google import text_turn
+from oc_google import text_adapter, text_turn
 from oc_google.text_adapter import SyntheticGooglePolicy, SyntheticGoogleProfile, SyntheticGoogleTextAdapter
 from oc_google.text_protocol import PROMPT_ID
 from oc_openai import session_relay
-from oc_providers.contracts import ProviderIntegrityError
+from oc_providers.contracts import (
+    ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState,
+)
 
 
 MODEL = "gemini-2.5-flash"
@@ -991,6 +993,58 @@ class GoogleTextAdapterTests(unittest.TestCase):
         self.assertEqual(len(self.prompts), 1)
         self.assertTrue((self.root / "google-acp-claim.json").exists())
         self.assertFalse((self.root / "google-acp-handoff.json").exists())
+
+
+    def test_adapter_refuses_an_invalid_policy_profile_set_or_receipt_directory(self):
+        for name, policy, profiles, code in (
+            ("config digest", replace(self.policy, config_digest="x"), self.profiles, "google_fixture_policy"),
+            ("output limit", replace(self.policy, output_limit=0), self.profiles, "google_fixture_policy"),
+            ("repeated label", self.policy, (self.profiles[0], self.profiles[0]), "google_fixture_profile"),
+            ("no models", self.policy, (replace(self.profiles[0], models=()),), "google_fixture_profile"),
+        ):
+            with self.subTest(name), self.assertRaises(ProviderIntegrityError) as raised:
+                SyntheticGoogleTextAdapter(profiles, policy)
+            self.assertEqual(raised.exception.code, code)
+        self.root.chmod(0o750)
+        with self.assertRaises(ProviderIntegrityError) as raised:
+            SyntheticGoogleTextAdapter(self.profiles, self.policy)
+        self.assertEqual(raised.exception.code, "google_fixture_receipt_dir")
+
+    def test_selection_and_preflight_for_unknown_or_ineligible_instances(self):
+        self.assertIsNone(self.adapter.active_label())
+        self.assertIs(self.adapter.selection_state().state, SelectionState.UNSET)
+        for spec, readiness in ((ProviderInstanceSpec("google", "missing", True, "subscription"), ReadinessState.DISCONNECTED),
+                                (ProviderInstanceSpec("google", "personal", False, "subscription"), ReadinessState.UNQUALIFIED),
+                                (ProviderInstanceSpec("google", "personal", True, "api_key", "ref"), ReadinessState.UNQUALIFIED)):
+            with self.subTest(spec=spec):
+                self.assertIs(self.adapter.preflight_instance(spec).readiness, readiness)
+
+    def test_a_failing_currency_check_means_not_current(self):
+        def unavailable():
+            raise OSError("config unavailable")
+
+        adapter = SyntheticGoogleTextAdapter(self.profiles, replace(self.policy, config_current=unavailable))
+        self.assertFalse(adapter._current(self.profiles[0]))
+
+    def test_an_approved_model_outside_the_profile_refuses_the_slot(self):
+        self.adapter = SyntheticGoogleTextAdapter(self.profiles, replace(self.policy, selected=(SCOPED, "gemini-gone")))
+        with self.assertRaises(ProviderIntegrityError) as raised:
+            self._open()
+        self.assertEqual(raised.exception.code, "google_fixture_model")
+
+    def test_an_unselected_slot_builds_ordinary_relay_arguments(self):
+        slot = self._open(1)
+        with patch.object(text_adapter, "_build_relay_args", return_value=["relay"]) as build:
+            self.assertEqual(slot.build_relay_args({"pod": "pod"}), ["relay"])
+        build.assert_called_once_with({"pod": "pod"}, slot.job, slot_index=1, port=slot.port,
+                                      provider_label="google/work")
+
+    def test_broker_clients_that_do_not_retire_deny_the_lease_release(self):
+        slot = self._open(1)
+        with patch.object(text_adapter, "_active_clients", return_value=True), \
+                self.assertRaisesRegex(RuntimeError, "did not retire"):
+            self.stack.close()
+        self.assertFalse(slot.lease_release_confirmed())
 
 
 if __name__ == "__main__":

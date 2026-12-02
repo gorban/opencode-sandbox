@@ -66,6 +66,16 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "workflow_daemon_sessions",
         "human_inbox_seq",
         "human_inbox_items",
+        "metrics_rollups",
+        "supervision_dispatch_log",
+        "supervision_calibration_log",
+        "supervision_throttler_state",
+        "supervision_incident_deferrals",
+        "supervision_lane_progress_state",
+        "workflow_worker_concurrency_limits",
+        "workflow_run_queue",
+        "workflow_worker_reservations",
+        "workflow_stage_outputs",
     }
 )
 
@@ -1431,9 +1441,217 @@ _WAVE1D_NEW_TABLES: tuple[str, ...] = (
 )
 
 
-def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
-    """Idempotently add Wave 1D columns and STRICT tables to existing Wave 1B/1C stores."""
-    missing_stmts: list[str] = []
+_WAVE2A_TABLE_NAMES: tuple[str, ...] = (
+    "metrics_rollups",
+    "supervision_dispatch_log",
+    "supervision_calibration_log",
+    "supervision_throttler_state",
+    "supervision_incident_deferrals",
+    "supervision_lane_progress_state",
+)
+
+_WAVE2A_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS metrics_rollups (
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        resolution_s                INTEGER NOT NULL CHECK (resolution_s IN (60, 300, 3600)),
+        bucket_start_us             INTEGER NOT NULL,
+        counters_json               TEXT NOT NULL,
+        updated_at_us               INTEGER NOT NULL,
+        PRIMARY KEY (run_id, lane_key, resolution_s, bucket_start_us)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_dispatch_log (
+        dispatch_id                 TEXT PRIMARY KEY,
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        call_kind                   TEXT NOT NULL CHECK (call_kind IN ('system1', 'blind_check')),
+        route_id                    TEXT NOT NULL,
+        reasoning_effort            TEXT NOT NULL,
+        status                      TEXT NOT NULL CHECK (status IN (
+                                        'reserving', 'in_flight', 'settled',
+                                        'settled_unknown_outcome', 'uncertain', 'rejected_quota'
+                                    )),
+        reservation_id              TEXT,
+        reserved_microusd           INTEGER NOT NULL DEFAULT 0 CHECK (reserved_microusd >= 0),
+        actual_cost_microusd        INTEGER CHECK (actual_cost_microusd IS NULL OR actual_cost_microusd >= 0),
+        settlement_status           TEXT NOT NULL CHECK (settlement_status IN ('pending', 'settled', 'released')),
+        boot_id                     TEXT NOT NULL,
+        created_at_us               INTEGER NOT NULL,
+        updated_at_us               INTEGER NOT NULL
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_calibration_log (
+        sample_id                    TEXT PRIMARY KEY,
+        run_id                       TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        workflow_id                  TEXT NOT NULL,
+        lane_key                     TEXT NOT NULL,
+        sandbox_addr                 TEXT NOT NULL,
+        incarnation_id               TEXT NOT NULL,
+        snapshot_id                  TEXT NOT NULL,
+        snapshot_sha256              TEXT NOT NULL,
+        run_origin                   TEXT NOT NULL CHECK (run_origin IN (
+                                         'triggered_leading', 'triggered_trailing',
+                                         'scheduled_uniform', 'scheduled_near_threshold'
+                                     )),
+        audit_stratum                TEXT NOT NULL CHECK (audit_stratum IN (
+                                         'triggered_leading', 'triggered_trailing',
+                                         'uniform_scheduled', 'near_threshold'
+                                     )),
+        nominal_inclusion_rate       REAL NOT NULL CHECK (nominal_inclusion_rate > 0.0 AND nominal_inclusion_rate <= 1.0),
+        realized_inclusion_rate      REAL NOT NULL CHECK (realized_inclusion_rate >= 0.0 AND realized_inclusion_rate <= 1.0),
+        widened_slot_completion_rate REAL NOT NULL CHECK (widened_slot_completion_rate >= 0.0 AND widened_slot_completion_rate <= 1.0),
+        system1_route_id             TEXT,
+        system1_reasoning_effort     TEXT,
+        system1_verdict_kind         TEXT CHECK (system1_verdict_kind IS NULL OR system1_verdict_kind IN (
+                                         'evaluated', 'abstain', 'canary_tripped'
+                                     )),
+        system1_label                TEXT,
+        system1_class                TEXT CHECK (system1_class IS NULL OR system1_class IN ('none', 'check', 'escalate')),
+        canary_tripped               INTEGER NOT NULL DEFAULT 0 CHECK (canary_tripped IN (0, 1)),
+        blind_route_id               TEXT,
+        blind_reasoning_effort       TEXT,
+        blind_verdict_kind           TEXT NOT NULL CHECK (blind_verdict_kind IN ('evaluated', 'abstain')),
+        blind_tool                   TEXT,
+        blind_class                  TEXT CHECK (blind_class IS NULL OR blind_class IN ('none', 'check', 'escalate')),
+        confusion_outcome            TEXT NOT NULL CHECK (confusion_outcome IN (
+                                         'TP', 'FP', 'TN', 'FN', 'class_mismatch',
+                                         'excluded_trailing', 'abstained_unscored'
+                                     )),
+        freshness_suppressed         INTEGER NOT NULL DEFAULT 0 CHECK (freshness_suppressed IN (0, 1)),
+        freshness_reason             TEXT,
+        created_at_us                INTEGER NOT NULL,
+        CHECK (
+            (blind_verdict_kind = 'abstain')
+            OR (blind_route_id IS NOT NULL AND blind_reasoning_effort IS NOT NULL)
+        )
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_throttler_state (
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        state                       TEXT NOT NULL CHECK (state IN ('idle', 'throttled')),
+        window_end_boottime_us      INTEGER NOT NULL DEFAULT 0,
+        boot_id                     TEXT NOT NULL,
+        trailing_queued             INTEGER NOT NULL DEFAULT 0 CHECK (trailing_queued IN (0, 1)),
+        suppressed_count            INTEGER NOT NULL DEFAULT 0 CHECK (suppressed_count >= 0),
+        updated_at_us               INTEGER NOT NULL,
+        PRIMARY KEY (run_id, lane_key)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_incident_deferrals (
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        incident_id                 TEXT NOT NULL,
+        deferral_count              INTEGER NOT NULL DEFAULT 0 CHECK (deferral_count >= 0),
+        forced_escalated            INTEGER NOT NULL DEFAULT 0 CHECK (forced_escalated IN (0, 1)),
+        last_workspace_tree_oid     TEXT,
+        updated_at_us               INTEGER NOT NULL,
+        PRIMARY KEY (run_id, lane_key, incident_id)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_lane_progress_state (
+        run_id                         TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                       TEXT NOT NULL,
+        incarnation_id                 TEXT NOT NULL,
+        boot_id                        TEXT NOT NULL,
+        last_progress_monotonic_us     INTEGER NOT NULL CHECK (last_progress_monotonic_us >= 0),
+        stage_started_monotonic_us     INTEGER NOT NULL CHECK (stage_started_monotonic_us >= 0),
+        host_verified_progress_seq     INTEGER NOT NULL DEFAULT 0 CHECK (host_verified_progress_seq >= 0),
+        class_a_resets_this_stage      INTEGER NOT NULL DEFAULT 0 CHECK (class_a_resets_this_stage >= 0),
+        counted_pinned_test_ids_json   TEXT NOT NULL DEFAULT '[]',
+        counted_pinned_check_ids_json  TEXT NOT NULL DEFAULT '[]',
+        updated_at_us                  INTEGER NOT NULL,
+        PRIMARY KEY (run_id, lane_key)
+    ) STRICT
+    """,
+)
+
+
+_WAVE2C_TABLE_NAMES: tuple[str, ...] = (
+    "workflow_worker_concurrency_limits",
+    "workflow_run_queue",
+    "workflow_worker_reservations",
+    "workflow_stage_outputs",
+)
+
+_WAVE2C_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_worker_concurrency_limits (
+        worker_target        TEXT PRIMARY KEY,
+        max_concurrent_runs  INTEGER NOT NULL CHECK (max_concurrent_runs >= 1 AND max_concurrent_runs <= 16),
+        max_concurrent_lanes INTEGER NOT NULL CHECK (max_concurrent_lanes >= 1 AND max_concurrent_lanes <= 64),
+        max_supervision_runs INTEGER NOT NULL DEFAULT 4 CHECK (max_supervision_runs >= 1 AND max_supervision_runs <= 16),
+        updated_by           TEXT NOT NULL,
+        updated_at_us        INTEGER NOT NULL CHECK (updated_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_run_queue (
+        queue_id              TEXT PRIMARY KEY,
+        workflow_id           TEXT NOT NULL,
+        workflow_plan_digest  TEXT NOT NULL CHECK (length(workflow_plan_digest) = 64),
+        spec_digest           TEXT NOT NULL CHECK (length(spec_digest) = 64),
+        instance_name         TEXT NOT NULL,
+        worker_target         TEXT NOT NULL REFERENCES workflow_worker_concurrency_limits(worker_target),
+        priority              INTEGER NOT NULL DEFAULT 100 CHECK (priority >= 0 AND priority <= 1000),
+        status                TEXT NOT NULL CHECK (status IN ('queued', 'blocked', 'dispatched', 'cancelled')),
+        requested_by          TEXT NOT NULL,
+        requested_by_role     TEXT NOT NULL CHECK (requested_by_role IN ('operator', 'orchestrator')),
+        run_parameters_json   TEXT NOT NULL,
+        run_parameters_digest TEXT NOT NULL CHECK (length(run_parameters_digest) = 64),
+        blockers_json         TEXT NOT NULL DEFAULT '[]',
+        dispatched_run_id     TEXT,
+        created_at_us         INTEGER NOT NULL CHECK (created_at_us >= 0),
+        updated_at_us         INTEGER NOT NULL CHECK (updated_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_worker_reservations (
+        run_id         TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+        worker_target  TEXT NOT NULL REFERENCES workflow_worker_concurrency_limits(worker_target),
+        reserved_lanes INTEGER NOT NULL CHECK (reserved_lanes >= 0 AND reserved_lanes <= 64),
+        created_at_us  INTEGER NOT NULL CHECK (created_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_stage_outputs (
+        run_id         TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key       TEXT NOT NULL,
+        stage_id       TEXT NOT NULL,
+        output_key     TEXT NOT NULL,
+        attempt_epoch  INTEGER NOT NULL CHECK (attempt_epoch >= 1),
+        value_json     TEXT NOT NULL,
+        provenance     TEXT NOT NULL CHECK (provenance IN ('host_verified', 'operator_input', 'authored_inert', 'worker_derived')),
+        recorded_at_us INTEGER NOT NULL CHECK (recorded_at_us >= 0),
+        PRIMARY KEY (run_id, lane_key, stage_id, output_key)
+    ) STRICT
+    """,
+)
+
+_WAVE2C_POST_CREATE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_run_queue_active_instance
+        ON workflow_run_queue(instance_name)
+        WHERE status IN ('queued', 'blocked')
+    """,
+    """
+    INSERT OR IGNORE INTO workflow_worker_concurrency_limits (
+        worker_target, max_concurrent_runs, max_concurrent_lanes,
+        max_supervision_runs, updated_by, updated_at_us
+    ) VALUES ('workstation', 2, 4, 4, 'host:default', 0)
+    """,
+)
+
+
+def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
+    missing: list[str] = []
     cols_cache: dict[str, set[str]] = {}
     for table, col, alter_sql in _WAVE1D_MIGRATION_COLUMNS:
         if table not in cols_cache:
@@ -1441,18 +1659,37 @@ def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
                 str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
         if col not in cols_cache[table]:
-            missing_stmts.append(alter_sql)
+            missing.append(alter_sql)
+    return missing
+
+
+def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
     existing_tables = {
         str(row["name"])
         for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     }
-    for tbl_name, create_sql in zip(
-        ("workflow_lease_revocations", "workflow_daemon_sessions"),
-        _WAVE1D_NEW_TABLES,
-        strict=True,
-    ):
+    missing: list[str] = []
+    wave2c_added = False
+    all_names = (
+        "workflow_lease_revocations",
+        "workflow_daemon_sessions",
+        *_WAVE2A_TABLE_NAMES,
+        *_WAVE2C_TABLE_NAMES,
+    )
+    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES)
+    for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
         if tbl_name not in existing_tables:
-            missing_stmts.append(create_sql)
+            missing.append(create_sql)
+            if tbl_name in _WAVE2C_TABLE_NAMES:
+                wave2c_added = True
+    if wave2c_added:
+        missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
+    return missing
+
+
+def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
+    """Idempotently add Wave 1D, Wave 2A, and Wave 2C columns and STRICT tables to existing stores."""
+    missing_stmts = _collect_missing_wave1d_columns(conn) + _collect_missing_wave1d_tables(conn)
     if not missing_stmts:
         return
     conn.execute(_SQL_BEGIN_IMMEDIATE)
@@ -1491,7 +1728,13 @@ def _initialize_schema(
         if init_supervisor_meta:
             _ensure_supervisor_meta_tx(conn, now_us=now_us)
         return
-    statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
+    base_statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
+    statements = (
+        *base_statements,
+        *_WAVE2A_NEW_TABLES,
+        *_WAVE2C_NEW_TABLES,
+        *_WAVE2C_POST_CREATE_STATEMENTS,
+    )
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
         for stmt in statements:
@@ -2190,6 +2433,10 @@ def _cleanup_revoked_run_resources_in_tx(
     )
     conn.execute(
         "DELETE FROM workflow_observer_subscriptions WHERE run_id = ?",
+        (run_id,),
+    )
+    conn.execute(
+        "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
         (run_id,),
     )
     return superseded_item_ids

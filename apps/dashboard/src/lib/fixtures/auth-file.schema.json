@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "OC-FIXTURE-DO-NOT-SHIP-6c1d: wrapper of the auth-plane fixtures (session/*.json); not a contract frame, never loaded by the contract loaders (3.3; the foundation lane owns the final form)",
+  "title": "Auth-plane fixture file",
+  "type": "object",
+  "properties": {
+    "_fixture_marker": {
+      "const": "OC-FIXTURE-DO-NOT-SHIP-6c1d"
+    },
+    "scenario": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "_origin": {
+      "enum": [
+        "web-ui-spike",
+        "neutral"
+      ]
+    },
+    "session": {
+      "type": "object",
+      "properties": {
+        "read_session_id": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "session_generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "csrf_token": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 43
+        },
+        "expires_in_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1800000
+        },
+        "canary": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        }
+      },
+      "required": [
+        "read_session_id",
+        "session_generation",
+        "csrf_token",
+        "expires_in_ms",
+        "canary"
+      ],
+      "additionalProperties": false
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 43
+        },
+        "canary": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "canary"
+      ],
+      "additionalProperties": false
+    },
+    "rejects": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object"
+      }
+    }
+  },
+  "required": [
+    "_fixture_marker",
+    "scenario",
+    "_origin"
+  ],
+  "additionalProperties": false
+}

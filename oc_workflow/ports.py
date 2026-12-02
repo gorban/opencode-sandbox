@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
+import hashlib
 import hmac
 from pathlib import Path
 import secrets
@@ -29,6 +30,8 @@ from oc_workflow.errors import (
 )
 
 SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
+SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_BATCH_CARD_ACTIVE_RUNS = 16
 MAX_STEPS_PER_RUN = 64
@@ -69,12 +72,19 @@ OBSERVE_ONLY_ALLOWED_EFFECTS = frozenset(
         "post_advisory_inbox",
     }
 )
-OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+    {
+        "call_local_decisions_offline",
+        "call_local_synthetic_verifier",
+    }
+)
+SUPERVISION_METERED_EFFECTS = frozenset(
     {
         "call_decisions_model",
         "call_blind_check_model",
     }
 )
+OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
 WAVE1_STATECHART_EFFECTS = frozenset(
     {
         "run_safe_verify",
@@ -87,7 +97,13 @@ WAVE1_STATECHART_EFFECTS = frozenset(
         "terminal_cancel",
     }
 )
-ALL_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+WAVE1_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+WAVE2_STATECHART_ALLOWED_EFFECTS = WAVE1_ALLOWED_EFFECTS | frozenset({"spawn_scout_lane"})
+ALL_ALLOWED_EFFECTS = (
+    WAVE2_STATECHART_ALLOWED_EFFECTS
+    | OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+    | SUPERVISION_METERED_EFFECTS
+)
 
 AutonomyMode = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
 OwnerRoleLiteral = Literal["operator", "orchestrator"]
@@ -137,6 +153,13 @@ class OperatorDisplayConfirmation:
     limits_digest: str
     confirmed_by: str
     confirmed_at_us: int
+    candidate_rubric_digest: str | None = None
+    route_pools_digest: str | None = None
+    supervision_policy_digest: str | None = None
+    display_summary_sha256: str | None = None
+    stage_contracts_digest: str | None = None
+    worker_target: str | None = None
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +220,18 @@ class WorkflowRunLeaseRequest:
     inputs: Mapping[str, str] | None = None
     allowed_orchestrator_signals: frozenset[str] = frozenset()
     nudge_caps_json: str = '{"max_total":0}'
+    max_decisions_calls_per_hour: int = 0
+    supervision_params: Mapping[str, Any] | None = None
+    candidate_rubric_digest: str | None = None
+    route_pools_digest: str | None = None
+    supervision_policy_digest: str | None = None
+    excerpt_disclosure_mode: Literal["none", "error_excerpt"] = "none"
+    auto_resume_metered_observe_only: bool = False
+    is_metered: bool = False
+    display_summary: str = ""
+    stage_contracts_digest: str | None = None
+    worker_target: str = "workstation"
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] = "worker_derived"
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +324,7 @@ class WorkflowResumeBatchEntry:
     reachable_effects: tuple[str, ...] = ()
     target_scope: EffectiveTargetScope = EffectiveTargetScope(target_selector="launched_targets")
     allowed_orchestrator_signals: tuple[str, ...] = ()
+    semantics_version: str = SEMANTICS_VERSION_WAVE1
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,11 +418,11 @@ class SystemClock:
     def boot_id(self) -> str:
         try:
             raw = self._boot_id_path.read_text(encoding="ascii").strip()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise LeaseCheckUnavailableError(
                 "BOOT_ID_UNAVAILABLE", f"Failed reading kernel boot_id: {exc}"
             ) from exc
-        if not raw or not raw.isascii() or len(raw) > 128:
+        if not raw or len(raw) > 128:
             raise LeaseCheckUnavailableError("BOOT_ID_UNAVAILABLE", "Invalid kernel boot_id")
         return raw
 
@@ -793,7 +829,22 @@ class InMemoryWorkflowLeasePort:
         validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         if req.autonomy != "observe_only":
             raise WorkflowLeaseError("OBSERVE_ONLY_REQUIRED", "auto-observer requires observe_only")
-        if not req.reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS:
+        if req.is_metered:
+            raise WorkflowLeaseError(
+                "METERED_AUTO_ADMIT_FORBIDDEN",
+                "metered supervision plans require explicit operator Tier-A approval",
+            )
+        if req.excerpt_disclosure_mode != "none":
+            raise WorkflowLeaseError(
+                "EXCERPT_DISCLOSURE_FORBIDDEN",
+                "auto-observer requires excerpt_disclosure_mode == 'none'",
+            )
+        allowed_effects = (
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+            if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            else OBSERVE_ONLY_ALLOWED_EFFECTS
+        )
+        if not req.reachable_effects <= allowed_effects:
             raise WorkflowLeaseError("OBSERVE_ONLY_EFFECT_FORBIDDEN", "disallowed auto-observer effect")
         if req.max_decisions_spend_microusd != 0 or req.max_blind_check_spend_microusd != 0:
             raise WorkflowLeaseError("ZERO_SPEND_REQUIRED", "auto-observer requires $0 spend caps")
@@ -836,6 +887,22 @@ class InMemoryWorkflowLeasePort:
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "OperatorDisplayConfirmation does not match WorkflowRunLeaseRequest",
             )
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            expected_summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+            sup_pairs = (
+                (conf.candidate_rubric_digest, req.candidate_rubric_digest),
+                (conf.route_pools_digest, req.route_pools_digest),
+                (conf.supervision_policy_digest, req.supervision_policy_digest),
+                (conf.display_summary_sha256, expected_summary_sha),
+            )
+            if any(
+                actual is None or expected is None or not _digest_matches(actual, expected)
+                for actual, expected in sup_pairs
+            ):
+                raise WorkflowAuthError(
+                    ERR_OPERATOR_RECONFIRM_REQUIRED,
+                    "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
+                )
 
     def _mint_grant_in_tx(
         self,
@@ -854,6 +921,14 @@ class InMemoryWorkflowLeasePort:
             boottime_expires = boottime_us + req.requested_ttl_us
         gen = _allocate_single_generation_in_tx(txn)
         run_id = req.resume_from_run_id or f"wfrun_{secrets.token_hex(16)}"
+        decisions_caps = (
+            {
+                "max_calls_per_hour": req.max_decisions_calls_per_hour,
+                "max_spend_microusd": req.max_decisions_spend_microusd,
+            }
+            if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            else {"max_spend_microusd": req.max_decisions_spend_microusd}
+        )
         grant = WorkflowRunLeaseGrant(
             lease_request_id=f"wflr_{secrets.token_hex(12)}",
             run_id=run_id,
@@ -873,9 +948,7 @@ class InMemoryWorkflowLeasePort:
             allowed_orchestrator_signals=req.allowed_orchestrator_signals,
             lane_caps=req.lane_caps,
             nudge_caps_json=canonical_json_str({"max_total": 0}),
-            decisions_caps_json=canonical_json_str(
-                {"max_spend_microusd": req.max_decisions_spend_microusd}
-            ),
+            decisions_caps_json=canonical_json_str(decisions_caps),
             blind_check_caps_json=canonical_json_str(
                 {"max_spend_microusd": req.max_blind_check_spend_microusd}
             ),
