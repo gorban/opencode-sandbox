@@ -1200,6 +1200,47 @@ class RelayVerificationTests(unittest.TestCase):
             sb._remove_container_verified('c' * 64)
 
 
+
+class HardeningCheckTests(unittest.TestCase):
+    """The stored profile, the create arguments and the created agent are each checked."""
+
+    def test_the_stored_profile_must_be_the_launchers(self):
+        spec = _spec()
+        sb._check_seccomp_profile(spec)
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / os.path.basename(spec['seccomp'])
+            with self.assertRaisesRegex(RuntimeError, 'profile is missing'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.rmdir()
+            path.write_bytes(b'{}')
+            path.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+
+    def test_create_arguments_must_carry_the_hardening(self):
+        spec = _spec()
+        sb._require_hardening(['create', *sb._hardening_args(spec), 'img'], spec)
+        with self.assertRaisesRegex(RuntimeError, 'lack the sandbox hardening'):
+            sb._require_hardening(['create', 'img'], spec)
+
+    def test_the_created_agent_must_report_exactly_the_applied_hardening(self):
+        spec = _spec()
+        good = {'HostConfig': {'SecurityOpt': ['no-new-privileges', f"label=level:{spec['level']}",
+                                               f"seccomp={spec['seccomp']}"],
+                               'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
+                'Config': {'Labels': {'oc.hardening': spec['hardening']}}}
+        with patch.object(sb, 'inspected', return_value=good):
+            sb._verify_agent_hardening('c' * 64, spec)
+        extra = {**good, 'HostConfig': {**good['HostConfig'],
+                                        'SecurityOpt': [*good['HostConfig']['SecurityOpt'], 'seccomp=unconfined']}}
+        for details in (extra, {**good, 'Config': {'Labels': {}}}, {}):
+            with self.subTest(details=details), patch.object(sb, 'inspected', return_value=details), \
+                    self.assertRaisesRegex(RuntimeError, 'hardening verification'):
+                sb._verify_agent_hardening('c' * 64, spec)
+
 class LockRootTests(unittest.TestCase):
     def test_lock_roots_are_absolute_normalized_and_resolve_a_root_owned_var_home(self):
         self.assertEqual(sb._normalize_lock_root(Path('/srv/locks')), Path('/srv/locks'))
