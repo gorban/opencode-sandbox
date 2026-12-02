@@ -42,7 +42,8 @@ flowchart LR
       egress relay: internet for the agent, no unapproved intranet or host access, operator
       permits for named targets, and the same channel for brokered credentials
       ([prd_l1a](prd_l1a.md)). Decisions open, starting with whether agent pods use this
-      architecture at all ([decision 1](prd_l1a.md#decisions-and-open-items)). This changes pod
+      architecture at all ([decision 1](prd_l1a.md#decisions-and-open-items)). An interim pod
+      filter (decision 1a) comes first and does not wait for the relay. The relay itself changes pod
       creation in `oc-sandbox`, `-P` publishing, per-instance forwarding ([prd_d](prd_d.md)) and
       nested Compose networks, so it needs its own Gate 1 walkthrough. Position: after the relay's
       first spike and Gate 1 and after the inbound and nested-networking spikes; before the

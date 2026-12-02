@@ -395,6 +395,67 @@ network for them. `FROM` and `ADD <url>` are fetched by the builder itself, outs
 What stays true from [prd_l1](prd_l1.md): in `interactive` the agent can still copy broker-read
 data out over the internet, now through the relay.
 
+### opencode agent pods: what they need, and an interim filter
+
+Today's pods use Podman's default rootless networking (`--network pasta:--host-lo-to-ns-lo`), and
+the [security notes](../security.md) describe the result: outbound is open, including the LAN, and
+host services bound to all addresses are reachable. The operator's policy narrows that. The agent
+keeps the internet. It loses the host and the intranet, except by permit. Every container in an
+instance pod (the agent, Chromium, Postgres, the provider relays, the docker-in-docker sidecar and
+its nested containers) shares the pod's network namespace, so one control at the pod covers all of
+them. The OpenAI shell live end-to-end proof creates its pods with the same flags and needs the same
+change. The managed worker and the orchestrator already run with `--network none` and are not
+affected.
+
+The relay takes weeks (Part 1 estimate). An **interim pod filter** (decision 1a) can close most of
+the gap sooner, with the agent's current tools unchanged.
+
+**I-A, the interim filter, at the planning level** (Gate 1 walks through the details):
+
+- The launcher applies an nftables table inside the pod's network namespace, entering it the way
+  [prd_d1](prd_d1.md) already applies and verifies its forwarding table. It applies the table
+  before Chromium, the sidecars or the agent start. It reads it back and compares it before it
+  creates the agent container, on **every** launch, and refuses to launch on any mismatch.
+- Outbound policy, for TCP, UDP and ICMP in both families: accept loopback and replies to inbound
+  connections; accept Podman's DNS forward address on port 53; accept the operator's permit set;
+  refuse every address that is not globally reachable unicast (the IANA special-purpose registries,
+  plus 6to4, Teredo and the NAT64 local-use prefix, as rule 4.2), and the host's own addresses
+  and prefixes on every interface as read at launch; accept everything else. The pod is also
+  created with `--map-guest-addr none`, so no address in the pod stands for the host.
+- Name files: the pod's `/etc/hosts` does not inherit the host's own entries (Podman's
+  `base_hosts_file`), names that stand for the host (`host.containers.internal`, which a Podman
+  machine maps to its host side) are not written, and `resolv.conf` lists only the DNS forward
+  address. Gate 1 settles the exact Podman options.
+- No container in the pod can change the table. None holds a network-administration right over the
+  pod's namespace. The canary checks this from each container.
+- The table goes away when the pod's namespace is re-created ([prd_d1](prd_d1.md) row 23). The
+  agent only ever runs after a verified apply, and re-creating the namespace stops every member, so
+  the agent never runs without it. A sidecar restarted outside the launcher runs unfiltered until
+  the next launch verifies and re-applies.
+- The same table is reused if decision 1 picks option D, and becomes moot under option A.
+
+**What the agent needs, under each choice:**
+
+| Need | Today | Interim filter (1a, I-A) | Relay, no-interface pod (1, A) | Relay, pasta kept, loopback-only filter (1, D) |
+|---|---|---|---|---|
+| Web search and fetch (OpenCode, Chromium) | direct | direct, public addresses only | proxy variables and Chromium policy, through the shim | as A |
+| git over HTTPS | direct | direct | proxy variables | as A |
+| git over SSH to a public host | direct | direct | `CONNECT` with a port-22 permit and an SSH `ProxyCommand` in the image | as A |
+| HTTP/3 and other UDP to public hosts | direct | allowed | none; clients fall back to TCP | as A |
+| The pod's Postgres and other pod-local services | pod loopback | unchanged | unchanged | unchanged |
+| `-P` publishing (inbound) | pasta | unchanged; replies match the inbound connection | decision 6 | unchanged |
+| docker-in-docker, Compose bridge networks | nested rootless networking | unchanged; nested traffic passes the same filter | decision 7 | nested containers reach only the shim; nested clients need the proxy settings |
+| Name resolution | the host's resolver through Podman's DNS forward | unchanged; internal names still resolve, their addresses are refused | none in the sandbox; the relay resolves | as A |
+| Operator permits | none needed | address or prefix, optional port; a name only as resolved at launch | names, addresses, ports, host services (decision 5) | as A |
+| Provider relays to public LLM APIs | direct | direct | through the relay, with a permit | as A |
+
+**Limits of I-A** (why it is interim): it is an address-class filter with no names. It does not
+see routed intranet that uses public address space (split-tunnel VPN routes), a LAN neighbour's
+global IPv6 address unless the host's on-link prefixes are in its set, or host addresses that
+appear after launch. Rules 4.3 and 4.3b of the relay close those properly. DNS still goes through
+the host's resolver. It needs `nft` on the host and the namespace entry that prd_d1 uses. A macOS
+worker needs its own qualification.
+
 ### Residual risk (Part 1)
 
 - Container and runtime escapes defeat every boundary here. A VM is the answer and changes
@@ -705,6 +766,35 @@ and a rough time, including cons of the recommended one.
     the pod. Cons: named networks and netavark in the trusted set; rootless builds cannot join
     them; inbound publishing and the nested sidecar interplay unclear. Time: 1-day spike, then 4 to
     6 days.
+  - **D. Relay, with pasta kept for inbound and nested traffic, and a pod filter that admits only
+    loopback and the shim** (the shape [prd_l1](prd_l1.md) already names for `managed`: pasta
+    with a loopback forward plus an egress-denying table in the namespace). Pros: `-P`,
+    per-instance forwarding and Compose bridge networks keep today's mechanism, so decisions 6 and
+    7 mostly fall away; reuses the interim filter (decision 1a). Cons: the guarantee rests on a
+    table that a namespace restart clears (covered for the agent by verify-before-launch, as in
+    I-A), not on the absence of a route; pasta stays in the inbound path; nested containers on
+    their own networks must be shown to reach the shim; macOS needs the same in the VM. Time: 1
+    extra spike day, then roughly the Part 1 estimate minus inbound (2 to 3) and most of nested
+    networking (3 to 5).
+  - Recommendation: **A**, staged as above, because it does not depend on a table being present.
+    **D** is the fallback if the inbound or nested-networking spike fails, and decision 1a's
+    filter is the first step towards either.
+- [ ] (decision needed) **1a. Interim filter for agent pods until the relay lands.** See
+  [opencode agent pods](#opencode-agent-pods-what-they-need-and-an-interim-filter).
+  - **I-A. Pod filter applied and verified by the launcher, plus `--map-guest-addr none`
+    (recommended).** Pros: refuses the host's addresses on every interface, private, link-local,
+    unique-local, carrier-grade NAT, metadata and multicast destinations for TCP, UDP and ICMP;
+    keeps `-P`, Postgres, Chromium, docker-in-docker and Compose working; tools unchanged; the
+    verify step reuses prd_d1's proven method. Cons: no names; routed public-space intranet, IPv6
+    LAN neighbours outside the launch-time prefix set and later host addresses stay open until the
+    relay; DNS still reaches the host's resolver; needs `nft` on the host; Linux first. Time: 3 to
+    5 working days including stubbed and real-host tests, plus Gate 1 and Gate 2 rounds.
+  - **I-B. pasta options only** (`--map-guest-addr none`, an outbound interface binding or
+    IPv4-only). Pros: half a day to a day; no new mechanism. Cons: the LAN and routed intranet stay
+    open, so it does not meet the policy; interface binding fails closed on some networks;
+    IPv4-only drops the agent's IPv6 internet. Time: 0.5 to 1 day.
+  - **I-C. No interim; wait for the relay.** Pros: no throwaway work. Cons: the policy is unmet
+    for the whole Part 1 schedule, and the security notes keep stating the gap. Time: 0 days.
 - [ ] (decision needed) **2. Credential broker option:** (a), (b1) (recommended) or (c), as above.
       Mirrored in [prd_i3](prd_i3.md#open-choices); decided here, check both together.
 - [ ] (decision needed) **3. Interception of named public HTTP hosts (b2).** Defer until a
@@ -852,6 +942,24 @@ and a rough time, including cons of the recommended one.
       `main`).
 - [ ] Canary harness and preflight with positive controls, on Linux and the macOS machine
       (including an IPv6-only run and the required targets above).
+- [x] Agent-pod canary against today's pod configuration (run 2026-12-01 on a Linux host and on a
+      macOS Podman machine, with the operator's go-ahead), run only with the operator's go-ahead
+      in a quiet window: one throwaway pod named for the test with `oc-sandbox`'s network flags, a
+      self-terminating listener on the host's wildcard addresses as ground truth, a positive
+      control from the host for every target, removal by exact pod ID, and a before-and-after
+      inventory of the Podman store. Targets and results are held privately by the operator until
+      the fix is on `main`. The same canary is the regression check for decision 1a.
+- [ ] Interim pod filter, if decision 1a picks I-A (feature PR from current `main`, after its
+      Gate 1): apply, read back and refuse-on-mismatch in `oc-sandbox`; the same for the OpenAI
+      shell proof's pods; stubbed `tests/security.sh` cases for apply, verify and refusal; a
+      `tests/parallel.sh` case that runs the canary from the agent, Chromium, a nested
+      `--network host` container and a Compose bridge network (host and private targets refused,
+      a public target allowed, `-P` and Postgres still working, the table unchangeable from every
+      container). Update the network bullet in the [security notes](../security.md) in the same
+      PR.
+- [ ] Socket-family seccomp (`AF_VSOCK`, `AF_PACKET`, `io_uring_setup` denied) on the agent,
+      Chromium and the docker-in-docker sidecar, as in Hardening above, without waiting for the
+      relay (about 1 day plus tests).
 - [ ] opencode pod migration to the relay, with `tests/parallel.sh` coverage for `-P`, forwarding,
       Chromium and docker-in-docker (including Compose with a bridge network).
 - [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Until
@@ -862,6 +970,8 @@ and a rough time, including cons of the recommended one.
 
 ## Ordering and cross-links
 
+0. Independent of the relay: the agent-pod canary, then decision 1a and, if chosen, the interim
+   pod filter and the socket-family seccomp ([prd_i](prd_i.md)). They do not wait for the spike.
 1. The first spike, then the relay Gate 1, then the relay. Everything networked in the dashboard
    waits for it: the dependency resolve in [Wave 0](prd_m.md#wave-0-prove-and-decide) steps 2 and
    4, refresh-install and image builds ([prd_m](prd_m.md), mirrored in [prd_n](prd_n.md)).
