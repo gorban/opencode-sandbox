@@ -690,6 +690,7 @@ class ObserveOnlySupervisor:
                     summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
                     evidence={"errors": errors, "reason": reason, "run_id": run_id},
                     now_wall_us=self._clock.wall_us(),
+                    allow_displace_lower_severity=True,
                     conn=conn,
                 )
 

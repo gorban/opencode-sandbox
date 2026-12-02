@@ -255,6 +255,7 @@ class _Request:
     decision: _DecisionRecord | None = None
     revocation: _Revocation | None = None
     body: dict[str, Any] | None = None
+    boottime_deadline_ms: int = 0
 
     def effect_key(self) -> tuple[Operation, str, str]:
         return self.payload.operation, self.payload.pin.target, self.payload.scope
@@ -2069,7 +2070,9 @@ class Controller:
                 operation, proposal.alias, pin, derived_scope, reference.identifier,
                 binding.identifier, expires_at, kind, expires_at_ms, body_digest,
             )
-            request = _Request(payload, payload.digest(), body=canonical_body)
+            request = _Request(
+                payload, payload.digest(), body=canonical_body, boottime_deadline_ms=expires_at
+            )
             self._admitted[job.subject] += 1
             self._reserved_events += _EVENTS_PER_REQUEST
             self._requests[request_id] = request
@@ -2088,6 +2091,13 @@ class Controller:
                 self._status(request, self._eligibility(request)),
                 copied_body,
             )
+
+    def boottime_deadline_ms(self, actor: Principal, request_id: str) -> int:
+        """Return the controller's authoritative monotonic CLOCK_BOOTTIME deadline (ms) for an operator."""
+        with self._lock:
+            request = self._request(request_id)
+            self._operator(actor, request.payload.subject.worker_enrollment)
+            return request.boottime_deadline_ms
 
     def status(self, actor: Principal, request_id: str) -> Status:
         with self._lock:

@@ -5018,7 +5018,7 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
             signal_port=_BoomPorts(),  # type: ignore[arg-type]
             orchestrator_target=req.orchestrator_target,
         )
-        # Engine revoke inside active write_tx uses caller's conn (no NESTED_TRANSACTION) and persists BOTH revoke and notice!
+        # Engine revoke inside active write_tx uses caller's conn (no NESTED_TRANSACTION) and persists BOTH revoke and OPEN notice (S-P2-1)!
         with self.store.write_tx() as conn:
             self.engine.revoke_run_in_tx(
                 conn, run_id="w3_adp_2", actor_id="op-1", reason="engine_boom_port_test", now_us=self.clk.wall_us()
@@ -5029,12 +5029,69 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
                 conn.execute("SELECT status FROM workflow_runs WHERE run_id = 'w3_adp_2'").fetchone()["status"],
                 "revoked",
             )
-            self.assertGreaterEqual(
+            self.assertEqual(
                 conn.execute(
-                    "SELECT COUNT(*) AS c FROM human_inbox_items WHERE workflow_run_id = 'w3_adp_2' AND dedupe_key = 'incomplete_revocation:w3_adp_2'"
+                    "SELECT COUNT(*) AS c FROM human_inbox_items "
+                    "WHERE workflow_run_id = 'w3_adp_2' AND dedupe_key = 'incomplete_revocation:w3_adp_2' AND status = 'open'"
                 ).fetchone()["c"],
                 1,
             )
+
+        # S-P3-1 / S-P3-14: raising hook on engine.revoke_run_in_tx is audited AND 2-arg custom lease port notify still runs!
+        self.port.register_supervision_revocation_hook("w3_adp_2", lambda _rid, _rsn: (_ for _ in ()).throw(RuntimeError("boom")))
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id="w3_adp_2", actor_id="op-1", reason="engine_hook_audit_test", now_us=self.clk.wall_us()
+            )
+        with self.store.read_conn() as conn:
+            self.assertGreaterEqual(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM audit_log WHERE action = 'supervision_revocation_hook_incomplete' AND target = 'w3_adp_2'"
+                ).fetchone()["c"],
+                1,
+            )
+        orig_lp = self.engine.lease_port
+        two_arg_calls: list[tuple[str, str]] = []
+
+        class _TwoArgLeasePort:
+            def notify_run_revoked_local_first(self, rid: str, rsn: str) -> None:
+                two_arg_calls.append((rid, rsn))
+
+            def release_run_lease_in_tx(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        self.engine.lease_port = _TwoArgLeasePort()  # type: ignore[assignment]
+        try:
+            with self.store.write_tx() as conn:
+                self.engine.revoke_run_in_tx(
+                    conn, run_id="w3_adp_2", actor_id="op-1", reason="two_arg_fallback", now_us=self.clk.wall_us()
+                )
+        finally:
+            self.engine.lease_port = orig_lp
+        self.assertEqual(two_arg_calls, [("w3_adp_2", "two_arg_fallback")])
+
+        class _RaisingLeasePort:
+            def notify_run_revoked_local_first(self, _rid: str, _rsn: str, *, conn: object = None) -> None:
+                raise RuntimeError("custom port boom")
+
+            def release_run_lease_in_tx(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        self.engine.lease_port = _RaisingLeasePort()  # type: ignore[assignment]
+        try:
+            with self.store.write_tx() as conn:
+                self.engine.revoke_run_in_tx(
+                    conn, run_id="w3_adp_2", actor_id="op-1", reason="raising_port_audit", now_us=self.clk.wall_us()
+                )
+        finally:
+            self.engine.lease_port = orig_lp
+        with self.store.read_conn() as conn:
+            row_rp = conn.execute(
+                "SELECT detail_json FROM audit_log WHERE action = 'supervision_revocation_hook_incomplete' "
+                "AND target = 'w3_adp_2' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        self.assertIsNotNone(row_rp)
+        self.assertIn("revocation_hook_failed:RuntimeError", row_rp["detail_json"])
 
         # Arbitrary raising hook MUST NOT prevent revoke_lease from persisting its durable tombstone!
         req_c = plan.build_lease_request(
@@ -5071,16 +5128,28 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
                 conn.execute("SELECT 1 FROM workflow_lease_revocations WHERE run_id = 'w3_adp_3'").fetchone()
             )
 
-        # S-P2-2 regression: backwards wall-clock step between propose & approve cannot extend boottime expiry past controller monotonic deadline!
+        # S-P2-2 regression: backwards wall-clock step between propose & approve — even across a fresh restarted
+        # adapter instance with zero in-memory cache — cannot extend boottime expiry past controller monotonic deadline!
         st_bt = self.port.propose_calibration_replay_grant(
             _OP_DASH, _mk_replay_body("crg_adp_bt_clamp"), ttl_ms=30_000
         )
-        view_bt = self.ctrl.view(oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier), st_bt.request_id)
-        controller_boot_exp_us = int(view_bt.payload.expires_at) * 1000
+        ctrl_op_p = oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier)
+        view_bt = self.ctrl.view(ctrl_op_p, st_bt.request_id)
+        controller_boot_exp_us = self.ctrl.boottime_deadline_ms(ctrl_op_p, st_bt.request_id) * 1000
         # Step wall clock backwards by 1 hour while boottime advances 1s
         self.clk._now_us = max(1_000_000, self.clk._now_us - 3_600 * 1_000_000)
         self.clk._boottime_us += 1_000_000
-        self.port.approve_calibration_replay_grant(
+        # Approve through a brand-new adapter instance (simulating post-restart empty in-memory state)
+        port_restarted = ControllerWorkflowLeasePort(
+            store=self.store,
+            controller=self.ctrl,
+            proposer_job=self.port._proposer_job,
+            proposal_template=self.port._proposal_template,
+            fixture_adapter=self.port._fixture_adapter,
+            clock=self.clk,
+            daemon_incarnation=self.port.daemon_incarnation,
+        )
+        port_restarted.approve_calibration_replay_grant(
             _OP_DASH,
             request_id=st_bt.request_id,
             revision=1,
@@ -5092,17 +5161,6 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
             ).fetchone()
         self.assertLessEqual(int(bt_row["expires_at_boot_us"]), controller_boot_exp_us)
         self.clk._now_us += 3_600 * 1_000_000
-        # Also exercise approval when in-memory _replay_grant_boot_deadlines lacks entry (post-restart fallback)
-        st_bt2 = self.port.propose_calibration_replay_grant(
-            _OP_DASH, _mk_replay_body("crg_adp_bt_norec"), ttl_ms=30_000
-        )
-        self.port._replay_grant_boot_deadlines.pop(st_bt2.request_id, None)
-        view_bt2 = self.ctrl.view(
-            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier), st_bt2.request_id
-        )
-        self.port.approve_calibration_replay_grant(
-            _OP_DASH, request_id=st_bt2.request_id, revision=1, digest=view_bt2.digest
-        )
 
 
 if __name__ == "__main__":

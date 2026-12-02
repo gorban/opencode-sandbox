@@ -1,7 +1,6 @@
 """Wave 1 event-sourced workflow statechart engine (Flows A/B/C/D and awakeable hooks)."""
 
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -3078,10 +3077,16 @@ class WorkflowEngine:
             )
         self.assert_store_not_degraded()
         notify_fn = getattr(self.lease_port, "notify_run_revoked_local_first", None)
+        hook_err: str | None = None
         if callable(notify_fn):
-            with suppress(Exception):
-                notify_fn(run_id, reason, conn=conn)
-        return store_revoke_run_in_tx(
+            try:
+                try:
+                    hook_err = notify_fn(run_id, reason, conn=conn)
+                except TypeError:
+                    hook_err = notify_fn(run_id, reason)
+            except Exception as exc:
+                hook_err = f"revocation_hook_failed:{type(exc).__name__}"
+        cancelled = store_revoke_run_in_tx(
             conn,
             run_id=run_id,
             actor_id=actor_id,
@@ -3089,6 +3094,17 @@ class WorkflowEngine:
             now_us=now_us,
             lease_port=self.lease_port,
         )
+        if isinstance(hook_err, str) and hook_err:
+            append_audit_log_in_tx(
+                conn,
+                actor=actor_id,
+                action="supervision_revocation_hook_incomplete",
+                target=run_id,
+                outcome="incomplete",
+                detail={"error": hook_err, "reason": reason, "run_id": run_id},
+                now_us=now_us,
+            )
+        return cancelled
 
     def stop_paused_run(
         self,

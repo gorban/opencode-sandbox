@@ -2155,7 +2155,6 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         )
         self._human_lease_releases: dict[tuple[str, str], tuple[int, str]] = {}
         self._supervision_revocation_hooks: dict[str, tuple[Callable[..., None], bool]] = {}
-        self._replay_grant_boot_deadlines: dict[str, int] = {}
 
         self._lock = threading.Lock()
         self._quiesce_cv = threading.Condition(self._lock)
@@ -3985,7 +3984,6 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         ttl_ms: int,
     ) -> oc_controller.Status:
         """Propose a Tier-A calibration_replay_grant in oc_controller bound to requester."""
-        boot_before_us, wall_us, _, _ = read_clock_bracket(self._clock)
         ctrl_req = oc_controller.Principal(
             oc_controller.Role(requester.role.value), requester.identifier
         )
@@ -3997,14 +3995,10 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             ttl_ms=ttl_ms,
             requester=ctrl_req,
         )
-        req_exp_ms = body["expires_at_ms"]
-        effective_ttl_ms = min(ttl_ms, max(0, int(req_exp_ms) - (wall_us // 1000)))
-        boot_deadline_us = boot_before_us + effective_ttl_ms * 1000
         with self._lock:
             self._dispatch_contexts[status.request_id] = _DispatchContext(
                 kind=oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT,
             )
-            self._replay_grant_boot_deadlines[status.request_id] = boot_deadline_us
         return status
 
     def approve_calibration_replay_grant(
@@ -4055,12 +4049,12 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         now_wall_us = self._clock.wall_us()
         now_boot_us = self._clock.boottime_us()
         clamped_exp_ms = int(view.payload.expires_at_ms)
-        remaining_ms = max(0, clamped_exp_ms - (now_wall_us // 1000))
-        with self._lock:
-            propose_boot_exp_us = self._replay_grant_boot_deadlines.pop(request_id, None)
-        boottime_exp_us = now_boot_us + remaining_ms * 1000
-        if propose_boot_exp_us is not None:
-            boottime_exp_us = min(boottime_exp_us, propose_boot_exp_us)
+        remaining_ms = min(
+            oc_controller._MAX_REPLAY_TTL_MS,
+            max(0, clamped_exp_ms - (now_wall_us // 1000)),
+        )
+        ctrl_boot_exp_us = self._controller.boottime_deadline_ms(ctrl_op, request_id) * 1000
+        boottime_exp_us = min(ctrl_boot_exp_us, now_boot_us + remaining_ms * 1000)
         approved_body = dict(view.body)
         approved_body["expires_at_ms"] = clamped_exp_ms
         with self._store.write_tx() as conn:

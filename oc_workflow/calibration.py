@@ -1579,15 +1579,31 @@ def _finalize_replay_grant_in_db(
 ) -> None:
     final_status = "completed" if completed_cleanly else "revoked"
     with store.write_tx() as conn:
+        run_row = conn.execute(
+            "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        tomb_row = conn.execute(
+            "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        target_status = (
+            final_status
+            if (
+                final_status == "completed"
+                and run_row is not None
+                and str(run_row["status"]) != "revoked"
+                and tomb_row is None
+            )
+            else "revoked"
+        )
         cur = conn.execute(
             """
             UPDATE calibration_replay_grants
                SET status = ?, completed_at_us = ?
              WHERE grant_id = ? AND status = 'executing'
             """,
-            (final_status, final_ts, grant_id),
+            (target_status, final_ts, grant_id),
         )
-        effective_status = final_status if cur.rowcount == 1 else "revoked"
+        effective_status = target_status if cur.rowcount == 1 else "revoked"
         if effective_status != "completed":
             conn.execute(
                 """

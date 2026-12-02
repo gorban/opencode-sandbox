@@ -3608,6 +3608,7 @@ class CoordHub:
         workflow_id: str | None = None,
         expected_dst_incarnation: str | None = None,
         expected_grant_generation: int | None = None,
+        expected_edge_id: str | None = None,
     ) -> dict[str, Any]:
         self._enter_fg_op()
         try:
@@ -3623,6 +3624,7 @@ class CoordHub:
                 workflow_id=workflow_id,
                 expected_dst_incarnation=expected_dst_incarnation,
                 expected_grant_generation=expected_grant_generation,
+                expected_edge_id=expected_edge_id,
             )
         finally:
             self._exit_fg_op()
@@ -3641,6 +3643,7 @@ class CoordHub:
         workflow_id: str | None = None,
         expected_dst_incarnation: str | None = None,
         expected_grant_generation: int | None = None,
+        expected_edge_id: str | None = None,
     ) -> dict[str, Any]:
         with self._meta_lock:
             start_rec_gen = self._recovery_generation
@@ -3664,6 +3667,11 @@ class CoordHub:
             type(expected_grant_generation) is not int or expected_grant_generation < 1
         ):
             raise CoordValidationError("invalid_expected_grant_generation")
+        clean_expected_edge_id = (
+            validate_opaque_token(expected_edge_id, "expected_edge_id")
+            if expected_edge_id is not None
+            else None
+        )
         if self._is_externally_fenced():
             if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
                 raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
@@ -3697,6 +3705,8 @@ class CoordHub:
                     raise IncarnationMismatchError("dst_incarnation_mismatch")
                 if expected_grant_generation is not None and expected_gen != expected_grant_generation:
                     raise CoordPolicyError("grant_generation_mismatch")
+                if clean_expected_edge_id is not None and edge.edge_id != clean_expected_edge_id:
+                    raise CoordPolicyError("edge_id_mismatch")
 
             staged_refs: tuple[ArtifactRef, ...] = (
                 self.spool.stage_blobs(reservation, artifact_blobs)

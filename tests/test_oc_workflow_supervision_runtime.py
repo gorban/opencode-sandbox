@@ -3228,6 +3228,7 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                         from oc_workflow.ports import OrchestratorWakeRequest, WorkflowNudgeRequest
 
                         # Workflow lease grant_generation=7 differs from hub edge generation=1 (G-P2-3)!
+                        # Also verify matching hub_edge_id succeeds and edge.dst_addr canonical key is used (G-P3-1)!
                         mid = adapter.send_nudge(
                             WorkflowNudgeRequest(
                                 nudge_id="ndg_hub1",
@@ -3239,9 +3240,42 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                                 template_id="nudge_recheck",
                                 body="Please check tests.",
                                 grant_generation=7,
+                                hub_edge_id=e1_id,
                             )
                         )
                         self.assertTrue(mid)
+                        # S-P2-3: wrong hub_edge_id MUST fail closed with HUB_EDGE_ID_MISMATCH!
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_weid:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_weid",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Wrong edge id",
+                                    grant_generation=7,
+                                    hub_edge_id="edge_COMPLETELY_WRONG",
+                                )
+                            )
+                        self.assertEqual(ctx_weid.exception.code, "HUB_EDGE_ID_MISMATCH")
+                        # Direct oc_hub.send with wrong expected_edge_id also fails atomically under fence!
+                        from oc_coord_contract import CoordPolicyError as _CPE
+
+                        with self.assertRaises(_CPE):
+                            hub.send(
+                                PrincipalCtx(role=CoordRole.WORKFLOW, actor_id="w3_hub_1"),
+                                target="feat-a",
+                                thread_id="main",
+                                msg_kind="nudge",
+                                body_text="bad edge id at hub",
+                                workflow_id="user/w3-runtime",
+                                expected_dst_incarnation="inc_1",
+                                expected_grant_generation=1,
+                                expected_edge_id="edge_WRONG_AT_HUB",
+                            )
                         wid = adapter.deliver_incident_dossier(
                             OrchestratorWakeRequest(
                                 wake_id="wk_hub1",
@@ -3254,6 +3288,7 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                                 dossier_json='{"dossier_id":"wk_hub1"}',
                                 dossier_sha256="a" * 64,
                                 grant_generation=7,
+                                hub_edge_id=e2_id,
                             )
                         )
                         self.assertTrue(wid)
@@ -3275,9 +3310,10 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                             )
                         rev_e = adapter.revoke_run_edges("w3_hub_1")
                         self.assertEqual(len(rev_e), 2)
+                        self.assertEqual(adapter._edge_pins, {})
                         self.assertEqual(adapter.revoke_run_signals("w3_hub_1"), [])
-                        # Post-revoke sends raise DefiniteNudgeDeliveryFailure / DefiniteWakeDeliveryFailure (both unpinned and explicit edge gen)
-                        with self.assertRaises(DefiniteNudgeDeliveryFailure):
+                        # Post-revoke unpinned send specifically fails with HUB_EDGE_NOT_PINNED (G-P3-4)
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_unp:
                             adapter.send_nudge(
                                 WorkflowNudgeRequest(
                                     nudge_id="ndg_hub2",
@@ -3291,6 +3327,32 @@ class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
                                     grant_generation=7,
                                 )
                             )
+                        self.assertEqual(ctx_unp.exception.code, "HUB_EDGE_NOT_PINNED")
+                        # S-P2-3: re-granting a fresh edge (gen=1) STILL rejects a stale request carrying the old revoked hub_edge_id!
+                        e1_new_id, _ = adapter.grant_workflow_edge(
+                            run_id="w3_hub_1",
+                            dst_addr="feat-a",
+                            allowed_msg_kinds=("nudge",),
+                        )
+                        self.assertNotEqual(e1_new_id, e1_id)
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_stale_eid:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_stale_eid",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Stale edge id",
+                                    grant_generation=7,
+                                    hub_edge_id=e1_id,
+                                    hub_edge_generation=1,
+                                )
+                            )
+                        self.assertEqual(ctx_stale_eid.exception.code, "HUB_EDGE_ID_MISMATCH")
+                        adapter.revoke_run_edges("w3_hub_1")
                         from oc_workflow.ports import DefiniteWakeDeliveryFailure
 
                         with self.assertRaises(DefiniteWakeDeliveryFailure):
@@ -6327,14 +6389,15 @@ class TestWave3ACalibrationDriftInspectionAndReplay(unittest.TestCase):
                         "revoked",
                     )
 
-                # (2) Grant TTL expiring during primary call MUST NOT dispatch anti-suppression recheck (fails closed to ABSTAIN)!
+                # (2) Grant TTL (boottime-only!) expiring during primary call MUST NOT dispatch anti-suppression recheck (fails closed to ABSTAIN; G-P3-4)!
                 gid_ttl_rc = _mk_grant(["reg_s1"], "ctrl_reg_ttl_rc")
                 ttl_eval_calls = [0]
 
                 class _ExpireOnPrimaryEval:
                     def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
                         ttl_eval_calls[0] += 1
-                        clock.advance_us(120 * 1_000_000)
+                        # Advance ONLY boottime (not wall clock) past expires_at_boot_us to pin recheck_boot_us!
+                        clock.advance_boottime_us(120 * 1_000_000)
                         return TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
 
                 sc_ttl_rc = execute_calibration_replay(

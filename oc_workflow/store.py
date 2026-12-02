@@ -2509,6 +2509,7 @@ def _supersede_all_run_awakeables_in_tx(
             SELECT * FROM human_inbox_items
              WHERE workflow_run_id = ?
                AND status = 'open'
+               AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'incomplete_revocation:%')
             """,
             (run_id,),
         ).fetchall()
