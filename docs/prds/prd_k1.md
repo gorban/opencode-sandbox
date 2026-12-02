@@ -396,7 +396,10 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     - A published `main` analysis counts as newer only if its revision descends from the bound
       commit and upstream `main` still contains it. Another analysis at the bound commit, or an
       older or unrelated revision, fails at every check. A harness change is retried only after
-      the baseline's `main`, policy and measured files match (PR #233 review).
+      the baseline's `main` and policy match and it measured every core (PR #233 review). With
+      the same harness, a baseline for the bound commit must measure exactly the files the
+      trusted tree's inventory lists. A baseline for a newer `main` may add or drop package
+      files, so each one must only be within the include list.
     - The scan job holds a concurrency group per PR (or `main`), so a dispatched retry and a
       producer run never scan the same PR at once (PR #233 review, P3).
   - Fourth attempt, 2026-12-01 (#219 merged as `9a53a0b`): **succeeded, and left on.** The owner
@@ -470,11 +473,60 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     and contract tests.
   - Recommended: yes. Run the coverage interpreter with `-I -B` so the measured run uses the same
     isolation as the normal one.
-- [ ] Other Python modules (`oc-bridge.py`, `oc-opencode-*.py`, the OpenAI and provider modules)
-  follow the existing decision in [prd_o2](prd_o2.md) on expanding `core_coverage.py`. Keep the
-  two lists in step. Add each module to the measured-file allowlist in the same PR that adds it
-  to the measured suites.
-- [ ] `(decision needed)` How Sonar treats Python files that are in scope but not yet measured.
+- [ ] Other Python modules join **by package, each at 100%**, decided by the owner on 2026-12-01
+  (also recorded in [prd_o2](prd_o2.md)). One PR per package adds it and its suites to
+  `PACKAGES` in `core_coverage.py`, removes its directory from `sonar.coverage.exclusions`, and
+  brings every file in it to 100% of lines and branches. The owner merges one at a time, each
+  with green CI.
+  - Measured locally on 2026-12-01, with the CI suites under Coverage.py (lines and branches
+    combined, a lower bound because subprocesses are not traced): about 38,000 statements of
+    production Python, about 79% covered. Sonar then imported 761 statements, from the two cores.
+  - Order, smallest gap first. Coverage at the start is in brackets:
+    - [x] `oc_claude` [94%] (`sonar-coverage-oc-claude`).
+    - [ ] `oc_providers` [92.5%]. `test_standing_approval.py` writes under `/tmp`, which the
+      measurement container now provides.
+    - [ ] `oc_google` [88.7%].
+    - [ ] `oc_workflow` [85.6%]. Its probe suite needs `git`, which the Debian image has.
+    - [ ] `tools` [74%], `oc_openai` [74%] and `oc_orchestrator` [65%], which need the most new
+      tests: `oc_openai/managed/*` is at 17–47%.
+    - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
+      in-process tests first.
+    - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).
+  - The measurement container had to match the CI runner first. The first container was a
+    minimal Alpine image that ran the suites as root, with a read-only `/tmp` and `/dev/shm`, no
+    `git` and no `/usr/bin` coreutils. Three of the six `oc_claude` suites failed in it, and
+    `oc_providers` and `oc_workflow` had a failing suite each. It is now the pinned
+    `python:3.12-bookworm` image. The suites run as an unprivileged user mapped from the runner
+    user (`--userns=keep-id`), with private tmpfs `/tmp` and `/dev/shm`, still with no network,
+    no capabilities and a read-only tree and inputs. Limits rose to 256 processes, 2 GB and
+    10 minutes.
+  - The `Python coverage baseline` job now runs this same container on every PR, with no token
+    (`tools/ci/coverage_check.py`). It fails below 100% on a measured package, or when the
+    consumer could not measure the PR. So each package PR proves the measurement before merge,
+    on the runner's own Podman. The job stays advisory unless the owner makes it required.
+  - The report must hold every module of a measured package. A module that no measured suite
+    imports is missing, and the run fails. A module that holds no statements, such as a
+    docstring-only `__init__.py`, is accepted without lines and left out of the counters. Each
+    root core must still have its own branch data (PR #229 review, P2).
+  - The inventory of measured files refuses a link anywhere in a measured package, including a
+    linked package directory, and anything but regular files and directories. One budget is
+    shared by all measured packages: 5,000 entries of any kind, charged as each entry streams in
+    so a very wide directory is refused without being listed whole, and 32 MB of Python source.
+    Other files count as entries but not as bytes. The inventory opens the checkout once, each
+    package as one component relative to it, and every directory below through its open parent.
+    Each listed name is looked up again relative to that pinned parent when it is opened, with
+    `O_NOFOLLOW`, and its type is checked on the opened descriptor, so a link or special file
+    swapped in after the listing is refused, not followed. The consumer's checkout is already a
+    bounded regular-file tree, but `coverage_check.py` reads an ordinary checkout (PR #229
+    review, P3s).
+  - Two lines of unreachable code were restructured, not excluded: the trailing `raise` in
+    `fixture_protocol.read_answer` and the `parent is None` check in
+    `PinnedProfile.verify_directory`. A contract test rejects `pragma: no cover` in measured files.
+- [x] How Sonar treats Python files that are in scope but not yet measured: **(a)**. It follows
+  from the owner's by-package decision on 2026-12-01: unmeasured packages stay excluded, so
+  they do not fail PRs. The exclusions now list directories, not files, so a new top-level
+  directory counts as unmeasured until it is measured or listed. The C helper in `oc_claude` stays
+  excluded until C coverage is planned.
   - (a) List them in `sonar.coverage.exclusions` in the trusted scanner settings, and remove entries
     as modules join the report. Recommended: the gate stays meaningful on measured code and does
     not fail PRs because of unmeasured files. Each removal is a reviewed scope change. About 1 hour
@@ -734,8 +786,8 @@ source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
 raw = sonar_sandbox.measure(private rootless store, source, trusted tooling, core_coverage)
         # trusted tooling: main's COVERAGE_ENTRY, hash-checked wheel, include list;
         # PYTHON image by digest, --network=none, cap-drop all, source mounted read-only
-coverage = canonical_report(raw, source, CORES)            # rewrites the measured data
-required = changed_cores(source, git_env, merge_base, revision, CORES)   # all cores on main
+coverage = canonical_report(raw, source, measured_files(source))  # rewrites the measured data
+required = changed_cores(source, git_env, merge_base, revision, coverage.metrics)  # all on main
 new_coverable = per measured file, lines added or changed in
         git diff -U0 --no-ext-diff --no-textconv --no-renames merge_base head
         that the canonical report marks coverable           # 0 for documentation-only PRs
@@ -762,9 +814,10 @@ identity = {trusted: B, scanner and python image digests, wheel hash,
 if PR: baseline = wait_for_baseline(B, limit 15 min)
     # the artifact sonar-baseline-<B> whose run is a successful workflow_run run of
     # .github/workflows/sonar-analysis.yml on main with head_sha B; strict JSON <= 16 KiB in an
-    # empty directory; baseline.main == B, policy == policy, measured files match;
+    # empty directory; baseline.main == B, policy == policy, every core measured;
     # then baseline.identity == identity, except that a late-bound B whose harness differs
-    # skips with retry;
+    # skips with retry; then the measured files are the trusted tree's inventory, or for a
+    # late-bound B (a newer tree) all within the include list;
     # latest_main() == (baseline.analysis, B), before and after
     # verify_metrics(Revision(B, B), baseline.measures, all measured files); a proven newer
     # main (it descends from B and upstream main contains it) skips with retry, and any
