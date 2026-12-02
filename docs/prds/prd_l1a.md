@@ -426,6 +426,13 @@ the gap sooner, with the agent's current tools unchanged.
   **every** launch, not only with `-r` or `-P` (as [prd_d1](prd_d1.md) also requires). A pod
   created before the filter is recreated, never reused with its old network options and name
   files.
+- **A failed check while members run.** If the label is stale or the table does not verify while
+  any member of that instance's pod is running (an agent from before the upgrade, a sidecar
+  started by hand), the launcher first stops that pod's members, by exact container ID and only
+  after checking the instance's owner labels. It then applies, verifies and starts again in the
+  order above. If it cannot show that every member stopped, it refuses, reports which ones are
+  still running, and starts nothing. Tests cover a running pre-filter pod, a stale label and a
+  member that will not stop.
 - **Outbound policy, by destination, for every IP protocol** (not only TCP, UDP and ICMP):
   - accept loopback and replies to inbound connections;
   - accept Podman's DNS forward address, on TCP and UDP port 53 only;
@@ -437,7 +444,10 @@ the gap sooner, with the agent's current tools unchanged.
   - refuse the well-known NAT64 prefix `64:ff9b::/96`, which the registry marks globally reachable,
     wherever its embedded IPv4 address is not global (each refused IPv4 block mapped into it), or
     the whole prefix where the host has no NAT64;
-  - refuse the host's own addresses and prefixes on every interface, as read at launch;
+  - refuse the host's own addresses and prefixes on every interface, from a complete snapshot
+    taken at launch (both families, every interface, every address with its prefix length). If the
+    snapshot cannot be read, is partial or does not parse, the launcher compiles no table and
+    refuses to start. Fixture tests cover each of those cases;
   - accept everything else.
 
   The `forward` chain drops everything. The pod is created with `--map-guest-addr none`, so no
@@ -449,6 +459,13 @@ the gap sooner, with the agent's current tools unchanged.
 - **Socket families.** nftables cannot see `AF_VSOCK` or `AF_PACKET`, so I-A includes the
   socket-family seccomp profile (Hardening above) on **every** pod member: the agent, Chromium,
   Postgres, the provider relays and the docker-in-docker sidecar.
+- **Nested containers.** Nested `--network host` containers run in the pod's own namespace, so
+  the table applies to them directly. Nested containers on the sidecar's default network and on
+  Compose bridge networks are expected to cross the same boundary, because their rootless
+  network helper opens its sockets in the pod's namespace. That is a claim to prove for each
+  nested mode the sidecar allows (host, default, bridge, and any other configured helper) before
+  the plan counts it as covered. Until then only host mode is claimed, and a mode without
+  evidence is refused in the sidecar's configuration.
 - **No container in the pod can change the table.** None holds a network-administration right in
   the user namespace that owns the pod's namespace; the sidecar's nested containers get theirs only
   in a child namespace. The canary checks this from each container. Any later design that adds
@@ -478,7 +495,7 @@ profile-lock cleanup container. Each should get `--network=none` or its own narr
 | The host bridge (`.bridge/` files) | files | unchanged | unchanged | unchanged |
 | `-P` publishing (inbound) | pasta | unchanged; replies match the inbound connection | decision 6 | unchanged |
 | docker-in-docker image pulls and builds | direct | direct, public addresses only | proxy settings in the sidecar | as A |
-| docker-in-docker nested containers, Compose bridge networks | nested rootless networking | unchanged; nested traffic passes the same filter | decision 7 | they start, but reach the shim only with extra plumbing (decision 7); nested clients need the proxy settings |
+| docker-in-docker nested containers, Compose bridge networks | nested rootless networking | host mode unchanged and filtered; default and bridge networks once shown to cross the filter, otherwise refused | decision 7 | they start, but reach the shim only with extra plumbing (decision 7); nested clients need the proxy settings |
 | Name resolution | the host's resolver through Podman's DNS forward | unchanged; internal names still resolve, their addresses are refused | none in the sandbox; the relay resolves | as A |
 | Operator permits | none needed | address or prefix, optional port; a name only as resolved at launch | names, addresses, ports, host services (decision 5) | as A |
 
@@ -833,7 +850,9 @@ and a rough time, including cons of the recommended one.
     LAN neighbours outside the launch-time prefix set, later host addresses and network-specific
     NAT64 prefixes stay open until the relay; DNS still reaches the host's resolver and reveals
     internal names; every start and attach path (setup only, relaunch, shell attach, managed
-    hand-off) must verify first; needs `nft` on the host; Linux first. Time: 4 to 6 working days
+    hand-off) must verify first, and running members are stopped or the launch refused when it
+    fails; nested Compose bridge networks stay refused until shown to cross the filter; needs
+    `nft` on the host; Linux first. Time: 4 to 6 working days
     including stubbed and real-host tests, plus Gate 1 and Gate 2 rounds.
   - **I-B. pasta options only** (`--map-guest-addr none`, an outbound interface binding or
     IPv4-only). Pros: half a day to a day; no new mechanism. Cons: the LAN and routed intranet stay
@@ -998,7 +1017,10 @@ and a rough time, including cons of the recommended one.
 - [ ] Interim pod filter, if decision 1a picks I-A (feature PR from current `main`, after its
       Gate 1): infra-first start, apply, read back and refuse-on-mismatch in `oc-sandbox` on every
       start and attach path (setup only, relaunch, shell attach, a stopped pod) and in the managed
-      hand-off; the configuration-label bump that recreates older pods; the same for the OpenAI
+      hand-off; the configuration-label bump that recreates older pods; the stop-or-refuse path
+      for running members when the check fails; the complete host-address snapshot with refusal
+      on a partial or unreadable one; per-mode evidence that nested traffic crosses the filter;
+      the same for the OpenAI
       shell proof's pods; stubbed `tests/security.sh` cases for apply, verify and refusal on each
       path, each failing on the previous commit; a
       `tests/parallel.sh` case that runs the canary from the agent, Chromium, a nested
