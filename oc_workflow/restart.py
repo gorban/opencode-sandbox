@@ -34,6 +34,7 @@ from oc_workflow.errors import (
     ERR_STALE_GRANT_GENERATION_OR_LEASE,
     ERR_STALE_SUPERVISOR_EPOCH,
     ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
+    ERR_SUPERVISION_DISPATCH_RECONCILE,
     ERR_UNSUPPORTED_ROLE,
     WorkflowAuthError,
     WorkflowDegradedError,
@@ -55,10 +56,13 @@ from oc_workflow.ports import (
     LaneCaps,
     MAX_BATCH_CARD_ACTIVE_RUNS,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
+    OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
     OperatorSession,
     Principal,
     ResumedGrantSpec,
     Role,
+    SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SUPERVISION_METERED_EFFECTS,
     WorkflowLeasePort,
     WorkflowResumeBatchCard,
     WorkflowResumeBatchEntry,
@@ -87,9 +91,15 @@ from oc_workflow.store import (
     verify_sqlite_schema_hygiene,
     verify_workflow_event_chain,
 )
+from oc_workflow.supervision_policy import (
+    QuotaLedgerPort,
+    release_reserving_dispatch_in_tx,
+)
+from oc_workflow.supervision_schema import verify_supervision_snapshot_integrity
 
 _REASON_LEASE_RECONFIRM = "lease_reconfirm_required"
 _REASON_NEEDS_RECONCILE = "needs_reconcile"
+_REASON_SUPERVISION_DISPATCH_RECONCILE = "supervision_dispatch_reconcile"
 _REASON_DIGEST_MISMATCH = "digest_mismatch"
 _REASON_OPERATOR_PAUSED = "operator_paused"
 _AUTONOMY_OBSERVE_ONLY = "observe_only"
@@ -104,6 +114,7 @@ PAUSE_REASONS: frozenset[str] = frozenset(
     {
         _REASON_LEASE_RECONFIRM,
         _REASON_NEEDS_RECONCILE,
+        _REASON_SUPERVISION_DISPATCH_RECONCILE,
         _REASON_DIGEST_MISMATCH,
         _REASON_OPERATOR_PAUSED,
     }
@@ -392,7 +403,7 @@ def _has_exclusive_lane_lease_in_tx(conn: sqlite3.Connection, run_id: str) -> bo
     return row is not None
 
 
-def _has_uncertain_steps_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
+def _has_uncertain_workflow_steps_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
     row = conn.execute(
         """
         SELECT 1
@@ -404,6 +415,29 @@ def _has_uncertain_steps_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
         (run_id,),
     ).fetchone()
     return row is not None
+
+
+def _has_uncertain_supervision_dispatches_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1
+          FROM supervision_dispatch_log
+         WHERE run_id = ?
+           AND (
+               status IN ('in_flight', 'uncertain')
+               OR settlement_status = 'pending'
+           )
+         LIMIT 1
+        """,
+        (run_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _has_uncertain_steps_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
+    return _has_uncertain_workflow_steps_in_tx(
+        conn, run_id
+    ) or _has_uncertain_supervision_dispatches_in_tx(conn, run_id)
 
 
 def _verify_run_snapshot_in_tx(
@@ -426,7 +460,12 @@ def _verify_run_snapshot_in_tx(
     ):
         return None
     plan_json = str(snap["plan_json"])
-    if not verify_snapshot_integrity(
+    verifier = (
+        verify_supervision_snapshot_integrity
+        if str(run["semantics_version"]) == SEMANTICS_VERSION_WAVE2_SUPERVISION
+        else verify_snapshot_integrity
+    )
+    if not verifier(
         plan_json,
         expected_plan_digest=plan_digest,
         expected_spec_digest=str(run["spec_digest"]),
@@ -492,12 +531,42 @@ def _lease_caps_are_zero_dollar(caps: Mapping[str, Any]) -> bool:
     return _plan_limits_are_zero_dollar(caps)
 
 
+def _supervision_plan_is_zero_dollar(
+    lock_dict: Mapping[str, Any],
+    plan_body: Mapping[str, Any],
+    caps: Mapping[str, Any],
+    plan_limits: Mapping[str, Any],
+    raw_effects: list[Any],
+) -> bool:
+    if (
+        lock_dict.get("is_metered") is not False
+        or plan_body.get("is_metered") is not False
+        or lock_dict.get("route_kind") != "synthetic"
+    ):
+        return False
+    if not set(raw_effects).issubset(OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS):
+        return False
+    flat_caps = _normalize_caps_dict(caps)
+    if not (
+        _is_zero_int(flat_caps.get("max_decisions_spend_microusd"))
+        and _is_zero_int(flat_caps.get("max_blind_check_spend_microusd"))
+        and _is_zero_int(plan_limits.get("max_decisions_spend_microusd"))
+        and _is_zero_int(plan_limits.get("max_blind_check_spend_microusd"))
+    ):
+        return False
+    if "max_total_nudges_per_run" in flat_caps and not _is_zero_int(
+        flat_caps["max_total_nudges_per_run"]
+    ):
+        return False
+    return True
+
+
 def _satisfies_zero_dollar_observe_only_in_tx(
     conn: sqlite3.Connection,
     run: Mapping[str, Any],
     lock_dict: Mapping[str, Any],
 ) -> bool:
-    """Strict Wave 1 $0 observe_only auto-resume predicate."""
+    """Strict $0 observe_only auto-resume predicate (Wave 1 and Wave 2A offline supervision)."""
     if str(run["autonomy"]) != _AUTONOMY_OBSERVE_ONLY or int(run["is_exclusive"]) != 0:
         return False
     if _has_exclusive_lane_lease_in_tx(conn, str(run["run_id"])):
@@ -517,8 +586,6 @@ def _satisfies_zero_dollar_observe_only_in_tx(
     raw_effects = plan_body.get("reachable_effects")
     if not isinstance(raw_effects, list) or any(type(e) is not str for e in raw_effects):
         return False
-    if not set(raw_effects).issubset(OBSERVE_ONLY_ALLOWED_EFFECTS):
-        return False
     try:
         caps = _parse_json_object(str(run[_COL_LEASE_CAPS_JSON]), _COL_LEASE_CAPS_JSON)
     except WorkflowStoreError:
@@ -526,7 +593,79 @@ def _satisfies_zero_dollar_observe_only_in_tx(
     plan_limits = plan_body.get("limits")
     if not isinstance(plan_limits, Mapping):
         return False
+    if str(run["semantics_version"]) == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        return _supervision_plan_is_zero_dollar(lock_dict, plan_body, caps, plan_limits, raw_effects)
+    if not set(raw_effects).issubset(OBSERVE_ONLY_ALLOWED_EFFECTS):
+        return False
     return _lease_caps_are_zero_dollar(caps) and _plan_limits_are_zero_dollar(plan_limits)
+
+
+def _metered_supervision_budget_ok(
+    raw_effects: Sequence[str],
+    caps: Mapping[str, Any],
+    usage: Mapping[str, Any],
+) -> bool:
+    """Verify positive caps for reachable live model effects and remaining headroom."""
+    max_dec = _strict_nonneg_int(caps, "max_decisions_spend_microusd")
+    max_bc = _strict_nonneg_int(caps, "max_blind_check_spend_microusd")
+    if "call_decisions_model" in raw_effects and max_dec == 0:
+        return False
+    if "call_blind_check_model" in raw_effects and max_bc == 0:
+        return False
+    dec_used = _strict_nonneg_int(usage, "decisions_spend_microusd") + _strict_nonneg_int(
+        usage, "decisions_reserved_microusd"
+    )
+    bc_used = _strict_nonneg_int(usage, "blind_check_spend_microusd") + _strict_nonneg_int(
+        usage, "blind_check_reserved_microusd"
+    )
+    if (max_dec > 0 and dec_used >= max_dec) or (max_bc > 0 and bc_used >= max_bc):
+        return False
+    return True
+
+
+def _satisfies_auto_resume_metered_supervision_in_tx(
+    conn: sqlite3.Connection,
+    run: Mapping[str, Any],
+    lock_dict: Mapping[str, Any],
+    *,
+    boot_id: str | None,
+) -> bool:
+    """Same-boot auto-resume check for metered observe_only supervision when opted in."""
+    if str(run["semantics_version"]) != SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        return False
+    if str(run["autonomy"]) != _AUTONOMY_OBSERVE_ONLY or int(run["is_exclusive"]) != 0:
+        return False
+    run_id = str(run["run_id"])
+    if _has_exclusive_lane_lease_in_tx(conn, run_id) or _has_uncertain_steps_in_tx(conn, run_id):
+        return False
+    plan_body = lock_dict.get("plan_body")
+    if (
+        not isinstance(plan_body, Mapping)
+        or lock_dict.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
+        or plan_body.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
+        or plan_body.get("auto_resume_metered_observe_only") is not True
+    ):
+        return False
+    raw_effects = plan_body.get("reachable_effects")
+    if (
+        not isinstance(raw_effects, list)
+        or any(type(e) is not str for e in raw_effects)
+        or not set(raw_effects).issubset(
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
+        )
+    ):
+        return False
+    lease_boot = run.get("lease_boot_id")
+    if boot_id is None or lease_boot is None or not _ascii_digest_equal(lease_boot, boot_id):
+        return False
+    try:
+        caps = _normalize_caps_dict(
+            _parse_json_object(str(run[_COL_LEASE_CAPS_JSON]), _COL_LEASE_CAPS_JSON)
+        )
+        usage = _parse_json_object(str(run["cumulative_usage_json"]), "cumulative_usage_json")
+    except WorkflowStoreError:
+        return False
+    return _metered_supervision_budget_ok(raw_effects, caps, usage)
 
 
 def _suspend_and_coalesce_timers_in_tx(
@@ -1111,6 +1250,126 @@ def verify_callback_fence_in_tx(
     )
 
 
+def _settle_verified_pending_dispatches_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    boot_now_us: int,
+    quota_ledger: QuotaLedgerPort,
+) -> None:
+    pending_rows = conn.execute(
+        """
+        SELECT dispatch_id, reservation_id, reserved_microusd, actual_cost_microusd
+          FROM supervision_dispatch_log
+         WHERE status IN ('settled', 'settled_unknown_outcome')
+           AND settlement_status = 'pending'
+        """
+    ).fetchall()
+    for row in pending_rows:
+        res_id = row["reservation_id"]
+        billed = (
+            int(row["actual_cost_microusd"])
+            if row["actual_cost_microusd"] is not None
+            else int(row["reserved_microusd"])
+        )
+        try:
+            if res_id is not None:
+                quota_ledger.settle(str(res_id), actual_cost_microusd=billed)
+        except Exception:
+            continue
+        conn.execute(
+            """
+            UPDATE supervision_dispatch_log
+               SET settlement_status = 'settled',
+                   actual_cost_microusd = ?,
+                   updated_at_us = ?
+             WHERE dispatch_id = ?
+            """,
+            (billed, boot_now_us, str(row["dispatch_id"])),
+        )
+
+
+def _release_reserving_ledger_best_effort(
+    quota_ledger: QuotaLedgerPort,
+    *,
+    dispatch_id: str,
+    reservation_id: object,
+) -> None:
+    try:
+        if reservation_id is not None:
+            quota_ledger.release(str(reservation_id))
+            return
+        release_by_key = getattr(quota_ledger, "release_by_idempotency_key", None)
+        if callable(release_by_key):
+            release_by_key(dispatch_id)
+    except Exception:
+        return
+
+
+def _reconcile_supervision_dispatches_at_boot_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    boot_now_us: int,
+    quota_ledger: QuotaLedgerPort | None = None,
+) -> set[str]:
+    """Release reserving rows, settle verified pending rows, and fence crash-abandoned in_flight dispatches."""
+    reserving_rows = conn.execute(
+        """
+        SELECT dispatch_id, run_id, call_kind, reservation_id, reserved_microusd
+          FROM supervision_dispatch_log
+         WHERE status = 'reserving'
+        """
+    ).fetchall()
+    for row in reserving_rows:
+        dispatch_id = str(row["dispatch_id"])
+        if quota_ledger is not None:
+            _release_reserving_ledger_best_effort(
+                quota_ledger,
+                dispatch_id=dispatch_id,
+                reservation_id=row["reservation_id"],
+            )
+        release_reserving_dispatch_in_tx(
+            conn,
+            dispatch_id=dispatch_id,
+            run_id=str(row["run_id"]),
+            call_kind="system1" if str(row["call_kind"]) == "system1" else "blind_check",
+            reserved_microusd=int(row["reserved_microusd"]),
+            now_wall_us=boot_now_us,
+        )
+    if quota_ledger is not None:
+        _settle_verified_pending_dispatches_in_tx(
+            conn, boot_now_us=boot_now_us, quota_ledger=quota_ledger
+        )
+    in_flight_rows = conn.execute(
+        """
+        SELECT dispatch_id, run_id
+          FROM supervision_dispatch_log
+         WHERE status = 'in_flight'
+        """
+    ).fetchall()
+    uncertain_run_ids: set[str] = set()
+    for row in in_flight_rows:
+        conn.execute(
+            """
+            UPDATE supervision_dispatch_log
+               SET status = 'uncertain',
+                   updated_at_us = ?
+             WHERE dispatch_id = ?
+            """,
+            (boot_now_us, str(row["dispatch_id"])),
+        )
+        uncertain_run_ids.add(str(row["run_id"]))
+    for row in conn.execute(
+        """
+        SELECT DISTINCT run_id
+          FROM supervision_dispatch_log
+         WHERE status = 'uncertain'
+            OR (status IN ('settled', 'settled_unknown_outcome') AND settlement_status = 'pending')
+        """
+    ).fetchall():
+        uncertain_run_ids.add(str(row["run_id"]))
+    return uncertain_run_ids
+
+
 class WorkflowRestartController:
     """Host-side Section 4 Option A restart, boot barrier, batched resume, and fence controller."""
 
@@ -1125,12 +1384,14 @@ class WorkflowRestartController:
         wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
         card_ttl_us: int = DEFAULT_RESUME_CARD_TTL_US,
         require_clean_shutdown_guard: bool | None = None,
+        quota_ledger: QuotaLedgerPort | None = None,
     ) -> None:
         self.store = store
         self.staging = staging
         self.lease_port = lease_port
         self.clock = clock
         self.degraded_port = degraded_port
+        self.quota_ledger = quota_ledger
         self.wake_grace_us = require_strict_int(wake_grace_us, label="wake_grace_us", min_value=0)
         self.card_ttl_us = require_strict_int(card_ttl_us, label="card_ttl_us", min_value=1)
         self.require_clean_shutdown_guard: bool = (
@@ -1410,12 +1671,16 @@ class WorkflowRestartController:
             uncertain_run_ids, fenced_step_keys = _fence_leased_steps_in_tx(
                 conn, boot_now_us=boot_now_us
             )
+            supervision_uncertain_ids = _reconcile_supervision_dispatches_at_boot_in_tx(
+                conn, boot_now_us=boot_now_us, quota_ledger=self.quota_ledger
+            )
             failed_staging_run_ids, failed_digests = self._fail_staging_runs_in_tx(
                 conn, boot_now_us=boot_now_us
             )
             auto_resumed_rows, paused_ids, revoked_ids = self._process_active_runs_at_boot_in_tx(
                 conn,
                 uncertain_run_ids=uncertain_run_ids,
+                supervision_uncertain_ids=supervision_uncertain_ids,
                 boot_now_us=boot_now_us,
                 boot_boottime_us=boot_after_us,
                 boot_id=current_boot_id,
@@ -1505,11 +1770,13 @@ class WorkflowRestartController:
         conn: sqlite3.Connection,
         *,
         uncertain_run_ids: set[str],
+        supervision_uncertain_ids: set[str] | None = None,
         boot_now_us: int,
         boot_boottime_us: int | None = None,
         boot_id: str | None = None,
         unclean_prior_session: bool = False,
     ) -> tuple[list[tuple[Mapping[str, Any], int]], list[str], list[str]]:
+        sup_uncertain = supervision_uncertain_ids or set()
         rows = conn.execute(
             """
             SELECT *
@@ -1526,6 +1793,7 @@ class WorkflowRestartController:
                 conn,
                 run,
                 uncertain_run_ids=uncertain_run_ids,
+                supervision_uncertain_ids=sup_uncertain,
                 boot_now_us=boot_now_us,
                 boot_boottime_us=boot_boottime_us,
                 boot_id=boot_id,
@@ -1547,6 +1815,7 @@ class WorkflowRestartController:
         run: Mapping[str, Any],
         *,
         uncertain_run_ids: set[str],
+        supervision_uncertain_ids: set[str] | None = None,
         boot_now_us: int,
         boot_boottime_us: int | None = None,
         boot_id: str | None = None,
@@ -1588,9 +1857,17 @@ class WorkflowRestartController:
         needs_reconcile = (
             unclean_prior_session
             or run_id in uncertain_run_ids
-            or _has_uncertain_steps_in_tx(conn, run_id)
+            or _has_uncertain_workflow_steps_in_tx(conn, run_id)
         )
-        boot_add = {_REASON_NEEDS_RECONCILE} if needs_reconcile else set()
+        sup_reconcile = (
+            (supervision_uncertain_ids is not None and run_id in supervision_uncertain_ids)
+            or _has_uncertain_supervision_dispatches_in_tx(conn, run_id)
+        )
+        boot_add: set[str] = set()
+        if needs_reconcile:
+            boot_add.add(_REASON_NEEDS_RECONCILE)
+        if sup_reconcile:
+            boot_add.add(_REASON_SUPERVISION_DISPATCH_RECONCILE)
         lock_dict = _verify_run_snapshot_in_tx(conn, run)
         if lock_dict is None:
             _pause_run_in_tx(
@@ -1631,6 +1908,7 @@ class WorkflowRestartController:
             lock_dict=lock_dict,
             boot_add=boot_add,
             boot_now_us=boot_now_us,
+            boot_id=boot_id,
         )
 
     def _decide_auto_resume_or_pause_in_tx(
@@ -1641,16 +1919,21 @@ class WorkflowRestartController:
         lock_dict: Mapping[str, Any],
         boot_add: set[str],
         boot_now_us: int,
+        boot_id: str | None = None,
     ) -> tuple[Literal["auto_resumed", "paused"], int]:
         run_id = str(run["run_id"])
         existing_reasons = _parse_pause_reasons(str(run["pause_reasons_json"])) | boot_add
         is_zero_dollar = _satisfies_zero_dollar_observe_only_in_tx(conn, run, lock_dict)
+        is_metered_auto_resume = _satisfies_auto_resume_metered_supervision_in_tx(
+            conn, run, lock_dict, boot_id=boot_id
+        )
         blocking = existing_reasons & {
             _REASON_NEEDS_RECONCILE,
+            _REASON_SUPERVISION_DISPATCH_RECONCILE,
             _REASON_DIGEST_MISMATCH,
             _REASON_OPERATOR_PAUSED,
         }
-        if is_zero_dollar and not blocking:
+        if (is_zero_dollar or is_metered_auto_resume) and not blocking:
             fresh_gen = allocate_generations_in_tx(conn, count=1)[0]
             conn.execute(
                 """
@@ -1680,7 +1963,10 @@ class WorkflowRestartController:
 
         add_reasons = (
             set(boot_add)
-            if (is_zero_dollar and _REASON_OPERATOR_PAUSED in existing_reasons)
+            if (
+                (is_zero_dollar or is_metered_auto_resume)
+                and _REASON_OPERATOR_PAUSED in existing_reasons
+            )
             else (boot_add | {_REASON_LEASE_RECONFIRM})
         )
         _pause_run_in_tx(
@@ -2035,8 +2321,10 @@ class WorkflowRestartController:
             excl.add("lease_expired")
         if _verify_run_snapshot_in_tx(conn, run) is None:
             excl.add(_REASON_DIGEST_MISMATCH)
-        if _has_uncertain_steps_in_tx(conn, str(run["run_id"])):
+        if _has_uncertain_workflow_steps_in_tx(conn, str(run["run_id"])):
             excl.add(_REASON_NEEDS_RECONCILE)
+        if _has_uncertain_supervision_dispatches_in_tx(conn, str(run["run_id"])):
+            excl.add(_REASON_SUPERVISION_DISPATCH_RECONCILE)
         # A paused row always carries a reason (workflow_runs CHECK), so a run without
         # lease_reconfirm_required always has another reason here and is held apart.
         excl.update(reasons - {_REASON_LEASE_RECONFIRM})
@@ -2930,6 +3218,11 @@ class WorkflowRestartController:
             raise WorkflowPolicyError(ERR_SNAPSHOT_INTEGRITY_FAILED, "Run blocked by digest_mismatch")
         if _REASON_NEEDS_RECONCILE in reasons:
             raise WorkflowPolicyError(ERR_RECONCILE_REQUIRED, "Run requires operator reconciliation")
+        if _REASON_SUPERVISION_DISPATCH_RECONCILE in reasons:
+            raise WorkflowPolicyError(
+                ERR_SUPERVISION_DISPATCH_RECONCILE,
+                "Run requires operator supervision dispatch reconciliation",
+            )
         if _REASON_LEASE_RECONFIRM in reasons:
             raise WorkflowPolicyError(
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
