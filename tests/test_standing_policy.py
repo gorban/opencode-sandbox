@@ -12,15 +12,16 @@ from unittest.mock import patch
 
 from oc_providers.config import ProviderConfigError, _parse_standing_policy_config
 from oc_providers.standing_approval import _LOCK, _RECEIPT
+from oc_providers.contracts import ProviderIntegrityError
 from oc_providers.standing_policy import (
-    Completion, Decision, Proposal, RuleRequest, StandingPolicyStore, State, _control,
+    Completion, Decision, Proposal, RuleRequest, StandingPolicyStore, State, Transaction, _control, _Intent,
 )
 from oc_providers.standing_policy_fs import (
     CONTROL, INTENT, PAYLOAD, REPAIR_STAGING, STAGING, ObjectIdentity, PinnedStore,
 )
 from oc_providers.standing_policy_records import (
     Billing, BillingConsent, ChargeTerms, ConfigObservation, ConfigSeal, CredentialIdentity,
-    ExposureLimits, ExposureObservation, PolicyError, Registration, RouteRule,
+    ExposureLimits, ExposureObservation, PolicyError, Registration, RouteRule, decode_rules, digest,
 )
 
 
@@ -1240,3 +1241,134 @@ class StandingPolicyTests(unittest.TestCase):
         self.deny(rule, store=self.restart())
         self.store.accept(tx, foreground=self.continuity.owner)
         self.deny(rule)
+
+
+    def test_intent_at_its_digest_must_still_decode(self):
+        head = self.provision()
+        proposal = Proposal("publish", head, _control((), 1), ("key",))
+        for raw in (b"{}", b"not json", b"[]"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(PolicyError, "policy_corrupt_intent"):
+                _Intent.decode(raw, Transaction(proposal, "nonce", None, digest(raw)))
+
+    def test_provisioning_reports_storage_and_integrity_failures_as_policy_errors(self):
+        for error, code in ((OSError("injected"), "policy_storage_unavailable"),
+                            (ProviderIntegrityError("injected_integrity"), "injected_integrity")):
+            with self.subTest(code=code), patch.object(PinnedStore, "open", side_effect=error), \
+                    self.assertRaises(PolicyError) as raised:
+                self.provision()
+            self.assertEqual(str(raised.exception), code)
+
+    def test_an_unreadable_config_denies_and_retires_the_rule(self):
+        self.provision()
+        rule = self.rule()
+        self.approve(rule)
+        with patch.object(self.store._config, "read", side_effect=OSError("injected")):
+            self.deny(rule)
+        self.assertTrue(self.store.snapshot().head.control.no_grants)
+
+    def test_explicit_config_retirement_removes_rules_for_an_older_config(self):
+        self.provision()
+        rule = self.rule()
+        self.approve(rule)
+        self.store.retire_stale_config()
+        self.assertEqual(self.store.snapshot().rules, (rule,))
+        self.configure(OPENAI_CONFIG + b"\n# edited\n")
+        self.store.retire_stale_config()
+        self.assertTrue(self.store.snapshot().head.control.no_grants)
+
+    def test_billing_retirement_for_a_scope_without_rules_observes_nothing(self):
+        self.provision()
+        rule = self.rule()
+        self.approve(rule)
+        seen = []
+        self.observations.hook = seen.append
+        self.store.retire_stale_billing("billing-scope-without-rules")
+        self.assertEqual((seen, self.store.snapshot().rules), ([], (rule,)))
+
+    def test_an_unknown_payload_during_a_pending_transaction_blocks_recovery(self):
+        self.provision()
+        rule = self.rule()
+        self.prepare(rule)
+        payload = self.policy / PAYLOAD
+        replacement = self.policy / "replacement"
+        replacement.write_bytes(payload.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(payload)
+        with self.assertRaisesRegex(PolicyError, "policy_recovery_record_unverified"):
+            self.restart().recover()
+
+    def test_repair_interrupted_after_its_control_is_staged_resumes(self):
+        self.provision()
+        rule = self.rule()
+        self.continuity.hook = self.crash("prefix")
+        with self.assertRaises(PolicyError):
+            self.prepare(rule)
+        self.continuity.hook = no_op
+        with self.interrupt_rename_of(REPAIR_STAGING[CONTROL]), self.assertRaises(PolicyError):
+            self.restart().recover()
+        self.assertTrue((self.policy / REPAIR_STAGING[CONTROL]).exists())
+        self.assertTrue(self.restart().recover().repaired)
+        self.assertFalse((self.policy / REPAIR_STAGING[CONTROL]).exists())
+        self.deny(rule, store=self.restart())
+
+    def interrupt_rename_of(self, staging):
+        rename = os.replace
+
+        def interrupt(source, target, **kwargs):
+            if source == staging:
+                raise OSError(f"{staging} rename interrupted")
+            return rename(source, target, **kwargs)
+
+        return patch("oc_providers.standing_policy_fs.os.replace", side_effect=interrupt)
+
+    def accepted_with_control_rename_lost(self, rule):
+        """Accept a publication whose payload was installed but whose control rename failed."""
+        transaction = self.prepare(rule)
+        with self.interrupt_rename_of(STAGING[CONTROL]), self.assertRaises(PolicyError):
+            self.store.accept(transaction, foreground=self.continuity.owner)
+        return transaction
+
+    def test_installed_records_without_a_recorded_acceptance_are_not_completed(self):
+        self.provision()
+        rule = self.rule()
+        transaction = self.prepare(rule)
+        self.continuity.hook = self.crash("before_finish")
+        with self.assertRaises(PolicyError):
+            self.store.accept(transaction, foreground=self.continuity.owner)
+        self.continuity.hook = no_op
+        self.assertFalse((self.policy / INTENT).exists())
+        current = self.continuity.current
+        self.continuity.current = replace(current, pending=replace(current.pending, decision=Decision.OPEN))
+        with self.assertRaisesRegex(PolicyError, "policy_recovery_unresolved"):
+            self.restart().recover()
+        self.deny(rule, store=self.restart())
+
+    def test_a_lost_intent_and_lost_staged_control_leave_recovery_unresolved(self):
+        self.provision()
+        rule = self.rule()
+        self.accepted_with_control_rename_lost(rule)
+        (self.policy / INTENT).unlink()
+        (self.policy / STAGING[CONTROL]).unlink()
+        with self.assertRaisesRegex(PolicyError, "policy_recovery_unresolved"):
+            self.restart().recover()
+        self.deny(rule, store=self.restart())
+
+    def test_a_staged_repair_payload_completes_recovery_after_the_intent_is_lost(self):
+        self.provision()
+        rule = self.rule()
+        transaction = self.accepted_with_control_rename_lost(rule)
+        with self.interrupt_rename_of(REPAIR_STAGING[PAYLOAD]), self.assertRaises(PolicyError):
+            self.restart().recover(transaction)
+        self.assertTrue((self.policy / REPAIR_STAGING[PAYLOAD]).exists())
+        (self.policy / INTENT).unlink()
+        self.assertTrue(self.restart().recover(transaction).repaired)
+        self.assertFalse((self.policy / REPAIR_STAGING[PAYLOAD]).exists())
+        self.deny(rule, store=self.restart())
+
+
+class PolicyRecordDecodingTests(unittest.TestCase):
+    def test_corrupt_rule_payloads_are_one_refusal(self):
+        for raw in (b"{}", b'{"rules": [{"kind": "openai"}]}', b'{"rules": 5}', b"[" * 100_000, b"\xff"):
+            with self.subTest(raw=raw[:24]), self.assertRaises(PolicyError) as caught:
+                decode_rules(raw)
+            self.assertEqual(str(caught.exception), "policy_corrupt_payload")

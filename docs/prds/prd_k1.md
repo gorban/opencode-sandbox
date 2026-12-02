@@ -483,8 +483,16 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     production Python, about 79% covered. Sonar then imported 761 statements, from the two cores.
   - Order, smallest gap first. Coverage at the start is in brackets:
     - [x] `oc_claude` [94%] (`sonar-coverage-oc-claude`).
-    - [ ] `oc_providers` [92.5%]. `test_standing_approval.py` writes under `/tmp`, which the
-      measurement container now provides.
+    - [x] `oc_providers` [92.5%] (`sonar-coverage-oc-providers`). The measurement now sets
+      `TMPDIR=/tmp`. With the earlier `TMPDIR=/measure`, a world-writable tmpfs that is not
+      `/tmp`, the config directory walk refused every scratch directory as unprotected. That walk
+      trusts a world-writable parent only at the sticky `/tmp`, as on the runner. One unreachable
+      check was removed: no two canonical labels normalize alike, and TOML keys are unique.
+      In the container, the member refusals in the profile set parser showed as uncovered,
+      although the tests passed. Coverage.py's Python tracer on Python 3.12 drops the last arc of a
+      raising function called from a generator expression. A direct test of the member parser
+      covers them. A lock race in the standing approval writer was covered only by timing, so a
+      direct test now covers it.
     - [ ] `oc_google` [88.7%].
     - [ ] `oc_workflow` [85.6%]. Its probe suite needs `git`, which the Debian image has.
     - [ ] `tools` [74%], `oc_openai` [74%] and `oc_orchestrator` [65%], which need the most new

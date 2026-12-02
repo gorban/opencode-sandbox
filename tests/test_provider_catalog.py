@@ -484,6 +484,8 @@ class ProviderCatalogTests(unittest.TestCase):
         )
         with self.assertRaises(ProviderIntegrityError):
             open_cm.__enter__()
+        self.assertIs(open_cm.__exit__(None, None, None), False)
+        self.assertIsNone(unqual.active_label())
         disc_cm = unqual.open_discovery_slot(
             unqual_pf,
             slot_index=0, slot_root=tmp_root, port=8401, worker_token="tok",
@@ -789,6 +791,8 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
         for broken in (replace(policy, store="e" * 64),
                        replace(policy, head=replace(policy.head, revision=1)),
                        replace(policy, rules=()),
+                       # A repeated rule cannot be encoded, so it never matches the head.
+                       replace(policy, rules=(self.rule(), self.rule())),
                        PolicySnapshot(policy.head, policy.rules),
                        PolicyError("private-diagnostic-marker")):
             with self.subTest(value=type(broken)):
@@ -1090,3 +1094,300 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _ready(spec, models=("gpt-6.2-sol",), *, hold=None, handle=None, policy="sub"):
+    return InstancePreflight(spec, ReadinessState.READY, models, exposure_hold=hold, route_policy=policy, handle=handle)
+
+
+def _launch(adapters, *, config=None, provider_filter="", terminal=None, **extra):
+    return plan_interactive_launch(
+        instance_name="default", cwd="construct", provider_filter=provider_filter, cli_ui_mode="default",
+        config=config, adapters=adapters, terminal=terminal or _FakeTerminal(), **extra,
+    )
+
+
+def _config(*instances, defaults=None, launch=None):
+    return ProviderConfig(instances=instances, provider_defaults=defaults or {}, launch=launch or LaunchDefaults())
+
+
+class _PreparedAdapter(_FakeAdapter):
+    requires_prepared_grant = True
+
+
+class CatalogRefusalTests(unittest.TestCase):
+    """Every refusal in launch planning, and the routes it accepts without providers.toml."""
+
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(LaunchRefusedError) as caught:
+            call(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code)
+        return caught.exception
+
+    def test_provider_filter_refuses_empty_unknown_and_malformed_targets(self):
+        parse = provider_catalog.parse_provider_filter
+        for raw, code in (("", "invalid_provider_filter"), (None, "invalid_provider_filter"),
+                          ("mistral/personal", "unsupported_provider"),
+                          ("openai/Not A Label", "invalid_provider_filter")):
+            with self.subTest(raw=raw):
+                self.refused(code, parse, raw)
+        self.assertEqual(parse("claude/work"), ("claude", "work"))
+
+    def test_display_name_and_picker_rows_refuse_unknown_prefix_and_invalid_slug(self):
+        item = _ready(_spec("openai", "personal"))
+        with patch.dict(provider_catalog.PROVIDER_DISPLAY_PREFIX, clear=True), \
+                self.assertRaises(ProviderIntegrityError):
+            expected_provider_display_name(item, "personal")
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            project_picker_rows((_ready(_spec("openai", "personal"), ("bad slug!",)),))
+        self.assertEqual(caught.exception.code, "invalid_model_slug")
+
+    def test_bare_narrowing_uses_the_configured_default_or_refuses_without_one(self):
+        spec = _spec("openai", "work")
+        adapters = {"openai": _FakeAdapter("openai", preflights={"work": _ready(spec)})}
+        plan = _launch(adapters, config=_config(spec, defaults={"openai": "work"}), provider_filter="openai")
+        self.assertEqual(plan.initial_provider_id, "openai--work")
+        for config in (_config(spec), None):
+            with self.subTest(config=config):
+                self.refused("no_active_selection", _launch, adapters, config=config, provider_filter="openai")
+
+    def test_narrowing_without_an_adapter_or_providers_toml(self):
+        self.refused("route_unqualified", _launch, {}, provider_filter="google/personal")
+        spec = _spec("openai", "personal")
+        adapters = {"openai": _FakeAdapter("openai", active="personal", preflights={"personal": _ready(spec)})}
+        plan = _launch(adapters, provider_filter="openai")
+        self.assertEqual((plan.admitted[0].spec, plan.initial_model), (spec, "gpt-6.2-sol"))
+        saved = _FakeAdapter("openai", selection=PersistedSelection(SelectionState.SELECTED, label="Bad Label"))
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            _launch({"openai": saved}, provider_filter="openai")
+        self.assertEqual(caught.exception.code, "invalid_saved_label")
+
+    def test_default_launch_without_providers_toml_discovers_qualified_adapters_only(self):
+        found = _spec("openai", "personal")
+        adapters = {
+            "openai": _FakeAdapter("openai", discovered=(found,), preflights={"personal": _ready(found)}),
+            "google": _FakeAdapter("google", qualified_modes=frozenset(), discovered=(_spec("google", "personal"),)),
+        }
+        plan = _launch(adapters)
+        self.assertEqual([item.spec for item in plan.admitted], [found])
+        self.assertEqual(plan.excluded, ())
+
+    def test_more_ready_instances_than_slots_aborts(self):
+        specs = tuple(_spec("openai", f"slot-{index}") for index in range(provider_catalog.MAX_PROVIDER_SLOTS + 1))
+        adapters = {"openai": _FakeAdapter("openai", preflights={spec.label: _ready(spec) for spec in specs})}
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            _launch(adapters, config=_config(*specs))
+        self.assertEqual(caught.exception.code, "too_many_provider_instances")
+
+    def test_exposure_holds_must_agree_and_a_narrowed_decline_cancels(self):
+        personal, work = _spec("openai", "personal"), _spec("openai", "work")
+        hold = ExposureHoldSummary("scope-1", 1, 0, "a" * 64)
+        adapters = {"openai": _FakeAdapter("openai", preflights={
+            "personal": _ready(personal, hold=hold),
+            "work": _ready(work, hold=replace(hold, digest="b" * 64)),
+        })}
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            _launch(adapters, config=_config(personal, work))
+        self.assertEqual(caught.exception.code, "exposure_hold_changed")
+        self.refused("exposure_hold_declined", _launch, adapters, config=_config(personal, work),
+                     provider_filter="openai/personal", terminal=_FakeTerminal(confirms=[False]))
+        plan = _launch(adapters, config=_config(personal), terminal=_FakeTerminal(confirms=[True, True]))
+        self.assertEqual(plan.acknowledged_digests, {"scope-1": "a" * 64})
+        # Every candidate declined leaves nothing to launch.
+        self.refused("no_admitted_providers", _launch, adapters, config=_config(personal),
+                     terminal=_FakeTerminal(confirms=[False]))
+
+    def test_default_models_must_be_offered_by_the_chosen_instance(self):
+        spec = _spec("openai", "personal")
+        adapters = {"openai": _FakeAdapter("openai", preflights={"personal": _ready(spec, ("gpt-a", "gpt-b"))})}
+        launch = LaunchDefaults(default_provider=("openai", "personal"), default_model="gpt-z")
+        self.refused("default_model_unavailable", _launch, adapters, config=_config(spec, launch=launch))
+        pinned = replace(spec, default_model="gpt-b")
+        adapters = {"openai": _FakeAdapter("openai", preflights={"personal": _ready(pinned, ("gpt-a", "gpt-b"))})}
+        self.assertEqual(_launch(adapters, config=_config(pinned)).initial_model, "gpt-b")
+        missing = replace(spec, default_model="gpt-z")
+        adapters = {"openai": _FakeAdapter("openai", preflights={"personal": _ready(missing, ("gpt-a",))})}
+        self.refused("default_model_unavailable", _launch, adapters, config=_config(missing))
+
+    def test_one_kind_with_an_active_label_needs_no_prompt(self):
+        personal, work = _spec("openai", "personal"), _spec("openai", "work")
+        preflights = {"personal": _ready(personal), "work": _ready(work)}
+        term = _FakeTerminal()
+        plan = _launch({"openai": _FakeAdapter("openai", active="work", preflights=preflights)},
+                       config=_config(personal, work), terminal=term)
+        self.assertEqual((plan.initial_provider_id, term.choose_prompts), ("openai--work", []))
+        term = _FakeTerminal(choices=[0])
+        plan = _launch({"openai": _FakeAdapter("openai", preflights=preflights)},
+                       config=_config(personal, work), terminal=term)
+        self.assertEqual((plan.initial_provider_id, len(term.choose_prompts)), ("openai--personal", 1))
+
+    def test_single_turn_launch_needs_prepared_routes_and_discloses_worker_models(self):
+        personal, work = _spec("openai", "personal"), _spec("openai", "work")
+        preflights = {"personal": _ready(personal, ("gpt-a", "gpt-b")), "work": _ready(work)}
+        self.refused("prepared_slot_authority_mismatch", _launch,
+                     {"openai": _FakeAdapter("openai", preflights=preflights)},
+                     config=_config(personal), single_turn=True)
+        term = _FakeTerminal(choices=[0])
+        plan = _launch({"openai": _PreparedAdapter("openai", preflights=preflights)},
+                       config=_config(personal, work), terminal=term, single_turn=True)
+        self.assertEqual(plan.initial_model, "gpt-a")
+        disclosed = [line for line in term.lines if line.startswith("Provider ")]
+        self.assertTrue(disclosed[0].endswith("| only gpt-a available in the worker"))
+        self.assertTrue(disclosed[1].endswith("| host-only discovery"))
+
+    def test_launch_uses_a_supplied_preflight_and_honours_the_final_cancel(self):
+        spec = _spec("openai", "personal")
+        seen = []
+
+        def preflight(adapter, checked):
+            seen.append(checked)
+            return _ready(checked)
+
+        plan = _launch({"openai": _FakeAdapter("openai")}, config=_config(spec), preflight=preflight)
+        self.assertEqual((seen, plan.initial_provider_id), ([spec], "openai--personal"))
+        self.refused("cancelled", _launch, {"openai": _FakeAdapter("openai", preflights={"personal": _ready(spec)})},
+                     config=_config(spec), terminal=_FakeTerminal(confirms=[False]))
+
+    def test_selection_snapshot_covers_the_routes_that_can_affect_the_launch(self):
+        openai = _FakeAdapter("openai", active="personal")
+        claude = _FakeAdapter("claude")
+        adapters = {"openai": openai, "claude": claude}
+        snapshot = provider_catalog.snapshot_launch_selections
+        self.assertEqual(snapshot("", adapters), {"openai": openai.selection_state(), "claude": claude.selection_state()})
+        self.assertEqual(snapshot("openai", adapters), {"openai": openai.selection_state()})
+        self.assertEqual(snapshot("openai/work", adapters), {})
+        self.assertEqual(snapshot("google", adapters), {})
+
+
+class CatalogConfigValidationTests(unittest.TestCase):
+    """The worker config is checked field by field; each schema refusal has its own case."""
+
+    def setUp(self):
+        import copy
+
+        self.copy = copy.deepcopy
+        spec = _spec("openai", "personal")
+        self.adapters = {"openai": _FakeAdapter("openai", preflights={"personal": _ready(spec)})}
+        self.plan = _launch(self.adapters, config=_config(spec))
+        self.ports, self.tokens = {"openai--personal": 8401}, {"openai--personal": "tok"}
+        self.base = build_multi_provider_opencode_config(
+            plan=self.plan, adapters=self.adapters, slot_ports=self.ports, slot_tokens=self.tokens)
+
+    def check(self, payload, *, hardened=False):
+        validate_opencode_config(payload, plan=self.plan, slot_ports=self.ports, slot_tokens=self.tokens,
+                                 proof_hardened=hardened)
+
+    def test_each_invalid_field_is_refused(self):
+        entry = ("providers", "openai--personal")
+        model = (*entry, "models", "gpt-6.2-sol")
+        cases = (
+            ("payload not a dict", (), None),
+            ("policy list changed", ("policies",), []),
+            ("entry not a dict", entry, []),
+            ("model map mismatch", (*entry, "models"), {}),
+            ("settings not a dict", (*entry, "settings"), []),
+            ("settings without apiKey", (*entry, "settings"), {"baseURL": "http://127.0.0.1:8401/v1"}),
+            ("store not a bool", (*entry, "settings", "store"), "no"),
+            ("include not a list", (*entry, "settings", "include"), "reasoning"),
+            ("include with a bad slug", (*entry, "settings", "include"), ["Bad Slug"]),
+            ("model definition not a dict", model, []),
+            ("model name not text", (*model, "name"), 7),
+            ("model name unsanitized", (*model, "name"), "gpt\x1b[31m"),
+            ("input modality unknown", (*model, "capabilities", "input"), ["smell"]),
+            ("output modalities empty", (*model, "capabilities", "output"), []),
+            ("output modality repeated", (*model, "capabilities", "output"), ["text", "text"]),
+        )
+        for name, path, value in cases:
+            with self.subTest(name), self.assertRaises(ProviderIntegrityError):
+                if not path:
+                    self.check(value)
+                    continue
+                payload = self.copy(self.base)
+                target = payload
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                self.check(payload)
+
+    def test_include_setting_within_its_bounds_is_accepted(self):
+        payload = self.copy(self.base)
+        payload["providers"]["openai--personal"]["settings"]["include"] = ["reasoning.encrypted_content"]
+        self.check(payload)
+
+    def test_hardened_config_refuses_snapshots(self):
+        payload = self.copy(self.base)
+        payload.pop("mcp")
+        payload.update(snapshots=True, permissions=[{"action": "*", "resource": "*", "effect": "deny"}],
+                       plugins=["-opencode.tool.*"])
+        for model in payload["providers"]["openai--personal"]["models"].values():
+            model["capabilities"]["tools"] = False
+        with self.assertRaises(ProviderIntegrityError):
+            self.check(payload, hardened=True)
+        payload["snapshots"] = False
+        self.check(payload, hardened=True)
+
+    def test_adapters_without_display_labels_get_the_short_call(self):
+        calls = []
+        fake = self.adapters["openai"]
+        full_entry = fake.provider_config_entry
+
+        def entry(item, *, port, worker_token):
+            calls.append((port, worker_token))
+            return full_entry(item, port=port, worker_token=worker_token)
+
+        fake.provider_config_entry = entry
+        payload = build_multi_provider_opencode_config(
+            plan=self.plan, adapters=self.adapters, slot_ports=self.ports, slot_tokens=self.tokens)
+        self.assertEqual((calls, payload["providers"]), ([(8401, "tok")], self.base["providers"]))
+        fake.provider_config_entry = max  # no introspectable signature
+        self.assertFalse(provider_catalog._adapter_accepts_display_label(fake))
+
+
+class CatalogRevalidationTests(unittest.TestCase):
+    """Setup re-checks each approved route and keeps the handle the operator approved."""
+
+    def setUp(self):
+        self.spec = _spec("openai", "personal")
+        self.approved = _ready(self.spec, handle="handle-1")
+        self.plan = provider_catalog.ResolvedLaunchPlan(
+            (self.approved,), (), {}, "openai--personal", "gpt-6.2-sol", "full", "default")
+        self.checkpoints = 0
+
+    def checkpoint(self):
+        self.checkpoints += 1
+
+    def revalidate(self, adapter):
+        provider_catalog.revalidate_interactive_launch(
+            self.plan, {"openai": adapter}, deadline=5.0, cancelled=lambda: False, checkpoint=self.checkpoint)
+
+    def test_an_unchanged_route_passes_with_a_checkpoint_around_each_route(self):
+        self.revalidate(_FakeAdapter("openai", preflights={"personal": self.approved}))
+        self.assertEqual(self.checkpoints, 2)
+
+    def test_admission_refresh_and_handle_comparison_hooks_are_used_when_present(self):
+        calls = []
+
+        class Refreshing(_FakeAdapter):
+            def preflight_for_admission(self, spec, *, deadline, cancelled):
+                calls.append(("refresh", spec, deadline, cancelled()))
+                return _ready(spec, handle="handle-2")
+
+            def same_admission_target(self, approved, current):
+                calls.append(("compare", approved, current))
+                return True
+
+        self.revalidate(Refreshing("openai"))
+        self.assertEqual(calls, [("refresh", self.spec, 5.0, False), ("compare", "handle-1", "handle-2")])
+
+    def test_any_drift_refuses_the_launch(self):
+        for name, current, qualified in (
+            ("handle changed", _ready(self.spec, handle="handle-2"), True),
+            ("models changed", _ready(self.spec, ("gpt-a",), handle="handle-1"), True),
+            ("not ready", InstancePreflight(self.spec, ReadinessState.DISCONNECTED, handle="handle-1"), True),
+            ("no longer qualified", self.approved, False),
+        ):
+            adapter = _FakeAdapter("openai", preflights={"personal": current},
+                                   qualified_modes=frozenset({"subscription"}) if qualified else frozenset())
+            with self.subTest(name), self.assertRaises(LaunchRefusedError) as caught:
+                self.revalidate(adapter)
+            self.assertEqual(caught.exception.code, "launch_approval_drift")
