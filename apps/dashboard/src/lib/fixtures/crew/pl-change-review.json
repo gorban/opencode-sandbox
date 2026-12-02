@@ -1,0 +1,539 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "pl-change-review",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T16:20:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "approval_inbox_pending": 1,
+        "human_inbox_open": 0,
+        "health_ribbon": [],
+        "quota": [],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "offline",
+          "summary_code": "idle",
+          "summary_params": [],
+          "last_activity": 1795642200000
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "projects": [
+          {
+            "id": "pl-proj-1",
+            "label": {
+              "text": "crew-demo",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": []
+          }
+        ]
+      }
+    },
+    "query.targets.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "targets": []
+      }
+    },
+    "query.approvals.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "approvals": [
+          {
+            "request_id": "apr-pl-04",
+            "revision": 1,
+            "digest": "000000000000000062b11bf1036bc8ea47bf657d18b279d6b9b9a18ffd8da69f",
+            "kind": "config_propose_revision",
+            "status": "pending",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-pl-dashboard",
+              "channel": "orchestrator"
+            },
+            "intent": {
+              "text": "Propose revision 4 of user/docs-lint",
+              "source": "orchestrator",
+              "truncated": false
+            },
+            "operation": "propose_config_revision",
+            "alias": "user/docs-lint",
+            "pin": {
+              "target": "user/docs-lint",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {},
+            "capability": "config_revision",
+            "reference": "ref-apr-pl-04",
+            "expires_at_ms": 1795647000000,
+            "expires_at": 1,
+            "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+            "operator_session": "op-session-pl-01",
+            "requester_role": "orchestrator"
+          }
+        ]
+      }
+    },
+    "query.approval.get:apr-pl-04": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "request_id": "apr-pl-04",
+        "revision": 1,
+        "digest": "000000000000000062b11bf1036bc8ea47bf657d18b279d6b9b9a18ffd8da69f",
+        "kind": "config_propose_revision",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "orchestrator"
+        },
+        "intent": {
+          "text": "Propose revision 4 of user/docs-lint",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "operation": "propose_config_revision",
+        "alias": "user/docs-lint",
+        "pin": {
+          "target": "user/docs-lint",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "config_revision",
+        "reference": "ref-apr-pl-04",
+        "expires_at_ms": 1795647000000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "orchestrator",
+        "kind_body": {
+          "config_kind": "workflow",
+          "workflow_id": "user/docs-lint",
+          "before_revision": 3,
+          "after_revision": 4,
+          "proposer_role": "orchestrator",
+          "before_sha256": "00000000000000007e2aea31dbc00ace69a145db9f6262f91d84ba2676c2c35e",
+          "after_sha256": "0000000000000000b0eb4e313c9db752c54d14eff8cfcd4397ff4021da4f0a7f",
+          "trigger_codes": [
+            "workflow_autonomy_widened",
+            "workflow_blocking_gate_changed",
+            "workflow_template_changed"
+          ],
+          "effect_diff": [
+            "acquire_lane_lease",
+            "post_human_gate",
+            "spawn_lane"
+          ],
+          "changes": [
+            {
+              "path": [
+                {
+                  "kind": "authored_key",
+                  "key": {
+                    "text": "fix",
+                    "source": "orchestrator",
+                    "truncated": false
+                  }
+                }
+              ],
+              "op": "add",
+              "after": {
+                "text": "Fix findings (ship_lane)",
+                "source": "orchestrator",
+                "truncated": false
+              }
+            },
+            {
+              "path": [
+                {
+                  "kind": "authored_key",
+                  "key": {
+                    "text": "review_fixes",
+                    "source": "orchestrator",
+                    "truncated": false
+                  }
+                }
+              ],
+              "op": "add",
+              "after": {
+                "text": "Review fixes (human_gate_async)",
+                "source": "orchestrator",
+                "truncated": false
+              }
+            },
+            {
+              "path": [
+                {
+                  "kind": "authored_key",
+                  "key": {
+                    "text": "autonomy",
+                    "source": "orchestrator",
+                    "truncated": false
+                  }
+                }
+              ],
+              "op": "replace",
+              "before": {
+                "text": "observe_only",
+                "source": "orchestrator",
+                "truncated": false
+              },
+              "after": {
+                "text": "nudge_bounded",
+                "source": "orchestrator",
+                "truncated": false
+              }
+            },
+            {
+              "path": [
+                {
+                  "kind": "authored_key",
+                  "key": {
+                    "text": "nudge_text",
+                    "source": "orchestrator",
+                    "truncated": false
+                  }
+                }
+              ],
+              "op": "replace",
+              "before": {
+                "text": "Please check {target_addr}.",
+                "source": "orchestrator",
+                "truncated": false
+              },
+              "after": {
+                "text": "Please check {target_addr} again.",
+                "source": "orchestrator",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "items": []
+      }
+    },
+    "query.workflows.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "workflows": [
+          {
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "origin": "builtin",
+            "workflow_rev": 1,
+            "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+            "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "name": {
+              "text": "PRD delivery pipeline",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "workflow_id": "user/docs-lint",
+            "origin": "operator",
+            "workflow_rev": 3,
+            "spec_digest": "0000000000000000315a4116245123d7674ae96791b2bbcbab31704444a0155e",
+            "workflow_plan_digest": "00000000000000001ad28865600d0a2470865b7241c91ac49ef17da09596b5b7",
+            "mode": "statechart",
+            "autonomy": "observe_only",
+            "name": {
+              "text": "Docs lint",
+              "source": "operator",
+              "truncated": false
+            }
+          }
+        ],
+        "runs": []
+      }
+    },
+    "query.workflow.definition:user/docs-lint": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djzxbstsy4nkzamznw3zklbzcqk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 520,
+      "data": {
+        "workflow_id": "user/docs-lint",
+        "origin": "operator",
+        "workflow_rev": 3,
+        "name": {
+          "text": "Docs lint",
+          "source": "operator",
+          "truncated": false
+        },
+        "description": {
+          "text": "Lint the docs and report findings.",
+          "source": "operator",
+          "truncated": false
+        },
+        "spec_digest": "0000000000000000315a4116245123d7674ae96791b2bbcbab31704444a0155e",
+        "workflow_plan_digest": "00000000000000001ad28865600d0a2470865b7241c91ac49ef17da09596b5b7",
+        "skill_sha256": "0000000000000000cbfb5fc51c3d9a34f4c9a6b5899bf55498518914dc58c658",
+        "mode": "statechart",
+        "autonomy": "observe_only",
+        "stages": [
+          {
+            "node_ref": 0,
+            "kind": "deterministic",
+            "name": {
+              "text": "Lint docs",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "lint",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 1,
+            "kind": "terminal",
+            "name": {
+              "text": "Completed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "completed",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 2,
+            "kind": "terminal",
+            "name": {
+              "text": "Failed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "failed",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "transitions": [
+          {
+            "from_ref": 0,
+            "to_ref": 1,
+            "guard_present": true
+          },
+          {
+            "from_ref": 0,
+            "to_ref": 2,
+            "guard_present": true
+          }
+        ],
+        "effects": [
+          {
+            "code": "run_safe_verify"
+          },
+          {
+            "code": "terminal_complete"
+          },
+          {
+            "code": "terminal_fail"
+          }
+        ],
+        "limits": [
+          {
+            "code": "max_turns",
+            "value": 12
+          },
+          {
+            "code": "max_review_rounds",
+            "value": 2
+          },
+          {
+            "code": "max_spawns",
+            "value": 4
+          },
+          {
+            "code": "max_nudges",
+            "value": 0
+          },
+          {
+            "code": "max_decisions",
+            "value": 0
+          },
+          {
+            "code": "max_blind_checks",
+            "value": 0
+          }
+        ],
+        "triggers": []
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    },
+    {
+      "path": "/frames/query.approvals.list/data/approvals/0/digest",
+      "label": "crew/approval/apr-pl-04/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-04/data/digest",
+      "label": "crew/approval/apr-pl-04/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-04/data/kind_body/before_sha256",
+      "label": "crew/change/before_sha256"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-04/data/kind_body/after_sha256",
+      "label": "crew/change/after_sha256"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/1/spec_digest",
+      "label": "crew/spec/user/docs-lint/3"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/1/workflow_plan_digest",
+      "label": "crew/plan/user/docs-lint/3"
+    },
+    {
+      "path": "/frames/query.workflow.definition:user~1docs-lint/data/spec_digest",
+      "label": "crew/spec/user/docs-lint/3"
+    },
+    {
+      "path": "/frames/query.workflow.definition:user~1docs-lint/data/workflow_plan_digest",
+      "label": "crew/plan/user/docs-lint/3"
+    },
+    {
+      "path": "/frames/query.workflow.definition:user~1docs-lint/data/skill_sha256",
+      "label": "crew/skill/docs-lint"
+    }
+  ]
+}

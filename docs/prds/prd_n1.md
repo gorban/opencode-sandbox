@@ -504,6 +504,15 @@ for the crew pipeline.
       explicitly authorized to implement the `WorkflowRunLease` and batched-resume adapter in
       `oc_controller.py` as a separate, focused follow-up PR after the `oc_workflow/` PRs;
       `oc-sandbox` and `oc-bridge.py` remain untouched.)*
+  - [x] **Wave 1D (`oc_controller.py` + `oc_workflow/`):** add `format_version = 2` `Payload`
+        fields (`kind`, covered wall-clock `expires_at_ms`, and covered kind-specific body /
+        `body_digest` for `workflow_run_lease` and `workflow_resume_batch`), enforce dual-clock
+        `(ticks, ms)` expiry on `CLOCK_BOOTTIME` (zero `time.monotonic`/`CLOCK_MONOTONIC*` in
+        both `oc_controller.py` and `oc_workflow/ports.py` `SystemClock` / `TrustedClock` alias,
+        per UI contract DP-47), and implement the production `WorkflowLeasePort` adapter bridging
+        `oc_workflow` to `oc_controller.Controller` with full V12 material-field and fence-walk
+        coverage. Implemented on branch `prd-n-wave1d`; see
+        [Wave 1D Gate 1 walkthrough](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md).
 - [ ] Implement the event-sourced `WorkflowEngine` in `oc_daemon` (`workflow_runs`,
       `workflow_step_log`, `workflow_timers`, `workflow_awakeables`, `workflow_lane_leases`,
       nonexclusive `workflow_observer_subscriptions`) with the unified migration/restart

@@ -1,10 +1,13 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
+from hashlib import sha256
 from io import BytesIO, StringIO
 import shutil
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -192,6 +195,46 @@ class CheckoutTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             checkout.resolve(read, HEAD, 'e' * 40, 36, pr_base_current=False)
 
+    def test_consumer_accepts_a_main_moved_on_by_merges_but_not_a_rewritten_one(self):
+        # Merges landing during a K1-A run failed it with "The approved base is no longer the
+        # current upstream main". The consumer now needs only that main still contains the base.
+        pr = github_pr()
+        newer = 'f' * 40
+        answers = {'status': 'ahead', 'behind_by': 0}
+        asked = []
+
+        def read(endpoint):
+            asked.append(endpoint)
+            if endpoint == 'git/ref/heads/main':
+                return {'object': {'sha': newer}}
+            if endpoint == f'compare/{BASE}...{newer}?per_page=1&page=2':
+                return answers
+            return pr
+
+        self.assertEqual(checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False, base_moved_ok=True),
+                         REVISION)
+        self.assertIn(f'compare/{BASE}...{newer}?per_page=1&page=2', asked)
+        self.assertEqual(checkout.resolve(read, BASE, BASE, base_moved_ok=True), checkout.Revision(BASE, BASE))
+        with self.assertRaisesRegex(PublishError, 'no longer the current upstream main'):
+            checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)  # the publisher's rule
+        for status, behind_by in (('diverged', 2), ('behind', 1), ('identical', 0)):
+            answers.update(status=status, behind_by=behind_by)
+            with self.subTest(status=status), self.assertRaisesRegex(PublishError, 'no longer contains'):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False, base_moved_ok=True)
+
+    def test_a_pushed_or_closed_pr_is_reported_as_moved(self):
+        pr = github_pr()
+
+        def read(endpoint):
+            return {'object': {'sha': BASE}} if endpoint == 'git/ref/heads/main' else pr
+
+        for side, change in ((pr, {'state': 'closed'}), (pr['head'], {'sha': 'd' * 40})):
+            with self.subTest(change=change), patch.dict(side, change), self.assertRaises(checkout.Moved):
+                checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        with patch.dict(pr['base'], {'ref': 'release'}), self.assertRaises(PublishError) as caught:
+            checkout.resolve(read, HEAD, BASE, 36, pr_base_current=False)
+        self.assertNotIsInstance(caught.exception, checkout.Moved)
+
     def test_tree_rejects_links_submodules_and_unsafe_paths(self):
         for mode, kind, path in [
             ('120000', 'blob', 'link'), ('160000', 'commit', 'module'),
@@ -269,7 +312,7 @@ class CoverageTest(unittest.TestCase):
         )
 
     def decode(self, xml):
-        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, [PATH])
+        return coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, ({PATH}, set()), {PATH})
 
     def test_rewrites_untrusted_metadata_and_counts(self):
         got = self.decode(self.body.replace('<coverage>', '<coverage ignored="anything">'))
@@ -290,12 +333,103 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(xml=xml), self.assertRaises(PublishError):
                 self.decode(xml)
 
+    def entries(self, *names, lines=None):
+        body = ''.join(f'<class filename="{name}"><lines>{lines.get(name, "") if lines else ""}</lines></class>'
+                       for name in names)
+        return f'<coverage><packages><package><classes>{body}</classes></package></packages></coverage>'
+
+    def test_statement_free_files_may_be_listed_without_lines_and_are_dropped(self):
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        line = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        xml = self.entries(PATH, 'pkg/__init__.py', 'pkg/flat.py', lines={PATH: line, 'pkg/flat.py': flat})
+        measured = ({PATH, 'pkg/flat.py'}, {'pkg/__init__.py'})
+        got = coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured, {PATH})
+        self.assertEqual(set(got.metrics), {PATH, 'pkg/flat.py'})
+        self.assertEqual(got.metrics['pkg/flat.py'], {'lines_to_cover': 1, 'uncovered_lines': 0,
+                                                      'conditions_to_cover': 0, 'uncovered_conditions': 0})
+        self.assertNotIn(b'pkg/__init__.py', got.xml)
+
+    def test_rejects_missing_extra_duplicate_and_branchless_reports(self):
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        line = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        measured = ({PATH, 'pkg/flat.py'}, {'pkg/__init__.py'})
+        cases = {
+            'required file missing': self.entries(PATH, lines={PATH: line}),
+            'required file without lines': self.entries(PATH, 'pkg/flat.py', lines={PATH: line}),
+            'unlisted file': self.entries(PATH, 'pkg/flat.py', 'pkg/other.py',
+                                          lines={PATH: line, 'pkg/flat.py': flat, 'pkg/other.py': flat}),
+            'unlisted file without lines': self.entries(PATH, 'pkg/flat.py', 'pkg/other.py',
+                                                        lines={PATH: line, 'pkg/flat.py': flat}),
+            'statement-free file with lines': self.entries(PATH, 'pkg/flat.py', 'pkg/__init__.py',
+                                                           lines={PATH: line, 'pkg/flat.py': flat,
+                                                                  'pkg/__init__.py': flat}),
+            'duplicate file': self.entries(PATH, PATH, 'pkg/flat.py', lines={PATH: line, 'pkg/flat.py': flat}),
+            'no branch data at all': self.entries(PATH, 'pkg/flat.py', lines={PATH: flat, 'pkg/flat.py': flat}),
+        }
+        for name, xml in cases.items():
+            with self.subTest(name), self.assertRaises(PublishError):
+                coverage.canonical_report(coverage.REPORT_HEADER + xml.encode(), self.source, measured, {PATH})
+
+    def test_each_core_needs_its_own_branch_data(self):
+        # PR #229 review: branches in one file must not stand in for a core that has none.
+        (self.source / 'pkg').mkdir()
+        (self.source / 'pkg/flat.py').write_text('VALUE = 1\n', encoding='ascii')
+        branch = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        measured = ({PATH, 'pkg/flat.py'}, set())
+        branchless_core = self.entries(PATH, 'pkg/flat.py', lines={PATH: flat, 'pkg/flat.py': branch})
+        with self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+            coverage.canonical_report(coverage.REPORT_HEADER + branchless_core.encode(), self.source,
+                                      measured, {PATH})
+        branchless_module = self.entries(PATH, 'pkg/flat.py', lines={PATH: branch, 'pkg/flat.py': flat})
+        got = coverage.canonical_report(coverage.REPORT_HEADER + branchless_module.encode(), self.source,
+                                        measured, {PATH})
+        self.assertEqual(got.metrics['pkg/flat.py']['conditions_to_cover'], 0)
+        with self.assertRaisesRegex(PublishError, 'must have branch data is not measured'):
+            coverage.canonical_report(coverage.REPORT_HEADER + branchless_module.encode(), self.source,
+                                      measured, {PATH, 'other.py'})
+
+    def test_publisher_requires_branch_data_for_each_core(self):
+        # PR #229 review: the publisher path applies the same per-core rule as the consumer.
+        branch = '<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = '<line number="1" hits="1"/>'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / 'tree'
+            (tree / 'oc_claude').mkdir(parents=True)
+            for core in wheel.CORES:
+                (tree / core).write_text('if a:\n    b()\n', encoding='ascii')
+            (tree / 'oc_claude/m.py').write_text('if a:\n    b()\n', encoding='ascii')
+            first, second = sorted(wheel.CORES)
+            raw = coverage.REPORT_HEADER + self.entries(
+                first, second, 'oc_claude/m.py', lines={first: flat, second: branch, 'oc_claude/m.py': branch},
+            ).encode()
+
+            @contextmanager
+            def store(_root):
+                yield Mock()
+
+            opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
+            with patch.object(checkout, 'resolve', return_value=REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(tree, {}, BASE)), \
+                    patch.object(cloud, 'download', return_value=b'wheel'), \
+                    patch.object(sandbox, 'measurement_inputs'), \
+                    patch.object(sandbox, 'private_store', store), \
+                    patch.object(sandbox, 'measure', return_value=raw), \
+                    redirect_stdout(StringIO()), \
+                    self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+                publish.publish(opts, root, (None, None), b'config')
+
     def test_requires_bounded_framing(self):
         with self.assertRaises(PublishError):
             self.decode('x' * coverage.REPORT_LIMIT)
         unframed = self.body.encode()
         with self.assertRaises(PublishError):
-            coverage.canonical_report(unframed, self.source, [PATH])
+            coverage.canonical_report(unframed, self.source, ({PATH}, set()), {PATH})
 
 
 class CloudTest(unittest.TestCase):
@@ -475,16 +609,55 @@ class SandboxTest(unittest.TestCase):
         store.require.assert_any_call('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
         store.require.assert_any_call('ps', '--all', '--quiet')
 
+    def test_a_failed_copy_of_the_tree_stops_the_measurement(self):
+        store = Mock()
+        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        sandbox.measure(store, Path('/source'), Path('/inputs'), Mock(SUITES=('test core.py',)))
+        entry = store.run.call_args.args[2]
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tools, scratch_root = root / 'bin', root / 'measure'
+            tools.mkdir()
+            scratch_root.mkdir()
+            # Reading the tree fails; anything else, including a pipe's extracting end, succeeds.
+            (tools / 'tar').write_text('#!/bin/sh\ncase "$*" in *-cf*) exit 2;; esac\nexit 0\n')
+            (tools / 'python').write_text(f'#!/bin/sh\ntouch {root}/suites-ran\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            # The container's script ends by killing every process of its user. `kill` is a shell
+            # builtin that no PATH stub replaces, so the line goes before the script runs here.
+            signal_all = 'kill -KILL -1 2>/dev/null || :'
+            self.assertEqual(script.count(signal_all), 1)
+            script = script.replace(signal_all, ':')
+            self.assertNotIn('kill', script)
+            try:
+                status = capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
+                                 env={'PATH': f'{tools}:/usr/bin:/bin'}, limit=65536)[0]
+            finally:
+                capture(['/bin/chmod', '-R', 'u+w', str(root)], cwd=root, env={}, limit=4096)
+            self.assertNotEqual(status, 0)
+            self.assertFalse((root / 'suites-ran').exists())
+
     def test_coverage_has_no_writable_host_mount_or_token(self):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
         suite = 'test core.py'
-        wheel = Mock(CORES={'core.py': suite})
+        wheel = Mock(SUITES=(suite,))
         sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
         args, options = store.run.call_args
         self.assertIn('--network=none', args[1])
-        self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=192m,mode=0700', args[1])
-        self.assertIn('--env=TMPDIR=/measure', args[1])
+        self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777', args[1])
+        # Temporary files use the sticky /tmp, as on the runner, not the world-writable /measure.
+        self.assertIn('--env=TMPDIR=/tmp', args[1])
+        self.assertNotIn('--env=TMPDIR=/measure', args[1])
+        # The suites run unprivileged, as on the hosted runner, with private scratch only.
+        self.assertIn('--userns=keep-id:uid=1000,gid=1000', args[1])
+        self.assertEqual(options['user'], '1000:1000')
+        self.assertIn('--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777', args[1])
+        self.assertIn('--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777', args[1])
+        self.assertEqual([arg for arg in args[1] if arg.startswith('--network')], ['--network=none'])
+        self.assertEqual(options['timeout'], sandbox.MEASURE_TIMEOUT)
         self.assertIn('/source:/work:ro,Z', args[1])
         mounts = [arg for arg in args[1] if ':ro,Z' in arg]
         self.assertEqual(mounts, ['/source:/work:ro,Z', '/inputs:/inputs:ro,Z'])
@@ -492,6 +665,32 @@ class SandboxTest(unittest.TestCase):
         self.assertNotIn('SONAR_TOKEN', ' '.join(args[1] + args[2]))
         self.assertNotIn(suite, args[2][1])
         self.assertEqual(args[2][3:], [suite])
+
+    def test_measurement_runs_every_measured_suite_and_includes_every_package(self):
+        store = Mock()
+        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
+        self.assertEqual(store.run.call_args.args[2][3:], list(wheel.SUITES))
+        with TemporaryDirectory() as directory:
+            data = b'wheel'
+            with patch.object(wheel, 'WHEEL_HASH', sha256(data).hexdigest()):
+                sandbox.measurement_inputs(Path(directory), wheel, data)
+            config = (Path(directory) / 'coverage.ini').read_text()
+        self.assertEqual(config.split('include =\n')[1].split(), list(wheel.INCLUDE))
+
+    def test_store_runs_as_root_unless_told_otherwise(self):
+        store = Mock(flags=['podman'])
+        store.invoke.return_value = (0, b'', b'')
+        store.require.return_value = b''
+        for kwargs, expected in (({}, '--user=0'), ({'user': '1000:1000'}, '--user=1000:1000')):
+            with self.subTest(kwargs=kwargs):
+                sandbox.Store.run(store, 'image', [], ['-ec', 'true'], limit=8, timeout=1, **kwargs)
+                options = store.invoke.call_args.args
+                self.assertEqual([arg for arg in options if arg.startswith('--user=')], [expected])
+
+    def test_measurement_image_is_a_pinned_debian_python(self):
+        self.assertRegex(sandbox.PYTHON,
+                         r'^docker\.io/library/python:3\.12-bookworm@sha256:[0-9a-f]{64}$')
 
     def test_scanner_token_goes_only_to_stdin(self):
         store = Mock()
@@ -531,13 +730,34 @@ class BaselineTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     state.read_baseline(folder, fd)
 
+    def test_publisher_baseline_must_hold_the_cores_and_only_measured_paths(self):
+        identity = {'cores': ['oc_claude/*'], 'publisher': HEAD}
+        remote = Mock()
+        remote.latest_main.return_value = (ANALYSIS, BASE, SINCE)
+        cores = {name: COUNTS for name in wheel.CORES}
+        for name, measures, accepted in (
+            ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
+            ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'oc_openai/session_broker.py': COUNTS}, False),
+        ):
+            old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
+                   'result': {'analysis': ANALYSIS, 'measures': measures}}
+            with self.subTest(name), patch.object(state, 'read_baseline', return_value=old):
+                if accepted:
+                    publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
+                else:
+                    with self.assertRaisesRegex(PublishError, 'measured files'):
+                        publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
+
     def test_published_baseline_is_required_to_match_policy_revision_and_tools(self):
         identity = {'cores': [PATH], 'publisher': HEAD}
         old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                'result': {'analysis': ANALYSIS, 'measures': {PATH: COUNTS}}}
         remote = Mock()
         remote.latest_main.return_value = (ANALYSIS, BASE, SINCE)
-        with patch.object(state, 'read_baseline', return_value=old):
+        with patch.object(state, 'read_baseline', return_value=old), \
+                patch.dict(wheel.CORES, {PATH: 'suite'}, clear=True), \
+                patch.object(wheel, 'INCLUDE', (PATH,)):
             publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
             with self.assertRaises(PublishError):
                 publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 2})

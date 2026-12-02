@@ -1,0 +1,272 @@
+// Schema conformance of the whole fixture set (permanent; owned by the fixtures lane). Every response frame of every scenario,
+// every command pair, every event and every negative fixture is dispatched by op through contract/schema/index.json and
+// validated with Ajv 2020 in strict mode, a registry built from the files, no retriever (2.1, 2.3).
+//
+// A frame that follows the design where the schema cannot hold it is listed in schema-gaps.json with the patch that makes it
+// valid. The spec proves each use is still needed (the frame is invalid without it, op by op) and sufficient (valid with it), that a
+// set only adds a member and a relabel is declared by its gap, and that a gap outlives no schema fix (a gapped frame that turns valid
+// fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
+// member the patch deletes or replaces (text_template, the relabelled escalation fields) is not seen until the schema holds
+// that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
+import { readdirSync, readFileSync } from 'node:fs';
+import Ajv2020 from 'ajv/dist/2020.js';
+import { describe, expect, it } from 'vitest';
+import { applyPatch, type PatchOp } from './patch';
+import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
+
+type O = { [key: string]: any };
+const BASE = 'https://oc-sandbox.invalid/contract/oc.dashboard/1/';
+const read = (name: string): O => JSON.parse(readFileSync(new URL(`../contract/schema/${name}`, import.meta.url), 'utf8'));
+const index = read('index.json');
+const SCHEMA_FILES = (index.files as O[]).filter((f) => f['id'] !== null).map((f) => f['path'] as string);
+
+function build(allErrors: boolean): Ajv2020 {
+  const ajv = new Ajv2020({ strict: true, allErrors });
+  for (const [name, desc] of Object.entries(index.annotations as O)) ajv.addKeyword({ keyword: name, metaSchema: desc['value'] });
+  for (const f of SCHEMA_FILES) ajv.addSchema(read(f));
+  return ajv;
+}
+const first = build(false);
+const all = build(true);
+const run = (ajv: Ajv2020, ref: string, instance: unknown): { valid: boolean; errors: O[] } => {
+  const fn = ajv.getSchema(`${BASE}${ref}`);
+  if (!fn) throw new Error(`no schema at ${ref}`);
+  const valid = fn(instance) as boolean;
+  return { valid, errors: valid ? [] : [...(fn.errors ?? [])] };
+};
+const valid = (ref: string, instance: unknown): boolean => run(first, ref, instance).valid;
+
+const TAG_FIELDS = new Set(['kind', 'gate_kind', 'pin_state', 'badge', 'source_kind', 'owner_kind', 'code', 'format_version', 'op', 'event', 'delivery']);
+const errorPath = (e: O): string => `${e['instancePath']}${e['params']?.missingProperty ? `/${e['params'].missingProperty}` : ''}${e['params']?.additionalProperty ? `/${e['params'].additionalProperty}` : ''}`;
+/**
+ * The errors that belong to the defect, not to the other branches of a tagged oneOf: a const error on a tag field is the other
+ * branches saying "not me", so it is dropped unless it is the stated error. What is left must hold the stated path and keyword exactly.
+ */
+const attributable = (errors: O[], path: string, keyword: string): O[] => errors.filter((e) => !(e['keyword'] === 'const' && TAG_FIELDS.has(String(e['instancePath']).split('/').pop()!) && !(errorPath(e) === path && keyword === 'const')));
+const hasExact = (errors: O[], path: string, keyword: string): boolean => attributable(errors, path, keyword).some((e) => errorPath(e) === path && e['keyword'] === keyword);
+
+const errorPaths = (errors: O[]): string[] => errors.map(errorPath);
+/** A truncate repair removes exactly one element: the stated one, or the one over the cap. */
+const truncateRemovesOne = (frame: unknown, op: PatchOp): boolean => {
+  if (op.op !== 'truncate') return false;
+  const list = pointer(frame as never, op.path);
+  return Array.isArray(list) && list.length - op.max === 1;
+};
+const refForResponse = (op: string, frame: O): string => (frame['ok'] === false ? index.dispatch.errors : index.dispatch.responses[op]);
+
+// ---- gaps ------------------------------------------------------------------------------------------------------------
+const gaps = readFixture('schema-gaps.json') as O;
+const uses: O[] = gaps['uses'];
+const usesOf = (file: string, frame: string): O[] => uses.filter((u) => u['file'] === file && u['frame'] === frame);
+const patched = (frame: unknown, list: O[]): unknown => applyPatch(frame as never, list.flatMap((u) => u['patch'] as PatchOp[])).value;
+
+interface Item { id: string; file: string; ref: string; frame: any; ref_in_file: string; op: string; kind: 'response' | 'request' | 'event' }
+const items: Item[] = [];
+const seen = new Set<string>();
+const add = (item: Item): void => { const k = `${item.file}|${item.ref_in_file}`; if (!seen.has(k)) { seen.add(k); items.push(item); } };
+
+const scenarios = loadScenarios();
+for (const s of scenarios) {
+  for (const [name, file] of Object.entries(s.frames)) {
+    const frames = (readFixture(file) as O)['frames'] as O;
+    add({ id: `${s.id} ${name}`, file, ref_in_file: name, frame: frames[name], op: name.split(':')[0]!, kind: 'response', ref: '' });
+  }
+}
+for (const rel of listJsonFiles().filter((r) => r.startsWith('commands/'))) {
+  ((readFixture(rel) as O)['pairs'] as O[]).forEach((p, i) => {
+    add({ id: `${p['name']} request`, file: rel, ref_in_file: `pair:${i}:request`, frame: p['request'], op: p['request'].op, kind: 'request', ref: '' });
+    add({ id: `${p['name']} response`, file: rel, ref_in_file: `pair:${i}:response`, frame: p['response'], op: p['request'].op, kind: 'response', ref: '' });
+  });
+}
+for (const rel of ['events/pl-happy-path.json', 'events/pl-restart.json']) {
+  ((readFixture(rel) as O)['script'] as O[]).forEach((item, i) => {
+    if (item['frame']) add({ id: `${rel} #${i} ${item['frame'].event}`, file: rel, ref_in_file: `script:${i}`, frame: item['frame'], op: item['frame'].event, kind: 'event', ref: '' });
+  });
+}
+const refOf = (it: Item): string => (it.kind === 'request' ? index.dispatch.requests[it.op] : it.kind === 'event' ? index.dispatch.events[it.op] : refForResponse(it.op, it.frame));
+const requestInvalid = (it: Item): boolean => {
+  if (it.kind !== 'request') return false;
+  const pair = ((readFixture(it.file) as O)['pairs'] as O[])[Number(it.ref_in_file.split(':')[1])]!;
+  return pair['request_invalid'] !== undefined;
+};
+
+describe('registry', () => {
+  it('compiles every def of every schema file in strict mode, no retriever', () => {
+    let n = 0;
+    for (const f of SCHEMA_FILES) for (const d of Object.keys(read(f)['$defs'])) { expect(first.getSchema(`${BASE}${f}#/$defs/${d}`), `${f} ${d}`).toBeTypeOf('function'); n += 1; }
+    expect(n).toBeGreaterThan(250);
+  });
+
+  it('dispatches every op that a fixture uses', () => {
+    for (const it of items) expect(refOf(it), `${it.id}`).toBeTypeOf('string');
+  });
+});
+
+describe('every frame validates against the schema its op dispatches to', () => {
+  it('is valid as written, or listed in schema-gaps.json and valid with exactly that patch', () => {
+    const counts: { [op: string]: { frames: number; gapped: number } } = {};
+    for (const it of items) {
+      if (requestInvalid(it)) continue;
+      const ref = refOf(it);
+      const key = `${it.kind}:${it.op}`;
+      counts[key] ??= { frames: 0, gapped: 0 };
+      counts[key]!.frames += 1;
+      const list = usesOf(it.file, it.ref_in_file);
+      const raw = run(all, ref, it.frame);
+      if (list.length === 0) {
+        expect(raw.valid, `${it.id} (${it.file}): ${JSON.stringify(raw.errors.slice(0, 3).map((e) => [e['instancePath'], e['keyword'], e['message']]))}`).toBe(true);
+      } else {
+        counts[key]!.gapped += 1;
+        expect(raw.valid, `${it.id} is listed in schema-gaps.json but already valid`).toBe(false);
+        const fixed = run(all, ref, patched(it.frame, list));
+        expect(fixed.valid, `${it.id} with its gap patch: ${JSON.stringify(fixed.errors.slice(0, 3).map((e) => [e['instancePath'], e['keyword'], e['message']]))}`).toBe(true);
+      }
+    }
+    console.info(`conformance counts (frames / listed gaps) per kind:op\n${Object.entries(counts).sort().map(([k, v]) => `  ${k}  ${v.frames}  ${v.gapped}`).join('\n')}`);
+    expect(Object.keys(counts).length).toBeGreaterThan(20);
+  });
+
+  it('needs every gap use: each frame is invalid without any one of its uses', () => {
+    for (const u of uses) {
+      const it = items.find((i) => i.file === u['file'] && i.ref_in_file === u['frame']);
+      expect(it, `${u['gap']} names a frame that exists: ${u['file']} ${u['frame']}`).toBeDefined();
+      const others = usesOf(u['file'], u['frame']).filter((x) => x !== u);
+      expect(valid(refOf(it!), patched(it!.frame, others)), `${u['gap']} on ${u['file']} ${u['frame']} is not needed`).toBe(false);
+    }
+  });
+
+  it('needs every op of every use, and an op never overwrites silently: a set only adds, a relabel is declared by the gap', () => {
+    for (const u of uses) {
+      const it = items.find((i) => i.file === u['file'] && i.ref_in_file === u['frame'])!;
+      const ops = u['patch'] as PatchOp[];
+      const others = usesOf(u['file'], u['frame']).filter((x) => x !== u).flatMap((x) => x['patch'] as PatchOp[]);
+      ops.forEach((op, i) => {
+        const rest = [...others, ...ops.filter((_, j) => j !== i)];
+        expect(valid(refOf(it), applyPatch(it.frame as never, rest).value), `${u['gap']} on ${u['file']} ${u['frame']}: op ${i} (${op.op} ${op.path}) is not needed`).toBe(false);
+        if (op.op === 'relabel') {
+          const info = (gaps['gaps'] as O[]).find((g) => g['id'] === u['gap'])!;
+          expect(info['schema'], `${u['gap']} relabels ${op.path}, so its entry must declare relabels`).toMatch(/relabels/);
+        }
+      });
+    }
+  });
+
+  it('describes every gap that is used, and uses every gap that is described', () => {
+    const described = new Set((gaps['gaps'] as O[]).map((g) => g['id']));
+    expect([...new Set(uses.map((u) => u['gap']))].sort()).toEqual([...described].sort());
+    for (const g of gaps['gaps'] as O[]) { expect(g['design'].length).toBeGreaterThan(20); expect(g['schema'].length).toBeGreaterThan(20); }
+  });
+});
+
+describe('command pairs', () => {
+  const pairs = listJsonFiles().filter((r) => r.startsWith('commands/')).flatMap((rel) => ((readFixture(rel) as O)['pairs'] as O[]).map((p) => ({ rel, p })));
+
+  it('echoes the request id and session in each response, and the idempotency key rule is the schema own', () => {
+    for (const { p } of pairs) { expect(p['response'].id, p['name']).toBe(p['request'].id); expect(p['response'].session, p['name']).toEqual(p['request'].session); }
+  });
+
+  it('marks a request that the schema refuses on purpose, and the schema refuses it', () => {
+    let n = 0;
+    for (const { p } of pairs) {
+      if (!p['request_invalid']) continue;
+      const ref = index.dispatch.requests[p['request'].op];
+      const r = run(all, ref, p['request']);
+      expect(r.valid, `${p['name']} should be schema-invalid`).toBe(false);
+      expect(p['request_invalid'].error).toBe('FRAME_INVALID');
+      expect(hasExact(r.errors, p['request_invalid'].path, p['request_invalid'].keyword), `${p['name']}: no ${p['request_invalid'].keyword} error at exactly ${p['request_invalid'].path}: ${JSON.stringify(errorPaths(r.errors).slice(0, 6))}`).toBe(true);
+      n += 1;
+    }
+    expect(n).toBeGreaterThanOrEqual(4);
+  });
+
+  it('holds the oversize request as a request that is valid in shape and only too large', () => {
+    const big = pairs.find(({ p }) => p['name'] === 'start.frame-too-large')!.p;
+    expect(valid(index.dispatch.requests['command.workflow.start'], big['request'])).toBe(true);
+    // expand the frame the way its metadata says: the compact frame, then whitespace outside every string, to frame_bytes
+    expect(big['expand'].pad).toBe('whitespace outside strings');
+    const compact = JSON.stringify(big['request']);
+    const compactBytes = Buffer.byteLength(compact, 'utf8');
+    expect(compactBytes, 'the unpadded request is inside the cap, so the padding is the only reason it is too large').toBeLessThanOrEqual(index.limits.request_bytes);
+    const expanded = compact + ' '.repeat(big['expand'].frame_bytes - compactBytes);
+    const measured = Buffer.byteLength(expanded, 'utf8');
+    expect(measured).toBe(big['expand'].frame_bytes);
+    expect(measured).toBe(index.limits.request_bytes + 1);
+    expect(measured).toBeGreaterThan(index.limits.request_bytes);
+    expect(JSON.parse(expanded)).toEqual(big['request']);
+  });
+
+  it('keeps every response frame inside the response cap', () => {
+    for (const it of items) expect(Buffer.byteLength(JSON.stringify(it.frame)), it.id).toBeLessThan(it.kind === 'event' ? index.limits.event_bytes : it.kind === 'request' ? index.limits.request_bytes : index.limits.response_bytes);
+  });
+});
+
+describe('negative fixtures fail for the stated reason, and only that one', () => {
+  const negatives = listJsonFiles().filter((r) => r.startsWith('negative/'));
+  const refFor = (op: string, frame: O): string => (op === 'events' ? index.dispatch.events[frame['event']] : refForResponse(op.split(':')[0]!, frame));
+  const docs = negatives.map((rel) => ({ rel, doc: readFixture(rel) as O }));
+  const semantic = docs.filter(({ doc }) => doc['expect'].stage === 'semantic');
+
+  it('has at least 50 and states stage, error, path and keyword in each', () => {
+    expect(negatives.length).toBeGreaterThanOrEqual(50);
+    for (const { rel, doc } of docs) {
+      expect(['schema', 'semantic']).toContain(doc['expect'].stage);
+      expect(doc['expect'].path).toMatch(/^\//);
+      expect((doc['repair'] as O[]).length, rel).toBe(1);
+      if (doc['expect'].stage === 'schema') expect(doc['expect'].keyword, rel).toBeTypeOf('string');
+    }
+  });
+
+  it('is invalid at exactly the stated path with the stated keyword (schema stage)', () => {
+    let n = 0;
+    for (const { rel, doc } of docs.filter(({ doc: d }) => d['expect'].stage === 'schema')) {
+      const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
+      const result = run(all, refFor(op, frame), frame);
+      expect(result.valid, `${rel} must be schema-invalid`).toBe(false);
+      expect(hasExact(result.errors, doc['expect'].path, doc['expect'].keyword), `${rel}: no ${doc['expect'].keyword} error at exactly ${doc['expect'].path}; saw ${JSON.stringify(attributable(result.errors, doc['expect'].path, doc['expect'].keyword).slice(0, 8).map((e) => `${errorPath(e)}:${e['keyword']}`))}`).toBe(true);
+      n += 1;
+    }
+    expect(n).toBeGreaterThan(50);
+  });
+
+  it('has a minimal repair: one op, at or below the stated path, and no whole array or object swapped in for one element', () => {
+    for (const { rel, doc } of docs) {
+      const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
+      const [step] = doc['repair'] as PatchOp[];
+      expect(step!.path === doc['expect'].path || step!.path.startsWith(`${doc['expect'].path}/`) || (step!.op === 'truncate' && String(doc['expect'].path).startsWith(`${step!.path}/`)), `${rel}: repair at ${step!.path} is not at or below ${doc['expect'].path} (a truncate may sit on the array that holds the stated element)`).toBe(true);
+      if (step!.op === 'relabel' && Array.isArray(step!.value) && !/^h22-/.test(rel.slice(9))) throw new Error(`${rel}: a whole array is swapped in; repair the one element or truncate`);
+      if (step!.op === 'truncate') expect(truncateRemovesOne(frame, step!), `${rel}: a truncate must remove exactly one element`).toBe(true);
+      const fixed = applyPatch(frame as never, [step!]);
+      expect(fixed.changed, `${rel}: the repair changes nothing`).toBe(true);
+      const result = run(all, refFor(op, fixed.value as O), fixed.value);
+      expect(result.valid, `${rel} repaired: ${JSON.stringify(errorPaths(result.errors).slice(0, 4))}`).toBe(true);
+    }
+  });
+
+  it('rejects a truncate that removes two elements, or none, or a non-array (the rule behind the minimal repair)', () => {
+    const op = (max: number): PatchOp => ({ op: 'truncate', path: '/data/list', max });
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3, 4] } }, op(3))).toBe(true);
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3, 4, 5] } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: [1, 2, 3] } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: 'x' } }, op(3))).toBe(false);
+    expect(truncateRemovesOne({ data: { list: [1] } }, { op: 'delete', path: '/data/list' })).toBe(false);
+  });
+
+  // R2-4: no semantic validator exists yet, so the semantic-stage negatives are only proved schema-valid and repairable. They are reported
+  // as pending, one todo each, and the guard below fails as soon as a semantic validator appears in contract/.
+  it('reports the semantic-stage negatives as PENDING(semantic-validator): schema-valid today, never silently passing', () => {
+    expect(semantic.length).toBeGreaterThanOrEqual(8);
+    for (const { rel, doc } of semantic) {
+      const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
+      expect(doc['expect'].pending, rel).toEqual(['semantic-validator']);
+      expect(valid(refFor(op, frame), frame), `${rel} is a semantic negative and must pass the schema`).toBe(true);
+    }
+    console.info(`PENDING(semantic-validator): ${semantic.length} negatives are not rejected by anything yet (wave 2): ${semantic.map(({ rel }) => rel.slice(9, -5)).join(', ')}`);
+  });
+
+  it('fails once a semantic validator exists in contract/, so these negatives get run through it', () => {
+    const found = readdirSync(new URL('../contract/', import.meta.url)).filter((n) => /^semantic[^/]*\.ts$/.test(n) && !n.endsWith('.spec.ts'));
+    expect(found, 'a semantic validator now exists: run the semantic negatives through it and drop the pending marker').toEqual([]);
+  });
+
+  for (const { rel } of semantic) it.todo(`PENDING(semantic-validator) ${rel.slice(9, -5)}`);
+});

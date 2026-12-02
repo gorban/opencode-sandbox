@@ -16,7 +16,9 @@ from oc_claude.fixture import (
 )
 from oc_claude import fixture_custody
 from oc_claude.fixture_custody import ANCHOR, FixtureCustody, _rename_without_replacing, _same_private_dir
-from oc_claude.fixture_protocol import FixtureError, decode, encode
+from oc_claude.fixture_protocol import (
+    MAX_DELTAS, FixtureError, decode, encode, read_answer, validate_prompt,
+)
 
 
 _A, _B, _C = (character * 32 for character in "abc")
@@ -621,6 +623,45 @@ class ClaudeFixtureTest(PortableScratchTest):
                 self.assertEqual(self.launcher.children[-1].writes, [])
                 self.assertTrue(self.launcher.children[-1].retirement_confirmed)
 
+    def test_each_owned_child_failure_maps_to_one_reason_and_send_state(self):
+        binding = self.probe()
+        for name, configure, reason, sent in (
+            ("interrupted while reading", lambda child: setattr(
+                child, "on_read", lambda: (_ for _ in ()).throw(KeyboardInterrupt())), "cancelled", False),
+            ("unexpected reader failure", lambda child: setattr(
+                child, "on_read", lambda: (_ for _ in ()).throw(RuntimeError("detail"))), "provider_failed", False),
+            ("retirement raised", lambda child: setattr(
+                child, "on_retire", lambda: (_ for _ in ()).throw(OSError("detail"))), "retirement_unverified", True),
+            ("child reported retirement failure", lambda child: setattr(
+                child, "on_finish", lambda: _fail("retirement_unverified")), "retirement_unverified", True),
+        ):
+            with self.subTest(name):
+                self.launcher.configure = configure
+                self.assert_failure(reason, lambda: self.turn(binding), sent=sent)
+
+    def test_deadline_before_launch_starts_no_child(self):
+        binding = self.probe()
+        launched = len(self.launcher.children)
+        times = iter((0, 0, 0, 10))
+        self.assert_failure("deadline_exceeded", lambda: self.turn(binding, now=lambda: next(times, 10)))
+        self.assertEqual(len(self.launcher.children), launched)
+
+    def test_failed_check_after_the_turn_reports_a_possible_send(self):
+        binding = self.probe()
+        calls = []
+        verify = self.profile.verify_directory
+
+        def fail_after_turn():
+            calls.append(None)
+            if len(calls) == 5:
+                _fail("integrity_error")
+            verify()
+
+        with patch.object(self.profile, "verify_directory", side_effect=fail_after_turn):
+            self.assert_failure("integrity_error", lambda: self.turn(binding), sent=True)
+        self.assertEqual(len(calls), 5)
+        self.assertTrue(self.launcher.children[-1].retirement_confirmed)
+
     def test_retirement_failure_wins_and_preserves_evidence(self):
         binding = self.probe()
         for event in ("bad_result", "cancelled"):
@@ -641,6 +682,29 @@ class ClaudeFixtureTest(PortableScratchTest):
                 self.assertFalse(self.launcher.children[-1].retirement_confirmed)
                 self.assertEqual(len(self.launcher.children[-1].writes), 1)
                 self.assertTrue(marker.is_file())
+
+
+class FixtureProtocolTest(unittest.TestCase):
+    def test_frames_refuse_constants_infinite_numbers_and_unencodable_text(self):
+        for frame in (b'{"value":NaN}\n', b'{"value":-Infinity}\n', b'{"value":1e999}\n',
+                      b'{"value":[1e999]}\n'):
+            with self.subTest(frame=frame), self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+                decode(frame)
+        self.assertEqual(decode(b'{"value":[1.5,{"k":"v"}]}\n'), {"value": [1.5, {"k": "v"}]})
+        for text in ("\ud800", "lone \udfff surrogate"):
+            with self.subTest(text=text), self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+                validate_prompt(text)
+
+    def test_answer_refuses_more_deltas_than_the_bound(self):
+        route = {"session": "1" * 32, "challenge": "2" * 32, "model": "haiku"}
+        delta = encode({"type": "delta", **route, "role": "assistant", "text": "x"})
+        result = encode({"type": "result", **route, "stop": "end_turn", "tool_calls": 0})
+        frames = [delta] * MAX_DELTAS + [result]
+        self.assertEqual(read_answer(iter(frames).__next__, *route.values()), "x" * MAX_DELTAS)
+        frames = iter([delta] * (MAX_DELTAS + 1) + [result])
+        with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            read_answer(frames.__next__, *route.values())
+        self.assertEqual(next(frames), result)
 
 
 class ScratchRetirementTest(PortableScratchTest):
@@ -919,6 +983,132 @@ class ScratchRetirementTest(PortableScratchTest):
             sentinel.unlink()
             held.rmdir()
             scratch.remove()
+
+
+class CustodyRefusalTest(PortableScratchTest):
+    """Every refusal path closes what it opened and keeps evidence it cannot verify."""
+
+    def open_fds(self):
+        return set(os.listdir("/proc/self/fd"))
+
+    def custody(self):
+        custody = self.new_custody()
+        self.addCleanup(custody.__exit__, None, None, None)
+        return custody
+
+    def test_private_dir_refusal_closes_its_descriptor(self):
+        parent = os.open(self.portable_anchor, fixture_custody._DIR_FLAGS)
+        self.addCleanup(os.close, parent)
+        os.mkdir("shared", mode=0o755, dir_fd=parent)
+        before = self.open_fds()
+        with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            fixture_custody._open_private_dir("shared", parent)
+        self.assertEqual(self.open_fds(), before)
+
+    def test_anchor_mount_must_be_the_tmpfs_at_the_anchor(self):
+        fdinfo = "pos:\t0\nflags:\t02\nmnt_id:\t42\n"
+        rows = {
+            "tmpfs": "42 1 0:5 / /dev/shm rw - tmpfs tmpfs rw\n",
+            "other filesystem": "42 1 0:5 / /dev/shm rw - ext4 /dev/sda1 rw\n",
+            "other mount point": "42 1 0:5 / /run/shm rw - tmpfs tmpfs rw\n",
+            "no such mount": "7 1 0:5 / /dev/shm rw - tmpfs tmpfs rw\n",
+        }
+        for name, mountinfo in rows.items():
+            texts = {"/proc/self/fdinfo/9": fdinfo, "/proc/self/mountinfo": "1 0 0:1 / / rw - xfs x rw\n" + mountinfo}
+            with self.subTest(name), patch.object(Path, "read_text", lambda path: texts[str(path)]):
+                if name == "tmpfs":
+                    fixture_custody._verify_anchor_mount(9)
+                else:
+                    with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+                        fixture_custody._verify_anchor_mount(9)
+        texts = {"/proc/self/fdinfo/9": "pos:\t0\n", "/proc/self/mountinfo": rows["tmpfs"]}
+        with patch.object(Path, "read_text", lambda path: texts[str(path)]), \
+                self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            fixture_custody._verify_anchor_mount(9)
+
+    def test_rename_requires_renameat2_and_reports_refusal(self):
+        with patch.object(fixture_custody.ctypes, "CDLL", return_value=SimpleNamespace()), \
+                self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+            _rename_without_replacing("a", -1, "b", -1)
+        parent = os.open(self.portable_anchor, fixture_custody._DIR_FLAGS)
+        self.addCleanup(os.close, parent)
+        with self.assertRaises(OSError) as caught:
+            _rename_without_replacing("missing", parent, "target", parent)
+        self.assertEqual(caught.exception.errno, errno.ENOENT)
+
+    def test_failed_scratch_pin_closes_the_first_duplicate(self):
+        custody = self.custody()
+        before = self.open_fds()
+        real_dup = os.dup
+        with patch.object(fixture_custody.os, "dup", side_effect=[real_dup(custody._anchor_fd), OSError(errno.EMFILE, "x")]), \
+                self.assertRaises(OSError):
+            custody.pin_scratch()
+        self.assertEqual(self.open_fds(), before)
+
+    def test_recovery_name_after_the_move_restores_the_scratch(self):
+        custody = self.custody()
+        scratch = custody.pin_scratch()
+        names = iter(((), ("occlaude-late",)))
+        with patch.object(scratch, "recovery_names", side_effect=lambda: next(names)), \
+                self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+            scratch.remove()
+        self.assertTrue(custody.root.is_dir())
+        self.assertEqual([p.name for p in self.portable_anchor.iterdir()], [custody.root.name])
+        scratch.remove()
+        self.assertFalse(custody.root.exists())
+
+    def test_uncertain_delete_keeps_the_quarantine_and_its_contents(self):
+        custody = self.custody()
+        scratch = custody.pin_scratch()
+        with patch.object(scratch, "_delete_owned_contents", side_effect=OSError(errno.EIO, "x")), \
+                self.assertRaisesRegex(FixtureError, "^retirement_unverified$"):
+            scratch.remove()
+        kept = [p for p in self.portable_anchor.iterdir() if p.name.startswith(".oc-claude-retire-")]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue((kept[0] / "scratch" / fixture_custody._MARKER).is_file())
+        self.assertFalse(custody.root.exists())
+
+    def test_profile_images_and_directory_refusals(self):
+        custody = self.custody()
+        (custody.root / _A).mkdir(mode=0o700)
+        custody.enroll("personal", 1, profile_id=_A, account_tag=_ACCOUNT, model="haiku",
+                       executable_identity=_BINARY, expires_at=2000)
+        profile = custody.open("personal", 1)
+        status, secret = profile.image_bytes()
+        self.assertEqual(decode(status)["profile"], _A)
+        self.assertEqual(secret, ("synthetic-only-" + _A).encode("ascii"))
+        with patch.object(fixture_custody, "_open_private_dir", side_effect=OSError(errno.ENOENT, "x")), \
+                self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            profile.verify_directory()
+        (custody.root / _A).rmdir()
+        with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            profile.verify_directory()
+        with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            custody.enroll("team", 1, profile_id=_B, account_tag=_ACCOUNT, model="haiku",
+                           executable_identity=_BINARY, expires_at=2000)
+
+    def test_custody_setup_failures_close_what_was_opened(self):
+        before = self.open_fds()
+
+        def anchor_on_other_device():
+            fd = os.open(self.portable_anchor, fixture_custody._DIR_FLAGS)
+            return fd, os.fstat(fd).st_dev + 1
+
+        with patch.object(fixture_custody, "ANCHOR", self.portable_anchor), \
+                patch.object(fixture_custody, "_open_anchor", side_effect=anchor_on_other_device), \
+                self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            FixtureCustody()
+        with patch.object(fixture_custody, "_open_anchor", side_effect=OSError(errno.EACCES, "x")), \
+                self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            FixtureCustody()
+        self.assertEqual(self.open_fds(), before)
+
+    def test_registry_close_is_idempotent(self):
+        custody = self.new_custody()
+        custody.__exit__(None, None, None)
+        custody.__exit__(None, None, None)
+        with self.assertRaisesRegex(FixtureError, "^integrity_error$"):
+            custody.pin_scratch()
 
 
 class SupervisorRecoveryTest(unittest.TestCase):
