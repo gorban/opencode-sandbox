@@ -2797,7 +2797,7 @@ class PodmanMergeContainerRunner:
             raise
 
 
-_ALLOWED_OS_ROOT_SYMLINKS: frozenset[Path] = frozenset({Path("/home"), Path("/tmp"), Path("/var")})
+_ALLOWED_OS_ROOT_SYMLINK_NAMES: frozenset[str] = frozenset({"home", "tmp", "var"})
 
 
 def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
@@ -2814,7 +2814,9 @@ def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
     try:
         for anc in repo_dir.parents:
             anc_st = os.lstat(anc)
-            if stat.S_ISLNK(anc_st.st_mode) and anc not in _ALLOWED_OS_ROOT_SYMLINKS:
+            if stat.S_ISLNK(anc_st.st_mode) and not (
+                anc.parent == Path("/") and anc.name in _ALLOWED_OS_ROOT_SYMLINK_NAMES
+            ):
                 raise WorkflowPolicyError(
                     _ERR_MERGE_CONFLICT, f"Symlinked ancestor forbidden for {label}"
                 )
