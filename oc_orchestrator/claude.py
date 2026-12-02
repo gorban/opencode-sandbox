@@ -28,6 +28,7 @@ from .runtime import Failure, verify_result
 
 
 OPENCODE_SHA256 = "2e0e4656521ca56e5ba16a00d48429958b8105b3fa6466710a4350e68759381f"
+OPENCODE_SIZE_LIMIT = 512 * 1024 * 1024
 SYSTEM_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 PYTHON = "/usr/bin/python3"
 PACKAGE = Path(__file__).resolve().parent
@@ -107,7 +108,7 @@ def seed(root):
         digest = hashlib.sha256()
         while chunk := source.read(1024 * 1024):
             copied += len(chunk)
-            if copied > 512 * 1024 * 1024:
+            if copied > OPENCODE_SIZE_LIMIT:
                 raise Failure("OpenCode fixture exceeded its size bound")
             digest.update(chunk)
             output.write(chunk)
@@ -430,6 +431,13 @@ def run_stage(root, stage, lifeline, broker):
                     raise RetirementUnverified("Claude fixture broker retirement could not be verified")
 
 
+def remove_proof_scratch(root):
+    try:
+        remove_scratch(root)
+    except (OSError, NotImplementedError):
+        raise Failure(f"Claude fixture scratch could not be removed: {root}") from None
+
+
 def run_proof(lifeline):
     root = Path(mkdtemp(prefix="oc-claude-proof-", dir="/tmp"))
     removable = True
@@ -477,12 +485,12 @@ def run_proof(lifeline):
         if result.returncode or broker.errors or broker.sends != 1 or broker.receipt != approved:
             raise Failure("local Claude fixture could not verify the isolated OpenCode turn")
         reply = verify_result(result.stdout, expected=REPLY)
-    finally:
+    except BaseException:
+        # Unverified retirement keeps the scratch for the operator; anything else still removes it.
         if removable:
-            try:
-                remove_scratch(root)
-            except (OSError, NotImplementedError):
-                raise Failure(f"Claude fixture scratch could not be removed: {root}") from None
+            remove_proof_scratch(root)
+        raise
+    remove_proof_scratch(root)
     if root.exists():
         raise Failure(f"Claude fixture scratch could not be removed: {root}")
     lifeline.check()
