@@ -20,6 +20,44 @@ class Coverage:
     metrics: dict
 
 
+def parse_report(output):
+    """The root element of one container's report, after the framing, size and declaration checks."""
+    if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
+        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+    raw = output[len(REPORT_HEADER):].decode('utf-8')
+    if '<!DOCTYPE' in raw or '<!ENTITY' in raw:
+        raise PublishError('Coverage XML contains a forbidden declaration')
+    try:
+        return XML.fromstring(raw)
+    except XML.ParseError as error:
+        raise PublishError('Coverage XML is malformed') from error
+
+
+def merge_reports(outputs, accepts):
+    """One report holding every class of the reports of several containers, in the same framing.
+
+    Each report passes the checks of `parse_report`, and each class of report `i` must satisfy
+    `accepts[i]`, so a container reports only the files that are its own and a test cannot choose,
+    by adding data for another file, which container measures it. The classes of the later reports
+    are appended to the first one's, so `canonical_report` judges the whole as before, and refuses a
+    file that two containers both report.
+    """
+    roots = [parse_report(output) for output in outputs]
+    for index, (root, accept) in enumerate(zip(roots, accepts, strict=True)):
+        for entry in root.findall('./packages/package/classes/class'):
+            if not accept(entry.get('filename', '')):
+                raise PublishError(f'Coverage container {index + 1} reported a file that is not its own')
+    classes = roots[0].find('./packages/package/classes')
+    if classes is None:
+        raise PublishError('Coverage XML does not contain exactly the measured files')
+    for root in roots[1:]:
+        classes.extend(root.findall('./packages/package/classes/class'))
+    merged = REPORT_HEADER + XML.tostring(roots[0], encoding='unicode').encode('utf-8')
+    if len(merged) > REPORT_LIMIT:
+        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+    return merged
+
+
 def canonical_report(output, source, measured, branched):
     """The report rewritten from validated values only.
 
@@ -30,15 +68,7 @@ def canonical_report(output, source, measured, branched):
     required, empty = measured
     if not set(branched) <= set(required):
         raise PublishError('A file that must have branch data is not measured')
-    if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
-        raise PublishError('Coverage output has missing framing or exceeds the report limit')
-    raw = output[len(REPORT_HEADER):].decode('utf-8')
-    if '<!DOCTYPE' in raw or '<!ENTITY' in raw:
-        raise PublishError('Coverage XML contains a forbidden declaration')
-    try:
-        tree = XML.fromstring(raw)
-    except XML.ParseError as error:
-        raise PublishError('Coverage XML is malformed') from error
+    tree = parse_report(output)
     entries = tree.findall('./packages/package/classes/class')
     names = [entry.get('filename') for entry in entries]
     if tree.tag != 'coverage' or len(names) != len(set(names)):

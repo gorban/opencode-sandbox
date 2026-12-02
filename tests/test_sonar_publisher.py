@@ -612,7 +612,7 @@ class SandboxTest(unittest.TestCase):
     def test_a_failed_copy_of_the_tree_stops_the_measurement(self):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
-        sandbox.measure(store, Path('/source'), Path('/inputs'), Mock(SUITES=('test core.py',)))
+        sandbox.measure(store, Path('/source'), Path('/inputs'), Mock(suite_jobs=Mock(return_value=[('tests', 'tests', 'test core.py')])))
         entry = store.run.call_args.args[2]
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -643,7 +643,7 @@ class SandboxTest(unittest.TestCase):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
         suite = 'test core.py'
-        wheel = Mock(SUITES=(suite,))
+        wheel = Mock(suite_jobs=Mock(return_value=[('tests', 'tests', suite)]))
         sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
         args, options = store.run.call_args
         self.assertIn('--network=none', args[1])
@@ -667,19 +667,188 @@ class SandboxTest(unittest.TestCase):
         self.assertNotIn('payload', options)
         self.assertNotIn('SONAR_TOKEN', ' '.join(args[1] + args[2]))
         self.assertNotIn(suite, args[2][1])
-        self.assertEqual(args[2][3:], [suite])
+        self.assertEqual(args[2][3:], ['tests', 'tests', suite])
+        wheel.suite_jobs.assert_called_once_with(Path('/source'))
+
+    def test_reports_of_several_containers_merge_under_the_checks_of_one(self):
+        anything = lambda name: True  # noqa: E731
+
+        def report(*names):
+            return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
+                    + b''.join(f'<class filename="{name}"><lines><line number="1" hits="1"/></lines></class>'.encode()
+                               for name in names) + b'</classes></package></packages></coverage>')
+
+        merged = coverage.merge_reports([report('a.py'), report('b.py'), report('c.py', 'd.py')], [anything] * 3)
+        self.assertTrue(merged.startswith(coverage.REPORT_HEADER))
+        self.assertEqual([entry.get('filename') for entry in coverage.parse_report(merged).iter('class')],
+                         ['a.py', 'b.py', 'c.py', 'd.py'])
+        with TemporaryDirectory() as tree:
+            for name in 'abcd':
+                (Path(tree) / f'{name}.py').write_text('x = 1\n')
+            measured = ({f'{name}.py' for name in 'abcd'}, set())
+            self.assertEqual(sorted(coverage.canonical_report(merged, Path(tree), measured, ()).metrics),
+                             ['a.py', 'b.py', 'c.py', 'd.py'])
+            # A file that two containers both report is refused, as one report holding it twice is.
+            twice = coverage.merge_reports([report('a.py', 'b.py'), report('b.py')], [anything] * 2)
+            with self.assertRaisesRegex(PublishError, 'exactly the measured files'):
+                coverage.canonical_report(twice, Path(tree), ({'a.py', 'b.py'}, set()), ())
+        # A single report is returned as the checks leave it, and a bad later one is refused like a bad first one.
+        self.assertEqual([entry.get('filename') for entry in coverage.parse_report(
+            coverage.merge_reports([report('a.py')], [anything])).iter('class')], ['a.py'])
+        for name, bad, error in (
+            ('no header', b'<coverage/>', 'missing framing'),
+            ('declaration', coverage.REPORT_HEADER + b'<!DOCTYPE x><coverage/>', 'forbidden declaration'),
+            ('malformed', coverage.REPORT_HEADER + b'<coverage>', 'malformed'),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(PublishError, error):
+                coverage.merge_reports([report('a.py'), bad], [anything] * 2)
+        with self.assertRaisesRegex(PublishError, 'exactly the measured files'):
+            coverage.merge_reports([coverage.REPORT_HEADER + b'<coverage><packages/></coverage>', report('a.py')], [anything] * 2)
+        with patch.object(coverage, 'REPORT_LIMIT', len(report('a.py'))), \
+                self.assertRaisesRegex(PublishError, 'exceeds the report limit'):
+            coverage.merge_reports([report('a.py'), report('b.py')], [anything] * 2)
+
+    def test_each_container_may_report_only_its_own_files(self):
+        def report(*names):
+            return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
+                    + b''.join(f'<class filename="{name}"/>'.encode() for name in names)
+                    + b'</classes></package></packages></coverage>')
+
+        accepts = [lambda name: name.startswith('root/'), lambda name: name.startswith('own/')]
+        merged = coverage.merge_reports([report('root/a.py'), report('own/b.py')], accepts)
+        self.assertEqual([entry.get('filename') for entry in coverage.parse_report(merged).iter('class')],
+                         ['root/a.py', 'own/b.py'])
+        for name, outputs, index in (
+            ('the second container adds a file of the first', [report('root/a.py'), report('own/b.py', 'root/new.py')], 2),
+            ('the first container reports a file of the second', [report('root/a.py', 'own/b.py'), report('own/c.py')], 1),
+            ('a class without a name', [report('root/a.py'), report('own/b.py').replace(b'filename="own/b.py"', b'')], 2),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(
+                    PublishError, f'container {index} reported a file that is not its own'):
+                coverage.merge_reports(outputs, accepts)
 
     def test_measurement_runs_every_measured_suite_and_includes_every_package(self):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
-        sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
-        self.assertEqual(store.run.call_args.args[2][3:], list(wheel.SUITES))
+        with TemporaryDirectory() as tree:
+            sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
+            # Without a package's own suites: one container, the root suites, on the root image.
+            self.assertEqual(store.run.call_count, 1)
+            self.assertEqual(store.run.call_args.args[0], sandbox.PYTHON)
+            self.assertEqual(store.run.call_args.args[2][3:],
+                             [word for suite in wheel.SUITES for word in ('tests', 'tests', suite)])
+            self.assertEqual([call.args[:2] for call in store.require.call_args_list], [('pull', '--quiet')])
+            self.assertEqual(store.require.call_args.args[2], sandbox.PYTHON)
+
+    def test_a_package_own_suites_run_in_their_own_container_and_the_reports_are_merged(self):
+        def report(name):
+            return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
+                    + f'<class filename="{name}"/>'.encode() + b'</classes></package></packages></coverage>')
+
+        store = Mock()
+        store.run.side_effect = [(0, report('oc_bridge_merge.py'), b''), (0, report('tools/dashboard/b.py'), b'')]
+        with TemporaryDirectory() as tree:
+            (Path(tree) / 'tools/dashboard/tests').mkdir(parents=True)
+            (Path(tree) / 'tools/dashboard/tests/test_box.py').write_text('')
+            merged = sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
+        root, own = store.run.call_args_list
+        self.assertEqual((root.args[0], own.args[0]), (sandbox.PYTHON, sandbox.PYTHON_OWN))
+        self.assertEqual(root.args[2][3:], [word for suite in wheel.SUITES for word in ('tests', 'tests', suite)])
+        self.assertEqual(own.args[2][3:], ['tools/dashboard/tests', '.', 'test_*.py'])
+        self.assertEqual(root.args[2][:3], own.args[2][:3])
+        # The later --env wins: the own container reads its own settings, with every other option the same.
+        self.assertEqual(root.args[1].count('--env=COVERAGE_RCFILE=/inputs/coverage.ini'), 1)
+        self.assertEqual(own.args[1], [*root.args[1], '--env=COVERAGE_RCFILE=/inputs/own.ini'])
+        self.assertEqual([call.args[2] for call in store.require.call_args_list if call.args[0] == 'pull'],
+                         [sandbox.PYTHON, sandbox.PYTHON_OWN])
+        for call in (root, own):
+            self.assertEqual(call.kwargs['timeout'], sandbox.MEASURE_TIMEOUT)
+        names = [entry.get('filename') for entry in coverage.parse_report(merged).iter('class')]
+        self.assertEqual(names, ['oc_bridge_merge.py', 'tools/dashboard/b.py'])
+        # A container that reports a file of the other one is refused, whichever it is.
+        for name, first, second in (
+            ('root reports a package of the own suites', 'tools/dashboard/a.py', 'tools/dashboard/b.py'),
+            ('own reports a root file', 'oc_bridge_merge.py', 'oc_claude/new.py'),
+            ('own reports a test file', 'oc_bridge_merge.py', 'tools/dashboard/tests/test_a.py'),
+            ('own reports a file nothing measures', 'oc_bridge_merge.py', 'docs/x.py'),
+            ('root reports a file nothing measures', 'docs/x.py', 'tools/dashboard/b.py'),
+        ):
+            store.run.side_effect = [(0, report(first), b''), (0, report(second), b'')]
+            with self.subTest(name), TemporaryDirectory() as tree:
+                (Path(tree) / 'tools/dashboard/tests').mkdir(parents=True)
+                (Path(tree) / 'tools/dashboard/tests/test_box.py').write_text('')
+                with self.assertRaisesRegex(PublishError, 'not its own'):
+                    sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
+        # A failing own container fails the measurement, naming its status.
+        store.run.side_effect = [(0, report('oc_bridge_merge.py'), b''), (3, b'', b'')]
+        with TemporaryDirectory() as tree:
+            (Path(tree) / 'tools/dashboard/tests').mkdir(parents=True)
+            (Path(tree) / 'tools/dashboard/tests/test_box.py').write_text('')
+            with self.assertRaisesRegex(PublishError, r'container exit 3'):
+                sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
+
+    def test_the_images_are_pinned_by_digest_and_the_own_one_can_measure_branches_by_monitoring(self):
+        self.assertRegex(sandbox.PYTHON, r'^docker\.io/library/python:3\.12-bookworm@sha256:[0-9a-f]{64}$')
+        # Coverage.py 7.11 measures branches through sys.monitoring only from Python 3.14.
+        self.assertRegex(sandbox.PYTHON_OWN, r'^docker\.io/library/python:3\.14\.\d+-bookworm@sha256:[0-9a-f]{64}$')
+        self.assertNotEqual(sandbox.PYTHON, sandbox.PYTHON_OWN)
+
+    def test_measurement_inputs_write_the_settings_of_each_container(self):
         with TemporaryDirectory() as directory:
             data = b'wheel'
             with patch.object(wheel, 'WHEEL_HASH', sha256(data).hexdigest()):
                 sandbox.measurement_inputs(Path(directory), wheel, data)
-            config = (Path(directory) / 'coverage.ini').read_text()
-        self.assertEqual(config.split('include =\n')[1].split(), list(wheel.INCLUDE))
+            root = (Path(directory) / 'coverage.ini').read_text()
+            own = (Path(directory) / 'own.ini').read_text()
+        self.assertEqual((root, own), (wheel.coverage_config('root'), wheel.coverage_config('own')))
+        include, _, omit = root.split('include =\n')[1].partition('omit =\n')
+        self.assertEqual(include.split(), list(wheel.INCLUDE))
+        # The root container leaves a package of own suites to the other one, and both leave out the tests.
+        self.assertEqual(omit.split(), [*wheel.OMIT, *wheel.OWN_INCLUDE])
+        include, _, omit = own.split('include =\n')[1].partition('omit =\n')
+        self.assertEqual((include.split(), omit.split()), (list(wheel.OWN_INCLUDE), list(wheel.OMIT)))
+
+    def test_the_measurement_script_runs_each_job_from_its_start_directory_without_globbing_the_pattern(self):
+        store = Mock()
+        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        jobs = [('tests', 'tests', 'test core.py'), ('tools/own/tests', '.', 'test_*.py'),
+                ('tests', 'tests', 'test_other.py')]
+        sandbox.measure(store, Path('/source'), Path('/inputs'),
+                        Mock(suite_jobs=Mock(return_value=[('tests', 'tests', 'unused.py')])))
+        # The script, run here with these jobs: the own one is as the second container would get it.
+        entry = [*store.run.call_args.args[2][:3], *(word for job in jobs for word in job)]
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tools, scratch_root = root / 'bin', root / 'measure'
+            tools.mkdir()
+            scratch_root.mkdir()
+            # The copied tree holds a file that the pattern `test_*.py` matches, were the shell to expand it.
+            (tools / 'tar').write_text('#!/bin/sh\nprev=\nfor a; do [ "$a" = . ] && touch "$prev"; prev=$a; done\n'
+                                       'case "$*" in *-xf*) touch "$2/test_a.py";; esac\n')
+            (tools / 'python').write_text('#!/bin/sh\nmkdir -p "$3/bin"\ncp "$0.log" "$3/bin/python"\n')
+            (tools / 'python.log').write_text(f'#!/bin/sh\nprintf "%s|" "$@" >>{root}/calls\nstat -c %a test_a.py >>{root}/calls\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            script = script.replace('kill -KILL -1 2>/dev/null || :', ':')
+            try:
+                capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
+                        env={'PATH': f'{tools}:/usr/bin:/bin'}, limit=65536)
+            finally:
+                capture(['/bin/chmod', '-R', 'u+w', str(root)], cwd=root, env={}, limit=4096)
+            lines = [line.split('|') for line in (root / 'calls').read_text().splitlines()]
+        calls, modes = [line[:-1] for line in lines], [line[-1] for line in lines]
+        runs = [call[call.index('discover'):] for call in calls if 'discover' in call]
+        self.assertEqual(runs, [
+            ['discover', '-s', 'tests', '-t', 'tests', '--pattern=test core.py'],
+            ['discover', '-s', 'tools/own/tests', '-t', '.', '--pattern=test_*.py'],
+            ['discover', '-s', 'tests', '-t', 'tests', '--pattern=test_other.py']])
+        # The tree is write-protected for the root suites; a package's own suites, which copy the tree and
+        # write beside themselves, get a writable one.
+        self.assertEqual([mode for call, mode in zip(calls, modes) if 'discover' in call], ['444', '644', '644'])
+        # Every run and the report that follows are made by the private environment's interpreter.
+        self.assertEqual([call[0] for call in calls if 'discover' in call], ['-IB'] * 3)
+        self.assertEqual(calls[-1][:3], ['-IB', '/inputs/measure.py', 'xml'])
 
     def test_store_runs_as_root_unless_told_otherwise(self):
         store = Mock(flags=['podman'])

@@ -124,17 +124,88 @@ PACKAGES = {
         'test_supply_chain_pins.py',
     ),
 }
+# Suites that a measured package keeps beside its own code, as (package directory, start directory,
+# file pattern). Each is discovered from the start directory with the repository root as the
+# top-level directory, in one run, so the suites share a process as their package's README runs
+# them. It runs only when its start directory exists, as a package that does not exist contributes
+# no file; once the directory exists, a pattern that matches no file is refused. A new test file in
+# the directory is run without a change here: a pull request that adds a module and its test cannot
+# wait for this harness to list the new file. The files under a start directory are tests, so no
+# report holds them and `within` does not name them. List the start directory in
+# `sonar.coverage.exclusions` and `sonar.tests` (tools/ci/sonar-project.properties) in the same
+# change that adds it here.
+# The container runs the root suites on the Python of `sonar_sandbox.PYTHON` and a package's own
+# suites on `sonar_sandbox.PYTHON_OWN`: Coverage.py measures branches through sys.monitoring only
+# from Python 3.14, and the pure-Python tracer of an older Python loses its tracing for the rest
+# of the process when a test provokes a RecursionError. Each file is measured by exactly one of
+# the two, so no number of the root packages depends on the newer Python.
+OWN_SUITES = (
+    ('tools/dashboard', 'tools/dashboard/tests', 'test_*.py'),
+)
+OWN_SUITE_TIMEOUT = 3600
 # The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
 # checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.
 INVENTORY_ENTRY_LIMIT = 5_000
 INVENTORY_BYTE_LIMIT = 32_000_000
 SUITES = tuple(dict.fromkeys([*CORES.values(), *(suite for suites in PACKAGES.values() for suite in suites)]))
 INCLUDE = (*CORES, *(f'{package}/*' for package in PACKAGES))
+OMIT = tuple(f'{start}/*' for _, start, _ in OWN_SUITES)
+OWN_INCLUDE = tuple(f'{package}/*' for package, _, _ in OWN_SUITES)
+TEST_DIRECTORIES = frozenset(start for _, start, _ in OWN_SUITES)
 
 
 def within(name):
-    """True for a repository-relative path that the include list measures."""
-    return any(fnmatchcase(name, pattern) for pattern in INCLUDE)
+    """True for a repository-relative path that the include list measures and no omit pattern drops."""
+    return (any(fnmatchcase(name, pattern) for pattern in INCLUDE)
+            and not any(fnmatchcase(name, pattern) for pattern in OMIT))
+
+
+def reported_by(group, name):
+    """True when the container of `group` ('root' or 'own') may report this repository-relative file.
+
+    The root container reports what the include list measures, except the packages of the own
+    suites; the own container reports only those packages, never their test directories. The
+    report of a container is refused for any other file, whatever its data file holds.
+    """
+    own = any(fnmatchcase(name, pattern) for pattern in OWN_INCLUDE)
+    return own and not any(fnmatchcase(name, pattern) for pattern in OMIT) if group == 'own' else within(name) and not own
+
+
+def imported_names(tree, name):
+    """The dotted module names that a module imports statically or by a literal `importlib` call.
+
+    `name` is the module's repository-relative path, which resolves a relative import. For
+    `from a import b` both `a` and `a.b` are named, since `b` may be a module.
+    """
+    package = name.split('/')[:-1]
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package[:max(len(package) - node.level + 1, 0)] if node.level else []
+            module = [*base, *(node.module.split('.') if node.module else [])]
+            found.append('.'.join(module))
+            found.extend('.'.join([*module, alias.name]) for alias in node.names)
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and isinstance(node.args[0].value, str)
+              and (getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)) in ('import_module', '__import__')):
+            found.append(node.args[0].value)
+    return found
+
+
+def refuse_test_imports(source, name):
+    """Refuse a measured module that imports code from a package's own test directory.
+
+    That code is omitted from every report and from Sonar's sources, so logic moved there would
+    count for nothing while the measured module reached 100% through it. The check is static: a
+    name built at run time is not seen, and stands out in review.
+    """
+    dotted = [start.replace('/', '.') for start in TEST_DIRECTORIES]
+    for imported in imported_names(ast.parse(source, filename=name), name):
+        if any(imported == prefix or imported.startswith(prefix + '.') for prefix in dotted):
+            raise ValueError(f'Measured file {name} imports {imported}, which is in a test directory '
+                             'that no report or analysis holds')
 
 
 def statement_free(source, name):
@@ -213,6 +284,8 @@ def directory_sources(directory, path, inventory):
         name = f'{path}/{item}'
         yield name, inventory.read(item, name, directory)
     for folder in folders:
+        if f'{path}/{folder}' in TEST_DIRECTORIES:
+            continue
         child = open_directory(folder, directory, f'path {path}/{folder}')
         try:
             yield from directory_sources(child, f'{path}/{folder}', inventory)
@@ -226,7 +299,8 @@ def package_sources(root, package, inventory):
     `root` is the open checkout directory. The package is opened relative to it as one component,
     and every directory below through its open parent, so no path is resolved again after a check.
     It yields nothing for a package that does not exist, and refuses a linked or non-directory
-    package, any link or special file inside it, and an inventory beyond the shared limits.
+    package, any link or special file inside it, and an inventory beyond the shared limits. The
+    package's own test directories are tests, not measured code, and are not walked.
     """
     try:
         top = open_directory(package, root, f'package {package}')
@@ -251,10 +325,73 @@ def measured_files(root):
     try:
         for package in PACKAGES:
             for name, source in package_sources(checkout, package, inventory):
+                refuse_test_imports(source, name)
                 (empty if statement_free(source, name) else required).add(name)
     finally:
         os.close(checkout)
     return required, empty
+
+
+def open_below(root, path):
+    """Open a directory below the open `root`, one component at a time, never through a link.
+
+    Returns None when a component does not exist.
+    """
+    held = os.dup(root)
+    try:
+        for part in path.split('/'):
+            child = open_directory(part, held, f'path {path}')
+            os.close(held)
+            held = child
+    except FileNotFoundError:
+        os.close(held)
+        return None
+    except BaseException:
+        os.close(held)
+        raise
+    return held
+
+
+def suite_jobs(root):
+    """The discovery runs of a measurement, in order, as (start directory, top-level directory, pattern).
+
+    Every root suite is run from `tests`, as it always was. A suite that a package keeps beside its
+    code is added only when its start directory exists in the tree, and it must match at least one
+    test file there: a package that is present must not pass with its suites silently not run.
+    The directory is opened without following a link, and only its own entries are listed.
+    """
+    jobs = [('tests', 'tests', suite) for suite in SUITES]
+    checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for _, start, pattern in OWN_SUITES:
+            directory = open_below(checkout, start)
+            if directory is None:
+                continue
+            try:
+                _, sources = Inventory().listing(directory, start)
+            finally:
+                os.close(directory)
+            if not any(fnmatchcase(item, pattern) for item in sources):
+                raise ValueError(f'The suite directory {start} has no file matching {pattern}')
+            jobs.append((start, '.', pattern))
+    finally:
+        os.close(checkout)
+    return jobs
+
+
+def coverage_config(group=None):
+    """The Coverage.py settings of a measurement: branches, repository-relative paths, the measured scope.
+
+    `group` is None for one process that measures everything (the local run), 'root' for the
+    container that runs the root suites, which leaves the packages of the own suites to 'own'.
+    """
+    include, omit = INCLUDE, OMIT
+    if group == 'root':
+        omit = (*OMIT, *OWN_INCLUDE)
+    elif group == 'own':
+        include = OWN_INCLUDE
+    return ('[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(include)
+            + '\nomit =\n    ' + '\n    '.join(omit) + '\n')
 
 
 def install_coverage(scratch):
@@ -301,17 +438,17 @@ def main():
         scratch = Path(directory).resolve()
         python = install_coverage(scratch)
         config = scratch / 'coverage.ini'
-        config.write_text('[run]\nbranch = true\nrelative_files = true\ninclude =\n    '
-                          + '\n    '.join(INCLUDE) + '\n', encoding='ascii')
+        config.write_text(coverage_config(), encoding='ascii')
         env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
         env.update(COVERAGE_RCFILE=str(config), COVERAGE_FILE=str(scratch / '.coverage'))
 
-        def coverage(*args):
+        def coverage(*args, timeout=60):
             subprocess.run([python, '-IB', '-c', COVERAGE_ENTRY, *args],
-                           cwd=ROOT, env=env, check=True, timeout=60)
+                           cwd=ROOT, env=env, check=True, timeout=timeout)
 
-        for suite in SUITES:
-            coverage('run', '--append', '-m', 'unittest', 'discover', '-s', 'tests', '-p', suite)
+        for start, top, pattern in suite_jobs(ROOT):
+            coverage('run', '--append', '-m', 'unittest', 'discover', '-s', start, '-t', top, '-p', pattern,
+                     timeout=60 if start == 'tests' else OWN_SUITE_TIMEOUT)
         json_report = scratch / 'coverage.json'
         xml_report = scratch / 'coverage.xml'
         coverage('json', '-o', str(json_report))

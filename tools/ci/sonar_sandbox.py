@@ -10,13 +10,23 @@ import stat
 import sys
 import tempfile
 
-from sonar_coverage import REPORT_LIMIT
+from sonar_coverage import REPORT_LIMIT, merge_reports
 from sonar_exec import PublishError, capture
 from sonar_state import owner_directory
 
 
 # Debian, like the hosted runner the CI suites target: coreutils in /usr/bin, git and a C compiler.
 PYTHON = 'docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6'
+# The image for a package's own suites (OWN_SUITES in core_coverage.py). Coverage.py measures
+# branches through sys.monitoring only from Python 3.14, which is much faster than the pure-Python
+# tracer and does not lose its tracing when a test provokes a RecursionError.
+# Python 3.14.9. The repository's cooldown for new versions is 7 days (.github/renovate.json) and
+# its pin refresh cadence 14 (docs/development.md); this digest is older than both. A digest carries
+# no date, so: Docker Hub's tag metadata (`tag_last_pushed`) dates this manifest list 2026-10-22, and
+# the amd64 image's own `Created` field reads 2026-10-21, 41 days before it was chosen (2026-12-02).
+# Python 3.14.10 (2026-11-24) also passes the cooldown; the older release was chosen on purpose.
+# Renovate does not read this file, so nothing proposes a refresh of this pin: refresh it by hand.
+PYTHON_OWN = 'docker.io/library/python:3.14.9-bookworm@sha256:7742c7daca5b166a5a81795531dee9701c032bc0ea00027740e5e9eabfed17c6'
 SCANNER = 'docker.io/sonarsource/sonar-scanner-cli@sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51'
 PODMAN = '/usr/bin/podman'
 MEASURE_USER = 1000
@@ -25,7 +35,13 @@ MEASURE_USER = 1000
 MEASURE_HOME = '/home/measure'
 # The measurement container's own private tmpfs, as sticky as the runner's /tmp.
 CONTAINER_TMP = '/tmp'  # NOSONAR(S5443) — a fresh per-run tmpfs inside the network-less container
-MEASURE_TIMEOUT = 600
+# One limit for each container. On a workstation the root suites take about 6 minutes (pure-Python
+# tracer) and a package's own suites about 7.5 (sys.monitoring); the limit leaves a margin for a
+# slower runner. The hosted jobs that call measure() allow both containers at their limits, a pull
+# each at its limit and the steps around them (`timeout-minutes` of `validate` in sonar-analysis.yml,
+# of `coverage` in ci-baselines.yml; tests/test_ci.py counts them).
+MEASURE_TIMEOUT = 1200
+PULL_TIMEOUT = 600
 SCAN_ENTRY = r'''
 IFS= read -r token
 status=0
@@ -197,7 +213,11 @@ def mounts(source, inputs, scratch, tmpdir=None):
 
 
 def measure(store, source, tooling, wheel):
-    store.require('pull', '--quiet', PYTHON, timeout=600)
+    """The report of the measurement: one container for the root suites, one more for a package's own.
+
+    The root suites run on PYTHON and the own suites, when the tree has any, on PYTHON_OWN with
+    the settings of their package. The reports are merged, so the callers judge one report.
+    """
     test_script = r'''
 {
     mkdir /measure/home /measure/home/work
@@ -209,8 +229,11 @@ def measure(store, source, tooling, wheel):
     python -Im venv /measure/venv
     /measure/venv/bin/python -Im pip --isolated --disable-pip-version-check install \
         --no-index --no-deps --no-cache-dir --require-hashes -r /inputs/requirements.txt
-    for suite do
-        /measure/venv/bin/python -IB /inputs/measure.py run --append -m unittest discover -s tests --pattern="$suite"
+    while [ "$#" -gt 0 ]; do
+        if [ "$2" = . ]; then chmod -R u+w .; fi
+        /measure/venv/bin/python -IB /inputs/measure.py run --append -m unittest discover \
+            -s "$1" -t "$2" --pattern="$3"
+        shift 3
     done
     kill -KILL -1 2>/dev/null || :
     /measure/venv/bin/python -IB /inputs/measure.py xml -o /measure/coverage.xml
@@ -235,12 +258,22 @@ cat /measure/coverage.xml
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
                *mounts(source, tooling, '/measure', CONTAINER_TMP)]
-    entry = ['-ec', test_script, 'measure', *wheel.SUITES]
-    status, out, _ = store.run(PYTHON, options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
-                               user=f'{MEASURE_USER}:{MEASURE_USER}')
-    if status:
-        raise PublishError(f'Coverage measurement failed (container exit {status})')
-    return out
+    jobs = wheel.suite_jobs(source)
+    groups = [(PYTHON, options, [job for job in jobs if job[1] != '.'])]
+    if any(job[1] == '.' for job in jobs):
+        groups.append((PYTHON_OWN, [*options, '--env=COVERAGE_RCFILE=/inputs/own.ini'],
+                       [job for job in jobs if job[1] == '.']))
+    outputs = []
+    for image, group_options, group_jobs in groups:
+        store.require('pull', '--quiet', image, timeout=PULL_TIMEOUT)
+        entry = ['-ec', test_script, 'measure', *(argument for job in group_jobs for argument in job)]
+        status, out, _ = store.run(image, group_options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
+                                   user=f'{MEASURE_USER}:{MEASURE_USER}')
+        if status:
+            raise PublishError(f'Coverage measurement failed (container exit {status})')
+        outputs.append(out)
+    return outputs[0] if len(outputs) == 1 else merge_reports(
+        outputs, [lambda name: wheel.reported_by('root', name), lambda name: wheel.reported_by('own', name)])
 
 
 def scanner(store, source, inputs, properties, token):
@@ -268,5 +301,5 @@ def measurement_inputs(tooling, wheel_module, wheel_data):
         f'/inputs/{name} --hash=sha256:{wheel_module.WHEEL_HASH}\n', encoding='ascii',
     )
     (tooling / 'measure.py').write_text(wheel_module.COVERAGE_ENTRY, encoding='ascii')
-    config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(wheel_module.INCLUDE) + '\n'
-    (tooling / 'coverage.ini').write_text(config, encoding='ascii')
+    (tooling / 'coverage.ini').write_text(wheel_module.coverage_config('root'), encoding='ascii')
+    (tooling / 'own.ini').write_text(wheel_module.coverage_config('own'), encoding='ascii')
