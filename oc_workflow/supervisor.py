@@ -56,6 +56,7 @@ from oc_workflow.store import (
 from oc_workflow.supervision_actions import (
     evaluate_human_lease_with_grace,
     execute_bounded_nudge,
+    OrchestratorWakeRuntime,
     execute_orchestrator_wake,
 )
 from oc_workflow.supervision_policy import (
@@ -241,7 +242,7 @@ def _persist_supervision_run_in_tx(
         ) VALUES (
             ?, ?, ?, ?, ?,
             'fleet_supervisor', ?, ?, 'running', '[]',
-            ?, 0, 1, '{}', '{}',
+            ?, ?, 1, '{}', '{}',
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, '{}',
@@ -259,6 +260,7 @@ def _persist_supervision_run_in_tx(
             plan.route_kind,
             plan.semantics_version,
             plan.spec.autonomy,
+            1 if plan.spec.autonomy != "observe_only" else 0,
             grant.run_parameters_digest,
             grant.lease_request_id,
             grant.grant_generation,
@@ -353,7 +355,7 @@ def admit_supervision_run(
         ),
         channel="local_cli_attended" if operator_session is not None else "host_internal",
     )
-    lease_caps = {
+    lease_caps: dict[str, Any] = {
         "blind_check_caps": {"max_spend_microusd": plan.spec.limits.max_blind_check_spend_microusd},
         "decisions_caps": {
             "max_calls_per_hour": plan.spec.limits.max_decisions_calls_per_hour,
@@ -362,6 +364,8 @@ def admit_supervision_run(
         "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
         "nudge_caps": json.loads(lease_req.nudge_caps_json),
     }
+    if plan.semantics_version == "wave3-supervision-v1":
+        lease_caps["orchestrator_wake_caps"] = json.loads(lease_req.orchestrator_wake_caps_json)
     with store.write_tx() as conn:
         if operator_session is not None and display_confirmation is not None:
             operator_session.require_operator()
@@ -588,11 +592,6 @@ class ObserveOnlySupervisor:
         canary_scanner: OverlapCanaryScannerPort | None = None,
         human_input_lease_checker: Callable[[str], bool] | None = None,
         lane_excerpt_provider: Callable[[str], tuple[str, ExcerptSource] | None] | None = None,
-        nudge_port: WorkflowNudgePort | None = None,
-        signal_port: OrchestratorSignalPort | None = None,
-        subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None,
-        orchestrator_target: OrchestratorTarget | None = None,
-        enable_drift_alerts: bool = False,
     ) -> None:
         self._plan = plan
         self._run_id = run_id
@@ -609,11 +608,12 @@ class ObserveOnlySupervisor:
             (lambda _lane: False) if human_input_lease_checker is None else human_input_lease_checker
         )
         self._excerpt_provider = lane_excerpt_provider
-        self._nudge_port = nudge_port
-        self._signal_port = signal_port
-        self._subtree_authorizer = subtree_authorizer
-        self._orchestrator_target = orchestrator_target
-        self._enable_drift_alerts = enable_drift_alerts or plan.spec.autonomy != "observe_only"
+        self._nudge_port: WorkflowNudgePort | None = None
+        self._signal_port: OrchestratorSignalPort | None = None
+        self._subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None
+        self._orchestrator_target: OrchestratorTarget | None = None
+        self._enable_drift_alerts = plan.spec.autonomy != "observe_only"
+        self._fenced_local = False
         self._human_lease_suspend_start_boot_us: dict[str, int] = {}
         _, init_wall_us, init_boot_us, init_boot_id = read_clock_bracket(clock)
         self._throttler = CoalescedThrottler(
@@ -636,6 +636,57 @@ class ObserveOnlySupervisor:
         self._notified_ledger_unavailable: set[str] = set()
         self._dropped_inbox_dedupe_keys: set[str] = set()
         self._audited_out_of_scope_lanes: set[tuple[str, str]] = set()
+
+    def configure_wave3_live_actions(
+        self,
+        *,
+        nudge_port: WorkflowNudgePort | None = None,
+        signal_port: OrchestratorSignalPort | None = None,
+        subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None,
+        orchestrator_target: OrchestratorTarget | None = None,
+        enable_drift_alerts: bool = False,
+    ) -> ObserveOnlySupervisor:
+        """Bind Wave 3A live nudge/wake ports, subtree authorizer, local-first revoke hook, and drift alerts."""
+        self._nudge_port = nudge_port
+        self._signal_port = signal_port
+        self._subtree_authorizer = subtree_authorizer
+        self._orchestrator_target = orchestrator_target
+        self._enable_drift_alerts = enable_drift_alerts or self._plan.spec.autonomy != "observe_only"
+        register_hook = getattr(self._lease_port, "register_supervision_revocation_hook", None)
+        if callable(register_hook):
+            register_hook(self._run_id, self._handle_local_first_revocation)
+        return self
+
+    def _handle_local_first_revocation(self, run_id: str, reason: str) -> None:
+        self.fence_local()
+        errors: list[str] = []
+        if self._nudge_port is not None:
+            try:
+                self._nudge_port.revoke_run_edges(run_id, reason=reason)
+            except Exception as exc:
+                errors.append(f"nudge_port_revoke_failed:{type(exc).__name__}")
+        if self._signal_port is not None:
+            try:
+                self._signal_port.revoke_run_signals(run_id, reason=reason)
+            except Exception as exc:
+                errors.append(f"signal_port_revoke_failed:{type(exc).__name__}")
+        if errors:
+            self._upsert_tier_b_item(
+                kind="advisory",
+                severity="high",
+                dedupe_key=f"incomplete_revocation:{run_id}",
+                lane_key="run",
+                target_addr="run",
+                target_incarnation_id="run",
+                title=f"Incomplete revocation on {run_id}",
+                summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
+                evidence={"errors": errors, "reason": reason, "run_id": run_id},
+                now_wall_us=self._clock.wall_us(),
+            )
+
+    def fence_local(self) -> None:
+        """Immediately latch the in-memory local deny fence for this supervisor instance."""
+        self._fenced_local = True
 
     @classmethod
     def for_production(
@@ -1644,24 +1695,26 @@ class ObserveOnlySupervisor:
                 snapshot=snapshot,
                 reason_code=blind_verdict.tool_arg or "",
                 raw_excerpt=raw_ex,
-                signal_port=self._signal_port,
-                subtree_authorizer=self._subtree_authorizer,
-                lease_port=self._lease_port,
-                canary_scanner=self._canary_scanner,
-                canary_suppressed_incarnations=self._canary_suppressed_incarnations,
-                clock=self._clock,
-                verify_active_lease_fn=lambda: (self._verify_active_run_lease(), None)[1],
-                emit_tier_b_fn=lambda kind, sev, dkey, ev: self._upsert_tier_b_item(
-                    kind=kind,
-                    severity=sev,
-                    dedupe_key=dkey,
-                    lane_key=snapshot.lane_key,
-                    target_addr=snapshot.sandbox_addr,
-                    target_incarnation_id=snapshot.incarnation_id,
-                    title=f"Supervisor wake notice ({dkey}) on {snapshot.lane_key}",
-                    summary_md=f"Orchestrator wake policy event `{dkey}` on `{snapshot.lane_key}`.",
-                    evidence=ev,
-                    now_wall_us=now_wall_us,
+                runtime=OrchestratorWakeRuntime(
+                    signal_port=self._signal_port,
+                    subtree_authorizer=self._subtree_authorizer,
+                    lease_port=self._lease_port,
+                    canary_scanner=self._canary_scanner,
+                    canary_suppressed_incarnations=self._canary_suppressed_incarnations,
+                    clock=self._clock,
+                    verify_active_lease_fn=lambda: (self._verify_active_run_lease(), None)[1],
+                    emit_tier_b_fn=lambda kind, sev, dkey, ev: self._upsert_tier_b_item(
+                        kind=kind,
+                        severity=sev,
+                        dedupe_key=dkey,
+                        lane_key=snapshot.lane_key,
+                        target_addr=snapshot.sandbox_addr,
+                        target_incarnation_id=snapshot.incarnation_id,
+                        title=f"Supervisor wake notice ({dkey}) on {snapshot.lane_key}",
+                        summary_md=f"Orchestrator wake policy event `{dkey}` on `{snapshot.lane_key}`.",
+                        evidence=ev,
+                        now_wall_us=now_wall_us,
+                    ),
                 ),
             )
         return None
@@ -2257,6 +2310,10 @@ class ObserveOnlySupervisor:
 
     def run_tick(self) -> list[LaneTickOutcome]:
         """Execute one supervision tick: Pass 1 Tier-0 hard across all lanes, Pass 2 metered/audits."""
+        if self._fenced_local:
+            raise WorkflowLeaseError(
+                "SUPERVISION_LOCAL_FENCE", f"Supervision run {self._run_id!r} is locally fenced"
+            )
         run_row = self._verify_active_run_lease()
         scope = _parse_run_target_scope(run_row)
         _, now_wall_us, now_boot_us, _ = read_clock_bracket(self._clock)

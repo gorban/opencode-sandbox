@@ -1212,10 +1212,16 @@ def _project_event_log_row(
     )
     tc_val, bad_tc_chars = sanitize_optional_ref(row["trust_class"])
     tc_valid = tc_val in _TRUST_AUTHORITY_RANK
-    stored_badge = (
-        _TRUST_CLASS_TO_BADGE[TrustClass(tc_val)].value if tc_valid and tc_val else None
-    )
-    actor_verified = src_actor if (tc_valid and src_actor is not None) else None
+    is_system_alert = tc_val == TrustClass.SYSTEM_ALERT.value
+    sys_alert_role_ok = (not is_system_alert) or (src_role == CoordRole.WORKFLOW.value)
+    if tc_valid and tc_val:
+        if is_system_alert and src_role == CoordRole.WORKFLOW.value:
+            stored_badge: str | None = ProvenanceBadge.WORKFLOW.value
+        else:
+            stored_badge = _TRUST_CLASS_TO_BADGE[TrustClass(tc_val)].value
+    else:
+        stored_badge = None
+    actor_verified = src_actor if (tc_valid and sys_alert_role_ok and src_actor is not None) else None
     if actor_verified is not None:
         eff_badge: str | None = stored_badge
         auth_rank = _TRUST_AUTHORITY_RANK.get(tc_val or "", 0)
@@ -1227,9 +1233,12 @@ def _project_event_log_row(
         auth_rank = 0
         untrusted = True
         prov_anomaly = True
-        anomaly_reason = (
-            "invalid_envelope_actor" if tc_valid else "invalid_or_missing_badge"
-        )
+        if not tc_valid:
+            anomaly_reason = "invalid_or_missing_badge"
+        elif not sys_alert_role_ok:
+            anomaly_reason = "invalid_system_alert_role"
+        else:
+            anomaly_reason = "invalid_envelope_actor"
     malformed = any(
         (
             bad_utf8,

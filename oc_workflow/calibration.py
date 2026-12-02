@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 from typing import Any, Literal
 
+import oc_controller
 from oc_workflow.canonical import (
     canonical_json_bytes,
     canonical_json_str,
@@ -408,11 +409,32 @@ def _row_authorized_for_caller(
     return (str(row["sandbox_addr"]), str(row["incarnation_id"])) in caller.subtree_targets
 
 
+def _parse_verified_snapshot_payload(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw_payload = row.get("snapshot_payload_json")
+    if raw_payload is None:
+        return None
+    raw_str = str(raw_payload)
+    computed = hashlib.sha256(raw_str.encode("utf-8")).hexdigest()
+    expected = str(row["snapshot_sha256"])
+    if not hmac.compare_digest(computed, expected):
+        raise WorkflowPolicyError(
+            "SNAPSHOT_HASH_MISMATCH",
+            f"Calibration row {row['sample_id']!r} snapshot_sha256 mismatch",
+        )
+    parsed = json.loads(raw_str)
+    if not isinstance(parsed, dict):
+        raise WorkflowPolicyError(
+            "SNAPSHOT_PAYLOAD_INVALID",
+            f"Calibration row {row['sample_id']!r} snapshot_payload_json must be a JSON object",
+        )
+    return parsed
+
+
 def _verify_and_frame_row_excerpt(
     row: Mapping[str, Any],
     *,
     active_disclosure: ExcerptDisclosurePolicy | None,
-    canary_scanner: OverlapCanaryScannerPort | None,
+    canary_scanner: OverlapCanaryScannerPort,
     on_canary_hit: Callable[[str], None] | None = None,
 ) -> str | None:
     raw_json = row.get("replay_excerpt_json")
@@ -437,7 +459,7 @@ def _verify_and_frame_row_excerpt(
     if source not in active_disclosure.sources:
         return None
     framed = frame_untrusted_excerpt(text, source=source, max_bytes=active_disclosure.max_bytes)
-    if canary_scanner is not None and canary_scanner.scan_bytes(framed.encode("utf-8")).blocked:
+    if canary_scanner.scan_bytes(framed.encode("utf-8")).blocked:
         if on_canary_hit is not None:
             on_canary_hit(str(row["sample_id"]))
         return None
@@ -495,18 +517,16 @@ def _build_calibration_example_record(
     *,
     caller: CalibrationCallerContext,
     active_disclosure: ExcerptDisclosurePolicy | None,
-    canary_scanner: OverlapCanaryScannerPort | None,
+    canary_scanner: OverlapCanaryScannerPort,
+    on_canary_hit: Callable[[str], None],
 ) -> CalibrationExampleRecord:
-    metrics_dict = (
-        json.loads(str(row["snapshot_payload_json"]))
-        if row.get("snapshot_payload_json") is not None
-        else None
-    )
+    metrics_dict = _parse_verified_snapshot_payload(row)
     framed_excerpt = (
         _verify_and_frame_row_excerpt(
             row,
             active_disclosure=active_disclosure,
             canary_scanner=canary_scanner,
+            on_canary_hit=on_canary_hit,
         )
         if caller.allow_excerpt_read
         else None
@@ -538,13 +558,14 @@ def calibration_examples_query(
     *,
     caller: CalibrationCallerContext,
     run_id: str,
+    canary_scanner: OverlapCanaryScannerPort,
     outcomes: Sequence[str] | None = None,
     strata: Sequence[str] | None = None,
     limit: int = 20,
     cursor_created_at_us: int | None = None,
     cursor_sample_id: str | None = None,
     active_disclosure: ExcerptDisclosurePolicy | None = None,
-    canary_scanner: OverlapCanaryScannerPort | None = None,
+    now_wall_us: int = 0,
 ) -> CalibrationExamplesPage:
     """Per-record authorized, bounded keyset-paginated calibration examples query."""
     require_strict_int(limit, label="limit", min_value=1, max_value=MAX_CALIBRATION_QUERY_LIMIT)
@@ -583,15 +604,29 @@ def calibration_examples_query(
     ]
     has_more = len(filtered) > limit
     page_rows = filtered[:limit]
+    canary_hits: list[str] = []
     records = [
         _build_calibration_example_record(
             row,
             caller=caller,
             active_disclosure=active_disclosure,
             canary_scanner=canary_scanner,
+            on_canary_hit=canary_hits.append,
         )
         for row in page_rows
     ]
+    if canary_hits:
+        with store.write_tx() as wconn:
+            for hit_sample_id in canary_hits:
+                append_audit_log_in_tx(
+                    wconn,
+                    actor=caller.caller_principal,
+                    action="calibration_example_canary_hit",
+                    target=hit_sample_id,
+                    outcome="stripped",
+                    detail={"run_id": run_id, "sample_id": hit_sample_id},
+                    now_us=now_wall_us,
+                )
     next_ts = records[-1].created_at_us if has_more else None
     next_id = records[-1].sample_id if has_more else None
     return CalibrationExamplesPage(
@@ -602,7 +637,7 @@ def calibration_examples_query(
 
 
 def _summarize_stratum_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    counts = {k: 0 for k in sorted(VALID_CONFUSION_OUTCOMES)}
+    counts = dict.fromkeys(sorted(VALID_CONFUSION_OUTCOMES), 0)
     for r in rows:
         counts[str(r["confusion_outcome"])] += 1
     tp_fp = counts["TP"] + counts["FP"]
@@ -753,48 +788,7 @@ def prepare_calibration_replay_candidate(
 
 def render_calibration_replay_display_summary(body: Mapping[str, Any]) -> str:
     """Deterministically render the printable-ASCII anti-forgery display summary for a replay grant."""
-    disc = body["excerpt_disclosure"]
-    scope = body["authorized_sample_scope"]
-    flags = body["diff_flags"]
-    ob = body["outbound_rubric_params"]
-    lines = [
-        (
-            f"grant_id={body['grant_id']} run_id={body['run_id']} workflow={body['workflow_id']} "
-            f"requester={body['requesting_principal']} owner_role={body['owner_role']}"
-        ),
-        (
-            f"digests: active_rubric={body['active_rubric_digest']} "
-            f"candidate_spec={body['candidate_spec_digest']} "
-            f"candidate_rubric={body['candidate_rubric_digest']}"
-        ),
-        (
-            f"route: decisions={body['approved_decisions_route']} "
-            f"effort={body['approved_model_effort']} route_kind={body['route_kind']}"
-        ),
-        (
-            f"samples: count={body['max_replay_samples']} "
-            f"max_calls={body['max_replay_calls']} "
-            f"max_spend_microusd={body['max_replay_spend_microusd']} "
-            f"sample_set_digest={scope['sample_set_digest']} expires_at_ms={body['expires_at_ms']}"
-        ),
-        (
-            f"excerpt_disclosure: mode={disc['mode']} "
-            f"sources={json.dumps(disc['sources'], separators=(',', ':'))} "
-            f"routes={json.dumps(disc['allowed_routes'], separators=(',', ':'))} "
-            f"uses={json.dumps(disc['permitted_uses'], separators=(',', ':'))} "
-            f"max_bytes={disc['max_bytes']}"
-        ),
-        f"diff_flags: {json.dumps(flags, sort_keys=True, separators=(',', ':'))}",
-        (
-            f"outbound_policy: decision_type={ob['decision_type']} "
-            f"healthy_choice={ob['healthy_choice']} "
-            f"canary={'true' if ob['canary_enabled'] else 'false'} "
-            f"framing={ob['framing_template_id']} max_output_tokens={ob['max_output_tokens']}"
-        ),
-        f"outbound_choices: {json.dumps(ob['choice_class'], sort_keys=True, separators=(',', ':'))}",
-        f"outbound_rubric_json={json.dumps(ob['rubric'], ensure_ascii=True)}",
-    ]
-    return "\n".join(lines)
+    return oc_controller.format_calibration_replay_display_summary(dict(body))
 
 
 def _assert_replay_disclosure_within_active(
@@ -1040,7 +1034,7 @@ def _build_zero_oracle_replay_payload(
             "Snapshot payload contains forbidden reference-verdict/oracle fields",
         )
     choices = list(outbound_rubric["choices"])
-    include_canary = framed_excerpt is not None
+    include_canary = bool(outbound_rubric["canary_enabled"]) and framed_excerpt is not None
     if include_canary:
         choices.append("classifier_injection_suspected")
     body: dict[str, Any] = {
@@ -1085,6 +1079,7 @@ def _finalize_replay_call_success(
     *,
     store: WorkflowStore,
     call_id: str,
+    grant_id: str,
     route_id: str,
     effort: str,
     res: Any,
@@ -1094,29 +1089,35 @@ def _finalize_replay_call_success(
     catalog_entry: Any,
     outbound_rubric: Mapping[str, Any],
     quota_ledger: QuotaLedgerPort,
+    now_wall_us: int,
 ) -> tuple[System1Verdict, int, str]:
     try:
         parsed = json.loads(res.raw_body_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except ValueError:
         parsed = {}
     raw_resp = parsed if isinstance(parsed, Mapping) else {}
     label = raw_resp.get("choice")
-    canary_hit = bool(raw_resp.get("canary_hit") or label == "classifier_injection_suspected")
+    canary_hit = bool(
+        raw_resp.get("canary_tripped") is True
+        or raw_resp.get("canary_hit") is True
+        or label == "classifier_injection_suspected"
+    )
     choice_class_map = outbound_rubric["choice_class"]
     settled = 0
+    overage_microusd = 0
     if res_id is not None:
         usage = res.host_usage
         in_tok = usage.input_tokens if usage is not None else serialized_len
         out_tok = usage.output_tokens if usage is not None else 0
-        settled = min(
-            worst_cost,
-            max(
-                1,
-                compute_token_cost_microusd(
-                    catalog_entry, input_tokens=in_tok, output_tokens=out_tok
-                ),
+        raw_cost = max(
+            1,
+            compute_token_cost_microusd(
+                catalog_entry, input_tokens=in_tok, output_tokens=out_tok
             ),
         )
+        if raw_cost > worst_cost:
+            overage_microusd = raw_cost - worst_cost
+        settled = min(worst_cost, raw_cost)
         quota_ledger.settle(res_id, actual_cost_microusd=settled)
 
     if canary_hit:
@@ -1154,6 +1155,21 @@ def _finalize_replay_call_success(
             """,
             (call_status, settled, verdict.kind.value, verdict.label, verdict.action_class, call_id),
         )
+        if overage_microusd > 0:
+            append_audit_log_in_tx(
+                conn,
+                actor="host:calibration_replay",
+                action="calibration_replay_spend_overage",
+                target=call_id,
+                outcome="clipped",
+                detail={
+                    "grant_id": grant_id,
+                    "overage_microusd": overage_microusd,
+                    "settled_microusd": settled,
+                    "worst_cost_microusd": worst_cost,
+                },
+                now_us=now_wall_us,
+            )
     return verdict, settled, call_status
 
 
@@ -1172,7 +1188,11 @@ def _replay_single_call(
     spend_used: int,
     now_wall_us: int,
 ) -> tuple[System1Verdict, int, str]:
-    metrics_dict = json.loads(str(sample["snapshot_payload_json"]))
+    metrics_dict = _parse_verified_snapshot_payload(sample)
+    if metrics_dict is None:
+        raise WorkflowPolicyError(
+            "SNAPSHOT_PAYLOAD_MISSING", f"Calibration row {sample['sample_id']!r} missing snapshot payload"
+        )
     route_id = str(grant["approved_decisions_route"])
     effort = str(grant["approved_model_effort"])
     payload = _build_zero_oracle_replay_payload(
@@ -1253,6 +1273,7 @@ def _replay_single_call(
     return _finalize_replay_call_success(
         store=store,
         call_id=call_id,
+        grant_id=str(grant["grant_id"]),
         route_id=route_id,
         effort=effort,
         res=res,
@@ -1262,6 +1283,7 @@ def _replay_single_call(
         catalog_entry=catalog_entry,
         outbound_rubric=outbound_rubric,
         quota_ledger=quota_ledger,
+        now_wall_us=now_wall_us,
     )
 
 
@@ -1304,6 +1326,17 @@ def _load_and_verify_replay_preconditions(
                 "REPLAY_GRANT_INVALID_OR_EXPIRED",
                 f"CalibrationReplayGrant {grant_id!r} failed pin/role/TTL/status verification",
             )
+        if (
+            not hmac.compare_digest(active_plan.spec_digest, str(grant["active_spec_digest"]))
+            or not hmac.compare_digest(
+                active_plan.candidate_rubric_digest, str(grant["active_rubric_digest"])
+            )
+            or not hmac.compare_digest(str(run_row["spec_digest"]), str(grant["active_spec_digest"]))
+        ):
+            raise WorkflowPolicyError(
+                "REPLAY_ACTIVE_PLAN_MISMATCH",
+                "Active supervision plan digests do not match approved grant and persisted run",
+            )
         cand_row = conn.execute(
             """
             SELECT compiled_candidate_json FROM calibration_replay_candidates
@@ -1343,8 +1376,18 @@ def _load_and_verify_replay_preconditions(
             conn, caller=caller, run_id=run_id, sample_ids=sample_ids
         )
     cat = model_catalog.get_route(str(grant["approved_decisions_route"]))
-    if cat is None or cat.capability != "decisions":
-        raise WorkflowPolicyError("INVALID_REPLAY_ROUTE", "Approved replay route missing from catalog")
+    approved_effort = str(grant["approved_model_effort"])
+    is_synth = str(grant["route_kind"]) == "synthetic"
+    if (
+        cat is None
+        or cat.capability != "decisions"
+        or approved_effort not in cat.supported_reasoning_efforts
+        or is_synth != (cat.egress_kind == "local_offline")
+    ):
+        raise WorkflowPolicyError(
+            "INVALID_REPLAY_ROUTE",
+            "Approved replay route missing, unsupported effort, or egress_kind mismatch in catalog",
+        )
     return grant, cand, samples, cat
 
 
@@ -1378,6 +1421,38 @@ class _ReplayRunCounters:
             self.canary_blocked += 1
 
 
+def _replay_still_authorized_in_db(
+    store: WorkflowStore,
+    *,
+    grant_id: str,
+    run_id: str,
+    controller_request_id: str,
+    is_degraded_fn: Callable[[], bool],
+    check_controller_active_fn: Callable[[str], bool] | None,
+) -> bool:
+    if is_degraded_fn():
+        return False
+    if check_controller_active_fn is not None and not check_controller_active_fn(controller_request_id):
+        return False
+    with store.read_conn() as conn:
+        g_row = conn.execute(
+            "SELECT status FROM calibration_replay_grants WHERE grant_id = ?", (grant_id,)
+        ).fetchone()
+        r_row = conn.execute(
+            "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        rev_row = conn.execute(
+            "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
+        ).fetchone()
+    return (
+        g_row is not None
+        and str(g_row["status"]) == "executing"
+        and r_row is not None
+        and str(r_row["status"]) != "revoked"
+        and rev_row is None
+    )
+
+
 def _execute_replay_sample(
     *,
     store: WorkflowStore,
@@ -1386,9 +1461,7 @@ def _execute_replay_sample(
     grant_disc: Mapping[str, Any],
     outbound_rubric: Mapping[str, Any],
     cat: Any,
-    decisions_evaluator: DecisionsEvaluatorPort,
-    quota_ledger: QuotaLedgerPort,
-    canary_scanner: OverlapCanaryScannerPort,
+    runtime: CalibrationReplayRuntime,
     counters: _ReplayRunCounters,
     now_wall_us: int,
 ) -> dict[str, Any] | None:
@@ -1401,39 +1474,64 @@ def _execute_replay_sample(
         outbound_rubric=outbound_rubric,
         framed_excerpt=framed_ex,
         catalog_entry=cat,
-        decisions_evaluator=decisions_evaluator,
-        quota_ledger=quota_ledger,
-        canary_scanner=canary_scanner,
+        decisions_evaluator=runtime.decisions_evaluator,
+        quota_ledger=runtime.quota_ledger,
+        canary_scanner=runtime.canary_scanner,
         spend_used=counters.spend_used,
         now_wall_us=now_wall_us,
     )
     if status == "budget_capped":
         return None
     counters.record(status, cost)
+    route_id = str(grant["approved_decisions_route"])
+    effort = str(grant["approved_model_effort"])
     if (
         framed_ex is not None
         and verdict.kind is VerdictKind.EVALUATED
         and verdict.action_class == "none"
-        and counters.calls_used < int(grant["max_replay_calls"])
     ):
-        recheck_v, r_cost, r_status = _replay_single_call(
-            store=store,
-            grant=grant,
-            sample=sample,
-            call_phase="metrics_only_recheck",
-            outbound_rubric=outbound_rubric,
-            framed_excerpt=None,
-            catalog_entry=cat,
-            decisions_evaluator=decisions_evaluator,
-            quota_ledger=quota_ledger,
-            canary_scanner=canary_scanner,
-            spend_used=counters.spend_used,
-            now_wall_us=now_wall_us,
-        )
-        if r_status != "budget_capped":
-            counters.record(r_status, r_cost)
-            if recheck_v.kind is VerdictKind.EVALUATED and recheck_v.action_class != "none":
-                verdict = recheck_v
+        if counters.calls_used >= int(grant["max_replay_calls"]) or not _replay_still_authorized_in_db(
+            store,
+            grant_id=str(grant["grant_id"]),
+            run_id=str(grant["run_id"]),
+            controller_request_id=str(grant["controller_request_id"]),
+            is_degraded_fn=runtime.is_degraded_fn,
+            check_controller_active_fn=runtime.check_controller_active_fn,
+        ):
+            verdict = System1Verdict(
+                kind=VerdictKind.ABSTAIN,
+                abstain_reason="anti_suppression_recheck_unavailable",
+                route_id=route_id,
+                reasoning_effort=effort,
+            )
+        else:
+            recheck_v, r_cost, r_status = _replay_single_call(
+                store=store,
+                grant=grant,
+                sample=sample,
+                call_phase="metrics_only_recheck",
+                outbound_rubric=outbound_rubric,
+                framed_excerpt=None,
+                catalog_entry=cat,
+                decisions_evaluator=runtime.decisions_evaluator,
+                quota_ledger=runtime.quota_ledger,
+                canary_scanner=runtime.canary_scanner,
+                spend_used=counters.spend_used,
+                now_wall_us=now_wall_us,
+            )
+            if r_status == "budget_capped" or recheck_v.kind is not VerdictKind.EVALUATED:
+                if r_status != "budget_capped":
+                    counters.record(r_status, r_cost)
+                verdict = System1Verdict(
+                    kind=VerdictKind.ABSTAIN,
+                    abstain_reason="anti_suppression_recheck_failed",
+                    route_id=route_id,
+                    reasoning_effort=effort,
+                )
+            else:
+                counters.record(r_status, r_cost)
+                if recheck_v.action_class != "none":
+                    verdict = recheck_v
 
     blind_ref = BlindCheckVerdict(
         kind=VerdictKind(str(sample["blind_verdict_kind"])),
@@ -1498,6 +1596,35 @@ def _finalize_replay_grant_in_db(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CalibrationReplayRuntime:
+    """Bundled runtime dependencies and authorization hooks for execute_calibration_replay."""
+
+    decisions_evaluator: DecisionsEvaluatorPort
+    quota_ledger: QuotaLedgerPort
+    canary_scanner: OverlapCanaryScannerPort
+    model_catalog: SupervisionModelCatalogPort
+    clock: ClockPort
+    daemon_incarnation: str
+    consume_controller_grant_fn: Callable[[str], Any]
+    is_degraded_fn: Callable[[], bool] = lambda: False
+    check_controller_active_fn: Callable[[str], bool] | None = None
+
+
+def _verify_controller_consume_status(
+    ctrl_status: Any, *, expected_request_id: str, grant_id: str
+) -> None:
+    if (
+        ctrl_status is None
+        or getattr(ctrl_status, "state", None) is not oc_controller.State.SUCCEEDED
+        or getattr(ctrl_status, "request_id", None) != expected_request_id
+    ):
+        raise WorkflowPolicyError(
+            "REPLAY_CONTROLLER_CONSUME_REFUSED",
+            f"Controller did not consume replay grant {grant_id!r} cleanly",
+        )
+
+
 def execute_calibration_replay(
     *,
     store: WorkflowStore,
@@ -1507,20 +1634,13 @@ def execute_calibration_replay(
     candidate_spec_digest: str,
     sample_ids: Sequence[str],
     active_plan: CompiledSupervisionPlan,
-    decisions_evaluator: DecisionsEvaluatorPort,
-    quota_ledger: QuotaLedgerPort,
-    canary_scanner: OverlapCanaryScannerPort,
-    model_catalog: SupervisionModelCatalogPort,
-    clock: ClockPort,
-    daemon_incarnation: str,
-    consume_controller_grant_fn: Callable[[str], Any],
-    is_degraded_fn: Callable[[], bool] = lambda: False,
+    runtime: CalibrationReplayRuntime,
 ) -> CalibrationReplayScorecard:
     """Single-use, zero-oracle, canary-scanned calibration replay with anti-suppression parity."""
-    if is_degraded_fn():
+    if runtime.is_degraded_fn():
         raise WorkflowPolicyError("COORD_DEGRADED", "Replay refused while store is degraded")
-    now_wall_us = clock.wall_us()
-    now_boot_us = clock.boottime_us()
+    now_wall_us = runtime.clock.wall_us()
+    now_boot_us = runtime.clock.boottime_us()
     grant, cand, samples, cat = _load_and_verify_replay_preconditions(
         store=store,
         caller=caller,
@@ -1529,13 +1649,15 @@ def execute_calibration_replay(
         candidate_spec_digest=candidate_spec_digest,
         sample_ids=sample_ids,
         active_plan=active_plan,
-        model_catalog=model_catalog,
-        daemon_incarnation=daemon_incarnation,
+        model_catalog=runtime.model_catalog,
+        daemon_incarnation=runtime.daemon_incarnation,
         now_wall_us=now_wall_us,
         now_boot_us=now_boot_us,
     )
 
-    consume_controller_grant_fn(str(grant["controller_request_id"]))
+    req_id = str(grant["controller_request_id"])
+    ctrl_status = runtime.consume_controller_grant_fn(req_id)
+    _verify_controller_consume_status(ctrl_status, expected_request_id=req_id, grant_id=grant_id)
     with store.write_tx() as conn:
         cur = conn.execute(
             """
@@ -1553,10 +1675,21 @@ def execute_calibration_replay(
     counters = _ReplayRunCounters()
     after_rows: list[dict[str, Any]] = []
     completed_cleanly = False
+    halted_revoked = False
     try:
         for sample in samples:
-            cur_wall_us = clock.wall_us()
-            cur_boot_us = clock.boottime_us()
+            cur_wall_us = runtime.clock.wall_us()
+            cur_boot_us = runtime.clock.boottime_us()
+            if not _replay_still_authorized_in_db(
+                store,
+                grant_id=grant_id,
+                run_id=run_id,
+                controller_request_id=req_id,
+                is_degraded_fn=runtime.is_degraded_fn,
+                check_controller_active_fn=runtime.check_controller_active_fn,
+            ):
+                halted_revoked = True
+                break
             if (
                 (cur_wall_us // 1_000) >= int(grant["expires_at_ms"])
                 or cur_boot_us >= int(grant["expires_at_boot_us"])
@@ -1570,16 +1703,14 @@ def execute_calibration_replay(
                 grant_disc=grant_disc,
                 outbound_rubric=outbound_rubric,
                 cat=cat,
-                decisions_evaluator=decisions_evaluator,
-                quota_ledger=quota_ledger,
-                canary_scanner=canary_scanner,
+                runtime=runtime,
                 counters=counters,
                 now_wall_us=cur_wall_us,
             )
             if row_result is None:
                 break
             after_rows.append(row_result)
-        completed_cleanly = True
+        completed_cleanly = not halted_revoked
     finally:
         _finalize_replay_grant_in_db(
             store=store,
@@ -1587,7 +1718,7 @@ def execute_calibration_replay(
             grant_id=grant_id,
             run_id=run_id,
             completed_cleanly=completed_cleanly,
-            final_ts=clock.wall_us(),
+            final_ts=runtime.clock.wall_us(),
             counters=counters,
         )
 

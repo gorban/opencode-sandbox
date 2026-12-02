@@ -8,6 +8,7 @@ import json
 import math
 import re
 import tomllib
+from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 from oc_workflow.canonical import (
@@ -571,7 +572,7 @@ class ParsedSupervisionSpec:
     system1: System1Spec
     blind_check: BlindCheckSpec
     spec_digest: str
-    templates: Mapping[str, str] = ()  # type: ignore[assignment]
+    templates: Mapping[str, str] = MappingProxyType({})
     allowed_orchestrator_signals: tuple[str, ...] = ()
     calibration: CalibrationDriftConfig = CalibrationDriftConfig()
 
@@ -744,6 +745,9 @@ class CompiledSupervisionPlan:
             templates_digest=self.templates_digest if is_wave3 else None,
             orchestrator_wake_caps_json=wake_caps_json,
             orchestrator_target=validated_orch,
+            orchestrator_wake_excerpt_disclosure=(
+                "orchestrator_wake" in self.spec.excerpt_disclosure.permitted_uses
+            ),
         )
 
 
@@ -1558,21 +1562,22 @@ def _parse_limits(
 
 
 def _validate_template_text(key: str, val: object) -> str:
-    if type(val) is not str or not (1 <= len(val.encode("utf-8")) <= 1024):
+    if not isinstance(val, str) or type(val) is not str or not (1 <= len(val.encode("utf-8")) <= 1024):
         raise WorkflowSchemaError(
             "INVALID_TEMPLATE", f"templates.{key} must be a non-empty str <= 1024 bytes"
         )
-    if val != val.strip() or any(not (0x20 <= ord(ch) <= 0x7E) for ch in val):
+    text: str = val
+    if text != text.strip() or any(not (0x20 <= ord(ch) <= 0x7E) for ch in text):
         raise WorkflowSchemaError(
             "INVALID_TEMPLATE",
             f"templates.{key} must be printable ASCII (0x20..0x7E) without leading/trailing whitespace",
         )
-    if "{" in val or "}" in val or val.startswith("[") or _FORBIDDEN_TEMPLATE_SUBSTR_RE.search(val):
+    if "{" in text or "}" in text or text.startswith("[") or _FORBIDDEN_TEMPLATE_SUBSTR_RE.search(text):
         raise WorkflowSchemaError(
             "INVALID_TEMPLATE",
             f"templates.{key} must not contain braces, leading '[', or '<oc-'/'</oc-' substrings",
         )
-    return val
+    return text
 
 
 def _parse_templates(

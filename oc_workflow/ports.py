@@ -333,6 +333,7 @@ class WorkflowRunLeaseRequest:
     templates_digest: str | None = None
     orchestrator_wake_caps_json: str = '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
     orchestrator_target: OrchestratorTarget | None = None
+    orchestrator_wake_excerpt_disclosure: bool = False
 
 
 @dataclass(frozen=True, slots=True)

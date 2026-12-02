@@ -174,12 +174,19 @@ def validate_role_msg_kind(src_role: CoordRole, msg_kind: str) -> str:
     return kind
 
 
-def format_workflow_provenance_badge(workflow_id: object) -> str:
-    """Format a display-only host workflow provenance badge '[Workflow: <id>]'."""
+def validate_workflow_id(workflow_id: object) -> str:
+    """Validate a host workflow identifier ('builtin/<slug>', 'project/<slug>', or 'user/<slug>')."""
+    if type(workflow_id) is not str:
+        raise CoordValidationError("workflow_id must be a string")
     text = check_no_control_or_bidi(workflow_id, "workflow_id")
     if _WORKFLOW_ID_RE.fullmatch(text) is None:
         raise CoordValidationError(f"Invalid workflow_id: {text!r}")
-    return f"[Workflow: {text}]"
+    return text
+
+
+def format_workflow_provenance_badge(workflow_id: object) -> str:
+    """Format a display-only host workflow provenance badge '[Workflow: <id>]'."""
+    return f"[Workflow: {validate_workflow_id(workflow_id)}]"
 
 
 def validate_reason_text(reason: object, label: str = "reason") -> str:

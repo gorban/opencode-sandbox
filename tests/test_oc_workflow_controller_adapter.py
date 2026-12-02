@@ -4767,15 +4767,34 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
             "DISALLOWED_REACHABLE_EFFECT",
         )
 
-        # ControllerWorkflowLeasePort three-state human-input lease checks
-        self.port.record_human_input_lease_release("lane-a", "inc_1", released_boot_us=777, boot_id="boot-x")
+        # ControllerWorkflowLeasePort three-state human-input lease checks + restart durability (S-P2-5)
+        self.port.record_human_input_lease_release(
+            "lane-a", "inc_1", released_boot_us=777, boot_id=self.clk.boot_id()
+        )
         self.port._human_input_lease_checker = lambda _addr: HumanLeaseCheckResult(state="active", reason="direct")
         self.port._human_lease_checker_takes_incarnation = False
         self.assertEqual(self.port.check_human_input_lease("lane-a", "inc_1").reason, "direct")
         self.port._human_input_lease_checker = lambda _addr: False
         rel = self.port.check_human_input_lease("lane-a", "inc_1")
-        self.assertEqual((rel.state, rel.last_released_boot_us, rel.last_released_boot_id), ("inactive", 777, "boot-x"))
+        self.assertEqual(
+            (rel.state, rel.last_released_boot_us, rel.last_released_boot_id),
+            ("inactive", 777, self.clk.boot_id()),
+        )
+        # Simulate same-boot daemon restart (empty in-memory dict) -> MUST recover persisted release from SQLite!
+        with self.port._lock:
+            self.port._human_lease_releases.clear()
+        rel_restarted = self.port.check_human_input_lease("lane-a", "inc_1")
+        self.assertEqual(
+            (rel_restarted.state, rel_restarted.last_released_boot_us, rel_restarted.last_released_boot_id),
+            ("inactive", 777, self.clk.boot_id()),
+        )
         self.assertEqual(self.port.check_human_input_lease("lane-other", "inc_2").state, "inactive")
+
+        # Seed workflow_runs row so controller-verified approve_calibration_replay_grant mints durably into SQLite
+        from tests.test_oc_workflow_store import _insert_dummy_run_in_tx
+
+        with self.store.write_tx() as conn:
+            _insert_dummy_run_in_tx(conn, run_id="w3_adp_1", instance_name="w3-adp-inst")
 
         # Calibration replay grant propose -> approve -> consume (and revoke + non-operator refusal)
         ob = {
@@ -4863,10 +4882,25 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
             _OP_DASH, request_id=st_p.request_id, revision=1, digest=view_p.digest
         )
         self.assertEqual(st_app.state, oc_controller.State.APPROVED)
+        # S-P2-2: approval MUST durably mint active calibration_replay_grants row with controller-clamped expiry!
+        with self.store.read_conn() as conn:
+            minted = conn.execute(
+                "SELECT status, expires_at_ms FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0001'"
+            ).fetchone()
+        self.assertIsNotNone(minted)
+        self.assertEqual(minted["status"], "active")
+        self.assertEqual(minted["expires_at_ms"], view_p.payload.expires_at_ms)
         st_con = self.port.consume_calibration_replay_grant(st_p.request_id)
         self.assertEqual(st_con.state, oc_controller.State.SUCCEEDED)
 
         st_r = self.port.propose_calibration_replay_grant(_OP_DASH, _mk_replay_body("crg_adp_0002"), ttl_ms=30_000)
+        view_r = self.port._controller.view(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+            st_r.request_id,
+        )
+        self.port.approve_calibration_replay_grant(
+            _OP_DASH, request_id=st_r.request_id, revision=1, digest=view_r.digest
+        )
         self.assertEqual(
             self.code(
                 WorkflowAuthError,
@@ -4878,6 +4912,46 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
         )
         st_rev = self.port.revoke_calibration_replay_grant(_OP_DASH, request_id=st_r.request_id)
         self.assertTrue(st_rev.revoked)
+        with self.store.read_conn() as conn:
+            rev_row = conn.execute(
+                "SELECT status FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0002'"
+            ).fetchone()
+        self.assertEqual(rev_row["status"], "revoked")
+
+        # Expired approval does NOT mint a row; mismatched view digest raises REPLAY_GRANT_MINT_MISMATCH
+        st_e = self.port.propose_calibration_replay_grant(_OP_DASH, _mk_replay_body("crg_adp_0003"), ttl_ms=10_000)
+        view_e = self.port._controller.view(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+            st_e.request_id,
+        )
+        self.clk.advance_us(15_000_000)
+        st_e_app = self.port.approve_calibration_replay_grant(
+            _OP_DASH, request_id=st_e.request_id, revision=1, digest=view_e.digest
+        )
+        self.assertEqual(st_e_app.state, oc_controller.State.EXPIRED)
+        with self.store.read_conn() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0003'").fetchone()
+            )
+        self.assertEqual(
+            self.code(
+                WorkflowPolicyError,
+                self.port._mint_approved_calibration_replay_grant,
+                oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+                request_id=st_p.request_id,
+                expected_digest="0" * 64,
+            ),
+            "REPLAY_GRANT_MINT_MISMATCH",
+        )
+
+        # Local-first supervision revocation hook fires from both revoke_lease and WorkflowEngine.revoke_run_in_tx
+        hook_calls: list[tuple[str, str]] = []
+        self.port.register_supervision_revocation_hook("w3_adp_1", lambda rid, rsn: hook_calls.append((rid, rsn)))
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id="w3_adp_1", actor_id="op-1", reason="engine_revoke_test", now_us=self.clk.wall_us()
+            )
+        self.assertEqual(hook_calls, [("w3_adp_1", "engine_revoke_test")])
 
 
 if __name__ == "__main__":

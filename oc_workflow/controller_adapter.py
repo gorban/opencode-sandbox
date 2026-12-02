@@ -362,6 +362,7 @@ def _validate_supervision_digests_and_summary(
                     else None
                 ),
                 "orchestrator_wake_caps": json.loads(req.orchestrator_wake_caps_json),
+                "orchestrator_wake_excerpt_disclosure": req.orchestrator_wake_excerpt_disclosure,
                 "supervision_digests": digests,
             }
         )
@@ -553,6 +554,7 @@ def _build_wave3_supervision_run_lease_body(
         "nudge_caps": nudge_caps,
         "orchestrator_target": orch_target,
         "orchestrator_wake_caps": wake_caps,
+        "orchestrator_wake_excerpt_disclosure": req.orchestrator_wake_excerpt_disclosure,
         "owner_role": "operator",
         "reachable_effects": effects,
         "requested_by": actor.identifier,
@@ -2152,6 +2154,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             human_input_lease_checker
         )
         self._human_lease_releases: dict[tuple[str, str], tuple[int, str]] = {}
+        self._supervision_revocation_hooks: dict[str, Callable[[str, str], None]] = {}
 
         self._lock = threading.Lock()
         self._quiesce_cv = threading.Condition(self._lock)
@@ -3715,6 +3718,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._in_flight_revocations += 1
 
         try:
+            self.notify_run_revoked_local_first(run_id, reason)
             revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             ok, err = self._persist_tombstone_bounded(
                 run_id=run_id,
@@ -3809,6 +3813,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._in_flight_revocations += 1
 
         try:
+            if run_id is not None:
+                self.notify_run_revoked_local_first(run_id, reason)
             revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             if run_id is not None:
                 self._persist_and_fence_pending_run(
@@ -3851,6 +3857,21 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     )
                 )
 
+    def register_supervision_revocation_hook(
+        self, run_id: str, hook: Callable[[str, str], None]
+    ) -> None:
+        """Register a local-first supervision revocation hook invoked before DB/controller revoke."""
+        validate_opaque_id(run_id, label="run_id")
+        with self._lock:
+            self._supervision_revocation_hooks[run_id] = hook
+
+    def notify_run_revoked_local_first(self, run_id: str, reason: str) -> None:
+        """Invoke any registered local-first supervision fence/port-cancel hook for run_id."""
+        with self._lock:
+            hook = self._supervision_revocation_hooks.get(run_id)
+        if hook is not None:
+            hook(run_id, reason)
+
     def has_active_human_input_lease(
         self,
         sandbox_addr: str,
@@ -3866,11 +3887,43 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         released_boot_us: int,
         boot_id: str,
     ) -> None:
+        target_key = f"{sandbox_addr}@{incarnation_id}" if incarnation_id else sandbox_addr
+        now_wall_us = self._clock.wall_us()
         with self._lock:
             self._human_lease_releases[(sandbox_addr, incarnation_id)] = (
                 released_boot_us,
                 boot_id,
             )
+        with self._store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO supervision_human_lease_releases (
+                    target_addr, boot_id, released_boot_us, released_wall_us
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(target_addr, boot_id) DO UPDATE SET
+                    released_boot_us = excluded.released_boot_us,
+                    released_wall_us = excluded.released_wall_us
+                """,
+                (target_key, boot_id, released_boot_us, now_wall_us),
+            )
+
+    def _load_persisted_human_lease_release(
+        self, sandbox_addr: str, incarnation_id: str
+    ) -> tuple[int, str] | None:
+        target_key = f"{sandbox_addr}@{incarnation_id}" if incarnation_id else sandbox_addr
+        cur_boot_id = self._clock.boot_id()
+        with self._store.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT released_boot_us, boot_id
+                  FROM supervision_human_lease_releases
+                 WHERE target_addr = ? AND boot_id = ?
+                """,
+                (target_key, cur_boot_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["released_boot_us"]), str(row["boot_id"])
 
     def check_human_input_lease(
         self,
@@ -3898,6 +3951,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             return HumanLeaseCheckResult(state="active")
         with self._lock:
             rel = self._human_lease_releases.get((sandbox_addr, incarnation_id))
+        if rel is None:
+            rel = self._load_persisted_human_lease_release(sandbox_addr, incarnation_id)
         if rel is not None:
             return HumanLeaseCheckResult(
                 state="inactive",
@@ -3939,15 +3994,60 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         revision: int,
         digest: str,
     ) -> oc_controller.Status:
-        """Operator-only Tier-A approval of a pending calibration_replay_grant."""
+        """Operator-only Tier-A approval that verifies and durably mints the calibration_replay_grant."""
         if operator.role != Role.OPERATOR:
             raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "Replay grant approval requires OPERATOR")
-        return self._controller.decide(
-            oc_controller.Principal(oc_controller.Role.OPERATOR, operator.identifier),
+        ctrl_op = oc_controller.Principal(oc_controller.Role.OPERATOR, operator.identifier)
+        status = self._controller.decide(
+            ctrl_op,
             request_id,
             revision,
             digest,
             oc_controller.Decision.APPROVE,
+        )
+        if status.state is oc_controller.State.APPROVED:
+            self._mint_approved_calibration_replay_grant(
+                ctrl_op, request_id=request_id, expected_digest=digest
+            )
+        return status
+
+    def _mint_approved_calibration_replay_grant(
+        self,
+        ctrl_op: oc_controller.Principal,
+        *,
+        request_id: str,
+        expected_digest: str,
+    ) -> None:
+        from oc_workflow.calibration import persist_approved_calibration_replay_grant
+
+        view = self._controller.view(ctrl_op, request_id)
+        if (
+            not isinstance(view.payload, oc_controller.TypedPayload)
+            or view.payload.kind != oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT
+            or view.digest != expected_digest
+            or view.body is None
+        ):
+            raise WorkflowPolicyError(
+                "REPLAY_GRANT_MINT_MISMATCH",
+                "Approved controller request does not match calibration_replay_grant digest",
+            )
+        now_wall_us = self._clock.wall_us()
+        now_boot_us = self._clock.boottime_us()
+        clamped_exp_ms = int(view.payload.expires_at_ms)
+        remaining_ms = max(0, clamped_exp_ms - (now_wall_us // 1000))
+        boottime_exp_us = now_boot_us + remaining_ms * 1000
+        approved_body = dict(view.body)
+        approved_body["expires_at_ms"] = clamped_exp_ms
+        with self._store.write_tx() as conn:
+            gen = allocate_generations_in_tx(conn, 1)[0]
+        persist_approved_calibration_replay_grant(
+            store=self._store,
+            body=approved_body,
+            controller_request_id=request_id,
+            grant_generation=gen,
+            daemon_incarnation=self.daemon_incarnation,
+            expires_at_boot_us=boottime_exp_us,
+            now_wall_us=now_wall_us,
         )
 
     def consume_calibration_replay_grant(self, request_id: str) -> oc_controller.Status:
@@ -3960,13 +4060,24 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         *,
         request_id: str,
     ) -> oc_controller.Status:
-        """Operator revocation of a pending or approved calibration_replay_grant."""
+        """Operator revocation of a pending or approved calibration_replay_grant (controller + SQLite)."""
         if operator.role != Role.OPERATOR:
             raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "Replay grant revocation requires OPERATOR")
-        return self._controller.revoke(
+        status = self._controller.revoke(
             oc_controller.Principal(oc_controller.Role.OPERATOR, operator.identifier),
             request_id,
         )
+        with self._store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE calibration_replay_grants
+                   SET status = 'revoked'
+                 WHERE controller_request_id = ?
+                   AND status IN ('active', 'executing')
+                """,
+                (request_id,),
+            )
+        return status
 
     def _enter_shutdown_draining_or_wait(self, *, drain_timeout_ms: int) -> bool | None:
         """Transition running->draining->committing, or wait if secondary caller.

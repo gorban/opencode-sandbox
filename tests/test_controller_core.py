@@ -2115,6 +2115,12 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             if orch_target
             else "none"
         )
+        disc_mode = "error_excerpt" if excerpt_wake else "none"
+        disc_line = (
+            'excerpt_disclosure: mode=error_excerpt routes=["local/s1"] sources=["broker_error_body"] uses=["orchestrator_wake"] max_bytes=256'
+            if excerpt_wake
+            else "excerpt_disclosure: mode=none routes=[] sources=[] uses=[] max_bytes=0"
+        )
         lines = [
             f"workflow=user/sup-w3 mode=supervision autonomy={autonomy} route_kind={route_kind} "
             f"is_metered={'true' if is_metered else 'false'}",
@@ -2122,7 +2128,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             f"decisions_spend_microusd={dec_caps['max_spend_microusd']} "
             "fleet_checks_per_hour=12 audit_checks_per_hour=6 "
             f"blind_spend_microusd={bc_caps['max_spend_microusd']}",
-            "excerpt_disclosure: mode=none routes=[] sources=[] uses=[] max_bytes=0",
+            disc_line,
             "system1_pool: [local/s1@low]",
             "blind_check_pool: [local/bc@low]",
             "system1_policy: decision_type=choice abstain_policy=fail_closed_abstain",
@@ -2149,7 +2155,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             "decisions_caps": dec_caps,
             "display_summary": summary,
             "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
-            "excerpt_disclosure_mode": "none",
+            "excerpt_disclosure_mode": disc_mode,
             "expires_at_ms": 1_750_000_060_000,
             "instance_name": "dev-a",
             "is_metered": is_metered,
@@ -2158,6 +2164,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             "nudge_caps": nudge_caps,
             "orchestrator_target": orch_target,
             "orchestrator_wake_caps": wake_caps,
+            "orchestrator_wake_excerpt_disclosure": excerpt_wake,
             "owner_role": "operator",
             "reachable_effects": effects,
             "requested_by": "operator-session",
@@ -2284,6 +2291,13 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                 **nudge_body,
                 "orchestrator_wake_caps": {**nudge_body["orchestrator_wake_caps"], "max_total": 1},
             },
+            # S-P1-1: orchestrator_wake_excerpt_disclosure binding & forged line-8 disclosure mismatch
+            {**nudge_body, "orchestrator_wake_excerpt_disclosure": True},
+            {**wake_body, "excerpt_disclosure_mode": "none", "orchestrator_wake_excerpt_disclosure": True},
+            _with_summary(
+                wake_body,
+                str(wake_body["display_summary"]).replace("excerpt_disclosure=true", "excerpt_disclosure=false"),
+            ),
             # display_summary checks
             _with_summary(nudge_body, "\n".join(nudge_lines[:-1])),
             _with_summary(nudge_body, "\n".join(["workflow=other", *nudge_lines[1:]])),
@@ -2344,6 +2358,21 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                 "update_health_projection",
                 "wake_orchestrator",
             ],
+            "remaining_limits_json": json.dumps(
+                {
+                    "remaining": {
+                        "max_blind_check_spend_microusd": 1000,
+                        "max_decisions_spend_microusd": 1000,
+                        "max_review_rounds": 0,
+                        "max_spawns": 0,
+                        "max_total_nudges_per_run": 0,
+                        "max_total_orchestrator_wakes_per_run": 5,
+                        "max_turns": 0,
+                    }
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         }
         st = core.propose_typed(
             JOB,
@@ -2387,6 +2416,50 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                             "max_review_rounds": 0,
                             "max_spawns": 0,
                             "max_total_nudges_per_run": -1,
+                        }
+                    }
+                ),
+            },
+            # S-P1-1: non-zero remaining nudges/wakes rejected when capability is absent
+            {
+                **w3_wake,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 5,
+                        }
+                    }
+                ),
+            },
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 3,
+                        }
+                    }
+                ),
+            },
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 0,
+                            "max_decisions_spend_microusd": -1,
                         }
                     }
                 ),
@@ -2565,10 +2638,33 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             requester=OPERATOR,
         )
         view_exp = core.view(OPERATOR, st_exp.request_id)
+        # S-P1-1: boottime expiry MUST ALSO be clamped to effective_ttl_ms (500ms, not 2000ms)!
+        self.assertEqual(view_exp.payload.expires_at, 1_500)
+        self.assertEqual(view_exp.payload.expires_at_ms, 1_750_000_000_500)
         sample_box[0] = (1_600, 1_750_000_000_600, 1_600)
         expired = core.decide(OPERATOR, st_exp.request_id, 1, view_exp.digest, Decision.APPROVE)
         self.assertEqual(expired.state, State.EXPIRED)
         sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+
+        # S-P1-1: Spoofed unregistered operator / orchestrator requester rejected even when body matches!
+        for spoofed_req in (
+            OTHER_OPERATOR,
+            Principal(Role.ORCHESTRATOR, "unregistered-orch"),
+        ):
+            spoof_body = self._make_calibration_replay_grant_body(
+                grant_id="crg_spoof_0004",
+                requesting_principal=spoofed_req.identifier,
+                owner_role=spoofed_req.role.value,
+            )
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(
+                    JOB,
+                    APPLY,
+                    kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                    body=spoof_body,
+                    ttl_ms=100,
+                    requester=spoofed_req,
+                )
 
         # Requester & TTL binding rejections in propose_typed
         for bad_req in (None, JOB, OTHER_OPERATOR):
@@ -2652,6 +2748,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             },
             {**synth, "max_replay_spend_microusd": 100},
             _with_summary(synth, str(synth["display_summary"]) + "\u00e9"),
+            _with_summary(synth, str(synth["display_summary"]) + "\n"),
             _with_summary(synth, "wrong summary"),
         ]
         for idx, cand in enumerate(bad_grants):

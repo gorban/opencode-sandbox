@@ -147,7 +147,7 @@ _TRUST_CLASS_TO_BADGE: dict[TrustClass, ProvenanceBadge] = {
     TrustClass.OPERATOR_DIRECTIVE: ProvenanceBadge.OPERATOR,
     TrustClass.PARENT_TASK: ProvenanceBadge.ORCHESTRATOR,
     TrustClass.UNTRUSTED_PEER_DATA: ProvenanceBadge.PEER,
-    TrustClass.SYSTEM_ALERT: ProvenanceBadge.WORKFLOW,
+    TrustClass.SYSTEM_ALERT: ProvenanceBadge.SANDBOX_LOCAL_UNVERIFIED,
 }
 
 

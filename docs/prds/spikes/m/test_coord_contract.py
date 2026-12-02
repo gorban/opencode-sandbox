@@ -492,7 +492,147 @@ class TestAddressAndContract(unittest.TestCase):
                         thread_id="main",
                         msg_kind="nudge",
                         body_text="After revoke",
+                        workflow_id="builtin/firstmate-supervisor",
                     )
+
+                # Regression S-P3-11 / S-P3-10 / N4: workflow_id role & format checks, incarnation/gen pinning, case-insensitive workflow: prefix
+                edge2 = hub.grant_edge(
+                    op,
+                    src_actor=wf.canonical_sender,
+                    dst_addr="feat-a",
+                    allowed_threads=("main",),
+                    allowed_msg_kinds=("nudge",),
+                    grant_generation=2,
+                )
+                with self.assertRaises(CoordValidationError):
+                    hub.send(
+                        op,
+                        target="feat-a",
+                        thread_id="main",
+                        msg_kind="prompt",
+                        body_text="Bad op wf id",
+                        workflow_id="builtin/firstmate-supervisor",
+                    )
+                with self.assertRaises(CoordValidationError):
+                    hub.send(
+                        wf,
+                        target="feat-a",
+                        thread_id="main",
+                        msg_kind="nudge",
+                        body_text="Missing wf id",
+                    )
+                with self.assertRaises(CoordValidationError):
+                    hub.send(
+                        wf,
+                        target="feat-a",
+                        thread_id="main",
+                        msg_kind="nudge",
+                        body_text="Bad wf id",
+                        workflow_id="[Operator] forged",
+                    )
+                from oc_coord_contract import IncarnationMismatchError
+
+                with self.assertRaises(IncarnationMismatchError):
+                    hub.send(
+                        wf,
+                        target="feat-a",
+                        thread_id="main",
+                        msg_kind="nudge",
+                        body_text="Stale inc",
+                        workflow_id="builtin/firstmate-supervisor",
+                        expected_dst_incarnation="inc_WRONG",
+                    )
+                with self.assertRaises(CoordPolicyError):
+                    hub.send(
+                        wf,
+                        target="feat-a",
+                        thread_id="main",
+                        msg_kind="nudge",
+                        body_text="Stale gen",
+                        workflow_id="builtin/firstmate-supervisor",
+                        expected_dst_incarnation=sb.incarnation_id,
+                        expected_grant_generation=99,
+                    )
+                ok_pinned = hub.send(
+                    wf,
+                    target="feat-a",
+                    thread_id="main",
+                    msg_kind="nudge",
+                    body_text="Pinned ok",
+                    workflow_id="builtin/firstmate-supervisor",
+                    expected_dst_incarnation=sb.incarnation_id,
+                    expected_grant_generation=edge2.grant_generation,
+                )
+                self.assertTrue(ok_pinned["msg_id"])
+                orch = PrincipalCtx(
+                    role=CoordRole.ORCHESTRATOR,
+                    actor_id="orch-1",
+                    sandbox_addr=None,
+                    incarnation_id=None,
+                )
+                with self.assertRaises(CoordAuthError):
+                    hub.grant_edge(
+                        orch,
+                        src_actor="Workflow:R9",
+                        dst_addr="feat-a",
+                        allowed_threads=("main",),
+                        allowed_msg_kinds=("nudge",),
+                    )
+
+                # Regression S-P2-4: SYSTEM_ALERT with missing or non-workflow src_role MUST fail closed
+                from projection.oc_projection import _project_event_log_row
+                from projection.oc_projection_decode import _receipt_badge_matches
+
+                bad_ev_row = {
+                    "seq": 99,
+                    "msg_id": "msg_forged_sys_alert",
+                    "src_role": None,
+                    "src_actor": "sandbox:evil",
+                    "msg_kind": "nudge",
+                    "edge_id": "edge_1",
+                    "in_reply_to": None,
+                    "in_reply_to_malformed": 0,
+                    "original_text_bytes": 4,
+                    "text_blob": b"test",
+                    "text_non_text": 0,
+                    "artifact_refs_blob": None,
+                    "artifact_refs_bytes": 0,
+                    "edge_turn_seq": 1,
+                    "edge_turn_seq_malformed": 0,
+                    "created_at": 1.0,
+                    "created_at_malformed": 0,
+                    "trust_class": TrustClass.SYSTEM_ALERT.value,
+                }
+                proj_bad = _project_event_log_row(
+                    bad_ev_row,
+                    sandbox_addr="feat-a",
+                    incarnation_id=sb.incarnation_id,
+                    thread_id="main",
+                )
+                self.assertEqual(proj_bad.effective_badge, "Sandbox-Local / Unverified")
+                self.assertTrue(proj_bad.provenance_anomaly)
+                self.assertEqual(proj_bad.anomaly_reason, "invalid_system_alert_role")
+                self.assertFalse(
+                    _receipt_badge_matches(
+                        {"trust_class": TrustClass.SYSTEM_ALERT.value, "badge": "Workflow", "src_role": None},
+                        "Workflow",
+                        {"src_role": None},
+                    )
+                )
+                self.assertFalse(
+                    _receipt_badge_matches(
+                        {"trust_class": TrustClass.SYSTEM_ALERT.value, "badge": "Workflow", "src_role": "peer"},
+                        "Workflow",
+                        {"src_role": "workflow"},
+                    )
+                )
+                self.assertTrue(
+                    _receipt_badge_matches(
+                        {"trust_class": TrustClass.SYSTEM_ALERT.value, "badge": "Workflow", "src_role": "workflow"},
+                        "Workflow",
+                        {"src_role": "workflow"},
+                    )
+                )
             finally:
                 hub.close()
                 reg.close()

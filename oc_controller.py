@@ -479,7 +479,7 @@ _SUPERVISION_DIGESTS_KEYS = frozenset({
     "route_pools_digest", "supervision_policy_digest",
 })
 _WAVE3_SUPERVISION_RUN_LEASE_KEYS = _SUPERVISION_RUN_LEASE_KEYS | frozenset({
-    "orchestrator_wake_caps", "orchestrator_target",
+    "orchestrator_wake_caps", "orchestrator_target", "orchestrator_wake_excerpt_disclosure",
 })
 _WAVE3_SUPERVISION_DIGESTS_KEYS = _SUPERVISION_DIGESTS_KEYS | frozenset({"templates_digest"})
 _WAVE3_NUDGE_CAPS_KEYS = frozenset({
@@ -756,18 +756,34 @@ def _validate_supervision_params_and_digests(body: dict[str, Any]) -> None:
         raise InvalidRequest()
 
 
-def _validate_supervision_caps_and_effects(body: dict[str, Any]) -> None:
-    lane_caps = body["lane_caps"]
-    if type(lane_caps) is not dict or set(lane_caps.keys()) != _LANE_CAPS_KEYS:
-        raise InvalidRequest()
-    if any(type(lane_caps[k]) is not int or lane_caps[k] != 0 for k in _LANE_CAPS_KEYS):
-        raise InvalidRequest()
-    nudge_caps = body["nudge_caps"]
+def _validate_supervision_common_fields(body: dict[str, Any]) -> None:
     if (
-        type(nudge_caps) is not dict
-        or "max_total" not in nudge_caps
-        or not set(nudge_caps.keys()).issubset(_NUDGE_CAPS_ALLOWED_KEYS)
-        or any(type(v) is not int or v != 0 for v in nudge_caps.values())
+        body["is_resume_batch"] is not False
+        or body["resume_from_run_id"] is not None
+        or body["owner_role"] != "operator"
+        or type(body["is_metered"]) is not bool
+        or not _matches(body["requested_by"], _ID, 64)
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["instance_name"], _INSTANCE_NAME, 63)
+        or not _matches(body["spec_digest"], _DIGEST, 64)
+        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
+        or not _valid_pos_int(body["expires_at_ms"])
+        or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
+    ):
+        raise InvalidRequest()
+
+
+def _validate_supervision_decisions_and_blind_caps(
+    body: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    lane_caps = body["lane_caps"]
+    if (
+        type(lane_caps) is not dict
+        or set(lane_caps.keys()) != _LANE_CAPS_KEYS
+        or any(type(lane_caps[k]) is not int or lane_caps[k] != 0 for k in _LANE_CAPS_KEYS)
     ):
         raise InvalidRequest()
     dec = body["decisions_caps"]
@@ -780,6 +796,19 @@ def _validate_supervision_caps_and_effects(body: dict[str, Any]) -> None:
         or type(bc) is not dict
         or set(bc.keys()) != _SPEND_CAP_KEYS
         or not _valid_tick(bc["max_spend_microusd"])
+    ):
+        raise InvalidRequest()
+    return dec, bc
+
+
+def _validate_supervision_caps_and_effects(body: dict[str, Any]) -> None:
+    dec, bc = _validate_supervision_decisions_and_blind_caps(body)
+    nudge_caps = body["nudge_caps"]
+    if (
+        type(nudge_caps) is not dict
+        or "max_total" not in nudge_caps
+        or not set(nudge_caps.keys()).issubset(_NUDGE_CAPS_ALLOWED_KEYS)
+        or any(type(v) is not int or v != 0 for v in nudge_caps.values())
     ):
         raise InvalidRequest()
     effects = set(body["reachable_effects"])
@@ -823,24 +852,8 @@ def _validate_supervision_metered_symmetry(
 def _validate_supervision_run_lease_body(body: dict[str, Any]) -> str:
     if set(body.keys()) != _SUPERVISION_RUN_LEASE_KEYS:
         raise InvalidRequest()
-    if (
-        body["is_resume_batch"] is not False
-        or body["resume_from_run_id"] is not None
-        or body["owner_role"] != "operator"
-        or body["autonomy"] != "observe_only"
-        or type(body["is_metered"]) is not bool
-        or not _matches(body["requested_by"], _ID, 64)
-        or not _matches(body["run_id"], _OPAQUE_ID, 128)
-        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
-        or not _matches(body["instance_name"], _INSTANCE_NAME, 63)
-        or not _matches(body["spec_digest"], _DIGEST, 64)
-        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
-        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
-        or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
-        or not _valid_pos_int(body["expires_at_ms"])
-        or body["allowed_orchestrator_signals"] != []
-        or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
-    ):
+    _validate_supervision_common_fields(body)
+    if body["autonomy"] != "observe_only" or body["allowed_orchestrator_signals"] != []:
         raise InvalidRequest()
     _validate_supervision_target_scope(body["target_scope"])
     _validate_supervision_params_and_digests(body)
@@ -976,10 +989,11 @@ def _validate_wave3_supervision_display_summary(body: dict[str, Any]) -> None:
         f"human_lease_release_grace_s={nc['human_lease_release_grace_s']}"
     )
     sigs_json = json.dumps(body["allowed_orchestrator_signals"], separators=(",", ":"))
-    wake_prefix = (
+    wake_disc = "true" if body["orchestrator_wake_excerpt_disclosure"] else "false"
+    expected_wake = (
         f"orchestrator_wake: max_total={wc['max_total']} "
         f"max_per_hour={wc['max_per_hour']} min_interval_s={wc['min_interval_s']} "
-        f"signals={sigs_json} excerpt_disclosure="
+        f"signals={sigs_json} excerpt_disclosure={wake_disc}"
     )
     ot = body["orchestrator_target"]
     target_str = f"{ot['orchestrator_addr']}@{ot['orchestrator_incarnation_id']}" if ot else "none"
@@ -987,63 +1001,31 @@ def _validate_wave3_supervision_display_summary(body: dict[str, Any]) -> None:
         f"wave3_pins: orchestrator_target={target_str} "
         f"templates_digest={body['supervision_digests']['templates_digest']} auto_resume=false"
     )
-    if (
-        lines[7] != expected_nudge
-        or lines[8] not in (f"{wake_prefix}true", f"{wake_prefix}false")
-        or lines[9] != expected_pins
-    ):
+    if lines[7] != expected_nudge or lines[8] != expected_wake or lines[9] != expected_pins:
         raise InvalidRequest()
 
 
 def _validate_wave3_supervision_run_lease_body(body: dict[str, Any]) -> str:
     if set(body.keys()) != _WAVE3_SUPERVISION_RUN_LEASE_KEYS:
         raise InvalidRequest()
+    _validate_supervision_common_fields(body)
     if (
-        body["is_resume_batch"] is not False
-        or body["resume_from_run_id"] is not None
-        or body["owner_role"] != "operator"
-        or not _valid_enum(body["autonomy"], _VALID_WAVE3_AUTONOMY)
-        or type(body["is_metered"]) is not bool
-        or not _matches(body["requested_by"], _ID, 64)
-        or not _matches(body["run_id"], _OPAQUE_ID, 128)
-        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
-        or not _matches(body["instance_name"], _INSTANCE_NAME, 63)
-        or not _matches(body["spec_digest"], _DIGEST, 64)
-        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
-        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
-        or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
-        or not _valid_pos_int(body["expires_at_ms"])
+        not _valid_enum(body["autonomy"], _VALID_WAVE3_AUTONOMY)
         or not _valid_sorted_str_list(body["allowed_orchestrator_signals"])
-        or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
+        or type(body["orchestrator_wake_excerpt_disclosure"]) is not bool
     ):
         raise InvalidRequest()
     sigs = body["allowed_orchestrator_signals"]
     if body["autonomy"] == "orchestrator_signal":
         if not sigs or not set(sigs) <= _VALID_ORCHESTRATOR_SIGNALS:
             raise InvalidRequest()
-    elif sigs:
+    elif sigs or body["orchestrator_wake_excerpt_disclosure"]:
+        raise InvalidRequest()
+    if body["excerpt_disclosure_mode"] == "none" and body["orchestrator_wake_excerpt_disclosure"]:
         raise InvalidRequest()
     _validate_supervision_target_scope(body["target_scope"])
     _validate_wave3_supervision_params_and_digests(body)
-    lane_caps = body["lane_caps"]
-    if (
-        type(lane_caps) is not dict
-        or set(lane_caps.keys()) != _LANE_CAPS_KEYS
-        or any(type(lane_caps[k]) is not int or lane_caps[k] != 0 for k in _LANE_CAPS_KEYS)
-    ):
-        raise InvalidRequest()
-    dec = body["decisions_caps"]
-    bc = body["blind_check_caps"]
-    if (
-        type(dec) is not dict
-        or set(dec.keys()) != _SUPERVISION_DECISIONS_CAPS_KEYS
-        or not _valid_tick(dec["max_spend_microusd"])
-        or not _valid_tick(dec["max_calls_per_hour"])
-        or type(bc) is not dict
-        or set(bc.keys()) != _SPEND_CAP_KEYS
-        or not _valid_tick(bc["max_spend_microusd"])
-    ):
-        raise InvalidRequest()
+    dec, bc = _validate_supervision_decisions_and_blind_caps(body)
     effects = set(body["reachable_effects"])
     if not effects <= _WAVE3_SUPERVISION_ALLOWED_EFFECTS:
         raise InvalidRequest()
@@ -1055,7 +1037,7 @@ def _validate_wave3_supervision_run_lease_body(body: dict[str, Any]) -> str:
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
-def _validate_wave3_supervision_remaining_limits(raw_json: str) -> None:
+def _validate_wave3_supervision_remaining_limits(raw_json: str, effects: set[str]) -> None:
     parsed = _parse_remaining_limits_dict(raw_json)
     rem = parsed.get("remaining")
     if type(rem) is not dict:
@@ -1063,12 +1045,16 @@ def _validate_wave3_supervision_remaining_limits(raw_json: str) -> None:
     for key in _SUPERVISION_RESUME_ZERO_KEYS:
         if type(rem.get(key)) is not int or rem[key] != 0:
             raise InvalidRequest()
-    for key in (
-        "max_total_nudges_per_run",
-        "max_total_orchestrator_wakes_per_run",
-        "max_decisions_spend_microusd",
-        "max_blind_check_spend_microusd",
+    nudge_rem = rem.get("max_total_nudges_per_run")
+    wake_rem = rem.get("max_total_orchestrator_wakes_per_run")
+    if (
+        not _valid_tick(nudge_rem)
+        or not _valid_tick(wake_rem)
+        or ("nudge_lane" not in effects and nudge_rem != 0)
+        or ("wake_orchestrator" not in effects and wake_rem != 0)
     ):
+        raise InvalidRequest()
+    for key in ("max_decisions_spend_microusd", "max_blind_check_spend_microusd"):
         if key in rem and not _valid_tick(rem[key]):
             raise InvalidRequest()
 
@@ -1164,16 +1150,13 @@ def _validate_replay_disclosure_and_scope(body: dict[str, Any]) -> None:
     _validate_replay_excerpt_disclosure(body["excerpt_disclosure"], body["approved_decisions_route"])
 
 
-def _validate_calibration_replay_display_summary(body: dict[str, Any]) -> None:
-    summary = _extract_verified_display_summary(body)
-    if not _is_printable_ascii_lines(summary):
-        raise InvalidRequest()
-    lines = summary.splitlines()
+def format_calibration_replay_display_summary(body: dict[str, Any]) -> str:
+    """Format the canonical 9-line ASCII Tier-A display summary for a calibration_replay_grant."""
     disc = body["excerpt_disclosure"]
     scope = body["authorized_sample_scope"]
     flags = body["diff_flags"]
     ob = body["outbound_rubric_params"]
-    expected = [
+    lines = [
         (
             f"grant_id={body['grant_id']} run_id={body['run_id']} workflow={body['workflow_id']} "
             f"requester={body['requesting_principal']} owner_role={body['owner_role']}"
@@ -1210,7 +1193,15 @@ def _validate_calibration_replay_display_summary(body: dict[str, Any]) -> None:
         f"outbound_choices: {json.dumps(ob['choice_class'], sort_keys=True, separators=(',', ':'))}",
         f"outbound_rubric_json={json.dumps(ob['rubric'], ensure_ascii=True)}",
     ]
-    if lines != expected:
+    return "\n".join(lines)
+
+
+def _validate_calibration_replay_display_summary(body: dict[str, Any]) -> None:
+    summary = _extract_verified_display_summary(body)
+    if not _is_printable_ascii_lines(summary):
+        raise InvalidRequest()
+    expected = format_calibration_replay_display_summary(body).split("\n")
+    if summary.split("\n") != expected:
         raise InvalidRequest()
 
 
@@ -1540,7 +1531,7 @@ def _validate_wave3_resume_entry(entry: dict[str, Any]) -> None:
             raise InvalidRequest()
     elif not (effects & _SUPERVISION_METERED_EFFECTS):
         raise InvalidRequest()
-    _validate_wave3_supervision_remaining_limits(entry["remaining_limits_json"])
+    _validate_wave3_supervision_remaining_limits(entry["remaining_limits_json"], effects)
 
 
 def _validate_wave2_resume_entry(entry: dict[str, Any]) -> None:
@@ -2012,6 +2003,26 @@ class Controller:
             self._requests[request_id] = request
             return self._emit(request, Reason.APPROVAL_NEEDED)
 
+    def _validate_replay_grant_proposal(
+        self,
+        job: Job,
+        canonical_body: dict[str, Any],
+        *,
+        wall_ms: int,
+        ttl_ms: int,
+        requester: Principal | None,
+    ) -> int:
+        allowed_requesters = (self._operators[job.subject.worker_enrollment], job.orchestrator)
+        remaining_ms = canonical_body["expires_at_ms"] - wall_ms
+        if (
+            requester not in allowed_requesters
+            or canonical_body["requesting_principal"] != requester.identifier
+            or canonical_body["owner_role"] != requester.role.value
+            or not (1 <= remaining_ms <= _MAX_REPLAY_TTL_MS)
+        ):
+            raise InvalidRequest()
+        return min(ttl_ms, remaining_ms)
+
     def propose_typed(
         self,
         actor: Principal,
@@ -2042,19 +2053,13 @@ class Controller:
                 and canonical_body.get("semantics_version") == _SEMANTICS_VERSION_WAVE2_STATECHART
             ):
                 _validate_statechart_ttl_against_clock(canonical_body, wall_ms)
+            effective_ttl_ms = ttl_ms
             if kind == TYPED_KIND_CALIBRATION_REPLAY_GRANT:
-                if (
-                    requester is None
-                    or requester.role not in (Role.OPERATOR, Role.ORCHESTRATOR)
-                    or canonical_body["requesting_principal"] != requester.identifier
-                    or canonical_body["owner_role"] != requester.role.value
-                    or not (1 <= canonical_body["expires_at_ms"] - wall_ms <= _MAX_REPLAY_TTL_MS)
-                ):
-                    raise InvalidRequest()
-            expires_at = boot_before_ms + ttl_ms
-            expires_at_ms = wall_ms + ttl_ms
-            if kind == TYPED_KIND_CALIBRATION_REPLAY_GRANT:
-                expires_at_ms = min(expires_at_ms, canonical_body["expires_at_ms"])
+                effective_ttl_ms = self._validate_replay_grant_proposal(
+                    job, canonical_body, wall_ms=wall_ms, ttl_ms=ttl_ms, requester=requester
+                )
+            expires_at = boot_before_ms + effective_ttl_ms
+            expires_at_ms = wall_ms + effective_ttl_ms
             if expires_at > _MAX_TICKS or expires_at_ms > _MAX_TICKS:
                 raise Unavailable()
             request_id = self._mint_request_id(job)

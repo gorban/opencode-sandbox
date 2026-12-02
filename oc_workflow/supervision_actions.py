@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import sqlite3
@@ -13,6 +14,7 @@ from typing import Any, Literal
 
 from oc_workflow.canonical import (
     canonical_json_bytes,
+    canonical_json_str,
     domain_sha256,
     validate_opaque_id,
 )
@@ -156,7 +158,11 @@ def _build_trusted_dossier_envelope(
         "incarnation_id": snapshot.incarnation_id,
         "lane_key": snapshot.lane_key,
         "nudge_count_for_incident": nudge_count_for_incident,
-        "quota_5h_remaining_pct": round(max(0.0, 100.0 - snapshot.quota_5h_pct), 2),
+        "quota_5h_remaining_pct": (
+            round(max(0.0, 100.0 - snapshot.quota_5h_pct), 2)
+            if snapshot.quota_5h_pct is not None
+            else None
+        ),
         "reason_code": reason_code,
         "recipient_orchestrator_addr": orchestrator_target.orchestrator_addr,
         "recipient_orchestrator_incarnation_id": orchestrator_target.orchestrator_incarnation_id,
@@ -169,6 +175,14 @@ def _build_trusted_dossier_envelope(
         "workflow_id": workflow_id,
         "workspace_progress_seq": snapshot.host_verified_progress_seq,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class DossierScanHooks:
+    """Optional hooks for IncidentDossier framing and canary-hit auditing."""
+
+    on_canary_hit: Callable[[str], None] | None = None
+    nonce_factory: Callable[[], str] | None = None
 
 
 def build_and_scan_incident_dossier(
@@ -185,10 +199,11 @@ def build_and_scan_incident_dossier(
     canary_scanner: OverlapCanaryScannerPort,
     canary_suppressed_incarnations: set[tuple[str, str]],
     now_wall_us: int,
-    on_canary_hit: Callable[[str], None] | None = None,
-    nonce_factory: Callable[[], str] | None = None,
+    hooks: DossierScanHooks | None = None,
 ) -> tuple[dict[str, Any], bytes, str, bool]:
     """Build bounded Host-Verified IncidentDossier with separate orchestrator_wake opt-in & canary scan."""
+    on_canary_hit = hooks.on_canary_hit if hooks is not None else None
+    nonce_factory = hooks.nonce_factory if hooks is not None else None
     base = _build_trusted_dossier_envelope(
         dossier_id=dossier_id,
         run_id=run_id,
@@ -304,6 +319,59 @@ class _NudgeCapCounts:
     for_incident: int
 
 
+_CONSECUTIVE_FAILURE_NOTICE_THRESHOLD = 3
+
+
+def _sync_run_action_usage_in_tx(
+    conn: sqlite3.Connection, *, run_id: str, usage_key: str, table: str
+) -> None:
+    count = int(
+        conn.execute(
+            f"SELECT COUNT(*) AS c FROM {table} WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')",
+            (run_id,),
+        ).fetchone()["c"]
+    )
+    row = conn.execute(
+        "SELECT cumulative_usage_json FROM workflow_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        return
+    usage = json.loads(str(row["cumulative_usage_json"]))
+    usage[usage_key] = count
+    conn.execute(
+        "UPDATE workflow_runs SET cumulative_usage_json = ? WHERE run_id = ?",
+        (canonical_json_str(usage), run_id),
+    )
+
+
+def _consecutive_failed_streak(
+    store: WorkflowStore,
+    *,
+    table: str,
+    id_col: str,
+    run_id: str,
+    target_col: str,
+    target_val: str,
+) -> int:
+    with store.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT status FROM {table}
+             WHERE run_id = ? AND {target_col} = ?
+               AND status IN ('reserved', 'sent', 'uncertain', 'failed')
+             ORDER BY created_at_us DESC, {id_col} DESC
+             LIMIT ?
+            """,
+            (run_id, target_val, _CONSECUTIVE_FAILURE_NOTICE_THRESHOLD),
+        ).fetchall()
+    streak = 0
+    for row in rows:
+        if str(row["status"]) != "failed":
+            break
+        streak += 1
+    return streak
+
+
 def _query_nudge_cap_counts_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -334,20 +402,24 @@ def _query_nudge_cap_counts_in_tx(
     )
     addr_rows = conn.execute(
         """
-        SELECT boot_id, created_at_us, created_boot_us
+        SELECT status, boot_id, created_at_us, created_boot_us
           FROM supervision_nudge_events
-         WHERE run_id = ? AND sandbox_addr = ? AND status IN ('reserved', 'sent', 'uncertain')
+         WHERE run_id = ? AND sandbox_addr = ?
+           AND status IN ('reserved', 'sent', 'uncertain', 'failed')
         """,
         (run_id, sandbox_addr),
     ).fetchall()
-    elapsed_values = [
-        _elapsed_event_us(
+    counted_elapsed: list[int] = []
+    all_elapsed: list[int] = []
+    for row in addr_rows:
+        elapsed = _elapsed_event_us(
             row, now_wall_us=now_wall_us, now_boot_us=now_boot_us, current_boot_id=current_boot_id
         )
-        for row in addr_rows
-    ]
-    last_hour = sum(1 for elapsed in elapsed_values if elapsed < _ONE_HOUR_US)
-    min_elapsed = min(elapsed_values) if elapsed_values else None
+        all_elapsed.append(elapsed)
+        if str(row["status"]) != "failed":
+            counted_elapsed.append(elapsed)
+    last_hour = sum(1 for elapsed in counted_elapsed if elapsed < _ONE_HOUR_US)
+    min_elapsed = min(all_elapsed) if all_elapsed else None
     return _NudgeCapCounts(
         total_for_run=total,
         addr_last_hour=last_hour,
@@ -364,6 +436,7 @@ def _prune_nudge_events_in_tx(
         """
         DELETE FROM supervision_nudge_events
          WHERE run_id = ?
+           AND status NOT IN ('reserved', 'sent', 'uncertain')
            AND created_at_us < ?
            AND nudge_id NOT IN (
                SELECT nudge_id FROM supervision_nudge_events
@@ -384,6 +457,7 @@ def _prune_wake_events_in_tx(
         """
         DELETE FROM supervision_orchestrator_wakes
          WHERE run_id = ?
+           AND status NOT IN ('reserved', 'sent', 'uncertain')
            AND created_at_us < ?
            AND wake_id NOT IN (
                SELECT wake_id FROM supervision_orchestrator_wakes
@@ -399,6 +473,7 @@ def _prune_wake_events_in_tx(
 def _update_nudge_status(
     store: WorkflowStore,
     *,
+    run_id: str,
     nudge_id: str,
     status: str,
     error_code: str | None = None,
@@ -412,11 +487,15 @@ def _update_nudge_status(
             """,
             (status, error_code, nudge_id),
         )
+        _sync_run_action_usage_in_tx(
+            conn, run_id=run_id, usage_key="nudges_used", table="supervision_nudge_events"
+        )
 
 
 def _update_wake_status(
     store: WorkflowStore,
     *,
+    run_id: str,
     wake_id: str,
     status: str,
     error_code: str | None = None,
@@ -429,6 +508,12 @@ def _update_wake_status(
              WHERE wake_id = ?
             """,
             (status, error_code, wake_id),
+        )
+        _sync_run_action_usage_in_tx(
+            conn,
+            run_id=run_id,
+            usage_key="orchestrator_wakes_used",
+            table="supervision_orchestrator_wakes",
         )
 
 
@@ -515,6 +600,9 @@ def _reserve_nudge_in_tx(
             },
             now_us=now_wall_us,
         )
+        _sync_run_action_usage_in_tx(
+            conn, run_id=run_id, usage_key="nudges_used", table="supervision_nudge_events"
+        )
         _prune_nudge_events_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
         return nudge_id, "reserved"
 
@@ -592,7 +680,11 @@ def execute_bounded_nudge(
         verify_active_lease_fn()
     except Exception:
         _update_nudge_status(
-            store, nudge_id=nudge_id, status="cancelled_before_send", error_code="revoked_post_reserve"
+            store,
+            run_id=run_id,
+            nudge_id=nudge_id,
+            status="cancelled_before_send",
+            error_code="revoked_post_reserve",
         )
         return "nudge_cancelled_post_reserve", None
     post_hl, _ = evaluate_human_lease_with_grace(
@@ -605,6 +697,7 @@ def execute_bounded_nudge(
     if post_hl != "inactive":
         _update_nudge_status(
             store,
+            run_id=run_id,
             nudge_id=nudge_id,
             status="cancelled_before_send",
             error_code=f"human_lease_{post_hl}_post_reserve",
@@ -626,15 +719,37 @@ def execute_bounded_nudge(
             )
         )
     except DefiniteNudgeDeliveryFailure as exc:
-        _update_nudge_status(store, nudge_id=nudge_id, status="failed", error_code=exc.code)
-        return "nudge_failed_definite", None
+        _update_nudge_status(
+            store, run_id=run_id, nudge_id=nudge_id, status="failed", error_code=exc.code
+        )
+        streak = _consecutive_failed_streak(
+            store,
+            table="supervision_nudge_events",
+            id_col="nudge_id",
+            run_id=run_id,
+            target_col="sandbox_addr",
+            target_val=snapshot.sandbox_addr,
+        )
+        item_id: str | None = None
+        if streak >= _CONSECUTIVE_FAILURE_NOTICE_THRESHOLD:
+            item_id = emit_tier_b_fn(
+                "advisory",
+                "high",
+                f"nudge_delivery_failing:{snapshot.sandbox_addr}",
+                {"consecutive_failures": streak, "error_code": exc.code, "sandbox_addr": snapshot.sandbox_addr},
+            )
+        return "nudge_failed_definite", item_id
     except Exception:
         _update_nudge_status(
-            store, nudge_id=nudge_id, status="uncertain", error_code="transport_uncertain"
+            store,
+            run_id=run_id,
+            nudge_id=nudge_id,
+            status="uncertain",
+            error_code="transport_uncertain",
         )
         return "nudge_uncertain", None
 
-    _update_nudge_status(store, nudge_id=nudge_id, status="sent")
+    _update_nudge_status(store, run_id=run_id, nudge_id=nudge_id, status="sent")
     return "nudged_lane", nudge_id
 
 
@@ -666,15 +781,25 @@ def _reserve_wake_in_tx(
         )
         rows = conn.execute(
             """
-            SELECT boot_id, created_at_us, created_boot_us
+            SELECT status, boot_id, created_at_us, created_boot_us
               FROM supervision_orchestrator_wakes
-             WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')
+             WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain', 'failed')
             """,
             (run_id,),
         ).fetchall()
-        if len(rows) >= limits.max_total_orchestrator_wakes_per_run:
+        counted_rows = [row for row in rows if str(row["status"]) != "failed"]
+        if len(counted_rows) >= limits.max_total_orchestrator_wakes_per_run:
             return None, "orchestrator_wake_run_cap_reached"
-        elapsed_values = [
+        counted_elapsed = [
+            _elapsed_event_us(
+                row,
+                now_wall_us=now_wall_us,
+                now_boot_us=now_boot_us,
+                current_boot_id=current_boot_id,
+            )
+            for row in counted_rows
+        ]
+        all_elapsed = [
             _elapsed_event_us(
                 row,
                 now_wall_us=now_wall_us,
@@ -683,8 +808,8 @@ def _reserve_wake_in_tx(
             )
             for row in rows
         ]
-        last_hour = sum(1 for elapsed in elapsed_values if elapsed < _ONE_HOUR_US)
-        min_elapsed = min(elapsed_values) if elapsed_values else None
+        last_hour = sum(1 for elapsed in counted_elapsed if elapsed < _ONE_HOUR_US)
+        min_elapsed = min(all_elapsed) if all_elapsed else None
         if last_hour >= limits.max_orchestrator_wakes_per_hour:
             return None, "orchestrator_wake_hourly_cap_reached"
         if (
@@ -739,8 +864,28 @@ def _reserve_wake_in_tx(
             },
             now_us=now_wall_us,
         )
+        _sync_run_action_usage_in_tx(
+            conn,
+            run_id=run_id,
+            usage_key="orchestrator_wakes_used",
+            table="supervision_orchestrator_wakes",
+        )
         _prune_wake_events_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
         return wake_id, "reserved"
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorWakeRuntime:
+    """Bundled runtime ports and callbacks for execute_orchestrator_wake."""
+
+    signal_port: OrchestratorSignalPort
+    subtree_authorizer: OrchestratorSubtreeAuthorizerPort
+    lease_port: WorkflowLeasePort
+    canary_scanner: OverlapCanaryScannerPort
+    canary_suppressed_incarnations: set[tuple[str, str]]
+    clock: ClockPort
+    verify_active_lease_fn: Callable[[], None]
+    emit_tier_b_fn: Callable[[str, str, str, dict[str, Any]], str | None]
 
 
 def execute_orchestrator_wake(
@@ -754,17 +899,18 @@ def execute_orchestrator_wake(
     snapshot: TrustedLaneMetrics,
     reason_code: str,
     raw_excerpt: tuple[str, str] | None,
-    signal_port: OrchestratorSignalPort,
-    subtree_authorizer: OrchestratorSubtreeAuthorizerPort,
-    lease_port: WorkflowLeasePort,
-    canary_scanner: OverlapCanaryScannerPort,
-    canary_suppressed_incarnations: set[tuple[str, str]],
-    clock: ClockPort,
-    verify_active_lease_fn: Callable[[], None],
-    emit_tier_b_fn: Callable[[str, str, str, dict[str, Any]], str | None],
+    runtime: OrchestratorWakeRuntime,
     thread_id: str = "main",
 ) -> tuple[str, str | None]:
     """Execute a live recipient/subtree-verified, canary-scanned IncidentDossier orchestrator wake."""
+    signal_port = runtime.signal_port
+    subtree_authorizer = runtime.subtree_authorizer
+    lease_port = runtime.lease_port
+    canary_scanner = runtime.canary_scanner
+    canary_suppressed_incarnations = runtime.canary_suppressed_incarnations
+    clock = runtime.clock
+    verify_active_lease_fn = runtime.verify_active_lease_fn
+    emit_tier_b_fn = runtime.emit_tier_b_fn
     verify_active_lease_fn()
     if (
         reason_code not in allowed_signals
@@ -889,7 +1035,11 @@ def execute_orchestrator_wake(
         )
     if not post_ok:
         _update_wake_status(
-            store, wake_id=wake_id, status="cancelled_before_send", error_code="post_reserve_fenced"
+            store,
+            run_id=run_id,
+            wake_id=wake_id,
+            status="cancelled_before_send",
+            error_code="post_reserve_fenced",
         )
         return "wake_cancelled_post_reserve", None
 
@@ -909,15 +1059,41 @@ def execute_orchestrator_wake(
             )
         )
     except DefiniteWakeDeliveryFailure as exc:
-        _update_wake_status(store, wake_id=wake_id, status="failed", error_code=exc.code)
-        return "wake_failed_definite", None
+        _update_wake_status(
+            store, run_id=run_id, wake_id=wake_id, status="failed", error_code=exc.code
+        )
+        streak = _consecutive_failed_streak(
+            store,
+            table="supervision_orchestrator_wakes",
+            id_col="wake_id",
+            run_id=run_id,
+            target_col="recipient_orchestrator_addr",
+            target_val=orchestrator_target.orchestrator_addr,
+        )
+        item_id: str | None = None
+        if streak >= _CONSECUTIVE_FAILURE_NOTICE_THRESHOLD:
+            item_id = emit_tier_b_fn(
+                "advisory",
+                "high",
+                f"wake_delivery_failing:{orchestrator_target.orchestrator_addr}",
+                {
+                    "consecutive_failures": streak,
+                    "error_code": exc.code,
+                    "recipient_orchestrator_addr": orchestrator_target.orchestrator_addr,
+                },
+            )
+        return "wake_failed_definite", item_id
     except Exception:
         _update_wake_status(
-            store, wake_id=wake_id, status="uncertain", error_code="transport_uncertain"
+            store,
+            run_id=run_id,
+            wake_id=wake_id,
+            status="uncertain",
+            error_code="transport_uncertain",
         )
         return "wake_uncertain", None
 
-    _update_wake_status(store, wake_id=wake_id, status="sent")
+    _update_wake_status(store, run_id=run_id, wake_id=wake_id, status="sent")
     return "woke_orchestrator", wake_id
 
 
@@ -939,15 +1115,14 @@ def revoke_supervision_run_local_first(
     reason: str,
     lease_port: WorkflowLeasePort,
     clock: ClockPort,
+    on_local_fence: Callable[[str], None],
     nudge_port: WorkflowNudgePort | None = None,
     signal_port: OrchestratorSignalPort | None = None,
-    on_local_fence: Callable[[str], None] | None = None,
     emit_incomplete_notice_fn: Callable[[str, str, str, dict[str, Any]], str | None] | None = None,
 ) -> LocalFirstRevocationReport:
-    """prd_m2.md local-cancel-first revocation: local fence -> independent port cancels -> durable revoke."""
+    """prd_m2.md local-cancel-first revocation: mandatory local fence -> port cancels -> durable revoke."""
     validate_opaque_id(run_id, label="run_id")
-    if on_local_fence is not None:
-        on_local_fence(run_id)
+    on_local_fence(run_id)
     errors: list[str] = []
     revoked_edges: list[str] = []
     revoked_signals: list[str] = []
@@ -981,16 +1156,6 @@ def revoke_supervision_run_local_first(
 
     incomplete_item_id: str | None = None
     if errors:
-        with store.write_tx() as conn:
-            append_audit_log_in_tx(
-                conn,
-                actor=actor.identifier,
-                action="supervision_revocation_incomplete",
-                target=run_id,
-                outcome="incomplete",
-                detail={"errors": errors, "reason": reason, "run_id": run_id},
-                now_us=now_wall_us,
-            )
         if emit_incomplete_notice_fn is not None:
             incomplete_item_id = emit_incomplete_notice_fn(
                 "advisory",
@@ -998,6 +1163,19 @@ def revoke_supervision_run_local_first(
                 f"incomplete_revocation:{run_id}",
                 {"errors": errors, "reason": reason, "run_id": run_id},
             )
+        try:
+            with store.write_tx() as conn:
+                append_audit_log_in_tx(
+                    conn,
+                    actor=actor.identifier,
+                    action="supervision_revocation_incomplete",
+                    target=run_id,
+                    outcome="incomplete",
+                    detail={"errors": errors, "reason": reason, "run_id": run_id},
+                    now_us=now_wall_us,
+                )
+        except Exception as exc:
+            errors.append(f"audit_log_failed:{type(exc).__name__}")
     return LocalFirstRevocationReport(
         run_id=run_id,
         revoked_edge_ids=tuple(revoked_edges),
@@ -1075,6 +1253,23 @@ class InMemoryOrchestratorSubtreeAuthorizer:
         return (sandbox_addr, incarnation_id) in allowed
 
 
+_PRE_ADMISSION_HUB_ERROR_NAMES: frozenset[str] = frozenset(
+    {
+        "AddressError",
+        "CoordAuthError",
+        "CoordPolicyError",
+        "CoordValidationError",
+        "IncarnationMismatchError",
+        "RevokedError",
+    }
+)
+
+
+def _is_definite_pre_admission_hub_error(exc: Exception) -> bool:
+    """Return True ONLY for hub refusals proven to occur before enqueue commit."""
+    return type(exc).__name__ in _PRE_ADMISSION_HUB_ERROR_NAMES
+
+
 class HubWorkflowCoordinationAdapter:
     """Concrete WorkflowNudgePort & OrchestratorSignalPort dispatching via oc_hub.send()."""
 
@@ -1097,10 +1292,14 @@ class HubWorkflowCoordinationAdapter:
                 msg_kind="nudge",
                 body_text=request.body,
                 workflow_id=request.workflow_id,
+                expected_dst_incarnation=request.target_incarnation_id,
+                expected_grant_generation=request.grant_generation,
             )
             return str(res["msg_id"])
         except Exception as exc:
-            raise DefiniteNudgeDeliveryFailure(type(exc).__name__, str(exc)) from exc
+            if _is_definite_pre_admission_hub_error(exc):
+                raise DefiniteNudgeDeliveryFailure(type(exc).__name__, str(exc)) from exc
+            raise
 
     def deliver_incident_dossier(self, request: OrchestratorWakeRequest) -> str:
         caller = self._workflow_principal(request.run_id)
@@ -1112,10 +1311,14 @@ class HubWorkflowCoordinationAdapter:
                 msg_kind="incident_dossier",
                 body_text=request.dossier_json,
                 workflow_id=request.workflow_id,
+                expected_dst_incarnation=request.recipient_orchestrator_incarnation_id,
+                expected_grant_generation=request.grant_generation,
             )
             return str(res["msg_id"])
         except Exception as exc:
-            raise DefiniteWakeDeliveryFailure(type(exc).__name__, str(exc)) from exc
+            if _is_definite_pre_admission_hub_error(exc):
+                raise DefiniteWakeDeliveryFailure(type(exc).__name__, str(exc)) from exc
+            raise
 
     def revoke_run_edges(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]:
         return list(self._hub.revoke_workflow_edges(self._operator, run_id=run_id, reason=reason))

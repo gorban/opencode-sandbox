@@ -78,6 +78,7 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "workflow_stage_outputs",
         "supervision_nudge_events",
         "supervision_orchestrator_wakes",
+        "supervision_human_lease_releases",
         "calibration_replay_candidates",
         "calibration_replay_grants",
         "calibration_replay_calls",
@@ -1676,6 +1677,7 @@ _WAVE2C_POST_CREATE_STATEMENTS: tuple[str, ...] = (
 _WAVE3A_TABLE_NAMES: tuple[str, ...] = (
     "supervision_nudge_events",
     "supervision_orchestrator_wakes",
+    "supervision_human_lease_releases",
     "calibration_replay_candidates",
     "calibration_replay_grants",
     "calibration_replay_calls",
@@ -1792,6 +1794,15 @@ _WAVE3A_NEW_TABLES: tuple[str, ...] = (
         candidate_confusion_outcome TEXT,
         created_at_us               INTEGER NOT NULL CHECK (created_at_us >= 0),
         UNIQUE (grant_id, sample_id, call_phase)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_human_lease_releases (
+        target_addr      TEXT NOT NULL,
+        boot_id          TEXT NOT NULL,
+        released_boot_us INTEGER NOT NULL CHECK (released_boot_us >= 0),
+        released_wall_us INTEGER NOT NULL CHECK (released_wall_us >= 0),
+        PRIMARY KEY (target_addr, boot_id)
     ) STRICT
     """,
 )

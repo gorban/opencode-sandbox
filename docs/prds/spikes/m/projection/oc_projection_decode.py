@@ -594,6 +594,8 @@ def _fetch_envelope_and_receipt(
                  THEN trust_class ELSE NULL END AS trust_class,
             CASE WHEN typeof(src_actor) = 'text' AND LENGTH(CAST(src_actor AS BLOB)) <= 256
                  THEN src_actor ELSE NULL END AS src_actor,
+            CASE WHEN typeof(src_role) = 'text' AND LENGTH(CAST(src_role AS BLOB)) <= 64
+                 THEN src_role ELSE NULL END AS src_role,
             CASE WHEN typeof(body_sha256) = 'text' AND LENGTH(CAST(body_sha256 AS BLOB)) <= 128
                  THEN body_sha256 ELSE NULL END AS body_sha256
         FROM dispatch_receipts
@@ -614,9 +616,15 @@ def _receipt_badge_matches(
         rcpt_tc = TrustClass(rcpt[_COL_TRUST_CLASS])
     except (ValueError, TypeError):
         return False
-    if ev is not None and ev.get("src_role") is not None:
+    ev_src_role = ev.get("src_role") if ev is not None else None
+    rcpt_src_role = rcpt["src_role"] if "src_role" in rcpt.keys() else None
+    if rcpt_tc is TrustClass.SYSTEM_ALERT:
+        if ev_src_role != CoordRole.WORKFLOW.value or rcpt_src_role != CoordRole.WORKFLOW.value:
+            return False
+        expected_badge = ProvenanceBadge.WORKFLOW.value
+    elif ev_src_role is not None:
         try:
-            ev_role = CoordRole(ev["src_role"])
+            ev_role = CoordRole(ev_src_role)
         except (ValueError, TypeError):
             return False
         if ROLE_TO_TRUST_CLASS.get(ev_role) is not rcpt_tc:

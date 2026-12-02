@@ -132,6 +132,8 @@ _FLEET_ZERO_INT_KEYS: tuple[str, ...] = (
     "fleet_max_concurrent_checks",
     "fleet_max_checks_per_hour",
     "fleet_audit_checks_per_hour",
+    "max_total_orchestrator_wakes_per_run",
+    "max_orchestrator_wakes_per_hour",
 )
 _ZERO_SPEND_USD_KEYS: tuple[str, ...] = (
     "max_decisions_spend_usd",
@@ -335,6 +337,13 @@ _NESTED_CAP_MAP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("max_per_target_per_hour", "max_nudges_per_target_per_hour"),
         ),
     ),
+    (
+        "orchestrator_wake_caps",
+        (
+            ("max_total", "max_total_orchestrator_wakes_per_run"),
+            ("max_per_hour", "max_orchestrator_wakes_per_hour"),
+        ),
+    ),
 )
 
 
@@ -356,6 +365,39 @@ def _normalize_caps_dict(caps: Mapping[str, Any]) -> dict[str, Any]:
     for section_key, key_pairs in _NESTED_CAP_MAP:
         _merge_nested_cap_section(flat, caps.get(section_key), key_pairs)
     return flat
+
+
+def _effective_usage_json_in_tx(
+    conn: sqlite3.Connection, run_id: str, cumulative_usage_json: str
+) -> str:
+    """Merge live counted nudge/wake ledger rows into cumulative_usage_json conservatively."""
+    usage = _parse_json_object(cumulative_usage_json, "cumulative_usage_json")
+    nudge_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt
+          FROM supervision_nudge_events
+         WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')
+        """,
+        (run_id,),
+    ).fetchone()
+    wake_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt
+          FROM supervision_orchestrator_wakes
+         WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')
+        """,
+        (run_id,),
+    ).fetchone()
+    nudge_cnt = int(nudge_row["cnt"])
+    wake_cnt = int(wake_row["cnt"])
+    cur_nudge = _strict_nonneg_int(usage, "nudges_used")
+    cur_wake = _strict_nonneg_int(usage, "orchestrator_wakes_used")
+    if nudge_cnt <= cur_nudge and wake_cnt <= cur_wake:
+        return cumulative_usage_json
+    merged = dict(usage)
+    merged["nudges_used"] = max(nudge_cnt, cur_nudge)
+    merged["orchestrator_wakes_used"] = max(wake_cnt, cur_wake)
+    return canonical_json_str(merged)
 
 
 def compute_remaining_limits_json(lease_caps_json: str, cumulative_usage_json: str) -> str:
@@ -521,7 +563,11 @@ def _nested_lease_caps_are_zero_dollar(caps: Mapping[str, Any]) -> bool:
         and _nested_subdict_is_zero(caps.get("nudge_caps"), "max_total")
     ):
         return False
-    for key in _ZERO_INT_CAP_KEYS:
+    if "orchestrator_wake_caps" in caps and not _nested_subdict_is_zero(
+        caps.get("orchestrator_wake_caps"), "max_total"
+    ):
+        return False
+    for key in (*_ZERO_INT_CAP_KEYS, *_FLEET_ZERO_INT_KEYS):
         if key in caps and not _is_zero_int(caps[key]):
             return False
     for key in _ZERO_SPEND_USD_KEYS:
@@ -2232,8 +2278,9 @@ class WorkflowRestartController:
     ) -> tuple[Mapping[str, Any], str, str, int, int]:
         run_id = str(run["run_id"])
         head_hash = _read_run_latest_event_hash_in_tx(conn, run_id)
+        eff_usage = _effective_usage_json_in_tx(conn, run_id, str(run["cumulative_usage_json"]))
         rem_json = compute_remaining_limits_json(
-            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), eff_usage
         )
         if fresh_lease_ttl_us is not None:
             fresh_exp = mint_now_us + fresh_lease_ttl_us
@@ -2994,8 +3041,9 @@ class WorkflowRestartController:
             resume_boot_after_us=resume_boot_after_us,
             pinned_entry_boottime_exp=pinned_entry_boottime_exp,
         )
+        eff_usage = _effective_usage_json_in_tx(conn, entry.run_id, str(run["cumulative_usage_json"]))
         expected_rem = compute_remaining_limits_json(
-            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), eff_usage
         )
         if not _utf8_digest_equal(expected_rem, entry.remaining_limits_json):
             raise WorkflowStaleError(

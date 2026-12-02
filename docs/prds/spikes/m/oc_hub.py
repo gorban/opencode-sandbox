@@ -86,6 +86,7 @@ from oc_coord_contract import (  # noqa: E402
     validate_sandbox_rel_path,
     validate_stream_text,
     validate_task_brief,
+    validate_workflow_id,
 )
 from oc_schema import (  # noqa: E402
     PolicyError,
@@ -3169,9 +3170,9 @@ class CoordHub:
     ) -> str | None:
         if caller.role is not CoordRole.ORCHESTRATOR:
             return clean_src_inc
-        if src_actor.startswith(_OP_ACTOR_PREFIX):
+        if src_actor.lower().startswith(_OP_ACTOR_PREFIX):
             raise CoordAuthError("orchestrator_cannot_grant_operator_edge")
-        if src_actor.startswith(_WORKFLOW_ACTOR_PREFIX):
+        if src_actor.lower().startswith(_WORKFLOW_ACTOR_PREFIX):
             raise CoordAuthError("orchestrator_cannot_grant_workflow_edge")
         if caller.sandbox_addr is None:
             return clean_src_inc
@@ -3605,6 +3606,8 @@ class CoordHub:
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
         workflow_id: str | None = None,
+        expected_dst_incarnation: str | None = None,
+        expected_grant_generation: int | None = None,
     ) -> dict[str, Any]:
         self._enter_fg_op()
         try:
@@ -3618,6 +3621,8 @@ class CoordHub:
                 artifact_blobs=artifact_blobs,
                 artifact_refs=artifact_refs,
                 workflow_id=workflow_id,
+                expected_dst_incarnation=expected_dst_incarnation,
+                expected_grant_generation=expected_grant_generation,
             )
         finally:
             self._exit_fg_op()
@@ -3634,6 +3639,8 @@ class CoordHub:
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
         workflow_id: str | None = None,
+        expected_dst_incarnation: str | None = None,
+        expected_grant_generation: int | None = None,
     ) -> dict[str, Any]:
         with self._meta_lock:
             start_rec_gen = self._recovery_generation
@@ -3642,6 +3649,21 @@ class CoordHub:
         addr = parse_local_target(target)
         clean_thread = validate_thread_id(thread_id)
         clean_kind = validate_role_msg_kind(caller.role, msg_kind)
+        if caller.role is CoordRole.WORKFLOW:
+            clean_workflow_id: str | None = validate_workflow_id(workflow_id)
+        elif workflow_id is not None:
+            raise CoordValidationError("workflow_id_not_allowed_for_role")
+        else:
+            clean_workflow_id = None
+        clean_expected_dst_inc = (
+            validate_opaque_token(expected_dst_incarnation, "expected_dst_incarnation")
+            if expected_dst_incarnation is not None
+            else None
+        )
+        if expected_grant_generation is not None and (
+            type(expected_grant_generation) is not int or expected_grant_generation < 1
+        ):
+            raise CoordValidationError("invalid_expected_grant_generation")
         if self._is_externally_fenced():
             if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
                 raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
@@ -3671,6 +3693,10 @@ class CoordHub:
                     control_prio=control_prio,
                     artifact_blobs=artifact_blobs,
                 )
+                if clean_expected_dst_inc is not None and dst_incarnation != clean_expected_dst_inc:
+                    raise IncarnationMismatchError("dst_incarnation_mismatch")
+                if expected_grant_generation is not None and expected_gen != expected_grant_generation:
+                    raise CoordPolicyError("grant_generation_mismatch")
 
             staged_refs: tuple[ArtifactRef, ...] = (
                 self.spool.stage_blobs(reservation, artifact_blobs)
@@ -3702,7 +3728,7 @@ class CoordHub:
                     dst_incarnation=dst_incarnation,
                     in_reply_to=in_reply_to,
                     all_refs=all_refs,
-                    workflow_id=workflow_id,
+                    workflow_id=clean_workflow_id,
                 )
                 if reservation is not None:
                     self._publish_or_rollback_outbox(reservation, dst_incarnation, persisted.msg_id)

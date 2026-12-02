@@ -3076,6 +3076,9 @@ class WorkflowEngine:
                 "revoke_run_in_tx must be called inside an active SQLite transaction",
             )
         self.assert_store_not_degraded()
+        notify_fn = getattr(self.lease_port, "notify_run_revoked_local_first", None)
+        if callable(notify_fn):
+            notify_fn(run_id, reason)
         return store_revoke_run_in_tx(
             conn,
             run_id=run_id,
