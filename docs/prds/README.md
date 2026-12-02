@@ -77,20 +77,42 @@ reservation explicitly in this index.
     wiring, anti-forgery host-first `display_summary` binding, 1-token-per-byte worst-case spend
     reserves + overage audit, `budget_exhausted` vs. `ledger_unavailable` lifecycle,
     `ObserveOnlySupervisor.for_production(...)`, and out-of-scope / headroom / upsert hardening.
-  - [*] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
+  - [x] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
     `parallel_lanes`, coupled stage/subagent route pools & workflow queue with concurrency limits
-    and blocker annotations):** extend `oc_workflow/` and `oc_controller.py` for
+    and blocker annotations):** merged on `main` in PR `#269` (`dae1c5ee`, Gate 1 design in
+    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Shipped
     `semantics_version = "wave2-statechart-v1"` (25-key covered run-lease body with anti-forgery
     `display_summary` and `worker_target` binding + 18-key `semantics_version`-dispatched resume
     entry), typed stage input/output contracts with origin-and-chooser provenance bindings and
     `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
-    diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`
-    with deterministic merge, coupled per-stage/subagent `(route_id, reasoning_effort)` pools
-    (`host_auto_fallback` with mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool`
-    remains `(decision needed)` in [prd_n1](prd_n1.md)), `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed
-    worker registry, workstation/remote concurrency caps and fail-closed blocker annotations
-    (`oc_workflow/queue.py`) — **PRD N workflows & supervision** (Gate 1 design in
-    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Untouched seams:
+    diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`,
+    coupled per-stage/subagent `(route_id, reasoning_effort)` pools (`host_auto_fallback` with
+    mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool` remains `(decision needed)`
+    in [prd_n1](prd_n1.md)),
+    `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed worker
+    registry, workstation/remote concurrency caps and fail-closed blocker annotations
+    (`oc_workflow/queue.py`), plus a containerized parallel-merge helper (merged, not yet wired
+    into live engine dispatch; follow-up hardening tracked in [prd_n1](prd_n1.md)).
+  - [*] **Wave 3A (live `nudge_bounded` & `orchestrator_signal` supervision actions, `FP` / `FN` /
+    `FN_hat` drift alerts, per-record `calibration_examples_query`, and Tier-A
+    `CalibrationReplayGrant` replay):** coordinated `docs/prds/spikes/m/` extensions
+    (`oc_address.py`, `oc_coord_contract.py`, `oc_registry.py`, `oc_hub.py`,
+    `projection/oc_projection.py`, `projection/oc_projection_decode.py`) for `CoordRole.WORKFLOW`
+    -> `TrustClass.SYSTEM_ALERT` / `ProvenanceBadge.WORKFLOW`, role-bound `WORKFLOW_MSG_KINDS`,
+    and verified hub-backed dispatch; extend `oc_workflow/` and `oc_controller.py` for
+    `semantics_version = "wave3-supervision-v1"` (28-key covered run-lease body with pinned
+    `orchestrator_target` and 6-key `nudge_caps` + 18-key resume entry) and
+    `calibration_replay_grant` (`semantics_version = "wave3-calibration-replay-v1"`, 23-key
+    single-use short-TTL Tier-A grant with controller-recomputed `candidate_rubric_digest` from
+    `outbound_rubric_params`, `display_summary_sha256`, active-policy excerpt bounds, and
+    `authorized_sample_scope`), printable-ASCII host-static `[templates]` with
+    `workflow_template_changed` delta, three-state human `InputLease` auto-suspend + durable
+    monotonic release grace window + suspension ceiling, recipient/subtree-verified nonce-framed
+    canary-scanned `IncidentDossier` wakes (separate `"orchestrator_wake"` disclosure switch),
+    rolling 24h `FP` / `FN` / Horvitz-Thompson `FN_hat` drift advisories with durable cooldown,
+    host-derived per-record authorized `calibration_examples_query` & scorecard, and offline-first
+    `workflow_calibration_replay` — **PRD N workflows & supervision** (Gate 1 design in
+    [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)). Untouched seams:
     `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
     `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,

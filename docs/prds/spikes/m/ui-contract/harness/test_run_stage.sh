@@ -24,31 +24,34 @@ trap 'chmod -R u+rwX -- "$scratch" 2>/dev/null || true; rm -rf -- "$scratch"' EX
 rel=docs/prds/spikes/m/ui-contract/harness
 repo=$scratch/repo
 fx=apps/dashboard/src/lib/fixtures
+cg=apps/dashboard/src/lib/contract/generated
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
 g() {
   local -a git_args=("$@")
   git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "${git_args[@]}"
 }
 
-mkdir -p "$repo/$rel" "$repo/$fx" "$scratch/bin" "$scratch/cache/node_modules"
+mkdir -p "$repo/$rel" "$repo/$fx" "$repo/$cg" "$scratch/bin" "$scratch/cache/node_modules"
 cp "$under_test" "$repo/$rel/run.sh"
 cp "$here/package-lock.json" "$here/package.json" "$repo/$rel/"
 printf '{\n  "a": 1\n}\n' > "$repo/$fx/ok.json"
+printf 'export type T = string;\n' > "$repo/$cg/types.ts"
+mkdir -p "$repo/docs/prds/spikes/m/ui-contract"
+printf '# walkthrough\n' > "$repo/docs/prds/spikes/m/ui-contract/WALKTHROUGH.md"
 printf '{\r\n  "a": 1\r\n}\r\n' > "$scratch/outside.json"
 sha256sum "$here/package-lock.json" | cut -c1-64 > "$scratch/cache/lockhash"
-printf '#!/bin/sh\necho called >> "%s/podman.calls"\nexit 97\n' "$scratch" > "$scratch/bin/podman"
+printf '#!/bin/sh\necho "called $*" >> "%s/podman.calls"\nexit 97\n' "$scratch" > "$scratch/bin/podman"
 chmod +x "$scratch/bin/podman"
 git -C "$repo" init -q .
 g add -A
 g commit -q -m base
 
 pass=0 fail=0
-# attempt [COMMAND]: run `run.sh COMMAND` (default test); leaves its status in $status, stderr in $scratch/err, podman calls in $scratch/podman.calls.
+# attempt [ARGUMENT...]: run `run.sh ARGUMENT...` (default test); leaves its status in $status, stderr in $scratch/err, podman calls in $scratch/podman.calls.
 attempt() {
-  local command=${1:-test}
   rm -f "$scratch/podman.calls"
   status=0
-  PATH="$scratch/bin:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" "$command" \
+  PATH="$scratch/bin:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" "${@:-test}" \
     >"$scratch/out" 2>"$scratch/err" </dev/null || status=$?
 }
 ok() {
@@ -150,7 +153,67 @@ chmod +x "$scratch/bin/sha256sum"
 expect_refused "install refuses package.json swapped for a link before the copy" "run.sh: refusing to use package.json" install
 rm -f "$scratch/bin/sha256sum" "$repo/$rel/package.json" && g checkout -q -- "$rel/package.json"
 
-# 10. The copy-back is bound to its own run: copy_back.py gets the stage's lock as fd 9. The stub Podman succeeds this time, so
+# 10. The walkthrough, a staged single file, replaced by a link: the refusal names a file, not a directory, and Podman is never reached.
+walk=docs/prds/spikes/m/ui-contract/WALKTHROUGH.md
+rm -f "$repo/$walk" && ln -s ../../../../../outside.json "$repo/$walk"
+expect_refused "a symlinked WALKTHROUGH.md is refused before podman, as a symlinked file" "run.sh: refusing to stage through a symlinked file: $walk"
+attempt
+if ! grep -qF -- "symlinked directory" "$scratch/err"; then ok "the symlinked file is not called a directory"; else bad "the symlinked file is not called a directory"; fi
+rm -f "$repo/$walk" && g checkout -q -- "$walk"
+
+# The volume arguments (-v) of the last podman call: the tmpfs options hold rw, so only these say what is writable.
+mounts() { grep -oE -- '-v [^ ]+' "$scratch/podman.calls" 2>/dev/null || true; }
+
+# 11. The generated-code writers (write-validators, write-types). Extra arguments are refused before Podman. `--check` is read-only: the
+# podman command line holds no read-write mount at all. Writing binds exactly one, the generated/ directory copy, read-write.
+for writer in write-validators write-types; do
+  for args in "extra" "--check --x" "--check extra" "--bogus"; do
+    # shellcheck disable=SC2086 # the words of ARGS are the arguments under test
+    attempt "$writer" $args
+    if ((status == 2)) && [[ ! -e $scratch/podman.calls ]] && grep -qF -- "run.sh: $writer takes no arguments or exactly --check" "$scratch/err"; then
+      ok "$writer $args exits 2 before podman"; else bad "$writer $args exits 2 before podman (status $status)"; fi
+  done
+  kind=${writer#write-}
+  attempt "$writer" --check
+  if [[ -e $scratch/podman.calls ]] && grep -qF -- "codegen.cli.ts $kind --check" "$scratch/podman.calls" && ! mounts | grep -qE -- ':rw|,rw'; then
+    ok "$writer --check reaches podman with no read-write mount"; else bad "$writer --check reaches podman with no read-write mount ($(mounts))"; fi
+  attempt "$writer"
+  if [[ -e $scratch/podman.calls ]] && [[ $(mounts | grep -cE -- ':rw|,rw') == 1 ]] && ! grep -qF -- '--check' "$scratch/podman.calls" &&
+    mounts | grep -qE -- ":/work/repo/apps/dashboard/src/lib/contract/generated:rw,Z\$"; then
+    ok "$writer binds only generated/ read-write"; else bad "$writer binds only generated/ read-write ($(mounts))"; fi
+done
+
+# 12. The broad fixture writer (write-broad-fixture), built like the two above: extra arguments are refused before Podman, `--check` binds no read-write mount, and
+# writing binds exactly one, a copy of harness/broad-fixture/. A link inside or at that directory is a staging refusal like any other.
+bf=$rel/broad-fixture
+mkdir -p "$repo/$bf/schema" "$repo/$bf/generated"
+printf 'x\n' > "$repo/$bf/schema/DIGEST"
+printf 'export type T = string;\n' > "$repo/$bf/generated/types.ts.txt"
+g add -A && g commit -q -m "broad fixture"
+for args in "extra" "--check --x" "--check extra" "--bogus" "--check --check"; do
+  # shellcheck disable=SC2086 # the words of ARGS are the arguments under test
+  attempt write-broad-fixture $args
+  if ((status == 2)) && [[ ! -e $scratch/podman.calls ]] && grep -qF -- "run.sh: write-broad-fixture takes no arguments or exactly --check" "$scratch/err"; then
+    ok "write-broad-fixture $args exits 2 before podman"; else bad "write-broad-fixture $args exits 2 before podman (status $status)"; fi
+done
+attempt write-broad-fixture --check
+if [[ -e $scratch/podman.calls ]] && grep -qF -- "broad-fixture.cli.ts --check" "$scratch/podman.calls" && ! mounts | grep -qE -- ':rw|,rw'; then
+  ok "write-broad-fixture --check reaches podman with no read-write mount"; else bad "write-broad-fixture --check reaches podman with no read-write mount ($(mounts))"; fi
+attempt write-broad-fixture
+if [[ -e $scratch/podman.calls ]] && [[ $(mounts | grep -cE -- ':rw|,rw') == 1 ]] && ! grep -qF -- '--check' "$scratch/podman.calls" &&
+  mounts | grep -qF -- ":/work/repo/$bf:rw,Z" && grep -qF -- "broad-fixture.cli.ts" "$scratch/podman.calls"; then
+  ok "write-broad-fixture binds only broad-fixture/ read-write"; else bad "write-broad-fixture binds only broad-fixture/ read-write ($(mounts))"; fi
+rm -f "$repo/$bf/generated/types.ts.txt"; ln -s "$scratch/outside.json" "$repo/$bf/generated/types.ts.txt"
+expect_refused "a symlink at a broad fixture file is refused for write-broad-fixture" "refusing to stage a symlink" write-broad-fixture
+rm -f "$repo/$bf/generated/types.ts.txt" && g checkout -q -- "$bf/generated/types.ts.txt"
+mv "$repo/$bf/generated" "$scratch/real-generated"; ln -s "$scratch/real-generated" "$repo/$bf/generated"
+expect_refused "a symlinked directory inside broad-fixture/ is refused for write-broad-fixture" "refusing to stage through a symlinked directory" write-broad-fixture
+rm -f "$repo/$bf/generated"; mv "$scratch/real-generated" "$repo/$bf/generated"
+mv "$repo/$bf" "$scratch/real-bf"; ln -s "$scratch/real-bf" "$repo/$bf"
+expect_refused "a symlinked broad-fixture/ is refused for write-broad-fixture" "refusing to stage through a symlinked directory" write-broad-fixture
+rm -f "$repo/$bf"; mv "$scratch/real-bf" "$repo/$bf"
+
+# 13. The copy-back is bound to its own run: copy_back.py gets the stage's lock as fd 9. The stub Podman succeeds this time, so
 # `write-fixtures` reaches copy_back, and a stub copy_back.py records whether the fd 9 it inherited is the stage's .lock (same
 # device and inode). The control passes it; a run.sh that has lost fd 9 before the copy-back refuses and never calls it.
 mkdir -p "$scratch/bin-ok"
@@ -186,7 +249,7 @@ if ((status != 0)) && [[ ! -e $scratch/copy_back.seen ]] && grep -qF "run.sh: fd
 cp "$under_test" "$repo/$rel/run.sh"
 rm -f "$repo/$rel/copy_back.py" "$scratch/copy_back.seen"
 
-# 11. The corpus directory is staged. apps/dashboard is a staged root, so a tracked and an untracked file under
+# 14. The corpus directory is staged. apps/dashboard is a staged root, so a tracked and an untracked file under
 # fixtures/conformance/ (hand-written, and read by conformance.spec.ts) must be in the tree that the container mounts. The
 # Podman stub lists that directory in the mounted copy before it exits.
 mkdir -p "$repo/$fx/conformance"

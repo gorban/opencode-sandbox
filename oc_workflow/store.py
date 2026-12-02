@@ -72,6 +72,10 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "supervision_throttler_state",
         "supervision_incident_deferrals",
         "supervision_lane_progress_state",
+        "workflow_worker_concurrency_limits",
+        "workflow_run_queue",
+        "workflow_worker_reservations",
+        "workflow_stage_outputs",
     }
 )
 
@@ -1570,9 +1574,84 @@ _WAVE2A_NEW_TABLES: tuple[str, ...] = (
 )
 
 
-def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
-    """Idempotently add Wave 1D and Wave 2A columns and STRICT tables to existing stores."""
-    missing_stmts: list[str] = []
+_WAVE2C_TABLE_NAMES: tuple[str, ...] = (
+    "workflow_worker_concurrency_limits",
+    "workflow_run_queue",
+    "workflow_worker_reservations",
+    "workflow_stage_outputs",
+)
+
+_WAVE2C_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_worker_concurrency_limits (
+        worker_target        TEXT PRIMARY KEY,
+        max_concurrent_runs  INTEGER NOT NULL CHECK (max_concurrent_runs >= 1 AND max_concurrent_runs <= 16),
+        max_concurrent_lanes INTEGER NOT NULL CHECK (max_concurrent_lanes >= 1 AND max_concurrent_lanes <= 64),
+        max_supervision_runs INTEGER NOT NULL DEFAULT 4 CHECK (max_supervision_runs >= 1 AND max_supervision_runs <= 16),
+        updated_by           TEXT NOT NULL,
+        updated_at_us        INTEGER NOT NULL CHECK (updated_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_run_queue (
+        queue_id              TEXT PRIMARY KEY,
+        workflow_id           TEXT NOT NULL,
+        workflow_plan_digest  TEXT NOT NULL CHECK (length(workflow_plan_digest) = 64),
+        spec_digest           TEXT NOT NULL CHECK (length(spec_digest) = 64),
+        instance_name         TEXT NOT NULL,
+        worker_target         TEXT NOT NULL REFERENCES workflow_worker_concurrency_limits(worker_target),
+        priority              INTEGER NOT NULL DEFAULT 100 CHECK (priority >= 0 AND priority <= 1000),
+        status                TEXT NOT NULL CHECK (status IN ('queued', 'blocked', 'dispatched', 'cancelled')),
+        requested_by          TEXT NOT NULL,
+        requested_by_role     TEXT NOT NULL CHECK (requested_by_role IN ('operator', 'orchestrator')),
+        run_parameters_json   TEXT NOT NULL,
+        run_parameters_digest TEXT NOT NULL CHECK (length(run_parameters_digest) = 64),
+        blockers_json         TEXT NOT NULL DEFAULT '[]',
+        dispatched_run_id     TEXT,
+        created_at_us         INTEGER NOT NULL CHECK (created_at_us >= 0),
+        updated_at_us         INTEGER NOT NULL CHECK (updated_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_worker_reservations (
+        run_id         TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+        worker_target  TEXT NOT NULL REFERENCES workflow_worker_concurrency_limits(worker_target),
+        reserved_lanes INTEGER NOT NULL CHECK (reserved_lanes >= 0 AND reserved_lanes <= 64),
+        created_at_us  INTEGER NOT NULL CHECK (created_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_stage_outputs (
+        run_id         TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key       TEXT NOT NULL,
+        stage_id       TEXT NOT NULL,
+        output_key     TEXT NOT NULL,
+        attempt_epoch  INTEGER NOT NULL CHECK (attempt_epoch >= 1),
+        value_json     TEXT NOT NULL,
+        provenance     TEXT NOT NULL CHECK (provenance IN ('host_verified', 'operator_input', 'authored_inert', 'worker_derived')),
+        recorded_at_us INTEGER NOT NULL CHECK (recorded_at_us >= 0),
+        PRIMARY KEY (run_id, lane_key, stage_id, output_key)
+    ) STRICT
+    """,
+)
+
+_WAVE2C_POST_CREATE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_run_queue_active_instance
+        ON workflow_run_queue(instance_name)
+        WHERE status IN ('queued', 'blocked')
+    """,
+    """
+    INSERT OR IGNORE INTO workflow_worker_concurrency_limits (
+        worker_target, max_concurrent_runs, max_concurrent_lanes,
+        max_supervision_runs, updated_by, updated_at_us
+    ) VALUES ('workstation', 2, 4, 4, 'host:default', 0)
+    """,
+)
+
+
+def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
+    missing: list[str] = []
     cols_cache: dict[str, set[str]] = {}
     for table, col, alter_sql in _WAVE1D_MIGRATION_COLUMNS:
         if table not in cols_cache:
@@ -1580,18 +1659,37 @@ def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
                 str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
         if col not in cols_cache[table]:
-            missing_stmts.append(alter_sql)
+            missing.append(alter_sql)
+    return missing
+
+
+def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
     existing_tables = {
         str(row["name"])
         for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     }
-    for tbl_name, create_sql in zip(
-        ("workflow_lease_revocations", "workflow_daemon_sessions", *_WAVE2A_TABLE_NAMES),
-        (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES),
-        strict=True,
-    ):
+    missing: list[str] = []
+    wave2c_added = False
+    all_names = (
+        "workflow_lease_revocations",
+        "workflow_daemon_sessions",
+        *_WAVE2A_TABLE_NAMES,
+        *_WAVE2C_TABLE_NAMES,
+    )
+    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES)
+    for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
         if tbl_name not in existing_tables:
-            missing_stmts.append(create_sql)
+            missing.append(create_sql)
+            if tbl_name in _WAVE2C_TABLE_NAMES:
+                wave2c_added = True
+    if wave2c_added:
+        missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
+    return missing
+
+
+def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
+    """Idempotently add Wave 1D, Wave 2A, and Wave 2C columns and STRICT tables to existing stores."""
+    missing_stmts = _collect_missing_wave1d_columns(conn) + _collect_missing_wave1d_tables(conn)
     if not missing_stmts:
         return
     conn.execute(_SQL_BEGIN_IMMEDIATE)
@@ -1631,7 +1729,12 @@ def _initialize_schema(
             _ensure_supervisor_meta_tx(conn, now_us=now_us)
         return
     base_statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
-    statements = (*base_statements, *_WAVE2A_NEW_TABLES)
+    statements = (
+        *base_statements,
+        *_WAVE2A_NEW_TABLES,
+        *_WAVE2C_NEW_TABLES,
+        *_WAVE2C_POST_CREATE_STATEMENTS,
+    )
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
         for stmt in statements:
@@ -2330,6 +2433,10 @@ def _cleanup_revoked_run_resources_in_tx(
     )
     conn.execute(
         "DELETE FROM workflow_observer_subscriptions WHERE run_id = ?",
+        (run_id,),
+    )
+    conn.execute(
+        "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
         (run_id,),
     )
     return superseded_item_ids
