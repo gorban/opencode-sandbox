@@ -2840,8 +2840,9 @@ agent_pg_passfile() {
   [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
   mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile is missing; rerun with -p"
+  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
   current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --user 0 \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
     --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
     --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile secret is missing; rerun with -p"
@@ -3076,7 +3077,8 @@ fi
 if [[ -z $have_id ]]; then
   # A crash/reboot leaves SingletonLock naming the old pod's hostname; Chromium then refuses the profile.
   # No Chromium container for this instance exists at this point, so clearing the locks is safe.
-  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
+  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
+    -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
      -c 'rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket' >/dev/null 2>&1 || true
   log "Starting Chromium"
   # DAC_OVERRIDE: Chromium's crashpad handler aborts without it under --cap-drop=ALL.

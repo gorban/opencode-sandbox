@@ -193,6 +193,7 @@ H=(); if [[ -n ${CONTAINER_ID:-} ]]; then H=(distrobox-host-exec); fi
 pm() { "${H[@]}" podman "$@"; }
 cstate() { pm container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo none; }
 die() { echo "$*" >&2; exit 2; }
+ensure_seccomp() { SECCOMP=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}'); }
 """ + source_function('agent_pg_passfile') + """
 PG=0; PGC=$TEST_PGC; PGPASSSECRET=$TEST_PASS; ILABEL=$TEST_OWNER; AGENT_IMG=$TEST_HELPER
 agent_pg_passfile

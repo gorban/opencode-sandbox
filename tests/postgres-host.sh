@@ -220,6 +220,7 @@ set -u -o pipefail
 PG=\$1; PGC=oc-postgres; AGENT=oc-agent; ILABEL=default; PGPASSSECRET=oc-pg-passfile; AGENT_IMG=oc-agent
 FWD_ENV=()
 $(fn agent_pg_passfile)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
 die() { echo "\$*" >&2; exit 2; }
 cstate() { echo "\${FAKE_PG_STATE:-running}"; }
 pm() {

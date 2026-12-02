@@ -7,6 +7,14 @@ capabilities dropped under SELinux. DevTools, Postgres and the Docker sidecar ar
 default. The containers share your host kernel. A microVM runtime such as libkrun
 (`--runtime=krun`) can provide stronger isolation and would require a separate setup.
 
+- **Seccomp and core dumps:** the containers the `oc-sandbox` script starts itself (the agent,
+  Chromium, Postgres, the Docker sidecar and short-lived helpers) use a seccomp profile derived
+  from Podman's own default (the path `podman info` reports) without the kernel keyring calls
+  `keyctl`, `add_key` and `request_key`. They run with a core-file limit of 0. The launcher refuses
+  to start containers if the host's default profile has keys it does not recognise, so check a new
+  Podman release before upgrading. A host whose `core_pattern` pipes to a crash handler, such as
+  `systemd-coredump`, may still record a crashed process's command line and environment in the
+  journal. The launcher passes no secret through either.
 - **Shared files:** every agent mounts all of `~/opencode-sandbox` and shares one SELinux
   level and the `oc-home` volume. Each pod has its own network namespace and volumes for
   Chromium, Postgres and the Docker sidecar.

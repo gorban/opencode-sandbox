@@ -134,7 +134,8 @@ class LauncherOptionTests(unittest.TestCase):
         return self.source[index:end if end >= 0 else len(self.source)]
 
     def test_agent_tree_safe_and_browser_runs_use_the_profile_and_no_core_dumps(self):
-        for start in ('agent_id=$(pm create -it', "tree_run() {", "safe_run() {", "# >>>chromium-run"):
+        for start in ('agent_id=$(pm create -it', "tree_run() {", "safe_run() {", "# >>>chromium-run",
+                      '  current=$(pm run --rm --network=none', "  pm run --rm --entrypoint sh --cap-drop=ALL"):
             with self.subTest(start=start):
                 text = self.block(start)
                 self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
