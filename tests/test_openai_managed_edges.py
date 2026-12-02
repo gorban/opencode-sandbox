@@ -383,6 +383,9 @@ class LeaseTests(unittest.TestCase):
             grant.state(ACTIVE)
         stop.set()
         poller.join(5)
+        # A poller that never ran, or never finished, would pass the subset check vacuously.
+        self.assertFalse(poller.is_alive())
+        self.assertTrue(seen)
         self.assertEqual(seen - {'pending', 'active'}, set())
 
     def test_a_grant_is_pinned_to_the_inodes_it_was_opened_with(self):
