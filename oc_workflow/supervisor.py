@@ -1607,7 +1607,7 @@ class ObserveOnlySupervisor:
                             reason=blind_verdict.abstain_reason,
                             now_wall_us=now_wall_us,
                         )
-                elif blind_verdict.kind is VerdictKind.EVALUATED:
+                else:
                     self._recover_exhaustion_or_ledger_notices(
                         call_kind="blind_check", now_wall_us=now_wall_us
                     )

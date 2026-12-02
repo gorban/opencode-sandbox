@@ -2503,7 +2503,7 @@ class WorkflowRestartController:
             return ()
         body = (
             plan_doc["plan_body"]
-            if str(run["semantics_version"]) == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            if str(run.get("semantics_version", "")) == SEMANTICS_VERSION_WAVE2_SUPERVISION
             and isinstance(plan_doc.get("plan_body"), Mapping)
             else plan_doc
         )

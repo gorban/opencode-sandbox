@@ -3558,6 +3558,213 @@ max_reasoning_effort = "medium"
             finally:
                 store.close()
 
+    def test_wave2b_supervision_validation_resume_and_admit_fn_refusal_edges(self) -> None:
+        from oc_workflow.builtin_supervisor import compile_builtin_firstmate_supervisor
+        from oc_workflow.controller_adapter import (
+            _resume_entry_to_body_dict,
+            make_supervision_admit_fn,
+        )
+        from oc_workflow.ports import (
+            MAX_ACTIVE_WORKFLOW_RUNS,
+            WorkflowResumeBatchEntry,
+        )
+
+        metered_plan, _ = self._metered_supervision_plan()
+        offline_plan = compile_builtin_firstmate_supervisor()
+        req_m = metered_plan.build_lease_request(
+            run_id="sup_edge_m",
+            instance_name="sup-edgem",
+            owner_principal=_OP_ID,
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+        )
+        req_o = offline_plan.build_lease_request(
+            run_id="sup_edge_o",
+            instance_name="sup-edgeo",
+            owner_principal=_OP_ID,
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+        )
+
+        # Every _validate_supervision_request_fields / _validate_supervision_metered_caps / summary refusal branch.
+        bad_reqs = [
+            replace(req_m, autonomy="nudge_bounded"),
+            replace(req_m, allowed_orchestrator_signals=frozenset({"wake"})),
+            replace(req_m, lane_caps=LaneCaps(max_turns=1, max_review_rounds=0, max_spawns=0)),
+            replace(req_m, nudge_caps_json='{"max_total":1}'),
+            replace(req_m, excerpt_disclosure_mode="raw"),
+            replace(req_m, is_metered="yes"),  # type: ignore[arg-type]
+            replace(req_m, supervision_params=None),
+            replace(req_m, run_parameters_digest="0" * 64),
+            replace(
+                req_m,
+                requested_target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets", bound_targets=("lane_x",), allow_remote_workers=False
+                ),
+            ),
+            replace(req_m, reachable_effects=frozenset({"spawn_lane"})),
+            replace(req_o, max_decisions_spend_microusd=100),
+            replace(req_m, route_kind="synthetic"),
+            replace(req_m, max_decisions_spend_microusd=0),
+            replace(req_m, display_summary=""),
+        ]
+        for idx, bad in enumerate(bad_reqs):
+            with self.subTest(bad_req=idx):
+                with self.assertRaises((WorkflowPolicyError, WorkflowSchemaError)):
+                    build_workflow_run_lease_body(_OP_DASH, bad, covered_lease_expires_at_ms=1000)
+
+        # Every _validate_supervision_resume_entry / _resume_entry_to_body_dict branch.
+        base_entry = WorkflowResumeBatchEntry(
+            run_id="sup_res_e",
+            workflow_id=metered_plan.workflow_id,
+            spec_digest=metered_plan.spec_digest,
+            workflow_plan_digest=metered_plan.workflow_plan_digest,
+            started_by_role="operator",
+            autonomy="observe_only",
+            route_kind="live",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="a" * 64,
+            remaining_limits_json='{"remaining":{"max_turns":0,"max_review_rounds":0,"max_spawns":0}}',
+            reserved_grant_generation=2,
+            fresh_lease_expires_at_us=1_000_000,
+            instance_name="default",
+            reachable_effects=("call_decisions_model", "read_metrics"),
+            target_scope=EffectiveTargetScope(target_selector="launched_targets"),
+            allowed_orchestrator_signals=(),
+            semantics_version="wave2-supervision-v1",
+        )
+        # Valid synthetic supervision resume entry succeeds.
+        syn_ok = replace(
+            base_entry,
+            route_kind="synthetic",
+            reachable_effects=("call_local_decisions_offline", "read_metrics"),
+        )
+        self.assertEqual(_resume_entry_to_body_dict(syn_ok)["semantics_version"], "wave2-supervision-v1")
+        for bad_entry in (
+            replace(base_entry, autonomy="nudge_bounded"),
+            replace(base_entry, allowed_orchestrator_signals=("wake",)),
+            replace(syn_ok, reachable_effects=("call_decisions_model",)),
+            replace(base_entry, reachable_effects=("read_metrics",)),
+            replace(base_entry, route_kind="invalid"),  # type: ignore[arg-type]
+            replace(base_entry, semantics_version="wave9-bad"),
+        ):
+            with self.assertRaises((WorkflowPolicyError, WorkflowSchemaError)):
+                _resume_entry_to_body_dict(bad_entry)
+
+        # make_supervision_admit_fn edges: tampered plan, degraded marker, MAX_ACTIVE_RUNS_EXCEEDED,
+        # plus mint_operator_lease / mint_auto_observer_lease unsupported semantics_version.
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, _, _, _ = _build_env(Path(td))
+            try:
+                tampered = replace(metered_plan, workflow_plan_digest="0" * 64)
+                with self.assertRaises(WorkflowPolicyError) as err_int:
+                    make_supervision_admit_fn(
+                        store, actor=_OP_DASH, plan=tampered, daemon_incarnation=port.daemon_incarnation
+                    )
+                self.assertEqual(err_int.exception.code, "PLAN_INTEGRITY_FAILED")
+
+                admit_fn = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=metered_plan, daemon_incarnation=port.daemon_incarnation
+                )
+                # Unsupported semantics_version on mint_operator_lease and mint_auto_observer_lease.
+                bad_sem = replace(req_o, semantics_version="wave9-bad")
+                dummy_disp = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req_o.workflow_plan_digest,
+                    spec_digest=req_o.spec_digest,
+                    reachable_effects=req_o.reachable_effects,
+                    route_kind=req_o.route_kind,
+                    run_parameters_digest=req_o.run_parameters_digest,
+                    limits_digest=req_o.limits_digest or "",
+                    confirmed_by=_OP_ID,
+                    confirmed_at_us=clk.wall_us(),
+                )
+                with self.assertRaises(WorkflowSchemaError):
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            bad_sem,
+                            display_confirmation=dummy_disp,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                with self.assertRaises(WorkflowSchemaError):
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            _OP_CLI,
+                            bad_sem,
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+
+                # MAX_ACTIVE_RUNS_EXCEEDED inside make_supervision_admit_fn.
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_spec_snapshots (
+                            workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                            semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                        ) VALUES (?, ?, 'user/x', 1, 'wave2-supervision-v1', 'synthetic', 'operator-authored', '{}', 1)
+                        """,
+                        ("b" * 64, "a" * 64),
+                    )
+                    for i in range(MAX_ACTIVE_WORKFLOW_RUNS):
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_runs (
+                                run_id, workflow_id, spec_digest, workflow_plan_digest, instance_name,
+                                mode, route_kind, semantics_version, status, pause_reasons_json,
+                                autonomy, is_exclusive, state_version, state_json, run_parameters_json,
+                                run_parameters_digest, lease_request_id, grant_generation,
+                                lease_expires_at_us, effective_target_scope_json, lease_caps_json,
+                                cumulative_usage_json, owner_principal, owner_role, started_by,
+                                started_by_role, survives_restart, last_event_seq, created_at_us, updated_at_us
+                            ) VALUES (
+                                ?, 'user/x', ?, ?, ?, 'fleet_supervisor', 'synthetic', 'wave2-supervision-v1',
+                                'running', '[]', 'observe_only', 0, 1, '{}', '{}', ?, ?, ?, ?, '{}', '{}',
+                                '{}', 'op', 'operator', 'op', 'operator', 1, 0, 1, 1
+                            )
+                            """,
+                            (
+                                f"fill_run_{i}",
+                                "a" * 64,
+                                "b" * 64,
+                                f"inst-{i}",
+                                "c" * 64,
+                                f"lr_{i}",
+                                i + 10,
+                                clk.wall_us() + 1_000_000,
+                            ),
+                        )
+                with self.assertRaises(WorkflowPolicyError) as err_cap:
+                    admit_fn(
+                        request_id="req_cap",
+                        req=req_m,
+                        issued_at_us=clk.wall_us(),
+                        grant_expires_at_us=clk.wall_us() + 1_000_000,
+                        grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                        boot_id=clk.boot_id(),
+                    )
+                self.assertEqual(err_cap.exception.code, "MAX_ACTIVE_RUNS_EXCEEDED")
+
+                # Degraded marker present inside make_supervision_admit_fn.
+                (store.state_dir / ".coord_degraded").write_text("degraded\n", encoding="utf-8")
+                with self.assertRaises(WorkflowDegradedError):
+                    admit_fn(
+                        request_id="req_deg",
+                        req=req_m,
+                        issued_at_us=clk.wall_us(),
+                        grant_expires_at_us=clk.wall_us() + 1_000_000,
+                        grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                        boot_id=clk.boot_id(),
+                    )
+            finally:
+                store.close()
+
 
 class TestLeasePortEdges(unittest.TestCase):
     """Proposal, settlement and reconcile edges that the scenario tests above do not reach."""
