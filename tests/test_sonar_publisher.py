@@ -707,7 +707,7 @@ class BaselineTest(unittest.TestCase):
         for name, measures, accepted in (
             ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
             ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
-            ('an unmeasured path', {**cores, 'oc_google/registration.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'oc_openai/session_broker.py': COUNTS}, False),
         ):
             old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                    'result': {'analysis': ANALYSIS, 'measures': measures}}

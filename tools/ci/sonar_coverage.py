@@ -7,7 +7,8 @@ from xml.etree import ElementTree as XML
 from sonar_exec import PublishError
 
 
-REPORT_LIMIT = 500_000
+# About 42 bytes per measured statement: room for every package in PRD K1's plan, still bounded.
+REPORT_LIMIT = 4_000_000
 REPORT_HEADER = b'OC-COVERAGE-XML\n'
 CONDITION = re.compile(r'\d{1,3}% \((\d{1,3})/(\d{1,3})\)', re.ASCII)
 LINE_NUMBER = re.compile(r'\d{1,8}', re.ASCII)

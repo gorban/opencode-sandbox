@@ -127,6 +127,58 @@ class ProtocolTests(unittest.TestCase):
             wire._offline_exchange(process, owner_current=lambda: True, claim=lambda: True,
                                    retired=lambda: True, deadline=time.monotonic() + 2)
 
+    def test_a_complete_exchange_over_real_pipes_returns_the_text(self):
+        # The namespace tests run the real fixture, which needs Bubblewrap. This peer speaks the
+        # same dialogue in a thread, so the full exchange also runs where namespaces are absent.
+        import hashlib
+        import json
+        import threading
+
+        requests_read, requests_write = os.pipe()
+        replies_read, replies_write = os.pipe()
+        errors_read, errors_write = os.pipe()
+
+        def reply(ident, result):
+            os.write(replies_write, json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}).encode() + b"\n")
+
+        def peer():
+            with os.fdopen(requests_read, "rb") as requests:
+                lines = iter(requests.readline, b"")
+                session = "fixture-session"
+                next(lines)
+                reply(1, {"protocolVersion": 1})
+                next(lines)
+                os.write(errors_write, b"fixture diagnostics\n")
+                reply(2, {"sessionId": session, "modelOption": {"id": "model", "values": [wire.MODEL]}})
+                next(lines)
+                reply(3, {"sessionId": session, "model": wire.MODEL})
+                prompt = next(lines)
+                params = json.loads(prompt)["params"]
+                binding = {"sessionId": session, "fixtureChallenge": params["fixtureChallenge"],
+                           "fixturePromptSha256": hashlib.sha256(prompt).hexdigest()}
+                update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
+                os.write(replies_write, json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                                                    "params": {**binding, "update": update}}).encode() + b"\n")
+                reply(4, {**binding, "stopReason": "end_turn"})
+                self.assertEqual(requests.read(), b"")
+            os.close(replies_write)
+            os.close(errors_write)
+
+        process = SimpleNamespace(
+            stdin=os.fdopen(requests_write, "wb", buffering=0), stdout=os.fdopen(replies_read, "rb"),
+            stderr=os.fdopen(errors_read, "rb"), returncode=0, wait=lambda timeout: 0,
+        )
+        thread = threading.Thread(target=peer)
+        thread.start()
+        try:
+            text = wire._offline_exchange(process, owner_current=lambda: True, claim=lambda: True,
+                                          retired=lambda: True, deadline=time.monotonic() + 5)
+        finally:
+            thread.join(5)
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+        self.assertEqual(text, "ok")
+
 
 def poll_only_prompt(pipes, process, session_id, claim, before_prompt_write):
     """Review control for the prior design, with only phase and session checks."""

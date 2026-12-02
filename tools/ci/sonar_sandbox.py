@@ -157,7 +157,10 @@ def measure(store, source, tooling, wheel):
     store.require('pull', '--quiet', PYTHON, timeout=600)
     test_script = r'''
 {
-    mkdir /measure/home
+    mkdir /measure/home /measure/home/work
+    tar -C /work --exclude=./.git -cf - . | tar -C /measure/home/work -xf -
+    chmod -R a-w /measure/home/work
+    cd /measure/home/work
     python -Im venv /measure/venv
     /measure/venv/bin/python -Im pip --isolated --disable-pip-version-check install \
         --no-index --no-deps --no-cache-dir --require-hashes -r /inputs/requirements.txt
@@ -174,10 +177,13 @@ cat /measure/coverage.xml
     # MEASURE_USER, which owns nothing outside these private tmpfs mounts. The tree and the
     # inputs stay read-only, and there is no network. Temporary files go to the sticky /tmp, as
     # on the runner: code that checks its directories trusts a world-writable parent only there.
+    # The suites run from a write-protected copy of the tree that the user owns, under a parent
+    # it owns, as on the runner. The read-only mount sits under the root-owned /, which code that
+    # pins its own checkout refuses.
     options = ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
                f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
                '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
-               '--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777',
+               f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
                *mounts(source, tooling, '/measure', CONTAINER_TMP)]
