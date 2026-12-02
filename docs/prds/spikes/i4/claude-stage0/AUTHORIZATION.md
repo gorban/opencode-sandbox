@@ -29,8 +29,10 @@ change; recheck the dated pages before relying on this.
 4. **Recommendation.** Make T2c placement (b) the primary Claude route, with no live test until
    Anthropic confirms the topology in writing. That is Stage 0 as written. Letting a recorded operator
    acceptance replace the confirmation would amend Stage 0, so it is a separate decision for the user.
-   Build T3 behind the broker as the fallback, on top of M1's reservation rules. Stage 0 stays open and
-   I4 carries `(decision needed)` items.
+   The first qualification of T2c runs text-only, with OpenCode's tools off, behind one explicit switch
+   for a later, separately authorized tools step (I4f milestone 3). Build T3 behind the broker as the
+   fallback, on top of M1's reservation rules. Both routes carry the launch preconditions below. Stage 0
+   stays open and I4 carries `(decision needed)` items.
 
 ## Sources
 
@@ -478,6 +480,89 @@ holds that conversation only, with a typed reason for the operator to tune the c
 toward retiring the route, because the sandbox can cause it only indirectly (for example a large file
 write through a tool call). Drop-listed frames (marked below) are discarded without refusing.
 
+### Launch preconditions for both Claude routes
+
+These apply to the T2c holder path and to the Option B API-key route. Each is an admission precondition,
+checked before any relay or holder starts, with a test. They follow
+[I3](../../../prd_i3.md#credential-access) and [I3a](../../../prd_i3a.md).
+
+- **L1. Explicit environment allowlist.** The agent container's environment is built from an explicit
+  allowlist of names and values owned by the launcher's managed-job plan. It is never derived from the
+  launcher's own environment or from a forwarded-variable list, and it contains no `ANTHROPIC_*`,
+  provider key or token variable. The worker receives only its scoped route token. Test: synthetic
+  sentinels for `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and an unrelated provider key, set in the
+  launcher's environment, appear nowhere in the container's environment, argv, mounts, job files or
+  diagnostics. A positive control shows the scan finds a sentinel that is deliberately placed there.
+- **L2. Private worker home.** The managed job runs with I3a's clean, private home. The shared
+  `oc-home`, host login state and host provider auth state are not mounted, and initial files come from
+  a host-controlled allowlist. Test: sentinel files placed in the shared home and in a host login
+  directory are absent from the container's mounts and filesystem view, and the mount inventory equals
+  the allowlist.
+- **L3. No competing Claude credential in a mounted shared home.** If a shared home is mounted for any
+  reason, admission of a brokered or holder Claude route is refused while that home's OpenCode `auth.json`
+  holds an entry for Anthropic or a Claude provider, meaning provider ID `anthropic`, `claude-agent` (P15)
+  or any scoped `claude/<label>`. An OpenCode-held Anthropic credential inside the sandbox would be a second
+  route to the same provider outside the broker's custody, billing and bounds. The refusal returns a typed
+  reason, starts no relay or holder, and names no entry content. Test, with a synthetic `auth.json` fixture:
+  an `anthropic` entry refuses admission; a `claude-agent` entry refuses; a scoped `claude/<label>` entry
+  refuses; an entry for another provider does not; an absent file does not; and no entry value appears in
+  the refusal, logs or receipts.
+
+L1 and L2 are I3a items, already outside the estimates here. L3 is a new admission check, about one day
+for each route.
+
+### Text-only profile and the tools switch
+
+I4f milestone 3 keeps a provider text-only until a separately reviewed and authorized tools step clears
+(the Google writer decision in
+[WRITER_GATE1](../../i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates) keeps it
+for that route). T2c follows the same order.
+
+**One switch.** The holder reads a single host-trusted setting, `tools`, with values `off` and `on`. The
+default is `off`. The sandbox, the SDK and OpenCode's configuration cannot set it. Changing it needs a
+holder restart, a new qualification record naming the profile, and the separate authorization for the
+tools step. It selects which of two fully specified profiles the holder enforces. The closed table below
+and the content rules describe the `on` profile. The `off` profile differs as follows.
+
+| Item | Profile `off` (first qualification) | Profile `on` (later step) |
+|---|---|---|
+| OpenCode's tools | None offered. The hardened launch gives the agent no tools, so the provider's `tools` list is empty and it registers no `opencode` server (`query-options.ts`: the server is added only when tools exist, P16) | The `opencode` tools are offered as `mcp__opencode__*` |
+| `initialize` | No SDK MCP server. The two hook registrations the provider always sends are accepted but inert | The `opencode` SDK server and the two hook registrations |
+| Init `tools` predicate | The list is empty, and `mcp_servers` is empty | Entries only of the form `mcp__opencode__<name>` from the last `tools/list` |
+| `hook_callback`, `mcp_message` from `claude` | Refused. No tool exists to call | Per the closed table |
+| `control_response` for `mcp_message` and `hook_callback` from the sandbox | Refused | Per the closed table |
+| `user` frame blocks | `text` only. Image and PDF blocks are refused, so attachments are unsupported until the tools step | Text, image and converter-checked media |
+| Media converter | Not in the path | Required |
+| Tool-result and `tools/list` caps | Not applicable | Per the caps table |
+| Everything else | Identical: fixed launch, I1a environment, I2 pin and verbatim mode, I3 no persistence, I6 redaction, I7 usage bounds, I8 egress, I9 custody, I10 channel binding, I11 stderr and exit enum, I12 credential gate, launch preconditions L1 to L3 | Identical |
+
+**Tests for profile `off`, on their own.**
+
+1. A text round trip, `Reply with exactly: ok`, and a second short prompt, return the model's text and a
+   normal stop.
+2. An `initialize` that registers an SDK MCP server is refused.
+3. An init frame that lists any tool, including `mcp__opencode__write`, is refused, and one with an empty
+   list passes.
+4. The fake upstream plays a model that emits `tool_use` for `mcp__opencode__write` and for `Read`.
+   `claude` refuses both as unavailable, nothing is forwarded to the sandbox as a tool request, and no
+   tool result is ever accepted.
+5. A `hook_callback` or `mcp_message` control request from `claude`, and a sandbox response to one, are
+   refused.
+6. A `user` frame with an image or PDF block is refused.
+7. The `tools` switch cannot be changed from the sandbox side: a configuration field, an SDK option, an
+   environment variable or a control request that tries to turn it on has no effect, and the attempt is
+   refused. Turning it on needs a holder restart and a new qualification record.
+8. The credential canary test, the usage bounds, the post-run state scan and the launch preconditions all
+   run in this profile and pass before the profile is qualified. The tools profile reruns them.
+9. Reading the effective profile back from the holder's receipt shows `off`, and a receipt claiming `on`
+   without the later authorization record makes admission refuse.
+
+**What stays specified for the tools step.** The tool-carrying design in this document (the closed
+protocol table, content rules and caps, the media converter, and the `mcp__opencode__*` allowlist) is the
+`on` profile, unchanged. It is not deleted or weakened by the text-first order. It is qualified only after
+the text-only profile has been live-qualified and the tools step has its own review and authorization,
+which Stage 0 confirmation does not replace.
+
 ### Launch inputs the holder honours
 
 The provider passes some per-conversation parameters only at spawn (`sessions.ts` `open`, `query-options.ts`
@@ -500,7 +585,9 @@ table is ignored. Each row has one test.
 ### Closed protocol table
 
 Field names follow the pinned SDK's wire format. Record them from a replay of the pinned binary and fail
-the build if the replay shows a type or field not in this table. Cells list the only things allowed.
+the build if the replay shows a type or field not in this table. Cells list the only things allowed. The
+table is the profile `on` table. Under the first qualification the holder runs profile `off`, which is
+this table with the differences listed under "Text-only profile and the tools switch".
 
 | Direction | Message and subtype | Allowed fields and values | Refusal |
 |---|---|---|---|
@@ -682,22 +769,22 @@ Gate 1 and Gate 2 reviews to every option.
 
 | Option | Pros | Cons | Estimate |
 |---|---|---|---|
-| **A. T2c placement (b): stock OpenCode Claude Agent provider with a sandbox shim and a hardened host holder. Recommended primary. No live test until Anthropic confirms the topology in writing, unless the user separately amends Stage 0 (see the decisions).** | Uses the subscription. `claude` keeps its own loop. OpenCode's tools run in the sandbox under OpenCode's own permission system. Stock OpenCode and its own picker row. Reuses the holder custody, fixture and gate work. The unsplit form already ran live here. | Authorization unclear. A protocol bridge with a closed message table, larger than the text holder's surface. A split the stock provider does not document. Tied to the pinned SDK protocol. One host process per conversation, and edit, undo and resume re-send history. Plan limits apply, and usage-credit overflow bills at API rates if enabled. | About 32 to 47 days, excluding I3a: shim and stdio transport 2 to 3; holder bridge, fixed launch, launch inputs, closed table, caps, redaction and stderr handling 7 to 10; verbatim invariant, exact binary pin and no-persistence sessions with their tests 3 to 4; usage bounds, spawn cap and disclosure wiring 3 to 4; fake-`claude` replay fixture with a refusal test per table row 5 to 7; the open I4b holder items (qualify the offline native text holder with a fake child, and the exact live topology) 3 to 5; media re-encoder with its replay check 3 to 5; egress policy implementation, environment constants and their assertions 2 to 3; the credential canary test with its liveness control, refresh run, network block, open and `execve` audit, adversarial fake model and runtime detector 4 to 6. |
-| **B. T3: API-key Claude route behind the broker, on M1's reservation rules (below). Recommended fallback.** | Permitted by the primary sources. OpenCode's loop and tools unchanged. Fits I4d's instance model. No holder, no native child, no subscription credential. Provider-side spend limits exist. | Pay per token. The provider's limits are monthly and coarse. For a Pro account there are no included API credits. The `claude` kind admits only OpenAI-compatible packages today, so it needs an Anthropic package or Messages-to-Chat lowering (known gap, below). | 4 to 6 days **after** M1.1, M1.3 and I3a land. If M1.1 and M1.3 must also be built, about 12 to 20 days in total, excluding I3a. |
+| **A. T2c placement (b): stock OpenCode Claude Agent provider with a sandbox shim and a hardened host holder. Recommended primary. No live test until Anthropic confirms the topology in writing, unless the user separately amends Stage 0 (see the decisions).** | Uses the subscription. `claude` keeps its own loop. OpenCode's tools run in the sandbox under OpenCode's own permission system. Stock OpenCode and its own picker row. Reuses the holder custody, fixture and gate work. The unsplit form already ran live here. | Authorization unclear. A protocol bridge with a closed message table, larger than the text holder's surface. A split the stock provider does not document. Tied to the pinned SDK protocol. One host process per conversation, and edit, undo and resume re-send history. Plan limits apply, and usage-credit overflow bills at API rates if enabled. | About 33 to 48 days, excluding I3a, of which roughly 21 to 30 are the text-only profile and 12 to 18 the tools-on additions (MCP and hook rows, content rules and caps, media converter): shim and stdio transport 2 to 3; holder bridge, fixed launch, launch inputs, closed table, caps, redaction and stderr handling 7 to 10; verbatim invariant, exact binary pin and no-persistence sessions with their tests 3 to 4; usage bounds, spawn cap and disclosure wiring 3 to 4; fake-`claude` replay fixture with a refusal test per table row 5 to 7; the open I4b holder items (qualify the offline native text holder with a fake child, and the exact live topology) 3 to 5; media re-encoder with its replay check 3 to 5; egress policy implementation, environment constants and their assertions 2 to 3; the credential canary test with its liveness control, refresh run, network block, open and `execve` audit, adversarial fake model and runtime detector 4 to 6; the L3 admission check 1. |
+| **B. T3: API-key Claude route behind the broker, on M1's reservation rules (below). Recommended fallback.** | Permitted by the primary sources. OpenCode's loop and tools unchanged. Fits I4d's instance model. No holder, no native child, no subscription credential. Provider-side spend limits exist. | Pay per token. The provider's limits are monthly and coarse. For a Pro account there are no included API credits. The `claude` kind admits only OpenAI-compatible packages today, so it needs an Anthropic package or Messages-to-Chat lowering (known gap, below). | 5 to 7 days (including the L3 admission check) **after** M1.1, M1.3 and I3a land. If M1.1 and M1.3 must also be built, about 13 to 21 days in total, excluding I3a. |
 | **C. B delivered through LiteLLM.** | Reuses the open I4 gateway choice. May shorten key and routing code. | Adds a service and storage. M1 notes the rate-limit headers must still reach the broker. Reservation and refusal logic still need local code. | 2 to 4 days for the gateway plus about 2 for the policy, on the same prerequisites as B |
 | **D. Claude through a cloud provider (Bedrock first).** | Permitted. Fits [I4e](../../../prd_i4e.md). Separate AWS billing and IAM caps. | Needs an AWS account and model access. Bedrock is a separate backlog item. | 3 to 5 days after the Bedrock adapter |
 | **E. Ask Anthropic in writing (the user sends it).** Draft questions are below. | Could settle A, and T1 if wanted. No engineering. | Open-ended wait. Anthropic may decline or not answer. | 0 engineering. Hours to draft, days to months to answer. |
 | **F. Usage credits ("extra usage") on the Claude account.** A billing mode for A or T1, and a question for E. | P9 says Anthropic may, at its discretion, let subscribers with usage credits enabled use certain third-party tools, charged to those credits. It would give a route with explicit billing. | Billed at standard API rates (P14), so its cost is close to B's, with a spend limit and auto-reload under the user's account settings. Not a separate technical route. Where overflow is unwanted, keep credits off so the subscription route stops at the plan limit. | 0 engineering. A policy and disclosure item inside A. |
 | **G. Defer Claude.** Ship GPT and Gemini first. | No billing or authorization question. | The user's goal needs Claude. | 0 |
 
-Compared on the same basis, excluding I3a: A is about 32 to 47 days and B about 12 to 20 days if
-M1.1 and M1.3 are not already built (4 to 6 days if they are). M1.1 and M1.3 are needed for any paid
+Compared on the same basis, excluding I3a: A is about 33 to 48 days and B about 13 to 21 days if
+M1.1 and M1.3 are not already built (5 to 7 days if they are). M1.1 and M1.3 are needed for any paid
 route and for the OpenAI path, so B's prerequisites are shared work. A's prerequisites are not.
 
 ### Recommendation
 
 Do **E** now and start **A**'s offline work (shim, bridge, closed table and fixture against a fake
-`claude`). Do not run any live Claude subscription test, in T1 or T2c, until Anthropic confirms the exact
+`claude`), beginning with the text-only profile. Do not run any live Claude subscription test, in T1 or T2c, until Anthropic confirms the exact
 topology in writing. That is Stage 0 as written, unchanged. The I4d billing approval is not an
 authorization record and cannot stand in for it. Whether to let a recorded operator acceptance replace
 the confirmation is a separate decision for the user (below), not a default.
@@ -705,7 +792,7 @@ the confirmation is a separate decision for the user (below), not a default.
 Build **B** as the fallback, and take it as the Claude route if A is declined or unconfirmed. B's
 prerequisites (M1.1, M1.3, I3a) are needed for any paid route and for the OpenAI path, so they are worth
 starting regardless. T1 stays disabled under the same gate, and A supersedes it as the subscription
-route to confirm.
+route to confirm. The first live qualification of A is text-only. The tools step is separately authorized.
 
 ### If the user chooses to amend Stage 0 for T2c
 
@@ -795,6 +882,9 @@ the-fact ledger.
 
 ### How it plugs into the existing broker, and known gaps
 
+- The launch preconditions L1 to L3 apply to this route as they do to the holder path. L3 refuses
+  admission of an API-key Claude route while a mounted shared home's `auth.json` holds an Anthropic or
+  Claude entry, with the same tests.
 - `api_key` is already a supported auth mode for the `claude` kind
   (`oc_providers/contracts.py`), with the display prefix "Claude API" (`oc_providers/catalog.py`).
   The `claude/<label>` scoped ID comes from `oc_claude/session_adapter.py`. I4d's TOML example uses

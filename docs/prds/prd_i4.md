@@ -54,11 +54,12 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       arrives. An API key is permitted and carries OpenCode's own loop and tools. It is the technical
       fallback and needs M1's pre-dispatch reservation rules. Stage 0 stays open and is unchanged.
 - [ ] (decision needed) **Primary Claude route** — host-held stock Claude Agent provider with a
-      sandbox shim and hardened holder (recommended, about 32–47 days excluding I3a: it also needs the
+      sandbox shim and hardened holder (recommended, about 33–48 days excluding I3a: it also needs the
       closed protocol, media re-encoder, usage bounds, credential non-disclosure gate and the open I4b
       holder items; uses the subscription; no live test
-      before written confirmation), or the API-key route only (4–6 days after M1.1, M1.3 and I3a
-      land, about 12–20 days if M1.1 and M1.3 must also be built, excluding I3a; pay per token), or
+      before written confirmation; the first qualification is text-only with OpenCode's tools off, behind
+      one switch for a later, separately authorized tools step per I4f milestone 3), or the API-key route only (5–7 days after M1.1, M1.3 and I3a
+      land, about 13–21 days if M1.1 and M1.3 must also be built, excluding I3a; pay per token), or
       defer Claude.
 - [ ] (decision needed) **Ask Anthropic in writing** — the user sends the draft questions in the
       analysis (no engineering, open-ended wait), or does not send them, in which case the
