@@ -186,10 +186,8 @@ class InMemoryQuotaLedger:
             res = self._by_idempotency.get(idempotency_key)
             if res is None or not res.admitted or res.reservation_id is None:
                 return
-            entry = self._reservations.get(res.reservation_id)
-            if entry is None:
-                return
-            route_id, _, state = entry
+            # reserve() files every admitted reservation here under the same lock, and none is removed.
+            route_id, _, state = self._reservations[res.reservation_id]
             if state != "open":
                 return
             self._reservations[res.reservation_id] = (route_id, 0, "released")
@@ -463,10 +461,8 @@ def _validate_blind_tool_call(
         "health_escalate_human": ("category", bc.allowed_categories),
         "health_wake_orchestrator": ("reason_code", bc.allowed_reason_codes),
     }
-    spec_pair = arg_specs.get(name)
-    if spec_pair is None:
-        return None
-    arg_key, allowed = spec_pair
+    # The three remaining tools of BLIND_TOOL_TO_ACTION_CLASS each take one argument.
+    arg_key, allowed = arg_specs[name]
     val = args.get(arg_key)
     if set(args.keys()) == {arg_key} and type(val) is str and val in allowed:
         return (name, val)

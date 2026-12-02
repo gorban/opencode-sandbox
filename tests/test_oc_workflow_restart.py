@@ -2538,6 +2538,39 @@ class TestRestartRefusalEdges(unittest.TestCase):
         self.clock.advance_us(card.card_expires_at_us)
         self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), ERR_BATCH_CARD_EXPIRED)
 
+    def _dispatch_row(self, run_id: str, dispatch_id: str, status: str) -> None:
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO supervision_dispatch_log (
+                    dispatch_id, run_id, lane_key, call_kind, route_id, reasoning_effort, status,
+                    reservation_id, reserved_microusd, actual_cost_microusd, settlement_status,
+                    boot_id, created_at_us, updated_at_us
+                ) VALUES (?, ?, 'l1', 'system1', 'decisions:haiku', 'low', ?, NULL, 5000, NULL,
+                          'pending', ?, ?, ?)
+                """,
+                (dispatch_id, run_id, status, self.clock.boot_id(), now_us, now_us),
+            )
+
+    def test_uncertain_supervision_dispatches_hold_runs_apart_without_a_quota_ledger(self) -> None:
+        self._seed_run(run_id="run_o", instance_name="inst-o", owner_role="orchestrator",
+                       owner_principal="orch-lead")
+        self._seed_run(run_id="run_r", instance_name="inst-r")
+        self._dispatch_row("run_o", "d_flight", "in_flight")
+        self._dispatch_row("run_r", "d_reserving", "reserving")
+        ctrl = self._new_controller()
+        ctrl.boot_workflow_engine()
+        row = self.store.conn.execute(
+            "SELECT status, settlement_status FROM supervision_dispatch_log WHERE dispatch_id = 'd_reserving'"
+        ).fetchone()
+        self.assertEqual((row["status"], row["settlement_status"]), ("rejected_quota", "released"))
+        card = ctrl.build_resume_batch_card(self.op_session)
+        held = {x.run_id: x.exclusion_reasons for x in card.excluded_runs_with_reasons}
+        self.assertIn(restart_mod._REASON_SUPERVISION_DISPATCH_RECONCILE, held["run_o"])
+        self.assertEqual(self.code(WorkflowPolicyError, ctrl.workflow_resume, self.orch_principal,
+                                   run_id="run_o"), restart_mod.ERR_SUPERVISION_DISPATCH_RECONCILE)
+
     def test_a_paused_run_whose_reasons_parse_empty_is_held_apart(self) -> None:
         # The table CHECK compares text, so a damaged store can hold an empty array in another spelling.
         for spelling in ("[ ]", "[\n]", " []"):

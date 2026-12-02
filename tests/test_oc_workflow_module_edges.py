@@ -1121,6 +1121,92 @@ class RestartHelperTests(unittest.TestCase):
             with self.subTest(lock=lock, run=changed_run):
                 self.assertFalse(check(conn, changed_run, lock))
 
+    def test_offline_supervision_auto_resume_needs_a_synthetic_zero_dollar_plan(self):
+        check = restart._satisfies_zero_dollar_observe_only_in_tx
+        offline = ["read_metrics", "call_local_decisions_offline"]
+        spend = {"max_decisions_spend_microusd": 0, "max_blind_check_spend_microusd": 0}
+
+        def lock(**changes):
+            body = _observe_only(reachable_effects=offline, limits=dict(spend), is_metered=False)
+            body["plan_body"].update(changes.pop("body", {}))
+            body.update({"is_metered": False, "route_kind": "synthetic"}, **changes)
+            return body
+
+        run = {"autonomy": "observe_only", "is_exclusive": 0, "run_id": "r",
+               "semantics_version": restart.SEMANTICS_VERSION_WAVE2_SUPERVISION,
+               "lease_caps_json": json.dumps({**spend, "max_total_nudges_per_run": 0})}
+        self.assertTrue(check(_Conn(), run, lock()))
+        self.assertTrue(check(_Conn(), {**run, "lease_caps_json": json.dumps(spend)}, lock()))
+        for changed_lock, changed_run in (
+                (lock(is_metered=True), run),
+                (lock(body={"is_metered": None}), run),
+                (lock(route_kind="metered"), run),
+                (lock(body={"reachable_effects": ["call_decisions_model"]}), run),
+                (lock(), {**run, "lease_caps_json": json.dumps({**spend, "max_decisions_spend_microusd": 1})}),
+                (lock(body={"limits": {**spend, "max_blind_check_spend_microusd": 5}}), run),
+                (lock(), {**run, "lease_caps_json": json.dumps({**spend, "max_total_nudges_per_run": 2})})):
+            with self.subTest(lock=changed_lock, run=changed_run):
+                self.assertFalse(check(_Conn(), changed_run, changed_lock))
+
+    def test_metered_supervision_auto_resume_needs_its_opt_in_boot_and_headroom(self):
+        check = restart._satisfies_auto_resume_metered_supervision_in_tx
+        effects = ["read_metrics", "call_decisions_model", "call_blind_check_model"]
+        caps = {"max_decisions_spend_microusd": 100, "max_blind_check_spend_microusd": 100}
+        lock = {"autonomy": "observe_only",
+                "plan_body": {"autonomy": "observe_only", "auto_resume_metered_observe_only": True,
+                              "reachable_effects": effects}}
+        run = {"autonomy": "observe_only", "is_exclusive": 0, "run_id": "r", "lease_boot_id": "b" * 32,
+               "semantics_version": restart.SEMANTICS_VERSION_WAVE2_SUPERVISION,
+               "lease_caps_json": json.dumps(caps), "cumulative_usage_json": "{}"}
+        self.assertTrue(check(_Conn(), run, lock, boot_id="b" * 32))
+        body = lock["plan_body"]
+        for changed_run, changed_lock, boot in (
+                ({**run, "semantics_version": "wave1-statechart-v1"}, lock, "b" * 32),
+                ({**run, "is_exclusive": 1}, lock, "b" * 32),
+                (run, {**lock, "plan_body": {**body, "auto_resume_metered_observe_only": False}}, "b" * 32),
+                (run, {**lock, "plan_body": {**body, "reachable_effects": ["spawn_lane"]}}, "b" * 32),
+                (run, lock, None),
+                (run, lock, "c" * 32),
+                ({**run, "cumulative_usage_json": "{bad"}, lock, "b" * 32),
+                ({**run, "lease_caps_json": json.dumps({**caps, "max_blind_check_spend_microusd": 0})},
+                 lock, "b" * 32)):
+            with self.subTest(run=changed_run, lock=changed_lock, boot=boot):
+                self.assertFalse(check(_Conn(), changed_run, changed_lock, boot_id=boot))
+
+    def test_boot_settlement_and_release_of_supervision_dispatches_are_best_effort(self):
+        calls = []
+
+        class Ledger:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def settle(self, reservation_id, *, actual_cost_microusd):
+                calls.append(("settle", reservation_id, actual_cost_microusd))
+                if self.fail:
+                    raise RuntimeError("ledger offline")
+
+            def release(self, reservation_id):
+                calls.append(("release", reservation_id))
+                if self.fail:
+                    raise RuntimeError("ledger offline")
+
+        rows = [{"dispatch_id": "d1", "reservation_id": None, "reserved_microusd": 7, "actual_cost_microusd": None},
+                {"dispatch_id": "d2", "reservation_id": "res2", "reserved_microusd": 9, "actual_cost_microusd": 4}]
+        conn = _Conn((("SELECT dispatch_id", rows),))
+        restart._settle_verified_pending_dispatches_in_tx(conn, boot_now_us=1, quota_ledger=Ledger())
+        self.assertEqual(calls, [("settle", "res2", 4)])
+        self.assertEqual(sum("UPDATE" in sql for sql in conn.executed), 2)
+        calls.clear()
+        conn = _Conn((("SELECT dispatch_id", rows[1:]),))
+        restart._settle_verified_pending_dispatches_in_tx(conn, boot_now_us=1, quota_ledger=Ledger(fail=True))
+        self.assertFalse(any("UPDATE" in sql for sql in conn.executed))
+        calls.clear()
+        release = restart._release_reserving_ledger_best_effort
+        release(Ledger(), dispatch_id="d1", reservation_id="res1")
+        release(Ledger(fail=True), dispatch_id="d1", reservation_id="res1")
+        release(Ledger(), dispatch_id="d1", reservation_id=None)
+        self.assertEqual(calls, [("release", "res1"), ("release", "res1")])
+
 
 def _endpoint(**changes):
     values = {"endpoint_id": "ep-1", "socket_path": Path("/run/oc-broker.sock"), "allowed_uid": 1000,

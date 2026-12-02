@@ -1,6 +1,7 @@
 """Wave 2A closed policy builders, python -O disclosure checks, canary scanner, and host metering tests."""
 
 import json
+from dataclasses import replace
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ from oc_workflow import (
     TransportCallResult,
     VerdictKind,
     WorkflowPolicyError,
+    build_wave2a_offline_catalog,
+    compile_builtin_firstmate_supervisor,
     compile_supervision_plan,
     compute_host_catalog_cost,
     execute_blind_check_call,
@@ -34,7 +37,8 @@ from oc_workflow import (
     sanitize_and_nonce_frame_excerpt,
     score_confusion_outcome,
 )
-from oc_workflow.canonical import canonical_json_bytes
+from oc_workflow import supervision_policy as policy_mod
+from oc_workflow.canonical import canonical_json_bytes, canonical_json_str
 from oc_workflow.errors import ERR_EXCERPT_DISCLOSURE_FORBIDDEN
 from oc_workflow.supervisor import admit_supervision_run
 from oc_workflow.ports import InMemoryWorkflowLeasePort, OperatorDisplayConfirmation, OperatorSession
@@ -610,6 +614,242 @@ print("OK_OPTIMIZED")
                 self.assertEqual(usage.get("decisions_reserved_microusd", 0), 0)
             finally:
                 store.close()
+
+
+class _NoKeyLedger:
+    """A minimal ledger port: no release_by_idempotency_key, grants without an id, optional failures."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[object, ...]] = []
+
+    def reserve(self, *, idempotency_key: str, route_id: str, max_cost_microusd: int):
+        return policy_mod.QuotaReservation(admitted=True, reservation_id=None, reserved_microusd=max_cost_microusd)
+
+    def settle(self, reservation_id: str, *, actual_cost_microusd: int) -> None:
+        self.calls.append(("settle", reservation_id, actual_cost_microusd))
+        if self.fail:
+            raise RuntimeError("ledger offline")
+
+    def release(self, reservation_id: str) -> None:
+        self.calls.append(("release", reservation_id))
+        if self.fail:
+            raise RuntimeError("ledger offline")
+
+
+class TestSupervisionPolicyEdges(unittest.TestCase):
+    """Refusals, ledger edges and dispatch-row transitions the scenario tests do not reach."""
+
+    _setup_run = TestSupervisionPolicy._setup_run
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.store, self.clock, self.cat, self.plan, self.snap, self.run_id = self._setup_run(scratch.name)
+        self.addCleanup(self.store.close)
+        self.s1 = self.plan.spec.system1.route_pool.entries[0]
+        self.bc = self.plan.spec.blind_check.route_pool.entries[0]
+
+    def ctx(self, *, ledger=None, scanner=None, run_id=None) -> SupervisionCallContext:
+        return SupervisionCallContext(
+            store=self.store, run_id=run_id or self.run_id, boot_id=self.snap.boot_id,
+            now_wall_us=self.clock.wall_us(), quota_ledger=ledger or InMemoryQuotaLedger(),
+            canary_scanner=scanner or SimpleOverlapCanaryScanner())
+
+    def decide(self, result, *, plan=None, cat=None, **ctx_kwargs) -> System1Verdict:
+        plan, cat = plan or self.plan, cat or self.cat
+        entry = plan.spec.system1.route_pool.entries[0]
+        return execute_decisions_call(self.ctx(**ctx_kwargs), plan=plan, snapshot=self.snap, entry=entry,
+                                      catalog_entry=cat.get_route(entry.route_id),
+                                      evaluator=_StubEvaluator(result))
+
+    def blind(self, result, *, plan=None, cat=None, **ctx_kwargs) -> BlindCheckVerdict:
+        plan, cat = plan or self.plan, cat or self.cat
+        entry = plan.spec.blind_check.route_pool.entries[0]
+        return execute_blind_check_call(self.ctx(**ctx_kwargs), plan=plan, snapshot=self.snap, entry=entry,
+                                        catalog_entry=cat.get_route(entry.route_id),
+                                        verifier=_StubVerifier(result))
+
+    def usage(self) -> dict:
+        row = self.store.conn.execute("SELECT cumulative_usage_json FROM workflow_runs WHERE run_id = ?",
+                                      (self.run_id,)).fetchone()
+        return json.loads(row["cumulative_usage_json"])
+
+    def dispatch(self, dispatch_id: str, status: str, *, reservation_id=None, reserved=5,
+                 settlement="pending") -> None:
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO supervision_dispatch_log (
+                    dispatch_id, run_id, lane_key, call_kind, route_id, reasoning_effort, status,
+                    reservation_id, reserved_microusd, actual_cost_microusd, settlement_status,
+                    boot_id, created_at_us, updated_at_us
+                ) VALUES (?, ?, 'lane_a', 'system1', 'decisions:haiku', 'low', ?, ?, ?, NULL, ?, 'b', 1, 1)
+                """,
+                (dispatch_id, self.run_id, status, reservation_id, reserved, settlement))
+
+    def dispatch_state(self, dispatch_id: str) -> tuple[str, str]:
+        row = self.store.conn.execute(
+            "SELECT status, settlement_status FROM supervision_dispatch_log WHERE dispatch_id = ?",
+            (dispatch_id,)).fetchone()
+        return str(row["status"]), str(row["settlement_status"])
+
+    def test_in_memory_ledger_budgets_replays_and_closed_reservations(self) -> None:
+        ledger = InMemoryQuotaLedger(route_budgets_microusd={"r": 10}, total_budget_microusd=15)
+        self.assertFalse(ledger.has_headroom("r", 11))
+        self.assertFalse(ledger.has_headroom("x", 16))
+        self.assertTrue(ledger.has_headroom("x", 15))
+        refused = ledger.reserve(idempotency_key="k1", route_id="r", max_cost_microusd=11)
+        self.assertEqual(refused.reason, "route_budget_exhausted")
+        self.assertIs(ledger.reserve(idempotency_key="k1", route_id="r", max_cost_microusd=1), refused)
+        self.assertEqual(ledger.reserve(idempotency_key="k2", route_id="x", max_cost_microusd=16).reason,
+                         "total_budget_exhausted")
+        held = ledger.reserve(idempotency_key="k3", route_id="r", max_cost_microusd=10)
+        ledger.settle("missing", actual_cost_microusd=1)
+        ledger.release("missing")
+        ledger.release(held.reservation_id)
+        ledger.release(held.reservation_id)
+        ledger.release_by_idempotency_key("k3")
+        ledger.release_by_idempotency_key("k1")
+        ledger.release_by_idempotency_key("unknown")
+        self.assertEqual((ledger.open_reservation_count(), ledger.total_committed_microusd()), (0, 0))
+
+    def test_canary_scanner_checks_every_token(self) -> None:
+        scanner = SimpleOverlapCanaryScanner(forbidden_tokens=("absent", b"present", ""))
+        self.assertEqual(scanner.scan_bytes(b"xx present").matched_rule, "canary_token_1")
+        self.assertFalse(scanner.scan_bytes(b"clean").blocked)
+
+    def test_excerpt_disclosure_refusals(self) -> None:
+        disc = self.plan.spec.excerpt_disclosure
+        no_excerpts = replace(self.plan, spec=replace(self.plan.spec, excerpt_disclosure=replace(disc, mode="none")))
+        good = {"plan": self.plan, "call_kind": "system1", "route_id": "decisions:haiku", "use_kind": "live",
+                "excerpt": "stderr", "excerpt_source": "safe_run_stderr"}
+        self.assertTrue(policy_mod._prepare_framed_excerpt(**good).startswith("<oc-untrusted-data"))
+        for change in ({"excerpt_source": None}, {"call_kind": "blind_check"}, {"plan": no_excerpts},
+                       {"excerpt_source": "hook_stdout"}, {"route_id": "decisions:fallback"},
+                       {"use_kind": "calibration"}):
+            with self.subTest(change=change), self.assertRaises(WorkflowPolicyError) as raised:
+                policy_mod._prepare_framed_excerpt(**{**good, **change})
+            self.assertEqual(raised.exception.code, ERR_EXCERPT_DISCLOSURE_FORBIDDEN)
+
+    def test_malformed_model_responses_abstain(self) -> None:
+        for body, reason in ((b"[1]", "malformed_decisions_schema"),
+                             (b'{"choice": 5}', "unknown_decisions_choice"),
+                             (b'{"choice": "healthy", "alert_score": "high"}', "invalid_alert_score"),
+                             (b'{"choice": "healthy", "alert_score": true}', "invalid_alert_score"),
+                             (b'{"choice": "healthy", "alert_score": 2.0}', "invalid_alert_score")):
+            with self.subTest(body=body):
+                verdict = parse_decisions_typed_response(body, plan=self.plan, route_id="r", reasoning_effort="low",
+                                                         include_canary=False)
+                self.assertEqual(verdict.abstain_reason, reason)
+        nudge = {"name": "health_nudge_lane", "arguments": {"template_id": "status_ping"}}
+        ok = parse_blind_check_typed_response(canonical_json_bytes({"tool_calls": [nudge]}), plan=self.plan,
+                                              route_id="r", reasoning_effort="medium")
+        self.assertEqual((ok.tool, ok.action_class), ("health_nudge_lane", "check"))
+        for body, reason in ((b"\xff", "malformed_blind_json"), (b"[]", "malformed_blind_schema"),
+                             (b'{"tool_calls": []}', "invalid_tool_call_count"),
+                             (b'{"tool_calls": [{"name": "rm", "arguments": {}}]}', "malformed_blind_response"),
+                             (b'{"tool_calls": [{"name": "health_nudge_lane", "arguments": {"template_id": "x"}}]}',
+                              "malformed_blind_response")):
+            with self.subTest(body=body):
+                verdict = parse_blind_check_typed_response(body, plan=self.plan, route_id="r",
+                                                           reasoning_effort="medium")
+                self.assertEqual(verdict.abstain_reason, reason)
+
+    def test_run_budget_reads(self) -> None:
+        self.assertEqual(policy_mod._extract_cap_microusd({"flat": 7}, "section", "flat"), 7)
+        self.assertEqual(policy_mod._extract_cap_microusd({"flat": "7"}, "section", "flat"), 0)
+        headroom = policy_mod.run_has_lease_spend_headroom
+        self.assertTrue(headroom(self.store, run_id="missing", call_kind="system1", needed_microusd=0))
+        self.assertFalse(headroom(self.store, run_id="missing", call_kind="system1", needed_microusd=1))
+        self.assertTrue(headroom(self.store, run_id=self.run_id, call_kind="system1", needed_microusd=1))
+
+    def test_dispatch_rows_change_state_only_once(self) -> None:
+        self.dispatch("d_zero", "reserving", reserved=0)
+        self.dispatch("d_flight", "in_flight")
+        before = self.usage()
+        with self.store.write_tx() as conn:
+            release = policy_mod.release_reserving_dispatch_in_tx
+            commit = policy_mod.commit_supervision_dispatch_settlement_in_tx
+            self.assertFalse(release(conn, dispatch_id="d_flight", run_id=self.run_id, call_kind="system1",
+                                     reserved_microusd=5, now_wall_us=2))
+            self.assertTrue(release(conn, dispatch_id="d_zero", run_id=self.run_id, call_kind="system1",
+                                    reserved_microusd=0, now_wall_us=2))
+            self.assertFalse(commit(conn, dispatch_id="d_zero", run_id=self.run_id, call_kind="system1",
+                                    final_status="settled", reserved_microusd=0, billed_cost=1,
+                                    settlement_status="settled", now_wall_us=2))
+            self.assertTrue(commit(conn, dispatch_id="d_flight", run_id="missing", call_kind="system1",
+                                   final_status="settled", reserved_microusd=5, billed_cost=1,
+                                   settlement_status="pending", now_wall_us=2))
+        self.assertEqual(self.usage(), before)
+        self.assertEqual(self.dispatch_state("d_zero"), ("rejected_quota", "released"))
+        self.assertEqual(self.dispatch_state("d_flight"), ("settled", "pending"))
+
+    def test_pending_settlement_retry_skips_ledger_failures(self) -> None:
+        self.dispatch("d_noid", "settled")
+        self.dispatch("d_id", "settled", reservation_id="res_1")
+        ledger = _NoKeyLedger(fail=True)
+        self.assertEqual(retry_pending_settlements(self.store, run_id=self.run_id, quota_ledger=ledger,
+                                                   now_wall_us=2), 1)
+        self.assertEqual(ledger.calls, [("settle", "res_1", 5)])
+        self.assertEqual(self.dispatch_state("d_id"), ("settled", "pending"))
+
+    def test_ledger_release_is_best_effort(self) -> None:
+        release = policy_mod._release_ledger_best_effort
+        ledger = _NoKeyLedger()
+        release(ledger, dispatch_id="d1")
+        release(_NoKeyLedger(fail=True), dispatch_id="d1", reservation_id="res_1")
+        release(ledger, dispatch_id="d1", reservation_id="res_2")
+        self.assertEqual(ledger.calls, [("release", "res_2")])
+
+    def test_metered_dispatch_refusals(self) -> None:
+        ok = TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
+        self.assertEqual(self.decide(ok, run_id="missing").abstain_reason, "unknown_run")
+        self.assertEqual(self.decide(ok, ledger=InMemoryQuotaLedger(total_budget_microusd=1)).abstain_reason,
+                         "quota_exhausted")
+        self.assertEqual(self.usage().get("decisions_reserved_microusd", 0), 0)
+        with self.store.write_tx() as conn:
+            conn.execute(policy_mod._SQL_UPDATE_CUMULATIVE_USAGE,
+                         (canonical_json_str({"decisions_spend_microusd": 499_999}), 2, self.run_id))
+        self.assertEqual(self.decide(ok).abstain_reason, "quota_exhausted")
+        rows = self.store.conn.execute("SELECT status, settlement_status FROM supervision_dispatch_log").fetchall()
+        self.assertEqual([(r["status"], r["settlement_status"]) for r in rows][-1], ("rejected_quota", "released"))
+
+    def test_a_grant_without_a_reservation_id_settles_locally(self) -> None:
+        ok = TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
+        ledger = _NoKeyLedger()
+        self.assertEqual(self.decide(ok, ledger=ledger).kind, VerdictKind.EVALUATED)
+        self.assertEqual(ledger.calls, [])
+        row = self.store.conn.execute("SELECT settlement_status FROM supervision_dispatch_log").fetchone()
+        self.assertEqual(row["settlement_status"], "settled")
+
+    def test_offline_and_blind_calls_abstain_on_transport_failure_and_canary(self) -> None:
+        offline_cat = build_wave2a_offline_catalog()
+        offline = compile_builtin_firstmate_supervisor(offline_cat)
+        verdict = self.decide(RuntimeError("down"), plan=offline, cat=offline_cat)
+        self.assertEqual(verdict.abstain_reason, "transport_error")
+        verdict = self.blind(RuntimeError("down"), plan=offline, cat=offline_cat)
+        self.assertEqual(verdict.abstain_reason, "transport_error")
+        self.assertEqual(self.blind(RuntimeError("down")).abstain_reason, "transport_error")
+        self.assertEqual(self.usage().get("blind_check_spend_microusd"), 25_000)
+        blocked = self.blind(RuntimeError("never called"),
+                             scanner=SimpleOverlapCanaryScanner(forbidden_tokens=("health_record_ok",)))
+        self.assertEqual(blocked.abstain_reason, "excerpt_canary_blocked")
+        audit = self.store.conn.execute(
+            "SELECT 1 FROM audit_log WHERE action = 'supervision_blind_canary_blocked'").fetchone()
+        self.assertIsNotNone(audit)
+
+    def test_local_rules_escalate_faults_and_flag_ping_pong(self) -> None:
+        rules = policy_mod.LocalRulesV1Evaluator()
+
+        def choose(metrics, choices):
+            body = rules.evaluate("r", canonical_json_bytes({"trusted_metrics": metrics, "choices": choices}))
+            return json.loads(body.raw_body_bytes)
+
+        self.assertEqual(choose({"consecutive_broker_errors": 3}, ["healthy", "escalate_fault"]),
+                         {"choice": "escalate_fault", "alert_score": 0.92})
+        self.assertEqual(choose({"ping_pong_rounds": 4}, ["healthy", "suspected_stall"]),
+                         {"choice": "suspected_stall", "alert_score": 0.78})
 
 
 if __name__ == "__main__":
