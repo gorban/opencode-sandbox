@@ -286,19 +286,18 @@ class ApiSurfaces(BoundedTestCase):
         work = os.path.join(box.default_persistent(), 'build', 'image-abc')
         os.makedirs(os.path.dirname(work), exist_ok=True)         # the build writes its --iidfile here
         pathlib.Path(work + '.Containerfile').write_text('FROM scratch\n')
-        build = images.build_argv('userspace', containerfile=work + '.Containerfile', context=work + '/context', tag=build_tag, canary=None,
-                                  iidfile=work + '.iid')
+        build = images.build_argv('userspace', containerfile=work + '.Containerfile', context=work + '/context', tag=build_tag, iidfile=work + '.iid')
         # the build's own output (its last line, the image ID) is what makes the ID one this process may tag and remove
-        calls = [['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], [w.replace(images.BUILD_NETWORK, 'none') for w in build],
+        calls = [build,
                  ['image', 'inspect', '--format', '{{.Id}}', build_tag], ['tag', IMAGE, tag], ['rmi', build_tag],
                  ['unshare', '/usr/bin/podman', 'image', 'mount', IMAGE], ['unshare', '/usr/bin/podman', 'image', 'unmount', IMAGE],
                  ['image', 'inspect', '--format', '{{json .Config}}', IMAGE], ['rmi', IMAGE]]
         for args in calls:
             with self.subTest(args=args[:2]):
                 self.assertEqual(host.podman(args, timeout=10).status, 0)
-        with self.subTest(refused='the build on images.py\'s build network'):
-            message = refused(self, host.podman, build, timeout=10)             # no networked build runs until the egress relay lands
-            self.assertIn('egress relay', message)
+        with self.subTest(refused='the pull images.py used to ask for, and the build on the old pasta network'):
+            self.assertIn('egress relay', refused(self, host.podman, ['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], timeout=10))
+            self.assertIn('egress relay', refused(self, host.podman, [box.IMAGE_BUILD_NETWORK if w == '--network=none' else w for w in build], timeout=10))
         for args in (['tag', 'e' * 64, tag], ['rmi', 'e' * 64], ['rmi', '--force', IMAGE], ['rmi', tag], ['rmi', 'localhost/devbox:latest']):
             with self.subTest(refused=args):
                 refused(self, host.podman, args, timeout=5)

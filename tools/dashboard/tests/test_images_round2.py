@@ -51,9 +51,6 @@ class RealGuardTests(guard.Base):
 
     def setUp(self):
         super().setUp()
-        patch = support.none_network_build()          # a build on the pasta network is refused (no-network round, test_images_nonet); what is tested here is the iidfile and the tag
-        patch.start()
-        self.addCleanup(patch.stop)
         images.SEEN_IMAGE_IDS.clear()                                    # the same IDs (D, E) are used by every test: a repeat is refused in one process (round 3)
         self.addCleanup(images.SEEN_IMAGE_IDS.clear)
 
@@ -68,7 +65,7 @@ class RealGuardTests(guard.Base):
         created = images.Created(host)
         lock = images.read_images_lock()
         return created, images.build_one('userspace', host, context=Path(persistent + '/context'), containerfile=Path(persistent + '.Containerfile'),
-                                         lock=lock, playwright_lock=None, created=created, canary=(1234, 'ab' * 8))
+                                         lock=lock, playwright_lock=None, created=created)
 
     def test_a_tag_that_names_the_iidfile_image_is_accepted(self):
         created, (identifier, tag) = self.run_build(D, D)

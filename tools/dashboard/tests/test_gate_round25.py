@@ -1,4 +1,4 @@
-"""Regression tests for S4 round 25 (the AGY review of PR 235 at 584e29d).
+"""Regression tests for S4 round 25 (an external review finding on PR 235 at 584e29d).
 
 G-P1-1: `dashboard.yml` passes the relative `--repo head`; `Git` kept it as given, the executor refuses a relative repository, so `gate` exited
 2 on every PR. `Git` now makes the path absolute once, and `run` makes every path argument absolute once (a link is still refused by the guard).
@@ -312,21 +312,41 @@ class TokensAreNeverShown(unittest.TestCase):
             self.assertEqual(str(caught.exception), 'GitHub tag lookup failed: %s' % type(exc).__name__)
             self.assertNotIn('SUPERSECRET', str(caught.exception))
 
-    def test_redact_removes_the_environment_token_and_a_bearer_value(self):
+    def test_scrub_removes_a_bearer_value_and_reads_no_environment(self):
+        # round 33: `redact` read the token variables to replace their values in a message, so a code scanner traced them to the print. `scrub`
+        # keeps the Bearer rule and reads nothing from the environment.
         with mock.patch.dict(os.environ, {'GH_TOKEN': self.SECRET, 'GITHUB_TOKEN': 'other_token_value_123'}):
-            text = gate.redact("boom %s then Bearer abc.def and other_token_value_123 and b'Bearer %s'" % (self.SECRET, self.SECRET))
+            text = gate.scrub("boom %s then Bearer abc.def and b'Bearer %s'" % ('plain', self.SECRET))
         self.assertNotIn('SUPERSECRET', text)
-        self.assertNotIn('other_token_value_123', text)
         self.assertNotIn('abc.def', text)
-        self.assertIn('boom ***', text)
+        self.assertIn('boom plain', text)
+        self.assertFalse(hasattr(gate, 'redact'))
+        self.assertFalse(hasattr(gate, 'TOKEN_ENVIRONMENT'))
 
-    def test_what_run_prints_is_redacted_whatever_raised(self):
+    def test_only_run_reads_the_token_variables(self):
+        import ast
+        source = (ROOT / 'tools/dashboard/gate.py').read_text()
+        tree = ast.parse(source)
+        holders = set()
+        for func in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            for node in ast.walk(func):
+                if isinstance(node, ast.Constant) and node.value in ('GH_TOKEN', 'GITHUB_TOKEN'):
+                    holders.add(func.name)
+        self.assertEqual(holders, {'run'})
+        # and no read of the environment takes its name from a variable (a loop over the token names was the path the scanner followed)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get' and ast.unparse(node.func.value) == 'os.environ':
+                self.assertIsInstance(node.args[0], ast.Constant, ast.unparse(node))
+
+    def test_what_run_prints_carries_no_token_whatever_raised(self):
         repo = gate_support.scratch_repo_of(self, files=MINIMAL)
-        for raised in (RuntimeError('boom %s' % self.SECRET), gate.CannotCheck('lookup failed: %s' % self.SECRET)):
+        for raised, shown in ((RuntimeError('boom %s' % self.SECRET), 'internal error RuntimeError'),
+                              (gate.CannotCheck('lookup failed: Bearer %s' % self.SECRET), 'lookup failed: Bearer ***')):
             with mock.patch.dict(os.environ, {'GH_TOKEN': self.SECRET}), mock.patch.object(gate, 'check_workflow_pin', side_effect=raised):
                 rep, status = gate.run(gate.build_parser().parse_args(['workflow-pin', '--repo', repo, '--rev', 'HEAD', '--no-tag-lookup']))
             printed = '\n'.join(rep.lines())
             self.assertIn('CANNOT-CHECK', printed)
+            self.assertIn(shown, printed)
             self.assertNotIn('SUPERSECRET', printed)
 
     def test_a_bad_token_in_the_environment_stops_the_lookup_with_a_message_that_does_not_hold_it(self):
@@ -339,7 +359,7 @@ class TokensAreNeverShown(unittest.TestCase):
 
 
 class JobLevelWrites(unittest.TestCase):
-    """S-P3-1 (settles the security audit's comment 2): a job-level permission of an editable workflow is read or none, except the listed
+    """S-P3-1 (settles a comment of the external review): a job-level permission of an editable workflow is read or none, except the listed
     (workflow, job, permission) triples; today main has one, the CodeQL upload."""
 
     def test_the_allowlist_is_main_s_one_write(self):

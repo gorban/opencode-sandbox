@@ -1637,7 +1637,7 @@ def satisfies(version, spec):
 # exact-pins
 # ---------------------------------------------------------------------------------------
 
-R_EP_FORBIDDEN = rule('EP-FORBIDDEN-FILE', 'manifest, lockfile, shrinkwrap, .npmrc or npm/pnpm hook file outside apps/dashboard')
+R_EP_FORBIDDEN = rule('EP-FORBIDDEN-FILE', 'manifest, lockfile, shrinkwrap, .npmrc or npm/pnpm hook file outside apps/dashboard, or inside it a node_modules path component or a manifest below the app root')
 R_EP_LOCKFILE = rule('EP-SECOND-LOCKFILE', 'second lockfile or workspace file inside apps/dashboard')
 R_EP_NPMRC = rule('EP-NPMRC', 'apps/dashboard/.npmrc differs from the one expected content')
 R_EP_PKG_PARSE = rule('EP-PKG-PARSE', 'package.json is not strict JSON')
@@ -1668,6 +1668,30 @@ def _is_lock_name(base):
     return base in LOCKFILE_NAMES or base.startswith('bun.lock')
 
 
+# Other package manifests and runtime configs that a package manager or a runtime reads as a project's own: never part of the app, at any depth
+# under apps/dashboard (the app root included), where a nested package.json is refused below the root only. Refused to fail closed.
+APP_EXTRA_MANIFEST_NAMES = ('package.yaml', 'package.json5', 'bunfig.toml', 'deno.json', 'deno.jsonc')
+
+
+def app_dependency_problem(path):
+    """Why a path under apps/dashboard may not be committed there, or None. A `node_modules` path component (compared after the folding of the
+    other path rules: NFKC, case folding, trailing dots and spaces dropped) at any depth is a committed copy of a package that a bare import
+    resolves to before the app's own install, outside the lockfile, the lock review and tree-inventory; a manifest name below the app root
+    (package.json, the lockfile names, .npmrc and the others _is_manifest_name knows) declares a package or a
+    lifecycle script that the install may run. The app's own root package.json is the one manifest."""
+    comps = [norm_component(c) for c in path.split('/')]
+    if comps[:2] != APP.split('/') or len(comps) < 3:
+        return None
+    below = comps[2:]
+    if 'node_modules' in below:
+        return 'a node_modules path component: a committed copy of a package, outside the lockfile and the lock review'
+    if below[-1] in APP_EXTRA_MANIFEST_NAMES:
+        return 'a package manifest or runtime configuration of another package manager or runtime: the app has none'
+    if len(below) > 1 and _is_manifest_name(below[-1]):
+        return 'a manifest below the app root: it can declare a package or an install script that is not the app\'s own'
+    return None
+
+
 def check_forbidden_files(entries, rep):
     for e in entries:
         comps = [norm_component(c) for c in e.path.split('/')]
@@ -1678,6 +1702,10 @@ def check_forbidden_files(entries, rep):
         in_app = comps[:2] == ['apps', 'dashboard']
         if base == '.npmrc' and e.path != APP + '/.npmrc':
             rep.fail(R_EP_FORBIDDEN, e.path, 'only apps/dashboard/.npmrc may exist')
+            continue
+        problem = app_dependency_problem(e.path) if in_app else None
+        if problem is not None and not (_is_lock_name(base) and 'node_modules' not in comps):      # a nested lockfile is EP-SECOND-LOCKFILE, below
+            rep.fail(R_EP_FORBIDDEN, e.path, problem)
             continue
         if not _is_manifest_name(base):
             continue
@@ -1862,6 +1890,7 @@ R_RG_HASH = rule('RG-HASH', 'row hash differs from the committed blob')
 R_RG_UNREG = rule('RG-UNREGISTERED', 'path outside the manifest, the exempt records and lane space without an add row, or a changed generated file without an edit row')
 R_RG_REMOVE = rule('RG-REMOVE', 'generated path missing without a remove row, or a remove row for a present path')
 R_RG_FOUNDATION = rule('RG-FOUNDATION', 'foundation path missing or without its add row')
+R_RG_DEPS = rule('RG-DEPENDENCY-PATH', 'a node_modules path component or a manifest below the app root under apps/dashboard (pre-seed and seeded)')
 R_RG_D8 = rule('RG-D8', 'D8 pin outside its generated range, or a lockstep pair that differs')
 
 APP_RECORDS = ('GENERATOR.md', 'GENERATOR.manifest', 'DEVIATIONS.md')
@@ -2026,7 +2055,9 @@ def lane_owned(path):
 
 
 def config_or_dot(path):
-    parts = path.split('/')
+    """A dot or a config path, compared without regard to case or Unicode form (the folding of the other path rules): a dot component, a
+    `*.config.*` name, an `.env*` name."""
+    parts = [norm_component(p) for p in path.split('/')]
     base = parts[-1]
     return any(p.startswith('.') for p in parts) or bool(re.fullmatch(r'[^/]*\.config\.[^/]*', base)) \
         or base.startswith('.env')
@@ -2065,7 +2096,7 @@ def check_d8(rows, pkg_obj, rep, where):
 
 # The state before the seed: apps/dashboard exists because a lane merged its own paths first (the UI contract and its fixtures), and the
 # generator has not run. It is explicit, not a guess from what is missing: GENERATOR.manifest is absent, none of the generator's records, no
-# package.json and no lockfile exists, and every path is a regular file that a lane owns and that is not a dot or a config file. Anything
+# package.json and no lockfile exists, and every path is a regular file of mode 100644 (no executable) that a lane owns and that is not a dot or a config file. Anything
 # else without the records (a package.json, a dot file, a path outside the lane space, a single record, a directory entry that is not a
 # file) is the seed done wrongly or half done and stays red. Once GENERATOR.manifest exists, every rule below applies unchanged.
 PRE_SEED_ABSENT = APP_RECORDS + ('package.json', 'package-lock.json', 'package-lock.review.json')
@@ -2075,7 +2106,7 @@ def pre_seed(rel):
     """True when `rel` (the paths under apps/dashboard) is the pre-seed state: lane-owned regular files only, none of PRE_SEED_ABSENT."""
     if any(p in rel for p in PRE_SEED_ABSENT):
         return False
-    return all(rel[p].is_blob() and lane_owned(p) and not config_or_dot(p) for p in rel)
+    return all(rel[p].is_blob() and rel[p].mode == '100644' and lane_owned(p) and not config_or_dot(p) for p in rel)
 
 
 def register(tree, rep):
@@ -2083,7 +2114,13 @@ def register(tree, rep):
     if not entries:
         return
     rel = {e.path[len(APP) + 1:]: e for e in entries}
-    if pre_seed(rel):
+    refused = False
+    for e in entries:
+        problem = app_dependency_problem(e.path)
+        if problem is not None:
+            rep.fail(R_RG_DEPS, e.path, problem)
+            refused = True
+    if not refused and pre_seed(rel):
         rep.info.append('%s holds only lane-owned files (%d): the generator has not been seeded yet' % (APP, len(rel)))
         return
     hashes = {}
@@ -3201,7 +3238,6 @@ def mask_workflow(text):
 
 
 TOKEN_RE = re.compile(r'[A-Za-z0-9_.~+/=-]{1,4096}\Z')
-TOKEN_ENVIRONMENT = ('GH_TOKEN', 'GITHUB_TOKEN')
 
 
 def check_token(token):
@@ -3212,14 +3248,11 @@ def check_token(token):
     return token
 
 
-def redact(text):
-    """`text` without the value of any token of the environment (and without a `Bearer` value): the last line of defence before a message is printed."""
-    text = str(text)
-    for name in TOKEN_ENVIRONMENT:
-        value = os.environ.get(name)
-        if value:
-            text = text.replace(value, '***')
-    return re.sub(r'Bearer [^\s\'"]+', 'Bearer ***', text)
+def scrub(text):
+    """`text` without a `Bearer` value. No token is read here or anywhere on the way to a message: the token of the environment is read once, in
+    `run`, and goes to the Authorization header of the one lookup and nowhere else, so there is no path from it to anything that is printed. An
+    error of any other kind is reported by its type only."""
+    return re.sub(r'Bearer [^\s\'"]+', 'Bearer ***', str(text))
 
 
 def fetch_json(url, token=None):
@@ -4289,20 +4322,44 @@ def sonar_analysis_problems(doc):
 
 
 def _sonar_job_problems(job_id, job):
-    """The environment, the secret and the retry job's commands: each held by one job only."""
+    """The environment, the secret and the retry job's commands: each held by one job only. The same rules as secret_problems hold for every
+    job of the consumer, except the one place where `scan` has them: keys `environment` and `secrets` at any depth (compared after NFKC and
+    case folding), expressions of any scalar and the bare expression of an `if:` at any depth that name the secrets or environment context."""
     out = []
     env_job, env_name = SONAR_ENVIRONMENT_JOB
-    expected = env_name if job_id == env_job else None
-    if ('environment' in job) != (expected is not None) or (expected is not None and job.get('environment') != expected):
-        out.append('job %s: the environment %s belongs to the job %s alone' % (ascii(job_id), ascii(env_name), ascii(env_job)))
+    keys, bare_ifs = [], []
+    stack = [(job, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                folded = _fold(key).strip() if isinstance(key, str) else ''
+                keys.append((depth, key, folded))
+                if folded == 'if' and isinstance(value, str):
+                    bare_ifs.append(value)
+                stack.append((value, depth + 1))
+        elif isinstance(node, list):
+            stack.extend((value, depth + 1) for value in node)
+    is_env_job = job_id == env_job
+    env_keys = sorted((depth, repr(key)) for depth, key, folded in keys if folded == 'environment')
+    if env_keys != ([(0, repr('environment'))] if is_env_job else []) or (is_env_job and job.get('environment') != env_name):
+        out.append('job %s: the environment %s belongs to the job %s alone, as the one key environment of the job' % (ascii(job_id), ascii(env_name), ascii(env_job)))
     bodies = []
     for text in _strings(job):
         for body in expression_bodies(text):
-            if 'secrets' in _context_names(body):
+            names = _context_names(body)
+            if 'secrets' in names:
                 bodies.append(body.strip())
-    wanted = [SONAR_SECRET_BODY] if job_id == env_job else []
-    if sorted(bodies) != wanted or 'secrets' in job:
-        out.append('job %s: the secrets context belongs to the job %s alone, once, as %s' % (ascii(job_id), ascii(env_job), ascii(SONAR_SECRET_BODY)))
+            if 'environment' in names:
+                bodies.append('the environment context: ' + body.strip())
+    for text in bare_ifs:
+        names = _context_names(text)
+        if 'secrets' in names or 'environment' in names:
+            bodies.append('a bare if: ' + text.strip())
+    wanted = [SONAR_SECRET_BODY] if is_env_job else []
+    if sorted(bodies) != wanted or any(folded == 'secrets' for _depth, _key, folded in keys):
+        out.append('job %s: the secrets context belongs to the job %s alone, once, as %s (no secrets key at any depth, no bare if, no environment context)'
+                   % (ascii(job_id), ascii(env_job), ascii(SONAR_SECRET_BODY)))
     if job_id == SONAR_RETRY_JOB:
         out.extend(_sonar_retry_problems(job_id, job))
     return out
@@ -5339,9 +5396,9 @@ def run(args):
                 if args.output:
                     _append(args.output, '\n'.join(format_plan(result)) + '\n')
     except CannotCheck as exc:
-        rep.cannot(redact(exc))
+        rep.cannot(scrub(exc))
     except Exception as exc:
-        rep.cannot('internal error %s: %s' % (type(exc).__name__, redact(exc)[:100]))
+        rep.cannot('internal error %s' % type(exc).__name__)
     finally:
         for t in trees:
             t.close()

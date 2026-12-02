@@ -29,7 +29,7 @@ guard against an easy mistake, not a control.
 `register` also accepts one explicit state before the generator has been seeded: `apps/dashboard/` holds only regular files that a lane owns (`src-tauri/`, and
 `src/routes/` and `src/lib/` except the generator's own `+layout.*`, `+page.svelte` and `src/lib/index.ts`), none of them a dot file or a config file, and none of
 `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package.json` or a lockfile exists. Anything else without the generator's records, or only some of them, stays red; once
-`GENERATOR.manifest` exists every rule applies unchanged.
+`GENERATOR.manifest` exists every rule applies unchanged. Under `apps/dashboard` a `node_modules` path component at any depth, and a manifest or lockfile name (`package.json`, a lockfile, `pnpm-workspace.yaml`, `.npmrc` and the like) below the app root, are refused in both states of `register` and by `exact-pins`: a committed copy of a package would be resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. The pre-seed state also requires mode 100644 for every lane file and compares dot and config names without regard to case.
 
 The workflows are `.github/workflows/dashboard.yml` (on `pull_request`; jobs `gate`, `toolchain-changed`,
 `policy-changed`, `checks`, `required`) and `.github/workflows/dashboard-trusted.yml` (on `pull_request_target`, option D).
@@ -78,10 +78,11 @@ rootless Podman container started by `box.py`, never on the host.
   `--rm --pull=never --cap-drop=all --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=2g
   --pids-limit 1024 --memory 4g --http-proxy=false --no-hosts --stop-signal=SIGTERM --stop-timeout=10`, with `HOME=/tmp/home`, a fixed `PATH` and a
   few fixed variables. No host environment, no `NODE_OPTIONS`.
-- The image is chosen by its local 64-hex ID, never by a tag. `box.py image build|verify userspace|browsers`
-  builds an image and checks it against `images.lock` (package set, three `InRelease` hashes, tree hash).
-- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build (images.py names its build network
-  `pasta:--map-guest-addr,none`) and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
+- The image is chosen by its local 64-hex ID, never by a tag. `box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree
+  hash). `box.py image build` is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator's machine now. What still
+  works: `image verify` on an image that was already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync` and the canary of the box without a network. images.py writes the
+  build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
+- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
   reaches. `box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`,
   `run package|browsers`, `canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without one cannot get one
   until the relay lands. No flag and no environment variable re-enables a network.
@@ -171,15 +172,13 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   (`rev-parse`, `merge-base`, `ls-tree`, `ls-files`, `cat-file`, `fetch` of https github, never `status`). The repository is the
   repository root, a checkout a gate registered with `box.git_subject` (read only, never the sandbox home), or a scratch directory. The writer
   subcommands (`init`, `add`, `commit`, ...) run only in scratch repositories through `box.git_writer_command`/`box.run_git_writer`.
-- Networks: `none` only, for run, create, create-from-a-step and build, and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, a `--net` alias, two words) is refused with the one message about the egress relay; so is a build that names images.py's pasta build network, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network: `box.negative_control_networks()` was removed, and the relay PR brings its own controls.
+- Networks: `none` only, for run, create, create-from-a-step and build, and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, a `--net` alias, two words) is refused with the one message about the egress relay; so is a build that carries any network word but `none`, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network: `box.negative_control_networks()` was removed, and the relay PR brings its own controls.
+  A repeated single-value option (`--pull=never --pull=always`, `-m` and `--memory`, `-f` and `--file`) is refused for every subcommand because Podman lets the last one win; only the list options repeat (environment, mounts, labels, tmpfs, security options, dropped capabilities, build arguments, tags, commit changes, `ps` and `images` filters). `--http-proxy` is `--http-proxy=false` and `--read-only` is never `false` on a generic run. `pull` is refused like every networked step; `load`, `import`, `search`, `manifest`, `push` and the rest that fetch or bring an image from outside are not commands this lane runs. A `--file` whose name ends in `.in` (any case) is refused: Podman runs such a file through `cpp`.
   A build's image ID is read from `--iidfile` only.
 - A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it fail-closed, in
   the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or line-separator character; the words
   `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is not bound by the build's own `--network=none`); an empty
-  line right after a line-continuation backslash; a parser directive (`# syntax=`, `# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse:
-  an `ADD` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an
-  image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage, and a `RUN` option other than `--mount` (bind, cache or tmpfs, `from` an
-  earlier stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside
+  line right after a line-continuation backslash; a parser directive (`# syntax=`, `# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number must be below the current stage's), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside
   what the guard can see.
 - No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
 - A test that needs a fake host uses `box.fake_host` (the one fixture: scripts that are exactly one of `box.FAKE_TEMPLATES` (sha256 of the
@@ -332,7 +331,7 @@ Run each from the repository root (the launcher from `apps/dashboard`).
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py clean --node             # recover from an unfinished or mismatched persistent Node install (see below)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py relock-check             # re-derive mise.lock and compare (needs gpg; maintainers)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py ci-notices               # one line per pin difference or changed original
-/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # build and verify the userspace image
+/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands
 /usr/bin/python3 -I -B tools/dashboard/box.py image verify userspace
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard)
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar
@@ -535,8 +534,8 @@ EOF
 /usr/bin/python3 -I -B tools/dashboard/svelte_docs.py compare --repo . --head <pr head sha> --verdict <verdict file> --verdict-sha256 <64 hex>
 ```
 
-  The snapshot is refreshed on the operator's machine only, never in CI: `box.py refresh-docs --lock F|--inputs F
-  --app-lock F --out DIR` makes it. The second party re-derives the values from a checkout of `main` with
+  The snapshot is refreshed on the operator's machine only, never in CI. The command that makes it, `box.py refresh-docs --lock F|--inputs F
+  --app-lock F --out DIR`, is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, `svelte_docs.py compare`) are not touched by that. The second party re-derives the values from a checkout of `main` with
   `svelte_docs.py rederive --repo DIR --head <sha> --verdict-out <file>`, which prints `verdict_sha256=<64 hex>` on its last line;
   that hash, read from the second session's screen, is the `--verdict-sha256` above. CI runs neither the refresh nor
   the re-derivation: its judge is `gate.py svelte-docs --rev`.
@@ -623,7 +622,7 @@ resolve, install and signature audit, in containers that execute no package code
 - `policy-changed`: not required, needs `gate`; runs the one line `gate.py policy-changed` from base and is red when
   the head's `review-policy.json` widens base's (a licence, a registry key or an exception). A person reads the policy
   diff before such a pull request merges. It skips itself in the bootstrap pull request (base has no `dashboard.yml`).
-- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`), provisions
+- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, so it is not the operator command `box.py image build`, which is unavailable until the egress relay lands), provisions
   the pinned Node (`toolchain.py provision node --github-path --into "$RUNNER_TEMP/toolchain/installs/node/<version>"`:
   the directory outlives the step, and a node that is not under `$RUNNER_TEMP` fails the job; a Node or npm bump
   provisions base's Node a second time into `$RUNNER_TEMP/toolchain-base` for the resolution check), checks the

@@ -58,8 +58,10 @@ class ExactPins(unittest.TestCase):
             self.assertIn('EP-SECOND-LOCKFILE', pins(exact_pins_tree({path: 'x'})).ids(), path)
         return pins(exact_pins_tree({APP + '/yarn.lock': 'x'}))
 
-    def test_app_lock_and_nested_package_json_pass(self):
-        self.assertEqual(pins(exact_pins_tree({APP_LOCK: '{}', APP + '/src/x/package.json': '{}'})).findings, [])
+    def test_app_lock_passes_and_a_nested_package_json_is_red(self):
+        # round 33 (S-P3-2): a manifest below the app root is refused; before, it passed
+        self.assertEqual(pins(exact_pins_tree({APP_LOCK: '{}'})).findings, [])
+        self.assertIn('EP-FORBIDDEN-FILE', pins(exact_pins_tree({APP_LOCK: '{}', APP + '/src/x/package.json': '{}'})).ids())
 
     @neg('EP-NPMRC')
     def test_npmrc(self):
@@ -342,7 +344,7 @@ class Register(unittest.TestCase):
 
     def test_lane_space_is_outside_the_register(self):
         files = reg_files(mutate=lambda f: f.update({'src/lib/contract/a.ts': 'x', 'src/lib/fixtures/b.json': '{}', 'src/routes/dash/+page.svelte': 'x',
-                                                      'src-tauri/src/main.rs': 'x', 'src/lib/node_modules/x.js': 'x'}))
+                                                      'src-tauri/src/main.rs': 'x'}))
         self.assertEqual(reg(files).findings, [])
         # shared files are not lane space
         for shared in ('src/routes/+layout.svelte', 'src/routes/+page.svelte', 'src/lib/index2.ts'):

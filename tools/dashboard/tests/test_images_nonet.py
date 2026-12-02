@@ -1,12 +1,12 @@
-"""The no-network round (2026-12-01, operator decision): the image builds are refused until the egress relay lands (docs/prds/prd_l1.md).
+"""The no-network round (2026-12-01, operator decision) and the post-review round: image builds have no network until the egress relay lands (docs/prds/prd_l1.md).
 
-The pasta network, which images.py gives every build (`images.BUILD_NETWORK`, `pasta:--map-guest-addr,none`), has no outbound filter. box.py now refuses a build
-on it in the one builder (`host_command`), in `HostRunner.podman` and in the guard, with one message (`box.NETWORKED_REFUSAL`), and `box.py image build` refuses
-before it calls images.py. images.py is unchanged: it still names the pasta network (the relay PR changes it) and it is the host that refuses.
+The pasta network, which images.py used to give every build, has no outbound filter. box.py refuses every network but `--network=none` for a build, a run and a
+create, with one message (`box.NETWORKED_REFUSAL`), and `box.py image build` refuses before it calls images.py. images.py no longer names the pasta network,
+no longer pulls the base and no longer starts a canary listener in a build (the listener class is kept for the relay's canary): a direct caller of
+`images.build` does nothing networked. A build it makes is `--network=none` and `--pull=never`.
 
-This file holds what is true now. Tests that went through the real guard with a pasta build now take `--network=none` from `support.none_network_build()`
-(the iidfile, the tags, the flags and the repeated IDs are still judged by the guard; nothing about them is weaker). The real-Podman probes that build an image are
-skipped with a reason that names the relay. What still works keeps its tests where they were: `verify`, the local record, the listener's `lost()` logic.
+This file holds what is true now. The real-Podman probes that build an image are skipped with a reason that names the relay. What still works keeps its
+tests where they were: `verify`, the local record, the listener's `lost()` logic.
 """
 
 import contextlib
@@ -26,8 +26,7 @@ from tools.dashboard.tests.images_support import ProbeHost
 from tools.dashboard.tests.test_images import FakeHost
 from tools.dashboard.tests.test_images_run1fix import machine
 
-PASTA_BUILD = '--network=pasta:--map-guest-addr,none'
-EXACT = 'refused: Podman guard: ' + box.NETWORKED_REFUSAL + ' (asked for: an image build on the build network)'
+PASTA_BUILD = '--network=pasta:--map-guest-addr,none'          # what images.py used to write for a build: a hand-built word now
 
 
 def run_main(argv):
@@ -37,49 +36,38 @@ def run_main(argv):
     return status, out.getvalue(), err.getvalue()
 
 
-class ThePastaBuildOfImagesPyIsRefused(guard.Base):
+class ABuildOfImagesPyHasNoNetworkAndAPastaBuildIsRefused(guard.Base):
     def argv(self):
         persistent = box.default_persistent() + '/build/image-abc'
         os.makedirs(persistent + '/context', exist_ok=True)
         support.write_containerfile(persistent + '.Containerfile')          # the guard reads the file the build names
         return images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=guard.BUILD_TAG,
-                                 canary=(1234, 'ab' * 8), iidfile=persistent + '.iid')
+                                 iidfile=persistent + '.iid')
 
-    def test_images_py_still_names_the_pasta_network_and_the_message_names_the_plan(self):
-        self.assertEqual(images.BUILD_NETWORK, 'pasta:--map-guest-addr,none')
-        self.assertIn(PASTA_BUILD, self.argv())
+    def test_images_py_writes_the_one_network_there_is_and_has_nothing_of_the_pasta_build(self):
+        words = self.argv()
+        self.assertEqual([w for w in words if w.startswith('--network')], ['--network=none'])
+        self.assertFalse([w for w in words if 'pasta' in w], 'no pasta word in a build argv')
+        for name in ('BUILD_NETWORK', 'pull_base', 'listener_limit', 'EXAMINE_ALLOWANCE', 'LISTENER_MARGIN'):
+            self.assertFalse(hasattr(images, name), name)
+        for call in (lambda: images.build_args('userspace', canary=(1, 'ab' * 16)), lambda: images.build_argv('userspace', containerfile='/a', context='/b', tag='t', canary=(1, 'ab' * 16))):
+            with self.assertRaises(TypeError):
+                call()
         self.assertIn('docs/prds/prd_l1.md', box.NETWORKED_REFUSAL)
         self.assertIn('egress relay', box.NETWORKED_REFUSAL)
         self.assertIn('--network=none', box.NETWORKED_REFUSAL)
 
-    def test_the_builder_the_host_runner_and_the_probe_host_refuse_it_with_the_exact_message_and_start_nothing(self):
-        build = self.argv()
+    def test_a_pasta_build_is_refused_by_the_builder_the_host_runner_and_the_probe_host_and_starts_nothing(self):
+        words = [PASTA_BUILD if w == '--network=none' else w for w in self.argv()]
+        self.assertIn(PASTA_BUILD, words)
         before = self.calls()
         with machine(False):
-            for label, call in (('host_command', lambda: box.host_command([box.PODMAN, *build], wrapper=True)),
-                                ('HostRunner', lambda: box.HostRunner().podman(build, timeout=10)),
-                                ('ProbeHost', lambda: ProbeHost().podman(build, timeout=10))):
-                with self.subTest(label):
-                    with self.assertRaises(box.PodmanRefused) as caught:
-                        call()
-                    self.assertEqual(str(caught.exception), EXACT)
+            for label, call in (('host_command', lambda: box.host_command([box.PODMAN, *words], wrapper=True)),
+                                ('HostRunner', lambda: box.HostRunner().podman(words, timeout=10)),
+                                ('ProbeHost', lambda: ProbeHost().podman(words, timeout=10))):
+                with self.subTest(label), self.assertRaisesRegex(box.BoxError, 'egress relay'):
+                    call()
         self.assertEqual(self.calls(), before, 'no process was started')
-
-    def test_build_one_stops_at_the_refusal_and_leaves_nothing_behind(self):
-        persistent = box.default_persistent() + '/build/image-abc'
-        Path(persistent + '/context').mkdir(parents=True, exist_ok=True)
-        images.SEEN_IMAGE_IDS.clear()
-        self.addCleanup(images.SEEN_IMAGE_IDS.clear)
-        before = self.calls()
-        for host in (box.HostRunner(), ProbeHost()):
-            created = images.Created(host)
-            with self.subTest(type(host).__name__), machine(False), self.assertRaises(box.PodmanRefused) as caught:
-                images.build_one('userspace', host, context=Path(persistent + '/context'), containerfile=Path(persistent + '.Containerfile'),
-                                 lock=images.read_images_lock(), playwright_lock=None, created=created, canary=(1234, 'ab' * 8))
-            self.assertEqual(str(caught.exception), EXACT)
-            self.assertEqual(created.ids, [])
-        self.assertEqual(images.SEEN_IMAGE_IDS, set())
-        self.assertEqual(self.calls(), before)
 
     def test_every_other_network_is_refused_for_a_build_too_with_the_same_text(self):
         for network in ('pasta', 'pasta:--map-guest-addr,none,--map-gw', 'host', 'bridge', 'slirp4netns'):
@@ -90,8 +78,7 @@ class ThePastaBuildOfImagesPyIsRefused(guard.Base):
                         call()
 
     def test_a_build_on_none_is_still_judged_and_accepted_by_both_hosts_and_carries_layers_false_once(self):
-        with support.none_network_build():
-            words = self.argv()
+        words = self.argv()
         self.assertIn('--network=none', words)
         with open(self.iid, 'w') as stream:
             stream.write(guard.IMAGE_ID + '\n')
@@ -107,31 +94,26 @@ class ThePastaBuildOfImagesPyIsRefused(guard.Base):
 
 
 class ADirectCallerOfImagesBuildDoesNothingNetworked(test_images.Base):
-    """`images.build` asks box.py's own judgement of its build network before anything else (no-network round 2): with the pasta network a direct caller
-    gets the refusal with no pull of the base, no listener, no directory and no context. (The stubbed tests of the build model take `none` from Base.)"""
+    """`images.build` itself: no pull of the base, no listener, no network word but `none` (the stand-in host records every call)."""
 
-    def refused(self, kind, **options):
+    def build(self, kind='userspace', **options):
         host = FakeHost(self.tmp, specs=[test_images.userspace_files()])
-        with mock.patch.object(images, 'BUILD_NETWORK', 'pasta:--map-guest-addr,none'):
-            with self.assertRaises(box.PodmanRefused) as caught:
-                images.build(kind, host=host, **options)
-        self.assertEqual(str(caught.exception), EXACT)
-        self.assertEqual(host.calls, [], 'the base was not pulled and nothing else was asked of the host')
-        self.assertEqual(host.listener_runs, [], 'no listener was started')
-        return host
+        record = test_images.build_image(kind, host=host, directory=self.directory, lock=test_images.userspace_lock(), **options)
+        return host, record
 
-    def test_a_direct_caller_gets_the_refusal_before_anything_is_done(self):
-        self.refused('userspace', directory=self.directory, lock=test_images.userspace_lock())
-        self.assertEqual(list(self.directory.iterdir()), [], 'no context, no record, no listener directory')
-
-    def test_the_browsers_build_refuses_before_it_reads_its_inputs(self):
-        self.refused('browsers', directory=self.directory, modules=self.tmp / 'no-such-node_modules', initialize=True)
-        self.assertEqual(list(self.directory.iterdir()), [])
-
-    def test_a_build_on_none_goes_on_as_before(self):
-        host = FakeHost(self.tmp, specs=[test_images.userspace_files()])
-        record = test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+    def test_a_build_pulls_nothing_and_starts_no_listener_and_has_no_network(self):
+        host, record = self.build()
         self.assertIn(record['id'], host.built)
+        self.assertNotIn('pull', [call[0] for call in host.calls], 'the base is never pulled')
+        self.assertEqual(host.listener_runs, [], 'no listener was started')
+        build = next(call for call in host.calls if call[0] == 'build')
+        self.assertEqual([w for w in build if w.startswith('--network')], ['--network=none'])
+        self.assertIn('--pull=never', build)
+        self.assertEqual(list((self.directory / 'build').iterdir()), [], 'no listener directory, no context left')
+
+    def test_the_old_keywords_of_the_networked_build_are_gone(self):
+        with self.assertRaises(TypeError):
+            images.build('userspace', host=FakeHost(self.tmp), directory=self.directory, canary_address='127.0.0.1')
 
 
 class ImageBuildRefuses(BoundedTestCase):

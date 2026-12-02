@@ -100,7 +100,6 @@ class FakeHost:
         self.removed = []
         self.configs = {}
         self.listener_runs = []
-        self.connect_on_build = None
 
     def make_image(self, files):
         identifier = secrets.token_hex(32)
@@ -131,11 +130,6 @@ class FakeHost:
             if self.build_fails:
                 tag = args[args.index('--tag') + 1]
                 return HostResult(1, b'', b'network canary: 169.254.1.2 answered\n')
-            if self.connect_on_build:
-                import socket
-                port = int(next(word for word in args if word.startswith('CANARY_PORT=')).split('=')[1])
-                with socket.create_connection(('127.0.0.1', port), timeout=5) as probe:
-                    probe.recv(64)
             files = self.specs.pop(0)
             identifier = self.make_image(files)
             self.tags[args[args.index('--tag') + 1]] = identifier
@@ -210,8 +204,7 @@ CONFIG = {'Env': ['PATH=/usr/bin'], 'Cmd': ['/bin/bash'], 'Labels': {'oc-dashboa
 
 
 def build_image(kind, **options):
-    """images.build with the canary listener on loopback only, so the unit tests need no network."""
-    options.setdefault('canary_address', '127.0.0.1')
+    """images.build with the browsers' empty install inventory by default (the build starts no listener and has no network)."""
     if kind == 'browsers':
         options.setdefault('inventory', {})
     return images.build(kind, **options)
@@ -231,11 +224,6 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.directory = self.tmp / 'state'
         self.directory.mkdir(mode=0o700)
-        # No networked step runs until the egress relay lands (docs/prds/prd_l1.md): images.build refuses a build on the pasta network (`images.BUILD_NETWORK`) before it
-        # does anything, as box.py does at the `podman build` call. A stubbed test of the build model builds on `none`; test_images_nonet holds the refusal itself.
-        patch = mock.patch.object(images, 'BUILD_NETWORK', 'none')
-        patch.start()
-        self.addCleanup(patch.stop)
         if self.pin_the_host:
             # images.build asks box.check_mounts_conf(): the fake distrobox shows a scratch directory as the host's root, so no real mounts.conf is looked at
             (self.tmp / 'host-root').mkdir()
@@ -487,17 +475,16 @@ class ContainerfileTests(Base):
 
 class BuildArgumentTests(Base):
     def test_build_args_come_from_the_lock(self):
-        words = images.build_args('userspace', LOCK, canary=(41000, 'ab' * 16))
+        words = images.build_args('userspace', LOCK)
         pairs = dict(item.split('=', 1) for item in words[1::2])
-        self.assertEqual(words[::2], ['--build-arg'] * 8)
+        self.assertEqual(words[::2], ['--build-arg'] * 5)
         self.assertEqual(pairs['SNAPSHOT'], SNAPSHOT)
         self.assertEqual(pairs['INRELEASE_NOBLE_UPDATES'], LOCK['userspace']['inrelease']['noble-updates'])
         self.assertEqual(pairs['PACKAGE_SET_SHA256'], LOCK['userspace']['package_set_sha256'])
-        self.assertEqual((pairs['NETWORK_CANARY'], pairs['CANARY_PORT'], pairs['CANARY_NONCE']),
-                         ('required', '41000', 'ab' * 16))
-        plain = dict(item.split('=', 1) for item in images.build_args('userspace', LOCK)[1::2])
-        self.assertNotIn('NETWORK_CANARY', plain)
-        self.assertNotIn('CANARY_PORT', plain)
+        for name in ('NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE'):          # no build starts a listener now: the words that point a build at one are gone
+            self.assertNotIn(name, pairs)
+        with self.assertRaises(TypeError):
+            images.build_args('userspace', LOCK, canary=(41000, 'ab' * 16))
 
     def test_an_unlocked_package_set_is_passed_as_unlocked(self):
         lock = copy.deepcopy(LOCK)
@@ -507,7 +494,7 @@ class BuildArgumentTests(Base):
     def test_the_argv_has_no_mount_no_repository_no_home_and_no_credentials(self):
         for kind, extra in (('userspace', {}), ('browsers', {'playwright_lock': LockReaderTests.playwright_lock(None)})):
             argv = images.build_argv(kind, containerfile='/s/Containerfile', context='/s/ctx', tag='localhost/x:y',
-                                     lock=LOCK, canary=(41000, 'ab' * 16), **extra)
+                                     lock=LOCK, **extra)
             self.assertEqual(argv[0], 'build')
             for word in argv:
                 self.assertNotIn(word, ('-v', '--volume', '--mount', '--privileged', '--network=host', '--userns=host',
@@ -516,11 +503,10 @@ class BuildArgumentTests(Base):
                 self.assertNotRegex(word, r'(?i)npmrc|\.ssh|HOME=|/home/|token|password|auth')
             self.assertIn('--pull=never', argv)
             self.assertIn('--no-cache', argv)
-            self.assertIn(f'--network={images.BUILD_NETWORK}', argv)          # (the network word images.py writes: the pasta one, pinned in test_images_nonet; `none` in a stubbed test)
+            self.assertIn('--network=none', argv)          # (the one network a build may have now; test_images_nonet pins that no pasta word is left)
             self.assertIn('--no-hosts', argv)
             self.assertIn('--http-proxy=false', argv)
-            self.assertIn('NETWORK_CANARY=required', argv)
-            self.assertIn('CANARY_PORT=41000', argv)
+            self.assertNotIn('NETWORK_CANARY=required', argv)
             self.assertEqual(argv[-1], '/s/ctx')
         self.assertIn('PLAYWRIGHT_VERSION=1.65.1', argv)
 
@@ -840,11 +826,11 @@ class BuildTests(Base):
         host, _record = self.build()
         steps = [step_name(call) for call in host.calls]
         # the first `tag` puts the build's own tag onto the ID it names, which the host runner accepts only for an ID the build's --iidfile gave
-        self.assertEqual(steps, ['pull', 'build', 'image inspect', 'tag', 'image mount', 'image inspect', 'image unmount', 'tag', 'rmi'])
-        pull, build = host.calls[0], host.calls[1]
-        self.assertEqual(pull[-1], images.base_reference(self.lock))
+        self.assertEqual(steps, ['build', 'image inspect', 'tag', 'image mount', 'image inspect', 'image unmount', 'tag', 'rmi'])
+        build = host.calls[0]
+        self.assertNotIn('pull', [call[0] for call in host.calls], 'the base is never pulled: no networked step runs until the egress relay lands')
         self.assertIn('--pull=never', build)
-        self.assertIn(f'--network={images.BUILD_NETWORK}', build)
+        self.assertIn('--network=none', build)
         self.assertEqual(host.tree_calls[0][0], '--cat')
         self.assertEqual([call[0] for call in host.tree_calls], ['--cat', '--cat', '--cat', '--entries'])
 
@@ -958,7 +944,7 @@ class BuildTests(Base):
         host = FakeHost(self.host_dir, specs=[userspace_files(userspace_lock(expected_set_hash()))])
         record = build_image('userspace', host=host, directory=self.directory, lock=lock, initialize=True)
         self.assertEqual(record['package_set_sha256'], expected_set_hash())
-        self.assertEqual([word for word in host.calls[1] if word.startswith('PACKAGE_SET_SHA256=')], ['PACKAGE_SET_SHA256=unlocked'])
+        self.assertEqual([word for word in host.calls[0] if word.startswith('PACKAGE_SET_SHA256=')], ['PACKAGE_SET_SHA256=unlocked'])
 
     def test_the_default_directory_is_the_validated_persistent_one_and_gets_the_marker(self):
         host = FakeHost(self.host_dir, specs=[userspace_files()])
@@ -992,7 +978,7 @@ def stat_mode(path):
 
 
 class CanaryTests(Base):
-    """The host-side listener and what the build does with it (the listener code runs for real, on loopback)."""
+    """The host-side listener (its code runs for real, on loopback). No build starts it now: a build has no network (the egress relay brings the next one)."""
 
     def connect(self, port, host='127.0.0.1'):
         import socket
@@ -1059,26 +1045,19 @@ class CanaryTests(Base):
         self.assertNotIn('subprocess', images.CANARY_LISTENER)
         self.assertNotIn('exec(', images.CANARY_LISTENER)
 
-    def test_a_build_that_reaches_the_listener_fails_even_if_the_build_itself_passes(self):
-        host = FakeHost(self.tmp, specs=[userspace_files()])
-        host.connect_on_build = True
-        with self.assertRaisesRegex(CheckError, 'reached the host canary listener'):
-            build_image('userspace', host=host, directory=self.directory, lock=userspace_lock())
-        self.assertEqual(host.images, {})
-        with self.assertRaises(ImageMissing):
-            images.local_record('userspace', self.directory, userspace_lock())
-
     def test_a_failed_build_and_a_hit_report_both(self):
         host = FakeHost(self.tmp, specs=[userspace_files()], build_fails=True)
         with self.assertRaisesRegex(CheckError, 'network canary'):
             build_image('userspace', host=host, directory=self.directory, lock=userspace_lock())
 
-    def test_a_clean_run_passes_the_canary_and_records_nothing_about_it(self):
+    def test_a_build_starts_no_listener_and_carries_no_canary_words(self):
         host = FakeHost(self.tmp, specs=[userspace_files()])
         record = build_image('userspace', host=host, directory=self.directory, lock=userspace_lock())
         self.assertNotIn('canary', json.dumps(record))
         build_words = next(call for call in host.calls if call[0] == 'build')
-        self.assertTrue(any(word.startswith('CANARY_NONCE=') for word in build_words))
+        self.assertFalse(any(word.startswith(('CANARY_NONCE=', 'CANARY_PORT=', 'NETWORK_CANARY=')) for word in build_words))
+        self.assertEqual(host.listener_runs, [], 'no listener was started')
+        self.assertNotIn('pull', [call[0] for call in host.calls], 'nothing was pulled')
 
     def test_the_canary_directory_is_private_and_removed(self):
         host = FakeHost(self.tmp, specs=[userspace_files()])
@@ -1481,22 +1460,23 @@ class RealPodmanProbe(RealBase):
         self.assertEqual(images.unowned_problems('userspace', listing), [])
         self.assertEqual(listing, (ROOT / 'tools/dashboard/fixtures/images/unowned-userspace.txt').read_text())
 
-    def tamper(self, command):
-        name = box.probe_name('tamper')
-        container = self.host.create_container(support.tamper_create(name, self.record['id'], command), timeout=60)          # the exact ID, kept until removed
-        try:
-            started = self.host.raw_podman(['start', '--attach', container], timeout=120)
-            self.assertEqual(started.status, 0, started.stderr)
-            committed = self.host.raw_podman(['commit', container], timeout=120)
-            self.assertEqual(committed.status, 0, committed.stderr)
-            tampered = committed.stdout.decode().strip().removeprefix('sha256:')
-            self.created.append(tampered)
-            return tampered
-        finally:
-            self.host.remove_container(container)          # on every path, by the exact ID
+    def tamper(self):
+        """A derived image of the verified one that has `/etc/ld.so.preload`: a no-network, no-pull build whose Containerfile is `FROM <the local image ID>` and one
+        `RUN` (no writable box is needed). Its ID is recorded for removal as soon as it is known; nothing else is created (no container, no intermediate image)."""
+        base = self.state / f'tamper-{secrets.token_hex(6)}'
+        context = base / 'context'
+        context.mkdir(parents=True)
+        containerfile = support.write_tamper_containerfile(base / 'Containerfile', self.record['id'])
+        tag = box.probe_tag('tamper')
+        built = self.host.podman(support.tamper_build(tag, containerfile, context, base / 'image.iid'), timeout=900, cwd=str(context))
+        self.assertEqual(built.status, 0, built.stderr[-800:])
+        tampered = images.inspect_id(self.host, tag)
+        self.assertIsNotNone(tampered)
+        self.created.append(tampered)
+        return tampered
 
-    def test_an_extra_ld_so_preload_changes_the_tree_hash_and_is_named(self):
-        tampered = self.tamper(['/usr/bin/touch', '/etc/ld.so.preload'])
+    def test_an_extra_ld_so_preload_changes_the_tree_hash_is_named_and_verification_refuses_the_image(self):
+        tampered = self.tamper()
         mount = images.mount_image(self.host, tampered)
         try:
             changed = images.hash_mounted(self.host, mount)
@@ -1506,6 +1486,10 @@ class RealPodmanProbe(RealBase):
         self.assertNotEqual(changed, self.record['tree_hash'])
         recorded = images.read_entries(self.state, self.record['id'])
         self.assertEqual(images.entry_difference(recorded, listing).count('etc/ld.so.preload'), 1)
+        # verification: a record that names the tampered image (with the verified tree and listing) and the probe's scratch tag moved onto it (only a probe tag is moved);
+        # the verified image gets the tag back, and what the probe made is removed on every path (support.verification_refuses)
+        message = support.verification_refuses(self.host, self.record, tampered, recorded, images.tag_for('userspace'), self.created)
+        self.assertRegex(message, r'images\.json|config')
 
     def test_a_changed_image_config_is_detected_by_the_config_hash(self):
         name = box.probe_name('tampercfg')

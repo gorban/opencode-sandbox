@@ -1,4 +1,4 @@
-"""Regression tests for S4 round 24 (the external security audit of PR 235, P2-1 and comment 1).
+"""Regression tests for S4 round 24 (an external review of PR 235, P2-1 and comment 1).
 
 P2-1: `check_name_spoofing` did not look at `environment:` or `secrets` in a workflow other than the two dashboard files, so a job added to
 `ci-baselines.yml` (push and schedule) with `environment: sonar-analysis` and `${{ secrets.SONAR_TOKEN }}` passed every judge. Now, in every

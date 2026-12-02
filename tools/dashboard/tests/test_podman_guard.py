@@ -251,8 +251,8 @@ class Forbidden(Base):
                     ['--root', '/tmp', '--runroot', storage.runroot], ['--root', HOME, '--runroot', storage.runroot]):
             self.assertRefused([*bad, 'ps'], scratch=True)
 
-    def test_pull_only_by_digest(self):
-        self.assertAllowed(['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64])
+    def test_no_pull_at_all_until_the_egress_relay_lands(self):
+        self.assertRefused(['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], 'egress relay')            # no pull until the relay lands: not even by digest
         for ref in ('docker.io/library/ubuntu:latest', 'docker.io/library/ubuntu', 'localhost/devbox:latest',
                     'docker.io/library/ubuntu@sha256:' + 'a' * 63, 'docker.io/library/ubuntu:latest@sha256:' + 'a' * 64):
             self.assertRefused(['pull', ref])
@@ -1022,20 +1022,19 @@ class Allowed(Base):
         self.assertAllowed(['image', 'ls'])
         self.assertAllowed(['images'])
         self.assertAllowed(['inspect', IMAGE_ID])
-        self.assertAllowed(['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64])
+        self.assertRefused(['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], 'egress relay')
         self.assertAllowed(['tag', IMAGE_ID, OWN_TAG])
         self.assertAllowed(['rmi', BUILD_TAG])
 
     def test_the_real_build_argv_of_images_py(self):
         persistent = box.default_persistent() + '/build/image-abc'
-        words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG,
-                                  canary=(1234, 'ab' * 8), iidfile=persistent + '.iid')
+        words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG, iidfile=persistent + '.iid')
         os.makedirs(os.path.dirname(persistent), exist_ok=True)
         pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
-        self.assertRefused(words, 'egress relay')                                           # the build network images.py writes is the pasta one: no networked build runs
-        self.assertAllowed([w.replace('--network=' + images.BUILD_NETWORK, box.NETWORK_NONE) for w in words])      # the same build with no network is the guard's shape still
+        self.assertIn('--network=none', words)                                                  # images.py writes no network but none now
+        self.assertAllowed(words)
         self.assertIn(IMAGE_ID, box.registry_contents()['images'])
         self.assertIn(BUILD_TAG, box.registry_contents()['tags'])
 
@@ -1887,10 +1886,11 @@ class ExecutorTable(Base):
     def test_the_small_closed_programs_have_one_argv_shape_each(self):
         box.check_program(['/usr/bin/sleep', '30'])
         box.check_program(['/usr/bin/grep', '-E', '^a'])
-        box.check_program(['/usr/bin/dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\n'])
+        box.check_program(['/usr/bin/dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\\n'])          # a backslash and an n: dpkg-query's own escape (man dpkg-query), as images tests pass it
         for argv in (['/usr/bin/sleep'], ['/usr/bin/sleep', '-1'], ['/usr/bin/sleep', '1', '2'], ['/usr/bin/sleep', 'infinity'],
                      ['/usr/bin/grep', '-E', '-f', '/etc/shadow'], ['/usr/bin/grep', '-E', 'x', '/etc/shadow'], ['/usr/bin/grep', 'x'],
-                     ['/usr/bin/grep', '-E', '--include=x', 'y'], ['/usr/bin/dpkg-query', '-L', 'x'], ['/usr/bin/dpkg-query', '-W', '-f=x']):
+                     ['/usr/bin/grep', '-E', '--include=x', 'y'], ['/usr/bin/dpkg-query', '-L', 'x'], ['/usr/bin/dpkg-query', '-W', '-f=x'],
+                     ['/usr/bin/dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\n'], ['/usr/bin/dpkg-query', '-W', '-f=${Package} ${Version} ${Architecture}\\n\\n']):
             self.refused(argv, 'sleep|grep|dpkg|closed table')
 
     def test_the_signature_check_and_the_bounded_curl_are_the_one_form_toolchain_uses(self):
@@ -2221,6 +2221,7 @@ class ExecutorTable(Base):
         """Re-review 7 P2-1: the tests' row ran the remover and the canary listener on any directory (it deleted other lanes' scratch, wrote `ready` into
         home). One judgement, `_check_pinned`, for `podman unshare` and for the interpreter alone."""
         recorded = box.make_scratch_dir('oc-box-real-')
+        self.addCleanup(shutil.rmtree, recorded, True)
         info = os.lstat(recorded)
         stranger = tempfile.mkdtemp(prefix='oc-box-real-', dir='/tmp')                    # made by something else: this process never recorded it
         self.addCleanup(shutil.rmtree, stranger, True)
@@ -2497,15 +2498,15 @@ class NetworksAndBuilds(Base):
         self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=none', IMAGE_ID, 'x'])
 
     def test_a_build_network_is_none_and_images_pys_pasta_build_network_is_refused_by_name(self):
-        self.assertEqual(images.BUILD_NETWORK, 'pasta:--map-guest-addr,none')           # what images.py (S1) still writes for a build: no networked build runs until the egress relay lands
-        for network in ('pasta', 'host', 'bridge', 'pasta:--map-gw', 'pasta:-T,auto', 'slirp4netns', 'container:x', 'pasta:--map-guest-addr,none,--map-gw', images.BUILD_NETWORK,
+        self.assertFalse(hasattr(images, 'BUILD_NETWORK'), 'images.py names no build network any more')
+        for network in ('pasta', 'host', 'bridge', 'pasta:--map-gw', 'pasta:-T,auto', 'slirp4netns', 'container:x', 'pasta:--map-guest-addr,none,--map-gw', 'pasta:--map-guest-addr,none',
                         'pasta:--map-guest-addr,none,--outbound-if4,eth0,--ipv4-only'):
             self.assertRefused(['build', '--pull=never', f'--network={network}', '--tag', BUILD_TAG, '--file', self.cf, self.top], 'egress relay')
         self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top])
 
     def test_the_logical_build_network_images_py_writes_is_refused_before_the_guard_and_nothing_is_started(self):
         """images.py names the pasta build network as `pasta:--map-guest-addr,none`; `box.host_command` (the one builder) refuses that word of a build, so no networked build reaches Podman."""
-        logical = ['build', '--pull=never', f'--network={images.BUILD_NETWORK}', '--tag', BUILD_TAG, '--file', self.cf, self.top]
+        logical = ['build', '--pull=never', box.IMAGE_BUILD_NETWORK, '--tag', BUILD_TAG, '--file', self.cf, self.top]
         before = self.calls()
         with self.assertRaisesRegex(box.BoxError, 'egress relay'):
             self.go(logical)
@@ -2546,9 +2547,8 @@ class NetworksAndBuilds(Base):
         pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
-        words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG,
-                                  canary=(1234, 'ab' * 8), iidfile=persistent + '.iid')
-        self.assertAllowed([w.replace('--network=' + images.BUILD_NETWORK, box.NETWORK_NONE) for w in words])
+        words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG, iidfile=persistent + '.iid')
+        self.assertAllowed(words)
         self.assertAllowed(['tag', IMAGE_ID, OWN_TAG])
 
 
@@ -2562,6 +2562,7 @@ class RemoverMounts(Base):
 
     def test_a_directory_on_another_device_is_not_entered_and_the_run_stops(self):
         top = box.make_scratch_dir('oc-box-real-')
+        self.addCleanup(shutil.rmtree, top, True)
         os.makedirs(top + '/keep/inner')
         pathlib.Path(top + '/keep/inner/f').write_text('x')
         os.makedirs(top + '/plain')
@@ -2622,6 +2623,7 @@ class StaleScratch(Base):
 
     def test_everything_else_is_left_alone(self):
         mine = box.make_scratch_dir('oc-box-scratch-')                                    # made by this process: has a marker of a live process
+        self.addCleanup(shutil.rmtree, mine, True)
         os.utime(mine, (time.time() - 3 * self.DAY,) * 2)
         alive = self.make('oc-box-real-' + secrets.token_hex(4) + 'liv', pid=os.getpid(), start=box._start_ticks(os.getpid()))
         reused = self.make('oc-box-real-' + secrets.token_hex(4) + 'reu', pid=os.getpid(), start=box._start_ticks(os.getpid()) + 1)
@@ -2701,6 +2703,7 @@ class StaleScratch(Base):
 
     def test_every_scratch_directory_this_lane_makes_carries_the_marker(self):
         made = box.make_scratch_dir('oc-box-scratch-')
+        self.addCleanup(shutil.rmtree, made, True)
         record = box._read_owner_marker(made)
         self.assertEqual((record['uid'], record['pid'], record['start']), (os.getuid(), os.getpid(), box._start_ticks(os.getpid())))
         self.assertLess(abs(record['created'] - time.time()), 60)

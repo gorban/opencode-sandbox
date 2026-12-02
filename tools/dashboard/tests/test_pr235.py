@@ -1,4 +1,4 @@
-"""PR-235 round (external Security audit at 584e29d, and the review that followed): what the audit found in box.py, one test per claim.
+"""PR-235 round (an external security review at 584e29d, and the review that followed): what it found in box.py, one test per claim.
 
 P3-1         the audit hook refuses a UNIX-socket client outside a scratch directory while the kill switch is on;
 P3-2         the account's persistent directory is not touched under the kill switch (the sentinel is tests/test_zzz_home_sentinel.py);

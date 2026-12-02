@@ -83,8 +83,10 @@ APP_REL = ('apps', 'dashboard')
 # host); a common egress relay, shared with the opencode sandboxes, is planned separately (docs/prds/prd_l1.md) and lands in a later PR. Until it does, no networked step runs: the three steps that
 # had the pasta network (`resolve`, `refresh-install`, `canary-pasta`) are not in the step table and are refused by name here, the guard admits `--network=none` and nothing else (a build included),
 # `box.py image build` and `box.py refresh-docs` refuse before they start, and there is no flag or environment variable that re-enables any of it. Nothing of the pasta machinery (outbound
-# binding, the default-route detection, the canary's pasta box and its wildcard listener) is kept: the relay PR will bring the network it needs, and a network of this lane is a thing to be built
-# and reviewed again, not to be found here.
+# binding, the default-route detection, the canary's pasta box and its wildcard listener) is kept in THIS file: the relay PR will bring the network it needs, and a network of this lane is a thing to be built
+# and reviewed again, not to be found here. images.py (S1) no longer names a build network or pulls a base: its build is `--network=none` and its `CanaryListener` is started by nothing. The refusals here do not
+# depend on that and stay until the relay PR replaces them: the word images.py used to write (`IMAGE_BUILD_NETWORK`) is refused by `refuse_networked_build` and the guard, `pull` is refused by the guard and by
+# `check_host_podman`, and `HostRunner.canary_listener` (the pinned listener images.py's class asks for) runs no code but that one.
 NETWORK_NONE = '--network=none'
 NETWORKED_STEPS = ('resolve', 'refresh-install', 'canary-pasta')
 NETWORKED_REFUSAL = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the pasta network has no outbound filter, so a box with a network could reach the host and its '
@@ -1222,6 +1224,35 @@ def _option(token):
     return name, (value if eq else None)
 
 
+# Which options of a Podman call may be given more than once (S-P3-1 a). Podman reads a repeated single-value option as "the last one wins", so a second `--pull`, `--network`, `--memory` or `--file` after the
+# one the guard judged would replace it; every option that is not a list is refused when repeated, for every subcommand. The list options are the ones whose repeat ADDS an entry and is judged entry by entry:
+# an environment variable, a mount, a label, a tmpfs, a security option, a dropped capability, a build argument, a build tag, a commit change and a `ps`/`images` filter.
+_REPEATABLE = {
+    'run': frozenset(('--env', '--volume', '--label', '--tmpfs', '--security-opt', '--cap-drop')),
+    'build': frozenset(('--label', '--tag', '--build-arg')),
+    'commit': frozenset(('--change',)),
+    'ps': frozenset(('--filter',)), 'images': frozenset(('--filter',)),
+}
+_REPEATABLE['create'] = _REPEATABLE['run']
+_SHORT_OPTIONS = {'-m': '--memory', '-w': '--workdir', '-i': '--interactive', '-q': '--quiet', '-a': '--all', '-e': '--env', '-v': '--volume', '-c': '--change'}
+_SHORT_BY_CALL = {'build': {'-f': '--file', '-t': '--tag'}, 'rm': {'-f': '--force', '-t': '--time'}, 'rmi': {'-f': '--force'},
+                  'ps': {'-f': '--filter'}, 'images': {'-f': '--filter'}}
+
+
+def _canonical_option(name, option):
+    return _SHORT_BY_CALL.get(name, {}).get(option) or _SHORT_OPTIONS.get(option) or ('--format' if option == '-f' else option)
+
+
+def _no_repeats(options, name):
+    allowed = _REPEATABLE.get(name, frozenset())
+    seen = set()
+    for option, _ in options:
+        canonical = _canonical_option(name, option)
+        if canonical in seen and canonical not in allowed:
+            guard_refuse(f'`{name}` is given {ascii(canonical)} twice: the last one would win in Podman, and the guard judged the first (only a list option may repeat)')
+        seen.add(canonical)
+
+
 def _parse(tail, table, *, name, state_changing=False, first_positional_ends=False):
     """Split `tail` into options and positionals by `table` ({option: 'b' boolean | 'v' takes a value}). An option that is
     not in the table is refused (so is `-a`/`--all`/`--latest`/`-l` in a state-changing subcommand, by name, first).
@@ -1279,6 +1310,7 @@ def _parse(tail, table, *, name, state_changing=False, first_positional_ends=Fal
                 options.append((short, tail[i]))
             break
         i += 1
+    _no_repeats(options, name)
     return options, positionals
 
 
@@ -1364,11 +1396,8 @@ def _read_only(table, *, targets=None):
 
 
 def _check_pull(tail, name):
-    """Only a reference pinned by digest (what images.py pulls): a tag would move the operator's own."""
-    options, positionals = _parse(tail, {'-q': 'b', '--quiet': 'b'}, name=name)
-    _need(1, positionals, name)
-    if not DIGEST_REF.fullmatch(positionals[0]):
-        guard_refuse(f'pull of {ascii(positionals[0])}: only name@sha256:<64 hex>')
+    """No pull: it fetches from a registry (and with a caller-chosen `http_proxy`, from anywhere) on the host's network. images.py pulled its base by digest; its build is refused until the egress relay lands, so nothing asks."""
+    guard_refuse(NETWORKED_REFUSAL + ' (asked for: pull; a pull fetches from a registry, and no host call fetches until the relay lands)')
 
 
 def _check_tag(tail, name):
@@ -1487,6 +1516,10 @@ def _check_run(tail, name, scratch):
     for option, value in options:
         if option == '--network' and not _network_ok(value):
             guard_refuse(NETWORKED_REFUSAL + f' (`{name} --network={ascii(value)}`)')
+        elif option == '--http-proxy' and value != 'false':
+            guard_refuse(f'`{name} --http-proxy` is `--http-proxy=false` (no host proxy variable enters a box)')
+        elif option == '--read-only' and value not in (None, 'true'):
+            guard_refuse(f'`{name} --read-only={ascii(value)}`: the root file system of a box is read-only')
         elif option == '--security-opt' and value != 'no-new-privileges':
             guard_refuse(f'`{name} --security-opt={ascii(value)}`: no-new-privileges only')
         elif option in ('-v', '--volume'):
@@ -1524,24 +1557,39 @@ _PINNED_IMAGE = re.compile(r'[^\s@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{6
 _MOUNT_TYPES = ('bind', 'cache', 'tmpfs')
 
 
-def _logical_lines(text):
-    """The instructions of a Containerfile as the builder joins them: lines end at `\\n` only (the text has no other line separator, see containerfile_problem), a line that ends in a backslash continues on the next,
-    comment lines inside a continuation are dropped. A guess at the builder's parser, used only by the rules that cannot be words (ADD, FROM, COPY, RUN --mount); the words that matter most are refused without it."""
-    lines, pending = [], ''
+# The one heredoc form the committed Containerfiles use: `RUN [--mount=...] <<'TAG'`. Its body is shell text: a line continuation inside it is the shell's, and an instruction keyword at the start of one of its lines is not an
+# instruction. Nothing else is a heredoc to this reader (an unquoted or `<<-` form is read as ordinary lines, so every line of it is judged as an instruction line, which can only refuse more).
+_HEREDOC_RUN = re.compile(r"RUN(?:\s+--mount=\S+)*\s+<<'([A-Za-z_][A-Za-z0-9_]*)'", re.IGNORECASE)
+
+
+def _instruction_lines(text):
+    """(instructions, problem). The instruction lines of a Containerfile, one per physical line, with no continuation joined: a line that ends in a backslash outside a heredoc body is refused, so `AD\\` newline `D https://...`,
+    `FR\\` newline `OM remote`, a URL or an option split over two lines cannot be read differently by the builder (which deletes the backslash and the newline and joins the text with nothing between).
+    Comment and empty lines are skipped. A heredoc body (the form above) is skipped for the instruction rules, ends at the first line that is the tag once stripped, and may carry continuations."""
+    lines, body = [], None
     for raw in text.split('\n'):
         stripped = raw.strip()
-        if not pending and (not stripped or stripped.startswith('#')):
+        if body is not None:
+            if stripped == body:
+                body = None
             continue
-        if pending and stripped.startswith('#'):
+        if not stripped or stripped.startswith('#'):
             continue
         if stripped.endswith('\\'):
-            pending += stripped[:-1] + ' '
-            continue
-        lines.append(pending + stripped)
-        pending = ''
-    if pending:
-        lines.append(pending)
-    return lines
+            return lines, 'it has a line continuation outside a heredoc body (an instruction, a URL or an option split over lines is read differently by the builder)'
+        lines.append(stripped)
+        found = _HEREDOC_RUN.fullmatch(stripped.rstrip())
+        if found:
+            body = found.group(1)
+    return lines, None
+
+
+def _earlier_stage(source, stages, froms):
+    """`--from=SOURCE` of a COPY or a RUN --mount names a stage that is already built: a number below the index of the current stage (the stages before it), or an alias of one of those. `stages` maps an alias to its
+    stage's index; `froms` is the number of FROM lines read so far (the current stage is number `froms - 1`)."""
+    if source.isdigit():
+        return int(source) < froms - 1
+    return source in stages and stages[source] < froms - 1
 
 
 def containerfile_problem(data):
@@ -1552,7 +1600,8 @@ def containerfile_problem(data):
     build's own `--network=none` does not bind a per-instruction option); an empty or blank line right after a line-continuation backslash (the builder skips it and goes on); a parser directive (`# syntax=` fetches a
     front end, `# escape=` changes the continuation character) at any line start.
 
-    Refused with the best parse the guard has, on top of that: an `ADD` that fetches (a `scheme://` or `git@` source, a `.git` source, `--checksum`, `--keep-git-dir`, or a `$` that could name one), a `FROM` that is not
+    Refused with the best parse the guard has, on top of that (one physical line is one instruction: a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them, so an
+    instruction, a URL or an option cannot be split in a way the builder joins differently): an `ADD` or a `COPY` that fetches (a `scheme://` or `git@` source, a `.git` source, `--checksum`, `--keep-git-dir`, or a `$` that could name one), a `FROM` that is not
     `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage or a number, a `RUN` option that is not `--mount`, and a `RUN --mount` whose type is not
     bind, cache or tmpfs or whose `from` is not an earlier stage. The committed Containerfiles of images.py (a pinned `FROM`, `COPY` into a `scratch` stage, `RUN --mount=type=bind,from=<stage>`) pass."""
     try:
@@ -1576,8 +1625,11 @@ def containerfile_problem(data):
         return 'it has an empty line right after a line continuation'
     if _PARSER_DIRECTIVE.search(text):
         return 'it carries a parser directive (`# syntax=` or `# escape=`)'
-    stages = set()
-    for line in _logical_lines(text):
+    instructions, problem = _instruction_lines(text)
+    if problem:
+        return problem
+    stages, froms = {}, 0
+    for line in instructions:
         words = line.split()
         onbuild = False
         while words and words[0].upper() == 'ONBUILD':
@@ -1591,25 +1643,25 @@ def containerfile_problem(data):
             if onbuild or flags or not plain:
                 return 'a FROM with an option (or on build) is not one this lane writes'
             reference = plain[0]
-            if reference.lower() != 'scratch' and reference.lower() not in stages and not _PINNED_IMAGE.fullmatch(reference):
+            if reference.lower() != 'scratch' and not (reference.lower() in stages and stages[reference.lower()] < froms) and not _PINNED_IMAGE.fullmatch(reference):
                 return f'FROM {ascii(reference)} names an image that is neither `scratch`, an earlier stage nor pinned by digest'
+            froms += 1
             if len(plain) >= 3 and plain[1].upper() == 'AS':
-                stages.add(plain[2].lower())
-        elif instruction == 'ADD':
+                stages[plain[2].lower()] = froms - 1
+        elif instruction in ('ADD', 'COPY'):
             if '$' in line:
-                return 'an ADD with a variable source (it could name a URL)'
+                return f'an {instruction} with a variable (it could name a URL, a stage or an image)'
             if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?:#|$)', w, re.IGNORECASE) for w in args):
-                return 'an ADD of a remote or git source'
+                return f'an {instruction} of a remote or git source'
             if any(w.lower().split('=', 1)[0] in ('--checksum', '--keep-git-dir') for w in args):
-                return 'an ADD with --checksum or --keep-git-dir (they exist for remote sources)'
-        elif instruction == 'COPY':
-            for index, word in enumerate(args):
-                if not word.startswith('--'):
-                    break
-                if word.lower().split('=', 1)[0] == '--from':
-                    source = word.partition('=')[2].lower()
-                    if not (source.isdigit() or source in stages):
-                        return f'COPY {ascii(word)} copies from something that is not an earlier stage'
+                return f'an {instruction} with --checksum or --keep-git-dir (they exist for remote sources)'
+            if instruction == 'COPY':
+                for word in args:
+                    if not word.startswith('--'):
+                        break
+                    if word.lower().split('=', 1)[0] == '--from':
+                        if not _earlier_stage(word.partition('=')[2].lower(), stages, froms):
+                            return f'COPY {ascii(word)[:40]} copies from something that is not an earlier stage'
         elif instruction == 'RUN':
             for word in args:
                 if not word.startswith('--'):
@@ -1619,12 +1671,11 @@ def containerfile_problem(data):
                     return f'a RUN with the option {ascii(name.lower())[:30]} (only --mount is one this lane writes)'
                 if '$' in value or _REMOTE_SOURCE.search(value):
                     return 'a RUN --mount with a variable or a URL'
-                fields = dict(part.partition('=')[::2] for part in value.split(',') if '=' in part)
-                kind = fields.get('type', fields.get('Type', 'bind')).lower()
+                fields = {key.strip().lower(): item.strip() for key, _, item in (part.partition('=') for part in value.split(',')) if item or key}
+                kind = fields.get('type', 'bind').lower()
                 if kind not in _MOUNT_TYPES:
                     return f'a RUN --mount of type {ascii(kind)[:20]} (bind, cache and tmpfs only)'
-                origin = fields.get('from', '').lower()
-                if origin and not (origin.isdigit() or origin in stages):
+                if 'from' in fields and not _earlier_stage(fields['from'].lower(), stages, froms):
                     return 'a RUN --mount with `from` set to something that is not an earlier stage'
     return None
 
@@ -1646,6 +1697,8 @@ def _check_build(tail, name):
     for option, value in options:
         if option == '--network' and not _network_ok(value):
             guard_refuse(NETWORKED_REFUSAL + f' (`build --network={ascii(value)}`)')
+        elif option == '--http-proxy' and value != 'false':
+            guard_refuse('`build --http-proxy` is `--http-proxy=false` (no host proxy variable enters a build)')
     _one_network_none(options, name)
     _need(1, positionals, name)
     _workdir_ok(positionals[0])
@@ -1655,6 +1708,8 @@ def _check_build(tail, name):
     files = [v for o, v in options if o in ('-f', '--file')]
     if len(files) != 1 or files[0] == '-':
         guard_refuse('a build reads one Containerfile from a file (`--file PATH`), never from stdin: the guard reads the file and judges it (RUN --network, RUN --security), and a stream it cannot read is not judged')
+    if files[0].lower().endswith('.in'):
+        guard_refuse('a Containerfile named *.in is run through cpp by Podman (`#include` and `#define` add text the guard never read): refused, whatever its case')
     _workdir_ok(files[0])
     _containerfile_ok(files[0])
     for option, value in options:
@@ -2620,7 +2675,8 @@ def _check_grep(words):
 
 
 def _check_dpkg_query(words):
-    if words[1:] != ['-W', '-f=${Package} ${Version} ${Architecture}\n']:
+    """`dpkg-query` reads the escape `\\n` (a backslash and an n) in a format string itself (man dpkg-query, "-f"): that one form is the listing, not a literal newline character."""
+    if words[1:] != ['-W', '-f=${Package} ${Version} ${Architecture}\\n']:
         guard_refuse('dpkg-query is the one `-W -f=...` listing the tests compare')
 
 
@@ -3162,6 +3218,8 @@ def check_build_args(args):
                 ok = BUILD_TAG.fullmatch(value) is not None
             elif word in ('--file', '--iidfile'):
                 ok = BUILD_PATH.fullmatch(value) is not None
+                if word == '--file' and value.lower().endswith('.in'):
+                    refuse('refused: a Containerfile named *.in is run through cpp by Podman (#include and #define add text nobody read): refused')
             else:
                 name, _, text = value.partition('=')
                 ok = name in BUILD_ARG_NAMES and name not in build_args and BUILD_ARG_VALUE.fullmatch(text) is not None
@@ -3185,7 +3243,9 @@ def check_host_podman(args):
     head = args[:1]
     if head == ['image'] and args[1:2] in (['inspect'], ['exists'], ['ls'], ['rm']):
         return
-    if head in (['pull'], ['rmi'], ['tag'], ['images'], ['inspect']):
+    if head == ['pull']:
+        refuse_networked('pull')                                  # a pull fetches from a registry: no host call fetches until the egress relay lands
+    if head in (['rmi'], ['tag'], ['images'], ['inspect']):
         return
     if head == ['unshare'] and len(args) == 5 and args[1] == '/usr/bin/podman' and args[2] == 'image' \
             and args[3] in ('mount', 'unmount') and IMAGE_ID.fullmatch(args[4]):

@@ -110,7 +110,6 @@ class RealProbesFollowTheMachine(guard.Base):
         self.answer('')
         step('read a file of the image', images.cat_mounted, host, mount, images.UNOWNED_LIST)
         step('unmount', images.unmount_image, host, IMAGE_ID)
-        step('pull of the base', images.pull_base, host, lock)
         step('canary listener', host.canary_listener, images.CANARY_LISTENER, [str(top / 'canary'), '30000', 'ab' * 16, '127.0.0.1', '5'], timeout=20)
         with open(self.iid, 'w') as stream:                                           # the build: the real build_one, its --iidfile and its tag
             stream.write(IMAGE_ID + '\n')
@@ -118,30 +117,25 @@ class RealProbesFollowTheMachine(guard.Base):
         images.SEEN_IMAGE_IDS.clear()
         self.addCleanup(images.SEEN_IMAGE_IDS.clear)
         created = images.Created(host)
-        with support.none_network_build():                    # (a build on the pasta network is refused for now: test_images_nonet)
-            step('build', images.build_one, 'userspace', host, context=top, containerfile=top / 'Containerfile', lock=lock, playwright_lock=None,
-                 created=created, canary=(30000, 'ab' * 16))
-        name = box.probe_name('tamper')                                                  # the tamper probe: create (its ID), start, commit, rm by ID, rmi the commit
-        container = host.create_container(support.tamper_create(name, IMAGE_ID, ['/usr/bin/touch', '/etc/ld.so.preload']), timeout=20)
-        results = [('tamper start', host.raw_podman(['start', '--attach', container], timeout=20))]
-        results.append(('tamper commit', host.raw_podman(['commit', container], timeout=20)))
-        results.append(('tamper rm', host.raw_podman(['rm', '--force', container], timeout=20)))
-        host.containers.remove(container)
-        results.append(('rmi of the commit', host.podman(['rmi', IMAGE_ID], timeout=20)))
+        step('build', images.build_one, 'userspace', host, context=top, containerfile=top / 'Containerfile', lock=lock, playwright_lock=None,
+             created=created)
+        (top / 'tamper').mkdir(exist_ok=True)                                            # the tamper probe: a no-network, no-pull build FROM the local image ID, then rmi by ID
+        containerfile = support.write_tamper_containerfile(top / 'tamper' / 'Containerfile', IMAGE_ID)
+        results = [('tamper build', host.podman(support.tamper_build(box.probe_tag('tamper'), containerfile, top / 'tamper', top / 'tamper' / 'image.iid'), timeout=20))]
+        results.append(('rmi of the tampered image', host.podman(['rmi', IMAGE_ID], timeout=20)))
         name = box.probe_name('tampercfg')                                               # the config probe: create, commit with changes, rm by ID
         container = host.create_container(support.config_create(name, IMAGE_ID), timeout=20)
         results.append(('config commit', host.raw_podman(support.config_commit(container), timeout=20)))
         results.append(('config rm', host.raw_podman(['rm', '--force', container], timeout=20)))
         host.containers.remove(container)
         variant = box.probe_tag('variant')                                               # the libatomic probe: a build, a run, an rmi
-        with support.none_network_build():
-            results.append(('variant build', host.podman(support.variant_build(variant, top / 'Containerfile', top), timeout=20)))
+        results.append(('variant build', host.podman(support.variant_build(variant, top / 'Containerfile', top), timeout=20)))
         results.append(('libatomic run', host.raw_podman([*support.libatomic_flags(str(top / 'node')), variant, 'node', '--version'], timeout=20)))
         results.append(('variant rmi', host.raw_podman(['rmi', variant], timeout=20)))
         for label, result in results:
             with self.subTest(label):
                 self.assertEqual(result.status, 0, result.stderr)
-        self.assertEqual(len(steps), 9)
+        self.assertEqual(len(steps), 8)
 
     def test_every_host_call_of_the_real_probes_is_built_for_the_machine_and_passes_the_guard(self):
         for inside in (False, True):
@@ -161,7 +155,7 @@ class RealProbesFollowTheMachine(guard.Base):
         argv = support.variant_build('localhost/oc-dashboard-probe-' + 'a' * 32 + ':t', Path(self.top) / 'Containerfile', Path(self.top))
         self.assertEqual(argv, images.build_argv('userspace', containerfile=Path(self.top) / 'Containerfile', context=Path(self.top),
                                                  tag='localhost/oc-dashboard-probe-' + 'a' * 32 + ':t', lock=lock))
-        for word in ('--no-hosts', '--http-proxy=false', f'--network={images.BUILD_NETWORK}', '--label', 'oc-dashboard-image=userspace',
+        for word in ('--no-hosts', '--http-proxy=false', '--network=none', '--label', 'oc-dashboard-image=userspace',
                      'PACKAGE_SET_SHA256=unlocked'):
             self.assertIn(word, argv)
 

@@ -464,7 +464,7 @@ def never_runs(text, step):
     return after_step(text, step, edit)
 
 
-# One-line edits of the kind a pull request that changes the workflow, the template and nothing else could make (the re-review of
+# One-line edits of the kind a pull request that changes the workflow, the template and nothing else could make (the review of
 # 2026-11-30 found 18 of these 20 passing the semantic checks above). The exact comparison with the pinned steps is what stops them.
 DASHBOARD_MUTANTS = {
     'D1 offline review: src=head forced just before the call':
@@ -522,7 +522,7 @@ DASHBOARD_MUTANTS = {
         lambda t: t.replace('persist-credentials: false', 'persist-credentials: 0', 1),
 }
 
-# The trusted job: the four mutants of the re-review, a fifth and a control that both rule sets allow (a longer timeout).
+# The trusted job: the four mutants of the review, a fifth and a control that both rule sets allow (a longer timeout).
 TRUSTED_MUTANTS = {
     'T1 job-level if: false (a skipped required job reports success)':
         lambda t: replace_once(t, '    runs-on: ubuntu-24.04\n', "    if: ${{ false }}\n    runs-on: ubuntu-24.04\n"),
@@ -838,7 +838,7 @@ class Removals(unittest.TestCase):
             self.assertTrue(trusted_problems(damaged), 'the trusted checks do not turn red when: ' + label)
 
     def test_each_one_line_mutant_of_the_review_is_caught_by_the_exact_pin(self):
-        """RR1-P2-3: the twenty mutants of the re-review (D1 to D20) and the round 4 additions. The template does not see them (it is
+        """The twenty mutants of the review (D1 to D20) and the round 4 additions. The template does not see them (it is
         regenerated from the mutated file); gate.py's text rules see two of the first twenty; the exact pin of every step sees all."""
         self.assertGreaterEqual(len(DASHBOARD_MUTANTS), 25)
         for label, mutant in DASHBOARD_MUTANTS.items():
@@ -849,7 +849,7 @@ class Removals(unittest.TestCase):
             self.assertTrue(dashboard_problems(mutated), 'no check turns red on: ' + label)
 
     def test_each_trusted_mutant_of_the_review_is_caught(self):
-        """RR1-P3-1: T1 to T4 of the re-review, and four more. The structural checks see all but the timeout (which the old limit allowed); the
+        """T1 to T4 of the review, and four more. The structural checks see all but the timeout (which the old limit allowed); the
         exact pin sees every one."""
         only_the_pin_sees = {'T6 timeout raised to 30 (inside the old limit)'}
         for label, mutant in TRUSTED_MUTANTS.items():
@@ -1236,7 +1236,7 @@ class Readme(unittest.TestCase):
         self.assertIn('which neither the', checklist)
 
     def test_the_readme_says_what_token_the_trusted_job_has_and_who_uses_it(self):
-        """Round 5 (RR2-P3-2): the job has no secret and gets a read-only token that only actions/checkout uses; no run step receives it."""
+        """Round 5: the job has no secret and gets a read-only token that only actions/checkout uses; no run step receives it."""
         self.assertNotIn('read-only job token', README)
         self.assertIn('`--no-tag-lookup`', README)
         self.assertNotIn('holds no token', README)
@@ -1258,7 +1258,7 @@ class Readme(unittest.TestCase):
         self.assertEqual(template, header)
 
     def test_the_merger_reads_the_newest_trusted_run_and_treats_a_cancelled_or_queued_one_as_red(self):
-        """N18: the README keeps the merger's steps for the newest trusted run and none of the explanation of how it could be cancelled, held or replaced
+        """The README keeps the merger's steps for the newest trusted run and none of the explanation of how it could be cancelled, held or replaced
         (that text is in the operator's private notes)."""
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
         flat = ' '.join(items.split())
@@ -1270,7 +1270,7 @@ class Readme(unittest.TestCase):
         self.assertNotIn('cancel-in-progress: true', README)
 
     def test_the_readme_describes_no_way_to_get_round_the_merge_protection(self):
-        """N18 (S4 re-review 7, Part B): a public list of open weaknesses in the merge protection is not committed. These phrases described how the
+        """A public list of open weaknesses in the merge protection is not committed. These phrases described how the
         required check could be satisfied by name, cancelled or held through a shared group, or replaced by a re-run; none may come back."""
         flat = ' '.join(README.lower().split())
         for phrase in ('spoof', 'concurrency group', 'cancel or hold', 'can satisfy', 'matched by name', 'matched by its name', 'same name as a required',
@@ -1350,7 +1350,7 @@ class Readme(unittest.TestCase):
         self.assertIn('--json headRefOid --jq .headRefOid < /dev/null)\n', block)
         self.assertIn('"repos/$r/branches/main" --jq .commit.sha < /dev/null)\n', block)
         self.assertEqual(block.count('gh '), block.count('< /dev/null'))
-        # round 9 (RR5-P3-1): one line per response, a whole-line shape, and tokens decided in jq
+        # round 9: one line per response, a whole-line shape, and tokens decided in jq
         self.assertEqual(block.count('-eq 1\n'), 2)
         self.assertIn('  test "$(wc -l < job.txt)" -eq 1\n', block)
         self.assertIn('  test "$(wc -l < run.txt)" -eq 1\n', block)
@@ -1372,7 +1372,7 @@ class Readme(unittest.TestCase):
         self.assertNotIn('\\(.app.slug)', block)
 
     def test_the_provenance_command_parses_and_separates_the_base_commit_from_the_pull_request_head(self):
-        """Round 37 (Codex's General P2 on #235): the command parses (`bash -n`, the one shell form the guard admits without a pinned text), and its text keeps
+        """Round 37 (an external review finding on the pull request): the command parses (`bash -n`, the one shell form the guard admits without a pinned text), and its text keeps
         the two commits apart: the check runs and the run's `head_sha` are the BASE commit (`$main_sha`, the tip of main), the pull request head (`$sha1`) is only
         compared with the head the job judged and used for the commit statuses. A valid `pull_request_target` run has a base that differs from the pull request
         head, so the command never compares the run's `head_sha` with `$sha1`. The harness that runs the command over fixtures (69 scenarios and 35 mutants,
@@ -1431,11 +1431,37 @@ class Readme(unittest.TestCase):
                      "(`src-tauri/`, and `src/routes/` and `src/lib/` except the generator's own `+layout.*`, `+page.svelte` and `src/lib/index.ts`), none of them a "
                      "dot file or a config file, and none of `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package.json` or a lockfile exists. Anything else "
                      "without the generator's records, or only some of them, stays red; once `GENERATOR.manifest` exists every rule applies unchanged.")
-        self.assertEqual(flat.count(paragraph), 1)
-        self.assertIn('runs them all. | ' + paragraph + ' The workflows are `.github/workflows/dashboard.yml`', flat)
+        extension = ("Under `apps/dashboard` a `node_modules` path component at any depth, and a manifest or lockfile name (`package.json`, a lockfile, `pnpm-workspace.yaml`, "
+                     "`.npmrc` and the like) below the app root, are refused in both states of `register` and by `exact-pins`: a committed copy of a package would be "
+                     "resolved by a bare import outside the lockfile and the lock review. `package.yaml`, `package.json5`, `bunfig.toml`, `deno.json` and `deno.jsonc` are refused at any depth under `apps/dashboard`, the app root included. The pre-seed state also requires mode 100644 for every lane file and compares dot "
+                     "and config names without regard to case.")
+        self.assertEqual(flat.count(paragraph + ' ' + extension), 1)
+        self.assertIn('runs them all. | ' + paragraph + ' ' + extension + ' The workflows are `.github/workflows/dashboard.yml`', flat)
+
+    def test_the_operator_instructions_mark_the_networked_steps_unavailable_and_say_what_still_works(self):
+        """Round 46 (an external review finding on the pull request): the operator instructions no longer present `box.py image build`, `box.py refresh-docs` or
+        any networked step as available. The image bullet, the Commands block, the docs refresh paragraph and the `checks` job each say so, name what still works
+        (`image verify` on images already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync`, the no-network canary) and keep CI's own Docker
+        build apart from the blocked operator command. images.py no longer names a pasta build network."""
+        flat = ' '.join(README.split())
+        for text in ('`box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree hash). `box.py image build` is '
+                     'unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator\'s machine now. What '
+                     'still works: `image verify` on an image that was already built and verified, `mcp`, `mcp-cli`, `run`, `generate`, `refresh-sync` and the canary of the box '
+                     'without a network. images.py writes the build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no '
+                     'Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.',
+                     'box.py image build userspace # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands',
+                     'The command that makes it, `box.py refresh-docs --lock F|--inputs F --app-lock F --out DIR`, is unavailable: it refuses until the egress relay '
+                     '(docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, '
+                     '`svelte_docs.py compare`) are not touched by that.',
+                     "builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, so it is not "
+                     "the operator command `box.py image build`, which is unavailable until the egress relay lands)"):
+            self.assertEqual(flat.count(text), 1, text)
+        for gone in ('`box.py image build|verify userspace|browsers`', '# build and verify the userspace image', "refresh-docs --lock F|--inputs F --app-lock F --out DIR` makes it",
+                     "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
+            self.assertNotIn(gone, flat, gone)
 
     def test_the_gate_2_probe_item_names_the_two_questions_before_the_check_is_made_required(self):
-        """Round 40 (Re-review 17 notes): the operator item on the Gate 2 probes says two questions have to be settled before the trusted check is made required:
+        """Round 40 (review notes): the operator item on the Gate 2 probes says two questions have to be settled before the trusted check is made required:
         whether a required-check ruleset sees the trusted check run (which may be attached to the tip of main, the run being against the base branch) and whether
         `gh run view --log` maps log lines to step names (the provenance command reads the judged line from one named step and is red if it cannot)."""
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
@@ -1447,7 +1473,7 @@ class Readme(unittest.TestCase):
             self.assertIn(text, item, text)
 
     def test_the_provenance_item_is_the_first_of_the_other_items_for_the_merger_and_is_pinned_whole(self):
-        """Round 9 (RR5-P3-2): the whole item, from its bullet through the closing fence of the command up to the next item, is pinned: the bullet text
+        """Round 9: the whole item, from its bullet through the closing fence of the command up to the next item, is pinned: the bullet text
         (whitespace-normalised), then the fenced command (the hashed block of the test above), then nothing but white space. A paragraph after the
         fence, or a second fence, fails."""
         section = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
@@ -1466,7 +1492,7 @@ class Readme(unittest.TestCase):
         self.assertNotIn('a branch of such a principal', whole)
 
     def test_the_fork_workflow_approval_is_an_operator_item_pinned_whole(self):
-        """Round 8 (RR4-P3-2, RR4-P3-3): the whole operator item equals the expected text. It says the run waits for a maintainer's approval, not that the
+        """Round 8: the whole operator item equals the expected text. It says the run waits for a maintainer's approval, not that the
         diff was read; the residual is the same-repository branch."""
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
         flat = ' '.join(items.split())
@@ -1476,7 +1502,7 @@ class Readme(unittest.TestCase):
         self.assertNotIn('has seen the workflow diff', flat)
 
     def test_the_toolchain_changed_sentence_is_the_one_s4_sent_in_round_19(self):
-        """Round 28 (and 27, 9): S4's sentence (requests.md, `S4 -> S7 (round 19, 2026-12-01, N29; SUPERSEDES the round 18 sentence)`), word for word (line breaks are
+        """Round 28 (and 27, 9): S4's sentence (requests.md, `S4 -> S7 (round 19, 2026-12-01; SUPERSEDES the round 18 sentence)`), word for word (line breaks are
         free): the round 12 reasons plus the change to the Sonar consumer workflow, its pinned template or its `.template.next`; the round 12 sentence without that
         clause is gone; the next sentence stays."""
         flat = ' '.join(README.split())
@@ -1500,7 +1526,7 @@ class Readme(unittest.TestCase):
         self.assertNotIn('changes what runs with the Sonar token', flat)
 
     def test_no_private_path_is_committed_in_any_file_s7_owns(self):
-        """Round 9 (RR5-P3-2, widening RR4-P2-1): none of the files S7 owns (both workflows, both templates, `.sonarcloud.properties`, the README and this
+        """Round 9: none of the files S7 owns (both workflows, both templates, `.sonarcloud.properties`, the README and this
         file) names a path of the private working trees; the README and this file, where no placeholder needs one, also name no home
         directory. The needles are built from pieces so that this file does not contain them itself."""
         needles = ('coordina' + 'tion/', '-scra' + 'tch/')
@@ -1576,9 +1602,7 @@ class Readme(unittest.TestCase):
             "fail-closed, in the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or "
             "line-separator character; the words `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is "
             "not bound by the build's own `--network=none`); an empty line right after a line-continuation backslash; a parser directive (`# syntax=`, "
-            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse: an `ADD` of a URL or git source (`scheme://`, `git@`, `.git`, "
-            "`--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), "
-            "a `COPY --from` that is not an earlier stage, and a `RUN` option other than `--mount` (bind, cache or tmpfs, `from` an earlier stage). images.py's "
+            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number must be below the current stage's), and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage). images.py's "
             "Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the "
             "guard can see.",
         'the path bullet (S2 run-1 fix round 1)':
@@ -1652,7 +1676,7 @@ class Readme(unittest.TestCase):
         section = README.split('## The box rules', 1)[1].split('## Podman safety', 1)[0]
         flat = ' '.join(section.split())
         text = ("- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build "
-                "(images.py names its build network `pasta:--map-guest-addr,none`) and any other `--network` word are refused with one message until the egress "
+                "and any other `--network` word are refused with one message until the egress "
                 "relay (docs/prds/prd_l1.md) lands and can control which destinations a box reaches. "
                 "`box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`, `run package|browsers`, "
                 "`canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without "
@@ -1673,13 +1697,22 @@ class Readme(unittest.TestCase):
         section = README.split('## Podman safety', 1)[1].split('## Commands', 1)[0]
         flat = ' '.join(section.split())
         bullet = '- Networks: `none` only' + flat.split('- Networks: `none` only', 1)[1].split(' - A build reads its Containerfile', 1)[0]
-        self.assertEqual(hashlib.sha256(bullet.encode()).hexdigest(), 'd10b991861ef091949572d51ad6576861157ea6d4aa2b267f9bbe5586c1e9154')
+        self.assertEqual(hashlib.sha256(bullet.encode()).hexdigest(), 'b0e416789d1c4e6da3e4e371f6176656b6d525f0f33ec8282a7a2b83172b94a6')
         for text in ('and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build`',
                      'both pin `netns = "none"`',
                      'There is no fixture, flag or environment variable that admits another network:',
-                     'and the relay PR brings its own controls. A build\'s image ID is read from `--iidfile` only.'):
+                     'A repeated single-value option (`--pull=never --pull=always`, `-m` and `--memory`, `-f` and `--file`) is refused for every subcommand because Podman lets the last one win;',
+                     '`--http-proxy` is `--http-proxy=false` and `--read-only` is never `false` on a generic run.',
+                     '`pull` is refused like every networked step;',
+                     'A `--file` whose name ends in `.in` (any case) is refused: Podman runs such a file through `cpp`.',
+                     'and the relay PR brings its own controls. A repeated single-value option',
+                     'Podman runs such a file through `cpp`. A build\'s image ID is read from `--iidfile` only.'):
             self.assertIn(text, bullet, text)
-        for gone in ('is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
+        self.assertIn('which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN <<\'TAG\'` heredoc, where the committed files use them)', flat)
+        self.assertIn('an `ADD` or a `COPY` of a URL or git source', flat)
+        self.assertIn('a `COPY --from` that is not an earlier stage (a number must be below the current stage\'s)', flat)
+        self.assertIn('and a `RUN` option other than `--mount` (bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage)', flat)
+        for gone in ('On top of that, with the guard\'s best parse: an', 'is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
                      'the fixture is for the main thread only', 'create and build. Every other network word'):
             self.assertNotIn(gone, flat, gone)
 
@@ -1807,14 +1840,14 @@ class Readme(unittest.TestCase):
                       'other workflow is red.' % names, flat)
         self.assertNotIn('exact shape', flat.split('The `dashboard-gates` lane, not yet on `main`.', 1)[1].split('Before the implementing PR', 1)[0])
         self.assertNotIn('`dashboard-trusted.yml`). They also reject', flat)
-        # round 25 (RR13-P3-1): ordering item 1 names no commit of this branch (hashes change before review)
+        # round 25: ordering item 1 names no commit of this branch (hashes change before review)
         item = flat.split(' 1. Done on branch `dashboard-gates`.', 1)[1].split(' 2. The owner decides', 1)[0]
         self.assertIn('So when `dashboard-gates` rebased onto current `main`, it added both workflow files to its closed list.', item)
         self.assertIsNone(re.search(r'\b[0-9a-f]{7,40}\b', item), item)
         self.assertNotIn('rebased (onto', flat)
 
     def test_the_sonar_code_pin_paragraph_and_the_ci_listing_are_the_ones_s4_sent_in_rounds_21_and_22_and_the_prd_says_the_same(self):
-        """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01, N27)`), word for word (line breaks are free), directly after the
+        """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01)`), word for word (line breaks are free), directly after the
         paragraph on `sonar-analysis.yml`, followed by S4's round 22 text on the pinned listing of `tools/ci/` with the combined regeneration sentence (it replaces
         the round 21 regeneration sentence); the files it names today are the files of `gate.SONAR_CODE_PINS`. Round 20 asked for no README
         change (a mode-only change is not described in the README). `docs/prds/prd_k1.md` says in one sentence that the code the consumer runs is pinned in the
@@ -1847,7 +1880,7 @@ class Readme(unittest.TestCase):
 
     def test_the_age_exception_line_is_the_one_s5_sent_last_and_the_first_one_is_gone(self):
         """Round 6: S5's replacement line (requests.md, `S5 -> S7: replacement README line for lapsed age exceptions (supersedes the earlier one)`),
-        word for word (line breaks of the README are free), and none of the withdrawn first text (S5 re-review RR3-P3-2: its advice was wrong)."""
+        word for word (line breaks of the README are free), and none of the withdrawn first text (its advice was wrong)."""
         flat = ' '.join(README.split())
         line = ('An age exception has to run until its package leaves the 7-day cooldown: the stamp writer refuses (exit 2) an age record that expires '
                 'sooner, and the way out is a policy-only pull request that extends the record, merged before the lock pull request. A record that '
@@ -1865,7 +1898,7 @@ class Readme(unittest.TestCase):
         self.assertEqual(flat.count('Not probed with npm'), 1)
 
     def test_the_write_access_instruction_covers_collaborators_and_tokens(self):
-        """Round 6 (RR3-P3-2), reworded for N18: the required-workflow item tells the operator to keep write access to the operator alone, and names a
+        """Round 6: the required-workflow item tells the operator to keep write access to the operator alone, and names a
         collaborator and a token with push access held by a sandbox or a tool, not only the owner and the apps."""
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
         flat = ' '.join(items.split())
@@ -2712,7 +2745,7 @@ def npmrc_expected(original, before, names, bump):
 
 
 class ExactSteps(unittest.TestCase):
-    """RR1-P2-3: every step of both workflows is pinned whole, so that a one-line change of a step fails here even when the workflow and the
+    """Every step of both workflows is pinned whole, so that a one-line change of a step fails here even when the workflow and the
     template are changed together."""
 
     def test_the_committed_files_are_the_pinned_steps(self):
@@ -2797,7 +2830,7 @@ class ExactSteps(unittest.TestCase):
 
 
 class StrictPin(unittest.TestCase):
-    """Round 5 (RR2-P3-1): the exact pin is total. A job replaced by a value that is not a mapping is a problem, and values are compared
+    """Round 5: the exact pin is total. A job replaced by a value that is not a mapping is a problem, and values are compared
     type-strictly, so a number is never the boolean it equals in Python (`0 == False`, `1 == True`)."""
 
     def test_same_value_never_lets_a_number_stand_for_a_boolean_or_a_boolean_for_a_number(self):
@@ -2811,7 +2844,7 @@ class StrictPin(unittest.TestCase):
         self.assertTrue(same_value({'a': 1, 'b': [True]}, {'b': [True], 'a': 1}))
 
     def test_same_value_is_strict_inside_tuples_and_sets_too(self):
-        """Round 6 (RR3-P3-1): the function used to end in `return a == b`, so a tuple or a set holding `0` equalled one holding `False`. The parser
+        """Round 6: the function used to end in `return a == b`, so a tuple or a set holding `0` equalled one holding `False`. The parser
         never makes either, but the helper's own claim is that no type stands for another, so it holds at every depth."""
         for a, b in (((0,), (False,)), (((1,),), ((True,),)), ([(0,)], [(False,)]), ({'a': (1, 'x')}, {'a': (True, 'x')}),
                      ({0}, {False}), ({1}, {True}), (frozenset({1}), frozenset({True})), ({(0,)}, {(False,)}), ([{1}], [{True}]),
@@ -2826,7 +2859,7 @@ class StrictPin(unittest.TestCase):
         self.assertTrue(same_value({'a': {1, 2}, 'b': (0,)}, {'b': (0,), 'a': {2, 1}}))
 
     def test_same_value_is_closed_a_type_outside_the_nine_is_never_the_same_as_anything(self):
-        """Round 6 (RR3-P3-1): a float, bytes, a subclass or an object no longer falls through to `==`, itself included, at any depth."""
+        """Round 6: a float, bytes, a subclass or an object no longer falls through to `==`, itself included, at any depth."""
         import collections
         import enum
 
@@ -2901,7 +2934,7 @@ class StrictPin(unittest.TestCase):
 
 
 class Characters(unittest.TestCase):
-    """N1 and N2 of re-review 3, held a second time (gate.py has the rules; these are the facts about the committed files)."""
+    """Two notes of an earlier review, held a second time (gate.py has the rules; these are the facts about the committed files)."""
 
     def test_the_four_workflow_files_and_the_sonar_properties_are_printable_ascii_and_lf(self):
         for path in (WORKFLOWS / 'dashboard.yml', WORKFLOWS / 'dashboard-trusted.yml', ROOT / 'tools' / 'dashboard' / 'dashboard.yml.template',
@@ -3034,7 +3067,7 @@ def npmrc_check_problems(text):
 
 
 class Npmrc(unittest.TestCase):
-    """RR1-P3-3: the stamp's values reach npm as lines of a scratch copy of .npmrc; the file that results is held to its exact bytes."""
+    """The stamp's values reach npm as lines of a scratch copy of .npmrc; the file that results is held to its exact bytes."""
 
     def script(self):
         return script_of(gate.parse_yaml(DASHBOARD), 'checks', 'Re-resolve the lock')
@@ -3091,7 +3124,7 @@ class Npmrc(unittest.TestCase):
             self.assertEqual(appended[-1], b'')
 
     def test_the_comment_says_the_validator_and_not_the_byte_check_stops_bad_characters(self):
-        """Round 5 (RR2-P3-3): the byte check builds its expected bytes from the same values the shell appended, so a CR or another bad
+        """Round 5: the byte check builds its expected bytes from the same values the shell appended, so a CR or another bad
         character in a value passes it (shown below); only the validator stops it, and the comment says that and not the opposite."""
         template = (ROOT / 'tools' / 'dashboard' / 'dashboard.yml.template').read_text()
         for text in (DASHBOARD, template):
@@ -3106,7 +3139,7 @@ class Npmrc(unittest.TestCase):
 
 
 class StampValidator(unittest.TestCase):
-    """RR1-P3-3: the validator is the only guard between a stamp value and the lines of .npmrc; it is pinned as text and its patterns are exercised."""
+    """The validator is the only guard between a stamp value and the lines of .npmrc; it is pinned as text and its patterns are exercised."""
 
     def test_the_committed_validator_is_the_reviewed_one(self):
         self.assertEqual(stamp_validator_problems(DASHBOARD), [])

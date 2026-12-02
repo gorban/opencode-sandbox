@@ -17,7 +17,6 @@ from tools.dashboard.tests import images_support as support
 from tools.dashboard.tests import test_podman_guard as guard
 
 D, E = 'd' * 64, 'e' * 64
-CANARY = (1234, 'ab' * 8)
 
 
 class Moved(FakeHost):
@@ -47,7 +46,7 @@ class ModelledGuardTests(Base):
         context = self.tmp / 'context'
         context.mkdir(exist_ok=True)
         return images.build_one('userspace', host, context=context, containerfile=self.tmp / 'context.Containerfile', lock=self.lock,
-                                playwright_lock=None, created=created, canary=CANARY)
+                                playwright_lock=None, created=created)
 
     def test_two_builds_with_two_images_are_recorded_as_two(self):
         host = FakeHost(self.host_dir, specs=[userspace_files(), userspace_files()])
@@ -124,9 +123,6 @@ class RealGuardTests(guard.Base):
 
     def setUp(self):
         super().setUp()
-        patch = support.none_network_build()          # a build on the pasta network is refused (no-network round, test_images_nonet); what is tested here is the repeated ID
-        patch.start()
-        self.addCleanup(patch.stop)
         images.SEEN_IMAGE_IDS.clear()
         self.addCleanup(images.SEEN_IMAGE_IDS.clear)
 
@@ -140,7 +136,7 @@ class RealGuardTests(guard.Base):
         host = box.HostRunner()
         created = images.Created(host)
         return created, images.build_one('userspace', host, context=Path(persistent + '/context'), containerfile=Path(persistent + '.Containerfile'),
-                                         lock=images.read_images_lock(), playwright_lock=None, created=created, canary=CANARY)
+                                         lock=images.read_images_lock(), playwright_lock=None, created=created)
 
     def test_the_guard_alone_accepts_the_repeat_and_images_py_refuses_it(self):
         _created, (first, _tag) = self.run_build(D, D, 'one')

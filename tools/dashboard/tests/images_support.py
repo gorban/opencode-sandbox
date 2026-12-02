@@ -2,7 +2,7 @@
 
 box.HostRunner allows the build flags images.py writes and nothing else. The probe host builds through box.host_command with the build
 configuration, so every call is still judged by box.podman_guard (own tags only, --pull=never, one --network=none, one --file the guard reads, a
-context below a scratch directory or <persistent>/build), and adds raw_podman for the containers of the tamper probes (create, start, commit and rm by
+context below a scratch directory or <persistent>/build), and adds raw_podman for the containers of the config probe (create, commit and rm by
 exact ID).
 
 Every argv here is built by box.host_command, whose default is box.use_wrapper(): through distrobox-host-exec inside a distrobox,
@@ -74,16 +74,11 @@ def check_unpatched():
                                'CONTAINER_ID or the container marker files that use_wrapper reads): the host argv would not be the one this machine needs')
 
 
-# No networked step runs until the egress relay lands (docs/prds/prd_l1.md): the guard refuses every build on the pasta network, which is the one network
-# images.py gives its builds (`images.BUILD_NETWORK`). A build on `none` is still judged by the guard, which is what the stubbed tests of the iidfile, the
-# tags, the flags and the argv's shape need; they take the network word from here. The refusal itself is tested in test_images_nonet.
-REAL_PROBES_SKIPPED = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the real image build needs the pasta network, which the '
+# No networked step runs until the egress relay lands (docs/prds/prd_l1.md). The one network a build has is `--network=none` (images.build_argv writes it), which
+# the guard judges like any other: the stubbed tests of the iidfile, the tags, the flags and the argv's shape go through it. The refusal of every other network is
+# box.py's, tested in test_images_nonet and test_no_network.
+REAL_PROBES_SKIPPED = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the real image build needs a network, which the '
                        'guard refuses for now; the probes come back with the relay')
-
-
-def none_network_build():
-    """images.build_argv writes `--network=none` inside this block (the build network of a stubbed test that goes through the real guard)."""
-    return mock.patch.object(images, 'BUILD_NETWORK', 'none')
 
 
 class ProbeLeftovers(AssertionError):
@@ -170,9 +165,61 @@ def write_containerfile(path):
     return path
 
 
-def tamper_create(name, image, command):
-    """A container that can change the image: the pinned configuration makes the root read-only (`read_only = true`), which the tamper has to lift."""
-    return ['create', '--read-only=false', '--name', name, '--network=none', '--pull=never', '--cap-drop=all', image, *command]
+TAMPERED_FILE = '/etc/ld.so.preload'
+
+
+def tamper_containerfile(image_id):
+    """The tamper without a writable box: a derived image, `FROM` the verified local image ID, whose one `RUN` creates the file (an empty one: that is what
+    `ld.so.preload` needs to change what every program loads). Built with no network and no pull, so the one thing it needs is the image that is already there."""
+    return f'FROM {image_id}\nRUN : > {TAMPERED_FILE}\n'
+
+
+def write_tamper_containerfile(path, image_id):
+    path = Path(path)
+    path.write_text(tamper_containerfile(image_id))
+    return path
+
+
+def verification_refuses(host, record, tampered, entries, tag, created, verify=None):
+    """The probe's check that `images.verify` refuses the tampered image: a record in a scratch directory that names it (with the verified tree and listing),
+    and the probe's scratch tag `tag` moved onto it. The tag must be exactly a probe tag (`box.PROBE_TAG`) and is refused before anything is tagged otherwise: the
+    guard lets a production tag be a target for any image this process built, and this probe must not depend on a patch of `tag_for` to stay off it. The
+    verified image gets the tag back; if that fails, the scratch directory is still removed and the tampered image is still removed by its exact ID (the
+    tag first: the image has two names then), and the failure is raised. Returns the refusal's text."""
+    if not box.PROBE_TAG.fullmatch(str(tag)):
+        raise AssertionError(f'refusing to move the tag {tag!r}: it is not the probe\'s own scratch tag (a probe tag of box.PROBE_TAG), so it could be a production tag')
+    state = Path(box.make_scratch_dir('oc-box-scratch-'))
+    state.chmod(0o700)
+    try:
+        try:
+            images.write_record(state, 'userspace', dict(record, id=tampered), entries)
+            images.host_ok(host.podman(['tag', tampered, tag], timeout=60), 'podman tag of the tampered image')
+            try:
+                (verify or images.verify)('userspace', host=host, directory=state)
+            except images.CheckError as exc:
+                return str(exc)
+            raise AssertionError('images.verify accepted the tampered image')
+        finally:
+            try:
+                images.host_ok(host.podman(['tag', record['id'], tag], timeout=60), 'podman tag back onto the verified image')
+            except BaseException:
+                for target in (tag, tampered):                      # the tag names the tampered image: untag it, then remove the image, by exact name and ID
+                    try:
+                        host.podman(['rmi', target], timeout=60)
+                    except BaseException:
+                        pass
+                if tampered in created:
+                    created.remove(tampered)
+                raise
+    finally:
+        box.remove_scratch_tree(str(state))
+
+
+def tamper_build(tag, containerfile, context, iidfile):
+    """`podman build` of the derived image: the flags of images.build_argv without its label and build args (nothing in it needs the lock), `--network=none`
+    and `--pull=never`; the guard reads the Containerfile it names and the ID comes back through `--iidfile`."""
+    return ['build', '--pull=never', '--no-cache', '--layers=false', '--network=none', '--no-hosts', '--http-proxy=false', '--iidfile', str(iidfile),
+            '--tag', tag, '--file', str(containerfile), str(context)]
 
 
 def config_create(name, image):

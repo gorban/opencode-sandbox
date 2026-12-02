@@ -58,8 +58,7 @@ UNLOCKED = '0' * 64
 LOCK_LIMIT = 16 * 1024
 JSON_LIMIT = 4 * 1024 * 1024
 CONTAINERFILE_LIMIT = 64 * 1024
-CANARY_ADDRESS = '169.254.1.2'
-BUILD_NETWORK = 'pasta:--map-guest-addr,none'
+CANARY_ADDRESS = '169.254.1.2'          # the address the Containerfile's own canary RUN probes (a rule of the Containerfile, checked by rule_problems); no build here starts the listener it needs
 
 HEX64 = re.compile(r'[0-9a-f]{64}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
@@ -174,11 +173,8 @@ def base_reference(lock=None):
     return f"{base['image']}@{base['index_digest']}"
 
 
-def build_args(kind, lock=None, playwright_lock=None, *, canary=None):
-    """`--build-arg` words for `docker build` / `podman build`, every value from the lock.
-
-    `canary` is (port, nonce) of a running host listener (podman builds only); Docker builds omit it.
-    """
+def build_args(kind, lock=None, playwright_lock=None):
+    """`--build-arg` words for `docker build` / `podman build`, every value from the lock."""
     values = lock_values(kind, lock, playwright_lock)
     pairs = [('SNAPSHOT', values['snapshot']),
              ('INRELEASE_NOBLE', values['inrelease']['noble']),
@@ -187,9 +183,6 @@ def build_args(kind, lock=None, playwright_lock=None, *, canary=None):
              ('PACKAGE_SET_SHA256', 'unlocked' if values['package_set_sha256'] == UNLOCKED else values['package_set_sha256'])]
     if kind == 'browsers':
         pairs.append(('PLAYWRIGHT_VERSION', (playwright_lock or read_playwright_lock_file())['playwright_version']))
-    if canary:
-        port, nonce = canary
-        pairs += [('NETWORK_CANARY', 'required'), ('CANARY_PORT', str(port)), ('CANARY_NONCE', nonce)]
     words = []
     for key, value in pairs:
         words += ['--build-arg', f'{key}={value}']
@@ -734,18 +727,16 @@ def verify(kind, *, host, directory=None, lock=None, playwright_lock=None):
 # ---------------------------------------------------------------------------------------------
 # build
 
-def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, canary=None, iidfile=None):
-    """The `podman build` arguments (without the podman path). No mount, no repository, no HOME.
-
-    `canary` is (port, nonce) of the host listener; every podman build of this lane passes it.
-    """
+def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None):
+    """The `podman build` arguments (without the podman path). No mount, no repository, no HOME, and no network: `--network=none`, the one network any box of
+    this lane may have until the egress relay lands (docs/prds/prd_l1.md; the relay PR brings the build network it needs)."""
     # `--layers=false`: no intermediate image per instruction. Podman's default keeps one, and a build that fails midway (the canary, a lock
     # mismatch) leaves them all with no image to remove them through. The tree and the config the checks compare are those of a layered build; the
     # image ID differs (nothing pins one: images.lock holds none, images.json records the ID of the build it came from).
-    return ['build', '--pull=never', '--no-cache', '--layers=false', f'--network={BUILD_NETWORK}', '--no-hosts', '--http-proxy=false',
+    return ['build', '--pull=never', '--no-cache', '--layers=false', '--network=none', '--no-hosts', '--http-proxy=false',
             *(['--iidfile', str(iidfile)] if iidfile else []),
             '--label', f'oc-dashboard-image={kind}', '--tag', tag, '--file', str(containerfile),
-            *build_args(kind, lock, playwright_lock, canary=canary), str(context)]
+            *build_args(kind, lock, playwright_lock), str(context)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -832,10 +823,11 @@ class CanaryListener:
     runner must refuse any code but CANARY_LISTENER). box.py's run canary may reuse it:
     `with images.CanaryListener(host, dir) as c:` then `c.port`, `c.nonce`, `c.hits()`.
 
-    The listener's life is part of what a build proves. With no listener the Containerfile's canary passes on refusals and timeouts, and the host-side
-    log records nothing: a build that ran while the listener was gone checked nothing. So `require_running(seconds)` (asked before each build) and
-    `lost()` (asked after the last) say whether the listener was running the whole time, and `images.build` fails closed when it was not: the listener's
-    runner raised or returned non-zero after `ready`, the process exited, or its `limit` ran out. `limit` must cover every build (`listener_limit`).
+    Kept for the egress relay's canary (docs/prds/prd_l1.md; no build starts it now: a build has no network, so there is nothing for it to test). The listener's
+    life is part of what such a check proves. With no listener the canary passes on refusals and timeouts, and the host-side log records nothing: a check that
+    ran while the listener was gone proved nothing. So `require_running(seconds)` (asked before each step) and `lost()` (asked after the last) say whether the
+    listener was running the whole time, and a caller must fail closed when it was not: the listener's runner raised or returned non-zero after `ready` or after
+    the stop, the process exited, it was still running JOIN_WAIT after the stop, or its `limit` ran out. `limit` must cover every step.
     """
 
     START_WAIT = 20          # seconds to wait for `ready`
@@ -970,17 +962,6 @@ class CanaryListener:
 
 
 BUILD_TIMEOUT = 3600           # seconds one `podman build` may take (build_one)
-EXAMINE_ALLOWANCE = 600        # seconds for the mount, the tree hash and the checks that follow each build
-LISTENER_MARGIN = 600
-
-
-def listener_limit(builds):
-    """The listener's time limit for a run of `builds` builds: every build (at its own timeout) and what follows it, and a margin. The host's canary words
-    take at most five digits."""
-    limit = builds * (BUILD_TIMEOUT + EXAMINE_ALLOWANCE) + LISTENER_MARGIN
-    if limit > 99999:
-        raise CheckError(f'{builds} builds do not fit one canary listener')
-    return limit
 
 
 class Created:
@@ -1001,17 +982,13 @@ class Created:
                 self.ids.remove(image)
 
 
-def pull_base(host, lock):
-    host_ok(host.podman(['pull', '--quiet', base_reference(lock)], timeout=900), 'podman pull of the base by digest')
-
-
-def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created, canary):
+def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created):
     tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{secrets.token_hex(6)}"
     created.tags.append(tag)
     # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
     iidfile = containerfile.with_suffix('.iid')
     result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
-                                    playwright_lock=playwright_lock, canary=canary, iidfile=iidfile), timeout=BUILD_TIMEOUT, cwd=str(context))
+                                    playwright_lock=playwright_lock, iidfile=iidfile), timeout=BUILD_TIMEOUT, cwd=str(context))
     identifier = inspect_id(host, tag)
     host_ok(result, f'podman build of the {kind} image')
     if identifier is None:
@@ -1261,15 +1238,16 @@ def playwright_version_of(modules):
 
 
 def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browsers_json=None, modules=None,
-          initialize=False, builds=None, inventory=None, canary_address='auto'):
-    """Build `kind`, check it against its lock, record it in images.json and return the record."""
+          initialize=False, builds=None, inventory=None):
+    """Build `kind` with no network, check it against its lock, record it in images.json and return the record.
+
+    No networked step runs until the egress relay lands (docs/prds/prd_l1.md), so this module starts nothing networked: the build is `--network=none` (the
+    Containerfiles need packages, so a real build fails at its apt step), the base is never pulled (`--pull=never`: it must be there already), and no canary
+    listener is started (there is no network for it to guard). `box.py image build` refuses before it calls this. The relay PR brings the build network and
+    its check; what is left here is the part that judges an image against its lock, which it will use."""
+    from tools.dashboard import box
     if kind not in KINDS:
         raise CheckError(f'Unknown image kind {ascii(kind)}')
-    # No networked step runs until the egress relay lands (docs/prds/prd_l1.md): box.py refuses a build on the pasta build network at the `podman build` call
-    # (and `box.py image build` before it gets here). Ask first, with box.py's own judgement of the one word this module gives its builds, so that a direct
-    # caller does nothing networked either: no pull of the base, no listener, no directory, no context. (Raises box.PodmanRefused with box.py's message.)
-    from tools.dashboard import box
-    box.refuse_networked_build(['build', f'--network={BUILD_NETWORK}'])
     lock = lock or read_images_lock()
     if directory:
         directory = Path(directory)
@@ -1315,34 +1293,14 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         os.chmod(containerfile, 0o600)
         if kind == 'browsers':
             prepare_browsers_context(context, directory=directory, modules=modules, inventory=inventory)
-        pull_base(host, lock)
         results = []
-        count = builds or (2 if kind == 'browsers' else 1)
-        listener = CanaryListener(host, context.parent, address=canary_address, limit=listener_limit(count))
-        with listener:
-            canary = (listener.port, listener.nonce)
-            failure = None
-            try:
-                for _attempt in range(count):
-                    listener.require_running(BUILD_TIMEOUT)           # a build that starts with no listener, or too little time left, checks nothing
-                    identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
-                                                 playwright_lock=arguments, created=created, canary=canary)
-                    outcome = examine(kind, host, identifier, values, playwright_version=version,
-                                      browsers_json=browsers_json, initialize=initialize)
-                    outcome['id'] = identifier
-                    results.append(outcome)
-            except CheckError as exc:
-                failure = exc
-            hits = listener.finish()
-            lost = listener.lost()
-        if hits:
-            raise CheckError('The build box reached the host canary listener (' + '; '.join(ascii(hit) for hit in hits[:3]) +
-                             '): the build network is not isolated from the host' +
-                             (f'; the build said: {failure}' if failure is not None else '')) from failure
-        if lost and failure is None:
-            raise CheckError(lost)
-        if failure is not None:
-            raise failure
+        for _attempt in range(builds or (2 if kind == 'browsers' else 1)):
+            identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
+                                         playwright_lock=arguments, created=created)
+            outcome = examine(kind, host, identifier, values, playwright_version=version,
+                              browsers_json=browsers_json, initialize=initialize)
+            outcome['id'] = identifier
+            results.append(outcome)
         first = results[0]
         for other in results[1:]:
             if other.get('browser_tree_sha256') != first.get('browser_tree_sha256'):
@@ -1392,7 +1350,6 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     args_command = commands.add_parser('build-args')
     args_command.add_argument('kind', choices=KINDS)
-    args_command.add_argument('--canary', metavar='PORT:NONCE', help='podman builds only: the running host listener')
     record_command = commands.add_parser('check-record')
     record_command.add_argument('kind', choices=KINDS)
     record_command.add_argument('file', type=Path)
@@ -1401,13 +1358,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == 'build-args':
-            canary = None
-            if args.canary:
-                port, _, nonce = args.canary.partition(':')
-                if not port.isdigit() or not re.fullmatch(r'[0-9a-f]{32}', nonce):
-                    raise CheckError('--canary expects PORT:NONCE with a 32-digit hex nonce')
-                canary = (int(port), nonce)
-            print(' '.join(build_args(args.kind, canary=canary)))
+            print(' '.join(build_args(args.kind)))
         elif args.command == 'check-record':
             lock = read_images_lock()
             plock = read_playwright_lock_file() if args.kind == 'browsers' else None

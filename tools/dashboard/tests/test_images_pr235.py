@@ -1,4 +1,4 @@
-"""PR #235 round (AGY S-P2-2, the listener part): the host canary listener must END cleanly, and it must see what was already waiting.
+"""PR #235 round (an external review finding on the canary listener): the host canary listener must END cleanly, and it must see what was already waiting.
 
 `CanaryListener.finish()` samples `alive_at_stop` before it stops and joins the listener, and `lost()` used to return None whenever that was True. So a
 listener that hung past JOIN_WAIT, that exited non-zero when told to stop (for example `OSError` writing `hits`), or whose runner raised after the sample, still
@@ -6,10 +6,10 @@ counted as "not lost", and the canary passed with a record that could not be tru
 no failure and an answer with status 0; anything else is lost, with the reason.
 
 `CANARY_LISTENER` also left as soon as `stop` existed, without taking the connections already queued on its sockets. It now makes one last non-blocking
-pass over every socket (bounded) and records what it finds. Its sha256 changes with its text (`box.CANARY_LISTENER_SHA256`, S2's file): while the two
-differ the guard refuses to start it, so the tests that run the real listener through it fail with that refusal until the constant is the new value.
+pass over every socket (bounded) and records what it finds. Its sha256 is pinned in box.py (`box.CANARY_LISTENER_SHA256`) and changes with its text.
 
-The listener's host is a stand-in (test_images.FakeHost) that ends in the way each test says; nothing starts Podman.
+The listener's host is a stand-in (test_images.FakeHost) that ends in the way each test says; nothing starts Podman. (No build starts the listener now: a build
+has no network. The listener is kept for the egress relay's canary, and these tests hold what `lost()` must say then.)
 """
 
 import os
@@ -70,34 +70,29 @@ class Builds(test_images.Base):
         self.hosts.append(host)
         return host
 
-    def build_that_must_fail(self, host):
+    def lost_after_finish(self, ending):
+        """What `lost()` says about a listener that ends in the way `ending` says, once `finish()` has told it to stop."""
+        host = self.host(ending)
         with mock.patch.object(images.CanaryListener, 'JOIN_WAIT', 0.5):
-            with self.assertRaises(CheckError) as caught:
-                build_image('userspace', host=host, directory=self.directory, lock=self.lock)
-        self.assertFalse((self.directory / 'images.json').exists())
-        with self.assertRaises(ImageMissing):
-            images.local_record('userspace', self.directory, self.lock)
-        self.assertEqual(host.images, {}, 'the image of the build is removed again')
-        return str(caught.exception)
+            listener = images.CanaryListener(host, self.tmp / f'l-{ending}', address='127.0.0.1')
+            with listener:
+                listener.finish()
+            return listener.lost()
 
 
 class AListenerThatDoesNotEndCleanlyWhenToldToStop(Builds):
     def test_a_listener_that_hangs_past_join_wait_is_lost(self):
-        message = self.build_that_must_fail(self.host('hang'))
-        self.assertRegex(message, r'did not end cleanly when it was told to stop \(it was still running [0-9.]+ s after it was told to stop\)')
+        self.assertRegex(self.lost_after_finish('hang'),
+                         r'did not end cleanly when it was told to stop \(it was still running [0-9.]+ s after it was told to stop\)')
 
     def test_a_listener_that_exits_non_zero_on_stop_is_lost(self):
-        message = self.build_that_must_fail(self.host('non-zero'))
-        self.assertRegex(message, r'did not end cleanly when it was told to stop \(it exited with status 1: .*No space left on device')
+        self.assertRegex(self.lost_after_finish('non-zero'), r'did not end cleanly when it was told to stop \(it exited with status 1: .*No space left on device')
 
     def test_a_runner_that_raises_after_the_sample_is_lost(self):
-        message = self.build_that_must_fail(self.host('raises'))
-        self.assertRegex(message, r'did not end cleanly when it was told to stop \(its runner failed: .*after the stop')
+        self.assertRegex(self.lost_after_finish('raises'), r'did not end cleanly when it was told to stop \(its runner failed: .*after the stop')
 
     def test_a_listener_that_ends_cleanly_on_stop_is_not_lost(self):
-        host = self.host('clean')
-        record = build_image('userspace', host=host, directory=self.directory, lock=self.lock)
-        self.assertIn(record['id'], host.built)
+        self.assertIsNone(self.lost_after_finish('clean'))
 
     def test_lost_is_decided_after_finish_from_the_thread_the_failure_and_the_status(self):
         with mock.patch.object(images.CanaryListener, 'JOIN_WAIT', 0.3):
