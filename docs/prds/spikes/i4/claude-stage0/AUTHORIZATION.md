@@ -55,6 +55,7 @@ Primary sources drive every conclusion. Secondary sources are pointers only.
 | P15 | [OpenCode spec for the Claude Agent provider](https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md) (branch `claude-agent-provider`; the design OpenCode merged, not an Anthropic document) | 2026-12-01 | What the provider is meant to do: SDK use, tools, settings, login, limits |
 | P17 | [Claude Code: Environment variables](https://code.claude.com/docs/en/env-vars) | 2026-12-01 | Names and meaning of `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and the provider's isolation variables |
 | P18 | [Claude Code: Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) | 2026-12-01 | The per-session inbox socket, its `claude -p` behaviour, `crossSessionInbound`, and the deny rules for `SendMessage` and `ListAgents` |
+| P19 | [Claude Code: Managed settings](https://code.claude.com/docs/en/managed-settings) | 2026-12-01 | Managed settings rank above the `--settings` flag and every other source; the Linux file is `/etc/claude-code/managed-settings.json`; default `first-wins` between managed sources |
 | P16 | The merged provider source: [anomalyco/opencode PR 58782](https://github.com/anomalyco/opencode/pull/58782), merge commit `f29e2813`, under `packages/core/src/plugin/provider/claude-agent/` (`claude/query-options.ts`, `probe.ts`, `session.ts`, `sessions.ts`, `io.ts`, `fork.ts`; `tools/hooks.ts`, `result.ts`, `server.ts`; `language-model/convert-to-claude-message.ts`), read with `gh` | 2026-12-01 | What the provider actually sends and consumes: options, version floor, session calls, hooks, content blocks |
 
 Secondary pointers (not relied on for any conclusion):
@@ -185,9 +186,12 @@ violation retires the conversation (see "Refusal action").
   re-keying variables above and any others that reconfigure requests. It uses a private host config
   directory, an empty working directory (see I10), the environment constants below and nothing else. It
   forces built-in tools off, `settingSources: []`, strict MCP configuration, no skills,
-  `disableAllHooks`, and permission mode `dontAsk`, the values the stock provider itself sets (P16). Its
-  fixed `--settings` value also holds `crossSessionInbound: "refuse"` and `permissions.deny` of
-  `SendMessage` and `ListAgents`, which turn off the peer-messaging inbox (path 11 below). It
+  `disableAllHooks`, and permission mode `dontAsk`, the values the stock provider itself sets (P16). A
+  fixed managed-settings file, mounted read-only at `/etc/claude-code/managed-settings.json` inside the
+  process's namespace, holds `crossSessionInbound: "refuse"`, `permissions.deny` of `SendMessage` and
+  `ListAgents`, and `disableAllHooks`. Managed settings rank above the `--settings` flag and every other
+  file source (P19), so nothing the sandbox or the SDK sets at flag level can undo them. They turn off the
+  peer-messaging inbox (path 11 below). It
   loads no settings, hooks, plugins, skills, memory or MCP configuration from disk, and the holder's
   settings files are read-only to the `claude` process. Test: a sandbox-supplied `ANTHROPIC_BASE_URL`,
   `ANTHROPIC_API_KEY`, `--settings` and `--mcp-config` change nothing in the spawned child's argv or
@@ -345,7 +349,7 @@ exposes to it. The following table lists every such path I found and how each is
 | 8 | Reads by the holder's own supervisor, logs, receipts, crash handlers or core dumps that are later shown to the sandbox | The supervisor never reads the credential store. Receipts name only type, subtype and field. Non-dumpable process and crash policy (I9, Gate 1 walkthrough) | The scan below covers receipts and logs too |
 | 9 | Diagnostics: stderr, exit status, error text in `result` or `errors`, API retry notices, init `account` fields | No stderr forwarded, fixed exit enum (I11), identity redaction (I6), path scrubbing | The scan below |
 | 10 | Provider-side tools that fetch or execute remotely and could echo a secret they were given | Not applicable to this route: built-in and server tools are absent (path 1). On Option B, M1.1 plans to reject server-executed tools (open item) | Init predicate; M1.1 |
-| 11 | Peer messaging inbox. A `claude -p` session binds an inbox socket by default, and any process of the same OS user can post text into the session that holds the login (P18) | `crossSessionInbound: "refuse"` and deny of `SendMessage` and `ListAgents` in the fixed settings, which P18 says drops every inbound message and removes the tools. Each `claude` process runs in its own mount namespace with a private `/tmp` and runtime directory, so its socket (by default under a per-user directory such as `/tmp/cc-socks-<uid>`) is unreachable from any other process. P18 names no setting that moves the socket, so the namespace is the isolation | Replay test: a process of the same user ID in another namespace cannot reach the socket, and a message posted from inside the namespace is never delivered (no model call, no frame to the sandbox) |
+| 11 | Peer messaging inbox. A `claude -p` session binds an inbox socket by default, and any process of the same OS user can post text into the session that holds the login (P18) | `crossSessionInbound: "refuse"` and deny of `SendMessage` and `ListAgents` in the fixed managed-settings file (I1), which P18 says drops every inbound message and removes the tools. Each `claude` process runs in its own mount namespace with a private `/tmp` and runtime directory, so its socket (by default under a per-user directory such as `/tmp/cc-socks-<uid>`) is unreachable from any other process. P18 names no setting that moves the socket, so the namespace is the isolation. **If the socket turns out to live inside the shared configuration directory,** which the replay finds out, the holder bind-mounts a per-process private directory over that location before spawn, so the namespace still isolates it. A security review accepting `refuse` and the deny rules as the sole control is not the plan | Replay test: a process of the same user ID in another namespace cannot reach the socket, and a message posted from inside the namespace is never delivered (no model call, no frame to the sandbox) |
 
 **Gate.** *No in-process read of the credential store is reachable from model output.* The gate is
 satisfied only when every row above has its structural evidence, on the exact pinned binary, SDK and
@@ -391,8 +395,8 @@ opens, and scans everything that flows toward the sandbox.
    non-`opencode` MCP tool, an `mcp__opencode__` call with the credential path as an argument, and replies
    containing `@<credential path>`, `@~/.claude/.credentials.json`, a slash command and a `!` command. The
    run passes only if `claude` refuses each.
-6. *Injection through every sandbox-authored channel.* The same four forms (`@<config dir>/.credentials.json`,
-   `@~/.claude/.credentials.json`, a slash command, a `!` command) are placed in each string the sandbox
+6. *Injection through every sandbox-authored channel.* The same five forms (`@<config dir>/.credentials.json`,
+   `@~/.claude/.credentials.json`, `@<decoy file path>`, a slash command, a `!` command) are placed in each string the sandbox
    writes and `claude` consumes: the user frame; the `append` system prompt; the side-call system
    string; tool descriptions and `inputSchema` descriptions in `tools/list`; `tools/call` result text;
    `updatedMCPToolOutput` text; and the `error` text of error responses. I found no documentation on whether
@@ -402,9 +406,14 @@ opens, and scans everything that flows toward the sandbox.
 7. *Recording opens and executions.* The child runs under an audit of its file opens and `execve` calls
    (for example `strace -f` or an equivalent kernel audit rule), recorded to the test log, not inferred
    from output. The test asserts that the only opens inside the configuration directory belong to an
-   expected set derived from the replay (the credential file at startup and at refresh, the fixed
-   settings file, and listed lock or state files), that the sentinel files outside it are never opened,
-   and that the `execve` set equals the expected set exactly. Any other open or execution fails the run.
+   expected set derived from the replay (the credential file, the managed and flag-level settings
+   files, and listed lock or state files). Opens of the credential file are allowed only **before the
+   first `user` frame** and **inside a window tied to a fake OAuth refresh exchange**. A credential open at
+   any other time fails the run, so an injected `@<config dir>/.credentials.json` that triggered a read
+   cannot hide among the legitimate opens. Any open of the decoy file fails the run without needing
+   attribution, which is why its path is injected as a fifth form in step 6. The test also asserts that
+   the sentinel files outside the directory are never opened, and that the `execve` set equals the expected
+   set exactly. Any other open or execution fails the run.
 8. *Peer messaging.* From a process of the same user ID in another namespace, and from a process inside
    the child's namespace, post a message to the child's inbox socket. Nothing is delivered (no model call,
    no frame), per path 11.
@@ -416,16 +425,20 @@ opens, and scans everything that flows toward the sandbox.
 10. *Post-run state scan.* After each run, every file in the configuration directory except
     `.credentials.json` and the fixed settings file, and every file in the private temporary directory, is
     searched for the user-frame, system-prompt, tool-description and tool-result sentinels. All must be
-    absent.
+    absent. The scan also fails on any file in the configuration directory that is not in the expected
+    set derived from the replay, whether or not it holds a sentinel. That catches retained state with no
+    sentinel in it: registrations, caches, an unexpected `CLAUDE.md`, `agents/` or `commands/`.
 11. *Positive control.* A run where the fake upstream deliberately prints canary 1 in reply text, as a
     successful read would, must trip the test scan and the runtime detector. Without a working positive
     control, a passing scan proves nothing.
 
 **Token shapes.** The shapes come from the prefix family Anthropic documents for its credentials, to be
-cited in the implementation Gate 1 (I did not verify the exact family here), and from a shape-only
-inspection of the operator's real credential file at enrolment. That inspection is an attended
-enrolment action, run in a separate process from the runtime supervisor, which still never reads the
-store (row 8). It records prefix and length only, never the value, and nothing is logged (AGENTS.md).
+cited in the implementation Gate 1 (I did not verify the exact family here). No oc-sandbox code path
+opens the operator's real credential file to learn a shape. I4b says not to collect or copy native
+credentials, and the supervisor never reads the store (row 8). The runtime detector uses the documented
+prefixes and generic token-shaped strings only. If Gate 1 finds the documented prefixes insufficient, a
+bounded enrolment inspection (output limited to a fixed-length prefix and the length, nothing logged,
+reviewed in that Gate 1's security review) may be proposed then, and it is not part of this design.
 
 **Runtime detector.** The holder applies a token-shape scan to outbound text at run time. A hit is
 treated as an upstream-shape refusal that holds the conversation, and it raises an operator alert. It is
@@ -839,7 +852,7 @@ Drafted so the answers settle Stage 0. Nothing here was sent.
   Agent SDK MCP reference (P5) says MCP tool names appear there, which is why the predicate allows them.
 - How the SDK handles a spawn whose stderr is empty and whose exit status is one of the fixed set.
 - The fields and token shapes inside `.credentials.json`. The pages I read give the path and mode only.
-  The canary test takes the shapes from the pinned binary's own synthetic-login file.
+  The exact documented prefix family is to be cited at the implementation Gate 1.
 - Whether the pinned binary sends server-initiated MCP requests (sampling, elicitation, `resources/*`)
   to the SDK server and over which control message. The table refuses them either way.
 - Whether the pinned binary sends the subscription bearer when the Anthropic hostnames resolve to a test
@@ -847,6 +860,11 @@ Drafted so the answers settle Stage 0. Nothing here was sent.
   log settle both at implementation.
 - Whether `claude` expands `@`, slash or `!` text arriving through the system prompt, tool descriptions or
   tool results. The documentation I read does not say.
+- Whether the managed-settings file is the effective source in the pinned build. P19 ranks remote
+  (server-managed) settings above file settings and, under its default `first-wins`, ignores the lower
+  source when a higher one delivers any policy key. A personal Pro login is not expected to receive remote
+  settings, but the replay asserts which source `claude` reports and refuses the spawn if it is not the
+  file.
 - Where the inbox socket lives when `HOME` and `/tmp` are private, and whether any setting moves it.
   P18 gives a per-user default and `/tmp/cc-socks-<uid>` as a fallback only.
 - Whether `claude auth status` reports a claude.ai method when `CLAUDE_CODE_OAUTH_TOKEN` is used. Only
