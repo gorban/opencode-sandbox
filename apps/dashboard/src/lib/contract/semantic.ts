@@ -515,8 +515,8 @@ export const DEFAULT_IGNORABLE: readonly (readonly [number, number])[] = [
  */
 function isAdmittedALabel(rest: string): boolean {
   const decoded = decodePunycode(rest);
-  if (decoded === null || !decoded.some((codePoint) => codePoint >= 0x80)) {
-    return false;
+  if (!decoded?.some((codePoint) => codePoint >= 0x80)) {
+    return false; // not Punycode (null), or all ASCII
   }
   return (
     decoded.every((codePoint) => inRangeTable(LABEL_TABLES.idna_label, codePoint)) &&
@@ -853,6 +853,26 @@ export const REASONS_OF_FIELD: Readonly<Record<StartField, readonly StartReason[
 const START_OP = 'command.workflow.start';
 
 /**
+ * The rules of a `START_INPUTS_INVALID` reply: `field` and `reason` are both present, the field is one of the table and gives that
+ * reason, and the reply answers `command.workflow.start`.
+ */
+function startReplyViolation(error: JsonObject, at: RuleContext): Violation | null {
+  if (!(Object.hasOwn(error, 'field') && Object.hasOwn(error, 'reason'))) {
+    return fail(RULE.errorFields, at.path);
+  }
+  const field = error['field'];
+  // own properties only: `toString`, `__proto__` and the like are no field, and a non-string value is none either
+  const reasons = typeof field === 'string' && Object.hasOwn(REASONS_OF_FIELD, field) ? REASONS_OF_FIELD[field as StartField] : undefined;
+  if (reasons === undefined) {
+    return fail(RULE.errorFields, `${at.path}/field`);
+  }
+  if (!reasons.includes(error['reason'] as StartReason)) {
+    return fail(RULE.errorFields, `${at.path}/reason`);
+  }
+  return at.op === START_OP ? null : fail(RULE.errorOp, `${at.path}/code`);
+}
+
+/**
  * `field` and `reason` are present if and only if `code` is `START_INPUTS_INVALID` (1.1 `error` row, 1.6), the pair is one that the
  * field can give, and it answers `command.workflow.start`. A reply carries no op of its own, so the caller must name the op of the request
  * that it answers; without it the rule cannot tell a form refusal from a host fault, and the check refuses to run (never to pass).
@@ -862,27 +882,13 @@ const errorRule: Rule = (value, at) => {
     throw new SemanticSchemaError('an error reply is checked with the op of the request that it answers: pass `op`');
   }
   const error = asObject(value);
-  const hasField = Object.hasOwn(error, 'field');
-  const hasReason = Object.hasOwn(error, 'reason');
   if (error['code'] === 'START_INPUTS_INVALID') {
-    if (!(hasField && hasReason)) {
-      return fail(RULE.errorFields, at.path);
-    }
-    const field = error['field'];
-    // own properties only: `toString`, `__proto__` and the like are no field, and a non-string value is none either
-    const reasons = typeof field === 'string' && Object.hasOwn(REASONS_OF_FIELD, field) ? REASONS_OF_FIELD[field as StartField] : undefined;
-    if (reasons === undefined) {
-      return fail(RULE.errorFields, `${at.path}/field`);
-    }
-    if (!reasons.includes(error['reason'] as StartReason)) {
-      return fail(RULE.errorFields, `${at.path}/reason`);
-    }
-    return at.op === START_OP ? null : fail(RULE.errorOp, `${at.path}/code`);
+    return startReplyViolation(error, at);
   }
-  if (hasField) {
+  if (Object.hasOwn(error, 'field')) {
     return fail(RULE.errorFields, `${at.path}/field`);
   }
-  return hasReason ? fail(RULE.errorFields, `${at.path}/reason`) : null;
+  return Object.hasOwn(error, 'reason') ? fail(RULE.errorFields, `${at.path}/reason`) : null;
 };
 
 const startInputsRule: Rule = (value, at) => {
