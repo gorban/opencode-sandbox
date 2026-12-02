@@ -1,0 +1,14 @@
+{
+  "comment": "The free identifiers the generated validator modules may contain, measured on Ajv 8.20.0 output. Read by codegen-validators.ts (identifierProblems) and by harness/test_generated.py, so both checks hold one list. Hand-written and reviewed; it is not generator output. A change in Ajv output that adds a name fails generation until someone reviews and adds it here.",
+  "locals": [
+    "validate\\d+", "func\\d+", "schema\\d+", "pattern\\d+", "err\\d+", "key\\d+", "i\\d+", "len\\d+", "valid\\d+", "_valid\\d+",
+    "_errs\\d+", "evaluated\\d+", "data\\d+", "missing\\d+", "passing\\d+", "props\\d+"
+  ],
+  "names": [
+    "data", "vErrors", "errors", "instancePath", "parentData", "parentDataProperty", "rootData", "dynamicAnchors", "SCHEMA_DIGEST",
+    "requestValidators", "responseValidators", "eventValidators", "errorValidator"
+  ],
+  "declared": ["vErrors", "errors", "SCHEMA_DIGEST", "requestValidators", "responseValidators", "eventValidators", "errorValidator"],
+  "globals": ["Object", "Array", "RegExp", "isFinite", "isNaN", "undefined"],
+  "keywords": ["if", "else", "const", "let", "var", "function", "for", "of", "break", "return", "typeof", "new", "export", "true", "false", "null"]
+}

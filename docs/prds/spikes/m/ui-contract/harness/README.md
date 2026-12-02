@@ -13,7 +13,8 @@ third-party code, so the container gets as little as possible and SELinux confin
   - Each run copies only the paths the specs and the generator read into a private 0700
     staging directory under the cache, and mounts that copy read-only with a private SELinux
     label.
-  - The paths are `apps/dashboard`, this directory, and the two spike fixture sources under
+  - The paths are `apps/dashboard`, this directory, `docs/prds/spikes/m/ui-contract/WALKTHROUGH.md`
+    (a spec compares its 2.2 keyword list with the loader's), and the two spike fixture sources under
     `docs/prds/spikes/m/`.
   - The copy holds tracked files and untracked files that are not ignored, and never `.git`.
   - The run exits non-zero before Podman starts, and never skips or follows, for each of these among
@@ -40,9 +41,9 @@ third-party code, so the container gets as little as possible and SELinux confin
   - It is the only step with network access, and the host's npm configuration is never read.
   - Every other command fails if the cache is missing or stale. It never installs implicitly.
 
-Only two commands change the checkout, and neither mounts it. Each mounts the staged tree
-read-only and binds one host-made output directory, a copy of the fixtures or schema directory,
-read-write in its place, so the container cannot replace any ancestor. After the container exits,
+Only four commands change the checkout, and none mounts it. Each mounts the staged tree
+read-only and binds one host-made output directory, a copy of the fixtures, schema or generated
+directory, read-write in its place, so the container cannot replace any ancestor. After the container exits,
 `copy_back.py` runs on the host with `python3 -I -B`. It treats the output as hostile:
 
 - It walks the output without following links and makes every entry owner-readable, so nothing
@@ -60,6 +61,26 @@ read-write in its place, so the container cannot replace any ancestor. After the
     `conformance/` and tool configuration names are never written or deleted.
   - `write-schema-index`: `schema/index.json` and `schema/DIGEST`. With `--check` the command runs
     read-only.
+  - `write-validators`: the three `contract/generated/validators-*.ts` files (requests, responses with the error
+    frame, events) and `manifest.json`. `write-types`: `contract/generated/types.ts` and `manifest.json`. The names
+    are closed, and the manifest lists the generated files and the type names `types.ts` declares; both writers write the same bytes for it. The
+    hand-written vendored `contract/ucs2length.ts` is outside `generated/`, in no list and never written.
+  - With `--check` each command runs read-only and fails when a committed file differs from what the generator
+    gives, **and when `generated/` holds any file the generators did not write** (a hand-written file, a link, a
+    directory, a leftover) or lacks one. `generated/` is outside the Sonar scan, so its contents are a closed set.
+    `generated.spec.ts` runs the same check, so `run.sh test` catches drift.
+  - A generated file over 1,800,000 bytes is refused by the writer (the Sonar consumer's per-file cap is
+    2,000,000, the copy-back cap 4 MiB). `validators-responses.ts` is about 1.5 MB.
+  - `test_generated.py` is the hosted-CI-shaped check: standard library only, it reads the committed files and
+    asserts the closed set against the manifest (each entry `lstat`ed, so a link or special file is refused), the
+    DIGEST pins, the one `../ucs2length` import, the denied patterns (a denylist: it cannot see string concatenation), an
+    identifier allowlist (`contract/generated-identifiers.json`, the one list the generator also reads: it blocks new globals
+    and shadowing, names only; the list file is checked on every use, so a broad `locals` pattern is refused, and the four fixed groups are pinned to their exact contents in both suites: adding any name,
+    `top` and `open` included, takes a change to the JSON and to both), the byte budget and that `types.ts` only declares the names the schema gives (derived by the test from `schema/index.json`, not read from the generated manifest, which only attests). **It proves which files are in `generated/`, not that their bytes came from the generator.**
+    With only `Object`, `Array` and `RegExp` reachable, a hand edit can still pollute a prototype or turn a validator into `return true`.
+    The CSP (no `unsafe-eval`) blocks only the eval family. Any other edit inside generated code that keeps those
+    properties true, for example a validator body changed to `return true`, is caught only by a reviewer running `--check`
+    at the exact head. Hosted CI runs this test: `tools/ci/run.py` has a `Suite` entry for it ('UI contract generated code').
 
 Stale staging directories from killed runs are found by `flock` on each stage's lock file and
 removed at start.
@@ -68,6 +89,7 @@ removed at start.
 
 ```bash
 python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_copy_back.py
+python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_generated.py
 ```
 
 `test_run_stage.sh` checks that refusal, and the refusal of a symlinked `package.json` or
@@ -83,8 +105,9 @@ Known limits:
 
 - The writable output directory has no size quota. Third-party code in `write-schema-index` could
   fill the cache filesystem until the run ends; `copy_back.py` still refuses oversized output.
-- Hosted CI does not run this harness or `test_copy_back.py`, because the harness is draft-only and
-  is removed when the foundation lane owns `package.json`.
+- Hosted CI does not run this harness (the node specs, `run.sh`, `--check`) or `test_copy_back.py`, because the harness is
+  draft-only and is removed when the foundation lane owns `package.json`. It does run `test_generated.py`, through the `run.py` Suite
+  'UI contract generated code', which needs only the Python standard library and the committed files.
 
 ```bash
 docs/prds/spikes/m/ui-contract/harness/run.sh install              # once, and after a lockfile change
@@ -98,7 +121,14 @@ docs/prds/spikes/m/ui-contract/harness/run.sh exec <command>      # read-only, n
 docs/prds/spikes/m/ui-contract/harness/run.sh write-fixtures       # regenerate apps/dashboard/src/lib/fixtures
 docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index   # regenerate index.json and DIGEST
 docs/prds/spikes/m/ui-contract/harness/run.sh write-schema-index --check
+docs/prds/spikes/m/ui-contract/harness/run.sh write-validators      # regenerate contract/generated/validators-*.ts
+docs/prds/spikes/m/ui-contract/harness/run.sh write-types           # regenerate contract/generated/types.ts
+docs/prds/spikes/m/ui-contract/harness/run.sh write-validators --check
+docs/prds/spikes/m/ui-contract/harness/run.sh write-types --check
 ```
+
+After a schema change, run `write-schema-index` first: the generators refuse a schema directory whose
+`index.json` or `DIGEST` is stale.
 
 Inside the container the staged copy is at `/work/repo` and dependencies at `/work/node_modules`.
 Vitest's root is `/work`, so its caches stay out of the source tree.

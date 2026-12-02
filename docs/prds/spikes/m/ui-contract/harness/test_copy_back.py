@@ -355,5 +355,182 @@ class CopyBackTest(unittest.TestCase):
         self.assert_refused("non-regular entry", mode="schema")
 
 
+class GeneratedModesTest(unittest.TestCase):
+    """The validators and types modes: one closed name each in contract/generated/, and the same custody rules."""
+
+    NAMES = ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "types.ts", "manifest.json")
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        base = Path(self.scratch.name)
+        self.out, self.repo, self.outside = base / "out", base / "generated", base / "outside"
+        for directory in (self.out, self.repo, self.outside):
+            directory.mkdir()
+        # The writer's output holds every generated name, and names no mode lists (evil.ts, ucs2length.ts, validators.ts of an old layout).
+        for name in (*self.NAMES, "ucs2length.ts", "evil.ts", "validators.ts"):
+            (self.out / name).write_text(f"new {name}\n")
+        for name in (*self.NAMES, "ucs2length.ts"):
+            (self.repo / name).write_text(f"old {name}\n")
+        (self.outside / "x.ts").write_text("stolen\n")
+
+    def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.scratch.name):
+            for name in dirnames:
+                path = os.path.join(dirpath, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+        self.scratch.cleanup()
+
+    def copy(self, mode):
+        copy_back.copy_back(False, str(self.out), str(self.repo), names=copy_back.GENERATED_FILES[mode])
+
+    def assert_refused(self, message, run):
+        repo_before, outside_before = snapshot(self.repo), snapshot(self.outside)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as refusal:
+            run()
+        self.assertNotEqual(refusal.exception.code, 0, stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
+        self.assertEqual(snapshot(self.repo), repo_before)
+        self.assertEqual(snapshot(self.outside), outside_before)
+
+    def test_the_closed_names_are_the_writer_files_and_the_manifest(self):
+        self.assertEqual(copy_back.GENERATED_FILES, {
+            "validators": ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "manifest.json"),
+            "types": ("types.ts", "manifest.json"),
+        })
+
+    def test_each_mode_copies_only_its_own_names(self):
+        self.copy("validators")
+        for name in ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "manifest.json"):
+            self.assertEqual((self.repo / name).read_text(), f"new {name}\n")
+        self.assertEqual((self.repo / "types.ts").read_text(), "old types.ts\n")
+        self.copy("types")
+        self.assertEqual((self.repo / "types.ts").read_text(), "new types.ts\n")
+        # a name no mode lists is never written, and one that was not there is never created
+        self.assertEqual((self.repo / "ucs2length.ts").read_text(), "old ucs2length.ts\n")
+        self.assertFalse((self.repo / "evil.ts").exists())
+        self.assertFalse((self.repo / "validators.ts").exists())
+
+    def test_refuses_a_name_that_is_not_listed(self):
+        for names in (("ucs2length.ts",), ("evil.ts",), ("../validators.ts",), ("validators.ts",), ("validators-requests.ts", "evil.ts"), ("sub/types.ts",), ("validators.json",), ("Manifest.json",)):
+            with self.subTest(names=names):
+                self.assert_refused(
+                    "refused generated name",
+                    lambda names=names: copy_back.copy_back(False, str(self.out), str(self.repo), names=names))
+
+    def test_refuses_a_missing_output_file_cleanly(self):
+        (self.out / "validators-responses.ts").unlink()
+        self.assert_refused("output file is missing", lambda: self.copy("validators"))
+
+    def test_refuses_a_symlinked_output_file_even_an_unlisted_one(self):
+        (self.out / "validators-events.ts").unlink()
+        (self.out / "validators-events.ts").symlink_to(self.outside / "x.ts")
+        self.assert_refused("non-regular entry", lambda: self.copy("validators"))
+        (self.out / "validators-events.ts").unlink()
+        (self.out / "validators-events.ts").write_text("new validators-events.ts\n")
+        (self.out / "evil.ts").unlink()
+        (self.out / "evil.ts").symlink_to(self.outside / "x.ts")
+        self.assert_refused("non-regular entry", lambda: self.copy("validators"))
+
+    def test_refuses_a_directory_a_hard_link_and_an_oversize_file(self):
+        (self.out / "types.ts").unlink()
+        (self.out / "types.ts").mkdir()
+        self.assert_refused("not a regular file", lambda: self.copy("types"))
+        (self.out / "types.ts").rmdir()
+        os.link(self.outside / "x.ts", self.out / "types.ts")
+        self.assert_refused("more than one link", lambda: self.copy("types"))
+        (self.out / "types.ts").unlink()
+        with open(self.out / "types.ts", "wb") as big:
+            big.truncate(copy_back.MAX_FILE_BYTES + 1)
+        self.assert_refused("larger than", lambda: self.copy("types"))
+
+    def test_refuses_a_target_that_is_a_link_or_not_a_regular_file(self):
+        (self.repo / "validators-events.ts").unlink()
+        (self.repo / "validators-events.ts").symlink_to(self.outside / "x.ts")
+        self.assert_refused("repository target is not a regular file", lambda: self.copy("validators"))
+        (self.repo / "validators-events.ts").unlink()
+        (self.repo / "validators-events.ts").mkdir()
+        self.assert_refused("repository target is not a regular file", lambda: self.copy("validators"))
+        self.assertEqual((self.outside / "x.ts").read_text(), "stolen\n")
+
+    def test_refuses_a_target_directory_or_ancestor_that_is_a_link(self):
+        root = Path(self.scratch.name) / "root"
+        target = root / "apps" / "contract" / "generated"
+        shutil.copytree(self.repo, target)
+        copy_back.copy_back(False, str(self.out), str(target), str(root), copy_back.GENERATED_FILES["validators"])
+        self.assertEqual((target / "validators-events.ts").read_text(), "new validators-events.ts\n")
+        for label, link in (("target", target), ("parent", target.parent)):
+            with self.subTest(link=label):
+                real = link.with_name(link.name + ".real")
+                link.rename(real)
+                link.symlink_to(real.name)
+                try:
+                    before = snapshot(real)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        copy_back.copy_back(False, str(self.out), str(target), str(root), copy_back.GENERATED_FILES["types"])
+                    self.assertIn("link or not a directory", stderr.getvalue())
+                    self.assertEqual(snapshot(real), before)
+                finally:
+                    link.unlink()
+                    real.rename(link)
+
+    def scratch_checkout(self):
+        """Copy copy_back.py into a scratch checkout, so its derived targets are scratch too."""
+        root = Path(self.scratch.name) / "checkout"
+        harness = root / "docs" / "prds" / "spikes" / "m" / "ui-contract" / "harness"
+        harness.mkdir(parents=True)
+        shutil.copy2(SCRIPT, harness / "copy_back.py")
+        generated = root / "apps" / "dashboard" / "src" / "lib" / "contract" / "generated"
+        shutil.copytree(self.repo, generated)
+        return harness / "copy_back.py", generated
+
+    def test_the_command_line_targets_its_own_generated_directory(self):
+        script, generated = self.scratch_checkout()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import copy_back; print(copy_back.GENERATED_DIR)", str(script.parent)],
+            capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(result.stdout.splitlines(), [str(generated)])
+
+    def test_the_command_line_copies_its_one_name_from_a_live_stage(self):
+        script, generated = self.scratch_checkout()
+        stage = Path(self.scratch.name) / "stage.test"
+        stage.mkdir()
+        shutil.copytree(self.out, stage / "out")
+        (stage / ".lock").touch()
+        for mode, name in (("validators", "validators-responses.ts"), ("types", "types.ts")):
+            with self.subTest(mode=mode), open(stage / ".lock", "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), mode], cwd=stage / "out",
+                    capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((generated / name).read_text(), f"new {name}\n")
+        self.assertEqual((generated / "ucs2length.ts").read_text(), "old ucs2length.ts\n")
+        self.assertEqual((generated / "manifest.json").read_text(), "new manifest.json\n")
+        self.assertFalse((generated / "evil.ts").exists())
+        self.assertFalse((generated / "validators.ts").exists())
+
+    def test_the_command_line_refuses_a_file_name_or_any_other_mode(self):
+        script, generated = self.scratch_checkout()
+        before = snapshot(generated)
+        stage = Path(self.scratch.name) / "stage.test"
+        stage.mkdir()
+        shutil.copytree(self.out, stage / "out")
+        (stage / ".lock").touch()
+        for args in (["validators.ts"], ["validators-requests.ts"], ["manifest.json"], ["ucs2length"], ["ucs2length.ts"], ["generated"], ["evil"], ["validators", "types"], ["types", "extra"]):
+            with self.subTest(args=args), open(stage / ".lock", "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), *args], cwd=stage / "out",
+                    capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("usage: copy_back.py fixtures|schema|validators|types", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(snapshot(generated), before)
+
+
 if __name__ == "__main__":
     unittest.main()

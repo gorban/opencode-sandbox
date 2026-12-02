@@ -1,9 +1,10 @@
 """Host-side copy-back for the contract harness writers.
 
-Run as `python3 -I -B copy_back.py fixtures|schema` with the writer's output
-directory (OUT_DIR) as the working directory. The repository target is
-derived from this script's own location, never from an argument: the
-fixtures directory, or the contract schema directory.
+Run as `python3 -I -B copy_back.py fixtures|schema|validators|types` with the
+writer's output directory (OUT_DIR) as the working directory. The repository
+target is derived from this script's own location, never from an argument: the
+fixtures directory, the contract schema directory, or the contract generated
+directory.
 
 OUT_DIR was writable by third-party code inside a container, so it is
 hostile. Before reading anything, the whole tree is normalised and checked
@@ -16,6 +17,8 @@ then are the expected outputs read, each opened with O_NOFOLLOW:
   generator writes; conformance/ and tool configuration files never qualify.
   Files the previous manifest listed and the new one does not are deleted.
 - schema: index.json and DIGEST.
+- validators, types: closed names in contract/generated/, three for validators (one per dispatch
+  group) and types.ts for types, each with the manifest.json that lists the generated files. Nothing else is ever written there.
 
 Sizes and entry counts are capped, every target is checked before the first
 write, and files are written through random temporary names. File and
@@ -46,6 +49,13 @@ MAX_ENTRIES = 4096
 REPO_ROOT = Path(__file__).resolve().parents[6]
 FIXTURES_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "fixtures")
 SCHEMA_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "contract" / "schema")
+GENERATED_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "contract" / "generated")
+# The names each generated-code writer may write into GENERATED_DIR: closed, one per mode, and no other name ever qualifies.
+# manifest.json lists the generated files; both writers write the same bytes for it.
+GENERATED_FILES = {
+    "validators": ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "manifest.json"),
+    "types": ("types.ts", "manifest.json"),
+}
 
 
 def fail(message):
@@ -234,15 +244,31 @@ def copy_schema(out_dir, repo_dir):
         write_if_changed(safe_target(repo_dir, name), data)
 
 
-def copy_back(fixtures, out_dir, repo_dir, root=None):
+def copy_generated(out_dir, repo_dir, names):
+    """Copy exactly NAMES, each one a generated-code name of GENERATED_FILES, from OUT_DIR into REPO_DIR."""
+    allowed = {name for group in GENERATED_FILES.values() for name in group}
+    for name in names:
+        if name not in allowed:
+            fail(f"refused generated name: {name!r}")
+    contents = {name: read_output(out_dir, name) for name in names}
+    for name in contents:
+        safe_target(repo_dir, name)
+    for name, data in contents.items():
+        write_if_changed(safe_target(repo_dir, name), data)
+
+
+def copy_back(fixtures, out_dir, repo_dir, root=None, names=None):
     """Check OUT_DIR, then copy its expected outputs into REPO_DIR (fixtures, or schema if not FIXTURES).
 
+    With NAMES, copy exactly those generated-code files instead (see copy_generated).
     With ROOT, REPO_DIR and every directory above it down to ROOT must be real directories first.
     """
     if root is not None:
         check_target_chain(root, repo_dir)
     normalise(out_dir)
-    if fixtures:
+    if names is not None:
+        copy_generated(out_dir, repo_dir, names)
+    elif fixtures:
         copy_fixtures(out_dir, repo_dir)
     else:
         copy_schema(out_dir, repo_dir)
@@ -277,10 +303,12 @@ def require_stage_output():
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("fixtures", "schema"):
-        fail("usage: copy_back.py fixtures|schema, run from the writer's output directory")
+    if len(argv) != 2 or argv[1] not in ("fixtures", "schema", *GENERATED_FILES):
+        fail("usage: copy_back.py fixtures|schema|validators|types, run from the writer's output directory")
     require_stage_output()
-    if argv[1] == "fixtures":
+    if argv[1] in GENERATED_FILES:
+        copy_back(False, os.curdir, GENERATED_DIR, REPO_ROOT, GENERATED_FILES[argv[1]])
+    elif argv[1] == "fixtures":
         copy_back(True, os.curdir, FIXTURES_DIR, REPO_ROOT)
     else:
         copy_back(False, os.curdir, SCHEMA_DIR, REPO_ROOT)
