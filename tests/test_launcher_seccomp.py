@@ -348,14 +348,17 @@ echo reused
             (real / "seccomp-p.json").write_text("{}")
             (Path(scratch) / "home").symlink_to(real.parent)
             profile = str(Path(scratch) / "home" / "state" / "seccomp-p.json")
+            # A relative value would resolve against the working directory, which the sandbox can write.
+            (Path(scratch) / "unconfined").symlink_to(real / "seccomp-p.json")
             for applied, accepted in ((str(real / "seccomp-p.json"), True), (profile, True),
-                                      (str(Path(scratch) / "other.json"), False)):
+                                      (str(Path(scratch) / "other.json"), False), ("unconfined", False),
+                                      ("home/state/seccomp-p.json", False)):
                 with self.subTest(applied=applied):
                     output = "\n".join((self.CURRENT, json.dumps(["no-new-privileges", f"seccomp={applied}"]),
                                          json.dumps(self.LIMITS)))
                     result = subprocess.run(
                         [sys.executable, "-I", "-c", embedded("RUNNING_AGENT_PY"), *output.split("\n"),
-                         self.CURRENT, profile], capture_output=True, check=False)
+                         self.CURRENT, profile], capture_output=True, check=False, cwd=scratch)
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_an_agent_from_the_current_profile_is_reused(self):

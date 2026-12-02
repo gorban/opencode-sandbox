@@ -596,7 +596,8 @@ levels = [o for o in options if isinstance(o, str) and o.startswith("label=level
 profiles = [o for o in options if isinstance(o, str) and o.startswith("seccomp=")]
 cores = [x for x in limits if isinstance(x, dict) and x.get("Name") == "RLIMIT_CORE"]
 # The same stored profile may be named through /home or /var/home; compare the resolved files.
-same = len(profiles) == 1 and os.path.realpath(profiles[0][8:]) == os.path.realpath(seccomp)
+same = (len(profiles) == 1 and os.path.isabs(profiles[0][8:])
+        and os.path.realpath(profiles[0][8:]) == os.path.realpath(seccomp))
 sys.exit(0 if label == hardening and len(levels) <= 1 and same and isinstance(options, list)
          and sorted(options) == sorted(["no-new-privileges", *profiles, *levels])
          and cores == [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}] else 1)'
