@@ -472,3 +472,13 @@ before any Wave 2A supervisor code is implemented. None blocks Wave 1.
       `[supervision.system1].excerpt_disclosure` or the `[supervision.excerpt_disclosure]` table),
       and define the route-id grammar shared by `allowed_routes` and `model_profile`. State whether
       the injection canary is sent when `excerpt_disclosure = "none"`.
+
+### Wave 2B open items
+
+Tracked from [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md) for the Wave 2B implementation PR:
+
+- [ ] **Production `oc_controller.py` supervision covered bodies & `ControllerWorkflowLeasePort` wiring:** admit `semantics_version = "wave2-supervision-v1"` in `workflow_run_lease` (26-key schema with anti-forgery `display_summary` structural check) and `workflow_resume_batch` (18-key supervision entry), enforce `_WAVE1_ALLOWED_EFFECTS` inside `oc_controller.py`, and wire all three `ControllerWorkflowLeasePort` admission entry points + reconcile + batched Tier-A resume.
+- [ ] **1-token-per-byte worst-case per-call spend reserve & overage audit:** reserve `max(1, estimated_unit_cost_microusd, worst_case_dispatch_cost)` from exact serialized request bytes at dispatch, enforce compiled worst-case cap floors, and audit upstream token overages.
+- [ ] **Budget exhaustion vs. quota-ledger outage, dismissal respect & auto-recovery:** separate `budget_exhausted` and `ledger_unavailable` notices/audits, respect operator dismissal while latched, and auto-resolve + clear latch on recovery.
+- [ ] **Production `human_input_lease_checker` enforcement:** add `ObserveOnlySupervisor.for_production(...)` rejecting `human_input_lease_checker=None`.
+- [ ] **Supervision observability, headroom parity & upsert hygiene:** emit one-time `supervision_lane_out_of_scope` audit rows, align restart vs. dispatch headroom via compiled `min_*_unit_cost_microusd`, preserve `item_revision` on unchanged Tier-B upserts, update drop-dedupe state strictly post-commit, and return distinct inbox-cap-dropped actions on dropped blind-check escalations.
