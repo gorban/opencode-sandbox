@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Measure statement and branch coverage of the two offline Python cores."""
+"""Measure statement and branch coverage of the offline Python cores and the measured packages."""
 
+import ast
+import errno
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -37,6 +41,151 @@ CORES = {
     'oc_bridge_merge.py': 'bridge_merge_core.py',
     'oc_controller.py': 'test_controller_core.py',
 }
+# Packages measured in full, with the suites that exercise them. Every Python file under each
+# directory must be in the report, and each must reach 100% of its statements and branches.
+# Remove the package from `sonar.coverage.exclusions` (tools/ci/sonar-project.properties) in the
+# same change that adds it here.
+PACKAGES = {
+    'oc_claude': (
+        'test_claude_named_text_protocol.py',
+        'test_claude_text_turn.py',
+        'test_claude_named_text_launcher.py',
+        'test_claude_text_fixture.py',
+        'test_claude_native_holder.py',
+        'test_claude_offline_upstream.py',
+    ),
+}
+# The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
+# checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.
+INVENTORY_ENTRY_LIMIT = 5_000
+INVENTORY_BYTE_LIMIT = 32_000_000
+SUITES = tuple(dict.fromkeys([*CORES.values(), *(suite for suites in PACKAGES.values() for suite in suites)]))
+INCLUDE = (*CORES, *(f'{package}/*' for package in PACKAGES))
+
+
+def within(name):
+    """True for a repository-relative path that the include list measures."""
+    return any(fnmatchcase(name, pattern) for pattern in INCLUDE)
+
+
+def statement_free(source, name):
+    """True for a module that is empty or holds only a docstring, which Coverage.py reports with no lines."""
+    body = ast.parse(source, filename=name).body
+    return not body or (len(body) == 1 and isinstance(body[0], ast.Expr)
+                        and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str))
+
+
+def read_bounded(item, name, budget, directory):
+    """Read a regular file in an open directory, without following a link, refusing more than `budget` bytes."""
+    descriptor = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    with os.fdopen(descriptor, 'rb') as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(f'Measured path {name} is not a regular file')
+        source = handle.read(budget + 1)
+    if len(source) > budget:
+        raise ValueError('Measured packages exceed the inventory byte limit')
+    return source
+
+
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class Inventory:
+    """One entry and byte budget shared by every measured package."""
+
+    def __init__(self):
+        self.entries = self.bytes = 0
+
+    def count(self, entries):
+        self.entries += entries
+        if self.entries > INVENTORY_ENTRY_LIMIT:
+            raise ValueError('Measured packages exceed the inventory entry limit')
+
+    def listing(self, directory, path):
+        """Sorted subdirectories and Python files of one open directory.
+
+        Each entry is charged to the budget as it streams in, before it is kept, so one very wide
+        directory is refused at the limit rather than listed whole. Anything but a directory or a
+        regular file, links included, is refused.
+        """
+        folders, sources = [], []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                self.count(1)
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    folders.append(entry.name)
+                elif not stat.S_ISREG(mode):
+                    raise ValueError(f'Measured path {path}/{entry.name} is not a regular file')
+                elif entry.name.endswith('.py'):
+                    sources.append(entry.name)
+        return sorted(folders), sorted(sources)
+
+    def read(self, item, name, directory):
+        source = read_bounded(item, name, INVENTORY_BYTE_LIMIT - self.bytes, directory)
+        self.bytes += len(source)
+        return source
+
+
+def open_directory(item, parent, what):
+    """Open one directory entry relative to an open parent, never through a link."""
+    try:
+        return os.open(item, DIRECTORY_FLAGS, dir_fd=parent)
+    except OSError as error:
+        if isinstance(error, NotADirectoryError) or error.errno == errno.ELOOP:
+            raise ValueError(f'Measured {what} is not a directory') from error
+        raise
+
+
+def directory_sources(directory, path, inventory):
+    """Yield `(name, source)` for the Python files under one open directory, depth first."""
+    folders, sources = inventory.listing(directory, path)
+    for item in sources:
+        name = f'{path}/{item}'
+        yield name, inventory.read(item, name, directory)
+    for folder in folders:
+        child = open_directory(folder, directory, f'path {path}/{folder}')
+        try:
+            yield from directory_sources(child, f'{path}/{folder}', inventory)
+        finally:
+            os.close(child)
+
+
+def package_sources(root, package, inventory):
+    """Yield `(name, source)` for every `.py` file under one measured package, in a stable order.
+
+    `root` is the open checkout directory. The package is opened relative to it as one component,
+    and every directory below through its open parent, so no path is resolved again after a check.
+    It yields nothing for a package that does not exist, and refuses a linked or non-directory
+    package, any link or special file inside it, and an inventory beyond the shared limits.
+    """
+    try:
+        top = open_directory(package, root, f'package {package}')
+    except FileNotFoundError:
+        return
+    try:
+        yield from directory_sources(top, package, inventory)
+    finally:
+        os.close(top)
+
+
+def measured_files(root):
+    """The files a report must hold: those with coverable lines, and the statement-free ones.
+
+    Refuses a link anywhere in a measured package, including the package itself, and an inventory
+    beyond the fixed entry and byte limits, which all packages share. A package that does not
+    exist contributes no file.
+    """
+    required, empty = set(CORES), set()
+    inventory = Inventory()
+    checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for package in PACKAGES:
+            for name, source in package_sources(checkout, package, inventory):
+                (empty if statement_free(source, name) else required).add(name)
+    finally:
+        os.close(checkout)
+    return required, empty
 
 
 def install_coverage(scratch):
@@ -54,18 +203,28 @@ def install_coverage(scratch):
     return python
 
 
-def report_coverage(json_report, xml_report):
+def report_coverage(json_report, xml_report, root=ROOT):
     files = json.loads(json_report.read_text(encoding='utf-8'))['files']
     xml_files = [entry.attrib['filename'] for entry in ElementTree.parse(xml_report).iter('class')]
-    if files.keys() != CORES.keys() or sorted(xml_files) != sorted(CORES):
-        raise ValueError('coverage reports must contain both core modules with repository-relative paths')
-    for name, info in files.items():
-        summary = info['summary']
+    required, empty = measured_files(root)
+    measured = {name for name, info in files.items() if info['summary']['num_statements']}
+    if (measured != required or not set(files) - measured <= empty
+            or sorted(xml_files) != sorted(files)):
+        missing = ', '.join(sorted(required - measured)) or 'none'
+        raise ValueError('coverage reports must contain exactly the measured files with '
+                         f'repository-relative paths (missing or without statements: {missing})')
+    incomplete = []
+    for name in sorted(measured):
+        summary = files[name]['summary']
         statements, branches = summary['num_statements'], summary['num_branches']
-        if not statements or not branches:
+        if name in CORES and not branches:
             raise ValueError(f'expected both statements and branches in coverage data for {name}')
         print(f"{name}: {summary['covered_lines']}/{statements} statements, "
               f"{summary['covered_branches']}/{branches} branches")
+        if name not in CORES and (summary['missing_lines'] or summary['missing_branches']):
+            incomplete.append(name)
+    if incomplete:
+        raise ValueError('measured packages must be fully covered: ' + ', '.join(incomplete))
 
 
 def main():
@@ -74,7 +233,7 @@ def main():
         python = install_coverage(scratch)
         config = scratch / 'coverage.ini'
         config.write_text('[run]\nbranch = true\nrelative_files = true\ninclude =\n    '
-                          + '\n    '.join(CORES) + '\n', encoding='ascii')
+                          + '\n    '.join(INCLUDE) + '\n', encoding='ascii')
         env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
         env.update(COVERAGE_RCFILE=str(config), COVERAGE_FILE=str(scratch / '.coverage'))
 
@@ -82,7 +241,7 @@ def main():
             subprocess.run([python, '-IB', '-c', COVERAGE_ENTRY, *args],
                            cwd=ROOT, env=env, check=True, timeout=60)
 
-        for suite in CORES.values():
+        for suite in SUITES:
             coverage('run', '--append', '-m', 'unittest', 'discover', '-s', 'tests', '-p', suite)
         json_report = scratch / 'coverage.json'
         xml_report = scratch / 'coverage.xml'
