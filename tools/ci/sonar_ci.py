@@ -47,7 +47,9 @@ RECEIPT_KEYS = {'schema', 'run_id', 'event', 'head', 'base', 'pr', 'branch', 're
 STATE_KEYS = {'schema', 'run_id', 'base', 'identity', 'policy', 'baseline_run', 'baseline'}
 BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'date', 'measures'}
 META_LIMIT = 1024
-RECEIPT_LIMIT = 16_384
+# A receipt and a main baseline record name every measured file with its counters. The plan holds
+# every production Python file to 100%, so size them for all of those, with room to grow.
+RECEIPT_LIMIT = 65_536
 # Long enough for the bound main's own run, queued behind the previous main's run, to publish.
 BASELINE_WAIT = 900
 REPORT = 'report.xml'
