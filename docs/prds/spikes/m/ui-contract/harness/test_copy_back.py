@@ -601,9 +601,8 @@ class GeneratedModesTest(unittest.TestCase):
         for mode, name in (("validators", "validators-responses.ts"), ("types", "types.ts")):
             with self.subTest(mode=mode), open(stage / ".lock", "rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                result = subprocess.run(
-                    [sys.executable, "-I", "-B", str(script), mode], cwd=stage / "out",
-                    capture_output=True, text=True, timeout=60, check=False)
+                # run.sh hands its lock down as fd 9, and copy_back.py refuses any other caller
+                result = CopyBackTest.run_cli(script, stage / "out", mode, inherit=lock.fileno())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((generated / name).read_text(), f"new {name}\n")
         self.assertEqual((generated / "ucs2length.ts").read_text(), "old ucs2length.ts\n")
@@ -803,9 +802,11 @@ class BroadFixtureModeTest(unittest.TestCase):
 
     def run_broad(self, harness, stage, live=True):
         with open(stage / ".lock", "rb") as lock:
-            if live:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            return subprocess.run([sys.executable, "-I", "-B", str(harness / "copy_back.py"), "broad"], cwd=stage / "out", capture_output=True, text=True, timeout=60, check=False)
+            if not live:
+                return subprocess.run([sys.executable, "-I", "-B", str(harness / "copy_back.py"), "broad"], cwd=stage / "out", capture_output=True, text=True, timeout=60, check=False)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # run.sh hands its lock down as fd 9, and copy_back.py refuses any other caller
+            return CopyBackTest.run_cli(harness / "copy_back.py", stage / "out", "broad", inherit=lock.fileno())
 
     def test_the_command_line_copies_the_broad_names_from_a_live_stage_into_its_own_directory(self):
         harness, stage = self.checkout()
