@@ -79,7 +79,6 @@ class HeldOrdinaryReservation:
         self._binding = binding
         self._expires_at = expires_at
         self._mutex = threading.RLock()
-        self._entry = threading.local()
         self._state: object = _AVAILABLE
 
     def _run_fenced(self, action: Callable[[], _Result], *, blocking: bool) -> _Result:
@@ -88,12 +87,14 @@ class HeldOrdinaryReservation:
         This is a plain call, not a generator context manager: no wrapper frame
         is ever suspended or executing outside this try while the mutex is held,
         so one interruption anywhere under the lock reaches the recovery below.
+        Reentry is judged from lock ownership alone, so no separate flag can be
+        left set after the lock is free.
         """
-        if getattr(self._entry, "active", False):
+        if self._mutex._is_owned():
+            # A nested call from the thread that already holds the fence.
             raise _ordinary_owner_refusal()
         acquired = False
         try:
-            self._entry.active = True
             # Acquire inside the inner try so no statement boundary sits between
             # a successful acquire and the region that releases it.
             try:
@@ -106,16 +107,12 @@ class HeldOrdinaryReservation:
                 if acquired is True:
                     self._mutex.release()
         except BaseException:
-            # An interruption can land before acquire or release returns to Python.
-            # RLock recovery only releases a mutex owned by this thread. Plain
-            # bytecode keeps helper frames out of the region that holds the lock.
-            try:
+            # An interruption can land after acquire returns but before `acquired`
+            # is assigned, or before release returns. Release only what this
+            # thread still owns; a busy contender never touches the holder's lock.
+            if self._mutex._is_owned():
                 self._mutex.release()
-            except RuntimeError:
-                pass  # Not owned by this thread, so there is nothing to recover.
             raise
-        finally:
-            self._entry.active = False
 
     def _finish(self) -> None:
         if type(self._state) is _Invocation:

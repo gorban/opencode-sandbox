@@ -2252,6 +2252,21 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         thread.join(timeout=2)
         return acquired.is_set()
 
+    @staticmethod
+    def _interrupt_delivery_point(frame, event):
+        # Inject at frame entry and at every real instruction of source code.
+        # Skip what no signal can reach. Line and branch markers (NOP, NOT_TAKEN)
+        # never check for signals, and their exception-table coverage varies by
+        # CPython patch release. Compiler-generated handler bookkeeping has no
+        # source line (PUSH_EXC_INFO, and the COPY/POP_EXCEPT/RERAISE cleanup).
+        # It never checks for signals either, and a raise injected before it
+        # finishes leaves a stale handled exception on the thread.
+        if event == "call":
+            return True
+        if event != "opcode" or frame.f_lineno is None:
+            return False
+        return dis.opname[frame.f_code.co_code[frame.f_lasti]] not in ("NOP", "NOT_TAKEN")
+
     def test_concrete_owner_single_interrupt_in_any_frame_under_the_mutex_strands_nothing(self):
         # Sweep every frame, including helper and context-manager frames, while
         # this thread holds the reservation mutex. One interruption must leave
@@ -2273,12 +2288,9 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
         def trace(frame, event, _argument):
             frame.f_trace_opcodes = True
-            if event == "opcode" and dis.opname[frame.f_code.co_code[frame.f_lasti]] in ("NOP", "NOT_TAKEN"):
-                # Line and branch markers never raise or check for signals, and
-                # whether the compiler covers them in exception tables varies by
-                # CPython patch release. Only real instructions are delivery points.
+            if not self._interrupt_delivery_point(frame, event):
                 return trace
-            if event in ("call", "opcode") and owned():
+            if owned():
                 seen[0] += 1
                 if seen[0] == index:
                     raise error
@@ -2318,7 +2330,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
             self.assertIs(caught, error)
             # Checked while the traceback still references every interrupted frame.
             self.assertTrue(self._mutex_available_on_other_thread(reservation))
-            self.assertFalse(getattr(reservation._entry, "active", False))
+            self.assertFalse(reservation._mutex._is_owned())
             self.assertIsNot(type(reservation._state), foreground._Invocation)
             if operation != "revoke" and operation != "claim":
                 # Anything after a published claim is terminal, with no retained result.
@@ -2327,6 +2339,86 @@ class OrdinaryAdmissionTests(unittest.TestCase):
             self.assertIsNone(index)
             if operation != "revoke":
                 self.assertEqual(outcome, (0, result))
+        return seen[0]
+
+    def test_concrete_owner_single_interrupt_anywhere_in_the_owner_module_stays_revocable(self):
+        # Sweep every frame entry and real instruction in the owner module during
+        # run(), whether or not the mutex is held, on a clean admission and on one
+        # that fails after acceptance. While the interruption is still alive the
+        # mutex must be free, and the host's own revoke() on this same thread must
+        # then retire whatever claim is left.
+        result = self.fixture.build_stock_config()
+        for failing in (False, True):
+            total = self._interrupt_owner_module(result, failing, None)
+            self.assertGreater(total, 0)
+            for index in range(1, total + 1):
+                with self.subTest(failing=failing, index=index):
+                    self._interrupt_owner_module(result, failing, index)
+
+    def _interrupt_owner_module(self, result, failing, index):
+        binding = self._binding()
+        reservation, owner = self._concrete_owner(binding)
+        error = KeyboardInterrupt()
+        failure = RuntimeError("uncertain cleanup")
+        module = foreground.__file__
+        seen = [0]
+
+        def trace(frame, event, _argument):
+            if frame.f_code.co_filename != module:
+                return None
+            frame.f_trace_opcodes = True
+            if self._interrupt_delivery_point(frame, event):
+                seen[0] += 1
+                if seen[0] == index:
+                    raise error
+            return trace
+
+        def admit(_channel, _terminal, *, ordinary_owner):
+            deadline = time.monotonic() + 30
+            ordinary_owner.bind(binding.intent, deadline)
+            ordinary_owner.require_current(binding, deadline)
+            ordinary_owner.accept_discovery(binding, result, deadline, lambda: None)
+            if failing:
+                raise failure
+            return 0
+
+        outcome = raised = None
+        with make_channel() as (channel, _send, _receive):
+            with patch.object(foreground, "run_admission_session", side_effect=admit):
+                previous = sys.gettrace()
+                scope = sys._getframe()
+                prior_opcodes = scope.f_trace_opcodes
+                scope.f_trace_opcodes = True
+                sys.settrace(trace)
+                try:
+                    outcome = owner.run(channel, self.terminal)
+                except (KeyboardInterrupt, RuntimeError) as caught:
+                    raised = caught
+                finally:
+                    sys.settrace(previous)
+                    scope.f_trace_opcodes = prior_opcodes
+        fired = index is not None and seen[0] >= index
+        if not fired:
+            self.assertIsNone(index)
+            if failing:
+                self.assertIs(raised, failure)
+            else:
+                self.assertEqual(outcome, (0, result))
+        else:
+            # A fired interruption never yields a result. It surfaces itself, or
+            # the earlier admission failure when it lands in the discard after it.
+            self.assertIsNone(outcome)
+            self.assertIn(raised, (error, failure) if failing else (error,))
+        # Checked while the traceback still references every interrupted frame.
+        self.assertIsNone(sys.exception())
+        self.assertFalse(reservation._mutex._is_owned())
+        self.assertTrue(self._mutex_available_on_other_thread(reservation))
+        reservation.revoke()
+        self.assertIs(reservation._state, foreground._FINISHED)
+        replay = Mock(return_value=0)
+        self.assertEqual(self._with_owner_session(foreground.ReservationOrdinaryAdmissionOwner(reservation), replay), (1, None))
+        replay.assert_not_called()
+        del raised
         return seen[0]
 
     def test_concrete_owner_redacts_malformed_placement_and_saved_row(self):
