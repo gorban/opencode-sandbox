@@ -3173,6 +3173,744 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
                 store.close()
 
 
+class TestWave2BSupervisionControllerIntegration(unittest.TestCase):
+    """End-to-end Wave 2B production ControllerWorkflowLeasePort + oc_controller.Controller supervision tests."""
+
+    @staticmethod
+    def _metered_supervision_plan():
+        from oc_workflow.supervision_schema import (
+            InMemorySupervisionModelCatalog,
+            ModelCatalogEntry,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        cat = InMemorySupervisionModelCatalog(
+            (
+                ModelCatalogEntry(
+                    route_id="decisions:haiku",
+                    capability="decisions",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"none", "low"}),
+                    input_token_microusd_per_1k=250,
+                    output_token_microusd_per_1k=1_250,
+                    estimated_unit_cost_microusd=1_000,
+                ),
+                ModelCatalogEntry(
+                    route_id="verifier:sonnet",
+                    capability="tool_calling",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low", "medium"}),
+                    input_token_microusd_per_1k=3_000,
+                    output_token_microusd_per_1k=15_000,
+                    estimated_unit_cost_microusd=5_000,
+                ),
+            )
+        )
+        toml_text = """
+schema_version = "workflow@1"
+kind = "workflow"
+id = "user/ctrl-sup"
+mode = "supervision"
+description = "Controller-backed supervision test"
+autonomy = "observe_only"
+orchestrator_skill = "user/ctrl-sup/SKILL.md"
+
+[limits]
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = 50000
+fleet_max_concurrent_checks = 2
+fleet_max_checks_per_hour = 20
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = 200000
+
+[restart]
+auto_resume_metered_observe_only = false
+
+[supervision.tier0]
+hard_stall_s = 1800
+ambiguous_stall_s = 600
+max_busy_stall_s = 3600
+max_stage_wall_s = 7200
+consecutive_errors_k = 3
+repeated_tool_call_k = 4
+ambiguous_ping_pong_k = 4
+
+[supervision.excerpt_disclosure]
+mode = "none"
+sources = []
+allowed_routes = []
+permitted_uses = []
+max_bytes = 0
+
+[supervision.system1]
+decision_type = "choice"
+healthy_choice = "healthy"
+rubric = "Evaluate lane health."
+choices = ["healthy", "suspected_stall"]
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+
+[supervision.system1.choice_class]
+healthy = "none"
+suspected_stall = "check"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:haiku"
+reasoning_effort = "none"
+max_reasoning_effort = "none"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+max_output_tokens = 128
+allowed_template_ids = ["check_progress"]
+allowed_categories = ["lane_stalled"]
+allowed_reason_codes = ["lane_stalled"]
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "verifier:sonnet"
+reasoning_effort = "medium"
+max_reasoning_effort = "medium"
+"""
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_text, workflow_id="user/ctrl-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# ctrl sup skill",
+        )
+        return plan, cat
+
+    def test_flow_a_propose_decide_invoke_and_supervisor_tick_over_controller(self) -> None:
+        import json
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+        from oc_workflow.metrics import HostMetricsAggregator
+        from oc_workflow.supervision_policy import InMemoryQuotaLedger
+        from oc_workflow.supervisor import ObserveOnlySupervisor
+
+        plan, cat = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                req = plan.build_lease_request(
+                    run_id="sup_flowa_1",
+                    instance_name="sup-flowa",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn = make_supervision_admit_fn(
+                    store,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                receipt = port.propose_run_lease(
+                    _OP_DASH,
+                    req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, receipt.request_id)
+                self.assertEqual(view.body["semantics_version"], "wave2-supervision-v1")
+                self.assertEqual(view.body["display_summary_sha256"], plan.display_summary_sha256)
+                status, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(status.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant)
+                assert grant is not None
+                self.assertEqual(grant.run_id, "sup_flowa_1")
+                self.assertEqual(
+                    json.loads(grant.decisions_caps_json)["max_calls_per_hour"],
+                    plan.spec.limits.max_decisions_calls_per_hour,
+                )
+
+                metrics = HostMetricsAggregator(store=store, clock=clk, run_id=grant.run_id)
+                metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+                sup = ObserveOnlySupervisor.for_production(
+                    plan=plan,
+                    run_id=grant.run_id,
+                    store=store,
+                    clock=clk,
+                    lease_port=port,
+                    metrics=metrics,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=500_000),
+                    model_catalog=cat,
+                    human_input_lease_checker=lambda _lk: False,
+                )
+                sup.throttler.ensure_lane_audit_schedule(
+                    "l1",
+                    n_active=1,
+                    now_boottime_us=clk.boottime_us(),
+                    deterministic_phase_us=900_000_000,
+                )
+                outcomes = sup.run_tick()
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual(outcomes[0].stage, "tier0_healthy")
+            finally:
+                store.close()
+
+    def test_forged_pool_line_rejected_by_make_supervision_admit_fn(self) -> None:
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+
+        plan, _ = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                req = plan.build_lease_request(
+                    run_id="sup_forge_pool",
+                    instance_name="sup-forge",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                # Forge system1_pool line while keeping structure & display_summary_sha256 valid for controller.
+                forged_summary = req.display_summary.replace(
+                    "decisions:haiku", "decisions:fake-free-model"
+                )
+                forged_req = replace(req, display_summary=forged_summary)
+                admit_fn = make_supervision_admit_fn(
+                    store,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                receipt = port.propose_run_lease(
+                    _OP_DASH,
+                    forged_req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, receipt.request_id)
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(st.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant)
+                rec = port.get_dispatch_receipt(receipt.request_id)
+                assert rec is not None
+                self.assertEqual(rec.error_code, "APPROVED_BODY_MISMATCH")
+            finally:
+                store.close()
+
+    def test_ensure_builtin_supervisor_and_batched_tier_a_resume_and_reconcile_mismatch(self) -> None:
+        import json
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+        from oc_workflow.supervisor import ensure_builtin_supervisor_running
+
+        plan, _ = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                # 1. ensure_builtin_supervisor_running works over production ControllerWorkflowLeasePort.
+                host_actor = Principal(Role.OPERATOR, _OP_ID, channel="host_internal")
+                builtin_adm = ensure_builtin_supervisor_running(
+                    store=store,
+                    lease_port=port,
+                    clock=clk,
+                    actor=host_actor,
+                    instance_name="default",
+                )
+                self.assertIsNotNone(builtin_adm)
+                assert builtin_adm is not None
+                self.assertIsNotNone(port.get_grant(builtin_adm.run_id))
+
+                # 2. Admit metered supervision run via Flow A, clean shutdown, boot -> paused, then batch resume via Controller!
+                req = plan.build_lease_request(
+                    run_id="sup_resume_ctrl",
+                    instance_name="sup-res",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=plan, daemon_incarnation=port.daemon_incarnation
+                )
+                rec = port.propose_run_lease(
+                    _OP_DASH,
+                    req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, rec.request_id)
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(st.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant)
+                self.assertTrue(port.shutdown_cleanly())
+
+                # New daemon incarnation (same boot) boots -> metered supervision run pauses -> Tier-A batch resume!
+                new_inc = "9" * 64
+                port2, ctrl2 = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id=_OP_ID,
+                    store=store,
+                    clock=clk,
+                    daemon_incarnation=new_inc,
+                    controller_lifetime_ms=10_000_000,
+                )
+                rc = WorkflowRestartController(
+                    store=store,
+                    staging=WorkflowStagingManager(store.state_dir),
+                    lease_port=port2,
+                    clock=clk,
+                )
+                boot = rc.boot_workflow_engine()
+                self.assertIn("sup_resume_ctrl", boot.paused_run_ids)
+                op_sess = OperatorSession(principal_id=_OP_ID, session_id="sess_res")
+                card = rc.build_resume_batch_card(op_sess)
+                sup_entries = [e for e in card.eligible_entries if e.run_id == "sup_resume_ctrl"]
+                self.assertEqual(len(sup_entries), 1)
+                self.assertEqual(sup_entries[0].semantics_version, "wave2-supervision-v1")
+
+                res_rec = port2.propose_resume_batch(_OP_DASH, card)
+                res_view = ctrl2.view(_CTRL_OP, res_rec.request_id)
+                res_st, resumed = port2.decide_and_invoke_resume_batch(
+                    _OP_DASH,
+                    request_id=res_rec.request_id,
+                    revision=res_view.payload.revision,
+                    digest=res_view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    restart_controller=rc,
+                    operator_session=op_sess,
+                )
+                self.assertEqual(res_st.state, oc_controller.State.SUCCEEDED)
+                self.assertTrue(any(r.run_id == "sup_resume_ctrl" for r in resumed))
+                resumed_grant = port2.get_grant("sup_resume_ctrl")
+                assert resumed_grant is not None
+                self.assertEqual(
+                    json.loads(resumed_grant.decisions_caps_json)["max_calls_per_hour"],
+                    plan.spec.limits.max_decisions_calls_per_hour,
+                )
+
+                # 3. Direct & transitive reconcile mismatch triggers post-commit revocation!
+                assert rc.daemon_incarnation is not None
+                active_inc = rc.daemon_incarnation
+                port2.set_daemon_incarnation(active_inc)
+                req_rec = plan.build_lease_request(
+                    run_id="sup_reconcile_mismatch",
+                    instance_name="sup-recmis",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn2 = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=plan, daemon_incarnation=active_inc
+                )
+                rec2 = port2.propose_run_lease(
+                    _OP_DASH,
+                    req_rec,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                )
+                view2 = ctrl2.view(_CTRL_OP, rec2.request_id)
+
+                def _commit_then_crash(**kwargs):
+                    admit_fn2(**kwargs)
+                    # Tamper workflow_plan_digest in DB before reconcile sees it (simulating transitive plan drift).
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            "UPDATE workflow_runs SET lease_caps_json = ? WHERE run_id = ?",
+                            (
+                                canonical_json_str(
+                                    {
+                                        "blind_check_caps": {"max_spend_microusd": 200000},
+                                        "decisions_caps": {
+                                            "max_calls_per_hour": 999,
+                                            "max_spend_microusd": 50000,
+                                        },
+                                        "lane_caps": {
+                                            "max_review_rounds": 0,
+                                            "max_spawns": 0,
+                                            "max_turns": 0,
+                                        },
+                                        "nudge_caps": {"max_total": 0},
+                                    }
+                                ),
+                                req_rec.run_id,
+                            ),
+                        )
+                    raise RuntimeError("simulated lost reply after commit")
+
+                st_unc, _ = port2.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec2.request_id,
+                    revision=view2.payload.revision,
+                    digest=view2.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=_commit_then_crash,
+                )
+                self.assertEqual(st_unc.state, oc_controller.State.UNCERTAIN)
+                port2.reconcile_proposal(_OP_DASH, rec2.request_id)
+                self.assertTrue(port2.is_run_revoked(req_rec.run_id))
+            finally:
+                store.close()
+
+    def test_wave2b_supervision_validation_resume_and_admit_fn_refusal_edges(self) -> None:
+        from oc_workflow.builtin_supervisor import compile_builtin_firstmate_supervisor
+        from oc_workflow.controller_adapter import (
+            _resume_entry_to_body_dict,
+            make_supervision_admit_fn,
+        )
+        from oc_workflow.ports import (
+            MAX_ACTIVE_WORKFLOW_RUNS,
+            WorkflowResumeBatchEntry,
+        )
+
+        metered_plan, _ = self._metered_supervision_plan()
+        offline_plan = compile_builtin_firstmate_supervisor()
+        req_m = metered_plan.build_lease_request(
+            run_id="sup_edge_m",
+            instance_name="sup-edgem",
+            owner_principal=_OP_ID,
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+        )
+        req_o = offline_plan.build_lease_request(
+            run_id="sup_edge_o",
+            instance_name="sup-edgeo",
+            owner_principal=_OP_ID,
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+        )
+
+        # Every _validate_supervision_request_fields / _validate_supervision_metered_caps / summary refusal branch.
+        bad_reqs = [
+            replace(req_m, autonomy="nudge_bounded"),
+            replace(req_m, allowed_orchestrator_signals=frozenset({"wake"})),
+            replace(req_m, lane_caps=LaneCaps(max_turns=1, max_review_rounds=0, max_spawns=0)),
+            replace(req_m, nudge_caps_json='{"max_total":1}'),
+            replace(req_m, excerpt_disclosure_mode="raw"),
+            replace(req_m, is_metered="yes"),  # type: ignore[arg-type]
+            replace(req_m, supervision_params=None),
+            replace(req_m, run_parameters_digest="0" * 64),
+            replace(
+                req_m,
+                requested_target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets", bound_targets=("lane_x",), allow_remote_workers=False
+                ),
+            ),
+            replace(req_m, reachable_effects=frozenset({"spawn_lane"})),
+            replace(req_o, max_decisions_spend_microusd=100),
+            replace(req_m, route_kind="synthetic"),
+            replace(req_m, max_decisions_spend_microusd=0),
+            replace(req_m, display_summary=""),
+            replace(req_m, display_summary=req_m.display_summary + "\ud800"),
+            replace(req_m, display_summary=req_m.display_summary + ("A" * 9000)),
+            replace(req_m, max_decisions_spend_microusd=10**12),
+            replace(req_m, max_blind_check_spend_microusd=10**12),
+            replace(req_m, max_decisions_calls_per_hour=10**6),
+        ]
+        for idx, bad in enumerate(bad_reqs):
+            with self.subTest(bad_req=idx):
+                with self.assertRaises((WorkflowPolicyError, WorkflowSchemaError)):
+                    build_workflow_run_lease_body(_OP_DASH, bad, covered_lease_expires_at_ms=1000)
+
+        # Every _validate_supervision_resume_entry / _resume_entry_to_body_dict branch.
+        base_entry = WorkflowResumeBatchEntry(
+            run_id="sup_res_e",
+            workflow_id=metered_plan.workflow_id,
+            spec_digest=metered_plan.spec_digest,
+            workflow_plan_digest=metered_plan.workflow_plan_digest,
+            started_by_role="operator",
+            autonomy="observe_only",
+            route_kind="live",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="a" * 64,
+            remaining_limits_json='{"remaining":{"max_turns":0,"max_review_rounds":0,"max_spawns":0}}',
+            reserved_grant_generation=2,
+            fresh_lease_expires_at_us=1_000_000,
+            instance_name="default",
+            reachable_effects=("call_decisions_model", "read_metrics"),
+            target_scope=EffectiveTargetScope(target_selector="launched_targets"),
+            allowed_orchestrator_signals=(),
+            semantics_version="wave2-supervision-v1",
+        )
+        # Valid synthetic supervision resume entry succeeds.
+        syn_ok = replace(
+            base_entry,
+            route_kind="synthetic",
+            reachable_effects=("call_local_decisions_offline", "read_metrics"),
+        )
+        self.assertEqual(_resume_entry_to_body_dict(syn_ok)["semantics_version"], "wave2-supervision-v1")
+        for bad_entry in (
+            replace(base_entry, autonomy="nudge_bounded"),
+            replace(base_entry, allowed_orchestrator_signals=("wake",)),
+            replace(syn_ok, reachable_effects=("call_decisions_model",)),
+            replace(base_entry, reachable_effects=("read_metrics",)),
+            replace(base_entry, route_kind="invalid"),  # type: ignore[arg-type]
+            replace(base_entry, semantics_version="wave9-bad"),
+        ):
+            with self.assertRaises((WorkflowPolicyError, WorkflowSchemaError)):
+                _resume_entry_to_body_dict(bad_entry)
+
+        # make_supervision_admit_fn edges: tampered plan, degraded marker, MAX_ACTIVE_RUNS_EXCEEDED,
+        # plus mint_operator_lease / mint_auto_observer_lease unsupported semantics_version.
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, _, _, _ = _build_env(Path(td))
+            try:
+                tampered = replace(metered_plan, workflow_plan_digest="0" * 64)
+                with self.assertRaises(WorkflowPolicyError) as err_int:
+                    make_supervision_admit_fn(
+                        store, actor=_OP_DASH, plan=tampered, daemon_incarnation=port.daemon_incarnation
+                    )
+                self.assertEqual(err_int.exception.code, "PLAN_INTEGRITY_FAILED")
+
+                # S-P3-2: hand-tampered plan.display_summary rejected via fresh render check.
+                tampered_disp = replace(
+                    metered_plan,
+                    display_summary=metered_plan.display_summary.replace(
+                        "decisions:haiku", "decisions:fake-free"
+                    ),
+                )
+                with self.assertRaises(WorkflowPolicyError) as err_disp:
+                    make_supervision_admit_fn(
+                        store,
+                        actor=_OP_DASH,
+                        plan=tampered_disp,
+                        daemon_incarnation=port.daemon_incarnation,
+                    )
+                self.assertEqual(err_disp.exception.code, "PLAN_INTEGRITY_FAILED")
+
+                # S-P3-1: attended mint_operator_lease refuses inflated caps against true confirmation.
+                true_conf_m = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req_m.workflow_plan_digest,
+                    spec_digest=req_m.spec_digest,
+                    reachable_effects=req_m.reachable_effects,
+                    route_kind=req_m.route_kind,
+                    run_parameters_digest=req_m.run_parameters_digest,
+                    limits_digest=req_m.limits_digest or "",
+                    confirmed_by=_OP_ID,
+                    confirmed_at_us=clk.wall_us(),
+                    candidate_rubric_digest=metered_plan.candidate_rubric_digest,
+                    route_pools_digest=metered_plan.route_pools_digest,
+                    supervision_policy_digest=metered_plan.supervision_policy_digest,
+                    display_summary_sha256=metered_plan.display_summary_sha256,
+                )
+                for inflated in (
+                    replace(req_m, max_decisions_spend_microusd=10**12),
+                    replace(req_m, max_blind_check_spend_microusd=10**12),
+                    replace(req_m, max_decisions_calls_per_hour=10**6),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as err_inf:
+                        with store.write_tx() as conn:
+                            port.mint_operator_lease(
+                                conn,
+                                _OP_CLI,
+                                inflated,
+                                display_confirmation=true_conf_m,
+                                now_us=clk.wall_us(),
+                                boottime_us=clk.boottime_us(),
+                                boot_id=clk.boot_id(),
+                            )
+                    self.assertEqual(err_inf.exception.code, "DISPLAY_SUMMARY_MISMATCH")
+
+                # S-P2-1 Repro B: arbitrary non-structural display_summary rejected by mint_operator_lease.
+                import hashlib
+
+                fake_sum = "TOTALLY FAKE SUMMARY"
+                fake_req = replace(req_m, display_summary=fake_sum)
+                fake_conf = replace(
+                    true_conf_m,
+                    display_summary_sha256=hashlib.sha256(fake_sum.encode("utf-8")).hexdigest(),
+                )
+                with self.assertRaises(WorkflowPolicyError) as err_fake:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            fake_req,
+                            display_confirmation=fake_conf,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_fake.exception.code, "DISPLAY_SUMMARY_MISMATCH")
+
+                # S-P2-1 Part 1: make_supervision_admit_fn refuses inflated caps, lane_caps, nudge_caps, or signals.
+                admit_fn = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=metered_plan, daemon_incarnation=port.daemon_incarnation
+                )
+                for escalated_req in (
+                    replace(req_m, max_decisions_spend_microusd=999_999_999),
+                    replace(req_m, max_decisions_calls_per_hour=999_999),
+                    replace(req_m, max_blind_check_spend_microusd=999_999_999),
+                    replace(req_m, lane_caps=LaneCaps(99, 99, 99)),
+                    replace(req_m, nudge_caps_json='{"max_total":99}'),
+                    replace(req_m, allowed_orchestrator_signals=frozenset({"wake"})),
+                    replace(req_m, auto_resume_metered_observe_only=True),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as err_esc:
+                        admit_fn(
+                            request_id="req_esc",
+                            req=escalated_req,
+                            issued_at_us=clk.wall_us(),
+                            grant_expires_at_us=clk.wall_us() + 1_000_000,
+                            grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                            boot_id=clk.boot_id(),
+                        )
+                    self.assertEqual(err_esc.exception.code, "APPROVED_BODY_MISMATCH")
+
+                # S-P2-2: mint_auto_observer_lease and mint_operator_lease bind req.owner_principal and req.owner_role to actor.
+                orch_actor = Principal(Role.ORCHESTRATOR, "orch-1", channel="uds_mcp")
+                with self.assertRaises(WorkflowAuthError) as err_own1:
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            orch_actor,
+                            req_o,  # owner_role="operator", owner_principal=_OP_ID
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own1.exception.code, "ACTOR_OWNER_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own2:
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            orch_actor,
+                            replace(req_o, owner_principal="orch-1", owner_role="operator"),
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own2.exception.code, "OWNER_ROLE_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own3:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            replace(req_m, owner_principal="someone_else"),
+                            display_confirmation=true_conf_m,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own3.exception.code, "ACTOR_OWNER_MISMATCH")
+                with self.assertRaises(WorkflowAuthError) as err_own4:
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            replace(req_m, owner_role="orchestrator"),
+                            display_confirmation=true_conf_m,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                self.assertEqual(err_own4.exception.code, "OWNER_ROLE_MISMATCH")
+                # Unsupported semantics_version on mint_operator_lease and mint_auto_observer_lease.
+                bad_sem = replace(req_o, semantics_version="wave9-bad")
+                dummy_disp = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req_o.workflow_plan_digest,
+                    spec_digest=req_o.spec_digest,
+                    reachable_effects=req_o.reachable_effects,
+                    route_kind=req_o.route_kind,
+                    run_parameters_digest=req_o.run_parameters_digest,
+                    limits_digest=req_o.limits_digest or "",
+                    confirmed_by=_OP_ID,
+                    confirmed_at_us=clk.wall_us(),
+                )
+                with self.assertRaises(WorkflowSchemaError):
+                    with store.write_tx() as conn:
+                        port.mint_operator_lease(
+                            conn,
+                            _OP_CLI,
+                            bad_sem,
+                            display_confirmation=dummy_disp,
+                            now_us=clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+                with self.assertRaises(WorkflowSchemaError):
+                    with store.write_tx() as conn:
+                        port.mint_auto_observer_lease(
+                            conn,
+                            _OP_CLI,
+                            bad_sem,
+                            clk.wall_us(),
+                            boottime_us=clk.boottime_us(),
+                            boot_id=clk.boot_id(),
+                        )
+
+                # MAX_ACTIVE_RUNS_EXCEEDED inside make_supervision_admit_fn.
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_spec_snapshots (
+                            workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                            semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                        ) VALUES (?, ?, 'user/x', 1, 'wave2-supervision-v1', 'synthetic', 'operator-authored', '{}', 1)
+                        """,
+                        ("b" * 64, "a" * 64),
+                    )
+                    for i in range(MAX_ACTIVE_WORKFLOW_RUNS):
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_runs (
+                                run_id, workflow_id, spec_digest, workflow_plan_digest, instance_name,
+                                mode, route_kind, semantics_version, status, pause_reasons_json,
+                                autonomy, is_exclusive, state_version, state_json, run_parameters_json,
+                                run_parameters_digest, lease_request_id, grant_generation,
+                                lease_expires_at_us, effective_target_scope_json, lease_caps_json,
+                                cumulative_usage_json, owner_principal, owner_role, started_by,
+                                started_by_role, survives_restart, last_event_seq, created_at_us, updated_at_us
+                            ) VALUES (
+                                ?, 'user/x', ?, ?, ?, 'fleet_supervisor', 'synthetic', 'wave2-supervision-v1',
+                                'running', '[]', 'observe_only', 0, 1, '{}', '{}', ?, ?, ?, ?, '{}', '{}',
+                                '{}', 'op', 'operator', 'op', 'operator', 1, 0, 1, 1
+                            )
+                            """,
+                            (
+                                f"fill_run_{i}",
+                                "a" * 64,
+                                "b" * 64,
+                                f"inst-{i}",
+                                "c" * 64,
+                                f"lr_{i}",
+                                i + 10,
+                                clk.wall_us() + 1_000_000,
+                            ),
+                        )
+                with self.assertRaises(WorkflowPolicyError) as err_cap:
+                    admit_fn(
+                        request_id="req_cap",
+                        req=req_m,
+                        issued_at_us=clk.wall_us(),
+                        grant_expires_at_us=clk.wall_us() + 1_000_000,
+                        grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                        boot_id=clk.boot_id(),
+                    )
+                self.assertEqual(err_cap.exception.code, "MAX_ACTIVE_RUNS_EXCEEDED")
+
+                # Degraded marker present inside make_supervision_admit_fn.
+                (store.state_dir / ".coord_degraded").write_text("degraded\n", encoding="utf-8")
+                with self.assertRaises(WorkflowDegradedError):
+                    admit_fn(
+                        request_id="req_deg",
+                        req=req_m,
+                        issued_at_us=clk.wall_us(),
+                        grant_expires_at_us=clk.wall_us() + 1_000_000,
+                        grant_boottime_expires_at_us=clk.boottime_us() + 1_000_000,
+                        boot_id=clk.boot_id(),
+                    )
+            finally:
+                store.close()
+
+
 class TestLeasePortEdges(unittest.TestCase):
     """Proposal, settlement and reconcile edges that the scenario tests above do not reach."""
 

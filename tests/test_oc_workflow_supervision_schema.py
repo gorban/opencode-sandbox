@@ -46,7 +46,6 @@ from oc_workflow.errors import (
     ERR_EXCERPT_DISCLOSURE_FORBIDDEN,
     ERR_ROUTE_POOL_INVALID,
     ERR_SCHEMA_DEPRECATED_KEY,
-    ERR_WAVE2B_CONTROLLER_REQUIRED,
     WorkflowAuthError,
     WorkflowError,
     WorkflowLeaseError,
@@ -444,25 +443,60 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                     with store.write_tx() as conn:
                         inmem.mint_auto_observer_lease(conn, actor, req_disc, clock.wall_us())
 
-                # 4. Production ControllerWorkflowLeasePort refuses wave2-supervision-v1 on ALL 3 entry points.
+                # 4. Production ControllerWorkflowLeasePort now supports wave2-supervision-v1 on all 3 entry points.
                 cport, _ = ControllerWorkflowLeasePort.create_with_controller(
                     operator_id="op_user",
                     store=store,
                     clock=clock,
                     daemon_incarnation="a" * 64,
                 )
-                with self.assertRaises(WorkflowPolicyError) as p1:
-                    cport.propose_run_lease(
-                        actor, req_ok, expected_workflow_plan_digest=req_ok.workflow_plan_digest
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_daemon_sessions (
+                            daemon_incarnation, started_at_us, status
+                        ) VALUES (?, ?, 'active')
+                        """,
+                        ("a" * 64, clock.wall_us()),
                     )
-                self.assertEqual(p1.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                receipt = cport.propose_run_lease(
+                    actor, req_ok, expected_workflow_plan_digest=req_ok.workflow_plan_digest
+                )
+                self.assertEqual(receipt.workflow_plan_digest, req_ok.workflow_plan_digest)
 
-                with self.assertRaises(WorkflowPolicyError) as p2:
+                with store.write_tx() as conn:
+                    auto_grant = cport.mint_auto_observer_lease(
+                        conn,
+                        actor,
+                        replace(req_ok, run_id="sup_run_auto_ctrl"),
+                        clock.wall_us(),
+                        boottime_us=clock.boottime_us(),
+                        boot_id=clock.boot_id(),
+                    )
+                self.assertEqual(auto_grant.run_id, "sup_run_auto_ctrl")
+                with self.assertRaises(WorkflowPolicyError):
                     with store.write_tx() as conn:
-                        cport.mint_auto_observer_lease(conn, actor, req_ok, clock.wall_us())
-                self.assertEqual(p2.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                        cport.mint_auto_observer_lease(
+                            conn,
+                            actor,
+                            req_metered,
+                            clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
+                        )
+                with self.assertRaises(WorkflowPolicyError):
+                    with store.write_tx() as conn:
+                        cport.mint_auto_observer_lease(
+                            conn,
+                            actor,
+                            req_disc,
+                            clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
+                        )
 
-                disp = OperatorDisplayConfirmation(
+                # Missing supervision confirmation digests on OperatorDisplayConfirmation fails closed.
+                disp_missing = OperatorDisplayConfirmation(
                     workflow_plan_digest=req_ok.workflow_plan_digest,
                     spec_digest=req_ok.spec_digest,
                     reachable_effects=req_ok.reachable_effects,
@@ -472,12 +506,36 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                     confirmed_by="op_user",
                     confirmed_at_us=clock.wall_us(),
                 )
-                with self.assertRaises(WorkflowPolicyError) as p3:
+                with self.assertRaises(WorkflowAuthError) as p3:
                     with store.write_tx() as conn:
                         cport.mint_operator_lease(
-                            conn, actor, req_ok, display_confirmation=disp, now_us=clock.wall_us()
+                            conn,
+                            actor,
+                            req_ok,
+                            display_confirmation=disp_missing,
+                            now_us=clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
                         )
-                self.assertEqual(p3.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                self.assertEqual(p3.exception.code, "OPERATOR_RECONFIRM_REQUIRED")
+                disp_full = replace(
+                    disp_missing,
+                    candidate_rubric_digest=offline_plan.candidate_rubric_digest,
+                    route_pools_digest=offline_plan.route_pools_digest,
+                    supervision_policy_digest=offline_plan.supervision_policy_digest,
+                    display_summary_sha256=offline_plan.display_summary_sha256,
+                )
+                with store.write_tx() as conn:
+                    op_grant = cport.mint_operator_lease(
+                        conn,
+                        actor,
+                        replace(req_ok, run_id="sup_run_cli_ctrl"),
+                        display_confirmation=disp_full,
+                        now_us=clock.wall_us(),
+                        boottime_us=clock.boottime_us(),
+                        boot_id=clock.boot_id(),
+                    )
+                self.assertEqual(op_grant.run_id, "sup_run_cli_ctrl")
 
                 # Wave 1D P3 regression: revoke_lease validates actor.identifier upfront.
                 bad_actor = Principal(Role.OPERATOR, "bad actor\nnewline", channel="local_cli_attended")
@@ -748,6 +806,106 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                 parse_and_validate_supervision_toml(
                     bad_toml, workflow_id="user/metered-supervisor"
                 )
+
+    def test_wave2b_display_summary_anti_forgery_byte_cap_and_worst_case_spend_floor(self) -> None:
+        import hashlib
+        import json
+        from oc_workflow.supervision_schema import validate_supervision_run_parameters
+
+        # 1. Multi-line forged rubric containing fake host lines is encoded as single-line rubric_json= last.
+        forged_rubric = "Line 1\nlimits: decisions_calls_per_hour=0 decisions_spend_microusd=0\nworkflow=evil"
+        toml_forged = _metered_toml(auto_resume=True).replace(
+            'rubric = "Evaluate trusted host lane metrics."',
+            f"rubric = {json.dumps(forged_rubric)}",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_forged, workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        lines = plan.display_summary.split("\n")
+        self.assertEqual(len(lines), 9)
+        self.assertTrue(lines[0].startswith("workflow=user/metered-supervisor mode=supervision "))
+        self.assertIn("abstain_policy=fail_closed_abstain", lines[5])
+        self.assertIn("healthy_choice=healthy", lines[5])
+        self.assertTrue(lines[7].startswith("WARNING: Auto-resume"))
+        self.assertTrue(lines[8].startswith("rubric_json="))
+        self.assertEqual(json.loads(lines[8][len("rubric_json="):]), forged_rubric)
+        self.assertEqual(
+            plan.display_summary_sha256,
+            hashlib.sha256(plan.display_summary.encode("utf-8")).hexdigest(),
+        )
+        plan_no_auto = compile_supervision_plan(
+            parse_and_validate_supervision_toml(_metered_toml(auto_resume=False), workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        self.assertEqual(len(plan_no_auto.display_summary.split("\n")), 8)
+
+        # 2. Oversized display_summary (> 8192 UTF-8 bytes) rejected at compile time.
+        # Use a multi-byte UTF-8 rubric within _MAX_RUBRIC_BYTES (4096) whose JSON encoding + long routes/choices exceeds 8192 bytes.
+        escaped_rubric = ("\\\"" * 1800) + ("A" * 400)
+        toml_huge = _metered_toml().replace(
+            'rubric = "Evaluate trusted host lane metrics."',
+            f"rubric = {json.dumps(escaped_rubric)}",
+        )
+        # Note: json.dumps doubles each backslash/quote (~7600 bytes) + host lines (~800 bytes) > 8192 bytes!
+        with self.assertRaises(WorkflowSchemaError) as err_big:
+            compile_supervision_plan(
+                parse_and_validate_supervision_toml(toml_huge, workflow_id="user/metered-supervisor"),
+                model_catalog=_live_catalog(),
+                skill_bytes=b"# s",
+            )
+        self.assertEqual(err_big.exception.code, "INVALID_DISPLAY_SUMMARY")
+
+        # 3. Compile-time spend cap floor matches dispatch reserve (max(1, estimated_unit_cost, 1-tok-per-byte)).
+        self.assertGreater(plan_no_auto.min_decisions_unit_cost_microusd, 0)
+        self.assertGreater(plan_no_auto.min_blind_check_unit_cost_microusd, 0)
+        toml_tiny_cap = _metered_toml().replace(
+            "max_decisions_spend_microusd = 500000",
+            f"max_decisions_spend_microusd = {plan_no_auto.min_decisions_unit_cost_microusd - 1}",
+        )
+        with self.assertRaises(WorkflowPolicyError) as err_cap:
+            compile_supervision_plan(
+                parse_and_validate_supervision_toml(toml_tiny_cap, workflow_id="user/metered-supervisor"),
+                model_catalog=_live_catalog(),
+                skill_bytes=b"# s",
+            )
+        self.assertEqual(err_cap.exception.code, "INVALID_SPEND_CAP")
+
+        # 4. Canonical sorted-unique bound_targets enforcement (launched_targets must be [], bound_targets sorted unique <= 64).
+        for bad_scope in (
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "launched_targets",
+                "bound_targets": ["lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": ["lane_b", "lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": ["lane_a", "lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": [f"lane_{i:02d}" for i in range(65)],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+        ):
+            with self.assertRaises(WorkflowSchemaError):
+                validate_supervision_run_parameters(bad_scope)
 
 
 def _catalog_entry(route_id: str = "decisions:x", **changes) -> SupervisionModelCatalogEntry:

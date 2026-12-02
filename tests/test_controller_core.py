@@ -8,6 +8,7 @@ import json
 from threading import Barrier
 import unittest
 
+import oc_controller
 from oc_controller import (
     Attempt, Capability, CapacityExceeded, Conflict, Controller, Decision, Denied,
     Intent, InvalidRequest, Job, Operation, Outcome, Payload, Principal, ProbeResult,
@@ -1027,6 +1028,637 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         adapter.outcomes.append(Fault.LOST_APPLIED_REPLY)
         self.assertEqual(core.invoke(JOB, st2.request_id).state, State.UNCERTAIN)
         self.assertEqual(core.reconcile(JOB, st2.request_id).state, State.SUCCEEDED)
+
+    def _make_supervision_display_summary(
+        self,
+        *,
+        workflow_id: str = "builtin/firstmate-supervisor",
+        route_kind: str = "synthetic",
+        is_metered: bool = False,
+        dec_calls: int = 60,
+        dec_spend: int = 0,
+        bc_spend: int = 0,
+        excerpt_mode: str = "none",
+        auto_resume: bool = False,
+        rubric: str = "Classify lane health.",
+    ) -> str:
+        lines = [
+            f"workflow={workflow_id} mode=supervision autonomy=observe_only "
+            f"route_kind={route_kind} is_metered={'true' if is_metered else 'false'}",
+            f"limits: decisions_calls_per_hour={dec_calls} decisions_spend_microusd={dec_spend} "
+            f"fleet_checks_per_hour=12 audit_checks_per_hour=4 blind_spend_microusd={bc_spend}",
+            f'excerpt_disclosure: mode={excerpt_mode} routes=[] sources=[] uses=[] max_bytes=0',
+            "system1_pool: decisions:local-rules-v1:none(max=none)",
+            "blind_check_pool: verifier:synthetic-blind-v1:none(max=none)",
+            "system1_policy: decision_type=choice healthy_choice=healthy_progress "
+            "abstain_policy=fail_closed_abstain canary=false framing=decisions_v1 max_output_tokens=0",
+            'system1_choices: {"healthy_progress":"none","suspected_stall":"check"}',
+        ]
+        if auto_resume:
+            lines.append(oc_controller._METERED_AUTO_RESUME_WARNING)
+        lines.append(f"rubric_json={json.dumps(rubric, ensure_ascii=False)}")
+        return "\n".join(lines)
+
+    def _make_supervision_run_lease_body(
+        self,
+        *,
+        run_id: str = "sup_run_1",
+        route_kind: str = "synthetic",
+        is_metered: bool = False,
+        effects: list[str] | None = None,
+        dec_calls: int = 60,
+        dec_spend: int = 0,
+        bc_spend: int = 0,
+        excerpt_mode: str = "none",
+        auto_resume: bool = False,
+        target_selector: str = "launched_targets",
+        bound_targets: list[str] | None = None,
+        rubric: str = "Classify lane health.",
+    ) -> dict[str, object]:
+        eff = (
+            list(effects)
+            if effects is not None
+            else (
+                [
+                    "call_blind_check_model",
+                    "call_decisions_model",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ]
+                if is_metered
+                else [
+                    "call_local_decisions_offline",
+                    "call_local_synthetic_verifier",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ]
+            )
+        )
+        bt = [] if bound_targets is None else list(bound_targets)
+        summary = self._make_supervision_display_summary(
+            route_kind=route_kind,
+            is_metered=is_metered,
+            dec_calls=dec_calls,
+            dec_spend=dec_spend,
+            bc_spend=bc_spend,
+            excerpt_mode=excerpt_mode,
+            auto_resume=auto_resume,
+            rubric=rubric,
+        )
+        return {
+            "allowed_orchestrator_signals": [],
+            "autonomy": "observe_only",
+            "blind_check_caps": {"max_spend_microusd": bc_spend},
+            "decisions_caps": {
+                "max_calls_per_hour": dec_calls,
+                "max_spend_microusd": dec_spend,
+            },
+            "display_summary": summary,
+            "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+            "excerpt_disclosure_mode": excerpt_mode,
+            "expires_at_ms": 1_750_000_060_000,
+            "instance_name": "default",
+            "is_metered": is_metered,
+            "is_resume_batch": False,
+            "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
+            "nudge_caps": {"max_total": 0},
+            "owner_role": "operator",
+            "reachable_effects": sorted(eff),
+            "requested_by": "op-one",
+            "resume_from_run_id": None,
+            "route_kind": route_kind,
+            "run_id": run_id,
+            "semantics_version": "wave2-supervision-v1",
+            "spec_digest": "a" * 64,
+            "supervision_digests": {
+                "candidate_rubric_digest": "1" * 64,
+                "limits_digest": "2" * 64,
+                "route_pools_digest": "3" * 64,
+                "supervision_policy_digest": "4" * 64,
+            },
+            "supervision_params": {
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": auto_resume,
+                "bound_targets": bt,
+                "schema": "supervision_run_parameters@1",
+                "target_selector": target_selector,
+            },
+            "target_scope": {
+                "allow_remote_workers": False,
+                "bound_targets": bt,
+                "target_selector": target_selector,
+            },
+            "workflow_id": "builtin/firstmate-supervisor",
+            "workflow_plan_digest": "b" * 64,
+        }
+
+    def _make_supervision_resume_entry(
+        self,
+        *,
+        run_id: str = "sup_resume_1",
+        route_kind: str = "live",
+        effects: list[str] | None = None,
+        remaining_limits_json: str | None = None,
+    ) -> dict[str, object]:
+        eff = (
+            list(effects)
+            if effects is not None
+            else (
+                [
+                    "call_decisions_model",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ]
+                if route_kind == "live"
+                else [
+                    "call_local_decisions_offline",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ]
+            )
+        )
+        rem_json = (
+            remaining_limits_json
+            if remaining_limits_json is not None
+            else json.dumps(
+                {
+                    "remaining": {
+                        "max_turns": 0,
+                        "max_review_rounds": 0,
+                        "max_spawns": 0,
+                        "max_total_nudges_per_run": 0,
+                        "max_nudges_per_target_per_hour": 0,
+                        "max_decisions_spend_microusd": 10_000,
+                    }
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return {
+            "allowed_orchestrator_signals": [],
+            "autonomy": "observe_only",
+            "fresh_lease_expires_at_us": 1_750_003_600_000_000,
+            "head_hash": "d" * 64,
+            "instance_name": "default",
+            "last_event_seq": 3,
+            "reachable_effects": sorted(eff),
+            "remaining_limits_json": rem_json,
+            "reserved_grant_generation": 2,
+            "route_kind": route_kind,
+            "run_id": run_id,
+            "semantics_version": "wave2-supervision-v1",
+            "spec_digest": "a" * 64,
+            "started_by_role": "operator",
+            "state_version": 2,
+            "target_scope": {
+                "allow_remote_workers": False,
+                "bound_targets": [],
+                "target_selector": "launched_targets",
+            },
+            "workflow_id": "builtin/firstmate-supervisor",
+            "workflow_plan_digest": "b" * 64,
+        }
+
+    def test_wave2b_allowlists_and_forbidden_ranges_match_oc_workflow(self):
+        from oc_workflow import canonical as wf_canonical
+        from oc_workflow.ports import (
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
+            SUPERVISION_METERED_EFFECTS,
+            WAVE1_ALLOWED_EFFECTS,
+        )
+
+        self.assertEqual(oc_controller._WAVE1_ALLOWED_EFFECTS, WAVE1_ALLOWED_EFFECTS)
+        self.assertEqual(
+            oc_controller._SUPERVISION_OFFLINE_EFFECTS, OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+        )
+        self.assertEqual(oc_controller._SUPERVISION_METERED_EFFECTS, SUPERVISION_METERED_EFFECTS)
+        self.assertEqual(
+            oc_controller._DISPLAY_FORBIDDEN_CODEPOINT_RANGES,
+            wf_canonical._FORBIDDEN_CODEPOINT_RANGES,
+        )
+
+    def test_wave2b_wave1_rejects_supervision_effect_smuggling(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_run = self._make_run_lease_body()
+        base_res = self._make_resume_batch_body()
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(
+                JOB,
+                APPLY,
+                kind=TYPED_KIND_RUN_LEASE,
+                body={**base_run, "reachable_effects": ["call_decisions_model"]},
+                ttl_ms=100,
+            )
+        bad_entry = {**base_res["eligible_entries"][0], "reachable_effects": ["call_blind_check_model"]}
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(
+                JOB,
+                APPLY,
+                kind=TYPED_KIND_RESUME_BATCH,
+                body={**base_res, "eligible_entries": [bad_entry]},
+                ttl_ms=100,
+            )
+
+    def test_wave2b_supervision_run_lease_valid_variants_and_rejections(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+
+        # Valid variants: offline with local decisions, offline without local decisions,
+        # bound_targets, metered both, metered live-dec + offline-bc, metered offline-dec + live-bc,
+        # metered live-bc only (dec_calls=0).
+        valid_bodies = [
+            self._make_supervision_run_lease_body(run_id="sup_v1"),
+            self._make_supervision_run_lease_body(
+                run_id="sup_v2",
+                effects=["post_advisory_inbox", "read_metrics", "update_health_projection"],
+                dec_calls=0,
+                target_selector="bound_targets",
+                bound_targets=["lane_a", "lane_b"],
+            ),
+            self._make_supervision_run_lease_body(
+                run_id="sup_v3",
+                route_kind="live",
+                is_metered=True,
+                dec_calls=60,
+                dec_spend=50_000,
+                bc_spend=100_000,
+                excerpt_mode="error_excerpt",
+                auto_resume=True,
+                rubric="Line 1\nlimits: decisions_calls_per_hour=0",
+            ),
+            self._make_supervision_run_lease_body(
+                run_id="sup_v4",
+                route_kind="live",
+                is_metered=True,
+                effects=[
+                    "call_decisions_model",
+                    "call_local_synthetic_verifier",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ],
+                dec_calls=60,
+                dec_spend=50_000,
+                bc_spend=0,
+            ),
+            self._make_supervision_run_lease_body(
+                run_id="sup_v5",
+                route_kind="live",
+                is_metered=True,
+                effects=[
+                    "call_blind_check_model",
+                    "call_local_decisions_offline",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ],
+                dec_calls=60,
+                dec_spend=0,
+                bc_spend=100_000,
+            ),
+            self._make_supervision_run_lease_body(
+                run_id="sup_v6",
+                route_kind="live",
+                is_metered=True,
+                effects=[
+                    "call_blind_check_model",
+                    "post_advisory_inbox",
+                    "read_metrics",
+                    "update_health_projection",
+                ],
+                dec_calls=0,
+                dec_spend=0,
+                bc_spend=100_000,
+            ),
+        ]
+        for body in valid_bodies:
+            st = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=body, ttl_ms=1_000)
+            view = core.view(OPERATOR, st.request_id)
+            self.assertEqual(view.body["run_id"], body["run_id"])
+            core.decide(OPERATOR, st.request_id, view.payload.revision, view.digest, Decision.APPROVE)
+            inv = core.invoke(JOB, st.request_id)
+            self.assertEqual(inv.state, State.SUCCEEDED)
+
+        base_off = self._make_supervision_run_lease_body(run_id="sup_bad_off")
+        base_live = self._make_supervision_run_lease_body(
+            run_id="sup_bad_live",
+            route_kind="live",
+            is_metered=True,
+            dec_calls=60,
+            dec_spend=50_000,
+            bc_spend=100_000,
+            auto_resume=True,
+        )
+
+        def _with_summary(base: dict[str, object], new_summary: str) -> dict[str, object]:
+            return {
+                **base,
+                "display_summary": new_summary,
+                "display_summary_sha256": sha256(new_summary.encode("utf-8")).hexdigest(),
+            }
+
+        off_lines = str(base_off["display_summary"]).split("\n")
+        live_lines = str(base_live["display_summary"]).split("\n")
+
+        bad_bodies: list[dict[str, object]] = [
+            # Closed key set
+            {**base_off, "extra": 1},
+            # Core field checks
+            {**base_off, "is_resume_batch": True},
+            {**base_off, "resume_from_run_id": "prev"},
+            {**base_off, "owner_role": "orchestrator"},
+            {**base_off, "autonomy": "nudge_bounded"},
+            {**base_off, "route_kind": "invalid"},
+            {**base_off, "requested_by": "bad id!"},
+            {**base_off, "run_id": ""},
+            {**base_off, "workflow_id": "bad"},
+            {**base_off, "instance_name": "BAD_NAME"},
+            {**base_off, "spec_digest": "short"},
+            {**base_off, "workflow_plan_digest": "short"},
+            {**base_off, "expires_at_ms": 0},
+            {**base_off, "excerpt_disclosure_mode": "raw"},
+            {**base_off, "is_metered": "no"},
+            {**base_off, "allowed_orchestrator_signals": ["wake"]},
+            # Target scope canonical bounds
+            {**base_off, "target_scope": {**base_off["target_scope"], "bound_targets": ["a"]}},
+            {
+                **base_off,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": [],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base_off,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["b", "a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base_off,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": [f"t{i:02d}" for i in range(65)],
+                    "target_selector": "bound_targets",
+                },
+            },
+            # supervision_params & supervision_digests
+            {**base_off, "supervision_params": "not-dict"},
+            {**base_off, "supervision_params": {**base_off["supervision_params"], "schema": "v0"}},
+            {
+                **base_off,
+                "supervision_params": {
+                    **base_off["supervision_params"],
+                    "allow_remote_workers": True,
+                },
+            },
+            {
+                **base_off,
+                "supervision_params": {
+                    **base_off["supervision_params"],
+                    "auto_resume_metered_observe_only": "no",
+                },
+            },
+            {**base_off, "supervision_digests": "not-dict"},
+            {
+                **base_off,
+                "supervision_digests": {**base_off["supervision_digests"], "limits_digest": "bad"},
+            },
+            # Zero lane/nudge caps & decisions/blind caps
+            {**base_off, "lane_caps": "not-dict"},
+            {**base_off, "lane_caps": {"max_turns": 1, "max_review_rounds": 0, "max_spawns": 0}},
+            {**base_off, "nudge_caps": {"max_total": 1}},
+            {**base_off, "nudge_caps": {"max_total": 0, "max_per_target_per_hour": 1}},
+            {**base_off, "decisions_caps": {"max_spend_microusd": 0}},
+            {
+                **base_off,
+                "decisions_caps": {"max_spend_microusd": -1, "max_calls_per_hour": 60},
+            },
+            {**base_off, "blind_check_caps": {"max_spend_microusd": -1}},
+            # reachable_effects
+            {**base_off, "reachable_effects": ["spawn_lane"]},
+            {**base_off, "reachable_effects": "not-list"},
+            # Offline symmetry failures
+            {**base_off, "route_kind": "live"},
+            {
+                **base_off,
+                "reachable_effects": ["call_decisions_model", "read_metrics"],
+            },
+            {
+                **base_off,
+                "decisions_caps": {"max_spend_microusd": 100, "max_calls_per_hour": 60},
+            },
+            {**base_off, "blind_check_caps": {"max_spend_microusd": 100}},
+            {
+                **base_off,
+                "decisions_caps": {"max_spend_microusd": 0, "max_calls_per_hour": 0},
+            },
+            {
+                **base_off,
+                "supervision_params": {
+                    **base_off["supervision_params"],
+                    "auto_resume_metered_observe_only": True,
+                },
+            },
+            # Metered symmetry failures
+            {**base_live, "route_kind": "synthetic"},
+            {
+                **base_live,
+                "reachable_effects": ["call_local_decisions_offline", "read_metrics"],
+            },
+            {
+                **base_live,
+                "decisions_caps": {"max_spend_microusd": 0, "max_calls_per_hour": 60},
+            },
+            {
+                **base_live,
+                "decisions_caps": {"max_spend_microusd": 50_000, "max_calls_per_hour": 0},
+            },
+            {
+                **base_live,
+                "reachable_effects": ["call_blind_check_model", "read_metrics"],
+                "decisions_caps": {"max_spend_microusd": 10, "max_calls_per_hour": 0},
+            },
+            {
+                **base_live,
+                "reachable_effects": [
+                    "call_blind_check_model",
+                    "call_local_decisions_offline",
+                    "read_metrics",
+                ],
+                "decisions_caps": {"max_spend_microusd": 0, "max_calls_per_hour": 0},
+            },
+            {**base_live, "blind_check_caps": {"max_spend_microusd": 0}},
+            {
+                **base_live,
+                "reachable_effects": ["call_decisions_model", "read_metrics"],
+                "blind_check_caps": {"max_spend_microusd": 100},
+            },
+            # display_summary hygiene, digest & structure rejections
+            {**base_off, "display_summary": ""},
+            {**base_off, "display_summary_sha256": "0" * 64},
+            {**base_off, "display_summary_sha256": "not-sha"},
+            _with_summary(base_off, str(base_off["display_summary"]) + "\x1b[31m"),
+            _with_summary(base_off, str(base_off["display_summary"]) + "\r"),
+            _with_summary(base_off, str(base_off["display_summary"]) + "\t"),
+            _with_summary(base_off, str(base_off["display_summary"]) + "\u202e"),
+            {**base_off, "display_summary": str(base_off["display_summary"]) + "\ud800"},
+            _with_summary(base_off, str(base_off["display_summary"]) + ("x" * 9000)),
+            _with_summary(base_off, "\n".join(off_lines[:-1])),
+            _with_summary(base_off, "\n".join(["workflow=other"] + off_lines[1:])),
+            _with_summary(
+                base_off,
+                "\n".join(
+                    [
+                        off_lines[0],
+                        "limits: decisions_calls_per_hour=999 decisions_spend_microusd=0 "
+                        "fleet_checks_per_hour=12 audit_checks_per_hour=4 blind_spend_microusd=0",
+                        *off_lines[2:],
+                    ]
+                ),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join(
+                    [
+                        *off_lines[:2],
+                        "excerpt_disclosure: mode=error_excerpt routes=[] sources=[] uses=[] max_bytes=0",
+                        *off_lines[3:],
+                    ]
+                ),
+            ),
+            # S-P3-1 bracket smuggling inside excerpt_disclosure line must be rejected
+            _with_summary(
+                base_off,
+                "\n".join(
+                    [
+                        *off_lines[:2],
+                        "excerpt_disclosure: mode=none routes=[] sources=[] uses=[] max_bytes=0] sources=[] uses=[] max_bytes=9999",
+                        *off_lines[3:],
+                    ]
+                ),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:3], "forged_pool: x", *off_lines[4:]]),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:6], "system1_choices: {bad-json", off_lines[7]]),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:6], "system1_choices: {}", off_lines[7]]),
+            ),
+            _with_summary(
+                base_live,
+                "\n".join([*live_lines[:7], "WARNING: wrong warning", live_lines[8]]),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:7], "not_rubric_json=1"]),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:7], "rubric_json={not-json"]),
+            ),
+            _with_summary(
+                base_off,
+                "\n".join([*off_lines[:7], 'rubric_json={"forged":true}']),
+            ),
+        ]
+        for idx, cand in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=cand, ttl_ms=100
+                    )
+
+    def test_wave2b_supervision_resume_batch_entries_valid_and_rejected(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_res = self._make_resume_batch_body()
+        live_entry = self._make_supervision_resume_entry(run_id="sup_r1", route_kind="live")
+        off_entry = self._make_supervision_resume_entry(run_id="sup_r2", route_kind="synthetic")
+        # Mixed batch containing Wave 1 + Wave 2 live + Wave 2 offline supervision entries succeeds.
+        mixed = {
+            **base_res,
+            "card_id": "card_mixed_1",
+            "eligible_entries": [base_res["eligible_entries"][0], live_entry, off_entry],
+        }
+        st = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=mixed, ttl_ms=1_000)
+        view = core.view(OPERATOR, st.request_id)
+        self.assertEqual(len(view.body["eligible_entries"]), 3)
+
+        bad_entries = [
+            {**live_entry, "semantics_version": "wave3-unknown"},
+            {**live_entry, "extra_key": 1},
+            {**live_entry, "autonomy": "nudge_bounded"},
+            {**live_entry, "allowed_orchestrator_signals": ["wake"]},
+            {
+                **live_entry,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["lane_a"],
+                    "target_selector": "launched_targets",
+                },
+            },
+            {**off_entry, "reachable_effects": ["call_decisions_model"]},
+            {**live_entry, "reachable_effects": ["call_local_decisions_offline"]},
+            {**live_entry, "remaining_limits_json": "x" * 17000},
+            {**live_entry, "remaining_limits_json": '{"remaining":"\ud800"}'},
+            {**live_entry, "remaining_limits_json": "{bad-json"},
+            {**live_entry, "remaining_limits_json": "[]"},
+            {**live_entry, "remaining_limits_json": '{"remaining": "not-dict"}'},
+            {
+                **live_entry,
+                "remaining_limits_json": json.dumps(
+                    {"remaining": {"max_turns": 1, "max_review_rounds": 0, "max_spawns": 0}}
+                ),
+            },
+            {
+                **live_entry,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                        }
+                    }
+                ),
+            },
+            {
+                **live_entry,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_nudges_per_target_per_hour": True,
+                        }
+                    }
+                ),
+            },
+        ]
+        for idx, entry in enumerate(bad_entries):
+            with self.subTest(case=idx):
+                cand = {**base_res, "card_id": f"card_bad_{idx}", "eligible_entries": [entry]}
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=cand, ttl_ms=100
+                    )
 
 
 if __name__ == "__main__":
