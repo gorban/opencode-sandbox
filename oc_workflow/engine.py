@@ -1018,6 +1018,13 @@ class WorkflowEngine:
     ) -> WorkflowRunLeaseGrant:
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
+            from oc_workflow.queue import assert_instance_not_blocked_in_tx
+
+            assert_instance_not_blocked_in_tx(
+                conn,
+                params["instance_name"],
+                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+            )
             boot_before_us, decision_now_us, _, current_boot_id = read_clock_bracket(self.clock)
             active_row = conn.execute(
                 """
@@ -1231,6 +1238,9 @@ class WorkflowEngine:
                 (fail_now_us, run_id),
             )
             if cur.rowcount == 1:
+                from oc_workflow.queue import release_worker_reservation_in_tx
+
+                release_worker_reservation_in_tx(conn, run_id=run_id)
                 self.lease_port.release_run_lease_in_tx(
                     conn,
                     run_id=run_id,
@@ -1874,6 +1884,10 @@ class WorkflowEngine:
         )
         conn.execute(
             "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+            (run_id,),
+        )
+        conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
             (run_id,),
         )
         conn.execute(

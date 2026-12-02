@@ -151,6 +151,12 @@ configuration and policy. One provider can reach this milestone while the others
     OpenAI, Google and Claude profiles go through the protected reader and keyless
     builder. Tests preserve the original request and deadline and refuse stale evidence
     before delivery. Public owner deployment, stock execution and provider turns remain open.
+  - [x] Implement the [request-scoped foreground owner](../../oc_openai/ordinary_foreground_owner.py)
+    on `codex/ordinary-foreground-owner` (Gate 1 R2 `b6aeb970`, fence amendment R5
+    `5f7b0010`). The owner consumes a host-established read loan and returns one inert
+    result after normal admission cleanup. Synthetic tests cover exact binding, logical
+    revocation, interrupted fence entry and exit, and discard after uncertain completion.
+    Independent reservation establishment, public wiring and stock custody remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and

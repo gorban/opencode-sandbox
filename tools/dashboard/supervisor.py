@@ -1,5 +1,5 @@
-# Copied whole from tools/ci/supervisor.py: origin commit 23ba920c5577171ed00c848b3169c9fb19d2893e, with the cleanup
-# handler of Supervisor.execute narrowed in PR 235 (git blob 080ec7d7c555a225df323737f159ed2ced81285e; the file at the origin commit was blob 4d2808172d8b2b032ef18bae9096e3470f242faa). The dashboard keeps its own
+# Copied whole from tools/ci/supervisor.py: origin commit 82e57f0710458e5bcc51971adb60a6fe9c9bdf12 (git blob d20825edede24bff8d4c465f7f1cfa8d4df8e868),
+# with the cleanup handler of Supervisor.execute narrowed in PR 235 (git blob 74400087c7e2e046c1ce5518ee78190d32913914, the bytes below). The dashboard keeps its own
 # copy so nothing is imported from tools/ci. A later fix to the original is NOT picked up automatically:
 # `toolchain.py ci-notices` prints a notice when the original differs from this origin, and the fix is
 # ported here by hand. The bytes after this header are those of the original and a test pins them.
@@ -144,11 +144,12 @@ class Supervisor:
                     raise CheckError(f'Command exited with live children: {command!r}')
                 time.sleep(POLL_INTERVAL)
         except BaseException as exc:
-            if not self.drained:
-                try:
-                    self.drain(process)
-                except Exception as cleanup:
-                    exc.add_note(f'Child cleanup could not be verified: {cleanup}')
+            # drained is cleared above and set only by a reap that then returns at once, so the
+            # loop has not drained. drain() also re-confirms cheaply if a reap already had.
+            try:
+                self.drain(process)
+            except Exception as cleanup:
+                exc.add_note(f'Child cleanup could not be verified: {cleanup}')
             raise
 
 

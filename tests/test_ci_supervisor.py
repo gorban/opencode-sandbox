@@ -327,3 +327,16 @@ class FailedStartCleanupTest(unittest.TestCase):
             with self.subTest(interrupt.__name__):
                 error, _ = self.failing_start(RuntimeError('start failed'), interrupt())
                 self.assertIsInstance(error, interrupt)
+
+    def test_the_cleanup_runs_even_when_a_reap_had_already_drained(self):
+        supervisor = Supervisor()
+
+        def reap(_process, _signalled):
+            supervisor.drained = True
+            raise RuntimeError('reap failed')
+
+        with patch.object(subprocess, 'Popen'), patch.object(Supervisor, 'reap', side_effect=reap), \
+                patch.object(Supervisor, 'drain') as drained:
+            with self.assertRaisesRegex(RuntimeError, 'reap failed'):
+                supervisor.execute(['/bin/true'], cwd='/', env={}, log=None, timeout=60)
+        drained.assert_called_once()

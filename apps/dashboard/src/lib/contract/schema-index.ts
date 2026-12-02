@@ -220,7 +220,7 @@ export function drift(files: readonly SchemaFile[]): string[] {
   const index = files.find((f) => f.path === INDEX_FILE)!;
   const recorded = parseIndex(files)['files'];
   const out: string[] = Array.isArray(recorded) ? [] : ['index.json files: not an array'];
-  out.push(...entryDrift(want.entries, recordedRows(recorded)));
+  for (const line of entryDrift(want.entries, recordedRows(recorded))) out.push(line); // not push(...list): a call spreads onto the stack, and the list can be long
   if (!sameBytes(index.bytes, want.index)) {
     out.push('index.json bytes differ from the canonical rendering (order, indentation or a non-files change)');
   }

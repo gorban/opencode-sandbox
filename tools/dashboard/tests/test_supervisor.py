@@ -10,7 +10,7 @@ from tools.dashboard.supervisor import CheckError
 from tools.dashboard import box
 
 ROOT = Path(__file__).resolve().parents[3]
-ORIGINAL_SHA256 = 'c2fd0522e9c5f92edbd7d82af5e3ae841de8ae5bb5d7dc797cb9346c9c3f7f3a'
+ORIGINAL_SHA256 = 'a0b88b847325357eabf0c101190f332f8b0ac8a2e4a3fa218955e0c14d22380c'
 
 
 class CopyTests(unittest.TestCase):

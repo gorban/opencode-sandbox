@@ -21,6 +21,11 @@ from tools.ci import supervisor as lifecycle
 from tools.ci.supervisor import Supervisor
 
 
+# The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
+# there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
+MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
+
+
 class CoverageTests(unittest.TestCase):
     def test_checkout_cannot_shadow_coverage_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -267,6 +272,7 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_google/registration.py'))
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
+        self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
         self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
@@ -688,6 +694,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
+    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
@@ -758,6 +765,8 @@ class PortableTests(unittest.TestCase):
              '-p', 'test_evidence.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
              '-p', 'test_owner.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/m/ui-contract/harness',
+             '-p', 'test_generated.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'bridge_merge_core.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
@@ -771,6 +780,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_supervisor.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_toolchain.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_publisher.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli.py'),
@@ -786,6 +796,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_profile_backend.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_profiles.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_worker.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_managed_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_contracts.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_config.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_profile_sets.py'),

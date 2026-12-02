@@ -5,7 +5,7 @@ validate | provision node | lock | relock-check | clean | ci-notices | verify-no
 
 Helpers copied from tools/ci/toolchain.py (bounded_regular, extract_mise, bootstrap_mise,
 mise_environment, unique_json_object, verify_effective_config in shape) come from origin commit
-23ba920c5577171ed00c848b3169c9fb19d2893e (git blobs ORIGIN_BLOBS below: tools/ci/toolchain.py is as at that commit;
+82e57f0710458e5bcc51971adb60a6fe9c9bdf12 (git blobs ORIGIN_BLOBS below: tools/ci/toolchain.py is as at that commit;
 tools/ci/supervisor.py is as at that commit with the cleanup handler of Supervisor.execute narrowed in PR 235).
 They differ from the originals only in the exception class (supervisor.CheckError), the local
 bounded runner `run` in place of tools.ci.run.run, and the interrupt check. Nothing is imported
@@ -52,10 +52,10 @@ MISE_BINARY_SHA = 'ccfe12d7a62c6fb9def2a20db1f210f13a51de881f21fd8c85db4b6312405
 MISE_MEMBER = 'mise/bin/mise'
 MISE_BINARY_SIZE = 175698560
 
-ORIGIN_COMMIT = '23ba920c5577171ed00c848b3169c9fb19d2893e'
+ORIGIN_COMMIT = '82e57f0710458e5bcc51971adb60a6fe9c9bdf12'
 ORIGIN_BLOBS = {
     'tools/ci/toolchain.py': '75f24a404d68b661c1c6fd9470343e1dc57ef9e4',
-    'tools/ci/supervisor.py': '080ec7d7c555a225df323737f159ed2ced81285e',
+    'tools/ci/supervisor.py': '74400087c7e2e046c1ce5518ee78190d32913914',
 }
 CI_TOOLCHAIN = 'tools/ci/toolchain.py'          # (the keys of ORIGIN_BLOBS above stay literals: the gate reads them)
 CI_SUPERVISOR = 'tools/ci/supervisor.py'

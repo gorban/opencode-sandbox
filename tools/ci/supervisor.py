@@ -139,11 +139,12 @@ class Supervisor:
                     raise CheckError(f'Command exited with live children: {command!r}')
                 time.sleep(POLL_INTERVAL)
         except BaseException as exc:
-            if not self.drained:
-                try:
-                    self.drain(process)
-                except Exception as cleanup:
-                    exc.add_note(f'Child cleanup could not be verified: {cleanup}')
+            # drained is cleared above and set only by a reap that then returns at once, so the
+            # loop has not drained. drain() also re-confirms cheaply if a reap already had.
+            try:
+                self.drain(process)
+            except Exception as cleanup:
+                exc.add_note(f'Child cleanup could not be verified: {cleanup}')
             raise
 
 
