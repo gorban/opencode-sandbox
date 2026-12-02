@@ -3171,5 +3171,391 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
                 store.close()
 
 
+class TestWave2BSupervisionControllerIntegration(unittest.TestCase):
+    """End-to-end Wave 2B production ControllerWorkflowLeasePort + oc_controller.Controller supervision tests."""
+
+    @staticmethod
+    def _metered_supervision_plan():
+        from oc_workflow.supervision_schema import (
+            InMemorySupervisionModelCatalog,
+            ModelCatalogEntry,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        cat = InMemorySupervisionModelCatalog(
+            (
+                ModelCatalogEntry(
+                    route_id="decisions:haiku",
+                    capability="decisions",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"none", "low"}),
+                    input_token_microusd_per_1k=250,
+                    output_token_microusd_per_1k=1_250,
+                    estimated_unit_cost_microusd=1_000,
+                ),
+                ModelCatalogEntry(
+                    route_id="verifier:sonnet",
+                    capability="tool_calling",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low", "medium"}),
+                    input_token_microusd_per_1k=3_000,
+                    output_token_microusd_per_1k=15_000,
+                    estimated_unit_cost_microusd=5_000,
+                ),
+            )
+        )
+        toml_text = """
+schema_version = "workflow@1"
+kind = "workflow"
+id = "user/ctrl-sup"
+mode = "supervision"
+description = "Controller-backed supervision test"
+autonomy = "observe_only"
+orchestrator_skill = "user/ctrl-sup/SKILL.md"
+
+[limits]
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = 50000
+fleet_max_concurrent_checks = 2
+fleet_max_checks_per_hour = 20
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = 200000
+
+[restart]
+auto_resume_metered_observe_only = false
+
+[supervision.tier0]
+hard_stall_s = 1800
+ambiguous_stall_s = 600
+max_busy_stall_s = 3600
+max_stage_wall_s = 7200
+consecutive_errors_k = 3
+repeated_tool_call_k = 4
+ambiguous_ping_pong_k = 4
+
+[supervision.excerpt_disclosure]
+mode = "none"
+sources = []
+allowed_routes = []
+permitted_uses = []
+max_bytes = 0
+
+[supervision.system1]
+decision_type = "choice"
+healthy_choice = "healthy"
+rubric = "Evaluate lane health."
+choices = ["healthy", "suspected_stall"]
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+
+[supervision.system1.choice_class]
+healthy = "none"
+suspected_stall = "check"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:haiku"
+reasoning_effort = "none"
+max_reasoning_effort = "none"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+max_output_tokens = 128
+allowed_template_ids = ["check_progress"]
+allowed_categories = ["lane_stalled"]
+allowed_reason_codes = ["lane_stalled"]
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "verifier:sonnet"
+reasoning_effort = "medium"
+max_reasoning_effort = "medium"
+"""
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_text, workflow_id="user/ctrl-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# ctrl sup skill",
+        )
+        return plan, cat
+
+    def test_flow_a_propose_decide_invoke_and_supervisor_tick_over_controller(self) -> None:
+        import json
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+        from oc_workflow.metrics import HostMetricsAggregator
+        from oc_workflow.supervision_policy import InMemoryQuotaLedger
+        from oc_workflow.supervisor import ObserveOnlySupervisor
+
+        plan, cat = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                req = plan.build_lease_request(
+                    run_id="sup_flowa_1",
+                    instance_name="sup-flowa",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn = make_supervision_admit_fn(
+                    store,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                receipt = port.propose_run_lease(
+                    _OP_DASH,
+                    req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, receipt.request_id)
+                self.assertEqual(view.body["semantics_version"], "wave2-supervision-v1")
+                self.assertEqual(view.body["display_summary_sha256"], plan.display_summary_sha256)
+                status, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(status.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant)
+                assert grant is not None
+                self.assertEqual(grant.run_id, "sup_flowa_1")
+                self.assertEqual(
+                    json.loads(grant.decisions_caps_json)["max_calls_per_hour"],
+                    plan.spec.limits.max_decisions_calls_per_hour,
+                )
+
+                metrics = HostMetricsAggregator(store=store, clock=clk, run_id=grant.run_id)
+                metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+                sup = ObserveOnlySupervisor.for_production(
+                    plan=plan,
+                    run_id=grant.run_id,
+                    store=store,
+                    clock=clk,
+                    lease_port=port,
+                    metrics=metrics,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=500_000),
+                    model_catalog=cat,
+                    human_input_lease_checker=lambda _lk: False,
+                )
+                sup.throttler.ensure_lane_audit_schedule(
+                    "l1",
+                    n_active=1,
+                    now_boottime_us=clk.boottime_us(),
+                    deterministic_phase_us=900_000_000,
+                )
+                outcomes = sup.run_tick()
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual(outcomes[0].stage, "tier0_healthy")
+            finally:
+                store.close()
+
+    def test_forged_pool_line_rejected_by_make_supervision_admit_fn(self) -> None:
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+
+        plan, _ = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                req = plan.build_lease_request(
+                    run_id="sup_forge_pool",
+                    instance_name="sup-forge",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                # Forge system1_pool line while keeping structure & display_summary_sha256 valid for controller.
+                forged_summary = req.display_summary.replace(
+                    "decisions:haiku", "decisions:fake-free-model"
+                )
+                forged_req = replace(req, display_summary=forged_summary)
+                admit_fn = make_supervision_admit_fn(
+                    store,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                receipt = port.propose_run_lease(
+                    _OP_DASH,
+                    forged_req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, receipt.request_id)
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(st.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant)
+                rec = port.get_dispatch_receipt(receipt.request_id)
+                assert rec is not None
+                self.assertEqual(rec.error_code, "APPROVED_BODY_MISMATCH")
+            finally:
+                store.close()
+
+    def test_ensure_builtin_supervisor_and_batched_tier_a_resume_and_reconcile_mismatch(self) -> None:
+        import json
+        from oc_workflow.controller_adapter import make_supervision_admit_fn
+        from oc_workflow.supervisor import ensure_builtin_supervisor_running
+
+        plan, _ = self._metered_supervision_plan()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                # 1. ensure_builtin_supervisor_running works over production ControllerWorkflowLeasePort.
+                host_actor = Principal(Role.OPERATOR, _OP_ID, channel="host_internal")
+                builtin_adm = ensure_builtin_supervisor_running(
+                    store=store,
+                    lease_port=port,
+                    clock=clk,
+                    actor=host_actor,
+                    instance_name="default",
+                )
+                self.assertIsNotNone(builtin_adm)
+                assert builtin_adm is not None
+                self.assertIsNotNone(port.get_grant(builtin_adm.run_id))
+
+                # 2. Admit metered supervision run via Flow A, clean shutdown, boot -> paused, then batch resume via Controller!
+                req = plan.build_lease_request(
+                    run_id="sup_resume_ctrl",
+                    instance_name="sup-res",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=plan, daemon_incarnation=port.daemon_incarnation
+                )
+                rec = port.propose_run_lease(
+                    _OP_DASH,
+                    req,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=admit_fn,
+                )
+                view = ctrl.view(_CTRL_OP, rec.request_id)
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(st.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant)
+                self.assertTrue(port.shutdown_cleanly())
+
+                # New daemon incarnation (same boot) boots -> metered supervision run pauses -> Tier-A batch resume!
+                new_inc = "9" * 64
+                port2, ctrl2 = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id=_OP_ID,
+                    store=store,
+                    clock=clk,
+                    daemon_incarnation=new_inc,
+                    controller_lifetime_ms=10_000_000,
+                )
+                rc = WorkflowRestartController(
+                    store=store,
+                    staging=WorkflowStagingManager(store.state_dir),
+                    lease_port=port2,
+                    clock=clk,
+                )
+                boot = rc.boot_workflow_engine()
+                self.assertIn("sup_resume_ctrl", boot.paused_run_ids)
+                op_sess = OperatorSession(principal_id=_OP_ID, session_id="sess_res")
+                card = rc.build_resume_batch_card(op_sess)
+                sup_entries = [e for e in card.eligible_entries if e.run_id == "sup_resume_ctrl"]
+                self.assertEqual(len(sup_entries), 1)
+                self.assertEqual(sup_entries[0].semantics_version, "wave2-supervision-v1")
+
+                res_rec = port2.propose_resume_batch(_OP_DASH, card)
+                res_view = ctrl2.view(_CTRL_OP, res_rec.request_id)
+                res_st, resumed = port2.decide_and_invoke_resume_batch(
+                    _OP_DASH,
+                    request_id=res_rec.request_id,
+                    revision=res_view.payload.revision,
+                    digest=res_view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    restart_controller=rc,
+                    operator_session=op_sess,
+                )
+                self.assertEqual(res_st.state, oc_controller.State.SUCCEEDED)
+                self.assertTrue(any(r.run_id == "sup_resume_ctrl" for r in resumed))
+                resumed_grant = port2.get_grant("sup_resume_ctrl")
+                assert resumed_grant is not None
+                self.assertEqual(
+                    json.loads(resumed_grant.decisions_caps_json)["max_calls_per_hour"],
+                    plan.spec.limits.max_decisions_calls_per_hour,
+                )
+
+                # 3. Direct & transitive reconcile mismatch triggers post-commit revocation!
+                assert rc.daemon_incarnation is not None
+                active_inc = rc.daemon_incarnation
+                port2.set_daemon_incarnation(active_inc)
+                req_rec = plan.build_lease_request(
+                    run_id="sup_reconcile_mismatch",
+                    instance_name="sup-recmis",
+                    owner_principal=_OP_ID,
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                admit_fn2 = make_supervision_admit_fn(
+                    store, actor=_OP_DASH, plan=plan, daemon_incarnation=active_inc
+                )
+                rec2 = port2.propose_run_lease(
+                    _OP_DASH,
+                    req_rec,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                )
+                view2 = ctrl2.view(_CTRL_OP, rec2.request_id)
+
+                def _commit_then_crash(**kwargs):
+                    admit_fn2(**kwargs)
+                    # Tamper workflow_plan_digest in DB before reconcile sees it (simulating transitive plan drift).
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            "UPDATE workflow_runs SET lease_caps_json = ? WHERE run_id = ?",
+                            (
+                                canonical_json_str(
+                                    {
+                                        "blind_check_caps": {"max_spend_microusd": 200000},
+                                        "decisions_caps": {
+                                            "max_calls_per_hour": 999,
+                                            "max_spend_microusd": 50000,
+                                        },
+                                        "lane_caps": {
+                                            "max_review_rounds": 0,
+                                            "max_spawns": 0,
+                                            "max_turns": 0,
+                                        },
+                                        "nudge_caps": {"max_total": 0},
+                                    }
+                                ),
+                                req_rec.run_id,
+                            ),
+                        )
+                    raise RuntimeError("simulated lost reply after commit")
+
+                st_unc, _ = port2.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec2.request_id,
+                    revision=view2.payload.revision,
+                    digest=view2.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=_commit_then_crash,
+                )
+                self.assertEqual(st_unc.state, oc_controller.State.UNCERTAIN)
+                port2.reconcile_proposal(_OP_DASH, rec2.request_id)
+                self.assertTrue(port2.is_run_revoked(req_rec.run_id))
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

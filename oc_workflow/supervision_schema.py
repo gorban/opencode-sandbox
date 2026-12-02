@@ -479,6 +479,12 @@ class CompiledSupervisionPlan:
     route_kind: Literal["synthetic", "live"]
     reachable_effects: frozenset[str]
     display_summary: str
+    min_decisions_unit_cost_microusd: int = 0
+    min_blind_check_unit_cost_microusd: int = 0
+
+    @property
+    def display_summary_sha256(self) -> str:
+        return hashlib.sha256(self.display_summary.encode("utf-8")).hexdigest()
 
     def to_plan_body(self) -> dict[str, Any]:
         return {
@@ -490,6 +496,8 @@ class CompiledSupervisionPlan:
             "is_metered": self.is_metered,
             "limits": self.spec.limits.to_canonical_dict(),
             "limits_digest": self.limits_digest,
+            "min_blind_check_unit_cost_microusd": self.min_blind_check_unit_cost_microusd,
+            "min_decisions_unit_cost_microusd": self.min_decisions_unit_cost_microusd,
             "reachable_effects": sorted(self.reachable_effects),
             "route_kind": self.route_kind,
             "scope": self.spec.scope.to_canonical_dict(),
@@ -564,6 +572,8 @@ class CompiledSupervisionPlan:
             max_blind_check_spend_microusd=self.spec.limits.max_blind_check_spend_microusd,
             requested_ttl_us=requested_ttl_us,
             limits_digest=self.limits_digest,
+            max_decisions_calls_per_hour=self.spec.limits.max_decisions_calls_per_hour,
+            supervision_params=params,
             candidate_rubric_digest=self.candidate_rubric_digest,
             route_pools_digest=self.route_pools_digest,
             supervision_policy_digest=self.supervision_policy_digest,
@@ -577,15 +587,38 @@ class CompiledSupervisionPlan:
 
 
 _ERR_SCOPE_ELEVATION_FORBIDDEN = "SCOPE_ELEVATION_FORBIDDEN"
+_MAX_BOUND_TARGETS = 64
+_MAX_DISPLAY_SUMMARY_BYTES = 8192
+
+
+def _validate_canonical_bound_targets(
+    selector: str, bound_raw: object, *, err_code: str
+) -> list[str]:
+    if not isinstance(bound_raw, list) or any(type(x) is not str or not x for x in bound_raw):
+        raise WorkflowSchemaError(err_code, "bound_targets must be list[str]")
+    if len(bound_raw) > _MAX_BOUND_TARGETS or bound_raw != sorted(set(bound_raw)):
+        raise WorkflowSchemaError(
+            err_code, f"bound_targets must be sorted unique list of at most {_MAX_BOUND_TARGETS} targets"
+        )
+    for target in bound_raw:
+        validate_opaque_id(target, label="bound_target")
+    if selector == "launched_targets" and bound_raw:
+        raise WorkflowSchemaError(
+            err_code, "bound_targets must be empty when selector=launched_targets"
+        )
+    if selector == "bound_targets" and not bound_raw:
+        raise WorkflowSchemaError(
+            err_code, "bound_targets must be non-empty when selector=bound_targets"
+        )
+    return list(bound_raw)
 
 
 def _validate_target_scope_override(
     plan_scope: EffectiveTargetScope, override: EffectiveTargetScope
 ) -> EffectiveTargetScope:
-    if not override.is_non_vacuous():
-        raise WorkflowSchemaError("INVALID_SCOPE", "target_scope cannot be vacuous")
-    for target in override.bound_targets:
-        validate_opaque_id(target, label="bound_target")
+    _validate_canonical_bound_targets(
+        override.target_selector, list(override.bound_targets), err_code="INVALID_SCOPE"
+    )
     if override.allow_remote_workers and not plan_scope.allow_remote_workers:
         raise WorkflowPolicyError(
             _ERR_SCOPE_ELEVATION_FORBIDDEN,
@@ -646,15 +679,9 @@ def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any
         raise WorkflowSchemaError(
             "INVALID_RUN_PARAMETERS", f"Invalid target_selector: {selector!r}"
         )
-    bound_raw = raw["bound_targets"]
-    if not isinstance(bound_raw, list) or any(type(x) is not str or not x for x in bound_raw):
-        raise WorkflowSchemaError("INVALID_RUN_PARAMETERS", "bound_targets must be list[str]")
-    for target in bound_raw:
-        validate_opaque_id(target, label="bound_target")
-    if selector == "bound_targets" and not bound_raw:
-        raise WorkflowSchemaError(
-            "INVALID_RUN_PARAMETERS", "bound_targets must be non-empty when selector=bound_targets"
-        )
+    bound_list = _validate_canonical_bound_targets(
+        selector, raw["bound_targets"], err_code="INVALID_RUN_PARAMETERS"
+    )
     allow_remote = require_strict_bool(
         raw["allow_remote_workers"], label="allow_remote_workers"
     )
@@ -664,7 +691,7 @@ def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any
     return {
         "allow_remote_workers": allow_remote,
         "auto_resume_metered_observe_only": auto_resume,
-        "bound_targets": list(bound_raw),
+        "bound_targets": bound_list,
         "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
         "target_selector": selector,
     }
@@ -1150,20 +1177,17 @@ def _parse_scope(raw: object) -> EffectiveTargetScope:
     selector = raw.get("target_selector", "launched_targets")
     if selector not in ("launched_targets", "bound_targets"):
         raise WorkflowSchemaError("INVALID_SCHEMA", f"Unsupported scope.target_selector: {selector!r}")
-    bound_raw = raw.get("bound_targets", [])
-    if type(bound_raw) is not list or any(type(x) is not str or not x for x in bound_raw):
-        raise WorkflowSchemaError("INVALID_SCHEMA", "scope.bound_targets must be list[str]")
+    bound_list = _validate_canonical_bound_targets(
+        selector, raw.get("bound_targets", []), err_code="INVALID_SCHEMA"
+    )
     allow_remote = require_strict_bool(
         raw.get("allow_remote_workers", False), label="scope.allow_remote_workers"
     )
-    scope = EffectiveTargetScope(
+    return EffectiveTargetScope(
         target_selector=selector,
-        bound_targets=tuple(bound_raw),
+        bound_targets=tuple(bound_list),
         allow_remote_workers=allow_remote,
     )
-    if not scope.is_non_vacuous():
-        raise WorkflowSchemaError("INVALID_SCHEMA", "scope.bound_targets cannot be empty for bound_targets")
-    return scope
 
 
 def parse_and_validate_supervision_toml(
@@ -1300,44 +1324,180 @@ def _validate_pool_against_catalog(
     return resolved
 
 
+def compute_token_cost_microusd(
+    catalog_entry: ModelCatalogEntry, *, input_tokens: int, output_tokens: int
+) -> int:
+    """Compute host-side micro-USD spend from token counts and catalog pricing."""
+    in_cost = math.ceil((max(0, input_tokens) * catalog_entry.input_token_microusd_per_1k) / 1000)
+    out_cost = math.ceil((max(0, output_tokens) * catalog_entry.output_token_microusd_per_1k) / 1000)
+    return max(0, in_cost + out_cost)
+
+
+def _worst_case_metrics_placeholder() -> dict[str, Any]:
+    return {
+        "broker_status_429_5m": 999999,
+        "broker_status_5xx_5m": 999999,
+        "captured_boottime_us": 9999999999999999,
+        "captured_monotonic_us": 9999999999999999,
+        "captured_wall_us": 9999999999999999,
+        "cgroup_cpu_delta_ms_per_s": 9999.999,
+        "cgroup_rss_bytes": 999999999999,
+        "class_a_resets_this_stage": 999,
+        "consecutive_broker_errors": 999999,
+        "host_verified_progress_seq": 999999,
+        "human_input_lease_active": False,
+        "incarnation_id": "i" * 64,
+        "lane_key": "l" * 64,
+        "last_broker_error_class": "transport_timeout",
+        "last_transport_frame_age_s": 999999,
+        "max_repeated_failing_tool_count": 999999,
+        "ping_pong_rounds": 999999,
+        "provider_route": "p" * 64,
+        "quota_5h_pct": 100.0,
+        "quota_7d_pct": 100.0,
+        "remote_worker": "w" * 64,
+        "sse_bytes_per_s": 999999.99,
+        "stage_elapsed_monotonic_s": 999999,
+        "stall_seconds": 999999,
+        "ttft_p95_ms": 999999,
+        "workspace_diff_files_changed": 999999,
+        "workspace_head_sha": "a" * 40,
+        "workspace_tree_oid": "b" * 40,
+    }
+
+
+def _compiled_system1_worst_case_bytes(spec: ParsedSupervisionSpec, route_id: str) -> int:
+    choices = list(spec.system1.choices)
+    include_canary = spec.excerpt_disclosure.mode == "error_excerpt" and route_id in spec.excerpt_disclosure.allowed_routes
+    if include_canary:
+        choices.append("classifier_injection_suspected")
+    body: dict[str, Any] = {
+        "choices": choices,
+        "decision_type": spec.system1.decision_type,
+        "framing_template_id": spec.system1.framing_template_id,
+        "include_canary": include_canary,
+        "max_output_tokens": spec.system1.max_output_tokens,
+        "policy": "decisions-typed",
+        "reasoning_effort": "medium",
+        "route_id": route_id,
+        "rubric": spec.system1.rubric,
+        "store": False,
+        "tools": [],
+        "trusted_metrics": _worst_case_metrics_placeholder(),
+    }
+    if include_canary:
+        nonce = "0" * 32
+        body["framed_excerpt"] = (
+            f'<oc-untrusted-data nonce="{nonce}">\n'
+            f"{'x' * spec.excerpt_disclosure.max_bytes}\n"
+            f'</oc-untrusted-data nonce="{nonce}">'
+        )
+    return len(canonical_json_bytes(body))
+
+
+def _compiled_blind_check_worst_case_bytes(spec: ParsedSupervisionSpec, route_id: str) -> int:
+    bc = spec.blind_check
+    tools = [
+        {"name": "health_record_ok", "parameters": {"additionalProperties": False, "properties": {}}},
+        {
+            "name": "health_nudge_lane",
+            "parameters": {
+                "additionalProperties": False,
+                "properties": {"template_id": {"enum": list(bc.allowed_template_ids)}},
+                "required": ["template_id"],
+            },
+        },
+        {
+            "name": "health_escalate_human",
+            "parameters": {
+                "additionalProperties": False,
+                "properties": {"category": {"enum": list(bc.allowed_categories)}},
+                "required": ["category"],
+            },
+        },
+        {
+            "name": "health_wake_orchestrator",
+            "parameters": {
+                "additionalProperties": False,
+                "properties": {"reason_code": {"enum": list(bc.allowed_reason_codes)}},
+                "required": ["reason_code"],
+            },
+        },
+    ]
+    body = {
+        "framing_template_id": bc.framing_template_id,
+        "max_output_tokens": bc.max_output_tokens,
+        "parallel_tool_calls": False,
+        "policy": "blind-check-typed",
+        "prompt": "Routine Lane Health Check",
+        "reasoning_effort": "medium",
+        "route_id": route_id,
+        "store": False,
+        "tool_choice": "required",
+        "tools": tools,
+        "trusted_metrics": _worst_case_metrics_placeholder(),
+    }
+    return len(canonical_json_bytes(body))
+
+
 def _render_supervision_display_summary(
     spec: ParsedSupervisionSpec,
     *,
-    candidate_rubric_digest: str,
+    route_kind: Literal["synthetic", "live"],
     is_metered: bool,
 ) -> str:
     s1_routes = ", ".join(
-        f"{e.route_id}({e.reasoning_effort}<={e.max_reasoning_effort})"
+        f"{e.route_id}:{e.reasoning_effort}(max={e.max_reasoning_effort})"
         for e in spec.system1.route_pool.entries
     )
     bc_routes = ", ".join(
-        f"{e.route_id}({e.reasoning_effort}<={e.max_reasoning_effort})"
+        f"{e.route_id}:{e.reasoning_effort}(max={e.max_reasoning_effort})"
         for e in spec.blind_check.route_pool.entries
     )
     lines = [
-        f"workflow={spec.workflow_id} mode=supervision autonomy={spec.autonomy} metered={is_metered}",
-        f"system1: decision_type={spec.system1.decision_type} healthy_choice={spec.system1.healthy_choice} "
-        f"canary={spec.system1.canary_enabled} framing={spec.system1.framing_template_id} "
-        f"max_output_tokens={spec.system1.max_output_tokens}",
-        f"choice_class={canonical_json_str({k: spec.system1.choice_class[k] for k in sorted(spec.system1.choice_class)})}",
-        f"rubric_digest={candidate_rubric_digest}",
-        f"rubric={spec.system1.rubric}",
-        f"choices={','.join(spec.system1.choices)}",
-        f"health_watch_system1_pool=[{s1_routes}]",
-        f"health_verifier_pool=[{bc_routes}]",
-        f"excerpt_disclosure=mode:{spec.excerpt_disclosure.mode} "
-        f"routes:[{','.join(spec.excerpt_disclosure.allowed_routes)}] "
-        f"uses:[{','.join(spec.excerpt_disclosure.permitted_uses)}] "
-        f"max_bytes:{spec.excerpt_disclosure.max_bytes}",
-        f"limits: decisions_calls/h={spec.limits.max_decisions_calls_per_hour} "
-        f"decisions_spend_microusd={spec.limits.max_decisions_spend_microusd} "
-        f"fleet_checks/h={spec.limits.fleet_max_checks_per_hour} "
-        f"audit_checks/h={spec.limits.fleet_audit_checks_per_hour} "
-        f"blind_spend_microusd={spec.limits.max_blind_check_spend_microusd}",
+        (
+            f"workflow={spec.workflow_id} mode=supervision autonomy={spec.autonomy} "
+            f"route_kind={route_kind} is_metered={'true' if is_metered else 'false'}"
+        ),
+        (
+            f"limits: decisions_calls_per_hour={spec.limits.max_decisions_calls_per_hour} "
+            f"decisions_spend_microusd={spec.limits.max_decisions_spend_microusd} "
+            f"fleet_checks_per_hour={spec.limits.fleet_max_checks_per_hour} "
+            f"audit_checks_per_hour={spec.limits.fleet_audit_checks_per_hour} "
+            f"blind_spend_microusd={spec.limits.max_blind_check_spend_microusd}"
+        ),
+        (
+            f"excerpt_disclosure: mode={spec.excerpt_disclosure.mode} "
+            f"routes={canonical_json_str(list(spec.excerpt_disclosure.allowed_routes))} "
+            f"sources={canonical_json_str(list(spec.excerpt_disclosure.sources))} "
+            f"uses={canonical_json_str(list(spec.excerpt_disclosure.permitted_uses))} "
+            f"max_bytes={spec.excerpt_disclosure.max_bytes}"
+        ),
+        f"system1_pool: {s1_routes}",
+        f"blind_check_pool: {bc_routes}",
+        (
+            f"system1_policy: decision_type={spec.system1.decision_type} "
+            f"healthy_choice={spec.system1.healthy_choice} abstain_policy=fail_closed_abstain "
+            f"canary={'true' if spec.system1.canary_enabled else 'false'} "
+            f"framing={spec.system1.framing_template_id} "
+            f"max_output_tokens={spec.system1.max_output_tokens}"
+        ),
+        (
+            "system1_choices: "
+            f"{canonical_json_str({k: spec.system1.choice_class[k] for k in sorted(spec.system1.choice_class)})}"
+        ),
     ]
     if is_metered and spec.restart_policy.auto_resume_metered_observe_only:
         lines.append(METERED_AUTO_RESUME_WARNING)
-    return "\n".join(lines)
+    lines.append(f"rubric_json={json.dumps(spec.system1.rubric, ensure_ascii=False)}")
+    summary = "\n".join(lines)
+    if "\t" in summary or len(summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES:
+        raise WorkflowSchemaError(
+            "INVALID_DISPLAY_SUMMARY",
+            f"Compiled supervision display_summary exceeds {_MAX_DISPLAY_SUMMARY_BYTES} bytes or contains forbidden tab",
+        )
+    check_no_control_or_bidi(summary, label="display_summary", allow_newlines=True)
+    return summary
 
 
 def compile_supervision_plan(
@@ -1355,16 +1515,76 @@ def compile_supervision_plan(
     )
     has_live_s1 = any(c.egress_kind != "local_offline" for c in s1_catalog)
     has_live_bc = any(c.egress_kind != "local_offline" for c in bc_catalog)
-    if has_live_s1 and spec.limits.max_decisions_spend_microusd == 0:
+    live_s1_worst = [
+        compute_token_cost_microusd(
+            c,
+            input_tokens=_compiled_system1_worst_case_bytes(spec, c.route_id),
+            output_tokens=spec.system1.max_output_tokens,
+        )
+        for c in s1_catalog
+        if c.egress_kind != "local_offline"
+    ]
+    live_bc_worst = [
+        compute_token_cost_microusd(
+            c,
+            input_tokens=_compiled_blind_check_worst_case_bytes(spec, c.route_id),
+            output_tokens=spec.blind_check.max_output_tokens,
+        )
+        for c in bc_catalog
+        if c.egress_kind != "local_offline"
+    ]
+    min_s1_worst = min(live_s1_worst) if live_s1_worst else 0
+    min_bc_worst = min(live_bc_worst) if live_bc_worst else 0
+    if has_live_s1 and (
+        spec.limits.max_decisions_spend_microusd == 0
+        or spec.limits.max_decisions_spend_microusd < min_s1_worst
+    ):
         raise WorkflowPolicyError(
             "INVALID_SPEND_CAP",
-            "Live decisions route requires max_decisions_spend_microusd > 0",
+            f"Live decisions route requires max_decisions_spend_microusd >= {max(1, min_s1_worst)}",
         )
-    if has_live_bc and spec.limits.max_blind_check_spend_microusd == 0:
+    if has_live_bc and (
+        spec.limits.max_blind_check_spend_microusd == 0
+        or spec.limits.max_blind_check_spend_microusd < min_bc_worst
+    ):
         raise WorkflowPolicyError(
             "INVALID_SPEND_CAP",
-            "Live blind_check route requires max_blind_check_spend_microusd > 0",
+            f"Live blind_check route requires max_blind_check_spend_microusd >= {max(1, min_bc_worst)}",
         )
+    min_decisions_unit_cost = (
+        min(
+            max(
+                1,
+                c.estimated_unit_cost_microusd,
+                compute_token_cost_microusd(
+                    c,
+                    input_tokens=_compiled_system1_worst_case_bytes(spec, c.route_id),
+                    output_tokens=spec.system1.max_output_tokens,
+                ),
+            )
+            for c in s1_catalog
+            if c.egress_kind != "local_offline"
+        )
+        if has_live_s1
+        else 0
+    )
+    min_blind_check_unit_cost = (
+        min(
+            max(
+                1,
+                c.estimated_unit_cost_microusd,
+                compute_token_cost_microusd(
+                    c,
+                    input_tokens=_compiled_blind_check_worst_case_bytes(spec, c.route_id),
+                    output_tokens=spec.blind_check.max_output_tokens,
+                ),
+            )
+            for c in bc_catalog
+            if c.egress_kind != "local_offline"
+        )
+        if has_live_bc
+        else 0
+    )
     is_metered = (
         spec.limits.max_decisions_spend_microusd > 0
         or spec.limits.max_blind_check_spend_microusd > 0
@@ -1413,6 +1633,8 @@ def compile_supervision_plan(
         "is_metered": is_metered,
         "limits": spec.limits.to_canonical_dict(),
         "limits_digest": limits_digest,
+        "min_blind_check_unit_cost_microusd": min_blind_check_unit_cost,
+        "min_decisions_unit_cost_microusd": min_decisions_unit_cost,
         "reachable_effects": sorted(effects),
         "route_kind": route_kind,
         "scope": spec.scope.to_canonical_dict(),
@@ -1424,7 +1646,7 @@ def compile_supervision_plan(
     }
     plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     display_summary = _render_supervision_display_summary(
-        spec, candidate_rubric_digest=candidate_rubric_digest, is_metered=is_metered
+        spec, route_kind=route_kind, is_metered=is_metered
     )
     return CompiledSupervisionPlan(
         spec=spec,
@@ -1441,6 +1663,8 @@ def compile_supervision_plan(
         route_kind=route_kind,
         reachable_effects=frozenset(effects),
         display_summary=display_summary,
+        min_decisions_unit_cost_microusd=min_decisions_unit_cost,
+        min_blind_check_unit_cost_microusd=min_blind_check_unit_cost,
     )
 
 

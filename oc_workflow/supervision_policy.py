@@ -22,6 +22,7 @@ from oc_workflow.supervision_schema import (
     ExcerptUse,
     ModelCatalogEntry,
     RoutePoolEntry,
+    compute_token_cost_microusd,
 )
 
 CANARY_LABEL = "classifier_injection_suspected"
@@ -31,6 +32,7 @@ _BIDI_AND_CONTROL_RE = re.compile(
 )
 _DISPATCH_PRUNE_AGE_US = 30 * 24 * 3600 * 1_000_000
 _DISPATCH_MAX_ROWS_PER_RUN = 50_000
+_ACTOR_SUPERVISOR = "host:supervisor"
 _SQL_UPDATE_CUMULATIVE_USAGE = (
     "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?"
 )
@@ -535,9 +537,26 @@ def compute_host_catalog_cost(
     catalog_entry: ModelCatalogEntry, host_usage: HostUsageMetadata
 ) -> int:
     """Host-side spend calculation from broker usage + ModelCatalog pricing (records overage verbatim)."""
-    in_cost = math.ceil((max(0, host_usage.input_tokens) * catalog_entry.input_token_microusd_per_1k) / 1000)
-    out_cost = math.ceil((max(0, host_usage.output_tokens) * catalog_entry.output_token_microusd_per_1k) / 1000)
-    return max(0, in_cost + out_cost)
+    return compute_token_cost_microusd(
+        catalog_entry,
+        input_tokens=host_usage.input_tokens,
+        output_tokens=host_usage.output_tokens,
+    )
+
+
+def _compute_dispatch_reserve_microusd(
+    catalog_entry: ModelCatalogEntry,
+    *,
+    serialized_bytes_len: int,
+    max_output_tokens: int,
+) -> int:
+    """Conservative 1-token-per-UTF-8-byte worst-case per-call reserve bound."""
+    worst_case = compute_token_cost_microusd(
+        catalog_entry,
+        input_tokens=serialized_bytes_len,
+        output_tokens=max_output_tokens,
+    )
+    return max(1, catalog_entry.estimated_unit_cost_microusd, worst_case)
 
 
 def score_confusion_outcome(
@@ -880,6 +899,21 @@ def _settle_dispatch_pending_then_commit(
             settlement_status="pending",
             now_wall_us=ctx.now_wall_us,
         )
+        if billed_cost > reservation.reserved_microusd:
+            append_audit_log_in_tx(
+                conn,
+                actor=_ACTOR_SUPERVISOR,
+                action="supervision_spend_cap_overage",
+                target=f"{ctx.run_id}:{dispatch_id}",
+                outcome="overage_recorded",
+                detail={
+                    "billed_microusd": billed_cost,
+                    "call_kind": call_kind,
+                    "overage_microusd": billed_cost - reservation.reserved_microusd,
+                    "reserved_microusd": reservation.reserved_microusd,
+                },
+                now_us=ctx.now_wall_us,
+            )
     try:
         if reservation.reservation_id is not None:
             ctx.quota_ledger.settle(reservation.reservation_id, actual_cost_microusd=billed_cost)
@@ -953,6 +987,7 @@ def _begin_metered_dispatch(
     entry: RoutePoolEntry,
     lane_key: str,
     call_kind: Literal["system1", "blind_check"],
+    reserve_microusd: int | None = None,
 ) -> tuple[str, QuotaReservation | None, bool, str | None]:
     dispatch_id = f"supdisp_{secrets.token_hex(12)}"
     if catalog_entry.egress_kind == "local_offline":
@@ -976,7 +1011,11 @@ def _begin_metered_dispatch(
         )
         return dispatch_id, None, True, None
 
-    reserved_amt = max(1, catalog_entry.estimated_unit_cost_microusd)
+    reserved_amt = (
+        max(1, catalog_entry.estimated_unit_cost_microusd)
+        if reserve_microusd is None
+        else max(1, reserve_microusd)
+    )
     with ctx.store.write_tx() as conn:
         budget = _read_run_budget_in_tx(conn, run_id=ctx.run_id, call_kind=call_kind)
         if budget is None:
@@ -1111,7 +1150,7 @@ def execute_decisions_call(
         with ctx.store.write_tx() as conn:
             append_audit_log_in_tx(
                 conn,
-                actor="host:supervisor",
+                actor=_ACTOR_SUPERVISOR,
                 action="supervision_excerpt_canary_blocked",
                 target=f"{ctx.run_id}:{snapshot.lane_key}",
                 outcome="blocked",
@@ -1124,12 +1163,22 @@ def execute_decisions_call(
             reasoning_effort=entry.reasoning_effort,
             abstain_reason="excerpt_canary_blocked",
         )
+    reserve_microusd = (
+        None
+        if catalog_entry.egress_kind == "local_offline"
+        else _compute_dispatch_reserve_microusd(
+            catalog_entry,
+            serialized_bytes_len=len(serialized),
+            max_output_tokens=plan.spec.system1.max_output_tokens,
+        )
+    )
     dispatch_id, reservation, admitted, reject_reason = _begin_metered_dispatch(
         ctx,
         catalog_entry=catalog_entry,
         entry=entry,
         lane_key=snapshot.lane_key,
         call_kind="system1",
+        reserve_microusd=reserve_microusd,
     )
     if not admitted:
         return System1Verdict(
@@ -1209,7 +1258,7 @@ def execute_blind_check_call(
         with ctx.store.write_tx() as conn:
             append_audit_log_in_tx(
                 conn,
-                actor="host:supervisor",
+                actor=_ACTOR_SUPERVISOR,
                 action="supervision_blind_canary_blocked",
                 target=f"{ctx.run_id}:{snapshot.lane_key}",
                 outcome="blocked",
@@ -1222,12 +1271,22 @@ def execute_blind_check_call(
             reasoning_effort=entry.reasoning_effort,
             abstain_reason="excerpt_canary_blocked",
         )
+    reserve_microusd = (
+        None
+        if catalog_entry.egress_kind == "local_offline"
+        else _compute_dispatch_reserve_microusd(
+            catalog_entry,
+            serialized_bytes_len=len(serialized),
+            max_output_tokens=plan.spec.blind_check.max_output_tokens,
+        )
+    )
     dispatch_id, reservation, admitted, reject_reason = _begin_metered_dispatch(
         ctx,
         catalog_entry=catalog_entry,
         entry=entry,
         lane_key=snapshot.lane_key,
         call_kind="blind_check",
+        reserve_microusd=reserve_microusd,
     )
     if not admitted:
         return BlindCheckVerdict(

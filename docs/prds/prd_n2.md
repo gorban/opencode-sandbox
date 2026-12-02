@@ -459,8 +459,8 @@ before any Wave 2A supervisor code is implemented. None blocks Wave 1.
       Either sample uniformly over (lane, time) within the floor, or widen the interval to
       `max(interval, N * 3600 / floor)`, and cap audits so they cannot starve triggered checks
       either. Record the actual inclusion rate in both cases.
-- [ ] **Tier-A display of System-1 parameters.** *(Digest compilation and `display_summary` rendering implemented in PR #251 `oc_workflow/supervision_schema.py`; Tier-A Approval Inbox wiring lands in Wave 2B.)* The Approval Inbox shows `decision_type`,
-      `abstain_default`, the `choice_class` map and the canary setting alongside the outbound
+- [x] **Tier-A display of System-1 parameters.** *(Digest compilation and `display_summary` rendering implemented in PR #251 `oc_workflow/supervision_schema.py`; anti-forgery host-first layout, `oc_controller.py` structural/hash binding, and `ControllerWorkflowLeasePort` Tier-A verification implemented on branch `prd-n-wave2b`. Wave 2A replaced raw `abstain_default` with explicit `healthy_choice` + built-in `abstain_policy=fail_closed_abstain`, both rendered in `display_summary` and covered by `candidate_rubric_digest` and `display_summary_sha256`.)* The Approval Inbox shows `decision_type`,
+      `healthy_choice` / `abstain_policy=fail_closed_abstain`, the `choice_class` map and the canary setting alongside the outbound
       rubric and choices, and `candidate_rubric_digest` (or `candidate_spec_digest` with both
       verified at replay) covers them, together with the framing template and
       `max_output_tokens`.
@@ -475,10 +475,10 @@ before any Wave 2A supervisor code is implemented. None blocks Wave 1.
 
 ### Wave 2B open items
 
-Tracked from [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md) for the Wave 2B implementation PR:
+Tracked from [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md) for the Wave 2B implementation PR (implemented on branch `prd-n-wave2b`):
 
-- [ ] **Production `oc_controller.py` supervision covered bodies & `ControllerWorkflowLeasePort` wiring:** admit `semantics_version = "wave2-supervision-v1"` in `workflow_run_lease` (26-key schema with anti-forgery `display_summary` structural check) and `workflow_resume_batch` (18-key supervision entry), enforce `_WAVE1_ALLOWED_EFFECTS` inside `oc_controller.py`, and wire all three `ControllerWorkflowLeasePort` admission entry points + reconcile + batched Tier-A resume.
-- [ ] **1-token-per-byte worst-case per-call spend reserve & overage audit:** reserve `max(1, estimated_unit_cost_microusd, worst_case_dispatch_cost)` from exact serialized request bytes at dispatch, enforce compiled worst-case cap floors, and audit upstream token overages.
-- [ ] **Budget exhaustion vs. quota-ledger outage, dismissal respect & auto-recovery:** separate `budget_exhausted` and `ledger_unavailable` notices/audits, respect operator dismissal while latched, and auto-resolve + clear latch on recovery.
-- [ ] **Production `human_input_lease_checker` enforcement:** add `ObserveOnlySupervisor.for_production(...)` rejecting `human_input_lease_checker=None`.
-- [ ] **Supervision observability, headroom parity & upsert hygiene:** emit one-time `supervision_lane_out_of_scope` audit rows, align restart vs. dispatch headroom via compiled `min_*_unit_cost_microusd`, preserve `item_revision` on unchanged Tier-B upserts, update drop-dedupe state strictly post-commit, and return distinct inbox-cap-dropped actions on dropped blind-check escalations.
+- [x] **Production `oc_controller.py` supervision covered bodies & `ControllerWorkflowLeasePort` wiring:** admit `semantics_version = "wave2-supervision-v1"` in `workflow_run_lease` (26-key schema with anti-forgery `display_summary` structural check) and `workflow_resume_batch` (18-key supervision entry), enforce `_WAVE1_ALLOWED_EFFECTS` inside `oc_controller.py`, and wire all three `ControllerWorkflowLeasePort` admission entry points + reconcile + batched Tier-A resume.
+- [x] **1-token-per-byte worst-case per-call spend reserve & overage audit:** reserve `max(1, estimated_unit_cost_microusd, worst_case_dispatch_cost)` from exact serialized request bytes at dispatch, enforce compiled worst-case cap floors, and audit upstream token overages.
+- [x] **Budget exhaustion vs. quota-ledger outage, dismissal respect & auto-recovery:** separate `budget_exhausted` and `ledger_unavailable` notices/audits, respect operator dismissal while latched, and auto-resolve + clear latch on recovery.
+- [x] **Production `human_input_lease_checker` enforcement:** add `ObserveOnlySupervisor.for_production(...)` rejecting `human_input_lease_checker=None`.
+- [x] **Supervision observability, headroom parity & upsert hygiene:** emit one-time `supervision_lane_out_of_scope` audit rows, align restart vs. dispatch headroom via compiled `min_*_unit_cost_microusd`, preserve `item_revision` on unchanged Tier-B upserts, update drop-dedupe state strictly post-commit, and return distinct inbox-cap-dropped actions on dropped blind-check escalations.

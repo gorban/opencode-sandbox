@@ -209,6 +209,10 @@ class TestSupervisionPolicy(unittest.TestCase):
             limits_digest=req.limits_digest or "",
             confirmed_by="op1",
             confirmed_at_us=clock.wall_us(),
+            candidate_rubric_digest=plan.candidate_rubric_digest,
+            route_pools_digest=plan.route_pools_digest,
+            supervision_policy_digest=plan.supervision_policy_digest,
+            display_summary_sha256=plan.display_summary_sha256,
         )
         admitted = admit_supervision_run(
             store=store,
@@ -608,6 +612,83 @@ print("OK_OPTIMIZED")
                         )
                     )
                 self.assertEqual(usage.get("decisions_reserved_microusd", 0), 0)
+            finally:
+                store.close()
+
+    def test_wave2b_one_token_per_byte_reserve_and_overage_audit(self) -> None:
+        from oc_workflow.supervision_schema import compute_token_cost_microusd
+
+        class _RecordingLedger(InMemoryQuotaLedger):
+            def __init__(self) -> None:
+                super().__init__(total_budget_microusd=1_000_000)
+                self.reserved_amounts: list[int] = []
+
+            def reserve(self, *, idempotency_key: str, route_id: str, max_cost_microusd: int):
+                self.reserved_amounts.append(max_cost_microusd)
+                return super().reserve(
+                    idempotency_key=idempotency_key,
+                    route_id=route_id,
+                    max_cost_microusd=max_cost_microusd,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            store, clock, cat, plan, snap, run_id = self._setup_run(td)
+            try:
+                ledger = _RecordingLedger()
+                # Force anomalous upstream token usage well above 1-token-per-byte bound to test overage audit.
+                ev = _StubEvaluator(
+                    TransportCallResult(
+                        raw_body_bytes=canonical_json_bytes({"choice": "healthy", "alert_score": 0.1}),
+                        host_usage=HostUsageMetadata(input_tokens=50_000, output_tokens=500),
+                    )
+                )
+                entry = plan.spec.system1.route_pool.entries[0]
+                route_cat = cat.get_route(entry.route_id)
+                assert route_cat is not None
+                ctx = SupervisionCallContext(
+                    store=store,
+                    run_id=run_id,
+                    boot_id=snap.boot_id,
+                    now_wall_us=clock.wall_us(),
+                    quota_ledger=ledger,
+                    canary_scanner=SimpleOverlapCanaryScanner(),
+                )
+                dense_excerpt = "{};:[]()!@#$%^&*+=|\\/~`" * 40
+                verdict = execute_decisions_call(
+                    ctx,
+                    plan=plan,
+                    snapshot=snap,
+                    entry=entry,
+                    catalog_entry=route_cat,
+                    evaluator=ev,
+                    excerpt=dense_excerpt,
+                    excerpt_source="safe_run_stderr",
+                    use_kind="live",
+                )
+                self.assertEqual(verdict.kind, VerdictKind.EVALUATED)
+                self.assertEqual(len(ev.calls), 1)
+                serialized_len = len(ev.calls[0][1])
+                expected_worst = compute_token_cost_microusd(
+                    route_cat,
+                    input_tokens=serialized_len,
+                    output_tokens=plan.spec.system1.max_output_tokens,
+                )
+                self.assertEqual(
+                    ledger.reserved_amounts[0],
+                    max(1, route_cat.estimated_unit_cost_microusd, expected_worst),
+                )
+                # Overage was recorded verbatim AND audited as supervision_spend_cap_overage.
+                with store.read_conn() as conn:
+                    overage_rows = conn.execute(
+                        "SELECT action, outcome, detail_json FROM audit_log WHERE action = 'supervision_spend_cap_overage'"
+                    ).fetchall()
+                self.assertEqual(len(overage_rows), 1)
+                detail = json.loads(str(overage_rows[0]["detail_json"]))
+                self.assertGreater(detail["billed_microusd"], detail["reserved_microusd"])
+                self.assertEqual(
+                    detail["overage_microusd"],
+                    detail["billed_microusd"] - detail["reserved_microusd"],
+                )
             finally:
                 store.close()
 

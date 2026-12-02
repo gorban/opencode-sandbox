@@ -1,6 +1,7 @@
 """Production Tier-A WorkflowLeasePort adapter backed by oc_controller.Controller."""
 
 from dataclasses import dataclass, replace
+import hashlib
 import hmac
 import inspect
 import json
@@ -26,7 +27,6 @@ from oc_workflow.canonical import (
     validate_run_parameters_wave1,
 )
 from oc_workflow.errors import (
-    ERR_WAVE2B_CONTROLLER_REQUIRED,
     LeaseCheckUnavailableError,
     WorkflowAuthError,
     WorkflowDegradedError,
@@ -39,18 +39,20 @@ from oc_workflow.errors import (
 )
 from oc_workflow.plan import CompiledWorkflowPlan, assert_plan_integrity
 from oc_workflow.ports import (
-    ALL_ALLOWED_EFFECTS,
     MAX_ACTIVE_WORKFLOW_RUNS,
     MAX_BATCH_CARD_ACTIVE_RUNS,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
+    OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
     SEMANTICS_VERSION_WAVE1,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SUPERVISION_METERED_EFFECTS,
     WAVE1_ALLOWED_EFFECTS,
     ClockPort,
     EffectiveTargetScope,
     LaneCaps,
     OperatorDisplayConfirmation,
     OperatorSession,
+    OwnerRoleLiteral,
     Principal,
     ResumedGrantSpec,
     Role,
@@ -63,6 +65,12 @@ from oc_workflow.ports import (
     WorkflowRunLeaseRequest,
     compute_resume_batch_card_digest,
     read_clock_bracket,
+)
+from oc_workflow.supervision_schema import (
+    CompiledSupervisionPlan,
+    compute_supervision_run_parameters_digest,
+    validate_supervision_run_parameters,
+    verify_supervision_snapshot_integrity,
 )
 from oc_workflow.staging import (
     MAX_TOMBSTONE_BYTES,
@@ -162,9 +170,31 @@ def _boottime_now_ns() -> int:
 
 
 _LABEL_ACTOR_IDENTIFIER = "actor.identifier"
-_MSG_WAVE2B_CONTROLLER_REQUIRED = (
-    "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B"
-)
+_DEGRADED_MARKER = ".coord_degraded"
+_SUPERVISION_ALLOWED_EFFECTS = OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
+_MAX_DISPLAY_SUMMARY_BYTES = 8192
+_ERR_INVALID_SUPERVISION_CAPS = "INVALID_SUPERVISION_CAPS"
+_ERR_UNSUPPORTED_SEMANTICS_VERSION = "UNSUPPORTED_SEMANTICS_VERSION"
+_ERR_DISALLOWED_REACHABLE_EFFECT = "DISALLOWED_REACHABLE_EFFECT"
+_ERR_OPERATOR_RECONFIRM_REQUIRED = "OPERATOR_RECONFIRM_REQUIRED"
+
+
+def _unsupported_semantics_error(version: object) -> WorkflowSchemaError:
+    return WorkflowSchemaError(
+        _ERR_UNSUPPORTED_SEMANTICS_VERSION,
+        f"Unsupported semantics_version: {version!r}",
+    )
+
+
+def _expected_decisions_caps_json(req: WorkflowRunLeaseRequest) -> str:
+    if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        return canonical_json_str(
+            {
+                "max_calls_per_hour": req.max_decisions_calls_per_hour,
+                "max_spend_microusd": req.max_decisions_spend_microusd,
+            }
+        )
+    return canonical_json_str({"max_spend_microusd": req.max_decisions_spend_microusd})
 
 
 def validate_controller_principal_id(identifier: str, *, label: str = _LABEL_ACTOR_IDENTIFIER) -> str:
@@ -209,15 +239,214 @@ def _parse_nudge_caps(nudge_caps_json: str) -> dict[str, int]:
     return out
 
 
+def _validate_supervision_metered_caps(
+    req: WorkflowRunLeaseRequest,
+    *,
+    effect_set: frozenset[str],
+) -> None:
+    dec_spend = require_strict_int(
+        req.max_decisions_spend_microusd, label="max_decisions_spend_microusd", min_value=0
+    )
+    dec_calls = require_strict_int(
+        req.max_decisions_calls_per_hour, label="max_decisions_calls_per_hour", min_value=0
+    )
+    bc_spend = require_strict_int(
+        req.max_blind_check_spend_microusd, label="max_blind_check_spend_microusd", min_value=0
+    )
+    has_local_dec = "call_local_decisions_offline" in effect_set
+    if not req.is_metered:
+        if (
+            req.route_kind != "synthetic"
+            or not effect_set.issubset(OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS)
+            or dec_spend != 0
+            or bc_spend != 0
+            or req.auto_resume_metered_observe_only
+            or (dec_calls > 0) != has_local_dec
+        ):
+            raise WorkflowPolicyError(
+                _ERR_INVALID_SUPERVISION_CAPS,
+                "Offline supervision request violates $0 synthetic route/effect/cap symmetry",
+            )
+        return
+    if req.route_kind != "live" or not (effect_set & SUPERVISION_METERED_EFFECTS):
+        raise WorkflowPolicyError(
+            _ERR_INVALID_SUPERVISION_CAPS,
+            "Metered supervision request requires route_kind='live' and at least one metered effect",
+        )
+    has_live_dec = "call_decisions_model" in effect_set
+    has_live_bc = "call_blind_check_model" in effect_set
+    dec_ok = (
+        (dec_spend > 0 and dec_calls > 0)
+        if has_live_dec
+        else (dec_spend == 0 and (dec_calls > 0) == has_local_dec)
+    )
+    bc_ok = (bc_spend > 0) if has_live_bc else (bc_spend == 0)
+    if not (dec_ok and bc_ok):
+        raise WorkflowPolicyError(
+            _ERR_INVALID_SUPERVISION_CAPS,
+            "Metered supervision spend/call caps do not match reachable_effects",
+        )
+
+
+def _validate_supervision_digests_and_summary(
+    req: WorkflowRunLeaseRequest,
+) -> tuple[dict[str, str], str]:
+    digests = {
+        "candidate_rubric_digest": validate_hex_sha256(
+            req.candidate_rubric_digest, label="candidate_rubric_digest"
+        ),
+        "limits_digest": validate_hex_sha256(req.limits_digest, label="limits_digest"),
+        "route_pools_digest": validate_hex_sha256(
+            req.route_pools_digest, label="route_pools_digest"
+        ),
+        "supervision_policy_digest": validate_hex_sha256(
+            req.supervision_policy_digest, label="supervision_policy_digest"
+        ),
+    }
+    if (
+        type(req.display_summary) is not str
+        or not req.display_summary
+        or "\t" in req.display_summary
+        or len(req.display_summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES
+    ):
+        raise WorkflowSchemaError(
+            "INVALID_DISPLAY_SUMMARY",
+            f"display_summary must be a non-empty tab-free str <= {_MAX_DISPLAY_SUMMARY_BYTES} UTF-8 bytes",
+        )
+    check_no_control_or_bidi(req.display_summary, label="display_summary", allow_newlines=True)
+    summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+    return digests, summary_sha
+
+
+def _validate_supervision_request_fields(
+    req: WorkflowRunLeaseRequest,
+) -> tuple[dict[str, Any], dict[str, int], list[str], dict[str, str], str]:
+    if req.autonomy != "observe_only":
+        raise WorkflowPolicyError(
+            "OBSERVE_ONLY_REQUIRED",
+            "Wave 2 supervision requires autonomy='observe_only'",
+        )
+    if req.allowed_orchestrator_signals:
+        raise WorkflowPolicyError(
+            "INVALID_ORCHESTRATOR_SIGNALS",
+            "Wave 2 supervision forbids orchestrator signals",
+        )
+    if req.lane_caps != LaneCaps(max_turns=0, max_review_rounds=0, max_spawns=0):
+        raise WorkflowPolicyError(
+            _ERR_INVALID_SUPERVISION_CAPS,
+            "Wave 2 supervision requires zero lane_caps",
+        )
+    nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
+    if any(v != 0 for v in nudge_caps.values()):
+        raise WorkflowPolicyError(
+            _ERR_INVALID_SUPERVISION_CAPS,
+            "Wave 2 supervision requires zero nudge_caps",
+        )
+    if req.excerpt_disclosure_mode not in ("none", "error_excerpt"):
+        raise WorkflowSchemaError(
+            "INVALID_EXCERPT_MODE",
+            f"Unsupported excerpt_disclosure_mode: {req.excerpt_disclosure_mode!r}",
+        )
+    if type(req.is_metered) is not bool or type(req.auto_resume_metered_observe_only) is not bool:
+        raise WorkflowSchemaError(
+            "INVALID_SUPERVISION_FLAGS",
+            "is_metered and auto_resume_metered_observe_only must be bool",
+        )
+    if req.supervision_params is None:
+        raise WorkflowSchemaError(
+            "MISSING_SUPERVISION_PARAMS",
+            "Supervision lease request requires validated supervision_params",
+        )
+    params = validate_supervision_run_parameters(req.supervision_params)
+    computed_digest = compute_supervision_run_parameters_digest(params)
+    if not _safe_str_equal(computed_digest, req.run_parameters_digest):
+        raise WorkflowPolicyError(
+            "RUN_PARAMETERS_DIGEST_MISMATCH",
+            "req.supervision_params canonical digest does not match req.run_parameters_digest",
+        )
+    scope_dict = req.requested_target_scope.to_canonical_dict()
+    if (
+        params["target_selector"] != scope_dict["target_selector"]
+        or params["bound_targets"] != scope_dict["bound_targets"]
+        or params["allow_remote_workers"] != scope_dict["allow_remote_workers"]
+        or params["auto_resume_metered_observe_only"] is not req.auto_resume_metered_observe_only
+    ):
+        raise WorkflowPolicyError(
+            "SUPERVISION_PARAMS_SCOPE_MISMATCH",
+            "req.supervision_params does not match requested_target_scope or auto_resume flag",
+        )
+    effects = sorted(set(req.reachable_effects))
+    effect_set = frozenset(effects)
+    unknown_effects = sorted(effect_set - _SUPERVISION_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
+            f"Unknown supervision reachable_effects: {', '.join(unknown_effects)}",
+        )
+    _validate_supervision_metered_caps(req, effect_set=effect_set)
+    digests, summary_sha = _validate_supervision_digests_and_summary(req)
+    return params, nudge_caps, effects, digests, summary_sha
+
+
+def _build_supervision_run_lease_body(
+    actor: Principal,
+    req: WorkflowRunLeaseRequest,
+    *,
+    covered_lease_expires_at_ms: int,
+) -> dict[str, Any]:
+    _validate_instance_name(req.instance_name, label="instance_name")
+    params, nudge_caps, effects, digests, summary_sha = _validate_supervision_request_fields(req)
+    return {
+        "allowed_orchestrator_signals": [],
+        "autonomy": "observe_only",
+        "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+        "decisions_caps": {
+            "max_calls_per_hour": req.max_decisions_calls_per_hour,
+            "max_spend_microusd": req.max_decisions_spend_microusd,
+        },
+        "display_summary": req.display_summary,
+        "display_summary_sha256": summary_sha,
+        "excerpt_disclosure_mode": req.excerpt_disclosure_mode,
+        "expires_at_ms": covered_lease_expires_at_ms,
+        "instance_name": req.instance_name,
+        "is_metered": req.is_metered,
+        "is_resume_batch": False,
+        "lane_caps": req.lane_caps.to_canonical_dict(),
+        "nudge_caps": nudge_caps,
+        "owner_role": "operator",
+        "reachable_effects": effects,
+        "requested_by": actor.identifier,
+        "resume_from_run_id": None,
+        "route_kind": req.route_kind,
+        "run_id": req.run_id,
+        "semantics_version": SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        "spec_digest": req.spec_digest,
+        "supervision_digests": digests,
+        "supervision_params": dict(params),
+        "target_scope": req.requested_target_scope.to_canonical_dict(),
+        "workflow_id": req.workflow_id,
+        "workflow_plan_digest": req.workflow_plan_digest,
+    }
+
+
 def build_workflow_run_lease_body(
     actor: Principal,
     req: WorkflowRunLeaseRequest,
     *,
     covered_lease_expires_at_ms: int,
 ) -> dict[str, Any]:
-    """Build and validate the closed 20-key DP-47 workflow_run_lease covered body."""
+    """Build and validate the closed DP-47 workflow_run_lease covered body (Wave 1 or Wave 2 supervision)."""
     if actor.role != Role.OPERATOR:
         raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "workflow_run_lease requires OPERATOR actor")
+    require_strict_int(
+        covered_lease_expires_at_ms, label="covered_lease_expires_at_ms", min_value=1
+    )
+    if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        return _build_supervision_run_lease_body(
+            actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
+        )
+    if req.semantics_version != SEMANTICS_VERSION_WAVE1:
+        raise _unsupported_semantics_error(req.semantics_version)
     if req.inputs is None:
         raise WorkflowSchemaError(
             "MISSING_RUN_INPUTS",
@@ -235,21 +464,13 @@ def build_workflow_run_lease_body(
             "INSTANCE_NAME_MISMATCH",
             "req.inputs['instance_name'] does not match req.instance_name",
         )
-    require_strict_int(
-        covered_lease_expires_at_ms, label="covered_lease_expires_at_ms", min_value=1
-    )
     nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
     signals = sorted(set(req.allowed_orchestrator_signals))
     effects = sorted(set(req.reachable_effects))
-    allowed_set = (
-        WAVE1_ALLOWED_EFFECTS
-        if req.semantics_version == SEMANTICS_VERSION_WAVE1
-        else ALL_ALLOWED_EFFECTS
-    )
-    unknown_effects = sorted(set(effects) - allowed_set)
+    unknown_effects = sorted(set(effects) - WAVE1_ALLOWED_EFFECTS)
     if unknown_effects:
         raise WorkflowPolicyError(
-            "DISALLOWED_REACHABLE_EFFECT",
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
             f"Unknown reachable_effects for {req.semantics_version}: {', '.join(unknown_effects)}",
         )
     return {
@@ -276,14 +497,42 @@ def build_workflow_run_lease_body(
     }
 
 
-def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any]:
-    unknown_effects = sorted(set(entry.reachable_effects) - WAVE1_ALLOWED_EFFECTS)
-    if unknown_effects:
+def _validate_supervision_resume_entry(entry: WorkflowResumeBatchEntry) -> None:
+    if entry.autonomy != "observe_only":
         raise WorkflowPolicyError(
-            "DISALLOWED_REACHABLE_EFFECT",
-            f"Unknown resume reachable_effects outside WAVE1_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+            "OBSERVE_ONLY_REQUIRED",
+            "Wave 2 supervision resume entry requires autonomy='observe_only'",
         )
-    return {
+    if entry.allowed_orchestrator_signals:
+        raise WorkflowPolicyError(
+            "INVALID_ORCHESTRATOR_SIGNALS",
+            "Wave 2 supervision resume entry forbids orchestrator signals",
+        )
+    effect_set = frozenset(entry.reachable_effects)
+    if entry.route_kind == "synthetic":
+        if not effect_set.issubset(OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS):
+            raise WorkflowPolicyError(
+                _ERR_DISALLOWED_REACHABLE_EFFECT,
+                "Synthetic supervision resume entry carries disallowed effects",
+            )
+        return
+    if entry.route_kind == "live":
+        if not effect_set.issubset(_SUPERVISION_ALLOWED_EFFECTS) or not (
+            effect_set & SUPERVISION_METERED_EFFECTS
+        ):
+            raise WorkflowPolicyError(
+                _ERR_DISALLOWED_REACHABLE_EFFECT,
+                "Live supervision resume entry must carry valid metered supervision effects",
+            )
+        return
+    raise WorkflowSchemaError(
+        "INVALID_ROUTE_KIND",
+        f"Unsupported supervision resume route_kind: {entry.route_kind!r}",
+    )
+
+
+def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any]:
+    base: dict[str, Any] = {
         "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
         "autonomy": entry.autonomy,
         "fresh_lease_expires_at_us": entry.fresh_lease_expires_at_us,
@@ -302,6 +551,22 @@ def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any
         "workflow_id": entry.workflow_id,
         "workflow_plan_digest": entry.workflow_plan_digest,
     }
+    if entry.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        _validate_supervision_resume_entry(entry)
+        base["semantics_version"] = SEMANTICS_VERSION_WAVE2_SUPERVISION
+        return base
+    if entry.semantics_version != SEMANTICS_VERSION_WAVE1:
+        raise WorkflowSchemaError(
+            _ERR_UNSUPPORTED_SEMANTICS_VERSION,
+            f"Unsupported resume semantics_version: {entry.semantics_version!r}",
+        )
+    unknown_effects = sorted(set(entry.reachable_effects) - WAVE1_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
+            f"Unknown resume reachable_effects outside WAVE1_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+        )
+    return base
 
 
 def build_workflow_resume_batch_body(card: WorkflowResumeBatchCard) -> dict[str, Any]:
@@ -731,9 +996,7 @@ def _grant_matches_pending_request(
     grant_boot_exp_us: int,
     current_boot_id: str,
 ) -> bool:
-    expected_decisions = canonical_json_str(
-        {"max_spend_microusd": req.max_decisions_spend_microusd}
-    )
+    expected_decisions = _expected_decisions_caps_json(req)
     expected_blind = canonical_json_str(
         {"max_spend_microusd": req.max_blind_check_spend_microusd}
     )
@@ -771,9 +1034,7 @@ def _reconciled_grant_matches_pending_request(
     pending: _PendingLeaseProposal,
 ) -> bool:
     req = pending.req
-    expected_decisions = canonical_json_str(
-        {"max_spend_microusd": req.max_decisions_spend_microusd}
-    )
+    expected_decisions = _expected_decisions_caps_json(req)
     expected_blind = canonical_json_str(
         {"max_spend_microusd": req.max_blind_check_spend_microusd}
     )
@@ -1003,6 +1264,190 @@ def make_engine_admit_fn(
                     "workflow_plan_digest": plan.workflow_plan_digest,
                 },
                 now_us=issued_at_us,
+            )
+            return grant
+
+    return _admit_fn
+
+
+def _assert_supervision_admit_matches_request(
+    *,
+    req: WorkflowRunLeaseRequest,
+    actor: Principal,
+    plan: CompiledSupervisionPlan,
+    scope: EffectiveTargetScope,
+    params_digest: str,
+) -> None:
+    checks = (
+        ("workflow_id", plan.workflow_id == req.workflow_id),
+        ("spec_digest", _safe_str_equal(plan.spec_digest, req.spec_digest)),
+        (
+            "workflow_plan_digest",
+            _safe_str_equal(plan.workflow_plan_digest, req.workflow_plan_digest),
+        ),
+        ("route_kind", plan.route_kind == req.route_kind),
+        ("semantics_version", plan.semantics_version == req.semantics_version),
+        ("run_parameters_digest", _safe_str_equal(params_digest, req.run_parameters_digest)),
+        ("target_scope", scope == req.requested_target_scope),
+        ("autonomy", plan.spec.autonomy == req.autonomy),
+        ("owner_principal", _safe_str_equal(actor.identifier, req.owner_principal)),
+        ("owner_role", actor.role.value == req.owner_role),
+        (
+            "limits_digest",
+            req.limits_digest is not None
+            and _safe_str_equal(plan.limits_digest, req.limits_digest),
+        ),
+        (
+            "candidate_rubric_digest",
+            req.candidate_rubric_digest is not None
+            and _safe_str_equal(plan.candidate_rubric_digest, req.candidate_rubric_digest),
+        ),
+        (
+            "route_pools_digest",
+            req.route_pools_digest is not None
+            and _safe_str_equal(plan.route_pools_digest, req.route_pools_digest),
+        ),
+        (
+            "supervision_policy_digest",
+            req.supervision_policy_digest is not None
+            and _safe_str_equal(plan.supervision_policy_digest, req.supervision_policy_digest),
+        ),
+        ("is_metered", plan.is_metered is req.is_metered),
+        (
+            "excerpt_disclosure_mode",
+            plan.spec.excerpt_disclosure.mode == req.excerpt_disclosure_mode,
+        ),
+        ("reachable_effects", frozenset(plan.reachable_effects) == frozenset(req.reachable_effects)),
+        ("display_summary", _safe_str_equal(plan.display_summary, req.display_summary)),
+    )
+    mismatches = [name for name, ok in checks if not ok]
+    if mismatches:
+        raise WorkflowPolicyError(
+            "APPROVED_BODY_MISMATCH",
+            f"Supervision admission parameters do not match approved lease request: {', '.join(mismatches)}",
+        )
+
+
+def make_supervision_admit_fn(
+    store: WorkflowStore,
+    *,
+    actor: Principal,
+    plan: CompiledSupervisionPlan,
+    target_scope: EffectiveTargetScope | None = None,
+    daemon_incarnation: str,
+) -> Callable[..., WorkflowRunLeaseGrant]:
+    """Create the single-tx Flow A SQLite admission callback for wave2-supervision-v1 runs."""
+    from oc_workflow.supervisor import _persist_supervision_run_in_tx
+
+    if not verify_supervision_snapshot_integrity(
+        plan.to_lock_dict(),
+        expected_plan_digest=plan.workflow_plan_digest,
+        expected_spec_digest=plan.spec_digest,
+        expected_workflow_id=plan.workflow_id,
+        expected_route_kind=plan.route_kind,
+        expected_semantics_version=plan.semantics_version,
+        expected_autonomy=plan.spec.autonomy,
+    ):
+        raise WorkflowPolicyError(
+            "PLAN_INTEGRITY_FAILED",
+            "CompiledSupervisionPlan failed cryptographic snapshot integrity verification",
+        )
+    owner_role: OwnerRoleLiteral = "operator" if actor.role == Role.OPERATOR else "orchestrator"
+    probe_req = plan.build_lease_request(
+        run_id="probe_scope_check",
+        instance_name="default",
+        owner_principal=actor.identifier,
+        owner_role=owner_role,
+        requested_ttl_us=1,
+        target_scope=target_scope,
+    )
+    effective_scope = probe_req.requested_target_scope
+    params_digest = probe_req.run_parameters_digest
+
+    def _admit_fn(
+        *,
+        request_id: str,
+        req: WorkflowRunLeaseRequest,
+        issued_at_us: int,
+        grant_expires_at_us: int,
+        grant_boottime_expires_at_us: int,
+        boot_id: str,
+    ) -> WorkflowRunLeaseGrant:
+        _assert_supervision_admit_matches_request(
+            req=req,
+            actor=actor,
+            plan=plan,
+            scope=effective_scope,
+            params_digest=params_digest,
+        )
+        nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
+        decisions_caps_json = _expected_decisions_caps_json(req)
+        blind_caps_json = canonical_json_str(
+            {"max_spend_microusd": req.max_blind_check_spend_microusd}
+        )
+        lease_caps = {
+            "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+            "decisions_caps": {
+                "max_calls_per_hour": req.max_decisions_calls_per_hour,
+                "max_spend_microusd": req.max_decisions_spend_microusd,
+            },
+            "lane_caps": req.lane_caps.to_canonical_dict(),
+            "nudge_caps": nudge_caps,
+        }
+        with store.write_tx() as conn:
+            if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
+                raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+            _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
+            _assert_run_not_revoked_in_tx(conn, req.run_id)
+            active_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM workflow_runs
+                 WHERE status IN ('admitted_staging', 'running', 'paused')
+                """
+            ).fetchone()
+            active_count = int(active_row["cnt"]) if active_row is not None else 0
+            if active_count >= MAX_ACTIVE_WORKFLOW_RUNS:
+                raise WorkflowPolicyError(
+                    "MAX_ACTIVE_RUNS_EXCEEDED",
+                    f"Active workflow runs ({active_count}) reached cap {MAX_ACTIVE_WORKFLOW_RUNS}",
+                )
+            grant_generation = allocate_generations_in_tx(conn, count=1)[0]
+            grant = WorkflowRunLeaseGrant(
+                run_id=req.run_id,
+                workflow_id=req.workflow_id,
+                spec_digest=req.spec_digest,
+                workflow_plan_digest=req.workflow_plan_digest,
+                route_kind=req.route_kind,
+                semantics_version=req.semantics_version,
+                instance_name=req.instance_name,
+                run_parameters_digest=req.run_parameters_digest,
+                lease_request_id=request_id,
+                grant_generation=grant_generation,
+                daemon_incarnation=daemon_incarnation,
+                issued_at_us=issued_at_us,
+                expires_at_us=grant_expires_at_us,
+                owner_principal=req.owner_principal,
+                owner_role=req.owner_role,
+                autonomy=req.autonomy,
+                effective_target_scope=effective_scope,
+                allowed_orchestrator_signals=req.allowed_orchestrator_signals,
+                lane_caps=req.lane_caps,
+                nudge_caps_json=canonical_json_str(nudge_caps),
+                decisions_caps_json=decisions_caps_json,
+                blind_check_caps_json=blind_caps_json,
+                revoked=False,
+                boottime_expires_at_us=grant_boottime_expires_at_us,
+                boot_id=boot_id,
+            )
+            _persist_supervision_run_in_tx(
+                conn,
+                plan=plan,
+                grant=grant,
+                lease_caps=lease_caps,
+                scope=effective_scope,
+                started_by=actor.identifier,
+                started_by_role=owner_role,
+                now_wall_us=issued_at_us,
             )
             return grant
 
@@ -1311,16 +1756,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 "PLAN_DIGEST_MISMATCH",
                 "req.workflow_plan_digest does not match expected_workflow_plan_digest",
             )
-        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
-            raise WorkflowPolicyError(
-                ERR_WAVE2B_CONTROLLER_REQUIRED,
-                _MSG_WAVE2B_CONTROLLER_REQUIRED,
-            )
-        if req.semantics_version != SEMANTICS_VERSION_WAVE1:
-            raise WorkflowSchemaError(
-                "UNSUPPORTED_SEMANTICS_VERSION",
-                f"Unsupported semantics_version: {req.semantics_version!r}",
-            )
+        if req.semantics_version not in (
+            SEMANTICS_VERSION_WAVE1,
+            SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        ):
+            raise _unsupported_semantics_error(req.semantics_version)
         require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
 
     def _try_reconcile_uncertain(self, request_id: str) -> oc_controller.Status | None:
@@ -1997,7 +2437,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         attempt: oc_controller.Attempt,
     ) -> oc_controller.Outcome:
         req_id = attempt.request_id
-        if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):
+        if degraded_marker_present_or_unsafe(self._store.state_dir, _DEGRADED_MARKER):
             return oc_controller.Outcome.UNKNOWN
         with self._lock:
             pending_lease = self._pending_by_req_id.get(req_id)
@@ -2224,9 +2664,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 allowed_orchestrator_signals=req.allowed_orchestrator_signals,
                 lane_caps=req.lane_caps,
                 nudge_caps_json=req.nudge_caps_json,
-                decisions_caps_json=canonical_json_str(
-                    {"max_spend_microusd": req.max_decisions_spend_microusd}
-                ),
+                decisions_caps_json=_expected_decisions_caps_json(req),
                 blind_check_caps_json=canonical_json_str(
                     {"max_spend_microusd": req.max_blind_check_spend_microusd}
                 ),
@@ -2242,6 +2680,47 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         finally:
             self._end_admission_slot()
 
+    def _verify_operator_display_confirmation(
+        self,
+        actor: Principal,
+        req: WorkflowRunLeaseRequest,
+        display_confirmation: OperatorDisplayConfirmation,
+    ) -> None:
+        base_ok = (
+            _safe_str_equal(display_confirmation.workflow_plan_digest, req.workflow_plan_digest)
+            and _safe_str_equal(display_confirmation.spec_digest, req.spec_digest)
+            and req.limits_digest is not None
+            and _safe_str_equal(display_confirmation.limits_digest, req.limits_digest)
+            and _safe_str_equal(display_confirmation.run_parameters_digest, req.run_parameters_digest)
+            and display_confirmation.route_kind == req.route_kind
+            and frozenset(display_confirmation.reachable_effects) == frozenset(req.reachable_effects)
+            and _safe_str_equal(display_confirmation.confirmed_by, actor.identifier)
+        )
+        if not base_ok:
+            raise WorkflowAuthError(
+                _ERR_OPERATOR_RECONFIRM_REQUIRED,
+                "OperatorDisplayConfirmation digests do not match lease request",
+            )
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            _, _, _, digests, summary_sha = _validate_supervision_request_fields(req)
+            sup_pairs = (
+                (display_confirmation.candidate_rubric_digest, digests["candidate_rubric_digest"]),
+                (display_confirmation.route_pools_digest, digests["route_pools_digest"]),
+                (
+                    display_confirmation.supervision_policy_digest,
+                    digests["supervision_policy_digest"],
+                ),
+                (display_confirmation.display_summary_sha256, summary_sha),
+            )
+            if any(
+                actual is None or not _safe_str_equal(actual, expected)
+                for actual, expected in sup_pairs
+            ):
+                raise WorkflowAuthError(
+                    _ERR_OPERATOR_RECONFIRM_REQUIRED,
+                    "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
+                )
+
     def mint_operator_lease(
         self,
         txn: sqlite3.Connection,
@@ -2253,11 +2732,6 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         boottime_us: int | None = None,
         boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
-        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
-            raise WorkflowPolicyError(
-                ERR_WAVE2B_CONTROLLER_REQUIRED,
-                _MSG_WAVE2B_CONTROLLER_REQUIRED,
-            )
         if actor.role != Role.OPERATOR:
             raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
         if actor.channel != "local_cli_attended":
@@ -2265,16 +2739,12 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 _ERR_UNSUPPORTED_CHANNEL,
                 "mint_operator_lease requires local_cli_attended channel",
             )
-        if not (
-            _safe_str_equal(display_confirmation.workflow_plan_digest, req.workflow_plan_digest)
-            and _safe_str_equal(display_confirmation.spec_digest, req.spec_digest)
-            and _safe_str_equal(display_confirmation.limits_digest, req.limits_digest)
-            and _safe_str_equal(display_confirmation.confirmed_by, actor.identifier)
+        if req.semantics_version not in (
+            SEMANTICS_VERSION_WAVE1,
+            SEMANTICS_VERSION_WAVE2_SUPERVISION,
         ):
-            raise WorkflowAuthError(
-                "OPERATOR_RECONFIRM_REQUIRED",
-                "OperatorDisplayConfirmation digests do not match lease request",
-            )
+            raise _unsupported_semantics_error(req.semantics_version)
+        self._verify_operator_display_confirmation(actor, req, display_confirmation)
         return self._mint_lease_common(
             txn,
             req,
@@ -2294,11 +2764,6 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         boottime_us: int | None = None,
         boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
-        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
-            raise WorkflowPolicyError(
-                ERR_WAVE2B_CONTROLLER_REQUIRED,
-                _MSG_WAVE2B_CONTROLLER_REQUIRED,
-            )
         if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
             raise WorkflowAuthError(
                 _ERR_UNSUPPORTED_ROLE, "mint_auto_observer_lease requires OPERATOR or ORCHESTRATOR"
@@ -2307,12 +2772,30 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             raise WorkflowPolicyError(
                 "OBSERVE_ONLY_REQUIRED", "Auto-observer lease requires autonomy='observe_only'"
             )
-        disallowed = set(req.reachable_effects) - set(OBSERVE_ONLY_ALLOWED_EFFECTS)
-        if disallowed:
-            raise WorkflowPolicyError(
-                "OBSERVE_ONLY_MUTATING_EFFECT",
-                f"Disallowed effects for auto-observer lease: {sorted(disallowed)}",
-            )
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            if (
+                req.is_metered
+                or req.route_kind != "synthetic"
+                or req.excerpt_disclosure_mode != "none"
+                or req.auto_resume_metered_observe_only
+                or req.max_decisions_spend_microusd != 0
+                or req.max_blind_check_spend_microusd != 0
+                or not set(req.reachable_effects).issubset(OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS)
+            ):
+                raise WorkflowPolicyError(
+                    "OBSERVE_ONLY_MUTATING_EFFECT",
+                    "Supervision auto-observer lease requires $0 offline synthetic observe_only plan with mode='none'",
+                )
+            _validate_supervision_request_fields(req)
+        elif req.semantics_version == SEMANTICS_VERSION_WAVE1:
+            disallowed = set(req.reachable_effects) - set(OBSERVE_ONLY_ALLOWED_EFFECTS)
+            if disallowed:
+                raise WorkflowPolicyError(
+                    "OBSERVE_ONLY_MUTATING_EFFECT",
+                    f"Disallowed effects for auto-observer lease: {sorted(disallowed)}",
+                )
+        else:
+            raise _unsupported_semantics_error(req.semantics_version)
         return self._mint_lease_common(
             txn,
             req,
@@ -2693,7 +3176,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         try:
             if self._on_shutdown_committing is not None:
                 self._on_shutdown_committing()
-            if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):
+            if degraded_marker_present_or_unsafe(self._store.state_dir, _DEGRADED_MARKER):
                 raise WorkflowDegradedError(
                     "STORE_DEGRADED_HALT",
                     "Cannot mark clean_shutdown while .coord_degraded marker is present or unsafe",
@@ -2760,6 +3243,7 @@ def _is_identical_start_proposal(
         and _safe_str_equal(existing.req.spec_digest, req.spec_digest)
         and _safe_str_equal(existing.req.workflow_plan_digest, req.workflow_plan_digest)
         and _safe_str_equal(existing.req.run_parameters_digest, req.run_parameters_digest)
+        and _safe_str_equal(existing.req.display_summary, req.display_summary)
     )
 
 

@@ -4,6 +4,7 @@ import copy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
+import hmac
 import json
 import re
 from threading import Lock
@@ -309,12 +310,63 @@ TYPED_KIND_RESUME_BATCH = "workflow_resume_batch"
 _TYPED_KINDS = frozenset({TYPED_KIND_RUN_LEASE, TYPED_KIND_RESUME_BATCH})
 _BODY_DIGEST_DOMAIN = b"oc-ctrl-body-v1:"
 _SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+_SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
+_SUPERVISION_PARAMS_SCHEMA = "supervision_run_parameters@1"
 _VALID_ROUTE_KINDS = frozenset({"synthetic", "live"})
 _VALID_OWNER_ROLES = frozenset({"operator", "orchestrator"})
 _VALID_AUTONOMY = frozenset({"observe_only", "nudge_bounded", "orchestrator_signal"})
 _VALID_TARGET_SELECTORS = frozenset({"launched_targets", "bound_targets"})
+_VALID_EXCERPT_DISCLOSURE_MODES = frozenset({"none", "error_excerpt"})
+_WAVE1_ALLOWED_EFFECTS = frozenset({
+    "read_metrics", "update_health_projection", "post_advisory_inbox",
+    "run_safe_verify", "spawn_lane", "acquire_lane_lease", "post_human_gate",
+    "terminal_complete", "terminal_reject", "terminal_fail", "terminal_cancel",
+})
+_SUPERVISION_OFFLINE_EFFECTS = frozenset({
+    "read_metrics", "update_health_projection", "post_advisory_inbox",
+    "call_local_decisions_offline", "call_local_synthetic_verifier",
+})
+_SUPERVISION_METERED_EFFECTS = frozenset({
+    "call_decisions_model", "call_blind_check_model",
+})
+_SUPERVISION_ALLOWED_EFFECTS = _SUPERVISION_OFFLINE_EFFECTS | _SUPERVISION_METERED_EFFECTS
 _MAX_REACHABLE_EFFECTS = 16
 _MAX_BATCH_ENTRIES = 16
+_MAX_BOUND_TARGETS = 64
+_MAX_DISPLAY_SUMMARY_BYTES = 8192
+_MAX_REMAINING_LIMITS_BYTES = 16384
+_METERED_AUTO_RESUME_WARNING = (
+    "WARNING: Auto-resume on same-boot daemon restart is enabled for this metered "
+    "observe_only supervisor and may resume paid LLM calls up to remaining spend caps "
+    "and lease TTL."
+)
+_DISPLAY_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x007F, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x180E, 0x180E),
+    (0x200B, 0x200B),
+    (0x200E, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x2069),
+    (0x3164, 0x3164),
+    (0xD800, 0xDFFF),
+    (0xFE00, 0xFE0D),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xE0001, 0xE007F),
+)
+_DISPLAY_LIMITS_RE = re.compile(
+    r"limits: decisions_calls_per_hour=([0-9]+) decisions_spend_microusd=([0-9]+) "
+    r"fleet_checks_per_hour=[0-9]+ audit_checks_per_hour=[0-9]+ blind_spend_microusd=([0-9]+)",
+    re.ASCII,
+)
+_DISPLAY_DISCLOSURE_RE = re.compile(
+    r"excerpt_disclosure: mode=(none|error_excerpt) routes=\[.*\] sources=\[.*\] uses=\[.*\] max_bytes=[0-9]+",
+    re.ASCII,
+)
 _RUN_LEASE_KEYS = frozenset({
     "semantics_version", "is_resume_batch", "resume_from_run_id",
     "requested_by", "owner_role", "inputs", "run_id", "workflow_id",
@@ -323,6 +375,25 @@ _RUN_LEASE_KEYS = frozenset({
     "lane_caps", "nudge_caps", "decisions_caps", "blind_check_caps",
     "expires_at_ms",
 })
+_SUPERVISION_RUN_LEASE_KEYS = frozenset({
+    "semantics_version", "is_resume_batch", "resume_from_run_id",
+    "requested_by", "owner_role", "run_id", "workflow_id", "instance_name",
+    "spec_digest", "workflow_plan_digest", "route_kind", "autonomy",
+    "target_scope", "allowed_orchestrator_signals", "reachable_effects",
+    "lane_caps", "nudge_caps", "decisions_caps", "blind_check_caps",
+    "expires_at_ms", "supervision_params", "supervision_digests",
+    "excerpt_disclosure_mode", "is_metered", "display_summary",
+    "display_summary_sha256",
+})
+_SUPERVISION_PARAMS_KEYS = frozenset({
+    "schema", "target_selector", "bound_targets",
+    "allow_remote_workers", "auto_resume_metered_observe_only",
+})
+_SUPERVISION_DIGESTS_KEYS = frozenset({
+    "candidate_rubric_digest", "limits_digest",
+    "route_pools_digest", "supervision_policy_digest",
+})
+_SUPERVISION_DECISIONS_CAPS_KEYS = frozenset({"max_spend_microusd", "max_calls_per_hour"})
 _RUN_INPUTS_KEYS = frozenset({
     "instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md",
 })
@@ -342,6 +413,9 @@ _RESUME_ENTRY_KEYS = frozenset({
     "target_scope", "allowed_orchestrator_signals",
     "state_version", "last_event_seq", "head_hash",
 })
+_SUPERVISION_RESUME_ENTRY_KEYS = _RESUME_ENTRY_KEYS | frozenset({"semantics_version"})
+_SUPERVISION_RESUME_ZERO_KEYS = ("max_turns", "max_review_rounds", "max_spawns")
+_SUPERVISION_RESUME_OPT_ZERO_KEYS = ("max_total_nudges_per_run", "max_nudges_per_target_per_hour")
 _EXCLUDED_RUN_KEYS = frozenset({"run_id", "workflow_id", "exclusion_reasons", "state_version"})
 
 
@@ -429,6 +503,233 @@ def _validate_target_scope(scope: Any) -> None:
         raise InvalidRequest()
 
 
+def _validate_supervision_target_scope(scope: Any) -> None:
+    _validate_target_scope(scope)
+    bound = scope["bound_targets"]
+    if (
+        len(bound) > _MAX_BOUND_TARGETS
+        or bound != sorted(set(bound))
+        or not all(_matches(t, _OPAQUE_ID, 128) for t in bound)
+    ):
+        raise InvalidRequest()
+    if scope["target_selector"] == "launched_targets" and bound:
+        raise InvalidRequest()
+    if scope["target_selector"] == "bound_targets" and not bound:
+        raise InvalidRequest()
+
+
+def _has_forbidden_display_char(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 and code != 0x0A:
+            return True
+        if any(lo <= code <= hi for lo, hi in _DISPLAY_FORBIDDEN_CODEPOINT_RANGES):
+            return True
+    return False
+
+
+def _validate_supervision_display_summary(body: dict[str, Any]) -> None:
+    summary = body["display_summary"]
+    digest = body["display_summary_sha256"]
+    if (
+        type(summary) is not str
+        or not summary
+        or len(summary.encode("utf-8")) > _MAX_DISPLAY_SUMMARY_BYTES
+        or _has_forbidden_display_char(summary)
+        or not _matches(digest, _DIGEST, 64)
+    ):
+        raise InvalidRequest()
+    actual_digest = sha256(summary.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(actual_digest, digest):
+        raise InvalidRequest()
+    auto_resume = body["supervision_params"]["auto_resume_metered_observe_only"]
+    lines = summary.split("\n")
+    expected_line_count = 9 if auto_resume else 8
+    if len(lines) != expected_line_count:
+        raise InvalidRequest()
+    expected_header = (
+        f"workflow={body['workflow_id']} mode=supervision autonomy=observe_only "
+        f"route_kind={body['route_kind']} is_metered={'true' if body['is_metered'] else 'false'}"
+    )
+    if lines[0] != expected_header:
+        raise InvalidRequest()
+    _validate_supervision_display_lines(lines, body, auto_resume=auto_resume)
+
+
+def _validate_supervision_display_lines(
+    lines: list[str], body: dict[str, Any], *, auto_resume: bool
+) -> None:
+    lim_match = _DISPLAY_LIMITS_RE.fullmatch(lines[1])
+    disc_match = _DISPLAY_DISCLOSURE_RE.fullmatch(lines[2])
+    if (
+        lim_match is None
+        or int(lim_match.group(1)) != body["decisions_caps"]["max_calls_per_hour"]
+        or int(lim_match.group(2)) != body["decisions_caps"]["max_spend_microusd"]
+        or int(lim_match.group(3)) != body["blind_check_caps"]["max_spend_microusd"]
+        or disc_match is None
+        or disc_match.group(1) != body["excerpt_disclosure_mode"]
+    ):
+        raise InvalidRequest()
+    if (
+        not lines[3].startswith("system1_pool: ")
+        or len(lines[3]) <= len("system1_pool: ")
+        or not lines[4].startswith("blind_check_pool: ")
+        or len(lines[4]) <= len("blind_check_pool: ")
+        or not lines[5].startswith("system1_policy: ")
+        or "abstain_policy=fail_closed_abstain" not in lines[5]
+        or not lines[6].startswith("system1_choices: ")
+    ):
+        raise InvalidRequest()
+    try:
+        choices_obj = json.loads(lines[6][len("system1_choices: "):])
+    except ValueError as exc:
+        raise InvalidRequest() from exc
+    if type(choices_obj) is not dict or not choices_obj:
+        raise InvalidRequest()
+    if auto_resume and lines[7] != _METERED_AUTO_RESUME_WARNING:
+        raise InvalidRequest()
+    rubric_line = lines[-1]
+    if not rubric_line.startswith("rubric_json="):
+        raise InvalidRequest()
+    try:
+        rubric_val = json.loads(rubric_line[len("rubric_json="):])
+    except ValueError as exc:
+        raise InvalidRequest() from exc
+    if type(rubric_val) is not str:
+        raise InvalidRequest()
+
+
+def _validate_supervision_params_and_digests(body: dict[str, Any]) -> None:
+    params = body["supervision_params"]
+    scope = body["target_scope"]
+    if (
+        type(params) is not dict
+        or set(params.keys()) != _SUPERVISION_PARAMS_KEYS
+        or params["schema"] != _SUPERVISION_PARAMS_SCHEMA
+        or type(params["auto_resume_metered_observe_only"]) is not bool
+        or params["target_selector"] != scope["target_selector"]
+        or params["bound_targets"] != scope["bound_targets"]
+        or params["allow_remote_workers"] != scope["allow_remote_workers"]
+    ):
+        raise InvalidRequest()
+    digests = body["supervision_digests"]
+    if type(digests) is not dict or set(digests.keys()) != _SUPERVISION_DIGESTS_KEYS:
+        raise InvalidRequest()
+    if not all(_matches(digests[k], _DIGEST, 64) for k in _SUPERVISION_DIGESTS_KEYS):
+        raise InvalidRequest()
+
+
+def _validate_supervision_caps_and_effects(body: dict[str, Any]) -> None:
+    lane_caps = body["lane_caps"]
+    if type(lane_caps) is not dict or set(lane_caps.keys()) != _LANE_CAPS_KEYS:
+        raise InvalidRequest()
+    if any(type(lane_caps[k]) is not int or lane_caps[k] != 0 for k in _LANE_CAPS_KEYS):
+        raise InvalidRequest()
+    nudge_caps = body["nudge_caps"]
+    if (
+        type(nudge_caps) is not dict
+        or "max_total" not in nudge_caps
+        or not set(nudge_caps.keys()).issubset(_NUDGE_CAPS_ALLOWED_KEYS)
+        or any(type(v) is not int or v != 0 for v in nudge_caps.values())
+    ):
+        raise InvalidRequest()
+    dec = body["decisions_caps"]
+    bc = body["blind_check_caps"]
+    if (
+        type(dec) is not dict
+        or set(dec.keys()) != _SUPERVISION_DECISIONS_CAPS_KEYS
+        or not _valid_tick(dec["max_spend_microusd"])
+        or not _valid_tick(dec["max_calls_per_hour"])
+        or type(bc) is not dict
+        or set(bc.keys()) != _SPEND_CAP_KEYS
+        or not _valid_tick(bc["max_spend_microusd"])
+    ):
+        raise InvalidRequest()
+    effects = set(body["reachable_effects"])
+    if not effects <= _SUPERVISION_ALLOWED_EFFECTS:
+        raise InvalidRequest()
+    _validate_supervision_metered_symmetry(body, effects, dec, bc)
+
+
+def _validate_supervision_metered_symmetry(
+    body: dict[str, Any],
+    effects: set[str],
+    dec: dict[str, Any],
+    bc: dict[str, Any],
+) -> None:
+    is_metered = body["is_metered"]
+    dec_spend = dec["max_spend_microusd"]
+    dec_calls = dec["max_calls_per_hour"]
+    bc_spend = bc["max_spend_microusd"]
+    if not is_metered:
+        if (
+            body["route_kind"] != "synthetic"
+            or not effects <= _SUPERVISION_OFFLINE_EFFECTS
+            or dec_spend != 0
+            or bc_spend != 0
+            or body["supervision_params"]["auto_resume_metered_observe_only"] is not False
+            or (dec_calls > 0) != ("call_local_decisions_offline" in effects)
+        ):
+            raise InvalidRequest()
+        return
+    if body["route_kind"] != "live" or not (effects & _SUPERVISION_METERED_EFFECTS):
+        raise InvalidRequest()
+    if "call_decisions_model" in effects:
+        if dec_spend == 0 or dec_calls == 0:
+            raise InvalidRequest()
+    elif dec_spend != 0 or (dec_calls > 0) != ("call_local_decisions_offline" in effects):
+        raise InvalidRequest()
+    if ("call_blind_check_model" in effects) != (bc_spend > 0):
+        raise InvalidRequest()
+
+
+def _validate_supervision_run_lease_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _SUPERVISION_RUN_LEASE_KEYS:
+        raise InvalidRequest()
+    if (
+        body["is_resume_batch"] is not False
+        or body["resume_from_run_id"] is not None
+        or body["owner_role"] != "operator"
+        or body["autonomy"] != "observe_only"
+        or type(body["is_metered"]) is not bool
+        or not _matches(body["requested_by"], _ID, 64)
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["instance_name"], _INSTANCE_NAME, 63)
+        or not _matches(body["spec_digest"], _DIGEST, 64)
+        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
+        or not _valid_pos_int(body["expires_at_ms"])
+        or body["allowed_orchestrator_signals"] != []
+        or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
+    ):
+        raise InvalidRequest()
+    _validate_supervision_target_scope(body["target_scope"])
+    _validate_supervision_params_and_digests(body)
+    _validate_supervision_caps_and_effects(body)
+    _validate_supervision_display_summary(body)
+    return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
+
+
+def _validate_supervision_remaining_limits(raw_json: str) -> None:
+    if len(raw_json.encode("utf-8")) > _MAX_REMAINING_LIMITS_BYTES:
+        raise InvalidRequest()
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise InvalidRequest() from exc
+    if type(parsed) is not dict or type(parsed.get("remaining")) is not dict:
+        raise InvalidRequest()
+    rem = parsed["remaining"]
+    for key in _SUPERVISION_RESUME_ZERO_KEYS:
+        if type(rem.get(key)) is not int or rem[key] != 0:
+            raise InvalidRequest()
+    for key in _SUPERVISION_RESUME_OPT_ZERO_KEYS:
+        if key in rem and (type(rem[key]) is not int or rem[key] != 0):
+            raise InvalidRequest()
+
+
 def _validate_run_inputs(inputs: Any) -> None:
     if type(inputs) is not dict or set(inputs.keys()) != _RUN_INPUTS_KEYS:
         raise InvalidRequest()
@@ -469,6 +770,8 @@ def _validate_caps_dicts(body: dict[str, Any]) -> None:
 
 
 def _validate_run_lease_body(body: dict[str, Any]) -> str:
+    if body.get("semantics_version") == _SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        return _validate_supervision_run_lease_body(body)
     if set(body.keys()) != _RUN_LEASE_KEYS:
         raise InvalidRequest()
     if (
@@ -493,14 +796,21 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
     _validate_target_scope(body["target_scope"])
     if not _valid_sorted_str_list(body["allowed_orchestrator_signals"]):
         raise InvalidRequest()
-    if not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS):
+    if (
+        not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
+        or not set(body["reachable_effects"]) <= _WAVE1_ALLOWED_EFFECTS
+    ):
         raise InvalidRequest()
     _validate_caps_dicts(body)
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
 def _validate_resume_entry(entry: Any) -> None:
-    if type(entry) is not dict or set(entry.keys()) != _RESUME_ENTRY_KEYS:
+    if type(entry) is not dict:
+        raise InvalidRequest()
+    keys = set(entry.keys())
+    is_supervision = keys == _SUPERVISION_RESUME_ENTRY_KEYS
+    if not is_supervision and keys != _RESUME_ENTRY_KEYS:
         raise InvalidRequest()
     if (
         not _matches(entry["run_id"], _OPAQUE_ID, 128)
@@ -517,13 +827,29 @@ def _validate_resume_entry(entry: Any) -> None:
         or not _valid_tick(entry["state_version"])
         or not _valid_tick(entry["last_event_seq"])
         or not _matches(entry["head_hash"], _DIGEST, 64)
+        or not _valid_sorted_str_list(entry["allowed_orchestrator_signals"])
+        or not _valid_sorted_str_list(entry["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
     ):
         raise InvalidRequest()
-    _validate_target_scope(entry["target_scope"])
-    if not _valid_sorted_str_list(entry["allowed_orchestrator_signals"]):
+    if not is_supervision:
+        _validate_target_scope(entry["target_scope"])
+        if not set(entry["reachable_effects"]) <= _WAVE1_ALLOWED_EFFECTS:
+            raise InvalidRequest()
+        return
+    if (
+        entry["semantics_version"] != _SEMANTICS_VERSION_WAVE2_SUPERVISION
+        or entry["autonomy"] != "observe_only"
+        or entry["allowed_orchestrator_signals"] != []
+    ):
         raise InvalidRequest()
-    if not _valid_sorted_str_list(entry["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS):
+    _validate_supervision_target_scope(entry["target_scope"])
+    effects = set(entry["reachable_effects"])
+    if entry["route_kind"] == "synthetic":
+        if not effects <= _SUPERVISION_OFFLINE_EFFECTS:
+            raise InvalidRequest()
+    elif not (effects <= _SUPERVISION_ALLOWED_EFFECTS and (effects & _SUPERVISION_METERED_EFFECTS)):
         raise InvalidRequest()
+    _validate_supervision_remaining_limits(entry["remaining_limits_json"])
 
 
 def _validate_excluded_run(item: Any) -> None:
