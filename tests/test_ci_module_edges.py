@@ -22,7 +22,9 @@ import core_coverage  # noqa: E402
 import coverage_check  # noqa: E402
 import sonar_checkout as checkout  # noqa: E402
 import sonar_cloud as cloud  # noqa: E402
+import sonar_coverage as coverage  # noqa: E402
 import sonar_http as http  # noqa: E402
+import sonar_publish as publish  # noqa: E402
 import sonar_exec  # noqa: E402
 import sonar_sandbox as sandbox  # noqa: E402
 import sonar_state as state  # noqa: E402
@@ -548,6 +550,273 @@ class SupervisorEdgeTests(unittest.TestCase):
             supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, 0)
             for number, handler in handlers.items():
                 signal.signal(number, handler)
+
+
+
+SHA = 'c' * 40
+
+
+class _Flags:
+    """sys.flags whose `isolated` raises, so the script's handlers run without main() going further."""
+
+    def __init__(self, error):
+        self.error = error
+
+    @property
+    def isolated(self):
+        raise self.error
+
+
+class PublishEdgeTests(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name).resolve()
+        self.home.chmod(0o700)
+
+    def test_trusted_git_runs_only_listed_reads_with_a_clean_environment(self):
+        with patch.object(publish.subprocess, 'check_output', return_value=b'ok') as run:
+            self.assertEqual(publish.trusted_git(self.home, 'head'), b'ok')
+        self.assertEqual(run.call_args.args[0][-2:], ['rev-parse', 'HEAD'])
+        self.assertEqual(run.call_args.kwargs['env'], publish.GIT_ENV)
+
+    def test_the_checkout_directory_must_be_owner_controlled_under_home_and_outside_the_sandbox(self):
+        repo = self.home / 'repo'
+        repo.mkdir(mode=0o700)
+        publish.trusted_directory(repo, self.home)
+        with self.assertRaisesRegex(ValueError, 'under your host home'):
+            publish.trusted_directory(Path('/usr'), self.home)
+        (self.home / 'opencode-sandbox').mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, 'outside the sandbox home'):
+            publish.trusted_directory(self.home / 'opencode-sandbox', self.home)
+        repo.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, 'not owner-controlled'):
+            publish.trusted_directory(repo, self.home)
+
+    def checkout_with(self, **answers):
+        repo = self.home / 'repo'
+        repo.mkdir(mode=0o700, exist_ok=True)
+        git_dir = repo / '.git'
+        git_dir.mkdir(mode=0o700, exist_ok=True)
+        table = {'root': bytes(repo) + b'\n', 'common-dir': bytes(git_dir) + b'\n',
+                 'git-dir': bytes(git_dir) + b'\n', 'config': b'core.bare\n', 'replacements': b'',
+                 'head': SHA.encode() + b'\n', 'status': b''}
+        table.update(answers)
+        with patch.object(publish, 'trusted_git', side_effect=lambda _repo, operation: table[operation]):
+            publish.trusted_checkout(repo, SHA, self.home)
+        return git_dir
+
+    def test_the_trusted_checkout_refuses_every_indirection_and_drift(self):
+        git_dir = self.checkout_with()
+        for answers, message in (({'root': b'/elsewhere\n'}, 'root of the trusted'),
+                                 ({'config': b'include.path\n'}, 'external Git configuration'),
+                                 ({'replacements': b'ref\n'}, 'object replacements'),
+                                 ({'head': b'd' * 40 + b'\n'}, 'HEAD differs'),
+                                 ({'status': b' M file\n'}, 'must be clean')):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.checkout_with(**answers)
+        (git_dir / 'shallow').write_text('x')
+        with self.assertRaisesRegex(ValueError, 'object indirection'):
+            self.checkout_with()
+
+    def test_staging_writes_the_reviewed_modules_and_the_properties(self):
+        saved = list(sys.path)
+        try:
+            with patch.object(publish, 'publisher_blob', side_effect=lambda _repo, _sha, path: path.encode()):
+                config = publish.stage_modules(self.home, SimpleNamespace(checkout=self.home, publisher=SHA))
+        finally:
+            sys.path[:] = saved
+        self.assertEqual((self.home / 'sonar_cloud.py').read_bytes(), b'tools/ci/sonar_cloud.py')
+        self.assertTrue(config.startswith(b'.sonarcloud.properties\nsonar.sca.enabled=false'))
+
+    def test_the_token_needs_a_terminal_and_the_expected_shape(self):
+        class Tty(io.StringIO):
+            def __init__(self, terminal):
+                super().__init__()
+                self.terminal = terminal
+
+            def isatty(self):
+                return self.terminal
+
+        for terminal, token, outcome in ((False, None, 'local terminal'), (True, 'short', 'Unexpected token format'),
+                                         (True, 'a' * 40, b'a' * 40)):
+            with self.subTest(terminal=terminal, token=token), \
+                    patch('builtins.open', return_value=Tty(terminal)), \
+                    patch.object(publish, 'getpass', return_value=token):
+                if isinstance(outcome, bytes):
+                    self.assertEqual(publish.token_from_terminal(), outcome)
+                else:
+                    with self.assertRaisesRegex(ValueError, outcome):
+                        publish.token_from_terminal()
+
+    def test_arguments_name_exact_commits_and_a_pr_needs_its_base(self):
+        main = publish.parse_args(['--checkout', str(self.home), '--publisher', SHA, '--head', SHA])
+        self.assertEqual((main.base, main.checkout), (SHA, self.home))
+        pr = publish.parse_args(['--checkout', str(self.home), '--publisher', SHA, '--head', SHA,
+                                 '--base', 'a' * 40, '--pr', '7'])
+        self.assertEqual((pr.pr, pr.base), (7, 'a' * 40))
+        for argv in (['--base', 'a' * 40], ['--pr', '7'], ['--pr', '0', '--base', 'a' * 40], ['--head', 'HEAD']):
+            args = {'--checkout': str(self.home), '--publisher': SHA, '--head': SHA}
+            pairs = dict(zip(argv[::2], argv[1::2]))
+            args.update(pairs)
+            with self.subTest(argv=argv), patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+                publish.parse_args([item for pair in args.items() for item in pair])
+
+    def test_pr_scanner_properties_name_the_pull_request(self):
+        properties = publish.scanner_properties(PR, cloud)
+        self.assertIn('sonar.pullrequest.key=7', properties)
+        self.assertIn('sonar.pullrequest.branch=fix/x', properties)
+
+    def test_admission_rechecks_the_revision_mode_and_baseline(self):
+        opts = SimpleNamespace(head=PR.head, base=PR.base, pr=7)
+        remote = Mock(github=None)
+        remote.mode_policy.return_value = (False, {'gate': 1})
+        local = Mock()
+        local.resolve.return_value = PR
+        with patch.object(publish, 'verify_baseline') as baseline:
+            self.assertEqual(publish.verify_admission(opts, PR, local, remote, 'state', 'id'), {'gate': 1})
+        baseline.assert_called_once()
+        local.resolve.return_value = MAIN
+        with self.assertRaisesRegex(PublishError, 'no longer matches'):
+            publish.verify_admission(opts, PR, local, remote, 'state', 'id')
+        local.resolve.return_value = PR
+        remote.mode_policy.return_value = (True, {'gate': 1})
+        with self.assertRaisesRegex(PublishError, 'Automatic Analysis'):
+            publish.verify_admission(opts, PR, local, remote, 'state', 'id')
+
+    def test_main_admission_skips_the_baseline_and_a_moving_main_is_refused(self):
+        remote = Mock(github=None)
+        remote.mode_policy.return_value = (False, {'gate': 1})
+        local = Mock()
+        local.resolve.return_value = MAIN
+        with patch.object(publish, 'verify_baseline') as baseline:
+            publish.verify_admission(SimpleNamespace(head=MAIN.head, base=MAIN.base, pr=None), MAIN, local, remote,
+                                     'state', 'id')
+        baseline.assert_not_called()
+        identity = {'cores': ['oc_controller.py']}
+        old = {'head': PR.base, 'identity': identity, 'policy': {'gate': 1},
+               'result': {'analysis': 'an', 'measures': dict.fromkeys(core_coverage.CORES, {})}}
+        remote.latest_main.side_effect = [('an', PR.base, NOW), ('later', PR.base, NOW)]
+        with patch.object(state, 'read_baseline', return_value=old), \
+                self.assertRaisesRegex(PublishError, 'changed during verification'):
+            publish.verify_baseline(remote, checkout, PR, (None, None), identity, {'gate': 1})
+
+    def test_a_qualified_host_passes(self):
+        with patch.object(publish.os, 'getuid', return_value=1000), patch.dict(os.environ, {}, clear=True), \
+                patch.object(publish.Path, 'is_file', return_value=True), \
+                patch.object(publish.Path, 'exists', return_value=False):
+            self.assertIsNone(publish.require_host())
+
+    def run_publish(self, *, prepare_only, measured=None, gate='OK', revision=MAIN, pr=None):
+        opts = SimpleNamespace(head=MAIN.head, base=MAIN.base, pr=pr, publisher=SHA, prepare_only=prepare_only)
+        root = self.home / 'run'
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir(mode=0o700)
+        report = SimpleNamespace(xml=b'<coverage/>', metrics={'f.py': {}})
+        store = Mock()
+        out = io.StringIO()
+        with ExitStack() as stack:
+            enter = stack.enter_context
+            enter(patch.object(checkout, 'resolve', return_value=revision))
+            enter(patch.object(checkout, 'checkout', return_value=(self.home, {}, 'm' * 40)))
+            enter(patch.object(checkout, 'changed_cores', return_value=set()))
+            enter(patch.object(core_coverage, 'measured_files', side_effect=measured or (lambda source: ({}, set()))))
+            enter(patch.object(sandbox, 'measurement_inputs'))
+            enter(patch.object(cloud, 'download', return_value=b'wheel'))
+            enter(patch.object(sandbox, 'private_store', side_effect=lambda path: _Yield(store)))
+            enter(patch.object(sandbox, 'measure', return_value=b'raw'))
+            enter(patch.object(coverage, 'canonical_report', return_value=report))
+            enter(patch.object(publish, 'verify_admission', return_value={'gate': 1}))
+            enter(patch.object(publish, 'token_from_terminal', return_value=b'token'))
+            enter(patch.object(cloud, 'now', return_value=NOW))
+            enter(patch.object(sandbox, 'scanner', return_value=['OK', 'task']))
+            enter(patch.object(cloud, 'confirm', return_value={'gate': gate}))
+            recorded = enter(patch.object(state, 'record_baseline'))
+            enter(patch('sys.stdout', out))
+            code = publish.publish(opts, root, ('dir', 3), b'config')
+        return code, out.getvalue(), recorded
+
+    def test_publish_prepares_or_publishes_and_records_a_main_baseline(self):
+        code, out, recorded = self.run_publish(prepare_only=True)
+        self.assertEqual(code, 0)
+        self.assertIn('"phase": "prepared"', out)
+        recorded.assert_not_called()
+        code, out, recorded = self.run_publish(prepare_only=False, gate='ERROR')
+        self.assertEqual(code, 1)
+        self.assertIn('"phase": "published"', out)
+        recorded.assert_called_once()
+        with self.assertRaisesRegex(PublishError, 'Could not list the measured files'):
+            self.run_publish(prepare_only=True, measured=ValueError('bad tree'))
+        with patch.object(cloud, 'native_check_id', return_value=5):
+            code, out, recorded = self.run_publish(prepare_only=False, revision=PR, pr=7)
+        self.assertEqual(code, 0)
+        self.assertIn('"previous_check_id": 5', out)
+        recorded.assert_not_called()
+
+    def test_run_removes_its_scratch_unless_a_private_store_remains(self):
+        opts = SimpleNamespace()
+
+        def state_directory(home):
+            directory = home / 'state'
+            directory.mkdir(mode=0o700, exist_ok=True)
+            return _Yield((directory, 3))
+
+        def leave_store(_opts, root, _state, _config):
+            (root / 'scan-store').mkdir()
+            return 0
+
+        for action, kept in ((lambda *args: 0, False), (leave_store, True)):
+            with self.subTest(kept=kept), patch.object(publish, 'stage_modules', return_value=b'config'), \
+                    patch.object(state, 'state_directory', side_effect=state_directory), \
+                    patch.object(publish, 'publish', side_effect=action), \
+                    patch('sys.stderr', io.StringIO()) as stderr:
+                self.assertEqual(publish.run(opts, self.home), 0)
+            runs = list((self.home / 'state').glob('run-*'))
+            self.assertEqual(bool(runs), kept)
+            self.assertEqual('cleanup needs attention' in stderr.getvalue(), kept)
+            for run in runs:
+                shutil.rmtree(run)
+
+    def test_signals_hosts_and_launch_mode(self):
+        with self.assertRaisesRegex(KeyboardInterrupt, 'signal 15'):
+            publish.stop(15, None)
+        with patch.object(publish.os, 'getuid', return_value=0), self.assertRaisesRegex(ValueError, 'unprivileged'):
+            publish.require_host()
+        with patch.object(sys, 'argv', ['sonar_publish.py']), self.assertRaisesRegex(ValueError, 'isolated stdin'):
+            publish.main()
+
+    def test_the_script_maps_every_failure_to_an_exit_status(self):
+        for error, code, message in ((KeyboardInterrupt(), 130, 'interrupted'),
+                                     (ValueError('bad input'), 1, 'failed: bad input'),
+                                     (OSError('disk'), 1, 'failed: OSError')):
+            stderr = io.StringIO()
+            with self.subTest(error=type(error).__name__), patch.object(sys, 'argv', _StdinArgv(['-'])), \
+                    patch.object(sys, 'flags', _Flags(error)), patch('sys.stderr', stderr), \
+                    self.assertRaises(SystemExit) as exited:
+                runpy.run_path(publish.__file__, run_name='__main__')
+            self.assertEqual(exited.exception.code, code)
+            self.assertIn(message, stderr.getvalue())
+
+
+class _StdinArgv(list):
+    """argv that stays '-', as for `python -I -`, although runpy sets argv[0] to the script path."""
+
+    def __setitem__(self, index, value):
+        if index != 0:
+            super().__setitem__(index, value)
+
+
+class _Yield:
+    """A context manager that yields a fixed value."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self.value
+
+    def __exit__(self, *_):
+        return False
 
 
 if __name__ == '__main__':
