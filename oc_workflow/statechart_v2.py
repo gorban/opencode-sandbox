@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+import fcntl
 import json
+import logging
 import os
 from pathlib import Path
+import pwd
 import re
+import secrets
 import shutil
 import signal
 import stat
 import string
 import subprocess
 import tempfile
+import time
 import tomllib
 from typing import Any, Literal, Protocol
 import uuid
@@ -204,6 +209,7 @@ _ERR_ROUTE_POOL_INVALID = "ROUTE_POOL_INVALID"
 _ERR_BINDING_VIOLATION = "BINDING_CONTRACT_VIOLATION"
 _ERR_MISSING_UPSTREAM = "MISSING_UPSTREAM_STAGE_OUTPUT"
 _ERR_MERGE_CONFLICT = "PARALLEL_BRANCH_MERGE_CONFLICT"
+_ERR_SCRATCH_RETIREMENT_INCOMPLETE = "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE"
 
 
 def validate_workflow_id(raw: object, *, label: str = "workflow_id") -> str:
@@ -2483,11 +2489,33 @@ DEFAULT_MERGE_CONTAINER_IMAGE = "localhost/oc-agent:latest"
 DEFAULT_MERGE_TIMEOUT_S = 60
 DEFAULT_MAX_MERGE_BUNDLE_BYTES = 32 * 1024 * 1024
 MAX_GIT_PREFLIGHT_ENTRIES = 20_000
+MAX_GIT_PREFLIGHT_DEPTH = 32
 _DELIVERED_REF_RE = re.compile(r"^refs/oc-workflow/merges/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$", re.ASCII)
+_PINNED_IMAGE_REF_RE = re.compile(
+    r"^(?:[0-9a-f]{64}|sha256:[0-9a-f]{64}|[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,200}@sha256:[0-9a-f]{64})$",
+    re.ASCII,
+)
+_HOST_DISTROBOX_EXEC = "/usr/bin/distrobox-host-exec"
+_HOST_PODMAN = "/usr/bin/podman"
+_PODMAN_ENV_PASSTHROUGH_KEYS: tuple[str, ...] = (
+    "CONTAINER_ID",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HOME",
+    "USER",
+    "XDG_RUNTIME_DIR",
+)
 _GIT_END_OF_OPTIONS = "--end-of-options"
+_MINIMAL_BARE_GIT_CONFIG = (
+    "[core]\n"
+    "\trepositoryformatversion = 0\n"
+    "\tfilemode = true\n"
+    "\tbare = true\n"
+)
 
 _HARDENED_GIT_CONFIG_ARGS: tuple[str, ...] = (
+    "--no-replace-objects",
     "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesFile=/dev/null",
     "-c", "core.fsmonitor=false",
     "-c", "core.symlinks=false",
     "-c", "core.autocrlf=false",
@@ -2547,7 +2575,9 @@ ENV = {
 }
 GIT_CFG = [
     "git",
+    "--no-replace-objects",
     "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesFile=/dev/null",
     "-c", "core.fsmonitor=false",
     "-c", "core.symlinks=false",
     "-c", "core.autocrlf=false",
@@ -2600,16 +2630,14 @@ def fetch_verified(scratch, source_dir, expected_sha, label, timeout_s):
 def main():
     manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
     timeout_s = int(manifest["timeout_s"])
-    scratch = pathlib.Path(manifest["work_dir"]) / "scratch"
+    scratch = pathlib.Path(manifest["work_dir"]) / "scratch.git"
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    rc, _, _ = run_git(scratch, ["init", "-q"], timeout_s)
+    rc, _, _ = run_git(scratch, ["init", "--bare", "-q"], timeout_s)
     if rc != 0:
         fail("Failed to init scratch repo")
     base_sha = manifest["base_sha"]
     fetch_verified(scratch, manifest["base_dir"], base_sha, "base", timeout_s)
-    rc, _, _ = run_git(scratch, ["checkout", "-q", "--detach", base_sha], timeout_s)
-    if rc != 0:
-        fail("Failed to checkout base commit")
+    current_oid = base_sha
     merged_ids = []
     for br in manifest["branches"]:
         bid = br["branch_id"]
@@ -2620,19 +2648,33 @@ def main():
         )
         if rc != 0:
             fail("Branch does not descend from base: " + bid)
-        rc, _, _ = run_git(
-            scratch, ["merge", "--no-ff", "--no-edit", "-m", "merge:" + bid, "--end-of-options", bsha], timeout_s
+        rc_noop, _, _ = run_git(
+            scratch, ["merge-base", "--is-ancestor", "--end-of-options", bsha, current_oid], timeout_s
         )
-        if rc != 0:
-            fail("Deterministic merge conflict on branch " + bid)
+        if rc_noop != 0:
+            rc, mt_out, _ = run_git(
+                scratch,
+                ["merge-tree", "--write-tree", "--no-messages", "--end-of-options", current_oid, bsha],
+                timeout_s,
+            )
+            mt_lines = [ln.strip() for ln in mt_out.splitlines() if ln.strip()]
+            if rc != 0 or not mt_lines:
+                fail("Deterministic merge conflict on branch " + bid)
+            rc, ct_out, _ = run_git(
+                scratch,
+                ["commit-tree", mt_lines[0], "-p", current_oid, "-p", bsha, "-m", "merge:" + bid],
+                timeout_s,
+            )
+            if rc != 0:
+                fail("Failed to create deterministic merge commit for " + bid)
+            current_oid = ct_out.strip()
         merged_ids.append(bid)
-    rc, head_out, _ = run_git(scratch, ["rev-parse", "--verify", "--end-of-options", "HEAD"], timeout_s)
-    if rc != 0:
-        fail("Failed to resolve merged HEAD")
-    rc, tree_out, _ = run_git(scratch, ["rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"], timeout_s)
+    rc, tree_out, _ = run_git(
+        scratch, ["rev-parse", "--verify", "--end-of-options", current_oid + "^{tree}"], timeout_s
+    )
     if rc != 0:
         fail("Failed to resolve merged tree")
-    rc, _, _ = run_git(scratch, ["update-ref", "refs/heads/merged", head_out.strip()], timeout_s)
+    rc, _, _ = run_git(scratch, ["update-ref", "refs/heads/merged", current_oid], timeout_s)
     if rc != 0:
         fail("Failed to pin merged ref")
     out_dir = pathlib.Path(manifest["out_dir"])
@@ -2646,7 +2688,7 @@ def main():
         json.dumps(
             {
                 "merged_branch_ids": merged_ids,
-                "merged_commit_sha": head_out.strip(),
+                "merged_commit_sha": current_oid,
                 "merged_tree_oid": tree_out.strip(),
             },
             sort_keys=True,
@@ -2704,33 +2746,82 @@ def _run_subprocess_bounded_pg(
     return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout, stderr)
 
 
+def _validate_pinned_image_ref(image: object) -> str:
+    if type(image) is not str or _PINNED_IMAGE_REF_RE.fullmatch(image) is None:
+        raise WorkflowPolicyError(
+            "UNPINNED_CONTAINER_IMAGE",
+            "Merge container image must be digest-pinned (sha256:<64-hex> or <repo>@sha256:<64-hex>)",
+        )
+    return image
+
+
+def _build_clean_podman_env() -> dict[str, str]:
+    env: dict[str, str] = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+    for key in _PODMAN_ENV_PASSTHROUGH_KEYS:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _build_host_podman_prefix() -> list[str]:
+    base = [_HOST_PODMAN, "--remote=false", "--default-mounts-file=/dev/null"]
+    if os.environ.get("CONTAINER_ID"):
+        return [_HOST_DISTROBOX_EXEC, *base]
+    return base
+
+
+def resolve_pinned_merge_image(
+    image_tag: str = DEFAULT_MERGE_CONTAINER_IMAGE,
+    *,
+    exec_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout_s: int = 15,
+) -> str:
+    """Resolve a local Podman image tag to its immutable sha256 image digest ID."""
+    if type(image_tag) is not str or not image_tag or image_tag.startswith("-"):
+        raise WorkflowPolicyError("UNPINNED_CONTAINER_IMAGE", f"Invalid image tag {image_tag!r}")
+    runner = exec_fn or _run_subprocess_bounded_pg
+    res = runner(
+        [*_build_host_podman_prefix(), "image", "inspect", "--format", "{{.Id}}", "--", image_tag],
+        env=_build_clean_podman_env(),
+        timeout_s=timeout_s,
+    )
+    raw_id = (res.stdout or "").strip()
+    if res.returncode != 0 or _PINNED_IMAGE_REF_RE.fullmatch(raw_id) is None:
+        raise WorkflowPolicyError(
+            "UNPINNED_CONTAINER_IMAGE", f"Failed to resolve pinned digest for {image_tag!r}"
+        )
+    return raw_id
+
+
 class PodmanMergeContainerRunner:
     """Production runner executing untrusted repo merges in a throwaway --network=none Podman container."""
 
     def __init__(
         self,
         *,
-        image: str = DEFAULT_MERGE_CONTAINER_IMAGE,
+        image: str,
         memory_mb: int = 512,
         tmpfs_mb: int = 256,
         pids_limit: int = 64,
         exec_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
-        self._image = image
+        self._image = _validate_pinned_image_ref(image)
         self._memory_mb = require_strict_int(memory_mb, label="memory_mb", min_value=64, max_value=4096)
         self._tmpfs_mb = require_strict_int(tmpfs_mb, label="tmpfs_mb", min_value=16, max_value=1024)
         self._pids_limit = require_strict_int(pids_limit, label="pids_limit", min_value=16, max_value=256)
         self._exec_fn = exec_fn or _run_subprocess_bounded_pg
 
     def build_podman_prefix(self) -> list[str]:
-        if os.environ.get("CONTAINER_ID"):
-            return ["distrobox-host-exec", "podman"]
-        return ["podman"]
+        return _build_host_podman_prefix()
 
     @staticmethod
     def _bind_mount_args(src: Path, dst: str, *, rw: bool = False) -> list[str]:
         mode = "rw" if rw else "readonly"
-        return ["--mount", f"type=bind,src={src},dst={dst},{mode},nosuid,nodev,noexec"]
+        return [
+            "--mount",
+            f"type=bind,src={src},dst={dst},{mode},nosuid,nodev,noexec,relabel=private",
+        ]
 
     def build_run_command(
         self,
@@ -2745,9 +2836,8 @@ class PodmanMergeContainerRunner:
         cmd = [
             *self.build_podman_prefix(),
             "run", "--rm", "-i", "--pull=never", "--network=none",
-            "--http-proxy=false", "--name", container_name,
+            "--http-proxy=false", "--log-driver=none", "--name", container_name,
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--security-opt=label=disable",
             "--read-only", "--read-only-tmpfs=false", "--image-volume=ignore",
             "--restart=no", f"--pids-limit={self._pids_limit}",
             "--ipc=private", "--pid=private", "--cgroupns=private",
@@ -2787,20 +2877,73 @@ class PodmanMergeContainerRunner:
             out_dir=out_dir,
             timeout_s=timeout_s,
         )
+        clean_env = _build_clean_podman_env()
         try:
-            return self._exec_fn(cmd, stdin_text=helper_script, timeout_s=timeout_s + 10)
-        except WorkflowPolicyError:
+            return self._exec_fn(
+                cmd, env=clean_env, stdin_text=helper_script, timeout_s=timeout_s + 10
+            )
+        except BaseException:
             try:
-                self._exec_fn([*self.build_podman_prefix(), "rm", "-f", container_name], timeout_s=10)
+                self._exec_fn(
+                    [*self.build_podman_prefix(), "rm", "-f", container_name],
+                    env=clean_env,
+                    timeout_s=10,
+                )
             except (OSError, WorkflowPolicyError):
                 pass
             raise
 
 
-_ALLOWED_OS_ROOT_SYMLINK_NAMES: frozenset[str] = frozenset({"home", "tmp", "var"})
+_ALLOWED_OS_ROOT_SYMLINK_TARGETS: Mapping[str, tuple[str, ...]] = {
+    "home": ("var", "home"),
+    "tmp": ("private", "tmp"),
+    "var": ("private", "var"),
+}
+_COPY_CHUNK_BYTES = 65_536
+_LOG = logging.getLogger(__name__)
 
 
-def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
+def _account_home_dir() -> Path:
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path(os.environ.get("HOME", "/"))
+
+
+def _check_not_sandbox_or_state_path(
+    resolved: Path, label: str, *, forbid_host_state: bool
+) -> None:
+    homes = [_account_home_dir()]
+    env_home = os.environ.get("HOME", "")
+    if env_home and Path(env_home).is_absolute():
+        homes.append(Path(env_home))
+    forbidden: list[Path] = [Path("/sandbox")]
+    for home in homes:
+        forbidden.append(home / "opencode-sandbox")
+        if forbid_host_state:
+            forbidden.extend(
+                [
+                    home / "code" / "opencode-sandbox",
+                    home / ".local" / "bin",
+                    home / ".local" / "share" / "oc-sandbox",
+                    home / ".config" / "oc-sandbox",
+                    home / ".config" / "systemd" / "user",
+                ]
+            )
+    if forbid_host_state:
+        for env_key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+            raw = os.environ.get(env_key, "")
+            if raw and Path(raw).is_absolute():
+                forbidden.append(Path(raw) / "oc-sandbox")
+    for loc in forbidden:
+        candidates = (loc, Path(os.path.realpath(loc)))
+        if any(resolved.is_relative_to(c) for c in candidates):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"{label} must not reside inside sandbox or host state"
+            )
+
+
+def _check_safe_path_syntax(repo_dir: object, label: str) -> Path:
     if not isinstance(repo_dir, Path):
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be a Path")
     raw_str = str(repo_dir)
@@ -2811,75 +2954,311 @@ def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
         or any(ch in raw_str for ch in ("\x00", "\n", "\r", ",", ":", '"'))
     ):
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Unsafe repository path for {label}")
-    try:
-        for anc in repo_dir.parents:
-            anc_st = os.lstat(anc)
-            if stat.S_ISLNK(anc_st.st_mode) and not (
-                anc.parent == Path("/") and anc.name in _ALLOWED_OS_ROOT_SYMLINK_NAMES
-            ):
-                raise WorkflowPolicyError(
-                    _ERR_MERGE_CONFLICT, f"Symlinked ancestor forbidden for {label}"
-                )
-        st = os.lstat(repo_dir)
-    except OSError as exc:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Missing repository directory for {label}") from exc
-    if not stat.S_ISDIR(st.st_mode):
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be a real directory")
     return repo_dir
 
 
-def _inspect_git_metadata_dir(git_dir: Path, label: str) -> None:
-    forbidden_relpaths = (
-        ("commondir",),
-        ("objects", "info", "alternates"),
-        ("objects", "info", "http-alternates"),
-    )
-    for rel in forbidden_relpaths:
-        if os.path.lexists(git_dir.joinpath(*rel)):
+def _open_allowed_root_symlink(part: str, label: str, exc: OSError) -> int:
+    root_entry = Path("/") / part
+    root_st = os.lstat(root_entry)
+    rel_target = "/".join(_ALLOWED_OS_ROOT_SYMLINK_TARGETS[part])
+    allowed_targets = (rel_target, f"/{rel_target}")
+    if stat.S_ISLNK(root_st.st_mode) and root_st.st_uid == 0:
+        link_target = os.readlink(root_entry)
+        if link_target in allowed_targets:
+            target_path = Path("/") / link_target.lstrip("/")
+            return _open_dir_nofollow_from_root(target_path, label)
+    raise WorkflowPolicyError(
+        _ERR_MERGE_CONFLICT, f"Missing or unsafe directory for {label}"
+    ) from exc
+
+
+def _open_dir_nofollow_from_root(repo_dir: Path, label: str) -> int:
+    """Open repo_dir step-by-step from '/' with O_NOFOLLOW (only allowing canonical OS root symlinks)."""
+    parts = [p for p in repo_dir.parts if p != "/"]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                if idx == 0 and part in _ALLOWED_OS_ROOT_SYMLINK_TARGETS:
+                    nxt = _open_allowed_root_symlink(part, label, exc)
+                else:
+                    raise WorkflowPolicyError(
+                        _ERR_MERGE_CONFLICT, f"Symlinked or missing directory forbidden for {label}"
+                    ) from exc
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
+    validated = _check_safe_path_syntax(repo_dir, label)
+    fd = _open_dir_nofollow_from_root(validated, label)
+    os.close(fd)
+    return validated
+
+
+def _validate_host_owned_dir(
+    path: Path,
+    label: str,
+    *,
+    allow_sticky_root_target: bool = False,
+    forbid_host_state: bool = False,
+) -> Path:
+    """Verify path and every ancestor are host/root-owned, not writable by others, and outside sandbox."""
+    validated = _validate_safe_host_mount_path(path, label)
+    my_uid = os.getuid()
+    resolved = Path(os.path.realpath(validated))
+    _check_not_sandbox_or_state_path(resolved, label, forbid_host_state=forbid_host_state)
+    for anc in (*reversed(resolved.parents), resolved):
+        st = os.lstat(anc)
+        if st.st_uid not in (0, my_uid):
             raise WorkflowPolicyError(
-                _ERR_MERGE_CONFLICT, f"Forbidden git indirection under {label}: {'/'.join(rel)}"
+                _ERR_MERGE_CONFLICT, f"{label} ancestor is not owned by host user or root"
             )
-    seen = 0
-    for root, dirs, files in os.walk(git_dir, followlinks=False):
-        root_path = Path(root)
-        for name in (*dirs, *files):
-            seen += 1
-            if seen > MAX_GIT_PREFLIGHT_ENTRIES:
+        is_sticky_root = st.st_uid == 0 and (st.st_mode & stat.S_ISVTX) != 0
+        if (st.st_mode & 0o022) != 0 and not is_sticky_root:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"{label} ancestor must not be group/world-writable"
+            )
+    target_st = os.lstat(resolved)
+    target_is_sticky_root = target_st.st_uid == 0 and (target_st.st_mode & stat.S_ISVTX) != 0
+    if target_st.st_uid != my_uid and not (allow_sticky_root_target and target_is_sticky_root):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be owned by the host user")
+    return validated
+
+
+@dataclass
+class _CopyBudget:
+    entries_left: int
+    bytes_left: int
+
+    def consume_entry(self, label: str) -> None:
+        if self.entries_left <= 0:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Git metadata entry limit exceeded for {label}"
+            )
+        self.entries_left -= 1
+
+    def consume_bytes(self, n: int, label: str) -> None:
+        if n > self.bytes_left:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Git metadata byte limit exceeded for {label}"
+            )
+        self.bytes_left -= n
+
+
+def _copy_regular_file_nofollow(
+    src_dir_fd: int, name: str, dst_path: Path, label: str, budget: _CopyBudget
+) -> None:
+    budget.consume_entry(label)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_dir_fd)
+    except OSError as exc:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"Forbidden symlink or unreadable file under {label} .git"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Forbidden special file under {label} .git"
+            )
+        budget.consume_bytes(st.st_size, label)
+        total_read = 0
+        src_f = os.fdopen(fd, "rb")
+        fd = -1
+        with src_f, dst_path.open("wb") as dst_f:
+            while True:
+                chunk = src_f.read(_COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > st.st_size:
+                    raise WorkflowPolicyError(
+                        _ERR_MERGE_CONFLICT, f"File grew during snapshot copy under {label} .git"
+                    )
+                dst_f.write(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _list_dir_entries_bounded(src_dir_fd: int, label: str, budget: _CopyBudget) -> list[str]:
+    names: list[str] = []
+    with os.scandir(src_dir_fd) as entries:
+        for entry in entries:
+            if len(names) >= budget.entries_left:
                 raise WorkflowPolicyError(
                     _ERR_MERGE_CONFLICT, f"Git metadata entry limit exceeded for {label}"
                 )
-            mode = os.lstat(root_path / name).st_mode
-            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-                raise WorkflowPolicyError(
-                    _ERR_MERGE_CONFLICT, f"Forbidden symlink or special file under {label} .git"
-                )
+            names.append(entry.name)
+    names.sort()
+    return names
 
 
-def _validate_untrusted_git_repo_dir(
-    repo_dir: object, label: str, *, allow_bare: bool = False
-) -> Path:
-    validated = _validate_safe_host_mount_path(repo_dir, label)
-    dot_git = validated / ".git"
-    if os.path.lexists(dot_git):
-        st = os.lstat(dot_git)
-        if not stat.S_ISDIR(st.st_mode):
+def _copy_dir_tree_nofollow(
+    src_dir_fd: int, dst_dir: Path, label: str, budget: _CopyBudget, *, depth: int = 0
+) -> None:
+    if depth > MAX_GIT_PREFLIGHT_DEPTH:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"Git metadata directory depth limit exceeded for {label}"
+        )
+    dst_dir.mkdir(mode=0o700, exist_ok=True)
+    for entry_name in _list_dir_entries_bounded(src_dir_fd, label, budget):
+        try:
+            st = os.lstat(entry_name, dir_fd=src_dir_fd)
+        except OSError as exc:
             raise WorkflowPolicyError(
-                _ERR_MERGE_CONFLICT, f"{label} .git must be a real directory (not gitfile/symlink)"
+                _ERR_MERGE_CONFLICT, f"Failed to stat entry under {label} .git"
+            ) from exc
+        if stat.S_ISREG(st.st_mode):
+            _copy_regular_file_nofollow(src_dir_fd, entry_name, dst_dir / entry_name, label, budget)
+        elif stat.S_ISDIR(st.st_mode):
+            budget.consume_entry(label)
+            try:
+                sub_fd = os.open(
+                    entry_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_dir_fd
+                )
+            except OSError as exc:
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Forbidden symlink or unreadable dir under {label} .git"
+                ) from exc
+            try:
+                _copy_dir_tree_nofollow(sub_fd, dst_dir / entry_name, label, budget, depth=depth + 1)
+            finally:
+                os.close(sub_fd)
+        else:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Forbidden symlink or special file under {label} .git"
             )
-        _inspect_git_metadata_dir(dot_git, label)
-        return validated
-    if allow_bare and os.path.lexists(validated / "HEAD") and os.path.lexists(validated / "objects"):
-        _inspect_git_metadata_dir(validated, label)
-        return validated
-    raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} is not a valid git repository directory")
+
+
+def _fd_relpath_exists_nofollow(root_fd: int, rel: str) -> bool:
+    parts = rel.split("/")
+    cur = root_fd
+    opened: list[int] = []
+    try:
+        for seg in parts[:-1]:
+            try:
+                nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            except OSError:
+                return False
+            opened.append(nxt)
+            cur = nxt
+        try:
+            os.lstat(parts[-1], dir_fd=cur)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
+def _check_no_git_indirection_fd(git_fd: int, label: str) -> None:
+    for rel in ("commondir", "objects/info/alternates", "objects/info/http-alternates"):
+        if _fd_relpath_exists_nofollow(git_fd, rel):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Forbidden git indirection under {label}: {rel}"
+            )
+
+
+def _open_untrusted_git_dir_fd(
+    repo_fd: int, label: str, *, allow_bare: bool
+) -> tuple[int, bool]:
+    try:
+        st_dot = os.lstat(".git", dir_fd=repo_fd)
+    except FileNotFoundError:
+        if allow_bare:
+            try:
+                os.lstat("HEAD", dir_fd=repo_fd)
+                os.lstat("objects", dir_fd=repo_fd)
+                return repo_fd, False
+            except FileNotFoundError:
+                pass
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"{label} is not a valid git repository directory"
+        ) from None
+    if not stat.S_ISDIR(st_dot.st_mode):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"{label} .git must be a real directory (not gitfile/symlink)"
+        )
+    try:
+        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=repo_fd)
+    except OSError as exc:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"{label} .git must be a real directory (not gitfile/symlink)"
+        ) from exc
+    return git_fd, True
+
+
+def _snapshot_untrusted_git_repo_nofollow(
+    repo_dir: object,
+    dst_bare_dir: Path,
+    label: str,
+    *,
+    allow_bare: bool = False,
+    max_copy_bytes: int = DEFAULT_MAX_MERGE_BUNDLE_BYTES * 4,
+) -> Path:
+    """Sequentially copy untrusted git metadata via dir_fd + O_NOFOLLOW into a host-owned bare repo.
+
+    Sequential copying does not establish atomic snapshot consistency; consistency is instead
+    enforced fail-closed by file-growth checks during copy (`total_read > st.st_size`),
+    `transfer.fsckObjects=true` object integrity checks, and pinned base/branch/tree verification
+    in an isolated host bare repository.
+    """
+    validated = _check_safe_path_syntax(repo_dir, label)
+    repo_fd = _open_dir_nofollow_from_root(validated, label)
+    git_fd = -1
+    close_git_fd = False
+    try:
+        git_fd, close_git_fd = _open_untrusted_git_dir_fd(repo_fd, label, allow_bare=allow_bare)
+        _check_no_git_indirection_fd(git_fd, label)
+        dst_bare_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        budget = _CopyBudget(entries_left=MAX_GIT_PREFLIGHT_ENTRIES, bytes_left=max_copy_bytes)
+        _copy_regular_file_nofollow(git_fd, "HEAD", dst_bare_dir / "HEAD", label, budget)
+        try:
+            os.lstat("packed-refs", dir_fd=git_fd)
+            has_packed = True
+        except FileNotFoundError:
+            has_packed = False
+        if has_packed:
+            _copy_regular_file_nofollow(
+                git_fd, "packed-refs", dst_bare_dir / "packed-refs", label, budget
+            )
+        for subdir in ("objects", "refs"):
+            try:
+                sub_fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=git_fd)
+            except OSError as exc:
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"{label} missing required .git/{subdir} directory"
+                ) from exc
+            try:
+                _copy_dir_tree_nofollow(sub_fd, dst_bare_dir / subdir, label, budget)
+            finally:
+                os.close(sub_fd)
+        for rel in ("objects/info/alternates", "objects/info/http-alternates"):
+            if os.path.lexists(dst_bare_dir / rel):
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Forbidden git indirection under {label}: {rel}"
+                )
+        (dst_bare_dir / "config").write_text(_MINIMAL_BARE_GIT_CONFIG, encoding="utf-8")
+        return dst_bare_dir
+    finally:
+        if close_git_fd and git_fd >= 0:
+            os.close(git_fd)
+        os.close(repo_fd)
 
 
 def _validate_host_delivery_repo(delivery_repo_dir: object) -> Path:
-    validated = _validate_safe_host_mount_path(delivery_repo_dir, "delivery_repo_dir")
-    if os.lstat(validated).st_uid != os.getuid():
-        raise WorkflowPolicyError(
-            _ERR_MERGE_CONFLICT, "delivery_repo_dir must be owned by the host user"
-        )
+    validated = _validate_host_owned_dir(
+        _check_safe_path_syntax(delivery_repo_dir, "delivery_repo_dir"), "delivery_repo_dir"
+    )
     dot_git = validated / ".git"
     if os.path.lexists(dot_git) and stat.S_ISDIR(os.lstat(dot_git).st_mode):
         return validated
@@ -2895,6 +3274,66 @@ def _validate_host_delivery_repo(delivery_repo_dir: object) -> Path:
     raise WorkflowPolicyError(
         _ERR_MERGE_CONFLICT, "delivery_repo_dir must be a valid host-owned bare or non-bare git repo"
     )
+
+
+def _open_delivery_lock_dir_fd(delivery_repo_dir: Path) -> int:
+    repo_fd = _open_dir_nofollow_from_root(delivery_repo_dir, "delivery_repo_dir")
+    try:
+        os.lstat(".git", dir_fd=repo_fd)
+        has_dot_git = True
+    except FileNotFoundError:
+        has_dot_git = False
+    except OSError as exc:
+        os.close(repo_fd)
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Failed to stat delivery_repo_dir .git"
+        ) from exc
+    if not has_dot_git:
+        return repo_fd
+    try:
+        return os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=repo_fd)
+    except OSError as exc:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "delivery_repo_dir .git must be a real directory"
+        ) from exc
+    finally:
+        os.close(repo_fd)
+
+
+@contextmanager
+def _lock_delivery_repo(delivery_repo_dir: Path, *, timeout_s: int = DEFAULT_MERGE_TIMEOUT_S) -> Iterator[None]:
+    lock_dir_fd = _open_delivery_lock_dir_fd(delivery_repo_dir)
+    fd = -1
+    try:
+        try:
+            fd = os.open(
+                ".oc-workflow-delivery.lock",
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=lock_dir_fd,
+            )
+        except OSError as exc:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, "Failed to open delivery repository lock"
+            ) from exc
+        deadline = time.monotonic() + max(1, timeout_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise WorkflowPolicyError(
+                        _ERR_MERGE_CONFLICT, "Timed out waiting for delivery repository lock"
+                    ) from None
+                time.sleep(0.05)
+        yield
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        os.close(lock_dir_fd)
 
 
 def _run_host_delivery_git(
@@ -2931,7 +3370,7 @@ def _parse_container_merge_result(
     result_path = _read_regular_output_file(out_dir, "result.json", max_bytes=65_536)
     try:
         doc = json.loads(result_path.read_text(encoding="utf-8"))
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Invalid container merge result.json") from exc
     if not isinstance(doc, Mapping):
         raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Malformed container merge result.json")
@@ -2950,8 +3389,81 @@ def _parse_container_merge_result(
     return head_sha, tree_oid, tuple(expected_list)
 
 
+def _verify_single_merge_step_tree(
+    verify_repo_dir: Path,
+    *,
+    branch_id: str,
+    commit_oid: str,
+    parent1: str,
+    parent2: str,
+    timeout_s: int,
+) -> None:
+    mt_res = _run_host_delivery_git(
+        verify_repo_dir,
+        ["merge-tree", "--write-tree", "--no-messages", _GIT_END_OF_OPTIONS, parent1, parent2],
+        timeout_s=timeout_s,
+    )
+    mt_lines = [ln.strip() for ln in mt_res.stdout.splitlines() if ln.strip()]
+    if mt_res.returncode != 0 or not mt_lines:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT,
+            "Delivered merge commit tree does not match host-computed git merge-tree",
+        )
+    ct_res = _run_host_delivery_git(
+        verify_repo_dir,
+        ["commit-tree", mt_lines[0], "-p", parent1, "-p", parent2, "-m", f"merge:{branch_id}"],
+        timeout_s=timeout_s,
+    )
+    if ct_res.returncode != 0 or ct_res.stdout.strip() != commit_oid:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT,
+            "Delivered merge commit does not match host-computed deterministic merge commit",
+        )
+
+
+def _is_git_ancestor(
+    delivery_repo_dir: Path, ancestor: str, descendant: str, *, timeout_s: int
+) -> bool:
+    res = _run_host_delivery_git(
+        delivery_repo_dir,
+        ["merge-base", "--is-ancestor", _GIT_END_OF_OPTIONS, ancestor, descendant],
+        timeout_s=timeout_s,
+    )
+    return res.returncode == 0
+
+
+def _verify_expected_merge_step(
+    verify_repo_dir: Path,
+    *,
+    branch_id: str,
+    forward_lines: Sequence[str],
+    step_idx: int,
+    current_oid: str,
+    expected_branch_sha: str,
+    timeout_s: int,
+) -> str:
+    if step_idx >= len(forward_lines):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit graph does not match expected branch count"
+        )
+    parts = forward_lines[step_idx].split()
+    if len(parts) != 3 or parts[1] != current_oid or parts[2] != expected_branch_sha:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit parents do not match deterministic merge chain"
+        )
+    _verify_single_merge_step_tree(
+        verify_repo_dir,
+        branch_id=branch_id,
+        commit_oid=parts[0],
+        parent1=current_oid,
+        parent2=expected_branch_sha,
+        timeout_s=timeout_s,
+    )
+    return parts[0]
+
+
 def _verify_delivered_merge_chain_in_host_repo(
-    delivery_repo_dir: Path,
+    verify_repo_dir: Path,
     *,
     head_sha: str,
     expected_base_sha: str,
@@ -2964,69 +3476,97 @@ def _verify_delivered_merge_chain_in_host_repo(
                 _ERR_MERGE_CONFLICT, "Scout-only delivery commit does not match base_commit_sha"
             )
         return
-    rev_res = _run_host_delivery_git(
-        delivery_repo_dir,
-        [
-            "rev-list", "--parents", "--first-parent",
-            "-n", str(len(expected_branches)),
-            _GIT_END_OF_OPTIONS, head_sha,
-        ],
-        timeout_s=timeout_s,
-    )
-    lines = [ln.strip() for ln in rev_res.stdout.splitlines() if ln.strip()]
-    if rev_res.returncode != 0 or len(lines) != len(expected_branches):
-        raise WorkflowPolicyError(
-            _ERR_MERGE_CONFLICT, "Delivered merge commit graph does not match expected branch count"
-        )
-    current_oid = head_sha
-    for line, (_, expected_branch_sha) in zip(lines, reversed(expected_branches), strict=True):
-        parts = line.split()
-        if len(parts) != 3 or parts[0] != current_oid or parts[2] != expected_branch_sha:
-            raise WorkflowPolicyError(
-                _ERR_MERGE_CONFLICT, "Delivered merge commit parents do not match deterministic merge chain"
-            )
-        current_oid = parts[1]
-    if current_oid != expected_base_sha:
+    if not _is_git_ancestor(verify_repo_dir, expected_base_sha, head_sha, timeout_s=timeout_s):
         raise WorkflowPolicyError(
             _ERR_MERGE_CONFLICT, "Delivered merge chain base parent does not match base_commit_sha"
         )
+    rev_res = _run_host_delivery_git(
+        verify_repo_dir,
+        [
+            "rev-list", "--parents", "--first-parent",
+            "-n", str(len(expected_branches) + 1),
+            _GIT_END_OF_OPTIONS, f"{expected_base_sha}..{head_sha}",
+        ],
+        timeout_s=timeout_s,
+    )
+    if rev_res.returncode != 0:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Failed to inspect delivered merge commit graph"
+        )
+    lines = [ln.strip() for ln in rev_res.stdout.splitlines() if ln.strip()]
+    if len(lines) > len(expected_branches):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit graph has unexpected extra commits"
+        )
+    forward_lines = list(reversed(lines))
+    step_idx = 0
+    current_oid = expected_base_sha
+    for branch_id, expected_branch_sha in expected_branches:
+        if not _is_git_ancestor(
+            verify_repo_dir, expected_base_sha, expected_branch_sha, timeout_s=timeout_s
+        ):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, "Branch commit does not descend from base_commit_sha"
+            )
+        if _is_git_ancestor(
+            verify_repo_dir, expected_branch_sha, current_oid, timeout_s=timeout_s
+        ):
+            continue
+        current_oid = _verify_expected_merge_step(
+            verify_repo_dir,
+            branch_id=branch_id,
+            forward_lines=forward_lines,
+            step_idx=step_idx,
+            current_oid=current_oid,
+            expected_branch_sha=expected_branch_sha,
+            timeout_s=timeout_s,
+        )
+        step_idx += 1
+    if step_idx != len(forward_lines) or current_oid != head_sha:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit graph does not match deterministic merge chain"
+        )
 
 
-def _deliver_verified_bundle_to_host_repo(
+def _init_clean_bare_verify_repo(verify_repo_dir: Path, *, timeout_s: int) -> None:
+    verify_repo_dir.mkdir(mode=0o700, exist_ok=True)
+    init_res = _run_host_delivery_git(verify_repo_dir, ["init", "--bare", "-q"], timeout_s=timeout_s)
+    if init_res.returncode != 0:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to initialize verification bare repo")
+    (verify_repo_dir / "config").write_text(_MINIMAL_BARE_GIT_CONFIG, encoding="utf-8")
+
+
+def _verify_bundle_in_clean_repo(
     *,
-    delivery_repo_dir: Path,
-    out_dir: Path,
-    delivered_ref_name: str | None,
+    verify_repo_dir: Path,
+    bundle_path: Path,
+    head_sha: str,
+    tree_oid: str,
     expected_base_sha: str,
     expected_branches: Sequence[tuple[str, str]],
-    max_bundle_bytes: int,
     timeout_s: int,
-) -> tuple[str, str, tuple[str, ...], str]:
-    head_sha, tree_oid, merged_ids = _parse_container_merge_result(
-        out_dir, expected_branch_ids=[bid for bid, _ in expected_branches]
-    )
-    bundle_path = _read_regular_output_file(out_dir, "merged.bundle", max_bytes=max_bundle_bytes)
-    ref = delivered_ref_name or f"refs/oc-workflow/merges/{head_sha}"
-    if _DELIVERED_REF_RE.fullmatch(ref) is None or ".." in ref:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Invalid delivered_ref_name {ref!r}")
+) -> None:
+    _init_clean_bare_verify_repo(verify_repo_dir, timeout_s=timeout_s)
     fetch_res = _run_host_delivery_git(
-        delivery_repo_dir,
+        verify_repo_dir,
         [
             "fetch", "--no-tags", "--no-recurse-submodules", _GIT_END_OF_OPTIONS,
-            str(bundle_path), "refs/heads/merged",
+            str(bundle_path), "refs/heads/merged:refs/heads/merged",
         ],
         timeout_s=timeout_s,
     )
     if fetch_res.returncode != 0:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to import verified bundle into delivery repo")
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Failed to import verified bundle into staging verification repo"
+        )
     verify_head = _run_host_delivery_git(
-        delivery_repo_dir, ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, "FETCH_HEAD"], timeout_s=timeout_s
+        verify_repo_dir, ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, "refs/heads/merged"], timeout_s=timeout_s
     )
     verify_type = _run_host_delivery_git(
-        delivery_repo_dir, ["cat-file", "-t", _GIT_END_OF_OPTIONS, head_sha], timeout_s=timeout_s
+        verify_repo_dir, ["cat-file", "-t", _GIT_END_OF_OPTIONS, head_sha], timeout_s=timeout_s
     )
     verify_tree = _run_host_delivery_git(
-        delivery_repo_dir,
+        verify_repo_dir,
         ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, f"{head_sha}^{{tree}}"],
         timeout_s=timeout_s,
     )
@@ -3039,21 +3579,185 @@ def _deliver_verified_bundle_to_host_repo(
         or verify_tree.stdout.strip() != tree_oid
     ):
         raise WorkflowPolicyError(
-            _ERR_MERGE_CONFLICT, "Delivered merge commit/tree verification failed in delivery repo"
+            _ERR_MERGE_CONFLICT, "Delivered merge commit/tree verification failed in staging repo"
         )
     _verify_delivered_merge_chain_in_host_repo(
-        delivery_repo_dir,
+        verify_repo_dir,
         head_sha=head_sha,
         expected_base_sha=expected_base_sha,
         expected_branches=expected_branches,
         timeout_s=timeout_s,
     )
-    pub_res = _run_host_delivery_git(
-        delivery_repo_dir, ["update-ref", "--", ref, head_sha], timeout_s=timeout_s
+
+
+def _deliver_verified_bundle_to_host_repo(
+    *,
+    delivery_repo_dir: Path,
+    out_dir: Path,
+    delivered_ref_name: str | None,
+    expected_base_sha: str,
+    expected_branches: Sequence[tuple[str, str]],
+    max_bundle_bytes: int,
+    timeout_s: int,
+    verify_repo_dir: Path | None = None,
+) -> tuple[str, str, tuple[str, ...], str]:
+    head_sha, tree_oid, merged_ids = _parse_container_merge_result(
+        out_dir, expected_branch_ids=[bid for bid, _ in expected_branches]
     )
-    if pub_res.returncode != 0:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Failed to publish verified ref {ref!r}")
-    return head_sha, tree_oid, merged_ids, ref
+    bundle_path = _read_regular_output_file(out_dir, "merged.bundle", max_bytes=max_bundle_bytes)
+    ref = delivered_ref_name or f"refs/oc-workflow/merges/{head_sha}"
+    if _DELIVERED_REF_RE.fullmatch(ref) is None or ".." in ref:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Invalid delivered_ref_name {ref!r}")
+    owned_verify_tmp: Path | None = None
+    if verify_repo_dir is None:
+        owned_verify_tmp = Path(tempfile.mkdtemp(prefix=".oc-wf-verify-", dir=str(out_dir.parent)))
+        os.chmod(owned_verify_tmp, 0o700)
+        verify_dir = owned_verify_tmp
+    else:
+        verify_dir = verify_repo_dir
+    staging_ref = f"refs/oc-workflow/_staging/{uuid.uuid4().hex}"
+    try:
+        _verify_bundle_in_clean_repo(
+            verify_repo_dir=verify_dir,
+            bundle_path=bundle_path,
+            head_sha=head_sha,
+            tree_oid=tree_oid,
+            expected_base_sha=expected_base_sha,
+            expected_branches=expected_branches,
+            timeout_s=timeout_s,
+        )
+        with _lock_delivery_repo(delivery_repo_dir, timeout_s=timeout_s):
+            try:
+                import_res = _run_host_delivery_git(
+                    delivery_repo_dir,
+                    [
+                        "fetch", "--no-tags", "--no-recurse-submodules", _GIT_END_OF_OPTIONS,
+                        str(verify_dir), f"refs/heads/merged:{staging_ref}",
+                    ],
+                    timeout_s=timeout_s,
+                )
+                if import_res.returncode != 0:
+                    raise WorkflowPolicyError(
+                        _ERR_MERGE_CONFLICT, "Failed to import verified merge into delivery repo"
+                    )
+                staged_head = _run_host_delivery_git(
+                    delivery_repo_dir,
+                    ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, staging_ref],
+                    timeout_s=timeout_s,
+                )
+                if staged_head.returncode != 0 or staged_head.stdout.strip() != head_sha:
+                    raise WorkflowPolicyError(
+                        _ERR_MERGE_CONFLICT, "Staged delivery ref does not match verified commit"
+                    )
+                pub_res = _run_host_delivery_git(
+                    delivery_repo_dir, ["update-ref", "--", ref, head_sha], timeout_s=timeout_s
+                )
+                if pub_res.returncode != 0:
+                    raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Failed to publish verified ref {ref!r}")
+                return head_sha, tree_oid, merged_ids, ref
+            finally:
+                with suppress(OSError, WorkflowPolicyError):
+                    _run_host_delivery_git(
+                        delivery_repo_dir, ["update-ref", "-d", "--", staging_ref], timeout_s=timeout_s
+                    )
+    finally:
+        if owned_verify_tmp is not None:
+            shutil.rmtree(owned_verify_tmp, ignore_errors=True)
+
+
+def _chmod_dir_nofollow(name: str, *, dir_fd: int | None = None) -> None:
+    """Atomically ensure a real non-symlink directory has 0o700 without following symlinks."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    path_fd = os.open(name, flags) if dir_fd is None else os.open(name, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(path_fd)
+        if (st.st_mode & 0o700) != 0o700:
+            os.chmod(f"/proc/self/fd/{path_fd}", 0o700)
+    finally:
+        os.close(path_fd)
+
+
+def _scan_and_unlink_dir_entries(
+    cur_fd: int, *, visited: int, max_entries: int
+) -> tuple[list[str], int]:
+    """Unlock child subdirectories and unlink non-directory entries under cur_fd within max_entries."""
+    subdirs: list[str] = []
+    with os.scandir(cur_fd) as entries:
+        for entry in entries:
+            visited += 1
+            if visited > max_entries:
+                raise WorkflowPolicyError(
+                    _ERR_SCRATCH_RETIREMENT_INCOMPLETE,
+                    f"Scratch output cleanup entry limit exceeded ({max_entries})",
+                )
+            name = entry.name
+            try:
+                _chmod_dir_nofollow(name, dir_fd=cur_fd)
+            except OSError:
+                os.unlink(name, dir_fd=cur_fd)
+                continue
+            subdirs.append(name)
+    return subdirs, visited
+
+
+def _teardown_dir_tree_nofollow(
+    root_fd: int, *, max_entries: int = MAX_GIT_PREFLIGHT_ENTRIES
+) -> None:
+    """Iteratively hoist and remove up to max_entries entries under root_fd in O(N) time and O(1) FDs."""
+    hoist_prefix = f".oc_rm_{secrets.token_hex(16)}_"
+    hoist_seq = 0
+    subdirs, visited = _scan_and_unlink_dir_entries(root_fd, visited=0, max_entries=max_entries)
+    pending: list[str] = list(subdirs)
+    while pending:
+        dir_name = pending.pop()
+        cur_fd = os.open(dir_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            child_dirs, visited = _scan_and_unlink_dir_entries(
+                cur_fd, visited=visited, max_entries=max_entries
+            )
+            for child in child_dirs:
+                hoist_name = f"{hoist_prefix}{hoist_seq}"
+                hoist_seq += 1
+                os.rename(child, hoist_name, src_dir_fd=cur_fd, dst_dir_fd=root_fd)
+                pending.append(hoist_name)
+        finally:
+            os.close(cur_fd)
+        os.rmdir(dir_name, dir_fd=root_fd)
+
+
+def _cleanup_scratch_tree(
+    scratch_root: Path,
+    *,
+    max_entries: int = MAX_GIT_PREFLIGHT_ENTRIES,
+    raise_on_incomplete: bool = True,
+) -> str | None:
+    """Remove scratch_root with bounded descriptor-safe out/ teardown; report incomplete retirement."""
+    out_dir = scratch_root / "out"
+    failure_reason: str | None = None
+    try:
+        if os.path.lexists(out_dir) and stat.S_ISDIR(os.lstat(out_dir).st_mode):
+            _chmod_dir_nofollow(str(out_dir))
+            out_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                _teardown_dir_tree_nofollow(out_fd, max_entries=max_entries)
+            finally:
+                os.close(out_fd)
+            os.rmdir(out_dir)
+    except (OSError, RecursionError, WorkflowPolicyError) as exc:
+        failure_reason = str(exc)
+    if failure_reason is None:
+        try:
+            shutil.rmtree(scratch_root, ignore_errors=False)
+        except (OSError, RecursionError) as exc:
+            failure_reason = str(exc)
+    if failure_reason is not None:
+        _LOG.warning("Incomplete scratch retirement for %s: %s", scratch_root, failure_reason)
+        if raise_on_incomplete:
+            raise WorkflowPolicyError(
+                _ERR_SCRATCH_RETIREMENT_INCOMPLETE, f"Incomplete scratch retirement: {failure_reason}"
+            )
+        return failure_reason
+    return None
 
 
 def merge_parallel_branches_deterministic(
@@ -3065,6 +3769,7 @@ def merge_parallel_branches_deterministic(
     delivery_repo_dir: Path,
     delivered_ref_name: str | None = None,
     container_runner: MergeContainerRunner | None = None,
+    merge_image: str | None = None,
     scratch_parent: Path | None = None,
     timeout_s: int = DEFAULT_MERGE_TIMEOUT_S,
     max_bundle_bytes: int = DEFAULT_MAX_MERGE_BUNDLE_BYTES,
@@ -3072,11 +3777,19 @@ def merge_parallel_branches_deterministic(
     """Deterministically merge succeeded ship_lane branches inside a --network=none container
     and deliver the verified commit bundle into a persistent host-owned repository.
 
-    Untrusted source repositories are preflight-checked (rejecting `.git` gitfiles, `commondir`,
-    `objects/info/alternates`, symlinks, and FIFOs), mounted read-only into a throwaway container,
-    fetched with `transfer.fsckObjects=true` and `--end-of-options` (never running host `git` on
-    worker repositories or setting `cwd` inside a source repository), and verified in
-    `delivery_repo_dir` before returning.
+    Untrusted source repositories are sequentially copied via dir_fd + O_NOFOLLOW into
+    host-owned bare copies inside a private 0700 scratch root. Sequential copying does not
+    establish atomic snapshot consistency; instead, fail-closed integrity is enforced via
+    streaming entry/depth/byte bounds (MAX_GIT_PREFLIGHT_ENTRIES, MAX_GIT_PREFLIGHT_DEPTH,
+    4 * max_bundle_bytes), rejection of `.git` gitfiles, `commondir`, `objects/info/alternates`,
+    symlinks, FIFOs, and files growing during copy (`total_read > st.st_size`), container-side
+    `transfer.fsckObjects=true`, and pinned base/branch/commit/tree verification in an isolated
+    throwaway host bare repository via commit-parent chain walk plus host
+    `git merge-tree --write-tree` and `git commit-tree` identity checks before importing into
+    `delivery_repo_dir`. Both container and host bare merge steps run with
+    `core.attributesFile=/dev/null` and without repository-defined merge drivers or `.gitattributes`
+    merge rules (such as `merge=union`), so overlapping edits that would rely on custom merge
+    attributes fail closed as deterministic merge conflicts.
     """
     base_sha = validate_git_sha40(base_commit_sha, label="base_commit_sha")
     require_strict_int(timeout_s, label="timeout_s", min_value=5, max_value=600)
@@ -3095,30 +3808,55 @@ def merge_parallel_branches_deterministic(
             f"Cancelled branches cannot be merged: {list(cancelled)}",
         )
     validated_delivery = _validate_host_delivery_repo(delivery_repo_dir)
-    validated_base = _validate_untrusted_git_repo_dir(base_repo_dir, "base_repo_dir", allow_bare=True)
-    ship_branches = [o for o in sorted_outcomes if o.kind == "ship_lane"]
-    branch_entries: list[dict[str, str]] = []
-    branch_repo_dirs: list[Path] = []
-    for idx, br in enumerate(ship_branches):
-        if br.repo_dir is None or br.commit_sha is None:
-            raise WorkflowPolicyError(
-                _ERR_MERGE_CONFLICT, f"Branch {br.branch_id!r} missing commit_sha/repo_dir"
-            )
-        bsha = validate_git_sha40(br.commit_sha, label=f"{br.branch_id}.commit_sha")
-        bdir = _validate_untrusted_git_repo_dir(br.repo_dir, f"branch.{br.branch_id}")
-        branch_repo_dirs.append(bdir)
-        branch_entries.append(
-            {"branch_id": br.branch_id, "commit_sha": bsha, "repo_dir": f"/in/lane-{idx}"}
-        )
-
     scratch_base = (
-        _validate_safe_host_mount_path(scratch_parent, "scratch_parent")
+        _validate_host_owned_dir(
+            _check_safe_path_syntax(scratch_parent, "scratch_parent"),
+            "scratch_parent",
+            allow_sticky_root_target=True,
+            forbid_host_state=True,
+        )
         if scratch_parent is not None
-        else validated_delivery.parent
+        else _validate_host_owned_dir(
+            validated_delivery.parent,
+            "scratch_parent",
+            allow_sticky_root_target=True,
+            forbid_host_state=True,
+        )
     )
+    ship_branches = [o for o in sorted_outcomes if o.kind == "ship_lane"]
     scratch_root = Path(tempfile.mkdtemp(prefix=".oc-wf-merge-", dir=str(scratch_base)))
     os.chmod(scratch_root, 0o700)
+    primary_failed = False
     try:
+        inputs_dir = scratch_root / "inputs"
+        inputs_dir.mkdir(mode=0o700)
+        copy_limit = max_bundle_bytes * 4
+        snap_base = _snapshot_untrusted_git_repo_nofollow(
+            base_repo_dir,
+            inputs_dir / "base.git",
+            "base_repo_dir",
+            allow_bare=True,
+            max_copy_bytes=copy_limit,
+        )
+        branch_entries: list[dict[str, str]] = []
+        branch_repo_dirs: list[Path] = []
+        for idx, br in enumerate(ship_branches):
+            if br.repo_dir is None or br.commit_sha is None:
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Branch {br.branch_id!r} missing commit_sha/repo_dir"
+                )
+            bsha = validate_git_sha40(br.commit_sha, label=f"{br.branch_id}.commit_sha")
+            bdir = _snapshot_untrusted_git_repo_nofollow(
+                br.repo_dir,
+                inputs_dir / f"lane-{idx}.git",
+                f"branch.{br.branch_id}",
+                max_copy_bytes=copy_limit,
+            )
+            branch_repo_dirs.append(bdir)
+            branch_entries.append(
+                {"branch_id": br.branch_id, "commit_sha": bsha, "repo_dir": f"/in/lane-{idx}"}
+            )
+
         cfg_dir = scratch_root / "cfg"
         out_dir = scratch_root / "out"
         cfg_dir.mkdir(mode=0o700)
@@ -3135,10 +3873,12 @@ def merge_parallel_branches_deterministic(
             json.dumps(manifest, sort_keys=True), encoding="utf-8"
         )
         runner: MergeContainerRunner = (
-            container_runner if container_runner is not None else PodmanMergeContainerRunner()
+            container_runner
+            if container_runner is not None
+            else PodmanMergeContainerRunner(image=merge_image or "")
         )
         run_res = runner.run_merge_container(
-            base_repo_dir=validated_base,
+            base_repo_dir=snap_base,
             branch_repo_dirs=branch_repo_dirs,
             cfg_dir=cfg_dir,
             out_dir=out_dir,
@@ -3158,6 +3898,7 @@ def merge_parallel_branches_deterministic(
             expected_branches=[(br["branch_id"], br["commit_sha"]) for br in branch_entries],
             max_bundle_bytes=max_bundle_bytes,
             timeout_s=timeout_s,
+            verify_repo_dir=scratch_root / "verify.git",
         )
         return ParallelMergeResult(
             merged_commit_sha=head_sha,
@@ -3167,5 +3908,8 @@ def merge_parallel_branches_deterministic(
             delivered_ref=delivered_ref,
             delivery_repo_dir=validated_delivery,
         )
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
-        shutil.rmtree(scratch_root, ignore_errors=True)
+        _cleanup_scratch_tree(scratch_root, raise_on_incomplete=not primary_failed)
