@@ -109,7 +109,8 @@ class SandboxEdgeTests(unittest.TestCase):
 
     def test_cleanup_refuses_changed_identities_and_leftovers(self):
         store = self.fresh()
-        shutil.rmtree(self.root / 'graph')
+        # Keep the old directory, so the new one cannot reuse its inode.
+        os.rename(self.root / 'graph', self.root / 'old-graph')
         (self.root / 'graph').mkdir()
         with self.assertRaisesRegex(PublishError, 'store identity changed'):
             store.cleanup()
