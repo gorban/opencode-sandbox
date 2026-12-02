@@ -41,6 +41,9 @@ export const ANNOTATION_NAME = /^x-oc-[a-z-]+$/;
 /** A `$defs` key: the `$ref` name grammar (codegen-model.ts REF), one letter first, and short enough to be a type name. */
 export const DEF_NAME = /^[A-Za-z]\w{0,63}$/;
 
+/** Property names that become `data.constructor` in Ajv's code, a way to the function constructor: refused as property names and as `required` entries. */
+export const FORBIDDEN_PROPERTY_NAMES: readonly string[] = ['constructor', 'prototype', '__proto__'];
+
 /** 2.2 "Objects": property names. */
 export const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,47}$/;
 
@@ -93,6 +96,17 @@ function typeProblems(type: JsonValue | undefined, at: string, out: string[]): v
   }
 }
 
+function forbiddenName(at: string, name: string): string {
+  return `${at}: the property name ${JSON.stringify(name)} is refused (it would put ${name} into the generated validators)`;
+}
+
+/** A `required` entry names a property, so the same names are refused there. */
+function requiredProblems(node: JsonObject, at: string, out: string[]): void {
+  const required = node['required'];
+  if (!Array.isArray(required)) return;
+  for (const name of required) if (typeof name === 'string' && FORBIDDEN_PROPERTY_NAMES.includes(name)) out.push(forbiddenName(at, name));
+}
+
 /** `properties` and `$defs`: each is an object of schemas whose names follow their grammar, and each schema is checked in turn. */
 function mapProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, out: string[]): void {
   for (const [keyword, map] of [['properties', node['properties']], ['$defs', node['$defs']]] as const) {
@@ -104,6 +118,7 @@ function mapProblems(node: JsonObject, at: string, annotations: ReadonlySet<stri
     const grammar = keyword === 'properties' ? PROPERTY_NAME : DEF_NAME;
     for (const [name, child] of Object.entries(map)) {
       if (!grammar.test(name)) out.push(`${at}/${keyword}: the name ${JSON.stringify(name)} does not match ${grammar.source}`);
+      if (keyword === 'properties' && FORBIDDEN_PROPERTY_NAMES.includes(name)) out.push(forbiddenName(at, name));
       schemaProblems(child, `${at}/${keyword}/${name}`, annotations, false, out);
     }
   }
@@ -135,6 +150,7 @@ function schemaProblems(node: JsonValue, at: string, annotations: ReadonlySet<st
   keywordProblems(node, at, annotations, root, out);
   typeProblems(node['type'], at, out);
   mapProblems(node, at, annotations, out);
+  requiredProblems(node, at, out);
   closedProblems(node, at, annotations, out);
   applicatorProblems(node, at, annotations, out);
 }

@@ -75,12 +75,20 @@ directory, read-write in its place, so the container cannot replace any ancestor
     asserts the closed set against the manifest (each entry `lstat`ed, so a link or special file is refused), the
     DIGEST pins, the one `../ucs2length` import, the denied patterns (a denylist: it cannot see string concatenation), an
     identifier allowlist (`contract/generated-identifiers.json`, the one list the generator also reads: it blocks new globals
-    and shadowing, names only; the list file is checked on every use, so a broad `locals` pattern is refused, and the four fixed groups are pinned to their exact contents in both suites: adding any name,
+    and shadowing, names only; the list file is checked on every use, so a broad `locals` pattern is refused, and the five fixed groups are pinned to their exact contents in both suites: adding any name,
     `top` and `open` included, takes a change to the JSON and to both), the byte budget and that `types.ts` only declares the names the schema gives (derived by the test from `schema/index.json`, not read from the generated manifest, which only attests). **It proves which files are in `generated/`, not that their bytes came from the generator.**
-    With only `Object`, `Array` and `RegExp` reachable, a hand edit can still pollute a prototype or turn a validator into `return true`.
-    The CSP (no `unsafe-eval`) blocks only the eval family. Any other edit inside generated code that keeps those
-    properties true, for example a validator body changed to `return true`, is caught only by a reviewer running `--check`
-    at the exact head. Hosted CI runs this test: `tools/ci/run.py` has a `Suite` entry for it ('UI contract generated code').
+    It also refuses, outside string literals, the text `constructor`, `prototype` (but for the one read `Object.prototype.hasOwnProperty`),
+    `__proto__` and the accessor hooks (as whole tokens: a property `prototype_id` is fine), any assignment to or increment of a member of
+    anything but `validate<N>`, `evaluated<N>` and `vErrors`, a destructuring target (`] =`, `} =`), a `for` head Ajv does not write, and any use of
+    `Object`, `Array` or `RegExp` other than the pinned `members` of the list (`Object.keys`, `Object.assign`, `Object.freeze`, `Object.create`, the read
+    `Object.prototype.hasOwnProperty`, `Array.isArray`, with the arguments of assign, freeze and create pinned, and `new RegExp(`)
+    (the loader refuses a schema property named `constructor`, `prototype` or `__proto__`, so generation can never write them). It does not
+    prove there is no way to the function constructor: string concatenation is not a pattern it can see, and a browser CSP does not apply under Node
+    (specs, a build, a prerender). Any other edit inside generated code, such as a validator body changed to `return true`, or tampering that slips
+    past the lexical rules, is caught only by `--check` at the exact head. The lexical check pins the forms Ajv emits (including the right-hand sides of
+    `propsN`, `evaluatedN` and `validateN.evaluated`, and every use of `funcN`) so a variable cannot be pointed at a built-in by the routes measured, but it
+    cannot prove there is no aliasing route: `--check` at the exact head is the control. **Running `write-validators --check` and `write-types --check` at the
+    exact head is a written merge condition.** Hosted CI runs this test: `tools/ci/run.py` has a `Suite` entry for it ('UI contract generated code').
 
 Stale staging directories from killed runs are found by `flock` on each stage's lock file and
 removed at start.

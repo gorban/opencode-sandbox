@@ -11,11 +11,24 @@ second, independent line that hosted CI runs.
 What it proves, and what it does not:
 - It proves which files are in generated/: the manifest the generators write names them, and the folder holds exactly those and the
   manifest, each a regular file (checked with lstat, so a symlink, a directory or a special file is refused), with none missing.
-- It proves the committed files carry the DIGEST of contract/schema/DIGEST, import only the vendored ../ucs2length, have no require,
-  eval, Function, import call, constructor gadget or timer, use no identifier that is not on the allowlist, stay under the byte budget, and
-  that types.ts only declares the names the schema gives.
-- It does NOT prove that the bytes of a file came from the generator. A hand edit inside validators-responses.ts that keeps all of
-  the above true is caught only by a reviewer running `--check` at the exact head. That `--check` step is the control for edited bytes.
+- It proves the committed files carry the DIGEST of contract/schema/DIGEST, import only the vendored ../ucs2length, stay under the byte
+  budget, use no identifier that is not on the allowlist, and that types.ts only declares the names the schema gives. In the validators it
+  refuses these lexical patterns: require, eval, Function, an import call, a timer, a from clause or re-export, and, outside string literals,
+  the text `constructor`, `prototype` (except the one read Object.prototype.hasOwnProperty), `__proto__` and the `__define/lookupGetter/Setter__`
+  hooks (each matched as a whole token, so a property `prototype_id` is fine), an assignment to, or an increment of, a member of anything but the
+  roots Ajv writes (validate<N>, evaluated<N>, vErrors), a destructuring target (`] =`, `} =` outside the one function signature), a `for` head
+  that is not one Ajv writes, and any use of Object, Array or RegExp other than the pinned `members` of the list (Object.keys, Object.assign,
+  Object.freeze, Object.create, the read Object.prototype.hasOwnProperty, Array.isArray), with the arguments of assign, freeze and create
+  pinned (Object.assign(propsN | Object.create(null), ...), Object.freeze(Object.assign(Object.create(null), ...)), Object.create(null)), and
+  RegExp only as `new RegExp(`. So `Object.defineProperty`, `Object.setPrototypeOf`, `Object.assign(Array, ...)` and an alias of Object are closed.
+  It also pins the forms Ajv writes for the variables built on a built-in: `propsN =` is `true`, `validateN.evaluated.props` or `propsN || {}`; `evaluatedN =` is
+  `validateN.evaluated`; `evaluatedN.props =` and `.items =` are `undefined` or `propsN`; `validateN.evaluated =` is a small object of booleans; `funcN` appears only
+  in its declaration and as `funcN.call(` or `funcN(`; and the only member assignments allowed are those five targets.
+- It does NOT prove that the bytes of a file came from the generator, it does NOT prove there is no aliasing route to a built-in (it pins the forms
+  Ajv emits and cannot show that no other form reaches one), and it does NOT prove there is no way to the function constructor: it
+  refuses the lexical ways it knows, and string concatenation (`["constr"+"uctor"]`) is not one it can see. Any other edit inside generated
+  code that passes all of the above, a validator body changed to `return true` for one, or tampering that slips past the lexical rules,
+  is caught only by `--check` at the exact head. Running `--check` at the exact head is a written merge condition; hosted CI cannot run it.
 
 Three layers, and what each does not do:
 - The denylist is a string check. It cannot see through string concatenation (`x["constr"+"uctor"]`, `globalThis["Fun"+"ction"]`), and a
@@ -26,13 +39,16 @@ Three layers, and what each does not do:
   identifier that is not a generated local, a fixed name, a keyword Ajv uses or a derived export name. It blocks new globals (`fetch`,
   `globalThis`, `window`, `Reflect`, `Promise`, `await`) and a declaration that shadows one, and a ternary or a spread does not hide one (a
   key is a `name:` after `{` or `,`, a member follows a single dot). It checks names only, and it checks its own list on every use: a locals
-  entry must be a literal prefix then \\d+, and the four fixed groups must equal their pinned contents (a constant here and one in the TypeScript
+  entry must be a literal prefix then \\d+, and the five fixed groups (names, globals, keywords, declared, members) must equal their pinned contents (a constant here and one in the TypeScript
   generator), so adding `top` or `open` takes a change to the JSON and to both suites. With only Object, Array and RegExp reachable, a hand
-  edit can still pollute a prototype or turn a validator into `return true`.
-- The CSP (`script-src 'self'`, no `unsafe-eval`) blocks only the eval family: eval, `new Function`, and string timers. It does not stop
-  code that uses no eval, and it does not stop an edit that uses only names already in the file.
+  edit can still turn a validator into `return true` or use their methods in a way the lexical rules do not name; the text rules above close
+  the constructor, prototype and built-in assignment routes, and only `--check` closes the rest.
+- The CSP (`script-src 'self'`, no `unsafe-eval`) blocks only the eval family: eval, `new Function`, and string timers, and only in a browser.
+  Specs, a build and a prerender run under Node, where there is no CSP, so a way to the function constructor is not stopped there by it.
+  It does not stop code that uses no eval, and it does not stop an edit that uses only names already in the file.
 Any other edit inside generated code that passes all of the above, for example a validator body changed to `return true`, is caught only by
-`--check` at the exact head, which regenerates the files and compares bytes. Hosted CI cannot run `--check`.
+`--check` at the exact head, which regenerates the files and compares bytes. Hosted CI cannot run `--check`, so running it at the exact head is a
+written merge condition.
 """
 
 import functools
@@ -91,7 +107,7 @@ WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_$])[A-Za-z_$][A-Za-z0-9_$]*")
 # A locals entry is a literal lower-case prefix, optionally after an underscore, then \d+ (the text, e.g. validate\d+); nothing broader.
 LOCAL_SHAPE = re.compile(r"_?[a-z]+\\d\+")
-# The exact contents of the four fixed groups of the list (names, globals, keywords, declared). A denylist of dangerous globals is never
+# The exact contents of the five fixed groups of the list (names, globals, keywords, declared, members). A denylist of dangerous globals is never
 # complete (`top`, `open` and `Image` are reachable too), so the groups are pinned: any addition or removal fails until this constant changes too.
 # The TypeScript generator keeps its own copy (PINNED_LISTS in codegen-validators.ts) and a test compares the two. `locals` is only shaped.
 PINNED_LISTS = {
@@ -99,11 +115,51 @@ PINNED_LISTS = {
     "globals": ("Object", "Array", "RegExp", "isFinite", "isNaN", "undefined",),
     "keywords": ("if", "else", "const", "let", "var", "function", "for", "of", "break", "return", "typeof", "new", "export", "true", "false", "null",),
     "declared": ("vErrors", "errors", "SCHEMA_DIGEST", "requestValidators", "responseValidators", "eventValidators", "errorValidator",),
+    "members": ("Object.keys", "Object.assign", "Object.freeze", "Object.create", "Object.prototype.hasOwnProperty", "Array.isArray",),
 }
 DECLARED = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
 BARE_DECLARATION = re.compile(r"\b(?:const|let|var)\s+(?![A-Za-z_$])")
 SIGNATURE = re.compile(r"function validate[0-9]+\(data, \{instancePath= 0 , parentData, parentDataProperty, rootData=data, dynamicAnchors=\{\}\}=\{\}\)\{")
 IDENTIFIER_LIST = "generated-identifiers.json"
+# Words that give a way to the function constructor or to a prototype: refused as text outside a string literal, member positions included. Ajv emits
+# none of them, except the read Object.prototype.hasOwnProperty that its ownProperties option writes (the one exception, unless it is assigned to).
+BANNED_WORDS = ("constructor", "__proto__", "prototype", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__")
+ALLOWED_READ = re.compile(r"\bObject\.prototype\.hasOwnProperty\b(?!\s*=(?!=))")
+# Ajv assigns only these members, whole: validate12.errors, validate12.evaluated, evaluated3.props, evaluated3.items, vErrors.length; never to a global,
+# an alias such as func9, or data. It also never increments or decrements a member.
+ASSIGNABLE_TARGET = re.compile(r"validate[0-9]+\.(?:errors|evaluated)|evaluated[0-9]+\.(?:props|items)|vErrors\.length")
+MEMBER_CHAIN = r"(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)((?:\.[A-Za-z0-9_]+|\[[^\]\n]*\])+)"
+ASSIGNMENT = r"(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])"
+MEMBER_ASSIGNMENT = re.compile(MEMBER_CHAIN + r"\s*" + ASSIGNMENT)
+# `] =` and `} =` end a destructuring target ([Array.isArray] = [isNaN], ({a: Array.isArray} = {a: isNaN})); Ajv writes none outside its one signature.
+DESTRUCTURING_TARGET = re.compile(r"[\]}]\s*=(?![=>])")
+# Every for head Ajv writes: for(const key0 of|in ...), or the counted loop over an array.
+FOR_HEAD = re.compile(r"for\s*\((?:const key[0-9]+ (?:in|of) |let i[0-9]+=[0-9]+; i[0-9]+<len[0-9]+; i[0-9]+\+\+\))")
+# The pinned arguments of the built-in calls Ajv writes: Object.assign(Array, ...) and Object.freeze(Array) would mutate a global.
+ARGUMENT_PINS = {
+    "Object.keys": re.compile(r"\("),
+    "Array.isArray": re.compile(r"\("),
+    "Object.assign": re.compile(r"\((?:props[0-9]+, props[0-9]+\)|Object\.create\(null\), \{)"),
+    "Object.freeze": re.compile(r"\(Object\.assign\(Object\.create\(null\), \{"),
+    "Object.create": re.compile(r"\(null\)"),
+    # the one read: `const func9 = Object.prototype.hasOwnProperty;`, the only place a built-in is held in a variable
+    "Object.prototype.hasOwnProperty": re.compile(r";"),
+}
+# The built-ins Ajv holds in a variable, and the objects it builds on them, are only ever assigned the forms it writes, so a variable cannot be pointed at
+# func0 (the hasOwnProperty function that .call runs through) or at another built-in: `props9 = func0; Object.assign(props9, {call: f})`, or
+# `validate9.evaluated = {props: func0}`. Measured on Ajv 8.20.0: propsN = is true, validateN.evaluated.props or `propsN || {}`; evaluatedN = is validateN.evaluated;
+# evaluatedN.props = is undefined or propsN; evaluatedN.items = is undefined; validateN.evaluated = is an object of two or three boolean members; and funcN appears
+# only in its one declaration, as funcN.call( (hasOwnProperty) and as funcN( (the imported length function).
+ASSIGN_OP = r"(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])"
+PINNED_ASSIGNMENTS = (
+    (r"props[0-9]+", re.compile(r"\s*(?:true|validate[0-9]+\.evaluated\.props|props[0-9]+ \|\| \{\})\s*;")),
+    (r"evaluated[0-9]+", re.compile(r"\s*validate[0-9]+\.evaluated\s*;")),
+    (r"evaluated[0-9]+\.props", re.compile(r"\s*(?:undefined|props[0-9]+)\s*;")),
+    (r"evaluated[0-9]+\.items", re.compile(r"\s*undefined\s*;")),
+    (r"validate[0-9]+\.evaluated", re.compile(r"\s*\{ 0 :(?:true|false)(?:, 0 :(?:true|false)){1,2}\}\s*;")),
+)
+BUILTIN_ROOT = re.compile(r"(?<![A-Za-z0-9_$.])(Object|Array|RegExp)\b")
+MEMBER_STEP = re.compile(r"(?:\+\+|--)\s*" + MEMBER_CHAIN + "|" + MEMBER_CHAIN + r"\s*(?:\+\+|--)")
 
 
 def free_identifiers(bare):
@@ -163,6 +219,54 @@ def export_names(contract):
         file, _, fragment = ref.partition("#/$defs/")
         names.add("validate_" + re.sub(r"[^A-Za-z0-9]", "_", file.removesuffix(".schema.json")) + "_" + fragment)
     return names
+
+
+def target_problems(name, bare):
+    """Assignment targets that are not followed by a plain `=`: a destructuring target, and a for head that is not one Ajv writes."""
+    out = []
+    if DESTRUCTURING_TARGET.search(SIGNATURE.sub("", bare)):
+        out.append(f"{name}: a ] or }} followed by = (a destructuring assignment target): Ajv writes none outside its one function signature")
+    for match in re.finditer(r"\bfor\b", bare):
+        if not FOR_HEAD.match(bare, match.start()):
+            out.append(f"{name}: a for loop whose head is not one Ajv writes ({bare[match.start():match.start() + 40].strip()})")
+    return out
+
+
+def alias_problems(name, bare):
+    """No variable is pointed at a built-in: each pinned target is only assigned the forms Ajv writes, and funcN is only declared, .call-ed or called."""
+    out = []
+    for target, value in PINNED_ASSIGNMENTS:
+        for match in re.finditer(r"(?<![A-Za-z0-9_$.])" + target + r"\s*" + ASSIGN_OP, bare):
+            rest = bare[match.end():]
+            if not value.match(rest):
+                out.append(f"{name}: an assignment to {match.group().strip()} of a form Ajv does not write ({match.group().strip()}{rest[:30].splitlines()[0] if rest else ''})")
+    for match in re.finditer(r"(?<![A-Za-z0-9_$.])func[0-9]+\b", bare):
+        rest = bare[match.end():]
+        declaration = rest.startswith(" = Object.prototype.hasOwnProperty;") and bare[: match.start()].endswith("const ")
+        if not declaration and not rest.startswith((".call(", "(")):
+            out.append(f"{name}: {match.group()} used other than as its declaration or as a call, {match.group()}.call( or {match.group()}( (an alias of a built-in or of the imported length function)")
+    return out
+
+
+def builtin_problems(name, bare, members):
+    """Every use of Object, Array or RegExp is one Ajv writes: a member of the list, RegExp only as `new RegExp(`, the arguments of assign, freeze
+    and create pinned. Object.defineProperty, Object.setPrototypeOf, Object.assign(Array, ...) and an alias such as `const f = Object;` are refused."""
+    out = []
+    for match in BUILTIN_ROOT.finditer(bare):
+        root, after = match.group(1), bare[match.end():]
+        if root == "RegExp":
+            if not re.search(r"\bnew\s+$", bare[: match.start()]) or not re.match(r"\s*\(", after):
+                out.append(f"{name}: RegExp used other than as new RegExp(...)")
+            continue
+        chain = re.match(r"(?:\.\w+)*", after, re.ASCII).group()
+        member = root + chain
+        if member not in members:
+            out.append(f"{name}: {member} is not a built-in member Ajv writes")
+        elif member not in ARGUMENT_PINS or not ARGUMENT_PINS[member].match(after[len(chain):]):
+            out.append(f"{name}: {member}( with an argument Ajv does not write")
+        elif member == "Object.prototype.hasOwnProperty" and not re.search(r"\bconst func[0-9]+ = $", bare[: match.start()]):
+            out.append(f"{name}: {member} read other than in `const funcN = ...;`")
+    return out
 
 
 def occurs(text, word, pattern):
@@ -273,6 +377,22 @@ def file_problems(name, text, schema_digest, type_names, identifiers, derived):
         out.append(f"{name}: the text import outside the one allowed import line, even fused into a word")
     if re.search(r"export(?! const )", bare):
         out.append(f"{name}: an export that is not `export const`")
+    # Reaching a constructor, a prototype or the accessor hooks needs no string trick (Object.constructor?.("...")(), Object.getPrototypeOf(f).constructor,
+    # Object.prototype.polluted = true), so the text is refused outside string literals; a hand edit that assigns to a built-in member is refused too.
+    # Targets and built-in calls are checked on the text as it stands, before the one allowed read is taken out, so that read cannot hide a target.
+    out += target_problems(name, bare)
+    out += builtin_problems(name, bare, json.loads(identifiers)["members"])
+    out += alias_problems(name, bare)
+    unread = ALLOWED_READ.sub("", bare)
+    for word in BANNED_WORDS:
+        # a whole token: data.prototype_id is a property of another name and passes, .prototype and .constructor are refused
+        if re.search(r"(?<![A-Za-z0-9_$])" + re.escape(word) + r"(?![A-Za-z0-9_$])", unread):
+            out.append(f"{name}: the text {word} outside a string literal (a way to the function constructor or a prototype; Ajv emits none)")
+    for match in MEMBER_ASSIGNMENT.finditer(bare):
+        if not ASSIGNABLE_TARGET.fullmatch(match.group(1) + match.group(2)):
+            out.append(f"{name}: an assignment to a member of {match.group(1)} ({match.group(0).strip()}): Ajv assigns only to validate.errors, evaluated.props and the like")
+    for match in MEMBER_STEP.finditer(bare):
+        out.append(f"{name}: an increment or decrement of a member ({match.group(0).strip()}): Ajv writes none")
     out += identifier_problems(name, bare, identifiers, derived)
     pins = SCHEMA_DIGEST.findall(text)
     if pins != [schema_digest]:
@@ -374,6 +494,14 @@ class CommittedGeneratedTest(unittest.TestCase):
         self.assertEqual(files, ["types.ts", "validators-events.ts", "validators-requests.ts", "validators-responses.ts"])
 
 
+def small_module(text):
+    """A few KB of a real validators module: the header lines, the first two functions and the dispatch tables. The tamper tests append a line to it and
+    check the whole folder again, so a small module keeps each check short; the committed files are checked whole by CommittedGeneratedTest."""
+    starts = [m.start() for m in re.finditer(r"\nfunction validate", text)]
+    tables = re.search(r"\nexport const (?:request|response|event)Validators", text).start()
+    return text[: starts[2] + 1] + text[tables + 1 :]
+
+
 class TamperedGeneratedTest(unittest.TestCase):
     """Each case edits a scratch copy of the committed folder the way a hand edit would, and the check must say so."""
 
@@ -386,10 +514,19 @@ class TamperedGeneratedTest(unittest.TestCase):
         shutil.copy2(CONTRACT / IDENTIFIER_LIST, self.contract / IDENTIFIER_LIST)
         shutil.copy2(CONTRACT / "ucs2length.ts", self.contract / "ucs2length.ts")
         self.generated = self.contract / "generated"
+        # the tamper cases check the folder again after each edit: the three validators modules are small modules here (see small_module)
+        for name in ("validators-requests.ts", "validators-responses.ts", "validators-events.ts"):
+            module = self.generated / name
+            module.write_text(small_module(module.read_text()))
+        self.pristine = {path.name: path.read_text() for path in self.generated.iterdir() if path.is_file()}
         self.assertEqual(generated_problems(self.contract), [])
 
     def tearDown(self):
         self.scratch.cleanup()
+
+    def restore(self, name):
+        """Put a file back as setUp left it."""
+        (self.generated / name).write_text(self.pristine[name])
 
     def edit(self, name, change):
         path = self.generated / name
@@ -514,14 +651,14 @@ class TamperedGeneratedTest(unittest.TestCase):
                     self.edit(name, lambda t: t + code + "\n")
                     self.assert_problem(f"{name}: {label}")
                     (self.generated / name).write_text(saved)
-        # a property read of that name is what Ajv emits for an optional property called constructor: not a gadget
+        # the text constructor is refused outside a string literal, a plain property read included (a schema property of that name is refused by the loader)
         self.edit("validators-events.ts", lambda t: t + 'if (data.constructor !== undefined) { key0 === "constructor"; }\n')
-        self.assertEqual(generated_problems(self.contract), [])
+        self.assert_problem("validators-events.ts: the text constructor outside a string literal")
 
     def test_a_file_over_the_budget_and_line_breaks_other_than_lf_are_refused(self):
         self.edit("validators-events.ts", lambda t: t + "// " + "x" * BUDGET + "\n")
         self.assert_problem("validators-events.ts: over the 1800000 byte budget")
-        (self.generated / "validators-events.ts").write_text((CONTRACT / "generated" / "validators-events.ts").read_text())
+        self.restore("validators-events.ts")
         for char in ("\r", " ", " "):
             with self.subTest(char=repr(char)):
                 saved = (self.generated / "types.ts").read_text()
@@ -594,7 +731,7 @@ class TamperedGeneratedTest(unittest.TestCase):
         for ok in ('x = "a/b \'c\' `d` import(e) // f ' + bs + '" /*";\n', "x = \"a" + bs + bs + "\";\n", 'x = "";\n'):
             self.edit("validators-events.ts", lambda t: t + ok)
             self.assertFalse([p for p in generated_problems(self.contract) if "outside a double-quoted one-line string" in p or "the text import" in p], ok)
-            (self.generated / "validators-events.ts").write_text((CONTRACT / "generated" / "validators-events.ts").read_text())
+            self.restore("validators-events.ts")
 
     def test_a_backslash_newline_or_an_unterminated_quote_does_not_desync_the_literal_stripper(self):
         bs = "\\"
@@ -683,7 +820,7 @@ class TamperedGeneratedTest(unittest.TestCase):
         for line in ok:
             self.edit(name, lambda t: t + line + "\n")
             self.assertEqual([p for p in generated_problems(self.contract) if "not on the list" in p or "a declaration of" in p or "plain name" in p or "one signature" in p], [], line)
-            (self.generated / name).write_text((CONTRACT / "generated" / name).read_text())
+            self.restore(name)
 
     def test_a_ternary_or_a_spread_does_not_hide_a_free_identifier(self):
         name = "validators-events.ts"
@@ -758,29 +895,228 @@ class TamperedGeneratedTest(unittest.TestCase):
             self.assertEqual([n for n in real[group] if n in REVIEW_DANGEROUS], [], group)
         for entry in real["locals"]:
             self.assertTrue(LOCAL_SHAPE.fullmatch(entry), entry)
-        # the TypeScript generator keeps the same four lists
+        # the TypeScript generator keeps the same five lists
         source = (CONTRACT / "codegen-validators.ts").read_text()
         block = source[source.index("export const PINNED_LISTS"):]
         block = block[: block.index("} as const")]
         for group, pinned in PINNED_LISTS.items():
             body = re.search(rf"{group}: \[(.*?)\]", block, re.S).group(1)
-            self.assertEqual(tuple(re.findall(r"'([A-Za-z_]+)'", body)), pinned, group)
+            self.assertEqual(tuple(re.findall(r"'([A-Za-z_.]+)'", body)), pinned, group)
 
     def test_the_identifier_list_is_the_one_the_real_files_use_and_no_more(self):
         lst = json.loads((CONTRACT / IDENTIFIER_LIST).read_text())
-        self.assertEqual(sorted(lst), ["comment", "declared", "globals", "keywords", "locals", "names"])
+        self.assertEqual(sorted(lst), ["comment", "declared", "globals", "keywords", "locals", "members", "names"])
         locals_ = [re.compile(f"^{p}$", re.ASCII) for p in lst["locals"]]
-        seen = set()
+        seen, bare_all = set(), ""
         for name in ("validators-requests.ts", "validators-responses.ts", "validators-events.ts"):
             text = (CONTRACT / "generated" / name).read_text()
             body = "\n".join(line for line in text.split("\n")[3:] if not IMPORT_LINE.match(line))
             seen |= free_identifiers(STRING_LITERAL.sub(" 0 ", body))
+            bare_all += STRING_LITERAL.sub(" 0 ", body)
         for pattern in locals_:
             self.assertTrue(any(pattern.match(n) for n in seen), f"unused local pattern {pattern.pattern}")
         for group in ("names", "globals", "keywords"):
             self.assertEqual([n for n in lst[group] if n not in seen], [], f"unused {group} in {IDENTIFIER_LIST}")
+        self.assertEqual([m for m in lst["members"] if m not in bare_all], [], "every built-in member of the list is used")
         self.assertEqual({n for n in lst["declared"]} - set(lst["names"]), set())
         self.assertEqual(export_names(CONTRACT) - seen, set(), "every derived export name is used")
+
+    def test_code_that_reaches_the_function_constructor_or_a_prototype_without_a_string_trick_is_refused(self):
+        name = "validators-events.ts"
+        word = "the text {} outside a string literal"
+        member = "an assignment to a member of {}"
+        cases = (
+            ('Object.constructor?.("return 1")();', (word.format("constructor"),)),
+            ('const func9999 = Object.constructor;\nfunc9999("return 1")();', (word.format("constructor"),)),
+            ('Object.constructor.call(null, "return 1")();', (word.format("constructor"),)),
+            ('Object.constructor.bind(null, "return 1")()();', (word.format("constructor"),)),
+            ('Object.getPrototypeOf(validate63).constructor;', (word.format("constructor"),)),
+            ('Object.prototype.polluted = true;', (word.format("prototype"), member.format("Object"))),
+            ('Object.hasOwn = isNaN;', (member.format("Object"),)),
+            ('Object.__proto__;', (word.format("__proto__"),)),
+            ('data.__defineGetter__("x", f);', (word.format("__defineGetter__"),)),
+            ('data.__defineSetter__("x", f);', (word.format("__defineSetter__"),)),
+            ('data.__lookupGetter__("x");', (word.format("__lookupGetter__"),)),
+            ('data.__lookupSetter__("x");', (word.format("__lookupSetter__"),)),
+            ('Array.prototype.push = isNaN;', (word.format("prototype"), member.format("Array"))),
+            ('RegExp.prototype.test = isNaN;', (word.format("prototype"), member.format("RegExp"))),
+            ('Array.isArray = isNaN;', (member.format("Array"),)),
+            ('Object["hasOwn"] = isNaN;', (member.format("Object"),)),
+            ('Object.hasOwn += 1;', (member.format("Object"),)),
+            ('Object.hasOwn ||= isNaN;', (member.format("Object"),)),
+            ('Object.hasOwn >>>= 1;', (member.format("Object"),)),
+            ('const func9 = Object.prototype.hasOwnProperty;\nfunc9.call = isNaN;', (member.format("func9"),)),
+            ('Object.prototype.hasOwnProperty = isNaN;', (word.format("prototype"), member.format("Object"))),
+            ('Object.prototype.hasOwnProperty.call = isNaN;', (member.format("Object"),)),
+            ('data.x = 1;', (member.format("data"),)),
+            ('data5.y = 1;', (member.format("data5"),)),
+            ('Object.hasOwn++;', ("an increment or decrement of a member",)),
+            ('--Object.hasOwn;', ("an increment or decrement of a member",)),
+            ('data[key0]++;', ("an increment or decrement of a member",)),
+        )
+        for line, wants in cases:
+            with self.subTest(line=line):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + line + "\n")
+                try:
+                    problems = [p for p in generated_problems(self.contract) if p.startswith(f"{name}:")]
+                    for want in wants:
+                        self.assertTrue(any(want in p for p in problems), (line, want, problems))
+                finally:
+                    (self.generated / name).write_text(saved)
+        # what Ajv writes stays clean: the hasOwnProperty read, assignments to validate.errors, evaluated.props and vErrors.length, comparisons
+        for fine in (
+            "const func9 = Object.prototype.hasOwnProperty;",
+            'validate63.errors = [{instancePath}]; validate63.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false}; const evaluated0 = validate63.evaluated; evaluated0.props = undefined; evaluated0.items = undefined; evaluated0.props = props3; vErrors.length = errors;',
+            "if (data.a == 1 && data.b === 2 && data.c !== 3 && data.d <= 4 && data.e >= 5) { errors++; }",
+            "const key1 = data.a => 1;",
+        ):
+            with self.subTest(fine=fine):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + fine + "\n")
+                try:
+                    self.assertEqual([p for p in generated_problems(self.contract) if "the text" in p or "an assignment to" in p or "an increment" in p], [], fine)
+                finally:
+                    (self.generated / name).write_text(saved)
+        # the committed files hold none of the banned words outside a string literal, and no assignment to a built-in
+        for committed in ("validators-requests.ts", "validators-responses.ts", "validators-events.ts"):
+            body = (CONTRACT / "generated" / committed).read_text()
+            bare = ALLOWED_READ.sub("", STRING_LITERAL.sub(" 0 ", body))
+            self.assertEqual([w for w in BANNED_WORDS if w in bare], [], committed)
+
+    def test_a_target_that_is_not_followed_by_an_equals_sign_and_a_built_in_call_that_mutates_are_refused(self):
+        name = "validators-events.ts"
+        target = "a ] or } followed by ="
+        loop = "a for loop whose head is not one Ajv writes"
+        notmember = "is not a built-in member Ajv writes"
+        cases = (
+            ("[Array.isArray] = [isNaN];", (target,)),
+            ("({a: Array.isArray} = {a: isNaN});", (target,)),
+            ("for (Array.isArray of [isNaN]);", (loop,)),
+            ("[Object.prototype.hasOwnProperty] = [isNaN];", (target,)),
+            ("for (Object.hasOwn in data) {}", (loop, notmember)),
+            ("for (var key0 of data) {}", (loop,)),
+            ("for (const x of data) {}", (loop,)),
+            ("for (;;) {}", (loop,)),
+            ("x = [a] = [b];", (target,)),
+            ('Object.defineProperty(Array, "isArray", {value: isNaN});', ("Object.defineProperty " + notmember,)),
+            ('Object.assign(Array, {isArray: isNaN});', ("Object.assign( with an argument Ajv does not write",)),
+            ("Object.setPrototypeOf(data, null);", ("Object.setPrototypeOf " + notmember,)),
+            ('Object.defineProperty(Object.getPrototypeOf({}), "x", {});', ("Object.defineProperty " + notmember, "Object.getPrototypeOf " + notmember)),
+            ('Object.getOwnPropertyDescriptor(Array, "isArray").value(1);', ("Object.getOwnPropertyDescriptor " + notmember,)),
+            ("Object.freeze(Array);", ("Object.freeze( with an argument Ajv does not write",)),
+            ("Object.assign(data, {x: 1});", ("Object.assign( with an argument Ajv does not write",)),
+            ("Object.create(Array);", ("Object.create( with an argument Ajv does not write",)),
+            ("const func9999 = Object;", ("Object " + notmember,)),
+            ("Object.entries(data);", ("Object.entries " + notmember,)),
+            ('Object["defineProperty"](Array, "isArray", {});', ("Object " + notmember,)),
+            ("Object?.keys(data);", ("Object " + notmember,)),
+            ("Array.of(1);", ("Array.of " + notmember,)),
+            ("Array.isArray.call = isNaN;", ("Array.isArray.call " + notmember,)),
+            ("const r = RegExp(\"a\");", ("RegExp used other than as new RegExp(...)",)),
+            ("const r = RegExp;", ("RegExp used other than as new RegExp(...)",)),
+        )
+        for line, wants in cases:
+            with self.subTest(line=line):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + line + "\n")
+                try:
+                    problems = [p for p in generated_problems(self.contract) if p.startswith(f"{name}:")]
+                    for want in wants:
+                        self.assertTrue(any(want in p for p in problems), (line, want, problems))
+                finally:
+                    (self.generated / name).write_text(saved)
+        # the shapes Ajv writes pass: the counted loop, for-of and for-in over a key, the pinned calls, new RegExp, comparisons next to a closing bracket
+        for fine in (
+            "for(let i0=0; i0<len0; i0++){ x = 1; }",
+            "for(const key0 of Object.keys(data)){ if (key0 === 1) {} }",
+            "for(const key1 in data){ if (data[key1] == 2) {} }",
+            "const props1 = Object.assign(props0, props2); const f = Object.freeze(Object.assign(Object.create(null), {a: 1}));",
+            "const pattern9 = new RegExp(\"^a$\", \"u\"); const ok = Array.isArray(data) && Object.keys(data).length === 1;",
+            "if (data[key0] === 1 || data.a[0] >= 2 || data.b[0] == 3 || x => y) {}",
+            "const func9 = Object.prototype.hasOwnProperty; const q = func9.call(data, \"k\");",
+        ):
+            with self.subTest(fine=fine):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + fine + "\n")
+                try:
+                    self.assertEqual([p for p in generated_problems(self.contract) if "a ] or }" in p or "for loop" in p or "built-in member" in p or "an argument Ajv" in p or "RegExp used" in p], [], fine)
+                finally:
+                    (self.generated / name).write_text(saved)
+
+    def test_a_variable_cannot_be_pointed_at_a_built_in_through_the_roots_ajv_assigns(self):
+        name = "validators-events.ts"
+        alias = "of a form Ajv does not write"
+        used = "used other than as its declaration or as a call"
+        cases = (
+            ("const props9 = func0; Object.assign(props9, {call: () => false});", (alias, used, "Object.assign( with an argument Ajv does not write")),
+            ('validate9001.evaluated = {props: func0};', (alias, used)),
+            ('validate9001.evaluated = {"props": func0};', (alias,)),
+            ("props9 = func0;", (alias, used)),
+            ("props9 += func0;", (alias,)),
+            ("props9 ||= func0;", (alias,)),
+            ("let props9; props9 = Object;", (alias, "Object is not a built-in member")),
+            ("const evaluated9 = func0;", (alias, used)),
+            ("evaluated0.props = func0;", (alias, used)),
+            ("evaluated0.items = props0;", (alias,)),
+            ("validate9.evaluated.props = func0;", ("an assignment to a member of validate9", used)),
+            ("validate9.errors.length = 0;", ("an assignment to a member of validate9",)),
+            ("const x = func0;", (used,)),
+            ("const x = Object.prototype.hasOwnProperty;", ("read other than in `const funcN",)),
+            ("const a = Object.assign; a(Array, {});", ("Object.assign( with an argument Ajv does not write",)),
+            ("const k = Object.keys;", ("Object.keys( with an argument Ajv does not write",)),
+            ("Object.assign(props9, data);", ("Object.assign( with an argument Ajv does not write",)),
+            ("Object.assign(Object.create(null), data);", ("Object.assign( with an argument Ajv does not write",)),
+        )
+        for line, wants in cases:
+            with self.subTest(line=line):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + line + "\n")
+                try:
+                    problems = [p for p in generated_problems(self.contract) if p.startswith(f"{name}:")]
+                    for want in wants:
+                        self.assertTrue(any(want in p for p in problems), (line, want, problems))
+                finally:
+                    (self.generated / name).write_text(saved)
+        # the forms Ajv writes pass
+        for fine in (
+            "let props0 = true; const props1 = validate63.evaluated.props; props2 = props2 || {}; props3 = true;",
+            "const evaluated0 = validate63.evaluated; evaluated0.props = undefined; evaluated0.props = props0; evaluated0.items = undefined;",
+            'validate63.evaluated = {"dynamicProps":false,"dynamicItems":false}; validate64.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};',
+            "const func9 = Object.prototype.hasOwnProperty; if (func9.call(data, key0)) {} const n = func10(data, 1);",
+            "Object.assign(props0, props1); Object.assign(props0, props1);",
+        ):
+            with self.subTest(fine=fine):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + fine + "\n")
+                try:
+                    self.assertEqual([p for p in generated_problems(self.contract) if "a form Ajv does not write" in p or "used other than" in p or "an argument Ajv" in p or "read other than" in p], [], fine)
+                finally:
+                    (self.generated / name).write_text(saved)
+
+    def test_a_banned_word_is_matched_as_a_whole_token(self):
+        name = "validators-events.ts"
+        word = "the text {} outside a string literal"
+        for line, banned in (
+            ("data.prototype_id; data.prototypes; data.constructor_name; data.my_prototype; data.constructors; data.__proto__x;", ()),
+            ("const data9 = data.prototype_id;", ()),
+            ("data.prototype;", ("prototype",)),
+            ("data.constructor;", ("constructor",)),
+            ("data.prototype_id; data.prototype;", ("prototype",)),
+            ("data.constructor_name; x = data.constructor ;", ("constructor",)),
+            ("data.__proto__;", ("__proto__",)),
+            ("data .prototype;", ("prototype",)),
+            ("(data).constructor;", ("constructor",)),
+        ):
+            with self.subTest(line=line):
+                saved = (self.generated / name).read_text()
+                self.edit(name, lambda t: t + line + "\n")
+                try:
+                    problems = [p for p in generated_problems(self.contract) if p.startswith(f"{name}: the text ")]
+                    for w in ("constructor", "prototype", "__proto__"):
+                        self.assertEqual(any(word.format(w) in p for p in problems), w in banned, (line, w, problems))
+                finally:
+                    (self.generated / name).write_text(saved)
 
     def test_the_header_of_a_validators_file_is_three_comment_lines(self):
         name = "validators-events.ts"
@@ -823,7 +1159,7 @@ class TamperedGeneratedTest(unittest.TestCase):
         self.assert_problem("manifest.json: type_names differ from the names the schema gives: extra ['Object'], missing []")
         self.assert_problem("types.ts line")  # and the declaration itself is not one the schema gives
         # a name removed from both
-        (self.generated / "types.ts").write_text((CONTRACT / "generated" / "types.ts").read_text())
+        self.restore("types.ts")
         doc["type_names"] = [n for n in doc["type_names"] if n not in ("Object", "Addr")]
         (self.generated / MANIFEST).write_text(json.dumps(doc, indent=2) + "\n")
         self.assert_problem("missing ['Addr']")
@@ -847,15 +1183,15 @@ class TamperedGeneratedTest(unittest.TestCase):
     def test_head_names_are_pinned_to_the_manifest(self):
         self.edit("types.ts", lambda t: t + "export type Extra = string;\n")
         self.assert_problem("declares Extra, which the schema does not give")
-        (self.generated / "types.ts").write_text((CONTRACT / "generated" / "types.ts").read_text())
+        self.restore("types.ts")
         self.edit("types.ts", lambda t: t.replace("export type Addr =", "export type Addr_ =", 1))
         self.assert_problem("the schema gives Addr, which is not declared")
-        (self.generated / "types.ts").write_text((CONTRACT / "generated" / "types.ts").read_text())
+        self.restore("types.ts")
         for bad in ('"type_names": ["a"]', '"type_names": ["B", "A"]', '"type_names": "x"'):
             with self.subTest(bad=bad):
                 self.edit(MANIFEST, lambda t: re.sub(r'"type_names": \[.*\]', bad, t, flags=re.S))
                 self.assert_problem("type_names")
-                (self.generated / MANIFEST).write_text((CONTRACT / "generated" / MANIFEST).read_text())
+                self.restore(MANIFEST)
 
     def test_ucs2length_must_be_beside_generated_not_in_it(self):
         (self.contract / "ucs2length.ts").unlink()

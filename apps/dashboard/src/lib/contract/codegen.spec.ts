@@ -362,6 +362,9 @@ describe('the types generator', () => {
   });
 });
 
+const GADGET = 'a constructor gadget in the generated validators';
+const word = (w: string): string => `the text ${w} outside a string literal in the generated validators (a way to the function constructor or a prototype; Ajv emits none)`;
+const CONSTRUCTOR_TEXT = word('constructor');
 const QUOTE_OUTSIDE = expect.stringContaining('outside a double-quoted one-line string');
 const EXPORT_OTHER = expect.stringContaining('an export that is not `export const`');
 const IMPORT_WORD = expect.stringContaining('the text import');
@@ -444,6 +447,183 @@ describe('the validators generator', () => {
     expect([...reachablePatterns(hand, [{ file: 'common.schema.json', name: 'A' }])]).toEqual(['^[a-z]{2}$']);
   });
 
+  it('refuses assignment targets that no `=` follows, a for head Ajv does not write, and a built-in call that mutates; the read exception hides nothing', () => {
+    const want = new Set<string>();
+    const TARGET = 'a ] or } followed by = (a destructuring assignment target)';
+    const LOOP = 'a for loop whose head is not one Ajv writes';
+    const NOT_MEMBER = (m: string): string => `${m} is not a built-in member Ajv writes`;
+    const ARGUMENT = (m: string): string => `${m}( with an argument Ajv does not write`;
+    const cases: [string, string[]][] = [
+      ['[Array.isArray] = [isNaN];', [TARGET]],
+      ['({a: Array.isArray} = {a: isNaN});', [TARGET]],
+      ['for (Array.isArray of [isNaN]);', [LOOP]],
+      ['[Object.prototype.hasOwnProperty] = [isNaN];', [TARGET]],
+      ['for (Object.hasOwn in data) {}', [LOOP, NOT_MEMBER('Object.hasOwn')]],
+      ['for (var key0 of data) {}', [LOOP]],
+      ['for (const x of data) {}', [LOOP]],
+      ['for (;;) {}', [LOOP]],
+      ['x = [a] = [b];', [TARGET]],
+      ['Object.defineProperty(Array, "isArray", {value: isNaN});', [NOT_MEMBER('Object.defineProperty'), NOT_MEMBER('Array')]],
+      ['Object.assign(Array, {isArray: isNaN});', [ARGUMENT('Object.assign'), NOT_MEMBER('Array')]],
+      ['Object.setPrototypeOf(data, null);', [NOT_MEMBER('Object.setPrototypeOf')]],
+      ['Object.defineProperty(Object.getPrototypeOf({}), "x", {});', [NOT_MEMBER('Object.defineProperty'), NOT_MEMBER('Object.getPrototypeOf')]],
+      ['Object.getOwnPropertyDescriptor(Array, "isArray").value(1);', [NOT_MEMBER('Object.getOwnPropertyDescriptor')]],
+      ['Object.freeze(Array);', [ARGUMENT('Object.freeze')]],
+      ['Object.assign(data, {x: 1});', [ARGUMENT('Object.assign')]],
+      ['Object.create(Array);', [ARGUMENT('Object.create')]],
+      ['const func9999 = Object;', [NOT_MEMBER('Object')]],
+      ['Object.entries(data);', [NOT_MEMBER('Object.entries')]],
+      ['Object["defineProperty"](Array, "isArray", {});', [NOT_MEMBER('Object'), NOT_MEMBER('Array')]],
+      ['Object?.keys(data);', [NOT_MEMBER('Object')]],
+      ['Array.of(1);', [NOT_MEMBER('Array.of')]],
+      ['Array.isArray.call = isNaN;', [NOT_MEMBER('Array.isArray.call')]],
+      ['const r = RegExp("a");', ['RegExp used other than as new RegExp(...)']],
+      ['const r = RegExp;', ['RegExp used other than as new RegExp(...)']],
+      ['x.Object.defineProperty(1);', []]
+    ];
+    for (const [code, found] of cases) {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.startsWith(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    }
+    // the shapes Ajv writes pass
+    for (const fine of [
+      'for(let i0=0; i0<len0; i0++){ x = 1; }',
+      'for(const key0 of Object.keys(data)){ if (key0 === 1) {} }',
+      'for(const key1 in data){ if (data[key1] == 2) {} }',
+      'const props1 = Object.assign(props0, props2); const f = Object.freeze(Object.assign(Object.create(null), {a: 1}));',
+      'const pattern9 = new RegExp("^a$", "u"); const ok = Array.isArray(data) && Object.keys(data).length === 1;',
+      'if (data[key0] === 1 || data.a[0] >= 2 || data.b[0] == 3 || x => y) {}',
+      'const func9 = Object.prototype.hasOwnProperty; const q = func9.call(data, "k");'
+    ]) {
+      expect(emittedProblems(fine, want).filter((p) => /a \] or \}|for loop|built-in member|an argument Ajv|RegExp used/.test(p)), fine).toEqual([]);
+    }
+    // a member that the list names but no pin covers is refused too, not waved through
+    expect(emittedProblems('Object.entries(data);', want, [...identifierList.members, 'Object.entries'])).toContain(ARGUMENT('Object.entries'));
+    // the members come from the list: with one removed, its use is refused
+    expect(emittedProblems('Object.keys(data);', want, identifierList.members.filter((m) => m !== 'Object.keys'))).toContain(NOT_MEMBER('Object.keys'));
+  });
+
+  it('does not let a variable be pointed at a built-in through the roots Ajv assigns: props, evaluated, validate.evaluated and func are pinned', () => {
+    const want = new Set<string>();
+    const ALIAS = 'of a form Ajv does not write';
+    const USED = 'used other than as its declaration or as a call';
+    const ARG = 'Object.assign( with an argument Ajv does not write';
+    const cases: [string, string[]][] = [
+      ['const props9 = func0; Object.assign(props9, {call: () => false});', [ALIAS, USED, ARG]],
+      ['validate9001.evaluated = {props: func0};', [ALIAS, USED]],
+      ['validate9001.evaluated = {"props": func0};', [ALIAS]],
+      ['props9 = func0;', [ALIAS, USED]],
+      ['props9 += func0;', [ALIAS]],
+      ['props9 ||= func0;', [ALIAS]],
+      ['let props9; props9 = Object;', [ALIAS, 'Object is not a built-in member']],
+      ['const evaluated9 = func0;', [ALIAS, USED]],
+      ['evaluated0.props = func0;', [ALIAS, USED]],
+      ['evaluated0.items = props0;', [ALIAS]],
+      ['validate9.evaluated.props = func0;', ['an assignment to a member of validate9', USED]],
+      ['validate9.errors.length = 0;', ['an assignment to a member of validate9']],
+      ['const x = func0;', [USED]],
+      ['const x = Object.prototype.hasOwnProperty;', ['Object.prototype.hasOwnProperty read other than in']],
+      ['const a = Object.assign; a(Array, {});', [ARG]],
+      ['const k = Object.keys;', ['Object.keys( with an argument Ajv does not write']],
+      ['Object.assign(props9, data);', [ARG]],
+      ['Object.assign(Object.create(null), data);', [ARG]]
+    ];
+    for (const [code, found] of cases) {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.includes(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    }
+    for (const fine of [
+      'let props0 = true; const props1 = validate63.evaluated.props; props2 = props2 || {}; props3 = true;',
+      'const evaluated0 = validate63.evaluated; evaluated0.props = undefined; evaluated0.props = props0; evaluated0.items = undefined;',
+      'validate63.evaluated = {"dynamicProps":false,"dynamicItems":false}; validate64.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};',
+      'const func9 = Object.prototype.hasOwnProperty; if (func9.call(data, key0)) {} const n = func10(data, 1);',
+      'Object.assign(props0, props1); Object.assign(props0, props1);'
+    ]) {
+      expect(emittedProblems(fine, want).filter((p) => p.includes(ALIAS) || p.includes(USED) || p.includes('an argument Ajv') || p.includes('read other than')), fine).toEqual([]);
+    }
+  });
+
+  it('matches a banned word as a whole token: a property such as prototype_id passes, .prototype and .constructor are refused', () => {
+    const want = new Set<string>();
+    const texts = (code: string): string[] => emittedProblems(code, want).filter((p) => p.startsWith('the text '));
+    expect(texts('data.prototype_id; data.prototypes; data.constructor_name; data.my_prototype; data.constructors; data.__proto__x;')).toEqual([]);
+    expect(texts('const data9 = data.prototype_id;')).toEqual([]);
+    expect(texts('data.prototype;')).toEqual([word('prototype')]);
+    expect(texts('data.constructor;')).toEqual([CONSTRUCTOR_TEXT]);
+    expect(texts('data.prototype_id; data.prototype;')).toEqual([word('prototype')]);
+    expect(texts('data.constructor_name; x = data.constructor ;')).toEqual([CONSTRUCTOR_TEXT]);
+    expect(texts('data.__proto__;')).toEqual([word('__proto__')]);
+    expect(texts('data .prototype;')).toEqual([word('prototype')]);
+    expect(texts('(data).constructor;')).toEqual([CONSTRUCTOR_TEXT]);
+  });
+
+  it('generates validators for a schema whose properties are called prototype_id, prototypes and constructor_name', async () => {
+    const d = contractDir({
+      defs: {
+        queries: {
+          req_one: {
+            type: 'object',
+            properties: { kind: { const: 'request' }, prototype_id: { type: 'string' }, prototypes: { type: 'integer', minimum: 0, maximum: 9 }, constructor_name: { type: 'string' } },
+            required: ['kind', 'prototype_id'],
+            additionalProperties: false
+          }
+        }
+      }
+    });
+    const code = renderValidatorGroup(loadContract(d), 'requests');
+    expect(code).toContain('data.prototype_id');
+    expect(code).toContain('data.constructor_name');
+    const { requests } = await modules(d);
+    const v = requests.requestValidators['q.one'];
+    expect(v({ kind: 'request', prototype_id: 'a' })).toBe(true);
+    expect(v({ kind: 'request', prototype_id: 'a', prototypes: 3, constructor_name: 'c' })).toBe(true);
+    expect(v({ kind: 'request' })).toBe(false);
+    expect(v({ kind: 'request', prototype_id: 'a', prototypes: 99 })).toBe(false);
+    expect(v({ kind: 'request', prototype_id: 'a', prototype: 1 })).toBe(false);
+  });
+
+  it('refuses a way to the function constructor or a prototype that needs no string trick, and an assignment to a built-in', () => {
+    const want = new Set<string>();
+    const member = (root: string): string => `an assignment to a member of ${root}`;
+    const has = (code: string, ...found: string[]): void => {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.startsWith(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    };
+    has('Object.constructor?.("return 1")();', word('constructor'));
+    has('const func9999 = Object.constructor;\nfunc9999("return 1")();', word('constructor'));
+    has('Object.constructor.call(null, "return 1")();', word('constructor'));
+    has('Object.constructor.bind(null, "return 1")()();', word('constructor'));
+    has('Object.getPrototypeOf(validate63).constructor;', word('constructor'));
+    has('Object.prototype.polluted = true;', word('prototype'), member('Object'));
+    has('Object.hasOwn = isNaN;', member('Object'));
+    has('Object.__proto__;', word('__proto__'));
+    for (const hook of ['__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__']) has(`data.${hook}("x", f);`, word(hook));
+    has('Array.prototype.push = isNaN;', word('prototype'), member('Array'));
+    has('RegExp.prototype.test = isNaN;', word('prototype'), member('RegExp'));
+    has('Array.isArray = isNaN;', member('Array'));
+    has('Object["hasOwn"] = isNaN;', member('Object'));
+    for (const op of ['+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**=', '<<=', '>>=', '>>>=', '&&=', '||=', '??=']) has(`Object.hasOwn ${op} 1;`, member('Object'));
+    has('const func9 = Object.prototype.hasOwnProperty;\nfunc9.call = isNaN;', member('func9'));
+    has('Object.prototype.hasOwnProperty = isNaN;', word('prototype'), member('Object'));
+    has('Object.prototype.hasOwnProperty.call = isNaN;', member('Object'));
+    has('data.x = 1;', member('data'));
+    has('data5.y = 1;', member('data5'));
+    has('Object.hasOwn++;', 'an increment or decrement of a member');
+    has('--Object.hasOwn;', 'an increment or decrement of a member');
+    has('data[key0]--;', 'an increment or decrement of a member');
+    // the words inside string literals are data, and the one read Ajv writes is allowed
+    expect(emittedProblems('const func9 = Object.prototype.hasOwnProperty; x = func9.call(data, "constructor"); y = "prototype __proto__";', want)).toEqual([]);
+    // what Ajv does write: members of validate, evaluated and vErrors, and comparisons and arrows around members
+    expect(
+      emittedProblems(
+        'validate63.errors = [{instancePath}]; validate63.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false}; const evaluated0 = validate63.evaluated;' +
+          ' evaluated0.props = undefined; evaluated0.items = undefined; evaluated0.props = props3; vErrors.length = errors;' +
+          ' if (data.a == 1 && data.b === 2 && data.c !== 3 && data.d <= 4 && data.e >= 5) { errors++; i0--; } f = (x) => data.k; g = data.m ? data.n : data.o;',
+        want
+      )
+    ).toEqual([]);
+  });
+
   it('checks the emitted module: require, import(, eval, Function, a constructor gadget, a timer, the flag string, the pattern set', () => {
     const want = new Set(['^a$']);
     const site = 'const p = new RegExp("^a$", "u");';
@@ -455,15 +635,15 @@ describe('the validators generator', () => {
     expect(emittedProblems(`${site} import ("x");`, want)).toEqual(['an import( call in the generated validators', IMPORT_WORD]);
     expect(emittedProblems(`${site} setTimeout("x", 1);`, want)).toEqual(['a timer call in the generated validators']);
     expect(emittedProblems(`${site} setInterval(f, 1);`, want)).toEqual(['a timer call in the generated validators']);
-    for (const gadget of ['x.constructor.constructor("y")()', 'x["constructor"]["constructor"]', 'constructor.constructor', 'constructor("y")']) {
-      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(['a constructor gadget in the generated validators']);
+    // the gadget rule reads the raw text, where a string literal still shows; the text rule reads outside string literals
+    for (const gadget of ['x["constructor"]["constructor"]', '(()=>1)["constructor"]("return 1")()']) {
+      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual([GADGET]);
     }
-    expect(emittedProblems(`${site} x['constructor'].constructor;`, want)).toEqual(['a constructor gadget in the generated validators', QUOTE_OUTSIDE]);
-    for (const gadget of ['(()=>1)["constructor"]("return 1")()', 'x.constructor ("y")']) {
-      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(['a constructor gadget in the generated validators']);
+    for (const gadget of ['x.constructor.constructor("y")()', 'constructor.constructor', 'constructor("y")', 'x.constructor ("y")']) {
+      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual([GADGET, CONSTRUCTOR_TEXT]);
     }
-    for (const gadget of ["x['constructor' ]('y')", 'x[`constructor`]("y")']) {
-      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(['a constructor gadget in the generated validators', QUOTE_OUTSIDE]);
+    for (const gadget of ["x['constructor'].constructor", "x['constructor' ]('y')", 'x[`constructor`]("y")']) {
+      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(expect.arrayContaining([GADGET, QUOTE_OUTSIDE]));
     }
     for (const bad of ['export * from "data:text/javascript,1";', 'export { a } from "node:child_process";', 'export*from"x";', "import x from 'y';", 'export{a};']) {
       expect(emittedProblems(`${site} ${bad}`, want).length, bad).toBeGreaterThan(0);
@@ -523,8 +703,9 @@ describe('the validators generator', () => {
     expect(emittedProblems(`${site} x = "a/b 'c' \`d\` import(e) // f \\" / '";`, want).filter((p) => p === QUOTE_OUTSIDE || p === IMPORT_WORD)).toEqual([]);
     expect(emittedProblems(`${site} x = "a\\\\" / "b";`, want)).toEqual([QUOTE_OUTSIDE]);
     expect(emittedProblems(`${site} export { a };`, want)).toEqual(['a re-export in the generated validators', EXPORT_OTHER]);
-    // a property read of that name is what Ajv emits for an optional property called constructor: not a gadget
-    expect(emittedProblems(`${site} if (data.constructor !== undefined) { key0 === "constructor"; }`, want)).toEqual([]);
+    // the plain property read Ajv would write for a property called constructor is refused too: the loader refuses such a property name
+    expect(emittedProblems(`${site} if (data.constructor !== undefined) { key0 === "constructor"; }`, want)).toEqual([CONSTRUCTOR_TEXT]);
+    expect(emittedProblems(`${site} x = { "constructor": 1, "prototype": 2 }; y = "__proto__";`, want)).toEqual([]); // inside string literals the words are data
     expect(emittedProblems('new RegExp("^a$", "ui");', want)).toEqual(['new RegExp( with flags "ui", want "u" exactly']);
     expect(emittedProblems('new RegExp("^a$");', want)[0]).toBe('1 new RegExp( site(s) are not new RegExp(<pattern>, "u")');
     expect(emittedProblems('new RegExp(p, "u");', want)[0]).toBe('1 new RegExp( site(s) are not new RegExp(<pattern>, "u")');
@@ -593,7 +774,7 @@ describe('the validators generator', () => {
       expect(problemsOf('const key1 = { message: data.window, type: 1,\n params: { missingProperty: missing0 } }; data?.fetch; data.a.b;')).toEqual([]);
     });
 
-    it('checks the list on every use: a broad locals pattern is refused, the four fixed groups are pinned, and widening the file widens nothing', () => {
+    it('checks the list on every use: a broad locals pattern is refused, the five fixed groups are pinned, and widening the file widens nothing', () => {
       const entryProblem = (e: string): string => `generated-identifiers.json: the locals entry ${JSON.stringify(e)} is not a lower-case prefix followed by \\d+`;
       for (const broad of ['[A-Za-z]+', '.*', '\\w+', 'validate\\d*', 'Validate\\d+', 'validate\\d+|globalThis', 'validate', '\\d+', 'a1\\d+', '_\\d+']) {
         const list = { ...identifierList, locals: [...identifierList.locals, broad] };
@@ -603,7 +784,7 @@ describe('the validators generator', () => {
       }
       for (const fine of ['validate\\d+', '_errs\\d+', 'i\\d+']) expect(LOCAL_SHAPE.test(fine), fine).toBe(true);
       const review = ['globalThis', 'window', 'self', 'document', 'fetch', 'XMLHttpRequest', 'WebSocket', 'Worker', 'Function', 'eval', 'Reflect', 'Proxy', 'Promise', 'import', 'location', 'navigator', 'setTimeout', 'setInterval', 'queueMicrotask'];
-      const groups = ['names', 'globals', 'keywords', 'declared'] as const;
+      const groups = ['names', 'globals', 'keywords', 'declared', 'members'] as const;
       const pinnedMessage = (group: string, extra: string[], missing: string[]): string =>
         `generated-identifiers.json: ${group} is not its pinned contents (extra ${JSON.stringify(extra)}, missing ${JSON.stringify(missing)})`;
       // any name added to a fixed group is refused, a denylist's names and the ones it never knew (`top`, `open`, `Image`) alike
@@ -649,7 +830,7 @@ describe('the validators generator', () => {
     });
 
     it('is the list of generated-identifiers.json, which every generated module is held to and every entry of which a real module uses', () => {
-      expect(Object.keys(identifierList).sort()).toEqual(['comment', 'declared', 'globals', 'keywords', 'locals', 'names']);
+      expect(Object.keys(identifierList).sort()).toEqual(['comment', 'declared', 'globals', 'keywords', 'locals', 'members', 'names']);
       expect(identifierList.declared.every((n) => identifierList.names.includes(n))).toBe(true);
       const own = { ...identifierList, locals: ['validate\\d+'], names: ['data'], globals: [], keywords: ['const'], declared: [] };
       const names = (code: string): string[] => identifierProblems(code, new Set(), own).filter((p) => !p.includes('pinned contents')); // the name check alone
@@ -710,17 +891,34 @@ describe('the validators generator', () => {
     for (const m of [requests, responses, events]) expect(m.SCHEMA_DIGEST).toBe(loadContract(d).digest);
   });
 
-  it('looks at own properties only: an optional property called constructor is absent when the frame lacks it', async () => {
+  it('looks at own properties only (ownProperties): a value found only in the prototype chain is not the own value of the frame, so an optional property is absent', async () => {
     const d = contractDir({
-      defs: { queries: { req_one: { type: 'object', properties: { kind: { const: 'request' }, constructor: { type: 'string' }, tostring: { type: 'string' } }, required: ['kind'], additionalProperties: false } } }
+      defs: { queries: { req_one: { type: 'object', properties: { kind: { const: 'request' }, n: { type: 'string' }, tostring: { type: 'string' } }, required: ['kind'], additionalProperties: false } } }
     });
     const { requests } = await modules(d);
     const v = requests.requestValidators['q.one'];
-    expect(v({ kind: 'request' })).toBe(true); // Object.prototype.constructor is not the frame's
-    expect(v({ kind: 'request', constructor: 'x' })).toBe(true);
-    expect(v(JSON.parse('{"kind":"request","constructor":"x"}'))).toBe(true);
-    expect(v(JSON.parse('{"kind":"request","constructor":5}'))).toBe(false);
+    // an optional property that is only in the prototype chain is absent: without ownProperties the validator would read it and refuse the frame
+    const inherited = Object.assign(Object.create({ n: 5, tostring: 5 }), { kind: 'request' });
+    expect(inherited.n).toBe(5);
+    expect(v(inherited)).toBe(true);
+    expect(v({ kind: 'request', n: 'x' })).toBe(true);
+    expect(v({ kind: 'request', n: 5 })).toBe(false); // an own value is checked
+    expect(v(Object.assign(Object.create({ kind: 'request' }), {}))).toBe(false); // a required property that is only inherited is missing
     expect(v({ kind: 'request', hasownproperty: 1 })).toBe(false);
+    // the code is the own-property form (the one prototype word Ajv writes), and holds no constructor
+    const code = renderValidatorGroup(loadContract(d), 'requests');
+    expect(code).toMatch(/const func\d+ = Object\.prototype\.hasOwnProperty;/);
+    expect(code).toMatch(/func\d+\.call\(data, "n"\)/);
+  });
+
+  it('refuses a schema property named constructor or prototype, which would put that word into the generated code, in properties and in required', () => {
+    for (const name of ['constructor', 'prototype']) {
+      const base = { type: 'object', properties: { kind: { const: 'request' } }, additionalProperties: false };
+      expect(() => load({ defs: { queries: { req_one: { ...base, properties: { kind: { const: 'request' }, [name]: { type: 'string' } }, required: ['kind'] } } } }), name).toThrow(
+        `the property name "${name}" is refused (it would put ${name} into the generated validators)`
+      );
+      expect(() => load({ defs: { queries: { req_one: { ...base, required: ['kind', name] } } } }), `required ${name}`).toThrow('is refused (it would put');
+    }
   });
 });
 

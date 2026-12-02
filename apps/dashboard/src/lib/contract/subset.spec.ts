@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { SCHEMA_BASE } from './schema-index';
 import {
-  ALLOWED_KEYWORDS, ALLOWED_TYPES, ANNOTATION_NAME, DEF_NAME, DIALECT, ONEOF_SIBLINGS, PROPERTY_NAME, REF_SIBLINGS, childSchemas, isObject, subsetProblems
+  ALLOWED_KEYWORDS, ALLOWED_TYPES, ANNOTATION_NAME, DEF_NAME, DIALECT, FORBIDDEN_PROPERTY_NAMES, ONEOF_SIBLINGS, PROPERTY_NAME, REF_SIBLINGS, childSchemas, isObject, subsetProblems
 } from './subset';
 import type { JsonObject } from './parse';
 
@@ -153,6 +153,20 @@ describe('subsetProblems', () => {
       `f.json/properties: the name "Kind" does not match ${PROPERTY_NAME.source}`
     ]);
     expect(problems({ $defs: { Ok_1: { type: 'string' } }, properties: { a1_b: { type: 'string' } }, additionalProperties: false })).toEqual([]);
+  });
+
+  it('refuses a property name, and a required entry, that would put constructor, prototype or __proto__ into generated code', () => {
+    expect(FORBIDDEN_PROPERTY_NAMES).toEqual(['constructor', 'prototype', '__proto__']);
+    const refused = (name: string): string => `the property name ${JSON.stringify(name)} is refused (it would put ${name} into the generated validators)`;
+    for (const name of ['constructor', 'prototype']) {
+      expect(problems({ $defs: { A: { type: 'object', properties: { [name]: { type: 'string' } }, additionalProperties: false } } })).toEqual([`f.json/$defs/A: ${refused(name)}`]);
+      expect(problems({ $defs: { A: { type: 'object', properties: {}, required: [name], additionalProperties: false } } })).toEqual([`f.json/$defs/A: ${refused(name)}`]);
+    }
+    // __proto__ is also outside the 2.2 name grammar, so the grammar refuses it too
+    const proto = problems({ $defs: { A: { type: 'object', properties: JSON.parse('{"__proto__": {"type": "string"}}'), required: ['__proto__'], additionalProperties: false } } });
+    expect(proto).toEqual(expect.arrayContaining([expect.stringContaining('does not match'), `f.json/$defs/A: ${refused('__proto__')}`]));
+    // a name that merely contains one, a non-string required entry and a $defs key are not property names
+    expect(problems({ $defs: { A: { type: 'object', properties: { constructors: { type: 'string' }, my_prototype: { type: 'string' } }, required: ['constructors', 7], additionalProperties: false }, constructor: { type: 'string' } } })).toEqual([]);
   });
 
   it('does not take an annotation name that is not x-oc- plus lower-case words, even from the registry', () => {

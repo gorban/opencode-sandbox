@@ -9,8 +9,8 @@
 // file passed 1.8 MB.
 //
 // The entry schemas are the references of index.json `dispatch`. `ownProperties` is on: `required` and `properties` look at own
-// properties only, so an optional property named `constructor` or `toString` is absent when the frame does not carry it, whatever
-// Object.prototype holds. `strict` is on and the registered `x-oc-*` annotations are
+// properties only, so an optional property is absent when the frame does not carry it, whatever Object.prototype holds (the loader
+// refuses a property named `constructor` or `prototype`, so none can reach the code). `strict` is on and the registered `x-oc-*` annotations are
 // keywords, as in the conformance spec. `allErrors` is off: a frame is refused at its first error, and the work on a hostile frame
 // is bounded by that. `inlineRefs` is off: one function per definition, which keeps the committed file smaller than inlining.
 //
@@ -24,8 +24,8 @@
 // whitespace (`import/**/(...)`), so emittedProblems additionally strips the double-quoted string literals and refuses a `/`, a quote, a
 // backtick or a backslash outside them, the text `import` and any export but `export const`. identifierProblems is stronger still: every free
 // identifier must be on generated-identifiers.json, so no new global (`fetch`, `globalThis`, `window`, `Reflect`) can be reached and none can be
-// shadowed. The CSP blocks only the eval family. None of this stops a validator body edited to `return true` with names already in the
-// file: that is caught only by `--check` at the exact head.
+// shadowed. The CSP blocks only the eval family, and only in a browser. None of this stops a validator body edited to `return true` with names
+// already in the file: that is caught only by `--check` at the exact head, which is a written merge condition.
 //
 // Patterns (2.2 "TypeScript (Ajv)"): Ajv searches, so `^...$` is kept; the check below fails the build unless every emitted
 // `new RegExp(` has the flag string "u" exactly and the emitted patterns are the patterns of the definitions the entries reach.
@@ -75,14 +75,136 @@ export function reachablePatterns(contract: Contract, entries: readonly DefAddr[
 const STRING_LITERAL = /"(?:[^"\\\n]|\\.)*"/g;
 
 /**
+ * Words that give a way to the function constructor or to a prototype, refused as text outside a string literal, member positions
+ * included: Ajv emits none of them. The one exception is the read `Object.prototype.hasOwnProperty`, which `ownProperties` makes Ajv write.
+ */
+export const BANNED_WORDS: readonly string[] = [
+  'constructor', '__proto__', 'prototype', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__'
+];
+const ALLOWED_READ = /\bObject\.prototype\.hasOwnProperty\b(?!\s*=(?!=))/g;
+
+/** The members Ajv assigns, whole: `validate12.errors`, `validate12.evaluated`, `evaluated3.props`, `evaluated3.items`, `vErrors.length`. Nothing else is ever written to. */
+const ASSIGNABLE_TARGET = /^(?:validate\d+\.(?:errors|evaluated)|evaluated\d+\.(?:props|items)|vErrors\.length)$/;
+const ASSIGNMENT = String.raw`(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])`;
+const MEMBER_CHAIN = String.raw`(?<![A-Za-z0-9_$])([A-Za-z_$][\w$]*)((?:\.\w+|\[[^\]\n]*\])+)`;
+const MEMBER_ASSIGNMENT = new RegExp(String.raw`${MEMBER_CHAIN}\s*${ASSIGNMENT}`, 'g');
+const MEMBER_STEP = new RegExp(String.raw`(?:\+\+|--)\s*${MEMBER_CHAIN}|${MEMBER_CHAIN}\s*(?:\+\+|--)`, 'g');
+
+/** `] =` and `} =` end a destructuring target (`[Array.isArray] = [isNaN]`, `({a: Array.isArray} = {a: isNaN})`); Ajv writes none outside its one signature. */
+const DESTRUCTURING_TARGET = /[\]}]\s*=(?![=>])/;
+
+/** Every `for` head Ajv writes: `for(const key0 of ...)`, `for(const key0 in ...)`, or the counted loop over an array. */
+const FOR_HEAD = /^for\s*\((?:const key\d+ (?:in|of) |let i\d+=\d+; i\d+<len\d+; i\d+\+\+\))/;
+
+/** Assignment targets that are not followed by a plain `=`: a destructuring target, and a `for` head that assigns to anything. */
+function targetProblems(bare: string): string[] {
+  const out: string[] = [];
+  if (DESTRUCTURING_TARGET.test(bare.replace(SIGNATURE, ''))) out.push('a ] or } followed by = (a destructuring assignment target): Ajv writes none outside its one function signature');
+  for (const match of bare.matchAll(/\bfor\b/g)) {
+    const head = bare.slice(match.index);
+    if (!FOR_HEAD.test(head)) out.push(`a for loop whose head is not one Ajv writes (${head.slice(0, 40).trim()})`);
+  }
+  return out;
+}
+
+/** The pinned arguments of the built-in calls Ajv writes. `Object.assign(Array, ...)` and `Object.freeze(Array)` mutate a global. */
+const ARGUMENT_PINS: Readonly<Record<string, RegExp>> = {
+  'Object.keys': /^\(/,
+  'Array.isArray': /^\(/,
+  'Object.assign': /^\((?:props\d+, props\d+\)|Object\.create\(null\), \{)/,
+  'Object.freeze': /^\(Object\.assign\(Object\.create\(null\), \{/,
+  'Object.create': /^\(null\)/,
+  // the one read: `const func9 = Object.prototype.hasOwnProperty;`, the only place a built-in is held in a variable
+  'Object.prototype.hasOwnProperty': /^;/
+};
+
+/**
+ * Every use of `Object`, `Array` or `RegExp` is one Ajv writes: a member of the list (generated-identifiers.json `members`, pinned in both
+ * suites), `RegExp` only as `new RegExp(`, and the arguments of assign, freeze and create pinned. `Object.defineProperty`, `Object.setPrototypeOf`,
+ * `Object.getOwnPropertyDescriptor`, `Object.assign(Array, ...)`, and an alias such as `const f = Object;` are refused.
+ */
+function builtinProblems(bare: string, members: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const match of bare.matchAll(/(?<![\w$.])(Object|Array|RegExp)\b/g)) {
+    const root = match[1]!;
+    const after = bare.slice(match.index + root.length);
+    if (root === 'RegExp') {
+      if (!/\bnew\s+$/.test(bare.slice(0, match.index)) || !/^\s*\(/.test(after)) out.push('RegExp used other than as new RegExp(...)');
+      continue;
+    }
+    const chain = /^(?:\.\w+)*/.exec(after)![0];
+    const member = `${root}${chain}`;
+    const rest = after.slice(chain.length);
+    if (!members.includes(member)) out.push(`${member} is not a built-in member Ajv writes`);
+    else if (!ARGUMENT_PINS[member]?.test(rest)) out.push(`${member}( with an argument Ajv does not write`); // a member with no pinned form is refused too
+    else if (member === 'Object.prototype.hasOwnProperty' && !/\bconst func\d+ = $/.test(bare.slice(0, match.index))) out.push(`${member} read other than in \`const funcN = ...;\``);
+  }
+  return out;
+}
+
+/**
+ * The built-ins Ajv holds in a variable and the objects it builds on them are only ever assigned the forms it writes, so a variable cannot be pointed at
+ * `func0` (the hasOwnProperty function that `.call` runs through) or at another built-in: `props9 = func0; Object.assign(props9, {call: f})`, or
+ * `validate9.evaluated = {props: func0}`. Measured on Ajv 8.20.0: `propsN =` is `true`, `validateN.evaluated.props` or `propsN || {}`; `evaluatedN =` is
+ * `validateN.evaluated`; `evaluatedN.props =` is `undefined` or `propsN`; `evaluatedN.items =` is `undefined`; `validateN.evaluated =` is an object of
+ * two or three boolean members; and `funcN` appears only in its one declaration, as `funcN.call(` (hasOwnProperty) and as `funcN(` (the imported length function).
+ */
+const PINNED_ASSIGNMENTS: readonly { target: string; value: RegExp }[] = [
+  { target: String.raw`props\d+`, value: /^\s*(?:true|validate\d+\.evaluated\.props|props\d+ \|\| \{\})\s*;/ },
+  { target: String.raw`evaluated\d+`, value: /^\s*validate\d+\.evaluated\s*;/ },
+  { target: String.raw`evaluated\d+\.props`, value: /^\s*(?:undefined|props\d+)\s*;/ },
+  { target: String.raw`evaluated\d+\.items`, value: /^\s*undefined\s*;/ },
+  { target: String.raw`validate\d+\.evaluated`, value: /^\s*\{ 0 :(?:true|false)(?:, 0 :(?:true|false)){1,2}\}\s*;/ }
+];
+
+function aliasProblems(bare: string): string[] {
+  const out: string[] = [];
+  for (const { target, value } of PINNED_ASSIGNMENTS) {
+    for (const match of bare.matchAll(new RegExp(String.raw`(?<![\w$.])${target}\s*${ASSIGNMENT}`, 'g'))) {
+      const rest = bare.slice(match.index + match[0].length);
+      if (!value.test(rest)) out.push(`an assignment to ${match[0].replace(/\s*\S*=$/, '').trim()} of a form Ajv does not write (${match[0].trim()}${rest.slice(0, 30).split('\n')[0]})`);
+    }
+  }
+  for (const match of bare.matchAll(/(?<![\w$.])func\d+\b/g)) {
+    const rest = bare.slice(match.index + match[0].length);
+    const declaration = /^ = Object\.prototype\.hasOwnProperty;/.test(rest) && /\bconst $/.test(bare.slice(0, match.index));
+    if (!declaration && !rest.startsWith('.call(') && !rest.startsWith('(')) out.push(`${match[0]} used other than as its declaration or as a call, ${match[0]}.call( or ${match[0]}( (an alias of a built-in or of the imported length function)`);
+  }
+  return out;
+}
+
+/** An assignment to, or an increment of, a member of anything but the few roots Ajv writes: `Object.hasOwn = isNaN`, `func9.call = f`, `data.x = 1`. */
+function tamperingProblems(bare: string): string[] {
+  const out: string[] = [];
+  for (const [text, root, chain] of bare.matchAll(MEMBER_ASSIGNMENT)) {
+    if (!ASSIGNABLE_TARGET.test(`${root}${chain}`)) out.push(`an assignment to a member of ${root} (${text.trim()}): Ajv assigns only to validate.errors, evaluated.props and the like`);
+  }
+  for (const [text] of bare.matchAll(MEMBER_STEP)) out.push(`an increment or decrement of a member (${text.trim()}): Ajv writes none`);
+  return out;
+}
+
+/**
  * What is wrong with the emitted module BODY (Ajv's code, without the header lines and without the one allowed import): a `require(`,
  * `eval(` or `Function(`, an import call, a constructor gadget, a timer, a `from` clause, a re-export, a `/` or quote or backtick
- * outside a double-quoted string, the word `import`, or a pattern site that is not the expected one.
+ * outside a double-quoted string, the word `import`, the text `constructor`, `prototype`, `__proto__` or an accessor hook outside a string,
+ * an assignment to a member of anything Ajv does not write to, a destructuring target (`] =`, `} =`), a `for` head Ajv does not write, a use of
+ * `Object`, `Array` or `RegExp` other than the pinned `members` of the list (with the arguments of assign, freeze and create pinned), or a pattern
+ * site that is not the expected one. A banned word is matched as a whole token, so a property `prototype_id` passes. The forms Ajv emits for the variables
+ * built on a built-in (`propsN`, `evaluatedN`, `validateN.evaluated`, `funcN`) are pinned too. That pins what was measured; it cannot prove that no other form
+ * reaches a built-in, and `--check` at the exact head is the control for that.
  *
- * Limits: this is a denylist. It cannot see `x["constr"+"uctor"]` or `globalThis["Fun"+"ction"]`; the `/`, quote and backtick rule
- * removes comments, regex literals and templates as a way around it, but the CSP (`script-src 'self'`, no `unsafe-eval`) is the real gate.
+ * Limits: this is a lexical denylist. It refuses the text of the ways to a constructor or a prototype, but it cannot see
+ * `x["constr"+"uctor"]` or `globalThis["Fun"+"ction"]`; the `/`, quote and backtick rule removes comments, regex literals and templates as a
+ * way around it. A browser CSP (`script-src 'self'`, no `unsafe-eval`) refuses the function constructor, but specs, a build or a prerender run
+ * under Node, where there is no CSP. Any other edit inside generated code, such as a validator body changed to `return true`, or tampering
+ * that slips past these rules, is caught only by `--check` at the exact head, which is a written merge condition.
  */
-export function emittedProblems(code: string, patterns: ReadonlySet<string>): string[] {
+export function emittedProblems(code: string, patterns: ReadonlySet<string>, members: readonly string[] = identifierList.members): string[] {
+  return [...callProblems(code), ...lexicalProblems(code, members), ...patternProblems(code, patterns)];
+}
+
+/** The denylist over the raw text: a require, eval, Function, an import call, a timer, a constructor gadget, a from clause, a re-export. */
+function callProblems(code: string): string[] {
   const out: string[] = [];
   if (/\brequire\s*\(/.test(code)) out.push('a require( remains in the generated validators');
   if (/\beval\s*\(|\bFunction\s*\(/.test(code)) out.push('eval( or Function( in the generated validators (the CSP forbids it)');
@@ -94,6 +216,12 @@ export function emittedProblems(code: string, patterns: ReadonlySet<string>): st
   // The module's own imports are added after this check, so a `from "..."` or an export list here is a re-export from elsewhere.
   if (/\bfrom\s*["'`]/.test(code)) out.push('a from "..." clause in the generated validators');
   if (/\bexport\s*[*{]/.test(code)) out.push('a re-export in the generated validators');
+  return out;
+}
+
+/** The rules over the text outside the double-quoted string literals. */
+function lexicalProblems(code: string, members: readonly string[]): string[] {
+  const out: string[] = [];
   // A comment may stand wherever `\s*` does (`export/**/* from/**/"x"`, `import/**/(...)`): after the string literals are gone, none of
   // these characters belongs in Ajv's output, so any is refused. If Ajv ever emits a regex literal or a division, this fails and must be reviewed.
   // Each literal becomes the quote-free placeholder ` 0 `, spaced so that no keyword fuses with it (`import"x"` would become `import0`), so what is left holds no quote of its own: a `"` or a `\` still there belongs to
@@ -105,6 +233,21 @@ export function emittedProblems(code: string, patterns: ReadonlySet<string>): st
   // Ajv writes is `export const`, so any other export (default, a list, a re-export, a string) is refused by its text, with no word boundary.
   if (/import/.test(bare)) out.push('the text import in the generated validators, even fused into a word (the one import is added after this check)');
   if (/export(?! const )/.test(bare)) out.push('an export that is not `export const` in the generated validators');
+  // Assignment targets and built-in calls are checked on the text as it stands, before the one allowed read is taken out of it, so that read cannot hide a target.
+  out.push(...targetProblems(bare), ...builtinProblems(bare, members), ...aliasProblems(bare), ...tamperingProblems(bare));
+  // Reaching a constructor, a prototype or the old accessor hooks needs no string trick: `Object.constructor?.("...")()`, `Object.getPrototypeOf(f).constructor`,
+  // `Object.prototype.polluted = true`. Ajv writes none of these words outside a string literal, so each is refused as a whole token, member positions included
+  // (`data.prototype_id` is a property of another name and passes).
+  const unread = bare.replace(ALLOWED_READ, '');
+  for (const word of BANNED_WORDS) {
+    if (new RegExp(String.raw`(?<![\w$])${word}(?![\w$])`).test(unread)) out.push(`the text ${word} outside a string literal in the generated validators (a way to the function constructor or a prototype; Ajv emits none)`);
+  }
+  return out;
+}
+
+/** The `new RegExp(` sites: each is `new RegExp(<pattern>, "u")`, and together they are the patterns of the schema. */
+function patternProblems(code: string, patterns: ReadonlySet<string>): string[] {
+  const out: string[] = [];
   const sites = [...code.matchAll(REGEXP_SITE)];
   const all = code.split('new RegExp(').length - 1;
   if (sites.length !== all) out.push(`${all - sites.length} new RegExp( site(s) are not new RegExp(<pattern>, "u")`);
@@ -120,7 +263,7 @@ const IDENTIFIER = /(?<![A-Za-z0-9_$])[A-Za-z_$][A-Za-z0-9_$]*/g;
 /** What a `locals` entry of the list may look like: a literal lower-case prefix, optionally after an underscore, then digits: `validate\d+`. */
 export const LOCAL_SHAPE = /^_?[a-z]+\\d\+$/;
 /**
- * The exact contents of the four fixed groups of the list (names, globals, keywords, declared). A denylist of dangerous globals is never
+ * The exact contents of the five fixed groups of the list (names, globals, keywords, declared, members). A denylist of dangerous globals is never
  * complete (`top`, `open`, `Image` are reachable too), so these groups are pinned: adding or removing any entry fails until this constant
  * changes too, and harness/test_generated.py keeps its own copy, which a test compares with this one. Widening the check therefore takes
  * a change to the JSON and to both suites, in one reviewed diff. `locals` is not pinned, only shaped (LOCAL_SHAPE).
@@ -129,8 +272,9 @@ export const PINNED_LISTS = {
   names: ['data', 'vErrors', 'errors', 'instancePath', 'parentData', 'parentDataProperty', 'rootData', 'dynamicAnchors', 'SCHEMA_DIGEST', 'requestValidators', 'responseValidators', 'eventValidators', 'errorValidator'],
   globals: ['Object', 'Array', 'RegExp', 'isFinite', 'isNaN', 'undefined'],
   keywords: ['if', 'else', 'const', 'let', 'var', 'function', 'for', 'of', 'break', 'return', 'typeof', 'new', 'export', 'true', 'false', 'null'],
-  declared: ['vErrors', 'errors', 'SCHEMA_DIGEST', 'requestValidators', 'responseValidators', 'eventValidators', 'errorValidator']
-} as const satisfies Record<'names' | 'globals' | 'keywords' | 'declared', readonly string[]>;
+  declared: ['vErrors', 'errors', 'SCHEMA_DIGEST', 'requestValidators', 'responseValidators', 'eventValidators', 'errorValidator'],
+  members: ['Object.keys', 'Object.assign', 'Object.freeze', 'Object.create', 'Object.prototype.hasOwnProperty', 'Array.isArray']
+} as const satisfies Record<'names' | 'globals' | 'keywords' | 'declared' | 'members', readonly string[]>;
 
 /**
  * The free identifiers of BARE, a module text whose string literals are already stripped. An identifier is not free when it is a member
@@ -152,7 +296,7 @@ function freeIdentifiers(bare: string): Set<string> {
 /** What is wrong with the list itself: a `locals` entry that is not a literal prefix and `\\d+`, or a fixed group that is not its pinned contents. */
 export function listProblems(list: IdentifierList): string[] {
   const out = list.locals.filter((entry) => !LOCAL_SHAPE.test(entry)).map((entry) => String.raw`generated-identifiers.json: the locals entry ${JSON.stringify(entry)} is not a lower-case prefix followed by \d+`);
-  for (const group of ['names', 'globals', 'keywords', 'declared'] as const) {
+  for (const group of ['names', 'globals', 'keywords', 'declared', 'members'] as const) {
     const have: readonly string[] = list[group];
     const extra = have.filter((n) => !PINNED_LISTS[group].includes(n as never)).sort(byCodeUnit);
     const missing = PINNED_LISTS[group].filter((n) => !have.includes(n)).sort(byCodeUnit);
@@ -181,7 +325,7 @@ export type IdentifierList = typeof identifierList;
  *
  * Limits: this is names only. With `Object`, `Array` and `RegExp` reachable, a hand edit can still pollute a prototype or turn a validator
  * into `return true`; only `--check` at the exact head catches that. The CSP blocks the eval family, and this list blocks new globals.
- * The list itself is checked on every use (listProblems): a `locals` entry must be `prefix\d+`, and the four fixed groups must equal
+ * The list itself is checked on every use (listProblems): a `locals` entry must be `prefix\d+`, and the five fixed groups must equal
  * PINNED_LISTS, so widening the file in the same change does not widen the check.
  */
 export function identifierProblems(code: string, derived: ReadonlySet<string>, list: IdentifierList = identifierList): string[] {

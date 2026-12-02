@@ -90,6 +90,7 @@ describe('the committed validators modules', () => {
     let sites = 0;
     let importing = 0;
     const used = new Set<string>();
+    let bareAll = '';
     const derivedNames = new Set([...Object.values(contract.dispatch.requests), ...Object.values(contract.dispatch.responses), ...Object.values(contract.dispatch.events), contract.dispatch.errors].map((r) => exportName(parseRef(r, null))));
     for (const group of GROUPS) {
       const text = readFileSync(`${GENERATED_DIR}${VALIDATOR_FILES[group]}`, 'utf8');
@@ -100,6 +101,7 @@ describe('the committed validators modules', () => {
       expect(text.split('\n').slice(0, 3).every((line) => line.startsWith('// ')), group).toBe(true);
       expect(emittedProblems(body, patterns), group).toEqual([]);
       expect(identifierProblems(body, derivedNames), group).toEqual([]);
+      bareAll += body.replace(/"(?:[^"\\\n]|\\.)*"/g, ' 0 ');
       for (const m of body.replace(/"(?:[^"\\\n]|\\.)*"/g, ' 0 ').matchAll(/(?<![A-Za-z0-9_$.])[A-Za-z_$][A-Za-z0-9_$]*(?![A-Za-z0-9_$:])/g)) used.add(m[0]);
       expect(text.match(/new RegExp\(/g) ?? [], group).toHaveLength(patterns.size);
       sites += patterns.size;
@@ -116,6 +118,7 @@ describe('the committed validators modules', () => {
     // the list is what the real modules contain and no more: every entry is used by at least one of them
     for (const pattern of identifierList.locals) expect([...used].some((n) => new RegExp(`^(?:${pattern})$`).test(n)), pattern).toBe(true);
     for (const group of ['names', 'globals', 'keywords'] as const) expect(identifierList[group].filter((n) => !used.has(n)), group).toEqual([]);
+    expect(identifierList.members.filter((m) => !bareAll.includes(m)), 'members').toEqual([]);
     expect([...derivedNames].filter((n) => !used.has(n))).toEqual([]);
   });
 

@@ -10,5 +10,6 @@
   ],
   "declared": ["vErrors", "errors", "SCHEMA_DIGEST", "requestValidators", "responseValidators", "eventValidators", "errorValidator"],
   "globals": ["Object", "Array", "RegExp", "isFinite", "isNaN", "undefined"],
+  "members": ["Object.keys", "Object.assign", "Object.freeze", "Object.create", "Object.prototype.hasOwnProperty", "Array.isArray"],
   "keywords": ["if", "else", "const", "let", "var", "function", "for", "of", "break", "return", "typeof", "new", "export", "true", "false", "null"]
 }
