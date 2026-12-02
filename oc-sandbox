@@ -509,29 +509,31 @@ host_python() {  # arguments for the host's system Python, which always runs iso
 pm() { "${H[@]}" podman "$@"; }
 sc() { "${H[@]}" systemctl --user "$@"; }
 
-# Containers that run agent code, sandbox tools or the browser get the host's default seccomp
-# profile without the kernel keyring calls. Every container of this user shares one keyring
-# namespace and key quota, so leaving them open gives jobs a channel to each other and lets
-# one job exhaust the quota for the rest. The profile is derived from the host's own default on
-# each launch, kept content-addressed in host state and checked before every use.
+# Sandbox containers run with the host's default seccomp profile minus the kernel keyring calls.
+# The profile is derived from the host's own default, kept content-addressed in host state and
+# checked before every container start, so it follows host updates instead of a shipped copy.
 SECCOMP_PY='import json, sys
-denied = {"keyctl", "add_key", "request_key"}
+denied = ("add_key", "keyctl", "request_key")
+top_keys = {"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"}
+rule_keys = {"names", "action", "args", "comment", "includes", "excludes", "errnoRet", "errno"}
 with open(sys.argv[1], "rb") as source:
     profile = json.load(source)
-rules = profile.get("syscalls") if isinstance(profile, dict) else None
+if not isinstance(profile, dict) or not set(profile) <= top_keys:
+    raise SystemExit("unexpected seccomp profile keys")
+rules = profile.get("syscalls")
 if profile.get("defaultAction") != "SCMP_ACT_ERRNO" or not isinstance(rules, list):
     raise SystemExit("unexpected seccomp profile layout")
 kept = []
 for rule in rules:
-    names = rule.get("names") if isinstance(rule, dict) else None
+    if not isinstance(rule, dict) or not set(rule) <= rule_keys:
+        raise SystemExit("unexpected seccomp rule keys")
+    names = rule.get("names")
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-        raise SystemExit("unexpected seccomp rule")
-    if rule.get("action") == "SCMP_ACT_ALLOW":
-        names = [name for name in names if name not in denied]
-        if not names:
-            continue
-        rule = dict(rule, names=names)
-    kept.append(rule)
+        raise SystemExit("unexpected seccomp rule names")
+    names = [name for name in names if name not in denied]
+    if names:
+        kept.append(dict(rule, names=names))
+kept.append({"names": list(denied), "action": "SCMP_ACT_ERRNO", "errnoRet": 38})
 profile["syscalls"] = kept
 sys.stdout.write(json.dumps(profile, sort_keys=True, separators=(",", ":")))'
 SECCOMP_CHECK_PY='import hashlib, os, stat, sys
@@ -542,23 +544,43 @@ with os.fdopen(fd, "rb") as source:
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
             or st.st_mode & 0o022 or hashlib.sha256(source.read()).hexdigest() != digest):
         raise SystemExit("unsafe seccomp profile: " + path)'
-SECCOMP=""
-ensure_seccomp() {  # sets SECCOMP to a checked profile path, or fails
-  [[ -z $SECCOMP ]] || return 0
-  local source profile digest target
-  source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
-    && [[ $source == /* && $source != *$'\n'* ]] \
-    || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
-  profile=$(host_python -c "$SECCOMP_PY" "$source") \
-    || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
-  digest=$(printf '%s' "$profile" | sha256sum) && digest=${digest%% *}
-  [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
-  target="$STATE/seccomp-${digest:0:32}.json"
-  if [[ ! -e $target ]]; then
-    printf '%s' "$profile" | atomic_host_file "$target" 0644 || return 1
+SECCOMP_WRITE_PY='import os, sys, tempfile
+target = sys.argv[1]
+data = sys.stdin.buffer.read()
+directory = os.path.dirname(target)
+fd, temporary = tempfile.mkstemp(dir=directory, prefix=".oc-write.")
+try:
+    with os.fdopen(fd, "wb") as output:
+        os.fchmod(output.fileno(), 0o644)
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, target)
+except BaseException:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    raise
+handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(handle)
+os.close(handle)'
+SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY=""
+ensure_seccomp() {  # sets SECCOMP to a profile path checked just now, or fails
+  local source digest
+  if [[ -z $SECCOMP ]]; then
+    source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
+      && [[ $source == /* && $source != *$'\n'* ]] \
+      || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
+    SECCOMP_BODY=$(host_python -c "$SECCOMP_PY" "$source") \
+      || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
+    digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest
   fi
-  host_python -c "$SECCOMP_CHECK_PY" "$target" "$digest" || return 1
-  SECCOMP=$target
+  # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
+  host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
+  printf '%s' "$SECCOMP_BODY" | /usr/bin/python3 -I -c "$SECCOMP_WRITE_PY" "$SECCOMP" \
+    && host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" \
+    || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
 host_input() { # resolve paths in the same filesystem that Podman and systemd use
@@ -2725,7 +2747,8 @@ ensure_postgres() {
     fi
   fi
 
-  want_cfg="v3:scram:$sig:$PG_IMAGE"
+  want_cfg="v3:scram:$sig:$PG_IMAGE:h1"
+  ensure_seccomp || return 1
   pg_metadata=$(postgres_container_metadata) || return 1
   pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
   # A fresh server needs all three secrets. A matching running server only refreshes auth files.
@@ -2754,7 +2777,7 @@ ensure_postgres() {
       pm run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
-        --pids-limit=256 --memory=2g --ulimit core=0 \
+        --pids-limit=256 --memory=2g --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$PGVOL":/var/lib/postgresql/data:Z "${pgargs[@]}" \
         --secret "$PGSECRET",type=mount,target=/run/secrets/postgres-password \
         --secret "$PGHBASECRET",type=mount,target=/run/secrets/oc-pg-hba,mode=0444 \
@@ -2828,7 +2851,8 @@ agent_pg_passfile() {
 }
 
 ensure_dind() {
-  local want="v1:$DIND_IMG" have state ok=0 pull=() create_labels=()
+  local want="v2:$DIND_IMG" have state ok=0 pull=() create_labels=()
+  ensure_seccomp || return 1
   local pod_target=${fresh_pod_target:-${POD:-}}
   if [[ -n ${fresh_pod_target:-} ]]; then
     create_labels=("${fresh_sidecar_labels[@]}" --label oc.role=dind)
@@ -2847,7 +2871,7 @@ ensure_dind() {
       log "Starting docker-in-docker sidecar in pod '$POD' (image $DIND_IMG, storage $DINDVOL)"
       pm run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
         --user podman --device /dev/fuse --device /dev/net/tun --security-opt label=disable \
-        --pids-limit=4096 --memory="$DIND_MEM" --ulimit core=0 \
+        --pids-limit=4096 --memory="$DIND_MEM" --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$DINDVOL":/home/podman/.local/share/containers -v "$DINDRUN":/run/dind:U -v "$SB":/sandbox:ro \
         "$DIND_IMG" sh -c 's=/run/dind/podman.sock; rm -f $s
           podman system service --time=0 unix://$s & i=0

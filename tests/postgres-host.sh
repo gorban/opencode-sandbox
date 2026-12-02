@@ -100,6 +100,7 @@ $(fn preflight_pg_secrets)
 $(fn create_pg_secret)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
 cstate() { printf '%s\\n' "\${FAKE_STATE:-none}"; }
 log() { :; }; sleep() { :; }
 pm() {

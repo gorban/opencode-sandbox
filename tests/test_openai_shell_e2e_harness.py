@@ -627,6 +627,11 @@ with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
             fake_podman.write_text(
                 f"""#!/usr/bin/bash
 if [[ ${{1:-}} == --remote=false ]]; then shift; fi
+if [[ "$*" == 'info --format {{{{.Host.Security.SECCOMPProfilePath}}}}' ]]; then
+  profile="${{0%/*}}/seccomp-default.json"
+  [[ -s $profile ]] || printf '%s' '{{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}}' > "$profile"
+  printf '%s\\n' "$profile"; exit 0
+fi
 case "$1 $2" in
   "--version "*) echo "podman version 5.0.0"; exit 0 ;;
   "image inspect")

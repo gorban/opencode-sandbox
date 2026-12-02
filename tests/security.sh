@@ -439,6 +439,7 @@ cat > "$T/check-init-tree.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
 $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
 PG_INIT=$T/pg-init
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
 die() { echo "\$*"; exit 2; }
@@ -463,6 +464,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
 sleep() { :; }
@@ -554,7 +556,7 @@ check 'unverified password on first start fails before creating the data volume 
   ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 check 'unverified password on first start prevents setup' test "$rc" -ne 0
 : > "$T/argv.log"
-FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:h1" \
   FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
   bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
 check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
@@ -563,7 +565,7 @@ check 'a matching running Postgres keeps its unused bootstrap password and conta
 
 for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
   : > "$T/argv.log"
-  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:h1" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
   check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
@@ -583,6 +585,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json; }
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
 pm() {
@@ -2425,7 +2428,8 @@ $(fn host_python)
 $(fn atomic_host_file)
 $(sed -n "/^SECCOMP_PY='/,/^sys.stdout.write.*'\$/p" "$SCRIPT")
 $(sed -n "/^SECCOMP_CHECK_PY='/,/unsafe seccomp profile: \" + path)'\$/p" "$SCRIPT")
-$(fn ensure_seccomp)
+$(sed -n "/^SECCOMP_WRITE_PY='/,/^os.close(handle)'\$/p" "$SCRIPT")
+$(sed -n '/^SECCOMP="" SECCOMP_DIGEST=""/,/^}/p' "$SCRIPT")
 $(fn safe_run)
 $(fn tree_run)
 $(sed -n "/^SANDBOX_TREE_PY=/,/os.makedirs(dest, exist_ok=True)'$/p" "$SCRIPT")
@@ -2454,9 +2458,10 @@ EOF
     real_keyring_refused() {
       local out
       out=$(lib "$T/isb" safe_run --entrypoint sh "$TEST_AGENT_IMG" -c 'ulimit -c; python3 -I -c "
-import ctypes, os
+import ctypes, os, platform
+numbers = {\"x86_64\": (250, 248, 249), \"aarch64\": (219, 217, 218)}[platform.machine()]
 libc = ctypes.CDLL(None, use_errno=True)
-for number in (250, 248, 249):  # keyctl, add_key, request_key on x86_64
+for number in numbers:  # keyctl, add_key, request_key
     print(libc.syscall(number, 0, 0, 0, 0, 0), os.strerror(ctypes.get_errno()))
 "' 2>&1) || return 1
       [[ $out == $'0\n-1 Function not implemented\n-1 Function not implemented\n-1 Function not implemented' ]]

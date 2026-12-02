@@ -37,6 +37,7 @@ def default_profile():
             {"names": ["read", "keyctl", "write", "add_key"], "action": "SCMP_ACT_ALLOW"},
             {"names": ["request_key"], "action": "SCMP_ACT_ALLOW"},
             {"names": ["keyctl"], "action": "SCMP_ACT_ALLOW", "includes": {"caps": ["CAP_SYS_ADMIN"]}},
+            {"names": ["keyctl", "request_key"], "action": "SCMP_ACT_LOG"},
             {"names": ["personality"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
         ],
     }
@@ -53,10 +54,12 @@ class DerivedProfileTests(unittest.TestCase):
         result = self.derive(default_profile())
         self.assertEqual(result.returncode, 0, result.stderr)
         derived = json.loads(result.stdout)
-        allowed = {
-            name for rule in derived["syscalls"] if rule["action"] == "SCMP_ACT_ALLOW" for name in rule["names"]
-        }
-        self.assertFalse(allowed & DENIED)
+        *rules, refusal = derived["syscalls"]
+        named = {name for rule in rules for name in rule["names"]}
+        # No rule but the final refusal names a keyring call, whatever its action (ALLOW, LOG, ...).
+        self.assertFalse(named & DENIED)
+        self.assertEqual(refusal, {"names": sorted(DENIED), "action": "SCMP_ACT_ERRNO", "errnoRet": 38})
+        allowed = {name for rule in rules if rule["action"] == "SCMP_ACT_ALLOW" for name in rule["names"]}
         self.assertIn("read", allowed)
         self.assertIn("write", allowed)
         # A rule left with no names is dropped, not kept empty, and other rules are untouched.
@@ -72,7 +75,12 @@ class DerivedProfileTests(unittest.TestCase):
         allowing = dict(default_profile(), defaultAction="SCMP_ACT_ALLOW")
         for profile in (allowing, {"defaultAction": "SCMP_ACT_ERRNO"},
                         dict(default_profile(), syscalls=[{"names": "keyctl", "action": "SCMP_ACT_ALLOW"}]),
-                        dict(default_profile(), syscalls=[{"names": [7], "action": "SCMP_ACT_ALLOW"}])):
+                        dict(default_profile(), syscalls=[{"names": [7], "action": "SCMP_ACT_ALLOW"}]),
+                        # Podman reads keys without regard to case; Python does not, so any
+                        # spelling it would not recognise is refused instead of passed through.
+                        dict(default_profile(), syscalls=[{"names": ["keyctl"], "Action": "SCMP_ACT_ALLOW"}]),
+                        dict(default_profile(), Syscalls=[]),
+                        dict(default_profile(), listenerPath="/run/notify")):
             with self.subTest(profile=profile):
                 result = self.derive(profile)
                 self.assertNotEqual(result.returncode, 0)
@@ -143,10 +151,56 @@ class LauncherOptionTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn(line, self.source)
 
-    def test_postgres_and_docker_in_docker_keep_no_core_dumps(self):
+    def test_postgres_and_docker_in_docker_use_the_profile_and_no_core_dumps(self):
         for start in ('pm run -d --name "$PGC"', 'pm run -d "${pull[@]}" --name "$DINDC"'):
             with self.subTest(start=start):
-                self.assertIn("--ulimit core=0", self.block(start))
+                text = self.block(start)
+                self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
+                self.assertIn("--ulimit core=0", text)
+
+    def test_running_sidecars_are_recreated_with_the_new_options(self):
+        self.assertIn('want_cfg="v3:scram:$sig:$PG_IMAGE:h1"', self.source)
+        self.assertIn('local want="v2:$DIND_IMG"', self.source)
+        for start in ('  want_cfg="v3:scram:$sig:$PG_IMAGE:h1"', '  local want="v2:$DIND_IMG"'):
+            with self.subTest(start=start):
+                self.assertIn("ensure_seccomp || return 1", self.block(start))
+
+
+class EnsureSeccompTests(unittest.TestCase):
+    """ensure_seccomp checks the stored profile on every call and replaces a changed one."""
+
+    def run_twice(self, between):
+        source = LAUNCHER.read_text()
+        start = source.index('SECCOMP="" SECCOMP_DIGEST=""')
+        ensure = source[start:source.index("\n}\n", start) + 3]
+        programs = "\n".join(
+            "{}='{}'".format(name, embedded(name)) for name in ("SECCOMP_PY", "SECCOMP_CHECK_PY", "SECCOMP_WRITE_PY")
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "state").mkdir(mode=0o700)
+            (root / "default.json").write_text(json.dumps(default_profile()))
+            script = f"""set -euo pipefail
+STATE={root}/state
+pm() {{ printf '%s\\n' {root}/default.json; }}
+host_python() {{ {sys.executable} -I "$@"; }}
+{programs}
+{ensure}
+ensure_seccomp
+first=$(cat "$SECCOMP")
+{between}
+ensure_seccomp
+[[ $(cat "$SECCOMP") == "$first" ]] && [[ ! -L $SECCOMP ]] && echo restored
+"""
+            return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+
+    def test_a_changed_profile_is_replaced_before_the_next_start(self):
+        for between in ('printf "{}" > "$SECCOMP"', 'rm -f "$SECCOMP"',
+                        'rm -f "$SECCOMP"; ln -s /dev/null "$SECCOMP"',
+                        'cp "$SECCOMP" "$SECCOMP.copy"; rm -f "$SECCOMP"; ln "$SECCOMP.copy" "$SECCOMP"'):
+            with self.subTest(between=between):
+                result = self.run_twice(between)
+                self.assertEqual(result.stdout.strip(), "restored", result.stderr)
 
 
 if __name__ == "__main__":
