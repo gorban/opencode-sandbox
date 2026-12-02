@@ -46,6 +46,7 @@ with tempfile.TemporaryDirectory(prefix='oc-c-review-') as tmp:
         tree_run = source[start_run:source.index('\n}', start_run) + 2]
         fixture = '''
 LEVEL=s0:c7,c9; SB=/fixture; AGENT_MEM=512m; AGENT_IMG=fixture; SANDBOX_TREE_PY=stub
+ensure_seccomp() { SECCOMP=/fixture-seccomp.json HARDENING=seccomp-fixture-core0; }
 timeout() {
   if IFS= read -r line; then printf '%s\\n' 'worktree worker inherited stdin'; fi
   printf '%s\\n' "$@"
