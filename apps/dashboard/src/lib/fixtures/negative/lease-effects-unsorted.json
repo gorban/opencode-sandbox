@@ -102,10 +102,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/kind_body/reachable_effects",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "sorted and distinct (a semantic rule)",
   "repair": [

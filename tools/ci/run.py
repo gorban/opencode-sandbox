@@ -49,6 +49,7 @@ def script(name, path, *interpreter, unittest=False, stub_security=False):
 SUITES = (
     discover('Controller core', 'test_controller_core.py'),
     discover('Restricted orchestrator text proof', 'test_orchestrator_text.py'),
+    discover('Orchestrator proof module refusals', 'test_orchestrator_module_edges.py'),
     discover('Google account binding', 'test_google_account_binding.py'),
     discover('Google authorization callback', 'test_google_auth_offer.py'),
     discover('Google workstation enrollment command', 'test_google_connect.py'),
@@ -466,6 +467,7 @@ PYTHON_FILES = (
     'tests/test_openai_session_protocol.py',
     'tests/test_openai_shell_e2e_harness.py',
     'tests/test_openai_worker.py',
+    'tests/test_orchestrator_module_edges.py',
     'tests/test_orchestrator_text.py',
     'tests/test_google_account_binding.py',
     'tests/test_google_auth_offer.py',

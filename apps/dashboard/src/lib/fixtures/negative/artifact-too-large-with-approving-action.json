@@ -99,10 +99,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/actions",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "a content_too_large item carries no approving action",
   "repair": [

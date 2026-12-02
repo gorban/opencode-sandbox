@@ -87,6 +87,7 @@ describe('unicode-policy.json file', () => {
 });
 
 describe('the policy matches the walkthrough enumeration, code point for code point (DP-25)', () => {
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('has the same sanitise set over all of Unicode', () => {
     const wrong: number[] = [];
     let members = 0;
@@ -102,8 +103,9 @@ describe('the policy matches the walkthrough enumeration, code point for code po
     // U+2028 to U+2029 2, surrogates 2,048, U+200B 1, U+2060 to U+2064 5, U+00AD 1, U+FEFF 1,
     // U+115F to U+1160 2, U+3164 1, U+FFA0 1, U+180E 1, U+FE00 to U+FE0D 14, tag block 127.
     expect(members).toBe(2281);
-  });
+  }, 60_000);
 
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('has the same blank list', () => {
     const wrong: number[] = [];
     for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 1) {
@@ -112,8 +114,9 @@ describe('the policy matches the walkthrough enumeration, code point for code po
       }
     }
     expect(wrong).toEqual([]);
-  });
+  }, 60_000);
 
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('names the four joiners and keeps them out of the sanitise set', () => {
     const wrong: number[] = [];
     for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 1) {
@@ -123,8 +126,9 @@ describe('the policy matches the walkthrough enumeration, code point for code po
       }
     }
     expect(wrong).toEqual([]);
-  });
+  }, 60_000);
 
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('carries a copy of the oc_address.py reject list, range for range (2.2, DP-25)', () => {
     // docs/prds/spikes/m/oc_address.py has_forbidden_control_or_bidi: code < 0x20, 0x7F to 0x9F,
     // 0xD800 to 0xDFFF, and _BIDI_CODEPOINTS = 0x202A to 0x202E, 0x2066 to 0x2069, 0x200E, 0x200F, 0x061C.
@@ -154,7 +158,7 @@ describe('the policy matches the walkthrough enumeration, code point for code po
       }
     }
     expect(wrong).toEqual([]);
-  });
+  }, 60_000);
 
   it('uses U+FFFD as the replacement, which is not itself a member', () => {
     expect(POLICY.replacement).toBe(0xfffd);
@@ -364,6 +368,7 @@ describe('checkOperatorInput (DP-55: rejected, never sanitised)', () => {
     }
   });
 
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('rejects every member of the sanitise set in both modes, except LF and TAB in multi_line', () => {
     const wrong: number[] = [];
     for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 1) {
@@ -378,7 +383,7 @@ describe('checkOperatorInput (DP-55: rejected, never sanitised)', () => {
       }
     }
     expect(wrong).toEqual([]);
-  });
+  }, 60_000);
 
   it('rejects a lone surrogate, whichever way round', () => {
     expect(checkOperatorInput('\ud800', 'multi_line')).toEqual(rejected);
@@ -479,6 +484,7 @@ describe('code-point and UTF-8 byte lengths (2.2, 1.1)', () => {
     expect(utf8ByteLength(sanitise('\ud800', 'single_line'))).toBe(3);
   });
 
+  // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
   it('matches the platform over a stride of the whole code space', () => {
     const encoder = new TextEncoder();
     for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 97) {
@@ -489,5 +495,5 @@ describe('code-point and UTF-8 byte lengths (2.2, 1.1)', () => {
       expect(utf8ByteLength(text)).toBe(encoder.encode(text).length);
       expect(codePointLength(text)).toBe([...text].length);
     }
-  });
+  }, 60_000);
 });
