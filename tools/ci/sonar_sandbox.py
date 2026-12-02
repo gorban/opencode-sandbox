@@ -146,9 +146,9 @@ def private_store(root):
         store.cleanup()
 
 
-def mounts(source, inputs, scratch):
+def mounts(source, inputs, scratch, tmpdir=None):
     return ['-v', f'{source}:/work:ro,Z', '-v', f'{inputs}:/inputs:ro,Z', '-w', '/work',
-            f'--env=HOME={scratch}/home', f'--env=TMPDIR={scratch}']
+            f'--env=HOME={scratch}/home', f'--env=TMPDIR={tmpdir or scratch}']
 
 
 def measure(store, source, tooling, wheel):
@@ -170,14 +170,15 @@ cat /measure/coverage.xml
 '''
     # The suites run as an unprivileged user, as on the hosted runner: the host user maps to
     # MEASURE_USER, which owns nothing outside these private tmpfs mounts. The tree and the
-    # inputs stay read-only, and there is no network.
+    # inputs stay read-only, and there is no network. Temporary files go to the sticky /tmp, as
+    # on the runner: code that checks its directories trusts a world-writable parent only there.
     options = ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
                f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
                '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
                '--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
-               *mounts(source, tooling, '/measure')]
+               *mounts(source, tooling, '/measure', '/tmp')]
     entry = ['-ec', test_script, 'measure', *wheel.SUITES]
     status, out, _ = store.run(PYTHON, options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
                                user=f'{MEASURE_USER}:{MEASURE_USER}')

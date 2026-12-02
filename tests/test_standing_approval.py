@@ -600,6 +600,31 @@ class StandingApprovalTests(unittest.TestCase):
         self.assert_refusal(self.store.observe, "approval_storage_unavailable")
 
 
+    def test_a_name_that_appears_or_changes_after_reading_is_refused(self):
+        directory = os.open(self.config_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        with self.assertRaises(StandingApprovalError) as raised:
+            approval._verify_name(directory, "providers.toml", None, private=False)
+        self.assertEqual(raised.exception.code, "approval_snapshot_changed")
+
+    def test_a_lock_created_by_another_writer_after_the_first_open_is_reopened(self):
+        self.store.observe()  # creates the permanent lock
+        real_open = os.open
+        attempts = []
+
+        def lost_race(path, flags, *args, **kwargs):
+            # The first plain open misses the lock, as if another writer created it just after.
+            if path == approval._LOCK and not flags & os.O_CREAT and not attempts:
+                attempts.append(path)
+                raise FileNotFoundError(path)
+            return real_open(path, flags, *args, **kwargs)
+
+        lock = self.lock.stat()
+        with patch.object(approval.os, "open", side_effect=lost_race):
+            self.store.observe()
+        self.assertEqual(attempts, [approval._LOCK])
+        self.assertTrue(os.path.samestat(lock, self.lock.stat()))
+
     def test_authority_records_refuse_malformed_digests_and_lineages(self):
         row = ("openai", "harbor", "a" * 32)
         for name, digests, lineages, code in (

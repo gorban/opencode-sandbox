@@ -262,6 +262,8 @@ class CoverageTests(unittest.TestCase):
                 self.assertIn(f'tests/{suite}', {item.path for item in ci.SUITES})
         self.assertIn('oc_claude/*', core_coverage.INCLUDE)
         self.assertTrue(core_coverage.within('oc_claude/text_turn.py'))
+        self.assertIn('oc_providers/*', core_coverage.INCLUDE)
+        self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
         self.assertFalse(core_coverage.within('oc_google/registration.py'))
 
     def report(self, root, files):

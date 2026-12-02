@@ -228,6 +228,16 @@ class ProviderProfileSetTests(unittest.TestCase):
             self.parse(instances=(api_key, *_EXPECTED_INSTANCES[1:]))
         self.assertEqual(caught.exception.code, "invalid_provider_config")
 
+    def test_member_refusals_are_raised_by_the_member_parser_itself(self):
+        # Called directly as well: under Python 3.12, Coverage.py's pure-Python tracer drops the
+        # final arc of a frame that raises inside the set parser's generator expression.
+        instances = {(spec.kind, spec.label): spec for spec in _EXPECTED_INSTANCES}
+        with self.assertRaisesRegex(ProviderConfigError, "undeclared provider instance"):
+            provider_config._parse_profile_set_member("openai/missing", ["gpt-6.2-sol"], instances)
+        api_key = {**instances, ("openai", "harbor"): replace(_EXPECTED_INSTANCES[0], auth_mode="api_key")}
+        with self.assertRaisesRegex(ProviderConfigError, "must use subscription"):
+            provider_config._parse_profile_set_member("openai/harbor", ["gpt-6.2-sol"], api_key)
+
     def test_set_member_and_model_caps_apply_independently(self):
         capped_sets = self.parse("".join(
             _SET.replace("profile_sets.subscriptions", f"profile_sets.set-{index}")
