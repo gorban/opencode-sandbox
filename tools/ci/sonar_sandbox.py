@@ -85,8 +85,19 @@ class Store:
 
     def pinned(self, path):
         """True only while `path` is still the very directory held open since the store was made."""
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
         return stat.S_ISDIR(info.st_mode) and os.path.samestat(os.fstat(self.pins[path]), info)
+
+    def check_pins(self):
+        # Podman is given the paths, not the descriptors, so this runs right before each
+        # destructive call. A swap then has only one engine start-up to land in.
+        if not self.pinned(self.root / 'graph'):
+            raise PublishError('Private Podman store identity changed')
+        if not self.pinned(self.runtime):
+            raise PublishError('Private Podman runtime identity changed')
 
     def release(self):
         for fd in self.pins.values():
@@ -111,17 +122,16 @@ class Store:
 
     def cleanup(self):
         try:
-            # Checked before any Podman call: --all below acts on whatever store these paths name.
-            if not self.pinned(self.root / 'graph'):
-                raise PublishError('Private Podman store identity changed')
-            if not self.pinned(self.runtime):
-                raise PublishError('Private Podman runtime identity changed')
+            # --all below acts on whatever store these paths name, so each removal is checked.
+            self.check_pins()
             self.require('rm', '--force', '--all', timeout=45)
             if self.require('ps', '--all', '--quiet').strip():
                 raise PublishError('A container remains in the private Podman store')
+            self.check_pins()
             self.require('rmi', '--force', '--all', timeout=45)
             if self.require('images', '--quiet').strip():
                 raise PublishError('An image remains in the private Podman store')
+            self.check_pins()
             self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45)
             shutil.rmtree(self.runtime)
             shutil.rmtree(self.root)

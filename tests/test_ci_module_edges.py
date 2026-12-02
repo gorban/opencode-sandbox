@@ -162,6 +162,34 @@ class SandboxEdgeTests(unittest.TestCase):
                 self.assertEqual(self.destructive_calls(), [])
                 self.assertEqual(store.pins, {})
 
+    def test_a_swap_during_a_removal_stops_the_next_one(self):
+        # Podman is given paths, so the pins are checked again before each destructive call.
+        for during, stopped in (('rm', ['rmi', 'unshare']), ('rmi', ['unshare'])):
+            with self.subTest(during=during):
+                store = self.fresh()
+                graph = self.root / 'graph'
+
+                def swap(command, graph=graph):
+                    os.rename(graph, self.root / 'old-graph')
+                    graph.mkdir()
+                    return 0, b'', b''
+
+                self.podman.answers[during] = swap
+                with self.assertRaisesRegex(PublishError, 'store identity changed'):
+                    store.cleanup()
+                called = self.destructive_calls()
+                self.assertEqual(called[-1], during)
+                for sub in stopped:
+                    self.assertNotIn(sub, called)
+                self.assertEqual(store.pins, {})
+
+    def test_a_missing_store_directory_is_a_publish_error(self):
+        store = self.fresh()
+        os.rename(self.root / 'graph', self.root / 'gone')
+        with self.assertRaisesRegex(PublishError, 'store identity changed'):
+            store.cleanup()
+        self.assertEqual(self.destructive_calls(), [])
+
     def test_pins_are_released_after_cleanup(self):
         store = self.fresh()
         held = list(store.pins.values())
@@ -199,9 +227,15 @@ class SandboxEdgeTests(unittest.TestCase):
             # The measurement container has no /run/user session directory.
             return None if path == Path(f'/run/user/{os.getuid()}') else real_owner(path, private=private)
 
+        real_release = sandbox.Store.release
+
+        def record(store):
+            released.append(store)
+            real_release(store)
+
         with patch.object(sandbox, 'owner_directory', side_effect=session_or_real), \
                 patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
-                patch.object(sandbox.Store, 'release', autospec=True, side_effect=released.append), \
+                patch.object(sandbox.Store, 'release', autospec=True, side_effect=record), \
                 self.assertRaisesRegex(PublishError, 'expected private rootless store'):
             with sandbox.private_store(root):
                 self.fail('unverified store admitted')
