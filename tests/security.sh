@@ -439,6 +439,7 @@ cat > "$T/check-init-tree.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
 $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 PG_INIT=$T/pg-init
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
 die() { echo "\$*"; exit 2; }
@@ -463,6 +464,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
 sleep() { :; }
@@ -554,16 +556,28 @@ check 'unverified password on first start fails before creating the data volume 
   ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 check 'unverified password on first start prevents setup' test "$rc" -ne 0
 : > "$T/argv.log"
-FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
   FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
   bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
 check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
 check 'a matching running Postgres keeps its unused bootstrap password and container' \
   ! grep -qE '^(rm |stop |run |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
+# A server started before this profile and core limit, or under another profile, is not reused.
+for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
+  : > "$T/argv.log"
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:$pg_hardening" \
+    bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
+  check "Postgres under another profile ($pg_hardening) is set up again" test "$rc" -eq 0
+  check "Postgres under another profile ($pg_hardening) is removed" \
+    grep -qx 'rm -f oc-postgres ' <(tr '\000' ' ' < "$T/argv.log")
+  check "Postgres under another profile ($pg_hardening) restarts with the current label" \
+    grep -qF "run -d --name oc-postgres --pod oc --label oc.pg=v3:scram:$pg_fixture_sig:img:seccomp-stub-core0 " \
+    <(tr '\000' ' ' < "$T/argv.log")
+done
 
 for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
   : > "$T/argv.log"
-  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
   check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
@@ -583,6 +597,7 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
 pm() {
@@ -1178,8 +1193,14 @@ check "race: at least one save was published or retained privately" \
 # distrobox-host-exec only log their arguments, and HOME is a scratch directory. A regression (an
 # argument that should be refused but is not) then deletes nothing real.
 mkdir -p "$T/stub" "$T/dhome"
+printf '%s' '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","keyctl"],"action":"SCMP_ACT_ALLOW"}]}' \
+  > "$T/seccomp-default.json"
 cat > "$T/stub/podman" <<EOF
 #!/bin/sh
+# The launcher's seccomp derivation asks for the host default profile; answer with a fixture, unlogged.
+if [ "\${0##*/}" = podman ] && [ "\$*" = 'info --format {{.Host.Security.SECCOMPProfilePath}}' ]; then
+  printf '%s\n' "$T/seccomp-default.json"; exit 0
+fi
 if [ "\${0##*/}" = podman ] && [ "\${1:-}" = --remote=false ]; then
   printf '%s\n' 'host-local Podman' >> "$T/stub.log"
   shift
@@ -2414,7 +2435,14 @@ PYCODE
     cat > "$T/lib.sh" <<EOF
 H=(${H[*]}); pm() { "\${H[@]}" podman "\$@"; }
 AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=\${TEST_LEVEL:-s0:c7,c9} MANAGED_MODE=\${TEST_MANAGED_MODE:-0} SB=\$1; shift
-$(sed -n '/^safe_run() {/,/; }$/p' "$SCRIPT")
+STATE=$T/real-state; readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec; SECCOMP=""
+$(fn host_python)
+$(fn atomic_host_file)
+$(sed -n "/^SECCOMP_PY='/,/^sys.stdout.write.*'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_CHECK_PY='/,/unsafe seccomp profile: \" + path)'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_WRITE_PY='/,/^os.close(handle)'\$/p" "$SCRIPT")
+$(sed -n '/^SECCOMP="" SECCOMP_DIGEST=""/,/^}/p' "$SCRIPT")
+$(fn safe_run)
 $(fn tree_run)
 $(sed -n "/^SANDBOX_TREE_PY=/,/os.makedirs(dest, exist_ok=True)'$/p" "$SCRIPT")
 $(fn init_sandbox_tree)
@@ -2427,6 +2455,7 @@ if [[ \$1 == init_sandbox_tree ]] && declare -F tree_run >/dev/null; then
 fi
 "\$@"
 EOF
+    mkdir -m 700 -p "$T/real-state"
     lib() { bash "$T/lib.sh" "$@"; }
     inbox() {
       local shell_code=$1
@@ -2438,6 +2467,18 @@ EOF
     lib "$T/isb" init_sandbox_tree construct >/dev/null 2>&1
     check "working directory created" [ -d "$T/isb/construct" ]
     check "bridge request spool created" [ -d "$T/isb/.bridge/requests" ]
+    real_keyring_refused() {
+      local out
+      out=$(lib "$T/isb" safe_run --entrypoint sh "$TEST_AGENT_IMG" -c 'ulimit -c; python3 -I -c "
+import ctypes, os, platform
+numbers = {\"x86_64\": (250, 248, 249), \"aarch64\": (219, 217, 218)}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+for number in numbers:  # keyctl, add_key, request_key
+    print(libc.syscall(number, 0, 0, 0, 0, 0), os.strerror(ctypes.get_errno()))
+"' 2>&1) || return 1
+      [[ $out == $'0\n-1 Function not implemented\n-1 Function not implemented\n-1 Function not implemented' ]]
+    }
+    check "real: sandbox containers refuse the keyring calls and have a core limit of 0" real_keyring_refused
     for target in "$T/iv" ../iv; do
       mk; ln -s "$target" "$T/isb/construct"; lib "$T/isb" init_sandbox_tree construct/sub >/dev/null 2>&1
       check "cwd construct -> $target: nothing written on the host" [ "$(ls -A "$T/iv")" = keep ]

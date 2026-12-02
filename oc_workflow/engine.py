@@ -3076,7 +3076,17 @@ class WorkflowEngine:
                 "revoke_run_in_tx must be called inside an active SQLite transaction",
             )
         self.assert_store_not_degraded()
-        return store_revoke_run_in_tx(
+        notify_fn = getattr(self.lease_port, "notify_run_revoked_local_first", None)
+        hook_err: str | None = None
+        if callable(notify_fn):
+            try:
+                try:
+                    hook_err = notify_fn(run_id, reason, conn=conn)
+                except TypeError:
+                    hook_err = notify_fn(run_id, reason)
+            except Exception as exc:
+                hook_err = f"revocation_hook_failed:{type(exc).__name__}"
+        cancelled = store_revoke_run_in_tx(
             conn,
             run_id=run_id,
             actor_id=actor_id,
@@ -3084,6 +3094,17 @@ class WorkflowEngine:
             now_us=now_us,
             lease_port=self.lease_port,
         )
+        if isinstance(hook_err, str) and hook_err:
+            append_audit_log_in_tx(
+                conn,
+                actor=actor_id,
+                action="supervision_revocation_hook_incomplete",
+                target=run_id,
+                outcome="incomplete",
+                detail={"error": hook_err, "reason": reason, "run_id": run_id},
+                now_us=now_us,
+            )
+        return cancelled
 
     def stop_paused_run(
         self,

@@ -509,6 +509,100 @@ host_python() {  # arguments for the host's system Python, which always runs iso
 pm() { "${H[@]}" podman "$@"; }
 sc() { "${H[@]}" systemctl --user "$@"; }
 
+# Sandbox containers run with the host's default seccomp profile minus the kernel keyring calls.
+# The profile is derived from the host's own default, kept content-addressed in host state and
+# checked before every container start, so it follows host updates instead of a shipped copy.
+SECCOMP_PY='import json, sys
+denied = ("add_key", "keyctl", "request_key")
+top_keys = {"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"}
+rule_keys = {"names", "action", "args", "comment", "includes", "excludes", "errnoRet", "errno"}
+import os, stat
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as source:
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        raise SystemExit("the default seccomp profile is not a regular file")
+    profile = json.load(source)
+if not isinstance(profile, dict) or not set(profile) <= top_keys:
+    raise SystemExit("unexpected seccomp profile keys")
+rules = profile.get("syscalls")
+if profile.get("defaultAction") != "SCMP_ACT_ERRNO" or not isinstance(rules, list):
+    raise SystemExit("unexpected seccomp profile layout")
+kept = []
+for rule in rules:
+    if not isinstance(rule, dict) or not set(rule) <= rule_keys:
+        raise SystemExit("unexpected seccomp rule keys")
+    names = rule.get("names")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise SystemExit("unexpected seccomp rule names")
+    names = [name for name in names if name not in denied]
+    if names:
+        kept.append(dict(rule, names=names))
+kept.append({"names": list(denied), "action": "SCMP_ACT_ERRNO", "errnoRet": 38})
+profile["syscalls"] = kept
+sys.stdout.write(json.dumps(profile, sort_keys=True, separators=(",", ":")))'
+SECCOMP_CHECK_PY='import hashlib, os, stat, sys
+path, digest = sys.argv[1:]
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as source:
+    st = os.fstat(source.fileno())
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
+            or st.st_mode & 0o022 or hashlib.sha256(source.read()).hexdigest() != digest):
+        raise SystemExit("unsafe seccomp profile: " + path)'
+SECCOMP_WRITE_PY='import os, sys, tempfile
+target = sys.argv[1]
+data = sys.stdin.buffer.read()
+directory = os.path.dirname(target)
+fd, temporary = tempfile.mkstemp(dir=directory, prefix=".oc-write.")
+try:
+    with os.fdopen(fd, "wb") as output:
+        os.fchmod(output.fileno(), 0o644)
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, target)
+except BaseException:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    raise
+handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(handle)
+os.close(handle)'
+SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY="" HARDENING=""
+# Sets SECCOMP to a profile path checked just now, or fails. HARDENING names the profile digest
+# and core limit; reused sidecars carry it in their config label and are recreated when it differs.
+ensure_seccomp() {
+  local source digest
+  if [[ -z $SECCOMP ]]; then
+    source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
+      && [[ $source == /* && $source != *$'\n'* ]] \
+      || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
+    SECCOMP_BODY=$(host_python -c "$SECCOMP_PY" "$source") \
+      || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
+    digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
+  fi
+  # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
+  host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
+  printf '%s' "$SECCOMP_BODY" | /usr/bin/python3 -I -c "$SECCOMP_WRITE_PY" "$SECCOMP" \
+    && host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" \
+    || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
+}
+
+running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
+  local labels label provider
+  ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
+  labels=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}|{{index .Config.Labels "oc.provider"}}' \
+    "$AGENT" 2>/dev/null) || die "could not inspect the running agent in instance '$ILABEL'"
+  [[ $labels == *'|'* && $labels != *$'\n'* ]] || die "could not inspect the running agent in instance '$ILABEL'"
+  label=${labels%%|*} provider=${labels#*|}
+  # A managed provider session's agent is started by the provider broker and carries no hardening
+  # label; it is reused as before.
+  [[ -n $provider && $provider != '<no value>' ]] && return 0
+  [[ $label == "$HARDENING" ]] \
+    || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
+}
+
 host_input() { # resolve paths in the same filesystem that Podman and systemd use
   local checks
   checks=$(declare -f in_sb trusted_path inspect_pg_init) || return 1
@@ -566,12 +660,18 @@ verify_bridge_stage() {
   HOST_BRIDGE_STAGE=$(shared_host_directory "$BRIDGE_STAGE" 'bridge staging')
 }
 
-safe_run() { pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-  --security-opt=label=disable -v "$SB":/sandbox "$@"; }
+# label=disable: these runs relabel sandbox files that do not carry the sandbox level yet, which a
+# level-confined container cannot do. They run only fixed scripts (python3 -I or sh -c) on /sandbox.
+safe_run() {
+  ensure_seccomp || return 1
+  pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 -v "$SB":/sandbox "$@"
+}
 tree_run() {
+  ensure_seccomp || return 1
   "${H[@]}" timeout -k 5s 70s podman run --rm --network=none --http-proxy=false \
     --timeout=60 --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
-    --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
+    --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
     --entrypoint python3 "$AGENT_IMG" -I -c "$SANDBOX_TREE_PY" "$@" </dev/null
 }
 
@@ -1216,6 +1316,7 @@ fi
 if (( EXEC )); then
   [[ $(cstate "$AGENT") == running ]] \
     || { echo "OpenCode is not running in instance '$ILABEL'. Start it first (${0##*/}${INST:+ -i $INST}) in another terminal." >&2; exit 1; }
+  running_agent_current
   wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT")
   exec "${H[@]}" podman exec -it -e SHELL=/bin/zsh -w "${wd:-/sandbox}" "$AGENT" zsh
 fi
@@ -2667,7 +2768,8 @@ ensure_postgres() {
     fi
   fi
 
-  want_cfg="v3:scram:$sig:$PG_IMAGE"
+  ensure_seccomp || return 1
+  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"
   pg_metadata=$(postgres_container_metadata) || return 1
   pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
   # A fresh server needs all three secrets. A matching running server only refreshes auth files.
@@ -2696,7 +2798,7 @@ ensure_postgres() {
       pm run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
-        --pids-limit=256 --memory=2g \
+        --pids-limit=256 --memory=2g --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$PGVOL":/var/lib/postgresql/data:Z "${pgargs[@]}" \
         --secret "$PGSECRET",type=mount,target=/run/secrets/postgres-password \
         --secret "$PGHBASECRET",type=mount,target=/run/secrets/oc-pg-hba,mode=0444 \
@@ -2757,10 +2859,13 @@ agent_pg_passfile() {
   cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
     || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
   [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
+  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
+  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
+    || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
   mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile is missing; rerun with -p"
   current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --user 0 \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
     --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
     --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile secret is missing; rerun with -p"
@@ -2770,7 +2875,9 @@ agent_pg_passfile() {
 }
 
 ensure_dind() {
-  local want="v1:$DIND_IMG" have state ok=0 pull=() create_labels=()
+  local want have state ok=0 pull=() create_labels=()
+  ensure_seccomp || return 1
+  want="v2:$DIND_IMG:$HARDENING"
   local pod_target=${fresh_pod_target:-${POD:-}}
   if [[ -n ${fresh_pod_target:-} ]]; then
     create_labels=("${fresh_sidecar_labels[@]}" --label oc.role=dind)
@@ -2789,7 +2896,7 @@ ensure_dind() {
       log "Starting docker-in-docker sidecar in pod '$POD' (image $DIND_IMG, storage $DINDVOL)"
       pm run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
         --user podman --device /dev/fuse --device /dev/net/tun --security-opt label=disable \
-        --pids-limit=4096 --memory="$DIND_MEM" \
+        --pids-limit=4096 --memory="$DIND_MEM" --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$DINDVOL":/home/podman/.local/share/containers -v "$DINDRUN":/run/dind:U -v "$SB":/sandbox:ro \
         "$DIND_IMG" sh -c 's=/run/dind/podman.sock; rm -f $s
           podman system service --time=0 unix://$s & i=0
@@ -2803,6 +2910,16 @@ ensure_dind() {
   done
   (( ok )) || { echo "docker-in-docker did not become ready:" >&2; pm logs --tail 15 "$DINDC" >&2; exit 1; }
   echo "docker-in-docker ready: 'docker run --network host ...' shares this pod's network (127.0.0.1)."
+}
+
+dind_attachable() {  # 0: a sidecar started under the current profile and core limit; 1: none
+  local label
+  [[ $(cstate "$DINDC") != none ]] || return 1
+  ensure_seccomp || die "refusing to use docker-in-docker without the sandbox seccomp profile"
+  label=$(pm container inspect --format '{{index .Config.Labels "oc.dind"}}' "$DINDC" 2>/dev/null) \
+    || die "could not inspect docker-in-docker for '$ILABEL'; rerun with -D"
+  [[ $label == "v2:$DIND_IMG:$HARDENING" ]] \
+    || die "docker-in-docker for '$ILABEL' was started under another seccomp profile or core limit; rerun with -D to recreate it"
 }
 
 # Stop a legacy Postgres before any pod publishing/recreation can expose it. The
@@ -2858,6 +2975,9 @@ except (ValueError, TypeError, json.JSONDecodeError) as e:
     print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
 ' "$1" "$2" "$3"
 }
+# A running agent is reused below only if it was started under the current profile and core limit.
+# Check it before any pod or sidecar is recreated or started, so a refusal changes nothing.
+if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate "$AGENT") == running ]]; then running_agent_current; fi
 INHERITED_PG_VERIFIED=0
 if pod_exists; then
   have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}') || die "could not read existing pod port label"
@@ -2983,8 +3103,10 @@ while IFS= read -r n; do [[ -z $n ]] || devargs+=(--device "$n"); done <<<"$fido
 while IFS='|' read -r node name id; do
   [[ -n $node ]] && echo "Security key: $name [$id] -> $node"
 done <<<"$keys"
-# recreate the container only if its run command, policy, or security-key set changed
-cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
+ensure_seccomp || die "refusing to start Chromium without the sandbox seccomp profile"
+# recreate the container only if its run command, policy, security-key set, seccomp profile or
+# core limit changed
+cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes" "$HARDENING"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
 if [[ -n $have_id && ( $have_id != "$want_id" || $have_cfg != "$cfg" ) ]]; then
   log "Chromium image/config changed; recreating container"
   pm rm -f "$CHROME" >/dev/null
@@ -2993,7 +3115,8 @@ fi
 if [[ -z $have_id ]]; then
   # A crash/reboot leaves SingletonLock naming the old pod's hostname; Chromium then refuses the profile.
   # No Chromium container for this instance exists at this point, so clearing the locks is safe.
-  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
+  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
+    -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
      -c 'rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket' >/dev/null 2>&1 || true
   log "Starting Chromium"
   # DAC_OVERRIDE: Chromium's crashpad handler aborts without it under --cap-drop=ALL.
@@ -3007,6 +3130,7 @@ if [[ -z $have_id ]]; then
   pm run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
     --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges \
     --security-opt label=type:oc_chromium.process \
+    --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
     --pids-limit=1024 --memory="$CHROME_MEM" --shm-size=1g \
     -v "$CHROMEVOL":/profile:Z \
     "${devargs[@]}" "${display_args[@]}" \
@@ -3065,7 +3189,7 @@ if (( MANAGED_MODE )); then
   if agent_pg_passfile; then agent_pg=1; fi
   dind_container_arg=""
   dind_run_arg=""
-  if [[ $(cstate "$DINDC") != none ]]; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
+  if dind_attachable; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
   pg_secret_arg=""
   pg_container_arg=""
   if (( agent_pg )); then pg_secret_arg=$PGPASSSECRET pg_container_arg=$PGC; fi
@@ -3110,6 +3234,7 @@ if ! remove_stale_relays "$POD"; then
   die "Could not verify or remove stopped provider relay in instance '$ILABEL'"
 fi
 if [[ $(cstate "$AGENT") == running ]]; then
+  running_agent_current
   log "OpenCode is already running in instance '$ILABEL'; setup is up to date (acting like -n)."
   echo "Open a shell in it with:  ${0##*/}${INST:+ -i $INST} -x"
   release_launch_guards
@@ -3123,15 +3248,17 @@ for v in "${FWD_ENV[@]}"; do [[ -n ${!v:-} ]] && envargs+=(-e "$v"); done
 if (( agent_pg )); then
   envargs+=(--secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 -e PGPASSFILE=/run/secrets/oc-pgpass)
 fi
-if [[ $(cstate "$DINDC") != none ]]; then
+if dind_attachable; then
   envargs+=(-v "$DINDRUN":/run/dind -e DOCKER_HOST=unix:///run/dind/podman.sock
             -e CONTAINER_HOST=unix:///run/dind/podman.sock)
 fi
 log "Preparing OpenCode (instance '$ILABEL') in /sandbox/$CWD"
 # Create while the lifecycle barrier is held; attach only after releasing it.
 # No ':Z' on the shared mounts: relabel_shared already gave them this level (see above).
+ensure_seccomp || die "refusing to start the agent without the sandbox seccomp profile"
 agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
-  --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
+  --label "oc.hardening=$HARDENING" --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
+  --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
   --pids-limit=512 --memory="$AGENT_MEM" \
   -v "$SB":/sandbox \
   -v "$HOMEVOL":/root \
