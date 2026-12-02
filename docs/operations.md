@@ -164,6 +164,9 @@ oc-sandbox -l                               # what is running
 - **An agent gets "Permission denied" on a file in `~/opencode-sandbox`:** the file kept a label from
   elsewhere (for example after `mv` on the host); rerun `oc-sandbox` (any instance, `-n` is enough) to
   relabel.
+- **"OpenCode … was started under another seccomp profile or core limit; exit it, then rerun":** the
+  running agent was started by an earlier `oc-sandbox`, or before a Podman update changed its default
+  seccomp profile. Exit OpenCode in that instance and run the same command again; nothing was changed.
 - **"started under another seccomp profile or core limit; rerun with -p" (or `-D`):** the Postgres or
   docker-in-docker sidecar was started by an earlier `oc-sandbox`, or before a Podman update changed
   its default seccomp profile. Rerun once with `-p` or `-D` to recreate it; its data volume is kept.

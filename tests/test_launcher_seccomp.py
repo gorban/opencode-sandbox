@@ -316,6 +316,14 @@ echo reused
         exec_path = source[source.index("if (( EXEC )); then"):]
         exec_path = exec_path[:exec_path.index("\nfi\n")]
         self.assertLess(exec_path.index("running_agent_current"), exec_path.index("podman exec -it"))
+        # A launch checks a running agent before it recreates or starts the pod or any sidecar.
+        early = ("if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate \"$AGENT\") == running ]]; "
+                 "then running_agent_current; fi")
+        self.assertIn(early, source)
+        for later in ('log "Recreating pod', 'log "Starting Chromium"', "if (( PG )); then\n  ensure_postgres",
+                      "if (( DIND )); then ensure_dind; fi"):
+            with self.subTest(later=later):
+                self.assertLess(source.index(early), source.index(later))
         # Defined before the -x path runs at the top level.
         self.assertLess(source.index("running_agent_current() {"), source.index("if (( EXEC )); then"))
 

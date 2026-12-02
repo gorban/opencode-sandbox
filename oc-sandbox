@@ -2970,6 +2970,9 @@ except (ValueError, TypeError, json.JSONDecodeError) as e:
     print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
 ' "$1" "$2" "$3"
 }
+# A running agent is reused below only if it was started under the current profile and core limit.
+# Check it before any pod or sidecar is recreated or started, so a refusal changes nothing.
+if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate "$AGENT") == running ]]; then running_agent_current; fi
 INHERITED_PG_VERIFIED=0
 if pod_exists; then
   have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}') || die "could not read existing pod port label"
