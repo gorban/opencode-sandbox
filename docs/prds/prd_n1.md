@@ -686,3 +686,5 @@ step.
       `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
       `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
       tick/dispatch execution (deferred from library/controller PR #269).
+  - [ ] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
+        invokes `merge_parallel_branches_deterministic`.
