@@ -982,7 +982,9 @@ class TransportEdgeTests(unittest.TestCase):
         from types import SimpleNamespace
         from oc_openai.responses import INTERACTIVE_STREAM_LIMITS, _StreamEvidence, _verify_tls_close
 
+        # The socket is never connected; it only has to be a real SSLSocket.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         plain, other = socket.socketpair()
         self.addCleanup(other.close)
