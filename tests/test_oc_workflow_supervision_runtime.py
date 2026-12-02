@@ -2,11 +2,14 @@
 
 import json
 import tempfile
+from collections import deque
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from oc_workflow import (
     BUILTIN_FIRSTMATE_SUPERVISOR_ID,
+    BlindCheckVerdict,
     CANARY_LABEL,
     HostMetricsAggregator,
     HostUsageMetadata,
@@ -33,8 +36,17 @@ from oc_workflow import (
     parse_and_validate_supervision_toml,
     reconcile_supervision_dispatch,
 )
+from oc_workflow import supervisor as supervisor_mod
 from oc_workflow.canonical import canonical_json_bytes, canonical_json_str
-from oc_workflow.errors import ERR_METERED_AUTO_ADMIT_FORBIDDEN, WorkflowAuthError
+from oc_workflow.errors import (
+    ERR_METERED_AUTO_ADMIT_FORBIDDEN,
+    WorkflowAuthError,
+    WorkflowDegradedError,
+    WorkflowLeaseError,
+    WorkflowPolicyError,
+    WorkflowSchemaError,
+)
+from oc_workflow.supervision_policy import BlindCheckVerdict, QuotaReservation, System1Verdict
 
 
 def _metered_catalog() -> InMemorySupervisionModelCatalog:
@@ -220,6 +232,10 @@ def _admit_metered(
         limits_digest=req.limits_digest or "",
         confirmed_by="op1",
         confirmed_at_us=clock.wall_us(),
+        candidate_rubric_digest=plan.candidate_rubric_digest,
+        route_pools_digest=plan.route_pools_digest,
+        supervision_policy_digest=plan.supervision_policy_digest,
+        display_summary_sha256=plan.display_summary_sha256,
     )
     adm = admit_supervision_run(
         store=store,
@@ -1474,7 +1490,7 @@ max_reasoning_effort = "low"
         tight_toml = (
             _metered_runtime_toml(auto_resume=False, disclosure=False)
             .replace("max_decisions_spend_microusd = 500000", "max_decisions_spend_microusd = 6000")
-            .replace("max_blind_check_spend_microusd = 500000", "max_blind_check_spend_microusd = 10000")
+            .replace("max_blind_check_spend_microusd = 500000", "max_blind_check_spend_microusd = 20000")
         )
         plan = compile_supervision_plan(
             parse_and_validate_supervision_toml(tight_toml, workflow_id="user/runtime-sup"),
@@ -1489,6 +1505,11 @@ max_reasoning_effort = "low"
                 lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
                 ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
                 run_id = _admit_metered(store, lease_port, clock, plan, "run_sp2_2")
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET cumulative_usage_json = ? WHERE run_id = ?",
+                        (canonical_json_str({"blind_check_spend_microusd": 10_000}), run_id),
+                    )
                 metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
                 metrics.register_lane(lane_key="a", sandbox_addr="sb://a", incarnation_id="ia")
                 sup = ObserveOnlySupervisor(
@@ -1709,6 +1730,760 @@ max_reasoning_effort = "low"
                 )
             finally:
                 store.close()
+
+    def test_wave2b_for_production_out_of_scope_audit_idempotent_upsert_and_blind_cap_drop(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        toml_scoped = _metered_runtime_toml(auto_resume=False, disclosure=False).replace(
+            "[limits]",
+            '[scope]\ntarget_selector = "bound_targets"\nbound_targets = ["l_in"]\nallow_remote_workers = false\n\n[limits]\nmax_open_inbox_items = 1',
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_scoped, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                ledger = InMemoryQuotaLedger(total_budget_microusd=500_000)
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_w2b_rt")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                metrics.register_lane(lane_key="l_in", sandbox_addr="sb://in", incarnation_id="i_in")
+                metrics.register_lane(lane_key="l_out", sandbox_addr="sb://out", incarnation_id="i_out")
+                metrics.register_lane(
+                    lane_key="l_rem",
+                    sandbox_addr="sb://rem",
+                    incarnation_id="i_rem",
+                    remote_worker="worker-remote-1",
+                )
+
+                # 1. ObserveOnlySupervisor.for_production rejects human_input_lease_checker=None.
+                with self.assertRaises(WorkflowPolicyError) as err_prod:
+                    ObserveOnlySupervisor.for_production(
+                        plan=plan,
+                        run_id=run_id,
+                        store=store,
+                        clock=clock,
+                        lease_port=lease_port,
+                        metrics=metrics,
+                        quota_ledger=ledger,
+                        model_catalog=cat,
+                        human_input_lease_checker=None,
+                    )
+                self.assertEqual(err_prod.exception.code, "HUMAN_LEASE_CHECKER_REQUIRED")
+
+                sup = ObserveOnlySupervisor.for_production(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                    human_input_lease_checker=lambda _lk: False,
+                )
+                for lk in ("l_in", "l_out", "l_rem"):
+                    sup.throttler.ensure_lane_audit_schedule(
+                        lk,
+                        n_active=1,
+                        now_boottime_us=clock.boottime_us(),
+                        deterministic_phase_us=900_000_000,
+                    )
+                # 2. Out-of-scope lanes audited once per (lane_key, incarnation_id).
+                sup.run_tick()
+                clock.advance_us(5 * 1_000_000)
+                sup.run_tick()
+                with store.read_conn() as conn:
+                    oos = conn.execute(
+                        "SELECT target, detail_json FROM audit_log WHERE action = 'supervision_lane_out_of_scope'"
+                    ).fetchall()
+                self.assertEqual(len(oos), 2)
+                reasons = {
+                    json.loads(str(r["detail_json"]))["lane_key"]: json.loads(str(r["detail_json"]))["reason"]
+                    for r in oos
+                }
+                self.assertEqual(
+                    reasons,
+                    {"l_out": "not_in_bound_targets", "l_rem": "remote_worker_disallowed"},
+                )
+
+                # 3. Idempotent Tier-B upsert preserves item_revision when content_digest & severity are unchanged.
+                first_id = sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="idem_key",
+                    lane_key="l_in",
+                    target_addr="sb://in",
+                    target_incarnation_id="i_in",
+                    title="Same",
+                    summary_md="Same summary",
+                    evidence={"k": 1},
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertIsNotNone(first_id)
+                clock.advance_us(1_000_000)
+                same_id = sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="idem_key",
+                    lane_key="l_in",
+                    target_addr="sb://in",
+                    target_incarnation_id="i_in",
+                    title="Same",
+                    summary_md="Same summary",
+                    evidence={"k": 1},
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(same_id, first_id)
+                with store.read_conn() as conn:
+                    rev1 = int(
+                        conn.execute(
+                            "SELECT item_revision FROM human_inbox_items WHERE item_id = ?",
+                            (first_id,),
+                        ).fetchone()["item_revision"]
+                    )
+                self.assertEqual(rev1, 1)
+
+                # 4. Blind-check actions return distinct *_inbox_cap_dropped strings when inbox cap is full (cap=1).
+                snap = metrics.capture_snapshot("l_in", human_input_lease_active=False)
+                act_churn, id_churn = sup._apply_observe_only_blind_action(
+                    snap,
+                    BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_nudge_lane",
+                        tool_arg="check_progress",
+                        action_class="check",
+                    ),
+                    forced_churn_escalate=True,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(act_churn, "escalated_workspace_churn_inbox_cap_dropped")
+                self.assertIsNone(id_churn)
+
+                act_esc, id_esc = sup._apply_observe_only_blind_action(
+                    snap,
+                    BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_escalate_human",
+                        tool_arg="lane_stalled",
+                        action_class="escalate",
+                    ),
+                    forced_churn_escalate=False,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(act_esc, "escalated_human_inbox_cap_dropped")
+                self.assertIsNone(id_esc)
+
+                act_down, id_down = sup._apply_observe_only_blind_action(
+                    snap,
+                    BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_wake_orchestrator",
+                        tool_arg="lane_stalled",
+                        action_class="escalate",
+                    ),
+                    forced_churn_escalate=False,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(act_down, "downgraded_advisory_inbox_cap_dropped")
+                self.assertIsNone(id_down)
+            finally:
+                store.close()
+
+    def test_wave2b_budget_vs_ledger_outage_dismissal_full_inbox_retry_and_auto_recovery(self) -> None:
+        from oc_workflow.supervision_policy import QuotaLedgerPort
+
+        class _ToggleLedger(InMemoryQuotaLedger):
+            def __init__(self) -> None:
+                super().__init__(total_budget_microusd=500_000)
+                self.fail_outage = False
+                self.exhausted = False
+
+            def has_headroom(self, route_id: str, needed_microusd: int) -> bool:
+                if self.fail_outage:
+                    raise RuntimeError("ledger backend down")
+                if self.exhausted:
+                    return False
+                return super().has_headroom(route_id, needed_microusd)
+
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        toml_cap1 = _metered_runtime_toml(auto_resume=False, disclosure=False).replace(
+            "[limits]",
+            "[limits]\nmax_open_inbox_items = 1",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_cap1, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                ledger: QuotaLedgerPort = _ToggleLedger()
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_w2b_rec")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+                ev = _FnEvaluator(
+                    lambda _r, _p: TransportCallResult(
+                        raw_body_bytes=canonical_json_bytes({"choice": "healthy", "alert_score": 0.1}),
+                        host_usage=HostUsageMetadata(input_tokens=100, output_tokens=10),
+                    )
+                )
+                sup = ObserveOnlySupervisor.for_production(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                    evaluator=ev,
+                    human_input_lease_checker=lambda _lk: False,
+                )
+                sup.throttler.ensure_lane_audit_schedule(
+                    "l1",
+                    n_active=1,
+                    now_boottime_us=clock.boottime_us(),
+                    deterministic_phase_us=900_000_000,
+                )
+                # Put l1 into ambiguous stall (Stage 0B) so System-1 is invoked.
+                clock.advance_us(700 * 1_000_000)
+
+                # Fill inbox with a high-severity stuck_lane_escalation so P3-2 proves notice does NOT latch when dropped!
+                blocker_id = sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="blocker",
+                    lane_key="l1",
+                    target_addr="sb://1",
+                    target_incarnation_id="i1",
+                    title="Blocker",
+                    summary_md="Blocks cap=1",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertIsNotNone(blocker_id)
+
+                # 1. Ledger outage while inbox full -> dropped, NOT latched!
+                assert isinstance(ledger, _ToggleLedger)
+                ledger.fail_outage = True
+                out_drop = sup.run_tick()
+                self.assertEqual(out_drop[0].system1_verdict.abstain_reason, "quota_ledger_error")
+                self.assertNotIn("system1", sup._notified_ledger_unavailable)
+
+                # Free the inbox slot -> next tick succeeds in posting ledger_unavailable notice and latches it!
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE human_inbox_items SET status = 'resolved' WHERE item_id = ?",
+                        (blocker_id,),
+                    )
+                clock.advance_us(5 * 1_000_000)
+                sup.run_tick()
+                self.assertIn("system1", sup._notified_ledger_unavailable)
+                with store.read_conn() as conn:
+                    ledger_item = conn.execute(
+                        "SELECT item_id, kind, severity, status FROM human_inbox_items WHERE dedupe_key = 'ledger_unavailable:system1'"
+                    ).fetchone()
+                self.assertIsNotNone(ledger_item)
+                self.assertEqual(ledger_item["kind"], "advisory")
+                self.assertEqual(ledger_item["severity"], "high")
+                self.assertEqual(ledger_item["status"], "open")
+
+                # 2. Operator resolves/dismisses notice while still down -> subsequent tick MUST respect dismissal and NOT re-post!
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE human_inbox_items SET status = 'resolved' WHERE item_id = ?",
+                        (ledger_item["item_id"],),
+                    )
+                clock.advance_us(5 * 1_000_000)
+                sup.run_tick()
+                with store.read_conn() as conn:
+                    open_ledger_cnt = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE dedupe_key = 'ledger_unavailable:system1' AND status = 'open'"
+                    ).fetchone()["cnt"]
+                self.assertEqual(open_ledger_cnt, 0)
+
+                # 3. Budget exhaustion posts distinct budget_exhausted notice, then recovery auto-resolves both & clears latches!
+                ledger.fail_outage = False
+                ledger.exhausted = True
+                clock.advance_us(5 * 1_000_000)
+                sup.run_tick()
+                self.assertIn("system1", sup._notified_budget_exhausted)
+                with store.read_conn() as conn:
+                    bud_item = conn.execute(
+                        "SELECT item_id, kind, status FROM human_inbox_items WHERE dedupe_key = 'budget_exhausted:system1'"
+                    ).fetchone()
+                self.assertIsNotNone(bud_item)
+                self.assertEqual(bud_item["kind"], "budget_exhausted")
+                self.assertEqual(bud_item["status"], "open")
+
+                # Recover ledger & budget -> System-1 evaluates -> auto-resolves open notice & clears latches!
+                ledger.exhausted = False
+                clock.advance_us(5 * 1_000_000)
+                out_ok = sup.run_tick()
+                self.assertEqual(out_ok[0].system1_verdict.kind, VerdictKind.EVALUATED)
+                self.assertNotIn("system1", sup._notified_budget_exhausted)
+                self.assertNotIn("system1", sup._notified_ledger_unavailable)
+                with store.read_conn() as conn:
+                    bud_after = conn.execute(
+                        "SELECT status FROM human_inbox_items WHERE item_id = ?",
+                        (bud_item["item_id"],),
+                    ).fetchone()["status"]
+                    rec_actions = [
+                        r["action"]
+                        for r in conn.execute(
+                            "SELECT action FROM audit_log WHERE action IN ('supervision_budget_recovered', 'supervision_ledger_recovered')"
+                        ).fetchall()
+                    ]
+                self.assertEqual(bud_after, "auto_resolved")
+                self.assertIn("supervision_budget_recovered", rec_actions)
+                self.assertIn("supervision_ledger_recovered", rec_actions)
+            finally:
+                store.close()
+
+    def test_wave2b_restart_dispatch_headroom_parity_refuses_sub_unit_remainder(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _metered_runtime_toml(auto_resume=True, disclosure=False),
+                workflow_id="user/runtime-sup",
+            ),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        self.assertGreater(plan.min_decisions_unit_cost_microusd, 1)
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_w2b_hr")
+                # Set spent to (cap - 1), which is < cap (old Wave 2A check would auto-resume),
+                # but spent + min_decisions_unit_cost_microusd > cap -> Wave 2B refuses auto-resume!
+                cap = plan.spec.limits.max_decisions_spend_microusd
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET cumulative_usage_json = ? WHERE run_id = ?",
+                        (canonical_json_str({"decisions_spend_microusd": cap - 1}), run_id),
+                    )
+                staging = WorkflowStagingManager(state_dir)
+                rc = WorkflowRestartController(
+                    store=store,
+                    staging=staging,
+                    lease_port=lease_port,
+                    clock=clock,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=500_000),
+                )
+                boot = rc.boot_workflow_engine()
+                self.assertNotIn(run_id, boot.auto_resumed_run_ids)
+                self.assertIn(run_id, boot.paused_run_ids)
+            finally:
+                store.close()
+
+    def test_wave2b_ports_and_supervisor_remaining_branch_edges(self) -> None:
+        clock = SupervisionFakeClock()
+        cat = _metered_catalog()
+        toml_cap1 = _metered_runtime_toml(auto_resume=False, disclosure=False).replace(
+            "[limits]",
+            "[limits]\nmax_open_inbox_items = 1",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_cap1, workflow_id="user/runtime-sup"),
+            model_catalog=cat,
+            skill_bytes=b"# s",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+                # 1. InMemoryWorkflowLeasePort refuses supervision mint_operator_lease with bad display_summary_sha256.
+                req = plan.build_lease_request(
+                    run_id="run_bad_disp",
+                    instance_name="default",
+                    owner_principal="op1",
+                    owner_role="operator",
+                    requested_ttl_us=3_600_000_000,
+                )
+                bad_disp = OperatorDisplayConfirmation(
+                    workflow_plan_digest=req.workflow_plan_digest,
+                    spec_digest=req.spec_digest,
+                    reachable_effects=req.reachable_effects,
+                    route_kind=req.route_kind,
+                    run_parameters_digest=req.run_parameters_digest,
+                    limits_digest=req.limits_digest or "",
+                    confirmed_by="op1",
+                    confirmed_at_us=clock.wall_us(),
+                    candidate_rubric_digest=plan.candidate_rubric_digest,
+                    route_pools_digest=plan.route_pools_digest,
+                    supervision_policy_digest=plan.supervision_policy_digest,
+                    display_summary_sha256="0" * 64,
+                )
+                with self.assertRaises(WorkflowAuthError):
+                    with store.write_tx() as conn:
+                        lease_port.mint_operator_lease(
+                            conn,
+                            Principal(Role.OPERATOR, "op1", channel="local_cli_attended"),
+                            req,
+                            display_confirmation=bad_disp,
+                            now_us=clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
+                        )
+
+                run_id = _admit_metered(store, lease_port, clock, plan, "run_sup_edges")
+                metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+
+                class _ReserveErrorLedger(InMemoryQuotaLedger):
+                    def __init__(self) -> None:
+                        super().__init__(total_budget_microusd=500_000)
+                        self.raise_on_reserve = False
+
+                    def reserve(self, *, idempotency_key: str, route_id: str, max_cost_microusd: int):
+                        if self.raise_on_reserve:
+                            raise RuntimeError("reserve failure")
+                        return super().reserve(
+                            idempotency_key=idempotency_key,
+                            route_id=route_id,
+                            max_cost_microusd=max_cost_microusd,
+                        )
+
+                ledger = _ReserveErrorLedger()
+                sup = ObserveOnlySupervisor.for_production(
+                    plan=plan,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=metrics,
+                    quota_ledger=ledger,
+                    model_catalog=cat,
+                    verifier=_FnVerifier(
+                        lambda _r, _p: TransportCallResult(raw_body_bytes=b"{invalid-json")
+                    ),
+                    human_input_lease_checker=lambda _lk: False,
+                )
+                snap = metrics.capture_snapshot("l1", human_input_lease_active=False)
+
+                # 2. Blind check transport/parse abstain -> blind_check_abstained (does NOT notify budget or ledger).
+                bv_bad, act_bad, _, _ = sup._run_blind_check_and_score(
+                    snap,
+                    run_origin="triggered_leading",
+                    audit_stratum="triggered_leading",
+                    s1_verdict=None,
+                    inclusion=None,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(bv_bad.kind, VerdictKind.ABSTAIN)
+                self.assertEqual(act_bad, "blind_check_abstained")
+
+                # 3. Blind check reserve() raising -> quota_ledger_error -> blind_check_ledger_unavailable + ledger notice.
+                ledger.raise_on_reserve = True
+                bv_err, act_err, _, _ = sup._run_blind_check_and_score(
+                    snap,
+                    run_origin="triggered_leading",
+                    audit_stratum="triggered_leading",
+                    s1_verdict=None,
+                    inclusion=None,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(bv_err.abstain_reason, "quota_ledger_error")
+                self.assertEqual(act_err, "blind_check_ledger_unavailable")
+                self.assertIn("blind_check", sup._notified_ledger_unavailable)
+
+                # 4. Budget exhausted when inbox cap=1 is already full -> returns None and does NOT latch.
+                sup._upsert_tier_b_item(
+                    kind="stuck_lane_escalation",
+                    severity="high",
+                    dedupe_key="cap_block",
+                    lane_key="l1",
+                    target_addr="sb://1",
+                    target_incarnation_id="i1",
+                    title="Block",
+                    summary_md="Block",
+                    evidence={},
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertIsNone(
+                    sup._notify_budget_exhausted(call_kind="blind_check", now_wall_us=clock.wall_us())
+                )
+                self.assertNotIn("blind_check", sup._notified_budget_exhausted)
+            finally:
+                store.close()
+
+
+def _decision(choice: str) -> TransportCallResult:
+    return TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": choice}))
+
+
+class _GrantlessLedger(InMemoryQuotaLedger):
+    """Reports headroom but admits nothing, as a ledger whose budget moved between the two calls."""
+
+    def reserve(self, *, idempotency_key: str, route_id: str, max_cost_microusd: int) -> QuotaReservation:
+        return QuotaReservation(admitted=False, reason="total_budget_exhausted")
+
+
+class _BrokenLedger(InMemoryQuotaLedger):
+    def has_headroom(self, route_id: str, needed_microusd: int) -> bool:
+        raise RuntimeError("ledger offline")
+
+
+class _PortWithoutGetter(InMemoryWorkflowLeasePort):
+    get_grant = None
+
+
+class TestSupervisorEdges(unittest.TestCase):
+    """Refusals, guards and tick branches of ObserveOnlySupervisor the scenarios above do not reach."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.clock = SupervisionFakeClock()
+        self.state_dir = Path(scratch.name) / "state"
+        self.state_dir.mkdir(mode=0o700)
+        self.store = open_workflow_store(self.state_dir, now_us=self.clock.wall_us())
+        self.addCleanup(self.store.close)
+        self.lease_port = InMemoryWorkflowLeasePort(daemon_incarnation="a" * 64)
+        self.cat = _metered_catalog()
+        spec = parse_and_validate_supervision_toml(_metered_runtime_toml(), workflow_id="user/runtime-sup")
+        self.plan = compile_supervision_plan(spec, model_catalog=self.cat, skill_bytes=b"# s")
+        self.run_id = _admit_metered(self.store, self.lease_port, self.clock, self.plan, "run_edges")
+        self.metrics = HostMetricsAggregator(store=self.store, clock=self.clock, run_id=self.run_id)
+        self.metrics.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
+        self.op = OperatorSession(principal_id="op1", session_id="sess1")
+        self.actor = Principal(Role.OPERATOR, "host_daemon_startup", channel="host_internal")
+
+    def sup(self, *, evaluator=None, verifier=None, ledger=None, **kwargs) -> ObserveOnlySupervisor:
+        kwargs.setdefault("model_catalog", self.cat)
+        return ObserveOnlySupervisor(
+            plan=self.plan, run_id=self.run_id, store=self.store, clock=self.clock, lease_port=self.lease_port,
+            metrics=self.metrics, quota_ledger=ledger or InMemoryQuotaLedger(total_budget_microusd=500_000),
+            evaluator=evaluator or _FnEvaluator(lambda _r, _q: _decision("healthy")),
+            verifier=verifier or _FnVerifier(lambda _r, _q: TransportCallResult(raw_body_bytes=canonical_json_bytes(
+                {"text": "", "tool_calls": [{"name": "health_record_ok", "arguments": {}}]}))),
+            **kwargs)
+
+    def snap(self, **changes):
+        return replace(self.metrics.capture_snapshot("l1", human_input_lease_active=False), **changes)
+
+    def now(self) -> dict[str, int]:
+        return {"now_boot_us": self.clock.boottime_us(), "now_wall_us": self.clock.wall_us()}
+
+    def dispatch(self, dispatch_id: str, status: str) -> None:
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO supervision_dispatch_log (
+                    dispatch_id, run_id, lane_key, call_kind, route_id, reasoning_effort, status,
+                    reservation_id, reserved_microusd, actual_cost_microusd, settlement_status,
+                    boot_id, created_at_us, updated_at_us
+                ) VALUES (?, ?, 'l1', 'system1', 'decisions:haiku', 'low', ?, NULL, 5000, NULL, 'pending', 'b', 1, 1)
+                """,
+                (dispatch_id, self.run_id, status))
+
+    def test_stored_target_scope_must_parse(self) -> None:
+        parse = supervisor_mod._parse_run_target_scope
+        for raw in (None, "[]", '{"target_selector": "all"}',
+                    '{"target_selector": "bound_targets", "bound_targets": [1]}',
+                    '{"target_selector": "launched_targets", "allow_remote_workers": 1}'):
+            with self.subTest(raw=raw), self.assertRaises(WorkflowPolicyError) as raised:
+                parse({"effective_target_scope_json": raw})
+            self.assertEqual(raised.exception.code, "INVALID_SCOPE")
+
+    def test_a_degraded_store_halts_admission_reconciliation_and_ticks(self) -> None:
+        sup = self.sup()
+        (self.state_dir / ".coord_degraded").write_text("degraded\n", encoding="utf-8")
+        calls = (
+            lambda: admit_supervision_run(store=self.store, lease_port=self.lease_port, clock=self.clock,
+                                          plan=self.plan, run_id="run_more", instance_name="default",
+                                          owner_principal="op1", owner_role="operator", requested_ttl_us=1),
+            lambda: reconcile_supervision_dispatch(store=self.store, operator_session=self.op, run_id=self.run_id,
+                                                   quota_ledger=InMemoryQuotaLedger(), clock=self.clock),
+            sup.run_tick)
+        for call in calls:
+            with self.assertRaises(WorkflowDegradedError):
+                call()
+
+    def test_builtin_supervisor_is_readmitted_when_its_run_cannot_be_reused(self) -> None:
+        with self.assertRaises(WorkflowAuthError):
+            ensure_builtin_supervisor_running(store=self.store, lease_port=self.lease_port, clock=self.clock,
+                                              actor=Principal(Role.JOB, "job-1"))
+        first = ensure_builtin_supervisor_running(store=self.store, lease_port=self.lease_port, clock=self.clock,
+                                                  actor=self.actor, instance_name="first")
+        self.lease_port.revoke_lease(self.actor, first.run_id, "test")
+        second = ensure_builtin_supervisor_running(store=self.store, lease_port=self.lease_port, clock=self.clock,
+                                                   actor=self.actor, instance_name="second")
+        self.assertNotEqual(second.run_id, first.run_id)
+        self.clock.advance_us(2 * 86_400_000_000)
+        third = ensure_builtin_supervisor_running(store=self.store, lease_port=self.lease_port, clock=self.clock,
+                                                  actor=self.actor, instance_name="third")
+        self.assertNotIn(third.run_id, (first.run_id, second.run_id))
+        grantless = _PortWithoutGetter(daemon_incarnation="b" * 64)
+        fourth = ensure_builtin_supervisor_running(store=self.store, lease_port=grantless, clock=self.clock,
+                                                   actor=self.actor, instance_name="fourth")
+        self.assertNotIn(fourth.run_id, (first.run_id, second.run_id, third.run_id))
+
+    def test_reconciliation_needs_a_known_run_and_keeps_reasons_while_work_is_pending(self) -> None:
+        with self.assertRaises(WorkflowSchemaError):
+            reconcile_supervision_dispatch(store=self.store, operator_session=self.op, run_id="run_unknown",
+                                           quota_ledger=InMemoryQuotaLedger(), clock=self.clock)
+        self.dispatch("d_uncertain", "uncertain")
+        self.dispatch("d_flight", "in_flight")
+        result = reconcile_supervision_dispatch(store=self.store, operator_session=self.op, run_id=self.run_id,
+                                                quota_ledger=InMemoryQuotaLedger(), clock=self.clock)
+        self.assertEqual((result.settled_dispatch_count, result.remaining_pause_reasons, result.status),
+                         (1, (), "running"))
+
+    def test_ticks_need_a_running_run(self) -> None:
+        sup = self.sup()
+        self.assertIs(sup.fault_coalescer, sup._fault_coalescer)
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_runs SET status = 'paused', pause_reasons_json = ? WHERE run_id = ?",
+                         ('["operator_paused"]', self.run_id))
+        with self.assertRaises(WorkflowLeaseError):
+            sup.run_tick()
+
+    def test_route_selection_skips_unknown_routes_and_failing_ledgers(self) -> None:
+        empty = InMemorySupervisionModelCatalog(())
+        verdict = self.sup(model_catalog=empty)._invoke_system1_with_guards(self.snap(), use_kind="live",
+                                                                            **self.now())
+        self.assertEqual(verdict.abstain_reason, "quota_exhausted")
+        verdict = self.sup(ledger=_BrokenLedger())._invoke_system1_with_guards(self.snap(), use_kind="live",
+                                                                               **self.now())
+        self.assertEqual(verdict.abstain_reason, "quota_ledger_error")
+
+    def test_ledger_refusals_after_selection_notify_budget_exhaustion(self) -> None:
+        sup = self.sup(ledger=_GrantlessLedger())
+        verdict = sup._invoke_system1_with_guards(self.snap(), use_kind="live", **self.now())
+        self.assertEqual(verdict.abstain_reason, "quota_exhausted")
+        blind, action, _, _ = sup._run_blind_check_and_score(
+            self.snap(), run_origin="triggered_leading", audit_stratum="triggered_leading", s1_verdict=None,
+            inclusion=None, now_wall_us=self.clock.wall_us())
+        self.assertEqual(blind.abstain_reason, "quota_exhausted")
+        self.assertEqual(sup._notified_budget_exhausted, {"system1", "blind_check"})
+
+    def test_tier0_tool_loops_and_ambiguous_signals(self) -> None:
+        sup = self.sup()
+        t0 = self.plan.spec.tier0
+        self.assertEqual(sup._evaluate_hard_tier0(self.snap(max_repeated_failing_tool_count=t0.repeated_tool_call_k),
+                                                  now_mono_us=self.clock.monotonic_us()), ("tier0_tool_loop", False))
+        for changes in ({"consecutive_broker_errors": 2}, {"max_repeated_failing_tool_count": 2},
+                        {"ping_pong_rounds": t0.ambiguous_ping_pong_k}):
+            with self.subTest(changes=changes):
+                self.assertTrue(sup._is_ambiguous_tier0(self.snap(**changes)))
+        self.assertFalse(sup._is_ambiguous_tier0(self.snap()))
+
+    def test_excerpts_come_only_from_an_allowed_source(self) -> None:
+        for provided in (None, ("text", "hook_stdout")):
+            with self.subTest(provided=provided):
+                sup = self.sup(lane_excerpt_provider=lambda _lane, value=provided: value)
+                self.assertEqual(sup._resolve_system1_excerpt(self.snap(), route_id="decisions:haiku",
+                                                              use_kind="live", allow_excerpt=True), (None, None))
+
+    def test_anti_suppression_recheck_edges(self) -> None:
+        sup = self.sup()
+        entry = self.plan.spec.system1.route_pool.entries[0]
+        healthy = System1Verdict(kind=VerdictKind.EVALUATED, route_id=entry.route_id,
+                                 reasoning_effort=entry.reasoning_effort, label="healthy", action_class="none")
+        recheck = {"verdict": healthy, "had_excerpt": True, "snapshot": self.snap(), "entry": entry,
+                   "cat": self.cat.get_route(entry.route_id), "use_kind": "live",
+                   "now_boot_us": self.clock.boottime_us(), "now_wall_us": self.clock.wall_us()}
+        self.assertIs(sup._maybe_recheck_metrics_only(**recheck), healthy)
+        sup._s1_call_timestamps.extend([self.clock.boottime_us()] * self.plan.spec.limits.max_decisions_calls_per_hour)
+        self.assertEqual(sup._maybe_recheck_metrics_only(**recheck).abstain_reason,
+                         "anti_suppression_recheck_unavailable")
+
+    def test_canary_hits_older_than_an_hour_are_forgotten(self) -> None:
+        sup = self.sup()
+        sup._record_canary_trip(self.snap(), now_boot_us=self.clock.boottime_us(), now_wall_us=self.clock.wall_us())
+        self.clock.advance_us(3600 * 1_000_000)
+        hits = sup._record_canary_trip(self.snap(), now_boot_us=self.clock.boottime_us(),
+                                       now_wall_us=self.clock.wall_us())
+        self.assertEqual(hits, 1)
+
+    def test_freshness_guard_suppression_reasons(self) -> None:
+        nudge = BlindCheckVerdict(kind=VerdictKind.EVALUATED, tool="health_nudge_lane", action_class="check",
+                                  route_id="openai:verifier", reasoning_effort="medium")
+        sup = self.sup()
+        guard = sup._evaluate_freshness_guard
+        wall = self.clock.wall_us()
+        self.assertEqual(guard(self.snap(incarnation_id="i0"), nudge, now_wall_us=wall)[2], "incarnation_changed")
+        older = self.snap()
+        self.metrics.record_class_a_progress("l1", kind="stage_advance")
+        self.assertEqual(guard(older, nudge, now_wall_us=wall)[2], "freshness_suppressed_host_progress")
+        leased = self.sup(human_input_lease_checker=lambda _lane: True)
+        self.assertEqual(leased._evaluate_freshness_guard(self.snap(), nudge, now_wall_us=wall)[2],
+                         "human_input_lease_active")
+        probe = _FakeWorkspaceProbe()
+        self.metrics._workspace_probe = probe
+        self.metrics.maybe_probe_workspace("l1")
+        self.assertEqual(guard(self.snap(), nudge, now_wall_us=wall), (False, False, "no_workspace_delta"))
+
+    def test_full_check_slots_cap_blind_checks_and_uniform_audits(self) -> None:
+        sup = self.sup()
+        while sup.throttler.acquire_check_slot():
+            pass
+        blind, action, item, suppressed = sup._run_blind_check_and_score(
+            self.snap(), run_origin="triggered_leading", audit_stratum="triggered_leading", s1_verdict=None,
+            inclusion=None, now_wall_us=self.clock.wall_us())
+        self.assertEqual((blind.abstain_reason, action, item, suppressed), ("concurrency_cap", "concurrency_capped",
+                                                                            None, False))
+        sup.throttler.ensure_lane_audit_schedule("l1", n_active=1, now_boottime_us=self.clock.boottime_us(),
+                                                 deterministic_phase_us=0)
+        self.assertEqual(sup._run_scheduled_audits(("l1",), {"l1": self.snap()}, **self.now()), [])
+        leased = {"l1": self.snap(human_input_lease_active=True)}
+        self.assertEqual(sup._run_scheduled_audits(("l1",), leased, **self.now()), [])
+
+    def test_trailing_edge_runs_a_blind_check(self) -> None:
+        sup = self.sup()
+        wall = self.clock.wall_us
+        sup.throttler.submit_system1_alert("l1", now_boottime_us=self.clock.boottime_us(), now_wall_us=wall())
+        sup.throttler.submit_system1_alert("l1", now_boottime_us=self.clock.boottime_us(), now_wall_us=wall())
+        self.clock.advance_us(self.plan.spec.limits.throttle_period_s * 1_000_000)
+        out = sup._tick_non_hard_lane(self.snap(), **self.now())
+        self.assertEqual((out.stage, out.blind_verdict.tool), ("triggered_trailing", "health_record_ok"))
+
+    def test_repeated_canary_on_a_throttled_lane_is_coalesced(self) -> None:
+        def evaluate(_route, req):
+            return _decision(CANARY_LABEL if req.get("include_canary") else "healthy")
+
+        sup = self.sup(evaluator=_FnEvaluator(evaluate),
+                       lane_excerpt_provider=lambda _lane: ("stderr", "safe_run_stderr"))
+        boot = self.clock.boottime_us()
+        sup.throttler.submit_system1_alert("l1", now_boottime_us=boot, now_wall_us=self.clock.wall_us())
+        sup._canary_hit_timestamps["l1"] = deque([boot - 1])
+        out = sup._tick_non_hard_lane(self.snap(stall_seconds=self.plan.spec.tier0.ambiguous_stall_s), **self.now())
+        self.assertEqual((out.stage, out.action), ("throttler", "coalesced"))
+
+    def test_an_alert_on_a_throttled_lane_is_coalesced(self) -> None:
+        sup = self.sup(evaluator=_FnEvaluator(lambda _r, _q: _decision("suspected_stall")))
+        sup.throttler.submit_system1_alert("l1", now_boottime_us=self.clock.boottime_us(),
+                                           now_wall_us=self.clock.wall_us())
+        out = sup._tick_non_hard_lane(self.snap(stall_seconds=self.plan.spec.tier0.ambiguous_stall_s), **self.now())
+        self.assertEqual((out.stage, out.action, out.system1_verdict.label), ("throttler", "coalesced",
+                                                                             "suspected_stall"))
+
+    def test_a_tick_inside_wake_grace_only_flushes_rollups(self) -> None:
+        sup = self.sup()
+        sup.throttler.ensure_lane_audit_schedule("l1", n_active=1, now_boottime_us=self.clock.boottime_us(),
+                                                 deterministic_phase_us=900_000_000)
+        sup.run_tick()
+        self.clock.simulate_host_sleep_us(120 * 1_000_000)
+        self.assertEqual(sup.run_tick(), [])
 
 
 if __name__ == "__main__":

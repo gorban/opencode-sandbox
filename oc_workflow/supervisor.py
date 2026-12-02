@@ -21,7 +21,6 @@ from oc_workflow.canonical import (
 )
 from oc_workflow.errors import (
     ERR_METERED_AUTO_ADMIT_FORBIDDEN,
-    ERR_SUPERVISION_DISPATCH_RECONCILE,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
@@ -95,6 +94,7 @@ _ACTION_RANK: Mapping[ActionClass, int] = {"none": 0, "check": 1, "escalate": 2}
 _SEVERITY_RANK: Mapping[str, int] = {"low": 0, "normal": 1, "high": 2, "critical": 3}
 _REASON_SUPERVISION_DISPATCH_RECONCILE = "supervision_dispatch_reconcile"
 _REASON_QUOTA_EXHAUSTED = "quota_exhausted"
+_LEDGER_ERROR_REASONS = frozenset({"quota_ledger_error", "quota_reservation_mismatch"})
 _ACTOR_SUPERVISOR = "host:supervisor"
 _DEGRADED_MARKER = ".coord_degraded"
 _MSG_STORE_DEGRADED = "Store is degraded"
@@ -344,7 +344,7 @@ def admit_supervision_run(
             "max_spend_microusd": plan.spec.limits.max_decisions_spend_microusd,
         },
         "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
-        "nudge_caps": {"max_per_target_per_hour": 0, "max_total": 0},
+        "nudge_caps": json.loads(lease_req.nudge_caps_json),
     }
     with store.write_tx() as conn:
         if operator_session is not None and display_confirmation is not None:
@@ -606,7 +606,24 @@ class ObserveOnlySupervisor:
         self._canary_suppressed_incarnations: set[tuple[str, str]] = set()
         self._last_s1_alert_scores: dict[str, float] = {}
         self._notified_budget_exhausted: set[str] = set()
+        self._notified_ledger_unavailable: set[str] = set()
         self._dropped_inbox_dedupe_keys: set[str] = set()
+        self._audited_out_of_scope_lanes: set[tuple[str, str]] = set()
+
+    @classmethod
+    def for_production(
+        cls,
+        *,
+        human_input_lease_checker: Callable[[str], bool] | None,
+        **kwargs: Any,
+    ) -> "ObserveOnlySupervisor":
+        """Production constructor requiring an explicit human_input_lease_checker."""
+        if human_input_lease_checker is None or not callable(human_input_lease_checker):
+            raise WorkflowPolicyError(
+                "HUMAN_LEASE_CHECKER_REQUIRED",
+                "ObserveOnlySupervisor.for_production requires an explicit human_input_lease_checker",
+            )
+        return cls(human_input_lease_checker=human_input_lease_checker, **kwargs)
 
     def _restore_s1_hourly_window(
         self, *, boot_id: str, now_wall_us: int, now_boot_us: int
@@ -644,14 +661,10 @@ class ObserveOnlySupervisor:
             run = conn.execute(
                 "SELECT * FROM workflow_runs WHERE run_id = ?", (self._run_id,)
             ).fetchone()
+            # A running row's pause_reasons_json is exactly '[]' (workflow_runs CHECK uses equality
+            # for non-paused rows), so a supervision_dispatch_reconcile pause always stops here.
             if run is None or str(run["status"]) != "running":
                 raise WorkflowLeaseError("RUN_NOT_RUNNING", f"Supervision run {self._run_id!r} is not running")
-            reasons = json.loads(str(run["pause_reasons_json"]))
-            if _REASON_SUPERVISION_DISPATCH_RECONCILE in reasons:
-                raise WorkflowPolicyError(
-                    ERR_SUPERVISION_DISPATCH_RECONCILE,
-                    f"Run {self._run_id!r} requires supervision_dispatch_reconcile",
-                )
             self._lease_port.verify_active_lease(
                 conn,
                 run_id=self._run_id,
@@ -670,25 +683,38 @@ class ObserveOnlySupervisor:
 
     def _select_pool_route(
         self, pool: RoleRoutePool, *, call_kind: Literal["system1", "blind_check"]
-    ) -> tuple[RoutePoolEntry, ModelCatalogEntry] | None:
+    ) -> tuple[
+        Literal["ok", "budget_exhausted", "ledger_unavailable"],
+        RoutePoolEntry | None,
+        ModelCatalogEntry | None,
+    ]:
         """Host-selected coupled (route_id, reasoning_effort) failover across pool."""
+        saw_ledger_error = False
+        min_unit = (
+            self._plan.min_decisions_unit_cost_microusd
+            if call_kind == "system1"
+            else self._plan.min_blind_check_unit_cost_microusd
+        )
         for entry in pool.entries:
             cat = self._catalog.get_route(entry.route_id)
             if cat is None:
                 continue
             if cat.egress_kind == "local_offline":
-                return entry, cat
-            needed = max(1, cat.estimated_unit_cost_microusd)
+                return "ok", entry, cat
+            needed = max(1, cat.estimated_unit_cost_microusd, min_unit)
             if not run_has_lease_spend_headroom(
                 self._store, run_id=self._run_id, call_kind=call_kind, needed_microusd=needed
             ):
                 continue
             try:
                 if self._quota_ledger.has_headroom(entry.route_id, needed):
-                    return entry, cat
+                    return "ok", entry, cat
             except Exception:
+                saw_ledger_error = True
                 continue
-        return None
+        if saw_ledger_error:
+            return "ledger_unavailable", None, None
+        return "budget_exhausted", None, None
 
     def _displace_lower_severity_inbox_item_in_tx(
         self, conn: Any, *, new_severity: str, now_wall_us: int
@@ -736,6 +762,8 @@ class ObserveOnlySupervisor:
     def _notify_budget_exhausted(
         self, *, call_kind: Literal["system1", "blind_check"], now_wall_us: int
     ) -> str | None:
+        if call_kind in self._notified_budget_exhausted:
+            return None
         dedupe_key = f"budget_exhausted:{call_kind}"
         item_id = self._upsert_tier_b_item(
             kind="budget_exhausted",
@@ -753,8 +781,7 @@ class ObserveOnlySupervisor:
             now_wall_us=now_wall_us,
             allow_displace_lower_severity=True,
         )
-        if call_kind not in self._notified_budget_exhausted:
-            self._notified_budget_exhausted.add(call_kind)
+        if item_id is not None:
             with self._store.write_tx() as conn:
                 append_audit_log_in_tx(
                     conn,
@@ -765,7 +792,219 @@ class ObserveOnlySupervisor:
                     detail={"call_kind": call_kind, "inbox_item_id": item_id},
                     now_us=now_wall_us,
                 )
+            self._notified_budget_exhausted.add(call_kind)
         return item_id
+
+    def _notify_ledger_unavailable(
+        self,
+        *,
+        call_kind: Literal["system1", "blind_check"],
+        reason: str,
+        now_wall_us: int,
+    ) -> str | None:
+        if call_kind in self._notified_ledger_unavailable:
+            return None
+        dedupe_key = f"ledger_unavailable:{call_kind}"
+        item_id = self._upsert_tier_b_item(
+            kind="advisory",
+            severity="high",
+            dedupe_key=dedupe_key,
+            lane_key=None,
+            target_addr=None,
+            target_incarnation_id=None,
+            title=f"Supervision {call_kind} quota ledger unavailable",
+            summary_md=(
+                f"Quota ledger failed (`{reason}`) for `{call_kind}`; "
+                "metered calls abstained while Tier-0 deterministic backstops remain active."
+            ),
+            evidence={"call_kind": call_kind, "reason": reason},
+            now_wall_us=now_wall_us,
+            allow_displace_lower_severity=True,
+        )
+        if item_id is not None:
+            with self._store.write_tx() as conn:
+                append_audit_log_in_tx(
+                    conn,
+                    actor=_ACTOR_SUPERVISOR,
+                    action="supervision_ledger_unavailable",
+                    target=f"{self._run_id}:{call_kind}",
+                    outcome="ledger_unavailable",
+                    detail={"call_kind": call_kind, "inbox_item_id": item_id, "reason": reason},
+                    now_us=now_wall_us,
+                )
+            self._notified_ledger_unavailable.add(call_kind)
+        return item_id
+
+    def _recover_exhaustion_or_ledger_notices(
+        self, *, call_kind: Literal["system1", "blind_check"], now_wall_us: int
+    ) -> None:
+        budget_latched = call_kind in self._notified_budget_exhausted
+        ledger_latched = call_kind in self._notified_ledger_unavailable
+        budget_key = f"budget_exhausted:{call_kind}"
+        ledger_key = f"ledger_unavailable:{call_kind}"
+        with self._store.read_conn() as conn:
+            open_rows = conn.execute(
+                """
+                SELECT dedupe_key FROM human_inbox_items
+                 WHERE workflow_run_id = ?
+                   AND status = 'open'
+                   AND dedupe_key IN (?, ?)
+                """,
+                (self._run_id, budget_key, ledger_key),
+            ).fetchall()
+        open_keys = {str(r["dedupe_key"]) for r in open_rows}
+        if not (budget_latched or ledger_latched or open_keys):
+            return
+        with self._store.write_tx() as conn:
+            for key, is_latched, audit_action in (
+                (budget_key, budget_latched, "supervision_budget_recovered"),
+                (ledger_key, ledger_latched, "supervision_ledger_recovered"),
+            ):
+                if not (is_latched or key in open_keys):
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE human_inbox_items
+                       SET status = 'auto_resolved',
+                           updated_at_us = ?
+                     WHERE workflow_run_id = ?
+                       AND dedupe_key = ?
+                       AND status = 'open'
+                    """,
+                    (now_wall_us, self._run_id, key),
+                )
+                append_audit_log_in_tx(
+                    conn,
+                    actor=_ACTOR_SUPERVISOR,
+                    action=audit_action,
+                    target=f"{self._run_id}:{call_kind}",
+                    outcome="auto_resolved",
+                    detail={"call_kind": call_kind, "resolved_count": cur.rowcount},
+                    now_us=now_wall_us,
+                )
+        self._notified_budget_exhausted.discard(call_kind)
+        self._notified_ledger_unavailable.discard(call_kind)
+
+    def _update_existing_tier_b_item_in_tx(
+        self,
+        conn: Any,
+        existing: Mapping[str, Any],
+        *,
+        content_digest: str,
+        review_pin: str,
+        severity: str,
+        title: str,
+        summary_md: str,
+        evidence_json: str,
+        now_wall_us: int,
+    ) -> str:
+        item_id = str(existing["item_id"])
+        if (
+            str(existing["content_digest"]) != content_digest
+            or str(existing["severity"]) != severity
+        ):
+            conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET item_revision = item_revision + 1,
+                       content_digest = ?,
+                       review_pin_v2_sha256 = ?,
+                       severity = ?,
+                       title = ?,
+                       summary_md = ?,
+                       evidence_json = ?,
+                       updated_at_us = ?
+                 WHERE item_id = ?
+                """,
+                (
+                    content_digest,
+                    review_pin,
+                    severity,
+                    title,
+                    summary_md,
+                    evidence_json,
+                    now_wall_us,
+                    item_id,
+                ),
+            )
+        return item_id
+
+    def _insert_or_drop_tier_b_item_in_tx(
+        self,
+        conn: Any,
+        *,
+        params: Mapping[str, Any],
+    ) -> tuple[str | None, bool]:
+        open_cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
+            (self._run_id,),
+        ).fetchone()
+        open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
+        dedupe_key = str(params["dedupe_key"])
+        if open_cnt >= self._plan.spec.limits.max_open_inbox_items and not (
+            params["allow_displace_lower_severity"]
+            and self._displace_lower_severity_inbox_item_in_tx(
+                conn,
+                new_severity=str(params["severity"]),
+                now_wall_us=int(params["now_wall_us"]),
+            )
+        ):
+            if dedupe_key not in self._dropped_inbox_dedupe_keys:
+                append_audit_log_in_tx(
+                    conn,
+                    actor=_ACTOR_SUPERVISOR,
+                    action="supervision_inbox_cap_dropped",
+                    target=f"{self._run_id}:{params['lane_key'] or 'fleet'}",
+                    outcome="dropped",
+                    detail={
+                        "dedupe_key": dedupe_key,
+                        "kind": params["kind"],
+                        "open_count": open_cnt,
+                    },
+                    now_us=int(params["now_wall_us"]),
+                )
+            return None, True
+        item_id = f"sup_inbox_{secrets.token_hex(12)}"
+        conn.execute(
+            """
+            INSERT INTO human_inbox_items (
+                item_id, item_revision, content_digest, review_pin_v2_sha256,
+                kind, severity, priority_rank, owner_scope, source_kind, source_id,
+                source_label, lane_paused, awakeable_ref, status, workflow_run_id,
+                lane_key, step_id, target_addr, target_incarnation_id, thread_id,
+                title, summary_md, evidence_json, actions_json, dedupe_key,
+                created_at_us, updated_at_us, audience_role
+            ) VALUES (
+                ?, 1, ?, ?,
+                ?, ?, 50, ?, 'supervision_escalation', ?,
+                'built-in', 0, NULL, 'open', ?,
+                ?, NULL, ?, ?, NULL,
+                ?, ?, ?, ?, ?,
+                ?, ?, 'operator_only'
+            )
+            """,
+            (
+                item_id,
+                params["content_digest"],
+                params["review_pin"],
+                params["kind"],
+                params["severity"],
+                f"run:{self._run_id}",
+                self._plan.workflow_id,
+                self._run_id,
+                params["lane_key"],
+                params["target_addr"],
+                params["target_incarnation_id"],
+                params["title"],
+                params["summary_md"],
+                params["evidence_json"],
+                params["actions_json"],
+                dedupe_key,
+                params["now_wall_us"],
+                params["now_wall_us"],
+            ),
+        )
+        return item_id, False
 
     def _upsert_tier_b_item(
         self,
@@ -795,105 +1034,50 @@ class ObserveOnlySupervisor:
         with self._store.write_tx() as conn:
             existing = conn.execute(
                 """
-                SELECT item_id FROM human_inbox_items
+                SELECT item_id, content_digest, severity FROM human_inbox_items
                  WHERE workflow_run_id = ? AND dedupe_key = ? AND status = 'open'
                  LIMIT 1
                 """,
                 (self._run_id, dedupe_key),
             ).fetchone()
             if existing is not None:
-                item_id = str(existing["item_id"])
-                conn.execute(
-                    """
-                    UPDATE human_inbox_items
-                       SET item_revision = item_revision + 1,
-                           content_digest = ?,
-                           review_pin_v2_sha256 = ?,
-                           severity = ?,
-                           title = ?,
-                           summary_md = ?,
-                           evidence_json = ?,
-                           updated_at_us = ?
-                     WHERE item_id = ?
-                    """,
-                    (
-                        content_digest,
-                        review_pin,
-                        severity,
-                        title,
-                        summary_md,
-                        evidence_json,
-                        now_wall_us,
-                        item_id,
-                    ),
+                result_item_id: str | None = self._update_existing_tier_b_item_in_tx(
+                    conn,
+                    existing,
+                    content_digest=content_digest,
+                    review_pin=review_pin,
+                    severity=severity,
+                    title=title,
+                    summary_md=summary_md,
+                    evidence_json=evidence_json,
+                    now_wall_us=now_wall_us,
                 )
-                self._dropped_inbox_dedupe_keys.discard(dedupe_key)
-                return item_id
-            open_cnt_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM human_inbox_items WHERE workflow_run_id = ? AND status = 'open'",
-                (self._run_id,),
-            ).fetchone()
-            open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
-            if open_cnt >= self._plan.spec.limits.max_open_inbox_items and not (
-                allow_displace_lower_severity
-                and self._displace_lower_severity_inbox_item_in_tx(
-                    conn, new_severity=severity, now_wall_us=now_wall_us
+                was_dropped = False
+            else:
+                result_item_id, was_dropped = self._insert_or_drop_tier_b_item_in_tx(
+                    conn,
+                    params={
+                        "actions_json": actions_json,
+                        "allow_displace_lower_severity": allow_displace_lower_severity,
+                        "content_digest": content_digest,
+                        "dedupe_key": dedupe_key,
+                        "evidence_json": evidence_json,
+                        "kind": kind,
+                        "lane_key": lane_key,
+                        "now_wall_us": now_wall_us,
+                        "review_pin": review_pin,
+                        "severity": severity,
+                        "summary_md": summary_md,
+                        "target_addr": target_addr,
+                        "target_incarnation_id": target_incarnation_id,
+                        "title": title,
+                    },
                 )
-            ):
-                if dedupe_key not in self._dropped_inbox_dedupe_keys:
-                    self._dropped_inbox_dedupe_keys.add(dedupe_key)
-                    append_audit_log_in_tx(
-                        conn,
-                        actor=_ACTOR_SUPERVISOR,
-                        action="supervision_inbox_cap_dropped",
-                        target=f"{self._run_id}:{lane_key or 'fleet'}",
-                        outcome="dropped",
-                        detail={"dedupe_key": dedupe_key, "kind": kind, "open_count": open_cnt},
-                        now_us=now_wall_us,
-                    )
-                return None
-            item_id = f"sup_inbox_{secrets.token_hex(12)}"
-            conn.execute(
-                """
-                INSERT INTO human_inbox_items (
-                    item_id, item_revision, content_digest, review_pin_v2_sha256,
-                    kind, severity, priority_rank, owner_scope, source_kind, source_id,
-                    source_label, lane_paused, awakeable_ref, status, workflow_run_id,
-                    lane_key, step_id, target_addr, target_incarnation_id, thread_id,
-                    title, summary_md, evidence_json, actions_json, dedupe_key,
-                    created_at_us, updated_at_us, audience_role
-                ) VALUES (
-                    ?, 1, ?, ?,
-                    ?, ?, 50, ?, 'supervision_escalation', ?,
-                    'built-in', 0, NULL, 'open', ?,
-                    ?, NULL, ?, ?, NULL,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, 'operator_only'
-                )
-                """,
-                (
-                    item_id,
-                    content_digest,
-                    review_pin,
-                    kind,
-                    severity,
-                    f"run:{self._run_id}",
-                    self._plan.workflow_id,
-                    self._run_id,
-                    lane_key,
-                    target_addr,
-                    target_incarnation_id,
-                    title,
-                    summary_md,
-                    evidence_json,
-                    actions_json,
-                    dedupe_key,
-                    now_wall_us,
-                    now_wall_us,
-                ),
-            )
+        if was_dropped:
+            self._dropped_inbox_dedupe_keys.add(dedupe_key)
+        else:
             self._dropped_inbox_dedupe_keys.discard(dedupe_key)
-            return item_id
+        return result_item_id
 
     def _evaluate_hard_tier0(
         self, snapshot: TrustedLaneMetrics, *, now_mono_us: int
@@ -1037,11 +1221,17 @@ class ObserveOnlySupervisor:
     ) -> System1Verdict:
         if not self._can_call_system1(now_boot_us):
             return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="decisions_hourly_cap")
-        selected = self._select_pool_route(self._plan.spec.system1.route_pool, call_kind="system1")
-        if selected is None:
+        sel_status, entry, cat = self._select_pool_route(
+            self._plan.spec.system1.route_pool, call_kind="system1"
+        )
+        if sel_status != "ok" or entry is None or cat is None:
+            if sel_status == "ledger_unavailable":
+                self._notify_ledger_unavailable(
+                    call_kind="system1", reason="quota_ledger_error", now_wall_us=now_wall_us
+                )
+                return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="quota_ledger_error")
             self._notify_budget_exhausted(call_kind="system1", now_wall_us=now_wall_us)
             return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED)
-        entry, cat = selected
         can_recheck = self._can_call_system1(now_boot_us, needed_calls=2)
         excerpt, excerpt_source = self._resolve_system1_excerpt(
             snapshot,
@@ -1079,8 +1269,19 @@ class ObserveOnlySupervisor:
             now_boot_us=now_boot_us,
             now_wall_us=now_wall_us,
         )
-        if verdict.kind is VerdictKind.ABSTAIN and verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
-            self._notify_budget_exhausted(call_kind="system1", now_wall_us=now_wall_us)
+        if verdict.kind is VerdictKind.ABSTAIN:
+            if verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+                self._notify_budget_exhausted(call_kind="system1", now_wall_us=now_wall_us)
+            elif verdict.abstain_reason in _LEDGER_ERROR_REASONS:
+                self._notify_ledger_unavailable(
+                    call_kind="system1",
+                    reason=verdict.abstain_reason,
+                    now_wall_us=now_wall_us,
+                )
+        elif verdict.kind is VerdictKind.EVALUATED:
+            self._recover_exhaustion_or_ledger_notices(
+                call_kind="system1", now_wall_us=now_wall_us
+            )
         if (
             verdict.kind is VerdictKind.EVALUATED
             and verdict.action_class == "none"
@@ -1321,6 +1522,8 @@ class ObserveOnlySupervisor:
         if blind_verdict.kind is VerdictKind.ABSTAIN:
             if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
                 return "blind_check_budget_exhausted", None
+            if blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
+                return "blind_check_ledger_unavailable", None
             return "blind_check_abstained", None
         if blind_verdict.kind is not VerdictKind.EVALUATED or blind_verdict.tool == "health_record_ok":
             return "noop", None
@@ -1337,7 +1540,11 @@ class ObserveOnlySupervisor:
                 evidence={"category": "workspace_churn_loop", "stall_seconds": snapshot.stall_seconds},
                 now_wall_us=now_wall_us,
             )
-            return "escalated_workspace_churn", item_id
+            return (
+                "escalated_workspace_churn"
+                if item_id is not None
+                else "escalated_workspace_churn_inbox_cap_dropped"
+            ), item_id
         if blind_verdict.tool == "health_escalate_human":
             cat = blind_verdict.tool_arg or "lane_stalled"
             item_id = self._upsert_tier_b_item(
@@ -1352,7 +1559,11 @@ class ObserveOnlySupervisor:
                 evidence={"category": cat, "stall_seconds": snapshot.stall_seconds},
                 now_wall_us=now_wall_us,
             )
-            return "escalated_human", item_id
+            return (
+                "escalated_human"
+                if item_id is not None
+                else "escalated_human_inbox_cap_dropped"
+            ), item_id
         # Disallowed mutating/waking tool under autonomy='observe_only': downgrade deterministically to Tier-B advisory.
         self._metrics.increment_rollup(snapshot.lane_key, "autonomy_downgrade_count")
         item_id = self._upsert_tier_b_item(
@@ -1371,7 +1582,65 @@ class ObserveOnlySupervisor:
             },
             now_wall_us=now_wall_us,
         )
-        return "downgraded_advisory", item_id
+        return (
+            "downgraded_advisory"
+            if item_id is not None
+            else "downgraded_advisory_inbox_cap_dropped"
+        ), item_id
+
+    def _dispatch_blind_check_from_pool(
+        self, snapshot: TrustedLaneMetrics, *, now_wall_us: int
+    ) -> BlindCheckVerdict:
+        sel_status, entry, cat = self._select_pool_route(
+            self._plan.spec.blind_check.route_pool, call_kind="blind_check"
+        )
+        if sel_status != "ok" or entry is None or cat is None:
+            if sel_status == "ledger_unavailable":
+                self._notify_ledger_unavailable(
+                    call_kind="blind_check",
+                    reason="quota_ledger_error",
+                    now_wall_us=now_wall_us,
+                )
+                return BlindCheckVerdict(
+                    kind=VerdictKind.ABSTAIN, abstain_reason="quota_ledger_error"
+                )
+            self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
+            return BlindCheckVerdict(
+                kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED
+            )
+        call_ctx = SupervisionCallContext(
+            store=self._store,
+            run_id=self._run_id,
+            boot_id=snapshot.boot_id,
+            now_wall_us=now_wall_us,
+            quota_ledger=self._quota_ledger,
+            canary_scanner=self._canary_scanner,
+        )
+        blind_verdict = execute_blind_check_call(
+            call_ctx,
+            plan=self._plan,
+            snapshot=snapshot,
+            entry=entry,
+            catalog_entry=cat,
+            verifier=self._verifier,
+            excerpt=None,
+            excerpt_source=None,
+            use_kind="live",
+        )
+        if blind_verdict.kind is VerdictKind.ABSTAIN:
+            if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+                self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
+            elif blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
+                self._notify_ledger_unavailable(
+                    call_kind="blind_check",
+                    reason=blind_verdict.abstain_reason,
+                    now_wall_us=now_wall_us,
+                )
+        else:
+            self._recover_exhaustion_or_ledger_notices(
+                call_kind="blind_check", now_wall_us=now_wall_us
+            )
+        return blind_verdict
 
     def _run_blind_check_and_score(
         self,
@@ -1399,40 +1668,9 @@ class ObserveOnlySupervisor:
             )
             return abstain, "concurrency_capped", None, False
         try:
-            selected = self._select_pool_route(
-                self._plan.spec.blind_check.route_pool, call_kind="blind_check"
+            blind_verdict = self._dispatch_blind_check_from_pool(
+                snapshot, now_wall_us=now_wall_us
             )
-            if selected is None:
-                self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
-                blind_verdict = BlindCheckVerdict(
-                    kind=VerdictKind.ABSTAIN, abstain_reason=_REASON_QUOTA_EXHAUSTED
-                )
-            else:
-                entry, cat = selected
-                call_ctx = SupervisionCallContext(
-                    store=self._store,
-                    run_id=self._run_id,
-                    boot_id=snapshot.boot_id,
-                    now_wall_us=now_wall_us,
-                    quota_ledger=self._quota_ledger,
-                    canary_scanner=self._canary_scanner,
-                )
-                blind_verdict = execute_blind_check_call(
-                    call_ctx,
-                    plan=self._plan,
-                    snapshot=snapshot,
-                    entry=entry,
-                    catalog_entry=cat,
-                    verifier=self._verifier,
-                    excerpt=None,
-                    excerpt_source=None,
-                    use_kind="live",
-                )
-                if (
-                    blind_verdict.kind is VerdictKind.ABSTAIN
-                    and blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED
-                ):
-                    self._notify_budget_exhausted(call_kind="blind_check", now_wall_us=now_wall_us)
         finally:
             self._throttler.release_check_slot()
 
@@ -1739,6 +1977,50 @@ class ObserveOnlySupervisor:
             freshness_suppressed=suppressed,
         )
 
+    def _audit_out_of_scope_lanes(
+        self,
+        all_lanes: tuple[str, ...],
+        all_snapshots: Mapping[str, TrustedLaneMetrics],
+        scope: EffectiveTargetScope,
+        *,
+        now_wall_us: int,
+    ) -> tuple[str, ...]:
+        in_scope: list[str] = []
+        to_audit: list[tuple[TrustedLaneMetrics, str]] = []
+        for lk in all_lanes:
+            snap = all_snapshots[lk]
+            if _lane_in_target_scope(snap, scope):
+                in_scope.append(lk)
+                continue
+            key = (snap.lane_key, snap.incarnation_id)
+            if key not in self._audited_out_of_scope_lanes:
+                reason = (
+                    "remote_worker_disallowed"
+                    if (not scope.allow_remote_workers and snap.remote_worker != "local")
+                    else "not_in_bound_targets"
+                )
+                to_audit.append((snap, reason))
+        if to_audit:
+            with self._store.write_tx() as conn:
+                for snap, reason in to_audit:
+                    append_audit_log_in_tx(
+                        conn,
+                        actor=_ACTOR_SUPERVISOR,
+                        action="supervision_lane_out_of_scope",
+                        target=f"{self._run_id}:{snap.lane_key}",
+                        outcome="skipped",
+                        detail={
+                            "incarnation_id": snap.incarnation_id,
+                            "lane_key": snap.lane_key,
+                            "reason": reason,
+                            "remote_worker": snap.remote_worker,
+                        },
+                        now_us=now_wall_us,
+                    )
+            for snap, _ in to_audit:
+                self._audited_out_of_scope_lanes.add((snap.lane_key, snap.incarnation_id))
+        return tuple(in_scope)
+
     def run_tick(self) -> list[LaneTickOutcome]:
         """Execute one supervision tick: Pass 1 Tier-0 hard across all lanes, Pass 2 metered/audits."""
         run_row = self._verify_active_run_lease()
@@ -1761,7 +2043,9 @@ class ObserveOnlySupervisor:
             )
             for lk in all_lanes
         }
-        active_lanes = tuple(lk for lk in all_lanes if _lane_in_target_scope(all_snapshots[lk], scope))
+        active_lanes = self._audit_out_of_scope_lanes(
+            all_lanes, all_snapshots, scope, now_wall_us=now_wall_us
+        )
         snapshots = {lk: all_snapshots[lk] for lk in active_lanes}
         # Pass 1: Stage 0A Hard Tier-0 backstops across ALL lanes first (zero model/ledger dependency, S-P3-3).
         outcomes: list[LaneTickOutcome] = []

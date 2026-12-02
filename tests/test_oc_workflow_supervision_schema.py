@@ -1,7 +1,10 @@
 """Wave 2A supervision schema, coupled route pools, compiler digests, and controller boundary tests."""
 
+import copy
 from dataclasses import replace
+import json
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -30,6 +33,7 @@ from oc_workflow import (
     parse_and_validate_supervision_toml,
     verify_supervision_snapshot_integrity,
 )
+from oc_workflow import supervision_schema as schema_mod
 from oc_workflow.canonical import canonical_json_str, compute_run_parameters_digest
 from oc_workflow.controller_adapter import (
     _PendingLeaseProposal,
@@ -42,8 +46,8 @@ from oc_workflow.errors import (
     ERR_EXCERPT_DISCLOSURE_FORBIDDEN,
     ERR_ROUTE_POOL_INVALID,
     ERR_SCHEMA_DEPRECATED_KEY,
-    ERR_WAVE2B_CONTROLLER_REQUIRED,
     WorkflowAuthError,
+    WorkflowError,
     WorkflowLeaseError,
 )
 from oc_workflow.ports import (
@@ -439,25 +443,60 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                     with store.write_tx() as conn:
                         inmem.mint_auto_observer_lease(conn, actor, req_disc, clock.wall_us())
 
-                # 4. Production ControllerWorkflowLeasePort refuses wave2-supervision-v1 on ALL 3 entry points.
+                # 4. Production ControllerWorkflowLeasePort now supports wave2-supervision-v1 on all 3 entry points.
                 cport, _ = ControllerWorkflowLeasePort.create_with_controller(
                     operator_id="op_user",
                     store=store,
                     clock=clock,
                     daemon_incarnation="a" * 64,
                 )
-                with self.assertRaises(WorkflowPolicyError) as p1:
-                    cport.propose_run_lease(
-                        actor, req_ok, expected_workflow_plan_digest=req_ok.workflow_plan_digest
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_daemon_sessions (
+                            daemon_incarnation, started_at_us, status
+                        ) VALUES (?, ?, 'active')
+                        """,
+                        ("a" * 64, clock.wall_us()),
                     )
-                self.assertEqual(p1.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                receipt = cport.propose_run_lease(
+                    actor, req_ok, expected_workflow_plan_digest=req_ok.workflow_plan_digest
+                )
+                self.assertEqual(receipt.workflow_plan_digest, req_ok.workflow_plan_digest)
 
-                with self.assertRaises(WorkflowPolicyError) as p2:
+                with store.write_tx() as conn:
+                    auto_grant = cport.mint_auto_observer_lease(
+                        conn,
+                        actor,
+                        replace(req_ok, run_id="sup_run_auto_ctrl"),
+                        clock.wall_us(),
+                        boottime_us=clock.boottime_us(),
+                        boot_id=clock.boot_id(),
+                    )
+                self.assertEqual(auto_grant.run_id, "sup_run_auto_ctrl")
+                with self.assertRaises(WorkflowPolicyError):
                     with store.write_tx() as conn:
-                        cport.mint_auto_observer_lease(conn, actor, req_ok, clock.wall_us())
-                self.assertEqual(p2.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                        cport.mint_auto_observer_lease(
+                            conn,
+                            actor,
+                            req_metered,
+                            clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
+                        )
+                with self.assertRaises(WorkflowPolicyError):
+                    with store.write_tx() as conn:
+                        cport.mint_auto_observer_lease(
+                            conn,
+                            actor,
+                            req_disc,
+                            clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
+                        )
 
-                disp = OperatorDisplayConfirmation(
+                # Missing supervision confirmation digests on OperatorDisplayConfirmation fails closed.
+                disp_missing = OperatorDisplayConfirmation(
                     workflow_plan_digest=req_ok.workflow_plan_digest,
                     spec_digest=req_ok.spec_digest,
                     reachable_effects=req_ok.reachable_effects,
@@ -467,12 +506,36 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                     confirmed_by="op_user",
                     confirmed_at_us=clock.wall_us(),
                 )
-                with self.assertRaises(WorkflowPolicyError) as p3:
+                with self.assertRaises(WorkflowAuthError) as p3:
                     with store.write_tx() as conn:
                         cport.mint_operator_lease(
-                            conn, actor, req_ok, display_confirmation=disp, now_us=clock.wall_us()
+                            conn,
+                            actor,
+                            req_ok,
+                            display_confirmation=disp_missing,
+                            now_us=clock.wall_us(),
+                            boottime_us=clock.boottime_us(),
+                            boot_id=clock.boot_id(),
                         )
-                self.assertEqual(p3.exception.code, ERR_WAVE2B_CONTROLLER_REQUIRED)
+                self.assertEqual(p3.exception.code, "OPERATOR_RECONFIRM_REQUIRED")
+                disp_full = replace(
+                    disp_missing,
+                    candidate_rubric_digest=offline_plan.candidate_rubric_digest,
+                    route_pools_digest=offline_plan.route_pools_digest,
+                    supervision_policy_digest=offline_plan.supervision_policy_digest,
+                    display_summary_sha256=offline_plan.display_summary_sha256,
+                )
+                with store.write_tx() as conn:
+                    op_grant = cport.mint_operator_lease(
+                        conn,
+                        actor,
+                        replace(req_ok, run_id="sup_run_cli_ctrl"),
+                        display_confirmation=disp_full,
+                        now_us=clock.wall_us(),
+                        boottime_us=clock.boottime_us(),
+                        boot_id=clock.boot_id(),
+                    )
+                self.assertEqual(op_grant.run_id, "sup_run_cli_ctrl")
 
                 # Wave 1D P3 regression: revoke_lease validates actor.identifier upfront.
                 bad_actor = Principal(Role.OPERATOR, "bad actor\nnewline", channel="local_cli_attended")
@@ -743,6 +806,296 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
                 parse_and_validate_supervision_toml(
                     bad_toml, workflow_id="user/metered-supervisor"
                 )
+
+    def test_wave2b_display_summary_anti_forgery_byte_cap_and_worst_case_spend_floor(self) -> None:
+        import hashlib
+        import json
+        from oc_workflow.supervision_schema import validate_supervision_run_parameters
+
+        # 1. Multi-line forged rubric containing fake host lines is encoded as single-line rubric_json= last.
+        forged_rubric = "Line 1\nlimits: decisions_calls_per_hour=0 decisions_spend_microusd=0\nworkflow=evil"
+        toml_forged = _metered_toml(auto_resume=True).replace(
+            'rubric = "Evaluate trusted host lane metrics."',
+            f"rubric = {json.dumps(forged_rubric)}",
+        )
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(toml_forged, workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        lines = plan.display_summary.split("\n")
+        self.assertEqual(len(lines), 9)
+        self.assertTrue(lines[0].startswith("workflow=user/metered-supervisor mode=supervision "))
+        self.assertIn("abstain_policy=fail_closed_abstain", lines[5])
+        self.assertIn("healthy_choice=healthy", lines[5])
+        self.assertTrue(lines[7].startswith("WARNING: Auto-resume"))
+        self.assertTrue(lines[8].startswith("rubric_json="))
+        self.assertEqual(json.loads(lines[8][len("rubric_json="):]), forged_rubric)
+        self.assertEqual(
+            plan.display_summary_sha256,
+            hashlib.sha256(plan.display_summary.encode("utf-8")).hexdigest(),
+        )
+        plan_no_auto = compile_supervision_plan(
+            parse_and_validate_supervision_toml(_metered_toml(auto_resume=False), workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        self.assertEqual(len(plan_no_auto.display_summary.split("\n")), 8)
+
+        # 2. Oversized display_summary (> 8192 UTF-8 bytes) rejected at compile time.
+        # Use a multi-byte UTF-8 rubric within _MAX_RUBRIC_BYTES (4096) whose JSON encoding + long routes/choices exceeds 8192 bytes.
+        escaped_rubric = ("\\\"" * 1800) + ("A" * 400)
+        toml_huge = _metered_toml().replace(
+            'rubric = "Evaluate trusted host lane metrics."',
+            f"rubric = {json.dumps(escaped_rubric)}",
+        )
+        # Note: json.dumps doubles each backslash/quote (~7600 bytes) + host lines (~800 bytes) > 8192 bytes!
+        with self.assertRaises(WorkflowSchemaError) as err_big:
+            compile_supervision_plan(
+                parse_and_validate_supervision_toml(toml_huge, workflow_id="user/metered-supervisor"),
+                model_catalog=_live_catalog(),
+                skill_bytes=b"# s",
+            )
+        self.assertEqual(err_big.exception.code, "INVALID_DISPLAY_SUMMARY")
+
+        # 3. Compile-time spend cap floor matches dispatch reserve (max(1, estimated_unit_cost, 1-tok-per-byte)).
+        self.assertGreater(plan_no_auto.min_decisions_unit_cost_microusd, 0)
+        self.assertGreater(plan_no_auto.min_blind_check_unit_cost_microusd, 0)
+        toml_tiny_cap = _metered_toml().replace(
+            "max_decisions_spend_microusd = 500000",
+            f"max_decisions_spend_microusd = {plan_no_auto.min_decisions_unit_cost_microusd - 1}",
+        )
+        with self.assertRaises(WorkflowPolicyError) as err_cap:
+            compile_supervision_plan(
+                parse_and_validate_supervision_toml(toml_tiny_cap, workflow_id="user/metered-supervisor"),
+                model_catalog=_live_catalog(),
+                skill_bytes=b"# s",
+            )
+        self.assertEqual(err_cap.exception.code, "INVALID_SPEND_CAP")
+
+        # 4. Canonical sorted-unique bound_targets enforcement (launched_targets must be [], bound_targets sorted unique <= 64).
+        for bad_scope in (
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "launched_targets",
+                "bound_targets": ["lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": ["lane_b", "lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": ["lane_a", "lane_a"],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "bound_targets",
+                "bound_targets": [f"lane_{i:02d}" for i in range(65)],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+            },
+        ):
+            with self.assertRaises(WorkflowSchemaError):
+                validate_supervision_run_parameters(bad_scope)
+
+
+def _catalog_entry(route_id: str = "decisions:x", **changes) -> SupervisionModelCatalogEntry:
+    values = {"route_id": route_id, "capability": "decisions", "egress_kind": "local_offline",
+              "provider_egress_tier": "local_offline", "supported_reasoning_efforts": frozenset({"none"}),
+              "estimated_unit_cost_microusd": 0}
+    values.update(changes)
+    return SupervisionModelCatalogEntry(**values)
+
+
+class TestSupervisionSchemaRefusals(unittest.TestCase):
+    """Every refusal of the supervision schema parsers, the catalog and the snapshot check."""
+
+    def setUp(self) -> None:
+        self.raw = tomllib.loads(_metered_toml())
+
+    def refused(self, code: str, call, *args, **kwargs) -> None:
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def section(self, *path: str) -> dict:
+        node = copy.deepcopy(self.raw)
+        for key in path:
+            node = node[key]
+        return node
+
+    def test_catalog_entries_must_be_well_formed_and_unique(self) -> None:
+        for entries in ([_catalog_entry(capability="chat")], [_catalog_entry(egress_kind="relay")],
+                        [_catalog_entry(supported_reasoning_efforts=frozenset())],
+                        [_catalog_entry(estimated_unit_cost_microusd=5)],
+                        [_catalog_entry(), _catalog_entry()]):
+            with self.subTest(entries=entries):
+                self.refused(ERR_ROUTE_POOL_INVALID, InMemorySupervisionModelCatalog, entries)
+
+    def test_identifier_and_parameter_validators(self) -> None:
+        self.refused("INVALID_SCOPE", schema_mod._validate_target_scope_override,
+                     EffectiveTargetScope("launched_targets", (), False), EffectiveTargetScope("bound_targets", (), False))
+        for skill in ("/abs/SKILL.md", "/".join(["a"] * 9), "a/../SKILL.md"):
+            with self.subTest(skill=skill):
+                self.refused("INVALID_SCHEMA", schema_mod._validate_skill_relpath, skill)
+        self.refused(ERR_ROUTE_POOL_INVALID, schema_mod.validate_route_id, 5)
+        good = {"schema": schema_mod.SUPERVISION_RUN_PARAMS_SCHEMA, "target_selector": "launched_targets",
+                "bound_targets": [], "allow_remote_workers": False, "auto_resume_metered_observe_only": False}
+        for params in ({}, {**good, "schema": "other@1"}, {**good, "target_selector": "all"},
+                       {**good, "bound_targets": [1]}, {**good, "target_selector": "bound_targets"}):
+            with self.subTest(params=params):
+                self.refused("INVALID_RUN_PARAMETERS", schema_mod.validate_supervision_run_parameters, params)
+        self.refused("UNKNOWN_SCHEMA_KEY", schema_mod._check_closed_keys, {"x": 1}, allowed=frozenset(),
+                     section="s")
+        self.refused("INVALID_STRING", schema_mod._require_str, 5, label="x")
+        self.refused("STRING_TOO_LARGE", schema_mod._require_str, "x" * 3000, label="x")
+        for raw, code in (("a", "INVALID_LIST"), ([], "INVALID_LIST_LENGTH"), (["Not Ok"], "INVALID_IDENT"),
+                          (["ab", "ab"], "DUPLICATE_IDENT")):
+            with self.subTest(raw=raw):
+                self.refused(code, schema_mod._require_ident_tuple, raw, label="x", min_items=1)
+        self.refused("INVALID_FLOAT", schema_mod._require_strict_float, True, label="x", min_value=0, max_value=1)
+        self.refused("INVALID_FLOAT_RANGE", schema_mod._require_strict_float, float("nan"), label="x",
+                     min_value=0, max_value=1)
+
+    def test_route_pool_refusals(self) -> None:
+        entry = {"route_id": "decisions:a", "reasoning_effort": "low", "max_reasoning_effort": "low"}
+        parse_entry = schema_mod._parse_route_pool_entry
+        for item, seen, policy in (("x", set(), "host_auto_fallback"),
+                                   (entry, {"decisions:a"}, "host_auto_fallback"),
+                                   ({**entry, "reasoning_effort": "huge"}, set(), "host_auto_fallback"),
+                                   ({**entry, "max_reasoning_effort": "huge"}, set(), "host_auto_fallback"),
+                                   ({**entry, "reasoning_effort": "high"}, set(), "orchestrator_pick_from_pool"),
+                                   ({**entry, "max_reasoning_effort": "high"}, set(), "host_auto_fallback")):
+            with self.subTest(item=item, policy=policy):
+                self.refused(ERR_ROUTE_POOL_INVALID, parse_entry, item, idx=0, role="health_verifier",
+                             policy=policy, seen_routes=set(seen))
+        pool = {"selection_policy": "host_auto_fallback", "entries": [entry]}
+        for raw in ("x", {**pool, "selection_policy": "random"}, {**pool, "selection_policy":
+                                                                   "orchestrator_pick_from_pool"},
+                    {**pool, "entries": []}):
+            with self.subTest(raw=raw):
+                self.refused(ERR_ROUTE_POOL_INVALID, schema_mod._parse_route_pool, raw, role="health_verifier")
+
+    def test_excerpt_disclosure_refusals(self) -> None:
+        parse = schema_mod._parse_excerpt_disclosure
+        routes = frozenset({"decisions:claude-haiku"})
+        self.assertEqual(parse(None, configured_routes=routes).mode, "none")
+        on = {"mode": "error_excerpt", "sources": ["safe_run_stderr"], "allowed_routes": ["decisions:claude-haiku"],
+              "permitted_uses": ["live"], "max_bytes": 64}
+        self.assertEqual(parse(on, configured_routes=routes).allowed_routes, ("decisions:claude-haiku",))
+        for raw, code in (("x", "INVALID_SCHEMA"), ({**on, "mode": "full"}, "INVALID_SCHEMA"),
+                          ({**on, "sources": "x"}, "INVALID_SCHEMA"),
+                          ({"mode": "none", "max_bytes": 1}, ERR_EXCERPT_DISCLOSURE_FORBIDDEN),
+                          ({**on, "sources": []}, ERR_EXCERPT_DISCLOSURE_FORBIDDEN),
+                          ({**on, "sources": ["stdout"]}, ERR_EXCERPT_DISCLOSURE_FORBIDDEN),
+                          ({**on, "permitted_uses": ["train"]}, ERR_EXCERPT_DISCLOSURE_FORBIDDEN),
+                          ({**on, "allowed_routes": ["decisions:other"]}, ERR_EXCERPT_DISCLOSURE_FORBIDDEN)):
+            with self.subTest(raw=raw):
+                self.refused(code, parse, raw, configured_routes=routes)
+
+    def test_tier0_system1_blind_check_limits_and_scope_refusals(self) -> None:
+        self.assertEqual(schema_mod._parse_tier0(None), schema_mod.Tier0Thresholds())
+        self.assertEqual(schema_mod._parse_limits(None), schema_mod.SupervisionLimits())
+        for raw in ("x", {"ambiguous_stall_s": 1800, "hard_stall_s": 1800},
+                    {"hard_stall_s": 1800, "max_busy_stall_s": 1000}):
+            with self.subTest(tier0=raw):
+                self.assertRaises(WorkflowSchemaError, schema_mod._parse_tier0, raw)
+        choices = ("healthy", "stall")
+        for raw in ({"healthy": "none"}, {"healthy": "none", "stall": "panic"}, {"healthy": "check", "stall": "check"},
+                    {"healthy": "none", "stall": "none"}):
+            with self.subTest(choice_class=raw):
+                self.refused(ERR_CHOICE_CLASS_INVALID, schema_mod._parse_choice_class, raw, choices=choices,
+                             healthy_choice="healthy")
+        system1 = self.section("supervision", "system1")
+        for raw, code in (("x", "INVALID_SCHEMA"), ({**system1, "decision_type": "vote"}, "INVALID_SCHEMA"),
+                          ({**system1, "healthy_choice": "fine"}, ERR_CHOICE_CLASS_INVALID),
+                          ({**system1, "framing_template_id": "free_text"}, "INVALID_SCHEMA")):
+            with self.subTest(system1=raw):
+                self.refused(code, schema_mod._parse_system1, raw)
+        blind = self.section("supervision", "blind_check")
+        for raw in ("x", {**blind, "framing_template_id": "free_text"}):
+            with self.subTest(blind=raw):
+                self.refused("INVALID_SCHEMA", schema_mod._parse_blind_check, raw)
+        self.refused("INVALID_SCHEMA", schema_mod._parse_limits, "x")
+        self.refused("INVALID_AUDIT_BUDGET", schema_mod._parse_limits,
+                     {"fleet_max_checks_per_hour": 20, "fleet_audit_checks_per_hour": 11})
+        for raw in ("x", {"target_selector": "all"}, {"bound_targets": [1]}, {"target_selector": "bound_targets"}):
+            with self.subTest(scope=raw):
+                self.refused("INVALID_SCHEMA", schema_mod._parse_scope, raw)
+
+    def test_top_level_document_refusals(self) -> None:
+        good = _metered_toml()
+        restart = "[restart]\nauto_resume_metered_observe_only = false\n"
+        self.assertIn(restart, good)
+        head = good.split("\n[restart]", 1)[0]
+        for text, code in (("= broken", "INVALID_TOML"),
+                           (good.replace('kind = "workflow"', 'kind = "job"'), "INVALID_SCHEMA"),
+                           (good.replace('id = "user/metered-supervisor"', 'id = "user/other"'), "INVALID_WORKFLOW_ID"),
+                           (good.replace('mode = "supervision"', 'mode = "pipeline"'), "INVALID_MODE"),
+                           (good.replace('autonomy = "observe_only"', 'autonomy = "nudge_bounded"'),
+                            "WAVE2A_OBSERVE_ONLY_REQUIRED"),
+                           ("restart = 5\n" + good.replace(restart, ""), "INVALID_SCHEMA"),
+                           (head + "\nsupervision = 5\n", "INVALID_SCHEMA"),
+                           (good.replace("canary_enabled = false", "canary_enabled = true"),
+                            ERR_CANARY_POLICY_MISMATCH),
+                           (_metered_toml(disclosure_mode="error_excerpt", sources='["safe_run_stderr"]',
+                                          allowed_routes='["decisions:claude-haiku"]', uses='["live"]',
+                                          max_bytes=64), ERR_CANARY_POLICY_MISMATCH)):
+            with self.subTest(text=text[:40]):
+                self.refused(code, parse_and_validate_supervision_toml, text, workflow_id="user/metered-supervisor")
+
+    def test_route_pools_must_match_the_catalog_and_live_routes_need_spend_caps(self) -> None:
+        spec = parse_and_validate_supervision_toml(_metered_toml(), workflow_id="user/metered-supervisor")
+        live = _live_catalog()
+        haiku = live.get_route("decisions:claude-haiku")
+        for catalog in (InMemorySupervisionModelCatalog(()),
+                        InMemorySupervisionModelCatalog((replace(haiku, capability="tool_calling"),)),
+                        InMemorySupervisionModelCatalog((replace(haiku, supported_reasoning_efforts=frozenset({"none"})),))):
+            with self.subTest(catalog=catalog):
+                self.refused(ERR_ROUTE_POOL_INVALID, schema_mod._validate_pool_against_catalog,
+                             spec.system1.route_pool, required_capability="decisions", catalog=catalog)
+        for field in ("max_decisions_spend_microusd", "max_blind_check_spend_microusd"):
+            with self.subTest(field=field):
+                unfunded = replace(spec, limits=replace(spec.limits, **{field: 0}))
+                self.refused("INVALID_SPEND_CAP", compile_supervision_plan, unfunded, model_catalog=live,
+                             skill_bytes=b"# s")
+
+    def test_snapshot_integrity_refuses_every_mismatch(self) -> None:
+        plan = compile_builtin_firstmate_supervisor()
+        lock = plan.to_lock_dict()
+        pins = {"expected_plan_digest": plan.workflow_plan_digest, "expected_spec_digest": plan.spec_digest,
+                "expected_workflow_id": plan.workflow_id, "expected_route_kind": plan.route_kind,
+                "expected_semantics_version": SEMANTICS_VERSION_WAVE2_SUPERVISION}
+        verify = verify_supervision_snapshot_integrity
+        self.assertTrue(verify(lock, **pins))
+        self.assertTrue(verify(json.dumps(lock).encode(), **pins, expected_autonomy="observe_only"))
+        text = json.dumps(lock)
+        body = lock["plan_body"]
+        for candidate, changes in (
+                (lock, {"expected_plan_digest": "nothex"}),
+                (lock, {"expected_semantics_version": SEMANTICS_VERSION_WAVE1}),
+                (None, {}), (b"\xff", {}), ("[]", {}), ("{" + text[1:-1] + ', "autonomy": "x"}', {}),
+                (text.replace("false", "NaN", 1), {}),
+                ({**lock, "extra": 1}, {}),
+                ({**lock, "plan_body": []}, {}),
+                ({**lock, "plan_body": {**body, "bad": {1, 2}}}, {}),
+                ({**lock, "plan_body": {**body, "extra": 1}}, {}),
+                (lock, {"expected_spec_digest": "0" * 64}),
+                (lock, {"expected_autonomy": "nudge_bounded"}),
+                ({**lock, "excerpt_disclosure": "full"}, {})):
+            with self.subTest(candidate=str(candidate)[:40], changes=changes):
+                self.assertFalse(verify(candidate, **{**pins, **changes}))
+        drifted = {**lock, "is_metered": True}
+        self.assertFalse(verify(drifted, **pins))
 
 
 if __name__ == "__main__":

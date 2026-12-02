@@ -54,6 +54,7 @@ from oc_workflow.controller_adapter import (
     build_workflow_resume_batch_body,
     build_workflow_run_lease_body,
     make_engine_admit_fn,
+    make_supervision_admit_fn,
     validate_controller_principal_id,
 )
 from oc_workflow.dashboard_adapter import (
@@ -586,6 +587,7 @@ __all__ = [
     "build_workflow_run_lease_body",
     "has_revocation_tombstone",
     "make_engine_admit_fn",
+    "make_supervision_admit_fn",
     "mark_store_degraded_best_effort",
     "persisted_lease_expiry_reason",
     "read_clock_bracket",
