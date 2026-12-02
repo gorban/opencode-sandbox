@@ -93,6 +93,19 @@ PACKAGES = {
         'test_google_text_adapter.py',
         'test_google_text_relay.py',
     ),
+    'oc_workflow': (
+        'test_oc_workflow_module_edges.py',
+        'test_oc_workflow_schema_plan.py',
+        'test_oc_workflow_store.py',
+        'test_oc_workflow_staging.py',
+        'test_oc_workflow_engine.py',
+        'test_oc_workflow_restart.py',
+        'test_oc_workflow_builtin_pipeline.py',
+        'test_oc_workflow_probe.py',
+        'test_oc_workflow_inbox.py',
+        'test_oc_workflow_wave1c.py',
+        'test_oc_workflow_controller_adapter.py',
+    ),
 }
 # The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
 # checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.

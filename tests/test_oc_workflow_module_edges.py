@@ -958,7 +958,12 @@ class StagingPathTests(unittest.TestCase):
         self.refused("UNTRUSTED_DIR_TRAVERSAL", staging._prepare_absolute_path, Path("a/../b"))
 
     def test_home_aliases_and_unresolvable_paths(self):
+        # These do not depend on the host's own home layout (Fedora Atomic or not).
         self.assertEqual(staging._home_prefix_alias(Path("/var/home/u")), Path("/home/u"))
+        self.assertEqual(staging._home_prefix_alias(Path("/home/u")), Path("/var/home/u"))
+        literal = SimpleNamespace(resolve=lambda strict=False: Path("/home/u"), parts=("/", "home", "u"))
+        self.assertEqual(staging._expand_home_variants(literal),
+                         [literal, Path("/var/home/u"), Path("/home/u"), Path("/var/home/u")])
         self.assertIsNone(staging._home_prefix_alias(Path("/opt/u")))
         unresolvable = SimpleNamespace(resolve=unittest.mock.Mock(side_effect=OSError("loop")), parts=("/", "opt"))
         self.assertEqual(staging._expand_home_variants(unresolvable), [unresolvable])
@@ -972,6 +977,10 @@ class StagingPathTests(unittest.TestCase):
             self.refused(staging._ERR_UNTRUSTED_SANDBOX_PATH, staging._collect_home_roots)
         with unittest.mock.patch.object(staging.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir="")):
             self.assertTrue(staging._collect_home_roots())
+
+    def test_the_home_symlink_must_exist(self):
+        with unittest.mock.patch.object(staging.os, "lstat", side_effect=FileNotFoundError("no /home")):
+            self.assertFalse(staging._is_fedora_atomic_home_symlink(0, "home", is_root_level=True))
 
     def test_the_home_symlink_must_be_readable(self):
         link = _stat(0o120777, 0)
