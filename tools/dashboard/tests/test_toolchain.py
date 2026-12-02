@@ -1029,9 +1029,14 @@ class NodeDirectoryTests(Home):
 
     def test_a_socket_is_refused(self):
         import socket
+        # a socket path is limited to about 100 bytes (AF_UNIX): bind a relative name from inside the directory, so a long TMPDIR does not matter
         sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(sock.close)
-        sock.bind(str(self.root / 'bin/sock'))
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.root / 'bin')
+        sock.bind('sock')
+        os.chdir(previous)
         self.refuses('FIFO|Device')
 
     def test_a_hard_link_is_refused(self):
@@ -1289,6 +1294,26 @@ class CommandLineTests(Home):
                                 env={'PATH': '/usr/bin:/bin', 'RUNNER_TEMP': str(self.tmp)})
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout, '')
+
+
+class NodeDirectoryLongTemporaryPathTests(NodeDirectoryTests):
+    """The socket test again with a temporary directory whose path is longer than the limit of an AF_UNIX path (about 100 bytes): binding by
+    the absolute path fails there ("AF_UNIX path too long"), binding by a relative name from inside the directory does not."""
+
+    def setUp(self):
+        long_base = Path(tempfile.mkdtemp(prefix='oc-dashboard-long-'))
+        self.addCleanup(shutil.rmtree, long_base, ignore_errors=True)
+        long_dir = long_base / ('d' * 40) / ('e' * 40) / ('f' * 40)
+        long_dir.mkdir(parents=True)
+        patch = mock.patch.object(tempfile, 'tempdir', str(long_dir))
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+        self.assertGreater(len(str(self.root / 'bin/sock').encode()), 108)
+
+
+for _name in [n for n in dir(NodeDirectoryLongTemporaryPathTests) if n.startswith('test_') and n != 'test_a_socket_is_refused']:
+    setattr(NodeDirectoryLongTemporaryPathTests, _name, None)         # only the socket test is repeated here
 
 
 if __name__ == '__main__':

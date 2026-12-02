@@ -3520,7 +3520,16 @@ def judge_line(prefix, name):
 
 JUDGE_LINES = {judge_line('base', n): n for n in JUDGES}
 POLICY_CHANGED_LINE = '/usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$BASE" --rev "$HEAD"'
-BOOTSTRAP_HEAD_LINES = {judge_line('head', n) for n in JUDGES}
+
+
+def bootstrap_judge_line(name):
+    """The head-run line of a judge in the bootstrap pull request. workflow-pin takes --no-tag-lookup there: the step holds no token, and the
+    one lookup (api.github.com, for the checkout pin) is refused to unauthenticated callers on shared runner addresses; the authenticated base
+    step keeps the lookup. No other judge makes a network call."""
+    return judge_line('head', name) + (' --no-tag-lookup' if name == 'workflow-pin' else '')
+
+
+BOOTSTRAP_HEAD_LINES = {bootstrap_judge_line(n) for n in JUDGES}
 BOOTSTRAP_GUARD_LINE = 'if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi'
 
 

@@ -1546,21 +1546,21 @@ def _check_run(tail, name, scratch):
 
 
 CONTAINERFILE_LIMIT = 1024 * 1024
-_PARSER_DIRECTIVE = re.compile(r'^\s*#\s*(syntax|escape)\s*=', re.IGNORECASE | re.MULTILINE)
+_PARSER_DIRECTIVE = re.compile(r'^[ \t]*#[ \t]*(syntax|escape)[ \t]*=', re.IGNORECASE | re.MULTILINE | re.ASCII)
 # A line continuation, as the builder reads it: a backslash, optional blanks, the end of the line; comment lines and empty lines in between are the builder's to skip, so the words below are searched with that gap
 # allowed between ANY two of their characters (`--net\` newline `work`), not in the structure of the file.
 _CONTINUATION_GAP = r'(?:\\[ \t]*\r?\n(?:[ \t]*(?:#[^\n]*)?\r?\n)*[ \t]*)?'
-_REFUSED_WORDS = tuple(re.compile(_CONTINUATION_GAP.join(re.escape(c) for c in word), re.IGNORECASE) for word in ('--network', '--security'))
+_REFUSED_WORDS = tuple(re.compile(_CONTINUATION_GAP.join(re.escape(c) for c in word), re.IGNORECASE | re.ASCII) for word in ('--network', '--security'))
 _BLANK_AFTER_CONTINUATION = re.compile(r'\\[ \t]*\r?\n[ \t]*\r?\n')
-_REMOTE_SOURCE = re.compile(r'(?:[a-z][a-z0-9+.\-]*://|git@)', re.IGNORECASE)
-_PINNED_IMAGE = re.compile(r'[^\s@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{64}')
+_REMOTE_SOURCE = re.compile(r'(?:[a-z][a-z0-9+.\-]*://|git@)', re.IGNORECASE | re.ASCII)
+_PINNED_IMAGE = re.compile(r'[^ \t@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{64}', re.ASCII)
 _STAGE_NUMBER = re.compile(r'0|[1-9][0-9]{0,3}', re.ASCII)               # a stage number as the builder reads it: ASCII digits, no leading zero (`00` and full-width digits are no number)
 _STAGE_ALIAS = re.compile(r'[a-z][a-z0-9_.-]*', re.ASCII)       # a stage name as the builder allows it
 
 
 # The one heredoc form the committed Containerfiles use: `RUN [--mount=...] <<'TAG'`. Its body is shell text: a line continuation inside it is the shell's, and an instruction keyword at the start of one of its lines is not an
 # instruction. Nothing else is a heredoc to this reader (an unquoted or `<<-` form is read as ordinary lines, so every line of it is judged as an instruction line, which can only refuse more).
-_HEREDOC_RUN = re.compile(r"RUN(?:\s+--mount=\S+)*\s+<<'([A-Za-z_][A-Za-z0-9_]*)'", re.IGNORECASE)
+_HEREDOC_RUN = re.compile(r"RUN(?:[ \t]+--mount=[^ \t]+)*[ \t]+<<'([A-Za-z_][A-Za-z0-9_]*)'", re.IGNORECASE | re.ASCII)
 
 
 def _instruction_lines(text):
@@ -1571,7 +1571,7 @@ def _instruction_lines(text):
     that is EXACTLY the tag (the builder needs the exact line: a stripped match could end the body here while the builder is still inside it), and the end of the file inside a body is refused."""
     lines, body = [], None
     for raw in text.split('\n'):
-        stripped = raw.strip()
+        stripped = raw.strip(_BLANKS)
         if body is not None:
             if raw.rstrip('\r') == body:
                 body = None
@@ -1609,12 +1609,13 @@ def containerfile_problem(data):
 
     Refused with the best parse the guard has, on top of that (one physical line is one instruction: a line continuation is refused outside the body of a `RUN <<'TAG'` heredoc, where the committed files use them, so an
     instruction, a URL or an option cannot be split in a way the builder joins differently): an `ADD` or a `COPY` that fetches (a `scheme://` or `git@` source, a `.git` source, `--checksum`, `--keep-git-dir`, or a `$` that could name one), a `FROM` that is not
-    `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage or a number, a `RUN` option that is not `--mount`, and a `RUN --mount` whose type is not
-    bind, cache or tmpfs or whose `from` is not an earlier stage. The committed Containerfiles of images.py (a pinned `FROM`, `COPY` into a `scratch` stage, `RUN --mount=type=bind,from=<stage>`) pass."""
+    `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage or a number, a `RUN` option that is not the one `--mount` the committed
+    Containerfile uses (`type=bind,from=<earlier stage>,source=/,target=/ctx,ro`: no cache, tmpfs, secret or ssh mount, no second option), and a `COPY` or `ADD` option that is not on the closed list, has no value or has
+    a quote or an escape in it. Text that is not ASCII is refused before anything is parsed, and every blank, split and pattern of the parse is ASCII (space and tab). The committed Containerfiles of images.py (a pinned `FROM`, `COPY` into a `scratch` stage, `RUN --mount=type=bind,from=<stage>`) pass."""
     try:
-        text = data.decode('utf-8')
+        text = data.decode('ascii')
     except UnicodeDecodeError:
-        return 'it is not UTF-8 text'
+        return 'it is not ASCII text (both committed Containerfiles are ASCII, and a Unicode space or letter is read differently by the builder and by a guard written in Python)'
     for index, char in enumerate(text):
         if char in '\n\t':
             continue
@@ -1637,7 +1638,7 @@ def containerfile_problem(data):
         return problem
     stages, froms = {}, 0
     for line in instructions:
-        words = line.split()
+        words = containerfile_words(line)
         onbuild = False
         while words and words[0].upper() == 'ONBUILD':
             words, onbuild = words[1:], True
@@ -1650,23 +1651,17 @@ def containerfile_problem(data):
             if onbuild or flags or not plain:
                 return 'a FROM with an option (or on build) is not one this lane writes'
             reference = plain[0]
-            if reference.lower() != 'scratch' and not (reference.lower() in stages and stages[reference.lower()] < froms) and not _PINNED_IMAGE.fullmatch(reference):
+            if reference != 'scratch' and not (reference in stages and stages[reference] < froms) and not _PINNED_IMAGE.fullmatch(reference):
                 return f'FROM {ascii(reference)} names an image that is neither `scratch`, an earlier stage nor pinned by digest'
             froms += 1
             if len(plain) >= 3 and plain[1].upper() == 'AS':
-                if not _STAGE_ALIAS.fullmatch(plain[2].lower()):
+                if not _STAGE_ALIAS.fullmatch(plain[2]):
                     return f'a stage name {ascii(plain[2])[:30]} is not one the builder allows'
-                stages[plain[2].lower()] = froms - 1
-        elif instruction in ('ADD', 'COPY'):
-            if '$' in line:
-                return f'an {instruction} with a variable (it could name a URL, a stage or an image)'
-            if '\\' in line or any(w.startswith('[') for w in args):
-                return f'an {instruction} with a backslash or in the JSON (bracket) form (the builder decodes `\\/`, `\\u002f` and the like before it fetches)'
-            if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?=[#"\',\]\s]|$)', w, re.IGNORECASE) for w in args):
-                return f'an {instruction} of a remote or git source'
-            if any(w.lower().split('=', 1)[0] in ('--checksum', '--keep-git-dir') for w in args):
-                return f'an {instruction} with --checksum or --keep-git-dir (they exist for remote sources)'
-            problem = _copy_options_problem(instruction, args, stages, froms)
+                stages[plain[2]] = froms - 1
+        elif instruction == 'ADD':
+            return 'an ADD: it fetches remote and git sources, decodes quotes, escapes and JSON before it decides what a source is, and no committed Containerfile uses one (images.py refuses it in its own files too)'
+        elif instruction == 'COPY':
+            problem = _copy_problem(line, args, stages, froms)
             if problem:
                 return problem
         elif instruction == 'RUN':
@@ -1688,11 +1683,19 @@ def containerfile_problem(data):
 # sees something else. This one accepts one string and nothing it could be read as: the characters of the value are a closed set (no quote, no backslash, no space, no `..`), no segment is empty, no key twice, and
 # the keys (lower-cased) and values are exactly those of the one mount the committed Containerfiles use, `type=bind,from=<earlier stage>,source=/,target=/ctx,ro`.
 _MOUNT_VALUE_CHARS = re.compile(r'[A-Za-z0-9_.,=/:@+-]+', re.ASCII)
+_BLANKS = ' \t\r'                                  # the blanks of a Containerfile line: ASCII space, tab and the CR of a CRLF line end, nothing else (no Unicode space is a separator to the builder)
+
+
+def containerfile_words(line):
+    return [word for word in re.split(r"[ \t]+", line.strip(_BLANKS)) if word]
+
+
 _MOUNT_SHAPE = ('type', 'from', 'source', 'target', 'ro')          # the keys of the one mount the committed Containerfiles use, in their order: `type=bind,from=<stage>,source=/,target=/ctx,ro`
 # The options of COPY and ADD the lane may carry, besides the ones refused for fetching (`--checksum`, `--keep-git-dir`): a closed list, each a flag or `NAME=value` with a plain value.
 _COPY_OPTIONS = frozenset(('--from', '--chown', '--chmod', '--link', '--parents', '--exclude'))
-_ADD_OPTIONS = frozenset(('--chown', '--chmod', '--link', '--exclude'))
+_OPTION_FLAGS = frozenset(('--link', '--parents', '--keep-git-dir'))      # the options that are flags: bare or `=true`/`=false`; every other option of COPY and ADD takes `=value`, never empty
 _OPTION_VALUE_CHARS = re.compile(r'[A-Za-z0-9_.:@/*?+,-]*', re.ASCII)
+CONTAINERFILE_PATTERNS = (_PARSER_DIRECTIVE, *_REFUSED_WORDS, _REMOTE_SOURCE, _PINNED_IMAGE, _HEREDOC_RUN, _STAGE_NUMBER, _STAGE_ALIAS, _MOUNT_VALUE_CHARS, _OPTION_VALUE_CHARS)          # every pattern of the Containerfile parse (a test holds each to ASCII)
 
 
 def _mount_problem(word, stages, froms):
@@ -1717,24 +1720,56 @@ def _mount_problem(word, stages, froms):
     fields = {segment.partition('=')[0].lower(): segment.partition('=')[2] for segment in segments}
     if tuple(keys) != _MOUNT_SHAPE or segments[-1].lower() != 'ro' or fields['type'] != 'bind' or fields['source'] != '/' or fields['target'] != '/ctx' or not fields['from']:
         return 'a RUN --mount that is not `type=bind,from=<stage>,source=/,target=/ctx,ro`, the one mount the committed Containerfiles use (no cache, tmpfs, secret or ssh, no other path, key alias, order or flag)'
-    if not _earlier_stage(fields['from'].lower(), stages, froms):
+    if not _earlier_stage(fields['from'], stages, froms):
         return 'a RUN --mount with `from` set to something that is not an earlier stage'
+    return None
+
+
+_COPY_SOURCE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_./-]*', re.ASCII)              # a plain relative path: no leading `/` or `.`, no `:`, quote, `$`, backslash, bracket or wildcard
+_COPY_DESTINATION = re.compile(r'/?[A-Za-z0-9_][A-Za-z0-9_./-]*', re.ASCII)       # the same, with the one leading `/` the committed `COPY node /node` has
+
+
+def _copy_problem(line, args, stages, froms):
+    """A COPY the lane may carry: the closed option list (`--from` an earlier stage), then plain relative sources and one plain destination, in a closed character set (and no `..`). The builder removes shell quotes
+    and decodes escapes, variables and JSON before it decides what a COPY source is, so anything that could be decoded is refused: `"`, `'`, `$`, a backslash, a bracket, a `:`, a `@`, a wildcard."""
+    problem = _copy_options_problem('COPY', args, stages, froms)
+    if problem:
+        return problem
+    head = 0
+    while head < len(args) and args[head].startswith('--'):
+        head += 1
+    paths = args[head:]
+    if any(word.startswith('--') for word in paths):
+        return 'a COPY with an option after a path'
+    if len(paths) < 2:
+        return 'a COPY without a source and a destination in the plain form'
+    for index, path in enumerate(paths):
+        last = index == len(paths) - 1
+        if '..' in path or not (_COPY_DESTINATION if last else _COPY_SOURCE).fullmatch(path):
+            return f'a COPY {"destination" if last else "source"} {ascii(path)[:40]} that is not a plain {"" if last else "relative "}path of letters, digits and `_ . / -` (no quote, `$`, backslash, bracket, `:`, wildcard or `..`)'
+    if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git$', path, re.IGNORECASE) for path in paths):
+        return 'a COPY of a remote or git source'
     return None
 
 
 def _copy_options_problem(instruction, args, stages, froms):
     """The options at the head of a COPY or ADD: each a closed, known one with a plain value; `--from` an earlier stage."""
-    allowed = _COPY_OPTIONS if instruction == 'COPY' else _ADD_OPTIONS
+    allowed = _COPY_OPTIONS
     for word in args:
         if not word.startswith('--'):
             break
         name, equals, value = word.partition('=')
         name = name.lower()
-        if name not in allowed and name not in ('--checksum', '--keep-git-dir'):
+        if name not in allowed:
             return f'{instruction} with the option {ascii(name)[:30]} (not one this lane writes)'
+        if name in _OPTION_FLAGS:
+            if equals and value.lower() not in ('true', 'false'):
+                return f'{instruction} {ascii(name)[:30]} with a value that is not true or false'
+        elif not equals or not value:
+            return f'{instruction} {ascii(name)[:30]} without a value (a value-less option is read differently by the builder)'
         if not _OPTION_VALUE_CHARS.fullmatch(value):
             return f'{instruction} {ascii(name)[:30]} with a value outside the plain characters (a quote or an escape is read by the builder, not here)'
-        if name == '--from' and not _earlier_stage(value.lower(), stages, froms):
+        if name == '--from' and not _earlier_stage(value, stages, froms):
             return f'{instruction} {ascii(word)[:40]} copies from something that is not an earlier stage'
     return None
 
@@ -2140,7 +2175,7 @@ def _check_environment(words, start, env, wrapped):
         if name not in GUARD_ENV_NAMES or name in seen:
             guard_refuse(f'environment variable {ascii(name)} is not one a host call sets once')
         if name == 'HOME' and value != home or name == 'XDG_RUNTIME_DIR' and value != runtime \
-                or name == 'PATH' and value != _TRUSTED['host_path'] or name == 'http_proxy' and not re.fullmatch(r'https?://[^\s]+', value):
+                or name == 'PATH' and value != _TRUSTED['host_path'] or name == 'http_proxy' and not re.fullmatch(r'https?://[!-~]+', value):
             guard_refuse(f'environment variable {name} has a value the runner does not build')
         if name == 'CONTAINERS_CONF_OVERRIDE' and value not in (conf_path('run'), conf_path('build')):
             guard_refuse('CONTAINERS_CONF_OVERRIDE is the pinned containers.conf of box.py, nothing else')

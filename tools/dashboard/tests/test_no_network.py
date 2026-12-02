@@ -444,10 +444,10 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
     def test_each_of_the_three_new_refusals_has_its_own_reason(self):
         self.assertIn('empty line', box.containerfile_problem(b'FROM scratch\nRUN \\\n\ncurl x\n'))
         self.assertIn('empty line', box.containerfile_problem(b'FROM scratch\nRUN \\  \n  \ncurl x\n'))
-        self.assertIn('U+FEFF', box.containerfile_problem(b'\xef\xbb\xbfFROM scratch\n'))
+        self.assertIn('not ASCII', box.containerfile_problem(b'\xef\xbb\xbfFROM scratch\n'))
         self.assertIn('names', box.containerfile_problem(b'FROM scratch\nRUN echo "--SECURITY"\n'))
         self.assertIn('parser directive', box.containerfile_problem(b'# syntax=x\nFROM scratch\n'))
-        self.assertIn('not UTF-8', box.containerfile_problem(b'FROM scratch\nRUN \xff\n'))
+        self.assertIn('not ASCII', box.containerfile_problem(b'FROM scratch\nRUN \xff\n'))
 
     def test_a_line_separator_or_control_character_the_builder_reads_differently_is_refused(self):
         for label, text in {'form feed': 'FROM scratch\x0cRUN true\n', 'vertical tab': 'FROM scratch\x0bRUN true\n', 'a lone carriage return': 'FROM scratch\rRUN true\n',
@@ -469,7 +469,7 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
                 self.assertTrue(box.containerfile_problem(f'FROM scratch\n{line}\n'.encode()), line)
         self.assertTrue(box.containerfile_problem(b'FROM scratch\nADD \\\n  https://example.com/x \\\n  /x\n'))
         for line in ('ADD local.tar /x', 'ADD --chown=0:0 a b /d/', 'ADD context/file.txt /file.txt'):
-            self.assertIsNone(box.containerfile_problem(f'FROM scratch\n{line}\n'.encode()), line)
+            self.assertTrue(box.containerfile_problem(f'FROM scratch\n{line}\n'.encode()), line)
 
     def test_a_from_that_is_not_scratch_a_stage_or_pinned_is_refused(self):
         for line in ('FROM ubuntu', 'FROM ubuntu:latest', 'FROM docker.io/library/ubuntu', 'FROM docker.io/library/ubuntu:24.04', 'FROM ${BASE}', 'FROM $BASE', 'FROM quay.io/x/y@sha256:abc',
@@ -477,7 +477,7 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
             with self.subTest(line):
                 self.assertTrue(box.containerfile_problem(f'{line}\n'.encode()), line)
         for text in (f'FROM {self.PIN}\n', f'FROM {self.PIN} AS base\nFROM base\n', 'FROM scratch AS src\nFROM src AS two\nFROM two\n', 'FROM ' + 'a' * 64 + '\n', 'FROM sha256:' + 'b' * 64 + '\n',
-                     'FROM SCRATCH\n', 'from scratch as src\nfrom src\n'):
+                     'from scratch as src\nfrom src\n'):
             with self.subTest(text):
                 self.assertIsNone(box.containerfile_problem(text.encode()), text)
         self.assertTrue(box.containerfile_problem(b'FROM later\nFROM scratch AS later\n'), 'a stage named only after its use is not an earlier stage')
@@ -503,10 +503,10 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
             'COPY --checksum alone': 'FROM scratch\nCOPY --checksum=sha256:0000 a /a\n',
             'COPY a .git source': 'FROM scratch\nCOPY some/repo.git /a\n',
             'COPY a variable': 'FROM scratch\nCOPY $SOURCE /a\n',
-            'COPY --from= a variable': 'FROM scratch\nCOPY --from=$STAGE /a /b\n',
-            'COPY --from a number out of range': 'FROM scratch\nCOPY --from=5 /a /b\n',
-            'COPY --from itself': 'FROM scratch\nCOPY --from=0 /a /b\n',
-            'COPY --from the current alias': 'FROM scratch AS here\nCOPY --from=here /a /b\n',
+            'COPY --from= a variable': 'FROM scratch\nCOPY --from=$STAGE a /b\n',
+            'COPY --from a number out of range': 'FROM scratch\nCOPY --from=5 a /b\n',
+            'COPY --from itself': 'FROM scratch\nCOPY --from=0 a /b\n',
+            'COPY --from the current alias': 'FROM scratch AS here\nCOPY --from=here a /b\n',
             'RUN --mount from a number out of range': 'FROM scratch\nRUN --mount=type=bind,from=7,target=/x id\n',
             'RUN --mount from itself': 'FROM scratch AS here\nRUN --mount=type=bind,from=here,target=/x id\n',
             'RUN --mount from the current number': 'FROM scratch\nFROM scratch\nRUN --mount=type=bind,from=1,target=/x id\n',
@@ -578,13 +578,13 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
         two = 'FROM scratch AS a\nFROM scratch AS b\n'
         for number in ('00', '01', '000', '０', '٠', '+0', '-0', '0.0', '²', '0x0', '00000'):
             with self.subTest(number):
-                self.assertTrue(box.containerfile_problem(f'{two}COPY --from={number} /x /y\n'.encode()), number)
+                self.assertTrue(box.containerfile_problem(f'{two}COPY --from={number} x /y\n'.encode()), number)
                 self.assertTrue(box.containerfile_problem(f'{two}RUN --mount=type=bind,from={number},target=/x true\n'.encode()), number)
-        self.assertIsNone(box.containerfile_problem(f'{two}COPY --from=0 /x /y\n'.encode()))
+        self.assertIsNone(box.containerfile_problem(f'{two}COPY --from=0 x /y\n'.encode()))
         for name in ('０', 'Aé', '0', '1a', '-a', '_a'):
             with self.subTest(name):
-                self.assertTrue(box.containerfile_problem(f'FROM scratch AS {name}\nFROM scratch\nCOPY --from={name} /x /y\n'.encode()), name)
-        self.assertIsNone(box.containerfile_problem('FROM scratch AS a.b-c_d1\nFROM scratch\nCOPY --from=a.b-c_d1 /x /y\n'.encode()))
+                self.assertTrue(box.containerfile_problem(f'FROM scratch AS {name}\nFROM scratch\nCOPY --from={name} x /y\n'.encode()), name)
+        self.assertIsNone(box.containerfile_problem('FROM scratch AS a.b-c_d1\nFROM scratch\nCOPY --from=a.b-c_d1 x /y\n'.encode()))
 
     def test_the_external_reviews_mount_bypass_inputs_are_refused(self):
         """External review S-P2-1 on `RUN --mount`: BuildKit and Buildah read the value as CSV, so quotes, a key given twice and a `--mount` without `=` all hid a secret, ssh or remote mount. Each was admitted."""
@@ -680,38 +680,148 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
     def test_the_options_of_copy_and_add_are_a_closed_list_with_plain_values(self):
         """`--from`, `--chmod`, `--chown`, `--link`, `--parents` and `--exclude` have no CSV form: each is a flag or `NAME=value`. A quote or an escape in one is refused, and so is an option nobody listed."""
         two = 'FROM scratch AS a\nFROM scratch\n'
-        for line in ('COPY --from=a /x /y', 'COPY --chown=1000:1000 /x /y', 'COPY --chmod=755 /x /y', 'COPY --link /x /y', 'COPY --link=true /x /y', 'COPY --parents /x /y', 'COPY --exclude=*.log /x /y',
-                     'COPY --from=a --chown=0:0 --chmod=644 --link /x /y', 'ADD --chown=0:0 /x /y', 'ADD --chmod=644 --link x /y', 'ADD --exclude=tmp x /y'):
+        for line in ('COPY --from=a x /y', 'COPY --chown=1000:1000 x /y', 'COPY --chmod=755 x /y', 'COPY --link x /y', 'COPY --link=true x /y', 'COPY --parents x /y', 'COPY --exclude=*.log x /y',
+                     'COPY --from=a --chown=0:0 --chmod=644 --link x /y'):
             with self.subTest(line):
                 self.assertIsNone(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
-        for line in ('COPY --from="a" /x /y', "COPY --from='a' /x /y", 'COPY --from=a,0 /x /y', 'COPY --from=a;b /x /y', 'COPY --chown="0:0" /x /y', 'COPY --chmod=7"55" /x /y', "COPY --exclude='x' /x /y",
-                     'COPY --from /x /y', 'COPY --from= /x /y', 'COPY --from=a --from=docker.io/evil/img /x /y', 'COPY --from=docker.io/evil/img --from=a /x /y', 'COPY --evil=1 /x /y', 'COPY --mount=type=ssh /x /y',
-                     'COPY --security=insecure /x /y', 'COPY --unpack /x /y', 'ADD --from=a /x /y', 'ADD --evil /x /y', 'ADD --chown="0:0" /x /y', 'ADD --link=x"y" /x /y', 'ADD --checksum=sha256:0 /x /y',
-                     'ADD --keep-git-dir /x /y', 'COPY --FROM=docker.io/evil/img /x /y', 'COPY --from=Aé /x /y'):
+        for line in ('COPY --from="a" x /y', "COPY --from='a' x /y", 'COPY --from=a,0 x /y', 'COPY --from=a;b x /y', 'COPY --chown="0:0" x /y', 'COPY --chmod=7"55" x /y', "COPY --exclude='x' x /y",
+                     'COPY --from x /y', 'COPY --from= x /y', 'COPY --from=a --from=docker.io/evil/img x /y', 'COPY --from=docker.io/evil/img --from=a x /y', 'COPY --evil=1 x /y', 'COPY --mount=type=ssh x /y',
+                     'COPY --security=insecure x /y', 'COPY --unpack x /y', 'ADD --from=a x /y', 'ADD --evil x /y', 'ADD --chown="0:0" x /y', 'ADD --link=x"y" x /y', 'ADD --checksum=sha256:0 x /y',
+                     'ADD --keep-git-dir x /y', 'COPY --FROM=docker.io/evil/img x /y', 'COPY --from=Aé x /y'):
             with self.subTest(line):
                 self.assertTrue(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
 
+    def test_a_unicode_space_is_not_a_blank_to_the_guard_and_the_text_must_be_ascii(self):
+        """External review S-P2-1: `RUN<NBSP><<'EOF'` opened a heredoc for the guard (Unicode `\\s`, `strip()` and `split()`) and none for the builder, so the guard skipped lines the builder ran (an `ADD` of a URL, a secret
+        mount, a `COPY` from a remote image). Both committed Containerfiles are ASCII, so any character outside ASCII is refused anywhere, and every blank, split and pattern of the parse is ASCII."""
+        spaces = [' ', ' ', *(chr(code) for code in range(0x2000, 0x200b)), ' ', ' ', '　', '\u0085', ' ', ' ', '᠎', '​', '﻿']
+        hidden = {
+            'an ADD of a URL': 'FROM scratch\nRUN{s}<<\'EOF\'\nFROM scratch\nADD https://127.0.0.1:1/pwned /p\nEOF\n',
+            'a secret mount': "FROM scratch\nRUN{s}<<'EOF'\nFROM scratch\nRUN --mount=type=secret,id=pwned,required=true true\nEOF\n",
+            'a COPY from a remote image': "FROM scratch\nRUN{s}<<'EOF'\nFROM scratch\nCOPY --from=docker.io/evil/img:latest a /b\nEOF\n",
+        }
+        for label, template in hidden.items():
+            for space in spaces:
+                text = template.replace('{s}', space)
+                with self.subTest(label=label, space=f'U+{ord(space):04X}'):
+                    self.assertTrue(box.containerfile_problem(text.encode()), 'the guard admitted a file the builder runs differently')
+        for label, template in hidden.items():                        # the same files with plain spaces: the heredoc is real, so the body is skipped and the file is the builder's too
+            self.assertIsNone(box.containerfile_problem(template.replace('{s}', ' ').encode()), label)
+        for label, text in {'between RUN and --mount': "FROM scratch\nRUN --mount=type=secret,id=x true\n", 'between ADD and its source': 'FROM scratch\nADD https://example.invalid/a /a\n',
+                            'between FROM and its image': 'FROM docker.io/evil/img:latest\n', 'a leading blank': ' FROM scratch\nRUN true\n', 'a trailing blank': 'FROM scratch　\nRUN true\n',
+                            'a letter that looks like one': 'FROM scratch\nRUN trueа\n', 'a word with a Kelvin sign': 'FROM scratch\nRUN --networK=host true\n', 'in a comment': 'FROM scratch\n#  \nRUN true\n',
+                            'in a label': 'FROM scratch\nLABEL a="é"\n', 'a BOM at the start': '﻿FROM scratch\n', 'a Latin-1 byte': None}.items():
+            with self.subTest(label):
+                data = b'FROM scratch\nRUN \xe9\n' if text is None else text.encode()
+                self.assertIn('not ASCII', box.containerfile_problem(data) or '', label)
+        for name in ('Containerfile.userspace', 'Containerfile.browsers'):
+            data = (DASHBOARD / 'images' / name).read_bytes()
+            self.assertEqual(data.decode('ascii'), data.decode('utf-8'), name + ' is ASCII')
+            self.assertIsNone(box.containerfile_problem(data), name)
+
+    def test_the_regular_expressions_and_splits_of_the_containerfile_parse_are_ascii(self):
+        self.assertEqual(len(box.CONTAINERFILE_PATTERNS), 10)
+        for pattern in box.CONTAINERFILE_PATTERNS:
+            self.assertTrue(pattern.flags & re.ASCII, pattern.pattern)
+        self.assertEqual(box.containerfile_words('ADD x　y\tz  w'), ['ADD x　y', 'z', 'w'])
+        self.assertEqual(box.containerfile_words(' \tFROM  scratch \r'), ['FROM', 'scratch'])
+        self.assertIsNone(box.CONTAINERFILE_PATTERNS[5].fullmatch("RUN <<'EOF'"))
+        self.assertIsNone(box.CONTAINERFILE_PATTERNS[5].fullmatch("RUN　--mount=x <<'EOF'"))
+        self.assertTrue(box.CONTAINERFILE_PATTERNS[5].fullmatch("RUN\t--mount=x  <<'EOF'"))
+
+    def test_a_proxy_value_of_a_host_call_is_printable_ascii_without_a_blank(self):
+        for value in ('http://x\u00a0y', 'http://x\u3000y', 'http://x y', 'http://x\ty', 'http://\u00e9', 'https://', 'ftp://x'):
+            with self.subTest(value), self.assertRaises(box.PodmanRefused):
+                box.guard_command(box.host_command([box.PODMAN, 'ps'], wrapper=True, extra_env=(('http_proxy', value),)))
+        box.guard_command(box.host_command([box.PODMAN, 'ps'], wrapper=True, extra_env=(('http_proxy', 'http://127.0.0.1:3128'),)))
+
+    def test_a_copy_or_add_option_without_a_value_is_refused(self):
+        """External review S-P3-1: `COPY --chown 0:0 --from=evil.invalid/pwned:latest a /b` passed, because `--chown` without `=` ended the option loop and the `--from` after it was never read."""
+        two = 'FROM scratch AS a\nFROM scratch\n'
+        for line in ('COPY --chown 0:0 --from=evil.invalid/pwned:latest a /b', 'COPY --chown a /b', 'COPY --chmod a /b', 'COPY --exclude a /b', 'COPY --from a /b', 'COPY --chown= a /b', 'COPY --chmod= a /b',
+                     'COPY --exclude= a /b', 'COPY --from= a /b', 'ADD --chown a /b', 'ADD --chmod= a /b', 'ADD --exclude a /b', 'COPY --link=maybe a /b', 'COPY --parents=1 a /b', 'COPY --link= a /b'):
+            with self.subTest(line):
+                self.assertTrue(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
+        for line in ('COPY --link a /b', 'COPY --link=true a /b', 'COPY --link=false a /b', 'COPY --parents a /b', 'COPY --chown=0:0 --chmod=644 --exclude=x --from=a a /b'):
+            with self.subTest(line):
+                self.assertIsNone(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
+
+    def test_the_builder_removes_quotes_before_it_reads_a_source_so_quotes_and_every_decoding_step_are_refused(self):
+        """External review S-P3-4: `ADD http:"//"127.0.0.1:9/x /y` fetches (the builder strips the shell quotes first) while the guard saw no `://`. The class is closed instead of the spelling: ADD is refused whole, and a COPY
+        is plain relative paths in a closed character set."""
+        forms = ['http:"//"127.0.0.1:9/x', "http:'//'127.0.0.1:9/x", '"http:"//127.0.0.1:9/x', 'http:/"/"127.0.0.1:9/x', 'ht"tp"://127.0.0.1:9/x', "'http://127.0.0.1:9/x'", '"http://127.0.0.1:9/x"',
+                 'http:\\/\\/127.0.0.1:9/x', 'http:$SLASH$SLASH127.0.0.1:9/x']
+        for form in forms:
+            for instruction in ('ADD', 'COPY'):
+                text = f'FROM scratch\n{instruction} {form} /y\n'
+                with self.subTest(instruction=instruction, form=form):
+                    self.assertTrue(box.containerfile_problem(text.encode()), text)
+                    self.assertRefused(self.containerfile_build(text), 'Containerfile')
+        self.assertIn('ADD', box.containerfile_problem(b'FROM scratch\nADD a /b\n'))
+
+    def test_add_is_refused_whole_and_a_copy_is_plain_relative_paths_in_a_closed_set(self):
+        two = 'FROM scratch AS a\nFROM scratch\n'
+        for line in ('ADD a /b', 'ADD --chown=0:0 a /b', 'ADD --link a /b', 'add a /b', 'ONBUILD ADD a /b', 'ADD ["a", "/b"]', 'ADD a.tar.gz /b/', 'ADD context/file.txt /file.txt'):
+            with self.subTest(line):
+                self.assertIn('ADD', box.containerfile_problem(f'{two}{line}\n'.encode()) or '', line)
+        for line in ('COPY node /node', 'COPY pw /pw', 'COPY a b /dest/', 'COPY dir/sub/file.txt /dir/file.txt', 'COPY a.b-c_d /x', 'COPY --from=a out/bin /bin', 'COPY --from=a --chown=0:0 --chmod=644 --link x y',
+                     'COPY a relative/dest', 'ONBUILD COPY a /b'):
+            with self.subTest(line):
+                self.assertIsNone(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
+        for line in ('COPY /abs /x', 'COPY ./a /x', 'COPY . /x', 'COPY a/../b /x', 'COPY .. /x', 'COPY a /x/..', 'COPY a ../x', 'COPY a:b /x', 'COPY a@b /x', 'COPY *.txt /x', 'COPY a? /x', 'COPY [a] /x', 'COPY a /x y',
+                     'COPY "a" /x', "COPY 'a' /x", 'COPY a "/x"', 'COPY a$B /x', 'COPY ${A} /x', 'COPY a\\ b /x', 'COPY a', 'COPY', 'COPY --from=a', 'COPY a --chown=0:0 /x', 'COPY a //x', 'COPY a /',
+                     'COPY a /x#y', 'COPY a /x;y', 'COPY a /x|y', 'COPY a /x&y', 'COPY a /x`y`', 'COPY a /x(y)', 'COPY a /x{y}', 'COPY a /x<y', 'COPY a /x>y', 'COPY a /xé', 'COPY a /x%41', 'COPY a /x~', 'COPY a /x!',
+                     'COPY a /x=y', 'COPY a /x,y', 'COPY a /x+y', 'COPY repo.git /x', 'COPY a repo.git'):
+            with self.subTest(line):
+                self.assertTrue(box.containerfile_problem(f'{two}{line}\n'.encode()), line)
+
+    def test_no_other_decoding_step_of_the_builder_reaches_an_instruction_the_lane_judges(self):
+        """Variables (ARG, ENV), ONBUILD, SHELL and the escape directive: a `$` or a backslash never survives on a line the guard judges for what it fetches, ONBUILD is read through, and the escape directive is refused."""
+        two = 'FROM scratch AS a\nFROM scratch\n'
+        for text in (f'{two}ARG SRC=http://x/y\nCOPY $SRC /y\n', f'{two}ENV SRC=x\nCOPY ${{SRC}} /y\n', f'{two}ARG BASE=scratch\nFROM $BASE\n', f'{two}ARG BASE=scratch\nFROM ${{BASE}}\n',
+                     f'{two}ARG S=a\nCOPY --from=$S x /y\n', f'{two}ARG M=type=ssh\nRUN --mount=$M true\n', f'{two}ONBUILD ADD http://x/y /y\n', f'{two}ONBUILD COPY "a" /y\n', f'{two}ONBUILD FROM x\n',
+                     '# escape=`\nFROM scratch\n', f'{two}ARG X\nFROM x$X\n'):
+            with self.subTest(text):
+                self.assertTrue(box.containerfile_problem(text.encode()), text)
+        for text in (f'{two}ARG A=1\nENV B=2\nLABEL c=d\nWORKDIR /w\nUSER 0\nSHELL ["/bin/sh", "-c"]\nCMD ["true"]\n', f'{two}ONBUILD COPY a /y\n'):
+            self.assertIsNone(box.containerfile_problem(text.encode()), text)         # instructions that fetch nothing are not the lane's to judge
+
+    def test_stage_names_are_compared_exactly_and_an_uppercase_letter_in_one_is_refused(self):
+        """The guard does not fold case: `AS Src` with `--from=src` passed, and whether the builder folds a stage name the same way is not something the lane relies on. An uppercase letter in an `AS` name, in a
+        `--from` reference, in a `FROM` stage reference or in `scratch` is refused, and a name is compared as written."""
+        for text in ('FROM scratch AS Src\nFROM scratch\nCOPY --from=src a /b\n', 'FROM scratch AS Src\nFROM scratch\nCOPY --from=Src a /b\n', 'FROM scratch AS src\nFROM scratch\nCOPY --from=Src a /b\n',
+                     'FROM scratch AS SRC\nFROM scratch\nRUN --mount=type=bind,from=src,source=/,target=/ctx,ro true\n', 'FROM scratch AS src\nFROM scratch\nRUN --mount=type=bind,from=SRC,source=/,target=/ctx,ro true\n',
+                     'FROM scratch AS Src\nFROM src\n', 'FROM scratch AS src\nFROM Src\n', 'FROM SCRATCH\n', 'FROM Scratch AS a\n', 'FROM scratch AS aB\nFROM scratch\nCOPY --from=ab a /b\n'):
+            with self.subTest(text):
+                self.assertTrue(box.containerfile_problem(text.encode()), text)
+        for text in ('FROM scratch AS src\nFROM scratch\nCOPY --from=src a /b\n', 'from scratch as src\nfrom src\ncopy --from=src a /b\n', 'FROM scratch AS a1.b-c_d\nFROM a1.b-c_d\n'):
+            self.assertIsNone(box.containerfile_problem(text.encode()), text)
+        committed = (DASHBOARD / 'images' / 'Containerfile.browsers').read_text()
+        names = re.findall(r'^FROM\s+\S+\s+AS\s+(\S+)', committed, re.MULTILINE | re.IGNORECASE)
+        self.assertEqual(names, ['src'])                                     # the committed stage names are lower case already
+        self.assertIsNone(box.containerfile_problem(committed.encode()))
+
     def test_a_numeric_from_is_bounded_by_the_stages_before_it_and_mount_keys_are_read_in_any_case(self):
         two = 'FROM scratch AS a\nFROM scratch AS b\n'
-        for text in (f'{two}COPY --from=0 /x /y\n', f'{two}COPY --from=a /x /y\n', f'{two}COPY --from=A /x /y\n', f'{two}RUN --mount=type=bind,from=0,source=/,target=/ctx,ro true\n',
+        for text in (f'{two}COPY --from=0 x /y\n', f'{two}COPY --from=a x /y\n', f'{two}RUN --mount=type=bind,from=0,source=/,target=/ctx,ro true\n',
                      f'{two}RUN --mount=TYPE=bind,FROM=a,SOURCE=/,TARGET=/ctx,RO true\n', f'{two}RUN --mount=Type=bind,From=a,Source=/,Target=/ctx,ro true\n'):
             with self.subTest(text):
                 self.assertIsNone(box.containerfile_problem(text.encode()), text)
-        for text in (f'{two}COPY --from=1 /x /y\n', f'{two}COPY --from=b /x /y\n', f'{two}COPY --from=2 /x /y\n', f'{two}COPY --from=00001 /x /y\n', f'{two}RUN --mount=type=bind,from=1,source=/,target=/ctx,ro true\n',
+        for text in (f'{two}COPY --from=1 x /y\n', f'{two}COPY --from=b x /y\n', f'{two}COPY --from=2 x /y\n', f'{two}COPY --from=00001 x /y\n', f'{two}RUN --mount=type=bind,from=1,source=/,target=/ctx,ro true\n',
                      f'{two}RUN --mount=TYPE=SSH true\n', f'{two}RUN --mount=Type=Secret,id=x true\n', f'{two}RUN --mount=type=bind,FROM=b,source=/,target=/ctx,ro true\n'):
             with self.subTest(text):
                 self.assertTrue(box.containerfile_problem(text.encode()), text)
 
     def test_a_copy_from_must_name_an_earlier_stage_and_a_run_mount_must_not_fetch(self):
         base = 'FROM scratch AS src\nCOPY a /a\nFROM scratch\n'
-        for line in ('COPY --from=docker.io/library/ubuntu /etc /x', 'COPY --from=ubuntu:latest /a /a', 'COPY --from=$STAGE /a /a', 'COPY --from=later /a /a', 'COPY --from /a /a',
-                     'COPY --chown=0:0 --from=quay.io/x/y@sha256:' + 'a' * 64 + ' /a /a',
+        for line in ('COPY --from=docker.io/library/ubuntu /etc /x', 'COPY --from=ubuntu:latest a /a', 'COPY --from=$STAGE a /a', 'COPY --from=later a /a', 'COPY --from a /a',
+                     'COPY --chown=0:0 --from=quay.io/x/y@sha256:' + 'a' * 64 + ' a /a',
                      'RUN --mount=type=secret,id=x true', 'RUN --mount=type=ssh true', 'RUN --mount=type=bind,from=docker.io/library/ubuntu,target=/c true',
                      'RUN --mount=type=bind,from=ubuntu:latest,target=/c true', 'RUN --mount=type=bind,source=https://example.com/x,target=/c true', 'RUN --mount=type=bind,from=$STAGE,target=/c true',
                      'RUN --mount=type=weird,target=/c true', 'RUN --device=/dev/fuse true', 'RUN --mount=type=tmpfs,target=/t --device=/dev/fuse true', 'RUN --unknown=1 true'):
             with self.subTest(line):
                 self.assertTrue(box.containerfile_problem(f'{base}{line}\n'.encode()), line)
-        for line in ('COPY --from=src /a /a', 'COPY --from=0 /a /a', 'COPY --from=SRC /a /a', 'COPY --chown=0:0 --from=src /a /a', 'COPY a /a',
+        for line in ('COPY --from=src a /a', 'COPY --from=0 a /a', 'COPY --chown=0:0 --from=src a /a', 'COPY a /a',
                      'RUN --mount=type=bind,from=src,source=/,target=/ctx,ro true',
                      'RUN --mount=type=bind,from=src,source=/,target=/ctx,ro <<\'SCRIPT\'\ntrue\nSCRIPT'):
             with self.subTest(line):
@@ -729,7 +839,7 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
 
     def test_a_containerfile_without_a_forbidden_word_and_with_plain_instructions_is_built(self):
         for label, text in {'plain': 'FROM scratch\nRUN true\n', 'mount': 'FROM scratch AS src\nFROM scratch\nRUN --mount=type=bind,from=src,source=/,target=/ctx,ro true\n',
-                            'a comment': 'FROM scratch\n# RUN true\nRUN true\n', 'copy': 'FROM scratch AS src\nFROM scratch\nCOPY --from=src /a /b\n',
+                            'a comment': 'FROM scratch\n# RUN true\nRUN true\n', 'copy': 'FROM scratch AS src\nFROM scratch\nCOPY --from=src a /b\n',
                             'a label': 'FROM scratch\nLABEL a="b"\n', 'crlf': 'FROM scratch\r\nRUN true\r\n', 'a pinned from': f'FROM {self.PIN}\nRUN true\n'}.items():
             with self.subTest(label):
                 self.assertAllowed(self.containerfile_build(text, 'ok-' + label.replace(' ', '-')))

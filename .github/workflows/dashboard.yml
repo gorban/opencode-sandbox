@@ -74,7 +74,7 @@ jobs:
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
         run: |
           if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
-          /usr/bin/python3 -I -B head/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD"
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD" --no-tag-lookup
       - name: Judge register from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
         run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py register --repo head --rev "$HEAD"

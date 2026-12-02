@@ -187,10 +187,13 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a
   backslash or in the JSON (bracket) form (the builder decodes escapes such as `\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image
   pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and
-  a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount`. The only `--mount` accepted is the one the committed Containerfiles use,
-  `--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with the keys in any case and nothing else: no cache, tmpfs, secret or ssh mount, no other path or key
-  (`src`, `dst`), no `..`, no quote, backslash or space, no second option; a separate `--mount` word is refused. The options of `COPY` and `ADD` are a
-  closed list (`--from`, `--chown`, `--chmod`, `--link`, `--parents`, `--exclude`; `ADD` without `--from`) with plain values. images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the
+  a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount`. Text that is not ASCII is refused before it is parsed (both committed
+  Containerfiles are ASCII; the builder and a parser written in Python disagree about Unicode spaces), and every blank and pattern of the parse is ASCII. `ADD` is refused
+  whole: it fetches remote and git sources and decodes quotes, escapes and JSON before it decides what a source is, and the committed Containerfiles use none. A `COPY` is
+  plain: the closed options `--from` (an earlier stage), `--chown`, `--chmod`, `--link`, `--parents` and `--exclude`, each `--name=value` with a plain value (the two flags may
+  be bare), then relative sources and one destination of letters, digits and `_ . / -` (the destination may start with one `/`), with no `..`, quote, `$`, backslash, bracket,
+  `:`, wildcard or other character the builder could decode. The only `--mount` accepted is the one the committed Containerfile uses,
+  `--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with nothing else, a separate `--mount` word refused and no second option. images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the
   guard can see.
 - No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
 - A test that needs a fake host uses `box.fake_host` (the one fixture: scripts that are exactly one of `box.FAKE_TEMPLATES` (sha256 of the
@@ -628,7 +631,9 @@ resolve, install and signature audit, in containers that execute no package code
 - Bootstrap case: when the base has no `dashboard.yml` (the pull request that introduces it) each judge has a twin step
   that runs the head's `gate.py` instead, guarded by the exact line `if git -C base cat-file -e
   HEAD:.github/workflows/dashboard.yml; then exit 1; fi`, so the twin cannot run once the base has the workflow. The
-  twin of `workflow-pin` carries no token (no run step of the trusted job receives one either). The judges of that one pull request are the head judging itself and prove
+  twin of `workflow-pin` carries no token (no run step of the trusted job receives one either) and runs with `--no-tag-lookup`, as the
+  trusted job does (an unauthenticated lookup from a shared runner address is refused); the pin itself is still compared with main's `CHECKOUT_PIN`, and the base step, which has a
+  read-only token, keeps the lookup. The judges of that one pull request are the head judging itself and prove
   nothing: only review protects it.
 - `toolchain-changed`: not required; names each toolchain reason separately.
 - `policy-changed`: not required, needs `gate`; runs the one line `gate.py policy-changed` from base and is red when

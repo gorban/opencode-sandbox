@@ -572,7 +572,7 @@ class Dashboard(unittest.TestCase):
     def test_the_judge_lines_are_exact_and_the_bootstrap_twin_is_guarded(self):
         for name in gate.JUDGES:
             self.assertIn(gate.judge_line('base', name), DASHBOARD)
-            self.assertIn(gate.BOOTSTRAP_GUARD_LINE + '\n          ' + gate.judge_line('head', name), DASHBOARD)
+            self.assertIn(gate.BOOTSTRAP_GUARD_LINE + '\n          ' + gate.bootstrap_judge_line(name), DASHBOARD)
         self.assertIn('--repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"', gate.judge_line('base', 'svelte-docs'))
         self.assertNotIn('--today "$TODAY"', DASHBOARD)
         self.assertNotIn('TODAY', DASHBOARD)
@@ -1607,7 +1607,7 @@ class Readme(unittest.TestCase):
             "fail-closed, in the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or "
             "line-separator character; the words `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is "
             "not bound by the build's own `--network=none`); an empty line right after a line-continuation backslash; a parser directive (`# syntax=`, "
-            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<'TAG'` heredoc, where the committed files use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a backslash or in the JSON (bracket) form (the builder decodes escapes such as `\\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount`. The only `--mount` accepted is the one the committed Containerfiles use, `--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with the keys in any case and nothing else: no cache, tmpfs, secret or ssh mount, no other path or key (`src`, `dst`), no `..`, no quote, backslash or space, no second option; a separate `--mount` word is refused. The options of `COPY` and `ADD` are a closed list (`--from`, `--chown`, `--chmod`, `--link`, `--parents`, `--exclude`; `ADD` without `--from`) with plain values. images.py's "
+            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse, which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<'TAG'` heredoc, where the committed files use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the file inside a body is refused): an `ADD` or a `COPY` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), or with a backslash or in the JSON (bracket) form (the builder decodes escapes such as `\\/` before it fetches), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage's, and a stage name is `[a-z][a-z0-9_.-]*`), and a `RUN` option other than `--mount`. Text that is not ASCII is refused before it is parsed (both committed Containerfiles are ASCII; the builder and a parser written in Python disagree about Unicode spaces), and every blank and pattern of the parse is ASCII. `ADD` is refused whole: it fetches remote and git sources and decodes quotes, escapes and JSON before it decides what a source is, and the committed Containerfiles use none. A `COPY` is plain: the closed options `--from` (an earlier stage), `--chown`, `--chmod`, `--link`, `--parents` and `--exclude`, each `--name=value` with a plain value (the two flags may be bare), then relative sources and one destination of letters, digits and `_ . / -` (the destination may start with one `/`), with no `..`, quote, `$`, backslash, bracket, `:`, wildcard or other character the builder could decode. The only `--mount` accepted is the one the committed Containerfile uses, `--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with nothing else, a separate `--mount` word refused and no second option. images.py's "
             "Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the "
             "guard can see.",
         'the path bullet (S2 run-1 fix round 1)':
@@ -1719,13 +1719,27 @@ class Readme(unittest.TestCase):
         self.assertIn('or with a backslash or in the JSON (bracket) form (the builder decodes escapes such as `\\/` before it fetches)', flat)
         self.assertIn('an `ADD` or a `COPY` of a URL or git source', flat)
         self.assertIn('a `COPY --from` that is not an earlier stage (a number is ASCII digits without a leading zero and below the current stage\'s, and a stage name is `[a-z][a-z0-9_.-]*`)', flat)
-        self.assertIn('and a `RUN` option other than `--mount`. The only `--mount` accepted is the one the committed Containerfiles use, '
-                      '`--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with the keys in any case and nothing else: no cache, tmpfs, secret or ssh mount, '
-                      'no other path or key (`src`, `dst`), no `..`, no quote, backslash or space, no second option; a separate `--mount` word is refused. The options of `COPY` and `ADD` are a '
-                      'closed list (`--from`, `--chown`, `--chmod`, `--link`, `--parents`, `--exclude`; `ADD` without `--from`) with plain values. images.py\'s Containerfiles pass.', flat)
-        for gone in ('(bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage)', 'is read in a shape small enough that the builder', 'keys in lower case from a closed list per type', 'On top of that, with the guard\'s best parse: an', 'is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
+        self.assertIn('and a `RUN` option other than `--mount`. Text that is not ASCII is refused before it is parsed (both committed Containerfiles are ASCII; the builder and a parser '
+                      'written in Python disagree about Unicode spaces), and every blank and pattern of the parse is ASCII. `ADD` is refused whole: it fetches remote and git sources '
+                      'and decodes quotes, escapes and JSON before it decides what a source is, and the committed Containerfiles use none. A `COPY` is plain: the closed options '
+                      '`--from` (an earlier stage), `--chown`, `--chmod`, `--link`, `--parents` and `--exclude`, each `--name=value` with a plain value (the two flags may be bare), '
+                      'then relative sources and one destination of letters, digits and `_ . / -` (the destination may start with one `/`), with no `..`, quote, `$`, backslash, '
+                      'bracket, `:`, wildcard or other character the builder could decode. The only `--mount` accepted is the one the committed Containerfile uses, '
+                      '`--mount=type=bind,from=<an earlier stage>,source=/,target=/ctx,ro`, with nothing else, a separate `--mount` word refused and no second option. '
+                      'images.py\'s Containerfiles pass.', flat)
+        for gone in ('with the keys in any case and nothing else', 'The options of `COPY` and `ADD` are a closed list', '`ADD` without `--from`) with plain values','(bind, cache or tmpfs; its keys are read in lower case, and `from` must be an earlier stage)', 'is read in a shape small enough that the builder', 'keys in lower case from a closed list per type', 'On top of that, with the guard\'s best parse: an', 'is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
                      'the fixture is for the main thread only', 'create and build. Every other network word'):
             self.assertNotIn(gone, flat, gone)
+
+    def test_the_bootstrap_bullet_says_the_workflow_pin_twin_holds_no_token_and_skips_the_tag_lookup(self):
+        """Round 54 (S4 round 37): the bootstrap twin of `workflow-pin` runs with `--no-tag-lookup`, as the trusted job does, because an unauthenticated lookup from a shared
+        runner address is refused; the pin is still compared with main's `CHECKOUT_PIN`, and the base step, which has a read-only token, keeps the lookup. The pinned
+        workflow copy and the template carry the flag on that one head line (S4's own pins); the README says why."""
+        flat = ' '.join(README.split())
+        bullet = flat.split('- Bootstrap case:', 1)[1].split(' - `toolchain-changed`', 1)[0]
+        self.assertEqual(bullet.count('`--no-tag-lookup`'), 1)
+        self.assertIn('The twin of `workflow-pin` carries no token (no run step of the trusted job receives one either) and runs with `--no-tag-lookup`, as the trusted job does '
+                      '(an unauthenticated lookup from a shared runner address is refused); the pin itself is still compared with main\'s `CHECKOUT_PIN`, and the base step, which has a read-only token, keeps the lookup.', bullet)
 
     def test_the_box_rules_flag_list_carries_the_stop_flags(self):
         """Round 15 (S2 run-2 fix round 2): the one argv builder's closed flag list in `## The box rules` ends with `--stop-signal=SIGTERM --stop-timeout=10`, so the
@@ -2057,7 +2071,7 @@ jobs:
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
         run: |
           if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
-          /usr/bin/python3 -I -B head/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD"
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py workflow-pin --repo head --rev "$HEAD" --no-tag-lookup
       - name: Judge register from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
         run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py register --repo head --rev "$HEAD"
