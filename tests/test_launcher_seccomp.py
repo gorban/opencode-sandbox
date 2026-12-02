@@ -23,9 +23,10 @@ def embedded(name):
 
 
 def run_python(program, *args, stdin=None):
+    # A FIFO with no writer must fail at once; the timeout turns a hang into a test failure.
     return subprocess.run(
         [sys.executable, "-I", "-c", program, *args],
-        input=stdin, capture_output=True, text=True, check=False,
+        input=stdin, capture_output=True, text=True, check=False, timeout=20,
     )
 
 
@@ -66,6 +67,14 @@ class DerivedProfileTests(unittest.TestCase):
         self.assertNotIn([], [rule["names"] for rule in derived["syscalls"]])
         self.assertIn({"names": ["personality"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}, derived["syscalls"])
         self.assertEqual(derived["defaultAction"], "SCMP_ACT_ERRNO")
+
+    def test_a_fifo_default_profile_is_refused_without_waiting(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "seccomp.json"
+            os.mkfifo(source)
+            result = run_python(embedded("SECCOMP_PY"), str(source))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
     def test_output_is_stable(self):
         first = self.derive(default_profile()).stdout
@@ -119,6 +128,11 @@ class ProfileCheckTests(unittest.TestCase):
 
     def test_a_group_writable_file_is_refused(self):
         self.path.chmod(0o664)
+        self.assertNotEqual(self.check().returncode, 0)
+
+    def test_a_fifo_is_refused_without_waiting(self):
+        self.path.unlink()
+        os.mkfifo(self.path)
         self.assertNotEqual(self.check().returncode, 0)
 
 
@@ -206,6 +220,38 @@ ensure_dind
                 self.assertIn("rm -f oc-dind", calls)
                 self.assertIn("--label oc.dind=v2:img:seccomp-0123456789abcdef0123456789abcdef-core0", calls)
 
+    def run_attachable(self, state, label):
+        source = LAUNCHER.read_text()
+        match = re.search(r"^dind_attachable\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
+        script = f"""set -euo pipefail
+pm() {{ printf '%s\\n' "$FAKE_LABEL"; }}
+ensure_seccomp() {{ SECCOMP=/stub.json HARDENING=seccomp-0123456789abcdef0123456789abcdef-core0; }}
+cstate() {{ echo "$FAKE_STATE"; }}
+die() {{ echo "$*" >&2; exit 2; }}
+ILABEL=default DINDC=oc-dind DIND_IMG=img
+{match.group(0)}
+if dind_attachable; then echo attach; else echo none; fi
+"""
+        return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
+                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label, "FAKE_STATE": state})
+
+    def test_a_plain_relaunch_refuses_a_sidecar_from_another_profile(self):
+        for label in ("v2:img", "v2:img:seccomp-ffffffffffffffffffffffffffffffff-core0"):
+            with self.subTest(label=label):
+                result = self.run_attachable("running", label)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("rerun with -D to recreate it", result.stderr)
+
+    def test_a_plain_relaunch_attaches_only_a_current_sidecar(self):
+        current = "v2:img:seccomp-0123456789abcdef0123456789abcdef-core0"
+        self.assertEqual(self.run_attachable("running", current).stdout.strip(), "attach")
+        self.assertEqual(self.run_attachable("none", current).stdout.strip(), "none")
+
+    def test_both_launch_paths_attach_through_the_check(self):
+        source = LAUNCHER.read_text()
+        self.assertNotIn('if [[ $(cstate "$DINDC") != none ]]; then', source)
+        self.assertEqual(source.count("if dind_attachable; then"), 2)
+
     def test_a_sidecar_from_the_current_profile_is_reused(self):
         result, calls = self.run_ensure_dind("v2:img:seccomp-0123456789abcdef0123456789abcdef-core0")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -237,12 +283,13 @@ ensure_seccomp
 first=$(cat "$SECCOMP")
 {between}
 ensure_seccomp
-[[ $(cat "$SECCOMP") == "$first" ]] && [[ ! -L $SECCOMP ]] && echo restored
+[[ $(cat "$SECCOMP") == "$first" ]] && [[ -f $SECCOMP && ! -L $SECCOMP ]] && echo restored
 """
-            return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+            return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
+                                  timeout=60)
 
     def test_a_changed_profile_is_replaced_before_the_next_start(self):
-        for between in ('printf "{}" > "$SECCOMP"', 'rm -f "$SECCOMP"',
+        for between in ('printf "{}" > "$SECCOMP"', 'rm -f "$SECCOMP"', 'rm -f "$SECCOMP"; mkfifo "$SECCOMP"',
                         'rm -f "$SECCOMP"; ln -s /dev/null "$SECCOMP"',
                         'cp "$SECCOMP" "$SECCOMP.copy"; rm -f "$SECCOMP"; ln "$SECCOMP.copy" "$SECCOMP"'):
             with self.subTest(between=between):

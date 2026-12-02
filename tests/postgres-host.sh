@@ -214,7 +214,7 @@ bash "$T/recreate.sh" 0 >"$T/recreate.out" 2>&1; rc=$?
 check 'pod recreation without Postgres does not query Postgres secrets' \
   bash -c '[[ $1 -eq 0 ]] && grep -qx "pod rm -f oc" "$2" && ! grep -q "^secret " "$2"' _ "$rc" "$T/recreate.log"
 # Run the actual agent passfile decision and launch-argument block with stubbed Podman.
-sed -n '/^agent_pg=0$/,/^if \[\[ \$(cstate "\$DINDC")/p' "$SCRIPT" | sed '$d' >"$T/agent.block"
+sed -n '/^agent_pg=0$/,/^if dind_attachable; then$/p' "$SCRIPT" | sed '$d' >"$T/agent.block"
 cat >"$T/agent.sh" <<EOF2
 set -u -o pipefail
 PG=\$1; PGC=oc-postgres; AGENT=oc-agent; ILABEL=default; PGPASSSECRET=oc-pg-passfile; AGENT_IMG=oc-agent
@@ -226,7 +226,7 @@ cstate() { echo "\${FAKE_PG_STATE:-running}"; }
 pm() {
   printf '%s\\n' "\$*" >>"$T/agent-pm.log"
   case "\$1 \${2:-}" in
-    'container inspect') printf '%s\\n' "\${FAKE_PG_CFG:-v3:scram:k1:abc:img}" ;;
+    'container inspect') printf '%s\\n' "\${FAKE_PG_CFG:-v3:scram:k1:abc:img:seccomp-stub-core0}" ;;
     'exec oc-postgres') [[ \${FAIL_MOUNTED:-0} != 1 ]] || return 1; printf '%s  /run/secrets/oc-pgpass\\n' "\${MOUNT_HASH:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
     'run --rm') [[ \${FAIL_SECRET:-0} != 1 ]] || return 1; printf '%s  /run/secrets/oc-pgpass\\n' "\${SECRET_HASH:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
   esac
@@ -243,6 +243,11 @@ FAKE_PG_STATE=none bash "$T/agent.sh" 0 >"$T/agent-none.out" 2>&1; rc=$?
 check 'no existing Postgres launches without passfile' bash -c '[[ $1 -eq 0 ]] && ! grep -q PGPASSFILE "$2"' _ "$rc" "$T/agent-none.out"
 FAKE_PG_CFG=v2:legacy bash "$T/agent.sh" 0 >"$T/agent-legacy.out" 2>&1; rc=$?
 check 'plain relaunch refuses legacy Postgres' bash -c '[[ $1 -ne 0 ]] && grep -q "not a managed SCRAM" "$2"' _ "$rc" "$T/agent-legacy.out"
+for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
+  FAKE_PG_CFG=v3:scram:k1:abc:img:$pg_hardening bash "$T/agent.sh" 0 >"$T/agent-profile.out" 2>&1; rc=$?
+  check "plain relaunch refuses Postgres under another profile ($pg_hardening)" \
+    bash -c '[[ $1 -ne 0 ]] && grep -q "another seccomp profile or core limit; rerun with -p" "$2"' _ "$rc" "$T/agent-profile.out"
+done
 FAKE_PG_STATE=exited bash "$T/agent.sh" 0 >"$T/agent-stopped.out" 2>&1; rc=$?
 check 'plain relaunch refuses stopped Postgres with guidance' bash -c '[[ $1 -ne 0 ]] && grep -q "rerun with -p" "$2"' _ "$rc" "$T/agent-stopped.out"
 FAIL_SECRET=1 bash "$T/agent.sh" 0 >"$T/agent-missing.out" 2>&1; rc=$?

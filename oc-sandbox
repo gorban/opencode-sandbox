@@ -516,7 +516,11 @@ SECCOMP_PY='import json, sys
 denied = ("add_key", "keyctl", "request_key")
 top_keys = {"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"}
 rule_keys = {"names", "action", "args", "comment", "includes", "excludes", "errnoRet", "errno"}
-with open(sys.argv[1], "rb") as source:
+import os, stat
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as source:
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        raise SystemExit("the default seccomp profile is not a regular file")
     profile = json.load(source)
 if not isinstance(profile, dict) or not set(profile) <= top_keys:
     raise SystemExit("unexpected seccomp profile keys")
@@ -538,7 +542,7 @@ profile["syscalls"] = kept
 sys.stdout.write(json.dumps(profile, sort_keys=True, separators=(",", ":")))'
 SECCOMP_CHECK_PY='import hashlib, os, stat, sys
 path, digest = sys.argv[1:]
-fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
 with os.fdopen(fd, "rb") as source:
     st = os.fstat(source.fileno())
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
@@ -2840,9 +2844,11 @@ agent_pg_passfile() {
   cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
     || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
   [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
+  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
+  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
+    || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
   mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile is missing; rerun with -p"
-  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
   current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
     --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
     --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
@@ -2889,6 +2895,16 @@ ensure_dind() {
   done
   (( ok )) || { echo "docker-in-docker did not become ready:" >&2; pm logs --tail 15 "$DINDC" >&2; exit 1; }
   echo "docker-in-docker ready: 'docker run --network host ...' shares this pod's network (127.0.0.1)."
+}
+
+dind_attachable() {  # 0: a sidecar started under the current profile and core limit; 1: none
+  local label
+  [[ $(cstate "$DINDC") != none ]] || return 1
+  ensure_seccomp || die "refusing to use docker-in-docker without the sandbox seccomp profile"
+  label=$(pm container inspect --format '{{index .Config.Labels "oc.dind"}}' "$DINDC" 2>/dev/null) \
+    || die "could not inspect docker-in-docker for '$ILABEL'; rerun with -D"
+  [[ $label == "v2:$DIND_IMG:$HARDENING" ]] \
+    || die "docker-in-docker for '$ILABEL' was started under another seccomp profile or core limit; rerun with -D to recreate it"
 }
 
 # Stop a legacy Postgres before any pod publishing/recreation can expose it. The
@@ -3155,7 +3171,7 @@ if (( MANAGED_MODE )); then
   if agent_pg_passfile; then agent_pg=1; fi
   dind_container_arg=""
   dind_run_arg=""
-  if [[ $(cstate "$DINDC") != none ]]; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
+  if dind_attachable; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
   pg_secret_arg=""
   pg_container_arg=""
   if (( agent_pg )); then pg_secret_arg=$PGPASSSECRET pg_container_arg=$PGC; fi
@@ -3213,7 +3229,7 @@ for v in "${FWD_ENV[@]}"; do [[ -n ${!v:-} ]] && envargs+=(-e "$v"); done
 if (( agent_pg )); then
   envargs+=(--secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 -e PGPASSFILE=/run/secrets/oc-pgpass)
 fi
-if [[ $(cstate "$DINDC") != none ]]; then
+if dind_attachable; then
   envargs+=(-v "$DINDRUN":/run/dind -e DOCKER_HOST=unix:///run/dind/podman.sock
             -e CONTAINER_HOST=unix:///run/dind/podman.sock)
 fi

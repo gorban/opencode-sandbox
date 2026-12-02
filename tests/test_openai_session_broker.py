@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -2315,7 +2316,16 @@ esac
             (pol_dir / "installed").write_text(pol_hash + "\n", encoding="utf-8")
             start = source.index("# >>>chromium-run\n")
             end = source.index("# <<<chromium-run\n", start) + len("# <<<chromium-run\n")
-            browser_config = hashlib.sha256((source[start:end] + "headless\n\n" + policy).encode()).hexdigest()[:16]
+            # The launcher derives its profile from the stub's default one; the Chromium config hash
+            # names that profile's digest and the core limit.
+            seccomp_py = re.search(r"^SECCOMP_PY='(.*?)'$", source, re.MULTILINE | re.DOTALL).group(1)
+            default_profile = h / "seccomp-default-fixture.json"
+            default_profile.write_text('{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}', encoding="utf-8")
+            derived = subprocess.run([sys.executable, "-I", "-c", seccomp_py, str(default_profile)],
+                                     capture_output=True, check=True).stdout
+            hardening = f"seccomp-{hashlib.sha256(derived).hexdigest()[:32]}-core0"
+            browser_config = hashlib.sha256(
+                (source[start:end] + "headless\n\n" + hardening + "\n" + policy).encode()).hexdigest()[:16]
             env = {
                 "PATH": f"{stub_dir}:/usr/bin:/bin",
                 "HOME": str(h),
