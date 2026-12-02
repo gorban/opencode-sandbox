@@ -292,7 +292,11 @@ class _Grant:
         fcntl.flock(owner, fcntl.LOCK_EX)
 
     def state(self, record):
-        (self.path / 'state').write_bytes(record)
+        # Replace the file whole, as the host runtime does. Truncating and rewriting it in place lets a
+        # concurrent status() read an empty state, which is terminal, so a serving relay would exit.
+        staged = self.path / 'state.new'
+        staged.write_bytes(record)
+        os.replace(staged, self.path / 'state')
 
     def lease(self, seconds=60, record=ACTIVE, **identities):
         return relay.Lease(self.path, record, time.monotonic_ns() + int(seconds * 1e9), **identities)
@@ -362,6 +366,25 @@ def _thread(test, target, *args):
 
 
 class LeaseTests(unittest.TestCase):
+    def test_a_status_poll_never_sees_a_state_change_half_written(self):
+        # The serve tests flip the state while relay.serve polls it. A torn read is terminal and ends serving.
+        grant = _Grant(self)
+        lease = grant.lease()
+        seen, stop = set(), threading.Event()
+
+        def poll():
+            while not stop.is_set():
+                seen.add(lease.status())
+
+        poller = _thread(self, poll)
+        self.addCleanup(stop.set)
+        for _ in range(500):
+            grant.state(b'pending\n')
+            grant.state(ACTIVE)
+        stop.set()
+        poller.join(5)
+        self.assertEqual(seen - {'pending', 'active'}, set())
+
     def test_a_grant_is_pinned_to_the_inodes_it_was_opened_with(self):
         grant = _Grant(self)
         with self.assertRaisesRegex(ValueError, 'Invalid grant directory'):
