@@ -1,6 +1,6 @@
 """Edge cases of oc_openai.managed that the scenario suites do not reach."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import io
 import json
@@ -24,6 +24,10 @@ from unittest.mock import patch
 
 from oc_openai.managed import broker, client, protocol, relay, relay_receipt, runtime
 from oc_openai.managed.client import DispatchOutcome, ProbeError
+
+
+# Unix socket paths must fit in 108 bytes, so their scratch directories never follow a long TMPDIR.
+SHORT_TMP = '/tmp'  # NOSONAR(S5443): each scratch directory is a private mkdtemp leaf.
 
 
 def _deadline(seconds=5.0):
@@ -186,7 +190,7 @@ class TurnEventTests(unittest.TestCase):
 @contextmanager
 def _worker(*replies, answer=b'H'):
     """A one-shot relay endpoint per reply: read the handoff frame, answer, then send the reply."""
-    with TemporaryDirectory(dir='/tmp') as directory:
+    with TemporaryDirectory(dir=SHORT_TMP) as directory:
         path = Path(directory) / 'w.sock'
         received = []
         with socket.socket(socket.AF_UNIX) as listener:
@@ -194,21 +198,30 @@ def _worker(*replies, answer=b'H'):
             listener.listen(len(replies) or 1)
 
             def serve():
-                for reply in replies:
-                    connection, _ = listener.accept()
-                    with connection:
-                        header = connection.recv(5)
-                        size = int.from_bytes(header[1:], 'big')
-                        body = b''
-                        while len(body) < size:
-                            body += connection.recv(size - len(body))
-                        received.append(body)
-                        connection.sendall(answer + reply)
+                try:
+                    for reply in replies:
+                        connection, _ = listener.accept()
+                        with connection:
+                            header = connection.recv(5)
+                            size = int.from_bytes(header[1:], 'big')
+                            body = b''
+                            while len(body) < size:
+                                body += connection.recv(size - len(body))
+                            received.append(body)
+                            connection.sendall(answer + reply)
+                except OSError:
+                    pass  # The test ended before its replies were taken and closed the listener.
 
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
-            yield path, received
-            thread.join(5)
+            try:
+                yield path, received
+            finally:
+                # On Linux, shutdown wakes a thread blocked in accept; close alone does not.
+                with suppress(OSError):
+                    listener.shutdown(socket.SHUT_RDWR)
+                listener.close()
+                thread.join(5)
 
 
 def _json_reply(data):
@@ -383,7 +396,9 @@ class LeaseTests(unittest.TestCase):
     def test_the_owner_lock_must_be_held_on_the_pinned_inode(self):
         grant = _Grant(self)
         lease = grant.lease()
-        self.assertEqual(relay.host_owns_job(os.open(grant.path, os.O_RDONLY), (0, 0)), False)
+        directory = os.open(grant.path, os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        self.assertEqual(relay.host_owns_job(directory, (0, 0)), False)
         (grant.path / 'lifetime').rename(grant.path / 'aside')
         self.assertEqual(lease.status(), 'terminal')
         (grant.path / 'aside').rename(grant.path / 'lifetime')
@@ -476,11 +491,23 @@ class RelayTests(unittest.TestCase):
             with patch.object(relay, 'deliver', side_effect=[BlockingIOError, 0]) as deliver:
                 relay.control_reply(worker, client, lease)
             self.assertEqual(deliver.call_count, 2)
+        with self.subTest('expired'):
+            worker, worker_peer = _pair(self)
+            client, client_peer = _pair(self)
+            worker_peer.sendall(b'reply')
+            with patch.object(relay, 'STREAM_TIMEOUT', 0):
+                relay.control_reply(worker, client, lease)
+            client_peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                client_peer.recv(10)
         with self.subTest('revoked'):
             worker, worker_peer = _pair(self)
             client, client_peer = _pair(self)
-            with patch.object(relay, 'STREAM_TIMEOUT', 0):
-                relay.control_reply(worker, client, lease)
+            worker_peer.sendall(b'reply')
+            relay.control_reply(worker, client, _Grant(self, b'pending\n').lease())
+            client_peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                client_peer.recv(10)
 
     def test_control_hands_a_framed_request_to_the_worker(self):
         lease = _Grant(self).lease()
@@ -534,7 +561,7 @@ class RelayTests(unittest.TestCase):
         grant = _Grant(self)
         lease = grant.lease()
         forward = unittest.mock.Mock()
-        with TemporaryDirectory() as scratch, socket.socket(socket.AF_UNIX) as broker:
+        with TemporaryDirectory(dir=SHORT_TMP) as scratch, socket.socket(socket.AF_UNIX) as broker:
             path = str(Path(scratch) / 'p.sock')
             broker.bind(path)
             broker.listen(1)
@@ -582,7 +609,7 @@ class RelayTests(unittest.TestCase):
 class ServeTests(unittest.TestCase):
     def setUp(self):
         self.grant = _Grant(self)
-        scratch = TemporaryDirectory()
+        scratch = TemporaryDirectory(dir=SHORT_TMP)
         self.addCleanup(scratch.cleanup)
         self.control = str(Path(scratch.name) / 'c.sock')
         bound = self.bound = queue.Queue()
@@ -617,32 +644,64 @@ class ServeTests(unittest.TestCase):
         relay.serve(self.grant.lease(), b'p' * 32)
         self.assertFalse(Path(self.control).exists())
 
+    def serve(self, lease):
+        server = _thread(self, relay.serve, lease, b'p' * 32)
+        # Cleanups run last-in first-out, so a failing test revokes the grant before joining the relay.
+        self.addCleanup(self.grant.state, b'inc 7 terminal\n')
+        return server
+
     def test_serving_stops_on_revocation_and_shuts_down_open_peers(self):
-        server = _thread(self, relay.serve, self.grant.lease(), b'p' * 32)
-        self.wait_for(self.control)
-        with socket.socket(socket.AF_UNIX) as closed:
-            closed.connect(self.control)
-        with socket.create_connection(self.bound.get(timeout=5)) as model:
-            self.assertEqual(model.recv(10), b'')
-        held = socket.socket(socket.AF_UNIX)
-        self.addCleanup(held.close)
-        held.connect(self.control)
-        held.sendall(b'N')
-        time.sleep(0.2)
-        self.grant.state(b'inc 7 terminal\n')
-        server.join(5)
+        accepted = threading.Semaphore(0)
+        real_accept = relay._accept_relay_peer
+
+        def counted(*args):
+            real_accept(*args)
+            accepted.release()
+
+        with patch.object(relay, '_accept_relay_peer', counted):
+            server = self.serve(self.grant.lease())
+            self.wait_for(self.control)
+            with socket.socket(socket.AF_UNIX) as closed:
+                closed.connect(self.control)
+            with socket.create_connection(self.bound.get(timeout=5)) as model:
+                self.assertEqual(model.recv(10), b'')
+            held = socket.socket(socket.AF_UNIX)
+            self.addCleanup(held.close)
+            held.connect(self.control)
+            held.sendall(b'N')
+            for _ in range(3):
+                self.assertTrue(accepted.acquire(timeout=5))
+            self.grant.state(b'inc 7 terminal\n')
+            server.join(5)
         self.assertFalse(server.is_alive())
         self.assertEqual(held.recv(10), b'')
 
     def test_a_grant_that_leaves_active_ends_serving(self):
         self.grant.state(b'pending\n')
-        server = _thread(self, relay.serve, self.grant.lease(), b'p' * 32)
-        self.wait_for(self.control)
+        lease = _Observed(self.grant.lease())
+        server = self.serve(lease)
+        self.assertTrue(lease.seen['pending'].wait(5))
         self.grant.state(ACTIVE)
-        time.sleep(0.2)
+        self.assertTrue(lease.seen['active'].wait(5))
         self.grant.state(b'pending\n')
         server.join(5)
         self.assertFalse(server.is_alive())
+
+
+class _Observed:
+    """A lease that records each status serve has seen."""
+
+    def __init__(self, lease):
+        self.lease = lease
+        self.seen = {status: threading.Event() for status in ('active', 'pending', 'terminal')}
+
+    def status(self):
+        status = self.lease.status()
+        self.seen[status].set()
+        return status
+
+    def active(self):
+        return self.status() == 'active'
 
 
 class _Stop(Exception):
@@ -994,7 +1053,7 @@ class _Broker:
 
 class _ManagedJob(unittest.TestCase):
     def setUp(self):
-        scratch = TemporaryDirectory()
+        scratch = TemporaryDirectory(dir=SHORT_TMP)
         self.addCleanup(scratch.cleanup)
         self.shared = Path(scratch.name).resolve() / 'shared'
         self.shared.mkdir(mode=0o700)
@@ -1237,7 +1296,7 @@ class JobRevocationTests(_ManagedJob):
         job = self.started()
         job.grant.rename(job.root / 'grant-aside')
         job.grant.write_bytes(b'')
-        real, job.lifetime = job.lifetime, 2**20
+        real, job.lifetime = job.lifetime, -1
         self.addCleanup(os.close, real)
         self.failed_revoke(job)
         job = self.job('second')
@@ -1248,9 +1307,23 @@ class JobRevocationTests(_ManagedJob):
 
     def test_an_unconfirmed_terminal_write_keeps_the_fence_until_the_relay_stops(self):
         job = self.started()
-        with patch.object(runtime, 'atomic_write'):
+        held = []
+        real_stop = job._stop_relay
+
+        def stop():
+            held.append(job.held_fence)
+            real_stop()
+
+        with patch.object(runtime, 'atomic_write'), patch.object(job, '_stop_relay', stop):
             self.failed_revoke(job)
+        self.assertEqual(len(held), 1)
+        self.assertIsNotNone(held[0])
         self.assertIsNone(job.held_fence)
+        job = self.started_again('unstopped')
+        self.host.fault('podman', 'stop', raises=runtime.JobRuntimeError('timeout'))
+        with patch.object(runtime, 'atomic_write'):
+            self.failed_revoke(job, 'relay stop unconfirmed')
+        self.assertIsNotNone(job.held_fence)
         job = self.job('busy')
         job.prepare()
         holder = os.open(job.grant / 'lock', os.O_RDONLY)
@@ -1299,7 +1372,7 @@ class JobRevocationTests(_ManagedJob):
     def test_an_unclosable_lifetime_is_unlinked(self):
         job = self.job()
         job.prepare()
-        real, job.lifetime = job.lifetime, 2**20
+        real, job.lifetime = job.lifetime, -1
         self.addCleanup(os.close, real)
         job._drop_lifetime()
         self.assertFalse((job.grant / 'lifetime').exists())
@@ -1594,7 +1667,7 @@ class _BrokerJob:
         grant = _Grant(test, b'pending\n')
         self.grant = grant
         self.lease = relay.Lease(grant.path, ACTIVE, time.monotonic_ns() + 60 * 10**9)
-        scratch = TemporaryDirectory()
+        scratch = TemporaryDirectory(dir=SHORT_TMP)
         test.addCleanup(scratch.cleanup)
         self.provider_socket = Path(scratch.name) / 'provider.sock'
         self.relay_proof = b'p' * 32
@@ -1608,7 +1681,9 @@ class _BrokerJob:
 class BrokerEdgeTests(unittest.TestCase):
     def broker(self, before_dispatch=lambda phase: None, responses=None):
         job = _BrokerJob(self)
-        return broker.Broker(job, responses, before_dispatch), job
+        managed = broker.Broker(job, responses, before_dispatch)
+        self.addCleanup(managed.close)
+        return managed, job
 
     def test_the_binding_matches_only_this_job_socket_and_lease(self):
         managed, job = self.broker()
@@ -1641,7 +1716,6 @@ class BrokerEdgeTests(unittest.TestCase):
     def test_a_replaced_socket_is_not_the_bound_one(self):
         managed, job = self.broker()
         managed.start()
-        self.addCleanup(managed.close)
         job.provider_socket.unlink()
         replacement = socket.socket(socket.AF_UNIX)
         self.addCleanup(replacement.close)
@@ -1671,6 +1745,7 @@ class BrokerEdgeTests(unittest.TestCase):
         managed._clients[peer] = types.SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
         with self.assertRaisesRegex(protocol.Refused, 'shutdown unconfirmed'):
             managed.close()
+        managed._clients.clear()
 
     def test_accepting_stops_when_closed_and_refuses_late_clients(self):
         managed, _ = self.broker()
@@ -1683,7 +1758,7 @@ class BrokerEdgeTests(unittest.TestCase):
             managed._stopped.set()
             return peer, None
 
-        managed._listener = types.SimpleNamespace(accept=accept)
+        managed._listener = types.SimpleNamespace(accept=accept, close=lambda: None)
         managed._accept()
         self.assertEqual(peer.fileno(), -1)
 
