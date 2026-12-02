@@ -89,8 +89,8 @@ the operator can accept it. One reviewed rule is kept and needs no decision: the
   sealed-guest captures remain.
 - [ ] (decision needed) (a) Gate 1 residual for requirements 4, 5 and 7: accept it, or terminate TLS at
   the proxy. The residual is unverified request content, including calls to other Google APIs that share
-  an allowed host, and meter (4), request count and retry versus fanout bounded only indirectly (5), and
-  server-side tools, declared tools and native attempts held as build-level properties with tripwires
+  an allowed host, and meter (4), a request count that is not bounded, with only a byte limit, time, rounds and usage
+  evidenced (5), and server-side tools, declared tools and native attempts held as build-level properties with tripwires
   (7). Options: (1) accept it with passthrough TLS (recommended; the harness and its trust store stay
   unmodified, the service never holds the access token or sees the harness's own system prompt and tool
   declarations, pinning may make option 2 impossible; it is the less verifiable option, and the
@@ -129,7 +129,8 @@ the operator can accept it. One reviewed rule is kept and needs no decision: the
   endpoint. Options: (1) an attended revocation at the account, with the store sealed and the instance
   held until the operator confirms; the confirmation is the operator's attestation, and revoking the
   vendor client's access also ends the operator's other sessions with it (recommended; no oc-sandbox
-  component handles the credential and the keyring unit has no network; revocation time becomes a
+  component outside the keyring principal handles the credential, none presents or transmits it, and the
+  keyring unit has no network; revocation time becomes a
   person's, so a leaked full-cloud-scope grant stays live until the operator acts; about 2 to 3 days);
   (2) a no-output revocation call from the keyring principal through a one-destination egress window
   (not recommended; machine-speed revocation after a leak, but oc-sandbox code presents the token once,

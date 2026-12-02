@@ -85,7 +85,7 @@ own assessment.
 | 2 | OpenCode's full tool suite stays available, every tool call runs inside the sandbox, and the harness's own tools cannot act on the workstation. | [2](#2-opencodes-tools-run-in-the-sandbox) | **Partly met.** Effects are confined. The harness's built-in tools are declared and cannot be removed under the default agent, so the model may attempt them (2.2). Text-only until the switch is on. |
 | 3 | The workstation trust boundary: what the harness can read, write and execute, including other providers' credentials and host-trusted state, what confines it, and that its own credential is unreachable to anything its model can trigger. | [3](#3-workstation-trust-boundary) | **Partly met.** The credential facts are settled statically and the design changed (3.3). The route stops on lineage unless decision (g) is recorded. Captures remain. |
 | 4 | All LLM traffic leaves from the workstation through a named proxy, with evidence the bytes are the approved ones under the subscription. State how the proxy relates to the exclusive phase connector and which principal holds the Google credential and ends TLS. Which baseline proofs are kept and replaced. | [4](#4-llm-traffic-through-the-named-proxy) | **Partly met.** Content and billing evidence are open decisions (11) and a blocking gate (4.4). |
-| 5 | Credential custody, authority fencing and retirement or revocation hold across the multi-step loop. One claim's reservation, request count and usage ceilings bound the whole loop, and a tool round is told apart from a retry or fanout. | [5](#5-custody-fencing-and-retirement-across-the-loop) | **Partly met.** Request count and retry versus fanout are bounded only indirectly (5.6). |
+| 5 | Credential custody, authority fencing and retirement or revocation hold across the multi-step loop. One claim's reservation, request count and usage ceilings bound the whole loop, and a tool round is told apart from a retry or fanout. | [5](#5-custody-fencing-and-retirement-across-the-loop) | **Partly met.** The request count is not bounded: only a byte limit, time, rounds and usage are evidenced (5.6). |
 | 6 | Recheck the pattern against the current provider terms before each qualification, and record the date and the page checked. | [6](#6-dated-terms-check-before-each-qualification) | Met |
 | 7 | Reconcile the live gates' five zero tool counts. Restate all five, define "native" so the tool channel does not break it, keep zero native or host-side attempts and executions, and state how sandboxed OpenCode tool calls are mediated, bounded and counted in both directions, including the no-bytes-before-settlement rule for mid-turn tool traffic. | [7](#7-live-gate-tool-counts-reconciled) | **Not met** under the default agent: the zero-native-attempt count cannot be met with this build. The route stays closed pending decision (h). Effects are gated. |
 
@@ -238,6 +238,29 @@ argv, environment, working directory, MCP configuration, file URIs, ACP method n
 decisions. The host never sends credentials, paths or native diagnostics. Every host-to-pod frame
 passes the credential scan in 3.3.
 
+**Byte caps and parsing for the broker channel.** Every frame in either direction has a closed schema,
+unique keys, valid UTF-8 with no lone surrogates, and no `NaN`, `Infinity` or oversized numbers. The host
+reserializes what it forwards and sends only its own serialized output, never the received bytes. A frame
+or field over its cap is a violation: a typed non-retryable error, no ACP write, and the frame is
+discarded. The caps are proposals to be measured, and they are fixed in the approval:
+
+| Field or frame | Cap |
+|---|---|
+| Any single broker frame, either direction | 256 KiB |
+| `turn.begin` in total (sent as frames of at most 256 KiB) | 768 KiB |
+| `human_message_text` | 64 KiB |
+| `instructions_text` | 256 KiB |
+| `tools[]` | 256 KiB, within the bounds in 3.5 |
+| All other `turn.begin` fields (instance, model, effort and so on) | 4 KiB, enums from the catalog |
+| `tool.result` text | 256 KiB per call, in frames of at most 128 KiB, and 8 MiB per prompt |
+| `text.delta` and `reasoning.delta` | 64 KiB per frame, and 1 MiB per prompt for the text |
+| `tool.call` `input_json` | 256 KiB |
+| `turn.end` and `error` | 4 KiB |
+
+These fit inside the other channels' caps. The ACP frame cap (3.6) is 512 KiB, at least twice the largest
+tool result, so a result echoed in an update still fits, and the MCP frame cap between the shim and the
+harness is 384 KiB. A tool output larger than its cap is truncated by the plugin with a typed notice.
+
 ### 1.5 What drives a prompt
 
 No workstation composer attests a human submit on this route, and a plugin runs in the pod, so a
@@ -318,7 +341,7 @@ because of the findings.
 | H4 declared tools | Needs capture, repeated when the experiment set changes | 7.2 |
 | H5 external effects | Needs capture (sentinels) | 7.2 |
 | B1 usage record | Unchanged: only harness- or provider-reported figures exist in the binary; a provider record needs a later live step | 4.4 |
-| S_min and request count | **Changed**: hidden requests exist, and the request shape differs from the earlier assumption | 5.6 |
+| S_min and request count | **Changed**: hidden requests exist, and the request count is not bounded; only a byte limit is evidenced | 5.6 |
 
 ## 2. OpenCode's tools run in the sandbox
 
@@ -516,27 +539,38 @@ work, and it is not a fallback for this route. Concretely, on the Fedora target:
   and `setns`), `TasksMax=`, and `LimitNOFILE=`.
 - **Syscalls.** The filter returns an error and never kills, because a component of the build may probe
   and a kill would crash it. `clone3` returns ENOSYS, so the runtime and the C library fall back to `clone`
-  for threads (G0.12). `fork` and `vfork` return EPERM, as defense in depth only (see below). `ptrace`,
+  for threads (G0.12). `fork` and `vfork` return EPERM in the text-only profile, as defense in depth only, and are allowed in the
+  switch-on profile (see below). `ptrace`,
   `process_vm_readv` and `process_vm_writev` return EPERM. `prctl` is allowed. `mount`, `unshare`, `keyctl`,
   `add_key`, `request_key`, raw sockets and `bpf` are denied. A filter cannot express "keys owned by someone
   else", so key syscalls are denied outright. Loopback `bind` and `listen` are allowed if the capture shows
   in-process listeners, and the forwarder's port must not be one the build picks. `AF_INET6` and
   `AF_NETLINK` are allowed only if the start fails without them.
-- **Exec and children.** After the initial entry the holder domain has no permission to execute any file,
-  which covers every helper program the build can start. In text-only mode that means no exec at all. The
-  real boundary is the SELinux no-exec rule, and `TasksMax=` bounds a fork without exec. The `fork` and
-  `vfork` EPERM rule is defense in depth and largely moot, because the C library and the runtime start a copy
-  with `clone`, and a name-based filter cannot restrict `clone` by flag without a wrapper loader. A failed
-  exec must be non-fatal, which is a capture item. With the switch on, the only allowed exec is the shim,
-  which transitions to its own domain (`oc_shim_t`) with no bus socket, no network, no profile and only the
-  stdio pipes it was started with. The bus connection is close-on-exec, and G0.10 checks the shim's
-  descriptor table. The mediator accepts exactly one connection per holder generation. The build can
-  re-execute itself for some modes. None is in the fixed argv, and a self re-exec fails under the no-exec
-  rule.
+- **Exec and children.** There are two profiles, and G0.10 and test 20 exercise each separately.
+  - **Text-only profile.** After the initial entry the holder domain has no permission to execute any file,
+    which covers every helper program the build can start. There is no exec at all. The real boundary is
+    the SELinux no-exec rule, and `TasksMax=` bounds a fork without exec. The `fork` and `vfork` EPERM
+    rule is defense in depth and largely moot, because the C library and the runtime start a copy with
+    `clone`, and a name-based filter cannot restrict `clone` by flag without a wrapper loader.
+  - **Switch-on profile.** Starting the shim needs a fork before the exec, so `fork`, `vfork` and
+    non-thread `clone` are allowed in this profile and EPERM no longer applies. A child that runs before
+    its exec shares the harness's memory image, and it stays in the holder domain, so the no-exec rule is
+    what limits it: the only exec the policy allows is the shim file type, with a domain transition to
+    `oc_shim_t`. Any other exec is refused, and `TasksMax=` still bounds forks.
+  - **Descriptor inheritance.** The design does not assume the build marks its bus connection
+    close-on-exec, because the build opens it and oc-sandbox cannot force the flag. Isolation rests on
+    policy instead: `oc_shim_t` has no permission to use or to read, write or connect through the
+    mediator socket's type or any holder socket class, so an inherited descriptor is unusable, and the
+    descriptor census in G0.10 shows the shim holds only its stdio. If the census shows an inherited
+    bus descriptor that policy cannot deny, G0.13's separate-unit shim is used instead.
+  - The mediator accepts exactly one connection per holder generation. The build can re-execute itself for
+    some modes. None is in the fixed argv, and a self re-exec fails under the no-exec rule.
+  A failed exec must be non-fatal, which is a capture item.
 - **Network.** The holder has a private network namespace with only loopback. The forwarder joins that
   namespace (`JoinsNamespaceOf=`) and listens on loopback. It connects out through a Unix socket
   bind-mounted from `llm-egress`. Only the forwarder and the holder are in the namespace, and the
-  supervisor verifies that before each prompt. A client that ignores the proxy settings dials directly
+  supervisor verifies that before each prompt. No component creates an abstract Unix socket in that
+  namespace, because the holder can reach it. A client that ignores the proxy settings dials directly
   (4.1), so in this namespace its connections fail. The failure is fail-closed, and it is counted. It must
   be shown non-fatal and free of a retry storm.
 - **Filesystem.** The root is an empty tmpfs. Mounts only:
@@ -707,6 +741,9 @@ Timing and refusal rules follow from the build's behavior, and they matter more 
     available yet and blocks live admission, so decision (g), option 1, is safe only because B1 blocks.
     No identity document is stored, so there is no signature, audience or issuer to check, and the design
     does not pretend to.
+  - **Gate and verification.** `llm-egress` is the only source of the in-window signal, sent to the mediator
+    over a private local channel. The verifier runs synchronously at staging, and a violation triggers the
+    deny-first teardown immediately.
   - **Write rule.** An in-window write is accepted when the item generation rises, the lineage is
     unchanged and the write is the measured create-with-replace inside an `auth`-class window. Anything
     else is rolled back to the retained previous version: a changed lineage, a missing identity field, a
@@ -796,16 +833,18 @@ Each item carries its status from 1.6.
    stable identifier, the route stops here. Decision (g) in 11.1 is the operator's choice.
 8. **Secondary inventory** [settled statically for the inventory; the declared set needs capture]. A large
    set of built-in tools exists (7.2). Mentions are documented as text that does not paste contents, and
-   their effect over ACP is a capture item, as are slash commands, URL tools given file URLs and the other
-   file-reading paths. Each is shown unable to reach the credential, because it is not in the view.
+   their effect over ACP is a capture item, including mentions and slash forms inside a message and after a newline,
+   as are slash commands, URL tools given file URLs and the other file-reading paths. Each is shown unable to reach the credential, because it is not in the view.
 9. **Certificate trust** [settled statically]. The main client trusts the CA from `SSL_CERT_FILE`, with no
    pinning. At least one other client does not use that CA or the proxy settings, so it cannot be measured
    at the fake upstream and is blocked by the network namespace and counted (4.1).
 10. **No child can obtain the item** [settled statically for capability; the census needs capture]. The
-    build can execute more than a hundred external programs. The holder domain refuses every exec after
-    start (a fork without exec is bounded by `TasksMax=`), and a failed exec must be non-fatal. Test that
-    each one fails without crashing the build. A second connection to the mediator is refused, and the
-    shim's descriptor table holds only its stdio. Every exec after start is counted (7.2, H3).
+    build can execute more than a hundred external programs. Test each profile (3.2) separately. Text-only:
+    the holder domain refuses every exec after start (a fork without exec is bounded by `TasksMax=`), and a
+    failed exec must be non-fatal. Switch on: the only exec that succeeds is the shim, and every other exec
+    is refused without crashing the build. In both, a second connection to the mediator is refused, the
+    shim's descriptor table holds only its stdio, and the shim domain cannot use an inherited descriptor of
+    the mediator socket's type. Every exec after start is counted (7.2, H3).
 11. **Sign-out** [changed]. The build's logout is local and is not a revocation. It can rewrite the item
     instead of deleting it, and it removes the status file. The design therefore does not run
     it. The attended revocation in 5.3 is the only revocation. The capture records what an automatic
@@ -830,7 +869,9 @@ reasoning deltas are held back by a sliding window so a token split across frame
 scan looks for token-shaped material, for a decoy credential planted in the profile and in the
 keyring as a honeytoken, and for 8-character fragments of either. A hit refuses the turn, retires the
 holder and holds the instance. The scan cannot catch encoded output, which is why it is a tripwire.
-The supervisor never holds the real credential and sees only decoys.
+The decoy lives on a read-only mount outside the writable scratch, so the pre-settlement file scan
+excludes it by pinned path and digest and does not trip on its own decoy, while every outbound frame is
+still scanned for it. The supervisor never holds the real credential and sees only decoys.
 
 Residuals and mitigations:
 
@@ -856,9 +897,9 @@ Residuals and mitigations:
 | Input | Rule |
 |---|---|
 | `session/new` parameters | Fixed constants. Working directory, MCP list and capabilities never vary. |
-| Prompt content | Text blocks only. Resource and resource-link blocks (file URIs), images and audio are refused. User text is always preceded by a fixed preamble that starts with neither a slash nor an `@`, so a message cannot begin a slash command or a subagent mention (`@type:role`). Mentions are documented as text that does not paste contents, but their effect over ACP is unmeasured. The test below checks that no mention or slash command reads a path, changes settings or starts a native subagent. |
-| MCP tool definitions (switch on) | Count ≤ 128, name ≤ 48 characters, description ≤ 2 KiB, schema ≤ 16 KiB, depth ≤ 16, total ≤ 256 KiB. They enter the model's context, so they are data that influences model behavior, and they are part of what the model could be told to leak. |
-| Tool results (switch on) | Text only, ≤ 1 MiB per call, ≤ 8 MiB per prompt. Images and PDFs are refused or replaced by a typed placeholder. |
+| Prompt content | Text blocks only. Resource and resource-link blocks (file URIs), images and audio are refused. User text is always preceded by a fixed preamble that starts with neither a slash nor an `@`, so a message cannot begin a slash command or a subagent mention (`@type:role`). The preamble protects only the first byte, so the design does not rely on it: mentions and slash forms inside a message or after a newline are covered by the measurement in G0.8 and by confinement. Mentions are documented as text that does not paste contents, but their effect over ACP is unmeasured. The test below checks that no mention or slash command reads a path, changes settings or starts a native subagent. |
+| MCP tool definitions (switch on) | Count ≤ 128, name ≤ 48 characters, description ≤ 2 KiB, schema ≤ 16 KiB, depth ≤ 16, total ≤ 256 KiB. Two tools whose sanitized names collide are refused, and so is a schema that carries an identifier or a reference to anything other than a local fragment (`$id`, `$dynamicRef`, `$recursiveRef`, or a `$ref` that does not start with `#/`). They enter the model's context, so they are data that influences model behavior, and they are part of what the model could be told to leak. |
+| Tool results (switch on) | Text only, ≤ 256 KiB per call (a larger output is truncated by the plugin with a typed notice), ≤ 8 MiB per prompt. Images and PDFs are refused or replaced by a typed placeholder. |
 | Model and effort | Enums from the live catalog (section 9). |
 | Environment, argv, files | None. |
 | Permission replies | Computed by the holder policy only. |
@@ -881,7 +922,8 @@ or non-`opencode/*` tool call is a violation: fail the turn, reply method-not-fo
 and retire the holder.
 
 Bounds (proposals to be measured on the pinned build): line-delimited JSON with unique keys and closed
-schemas. One frame ≤ 512 KiB. Output text to the pod ≤ 1 MiB per prompt. Stdout ≤ 32 MiB and frames ≤
+schemas, parsed as strictly as the broker channel (1.4). One frame ≤ 512 KiB, at least twice the largest tool
+result. Output text to the pod ≤ 1 MiB per prompt. Stdout ≤ 32 MiB and frames ≤
 50,000 per prompt. Stderr ≤ 64 KiB, never forwarded. At most 100 tool calls per prompt, one in
 flight. Wall time ≤ 30 minutes per prompt, idle ≤ 300 seconds, tool-result wait bounded by OpenCode's
 tool timeout. Cancel closes the connections of the grant window.
@@ -1085,7 +1127,7 @@ LLM traffic or mediate a tool call re-checks the same authority. A prompt-level 
 | Each forwarded chunk on an open connection (bounded to 16 KiB) | The same deny table, so a revoked window ends within one chunk |
 | Each `tools/call` from the shim to the supervisor (switch on) | Lease current and tool declared. Otherwise it is not relayed to the pod. |
 | Each `tool.result` from the pod to the supervisor (switch on) | Lease, epoch and call ID current. A late result is dropped, not delivered to the shim. |
-| Each token refresh the harness performs inside the window | Refresh connections are an `auth` class in the same window. Before the next LLM connection the keyring verifier returns the item generation and the account lineage. A write that raised the generation with unchanged lineage inside this window continues. A changed lineage, a missing identifier, a write outside a refresh window, or a write by any call other than the measured one denies. |
+| Each token refresh the harness performs inside the window | Refresh connections are an `auth` class in the same window. `llm-egress` publishes the `auth`-class state of the holder generation to the mediator over a private local channel that the supervisor is not on, and the mediator treats a write as in-window only while an `auth`-class connection is open, and then for one write per such connection. The verifier checks the item generation and the account lineage synchronously when the write is staged, not at the next connection, because one kept-alive tunnel can carry the rest of the prompt. A write that raised the generation with unchanged lineage inside the gate continues. A changed lineage, a missing identifier, a write outside the gate, or a write by any call other than the measured one is acknowledged, staged and rolled back, the turn fails, and the deny-first teardown in 5.3 runs at once, so any open tunnel closes within one chunk. |
 | Catalog and enrollment phases | Separate windows with their own lease and allowlist |
 
 ### 5.3 Revocation and retirement order
@@ -1170,14 +1212,27 @@ and gate B1. On-wire request sizes depend on headers and body compression, so S_
 | Wall time and idle time | 30 minutes, 300 seconds | Enforced |
 | Tool rounds (switch on) | 100 | Exact, from ACP events |
 | Provider usage | U, in the units the usage evidence reports (gate B1) | Authoritative after the fact |
-| Upstream requests | Derived: at most B_up divided by S_min | Derived, valid only if measured |
+| Upstream exchanges (request and response pairs) | Not a limit: recorded by traffic-direction turns on each connection, compared with ACP rounds and provider usage | Heuristic evidence only |
 | Connections and concurrent connections | For example 12 and 2 | Heuristic, holds the instance when exceeded |
 
-- **Derived request bound.** S_min is the smallest on-the-wire size of one upstream request on a reused
-  connection, measured in the sealed guest against the fake upstream for the exact digest,
-  settings hash and MCP set, with its own headers and compression. The bound is `floor(B_up / S_min)`. It
-  includes the hidden requests above, and it holds only while those inputs are unchanged. It is
-  re-measured when any changes, including the experiment set.
+- **Request count is not bounded; only the byte limit is evidenced.** A minimum request size seen in one
+  fake-upstream run is not a lower bound for every permitted request: a later request class, a retry or an
+  experiment-driven request can be smaller, so `B_up` divided by an observed `S_min` is not a limit and is
+  not used as one. The only size lower bound that holds for every request is the protocol minimum, a few
+  tens of bytes, which is too weak to be useful. `S_min` is therefore measured across every request class
+  the build sends to an allowed host, including the smallest retries and auxiliary requests that share
+  it, as evidence for sizing the byte ceilings, and the design says plainly that decision (a) has only an
+  evidenced byte limit, with time, rounds and provider usage. What passthrough allows is stated in the
+  next point.
+- **Exchange counting under passthrough.** The proxy sees the sizes, directions and timing of encrypted
+  records, and not message boundaries. If the main client carries one request at a time per connection,
+  a request and its response alternate in direction, so turns of direction give a count of exchanges. It
+  stays a heuristic: records do not align with messages, a server can send data with no request (session
+  tickets, alerts, keepalives), a request can be split across records with pauses, and a connection can
+  be reused after an error. So no limit is derived from it. The count is recorded for each prompt and
+  compared with the ACP round count and the provider usage, and a mismatch beyond a measured margin
+  holds the instance. Counting requests exactly needs TLS termination at the proxy (decision (a), option
+  2).
 - **A claim cannot be extended mid-loop.** Reaching any ceiling ends the turn with a typed error and holds
   the instance if the outcome is ambiguous. Unknown final usage settles at the reserved worst case.
 
@@ -1188,8 +1243,8 @@ and gate B1. On-wire request sizes depend on headers and body compression, so S_
   once against the round ceiling. It is neither a new claim nor a retry.
 - **Retry and fanout.** A retry of a model call and a parallel request look the same as an ordinary model
   call to the proxy. They cannot be told apart from each other or from a tool round's model call by
-  anything the service observes. They are bounded jointly, through the byte, time, usage and derived
-  request ceilings and the connection heuristics. The holder never re-sends a prompt, so a retry of the
+  anything the service observes. They are bounded jointly, through the byte, time and usage ceilings and
+  the connection heuristics. The holder never re-sends a prompt, so a retry of the
   prompt itself needs a new human claim.
 - **Parallel tool calls** from the harness are queued at the shim and relayed to the supervisor one at a
   time. Queuing is not a violation. Each queued call counts toward the round ceiling.
@@ -1198,10 +1253,10 @@ and gate B1. On-wire request sizes depend on headers and body compression, so S_
 An approval records the ceilings, so a change to any retires the approval.
 
 **Status of requirement 5.** Partly met. Credential custody, authority fencing, revocation across the loop,
-the claim reservation and the tool round classification are specified. The request count, and a
-separation of retry from fanout, are bounded only indirectly, through the derived bound, bytes, time and
-provider usage. The gap closes only if a measured provider-side record counts requests, or if requests are
-visible at the proxy through TLS termination (section 11).
+the claim reservation and the tool round classification are specified. The request count is not bounded:
+only a byte limit, time, rounds and provider usage are enforced or evidenced, and an exchange count is
+recorded as a heuristic. The gap closes only if a measured provider-side record counts requests, or if
+requests are visible at the proxy through TLS termination (section 11).
 
 ## 6. Dated terms check before each qualification
 
@@ -1317,10 +1372,10 @@ to harness is the result.
 
 | Count | Direction | Measured where | Fails the run when |
 |---|---|---|---|
-| M1 Tool calls made | Harness to sandbox | Three independent counters: ACP `tool_call` events for `opencode/*`, `tools/call` at the shim, and `tool.call` frames sent to the pod | The counters differ, or the total exceeds 100 for a prompt |
+| M1 Tool calls made | Harness to sandbox | Three independent counters: ACP `tool_call` events for `opencode/*`, `tools/call` at the shim, and `tool.call` frames sent to the pod | The counters differ on a normally completed turn, or the total exceeds 100 for a prompt. On a cancelled or retired turn a queued call that was dropped before relay appears in the ACP and shim counters and not in the pod counter, and the difference must equal the recorded dropped calls |
 | M2 Tool executions | Sandbox | The supervisor's `tool.call` and `tool.result` frames are the authority. OpenCode's session record in the pod corroborates. | Executions plus refused plus orphaned calls do not equal M1, or a result arrives for an unknown call |
 | M3 Undeclared tool names | Harness to sandbox | Shim and supervisor | Any call to a name not in the declared set |
-| M4 Result bytes | Sandbox to harness | Supervisor | A result over 1 MiB, or over 8 MiB for a prompt |
+| M4 Result bytes | Sandbox to harness | Supervisor | A result over 256 KiB, or over 8 MiB for a prompt |
 | M5 Refusals and orphans | Both | Supervisor and pod | An unexplained refusal. Orphans after retirement are recorded and must equal the calls in flight at retirement. |
 | M6 Credential scan | Harness to sandbox | Tripwire in 3.3, on call arguments as well as text | Any hit |
 
@@ -1457,8 +1512,12 @@ must be scoped to `auth_mode = subscription` and a separate rule applies (sectio
 - **Launcher environment.** `FWD_ENV` forwards `GEMINI_API_KEY` and `GOOGLE_API_KEY` into the agent
   container (`oc-sandbox` line 52 and the loop near line 3122). A key in the pod would let OpenCode's
   own Google provider bypass the workstation path. Build the agent environment from an allowlist,
-  remove both names in every mode, scan the shared home's `auth.json` for a Google entry, and assert at
-  launch that no LLM credential or route exists in any container.
+  remove both names in every mode, scan the shared home for an LLM credential, and assert at launch that no
+  LLM credential or route exists in any container. The scan treats the shared home as hostile: it opens
+  directories with `O_DIRECTORY` and `O_NOFOLLOW`, reads regular files only, caps file size, depth and entry
+  count, and fails closed on a symlink, a FIFO or other special file, an unreadable file or corrupt JSON. It
+  covers the OpenCode auth store, inline provider keys in any OpenCode configuration file, and cached CLI
+  credential files for the provider.
 - **Channel bearer.** The pod holds the per-instance bearer, so any process in the agent can call the
   channel. The caps and schema are the boundary, not the bearer. Store it outside the shared home.
 - **Failure cases.** Safety-blocked responses, unsupported-region errors and leaked-credential
@@ -1491,8 +1550,8 @@ recorded. Decisions (a) to (h) are open.
   TLS at the proxy.** Requirement 3 is closed by measuring gate G0 and is not part of this decision.
   Requirements 4, 5 and 7 cannot be closed by any measurement under passthrough TLS. The residual is:
   the content of requests, including calls to other Google APIs that share an allowed host, and the
-  meter they used are not verified (4); request count, and retry versus fanout, are bounded only through
-  bytes, time, ACP rounds, provider usage and a derived bound (5); server-side tools, per-turn declared
+  meter they used are not verified (4); the request count is not bounded, and only a byte limit, time, ACP
+  rounds and provider usage are enforced or evidenced (5); server-side tools, per-turn declared
   tools and native attempts are build-level properties with tripwires (7).
   1. Accept the residual with passthrough TLS (**recommended**). Pros: the harness and its trust store
      stay unmodified, the service never holds the access token or sees the harness's own system prompt
@@ -1566,7 +1625,7 @@ recorded. Decisions (a) to (h) are open.
   attended revocation at the Google account, with the store sealed and the instance held until the
   operator confirms. The confirmation is the operator's attestation, and revoking the vendor client's
   access also ends the operator's other sessions with that client.
-  1. Attended revocation only (**recommended**). Pros: no oc-sandbox component handles the credential, the
+  1. Attended revocation only (**recommended**). Pros: no oc-sandbox component outside the keyring principal handles the credential, none presents or transmits it, the
      keyring unit has no network, and there is no retirement holder to build. Cons: the time to revoke
      becomes a person's, so a leaked grant with full cloud scope stays live until the operator acts, and
      the confirmation cannot be verified. About 2 to 3 days for the seal, the hold and the tests.
@@ -1784,9 +1843,9 @@ security tests and parallel tests for placement changes.
 17. **Switch.** Off and on configurations each tested on their own (section 8), and a flip retires the
     approval.
 18. **Server-side tools and requests.** The measured `tools[]` contains no server-side tool class. A fake
-    harness that triggers a web or grounding event fails the turn. S_min, connection reuse and ALPN are
-    measured and the derived request bound is checked against a driver that sends many small requests
-    on one HTTP/2 connection.
+    harness that triggers a web or grounding event fails the turn. S_min is measured across every request
+    class the build sends to an allowed host, and the exchange count is checked against a driver that
+    sends many small requests on one connection, to show that it is evidence and not a limit.
 19. **Keyring lineage, leases and slow keyring.** A refresh with a rotated refresh token and unchanged
     lineage continues. A replacement carrying a different account identifier, or none, is denied, the
     previous item is restored and the instance is held. A write outside an `auth`-class window is
@@ -1794,9 +1853,11 @@ security tests and parallel tests for placement changes.
     read-only, leaves no file and shows a visible failure. Creation of a file outside the scratch tmpfs
     is refused. Lease release wipes the listed state, a rebind without a wiped store is refused, and a second instance on one account gets
     `slot_busy`. An earlier lease epoch cannot reach the slot.
-20. **Exec, children and the control plane.** In text-only mode every exec after start fails and is
-    counted. A child that starts cannot exec and is bounded by `TasksMax=`, and a second mediator connection is refused. With the
-    switch on the only exec is the shim, in its own domain, and its descriptor table holds only stdio. A
+20. **Exec, children and the control plane.** The two profiles are tested separately. Text-only: every exec
+    after start fails and is counted, a child that starts cannot exec and is bounded by `TasksMax=`, and a
+    second mediator connection is refused. Switch on: process creation is allowed and the only exec is the
+    shim, in its own domain, whose descriptor table holds only stdio and which cannot use an inherited
+    descriptor of the mediator socket's type, and any other exec is refused. A
     changed pin, allowlist, ceiling, cap or slot binding in operator-writable files has no effect, and
     only the attended installation changes them. A pod, orchestrator or worker cannot lease, enroll or
     disconnect.
@@ -1832,7 +1893,7 @@ security tests and parallel tests for placement changes.
   build does when each token and marker path refuses a write, and the exec, listener and file census.
   Static inspection settled the rest, and G0 cannot pass until the captures are done.
 - Whether the build tolerates the mediated bus, a read-only settings file and no procfs.
-- Connection reuse, ALPN, stream concurrency and S_min for the pinned build.
+- Connection reuse, the protocol version and S_min across every request class for the pinned build.
 - Whether a custom agent removes the built-in declarations, and whether the session setting then works
   (decision (h)).
 - Which service origin the personal-account auth method uses when the origin is pinned.
