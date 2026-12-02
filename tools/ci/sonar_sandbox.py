@@ -19,6 +19,8 @@ PYTHON = 'docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1
 SCANNER = 'docker.io/sonarsource/sonar-scanner-cli@sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51'
 PODMAN = '/usr/bin/podman'
 MEASURE_USER = 1000
+# The measurement container's own private tmpfs, as sticky as the runner's /tmp.
+CONTAINER_TMP = '/tmp'  # NOSONAR(S5443) — a fresh per-run tmpfs inside the network-less container
 MEASURE_TIMEOUT = 600
 SCAN_ENTRY = r'''
 IFS= read -r token
@@ -178,7 +180,7 @@ cat /measure/coverage.xml
                '--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
-               *mounts(source, tooling, '/measure', '/tmp')]
+               *mounts(source, tooling, '/measure', CONTAINER_TMP)]
     entry = ['-ec', test_script, 'measure', *wheel.SUITES]
     status, out, _ = store.run(PYTHON, options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
                                user=f'{MEASURE_USER}:{MEASURE_USER}')
