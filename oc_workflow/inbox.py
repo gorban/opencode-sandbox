@@ -56,7 +56,13 @@ from oc_workflow.errors import (
     WorkspaceProbeError,
 )
 from oc_workflow.plan import require_snapshot_integrity
-from oc_workflow.ports import ClockPort, Principal, Role
+from oc_workflow.ports import (
+    ClockPort,
+    Principal,
+    Role,
+    persisted_lease_expiry_reason,
+    read_clock_bracket,
+)
 from oc_workflow.schema import APPROVING_GATE_ACTIONS, NON_APPROVING_GATE_ACTIONS
 from oc_workflow.spool import (
     EVIDENCE_PAGE_BYTES,
@@ -2639,6 +2645,8 @@ class HumanInboxService:
         req: GatePostRequest,
         *,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> PostedGateItem:
         """Atomically insert workflow_awakeables + human_inbox_items and pause the lane."""
         self._engine.assert_store_not_degraded()
@@ -2647,10 +2655,15 @@ class HumanInboxService:
         content_too_large, effective_actions, evidence_json = _validate_gate_post_request(
             req, now_us
         )
+        eff_boottime = boottime_us
+        eff_boot_id = boot_id
+        if eff_boottime is None or eff_boot_id is None:
+            _, _, eff_boottime, eff_boot_id = read_clock_bracket(self._clock)
         run = conn.execute(
             """
             SELECT r.status, r.pause_reasons_json, r.workflow_plan_digest,
-                   r.lease_expires_at_us, r.lease_caps_json,
+                   r.lease_expires_at_us, r.lease_boot_id, r.lease_boottime_expires_at_us,
+                   r.lease_caps_json,
                    s.spec_digest, s.source_provenance
               FROM workflow_runs r
               JOIN workflow_spec_snapshots s ON s.workflow_plan_digest = r.workflow_plan_digest
@@ -2662,7 +2675,13 @@ class HumanInboxService:
             run is None
             or str(run["status"]) != "running"
             or str(run["pause_reasons_json"]) != _EMPTY_JSON_ARRAY
-            or int(run["lease_expires_at_us"]) <= now_us
+            or persisted_lease_expiry_reason(
+                run,
+                wall_us=now_us,
+                boottime_us=eff_boottime,
+                boot_id=eff_boot_id,
+            )
+            is not None
         ):
             raise GatePostError("RUN_NOT_RUNNING_OR_LEASE_EXPIRED", "Run cannot accept a new gate")
         lane = conn.execute(

@@ -396,39 +396,39 @@ Wave 3 (live nudging, calibration and replay):
       Type II error-rate and rubric/signal/trigger inspection view (with `/btw` orchestrator fork
       for proposing adjustments via Tier-A approval), and the rubric-digest-bound
       `CalibrationReplayGrant`-gated `workflow_calibration_replay` with per-record authorization.
-- [ ] **(decision needed, settle before Wave 2)** Dedicated model tier for the blind real-model health check (Trap T2):
-  - **Option A (Recommended):** Allow `workflow@1` (`[supervision.blind_check].model_profile`) to
-    pin a dedicated lightweight reasoning model/profile in `ModelCatalog` (e.g., fast Sonnet /
-    Codex-mini tier), separate from the heavy `-o` orchestrator model, while reserving full `-o`
-    wakes strictly for escalations.
+- [x] **Decided by the operator on 2026-12-01: Option A + explicit role-named coupled `(route_id, reasoning_effort)` route pools** (dedicated model tier for the blind real-model health check, Trap T2). `workflow@1` uses explicit role-named `route_pool` slots (`health_watch_system1`, `health_verifier`, and Wave 2B per-stage / subagent pools) where every candidate entry couples `(route_id, reasoning_effort, max_reasoning_effort)` (for example `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`), validated against `ModelCatalog`, pinned in `workflow_plan_digest`, displayed on the single Tier-A `WorkflowRunLease` card, and host-clamped on every call. Supervision pools (`health_watch_system1` and `health_verifier`) are strictly host-selected (`host_auto_fallback` via `QuotaLedger` headroom, never `-o`-chosen); `orchestrator_pick_from_pool` is reserved for Wave 2B stages and subagent presets. See [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md).
+  - **Option A (Chosen):** Allow `workflow@1` (`[supervision.blind_check].route_pool`) to
+    pin a dedicated lightweight reasoning model/profile pool in `ModelCatalog` (separate from
+    the heavy `-o` orchestrator model), while reserving full `-o` wakes strictly for escalations.
     - *Pros:* Keeps frequent scheduled unalerted audits (e.g., every 10–15 min per active lane)
       inexpensive and fast while maintaining strong tool-calling and prompt-injection resistance.
-    - *Cons:* One extra `ModelCatalog` profile to configure/validate.
-    - *Effort:* ~0.5 days.
-  - **Option B:** Always run blind checks on the same frontier model configured for `-o`.
+    - *Cons:* One extra `ModelCatalog` profile tier to configure/validate.
+    - *Effort:* ~0.5 days (~1–1.5 days with coupled `(route_id, reasoning_effort)` pools).
+  - **Option B (Not chosen):** Always run blind checks on the same frontier model configured for `-o`.
     - *Pros:* Zero extra profile configuration; highest possible judgment accuracy.
     - *Cons:* Higher token/quota burn on scheduled unalerted audits, forcing sparser audit intervals
       and slower `FN` detection.
     - *Effort:* ~0 days extra.
-- [ ] **(decision needed, settle before Wave 2)** Scheduled unalerted audit sampling strategy (Trap T11):
-  - **Option A (Recommended):** Periodic active-lane audit (`scheduled_audit_interval_s = 900`,
-    uniform across active lanes for uniform-stratum reference-verdict `FN` estimation with actual
-    inclusion-rate, cap-drop, and abstention accounting) plus optional tagged `near_threshold`
-    audits (kept in a separate stratum so they do not mix with the uniform-stratum miss-rate
-    metric).
+- [x] **Decided by the operator on 2026-12-01: Option A** (scheduled unalerted audit sampling strategy, Trap T11; detailed in [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)).
+  - **Option A (Chosen):** Periodic active-lane audit (`scheduled_audit_interval_s = 900`,
+    uniform across active lanes with dynamic interval widening under `fleet_audit_checks_per_hour`
+    and actual inclusion-rate, cap-drop, and abstention accounting) plus optional tagged
+    `near_threshold` audits (capped at `<= 25%` of audit budget and kept in a separate
+    `audit_stratum` so they do not mix with the uniform-stratum miss-rate metric).
     - *Pros:* Clean uniform-stratum reference-verdict miss-rate estimate AND faster discovery of
       borderline FNs.
-    - *Cons:* Slightly more SQLite schema fields (`audit_stratum`).
+    - *Cons:* Slightly more SQLite schema fields (`audit_stratum`, inclusion-rate columns).
     - *Effort:* ~0.5 days.
-  - **Option B:** Fixed periodic active-lane audit only (no near-threshold stratum).
+  - **Option B (Not chosen):** Fixed periodic active-lane audit only (no near-threshold stratum).
     - *Pros:* Simplest possible math and implementation.
     - *Cons:* Takes longer to collect borderline `FN` calibration examples.
     - *Effort:* ~0.25 days.
 
 ### Wave 2 Gate 1 follow-ups
 
-Raised by the N0 reciprocal review on 2026-11-28. Each is settled in the Wave 2 Gate 1 walkthrough
-before the supervisor is built. None blocks Wave 1.
+Raised by the N0 reciprocal review on 2026-11-28. Each is addressed in
+[WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md) for Wave 2A Gate 1 review
+before any Wave 2A supervisor code is implemented. None blocks Wave 1.
 
 - [ ] **Spoofable workspace progress.** A looping agent can fake workspace-derived deltas with
       trivial commits or diff churn, which would suppress supervision (Trap T5). Any

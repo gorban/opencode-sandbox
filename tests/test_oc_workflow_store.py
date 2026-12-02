@@ -198,7 +198,9 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(REQUIRED_STORE_TABLES.issubset(tables))
-                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 16)
+                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 18)
+                self.assertIn("workflow_lease_revocations", WORKFLOW_STRICT_TABLES)
+                self.assertIn("workflow_daemon_sessions", WORKFLOW_STRICT_TABLES)
 
                 strict_rows = {
                     row["name"]: int(row["strict"])

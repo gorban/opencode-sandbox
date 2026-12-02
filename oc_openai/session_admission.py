@@ -438,8 +438,7 @@ def run_admission_session(
     def cancel(_signal, _frame):
         channel.cancelled.set()
 
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    original_signals = [signal.signal(signum, cancel) for signum in signals]
+    replaced = _install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), cancel)
     try:
         return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
     except (ValueError, OSError):
@@ -448,9 +447,71 @@ def run_admission_session(
     except Exception as error:
         return broker._report_session_error(terminal, error)
     finally:
-        channel.finish()
-        for signum, handler in zip(signals, original_signals):
+        # A failed cleanup still ends the call with an error and never with a normal return, and
+        # must not leave the process with handlers that only set an event nobody reads any more.
+        # If a restore also fails, its error ends the call, with the cleanup error as its context.
+        try:
+            channel.finish()
+        finally:
+            _restore_signal_handlers(replaced)
+
+
+def _install_signal_handlers(signals, handler):
+    """Install one handler for each signal and return what to restore, or install none.
+
+    A failure here is raised to the caller before admission starts or the channel is used, as
+    signal installation failures were before: it is not a placement or owner failure.
+    """
+    replaced = []
+    try:
+        for signum in signals:
+            previous = signal.getsignal(signum)
+            if previous is None:
+                # Python cannot put back a handler that was not installed from Python.
+                raise ValueError("Managed launch cannot restore an existing signal handler")
+            # Record before replacing, so a rollback after any interruption knows this signal.
+            replaced.append((signum, previous))
             signal.signal(signum, handler)
+    except BaseException:
+        _restore_signal_handlers(replaced)
+        raise
+    return replaced
+
+
+def _restore_signal_handlers(replaced):
+    """Restore every replaced handler in order, then report the first restore that failed.
+
+    The signals stay blocked in this thread until every handler is back. Another thread can still
+    take a signal, and Python then runs its handler here between two calls, so the loop also
+    finishes restoring before it lets such an exception continue. Empties ``replaced``.
+    """
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])  # Read the mask to put back first.
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signum for signum, _handler in replaced])
+    finally:
+        # Restore even if blocking was interrupted.
+        try:
+            _restore_remaining(replaced)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def _restore_remaining(remaining):
+    failure = None
+    try:
+        while remaining:
+            signum, handler = remaining[0]
+            try:
+                signal.signal(signum, handler)
+            except (OSError, TypeError, ValueError) as error:
+                failure = failure or error
+            # Drop the entry only after its restore, so an interruption repeats it at worst.
+            remaining.pop(0)
+    except BaseException:
+        _restore_remaining(remaining)
+        raise
+    if failure is not None:
+        raise failure
 
 
 def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):

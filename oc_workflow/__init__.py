@@ -46,6 +46,16 @@ from oc_workflow.canonical import (
     map_allowed_resolver_role,
     validate_run_parameters_wave1,
 )
+from oc_workflow.controller_adapter import (
+    REVOCATION_PERSIST_DEADLINE_MS,
+    ControllerWorkflowLeasePort,
+    SettledDispatchReceipt,
+    WorkflowControllerFixtureAdapter,
+    build_workflow_resume_batch_body,
+    build_workflow_run_lease_body,
+    make_engine_admit_fn,
+    validate_controller_principal_id,
+)
 from oc_workflow.dashboard_adapter import (
     DashboardWireAdapter,
     DashboardWireError,
@@ -138,6 +148,7 @@ from oc_workflow.ports import (
     ResumedGrantSpec,
     Role,
     SystemClock,
+    TrustedClock,
     VALID_PRINCIPAL_CHANNELS,
     WorkflowLeasePort,
     WorkflowLeaseProposalReceipt,
@@ -147,6 +158,8 @@ from oc_workflow.ports import (
     WorkflowRunLeaseGrant,
     WorkflowRunLeaseRequest,
     compute_resume_batch_card_digest,
+    persisted_lease_expiry_reason,
+    read_clock_bracket,
 )
 from oc_workflow.probe import (
     ALLOWED_TREE_MODES,
@@ -219,16 +232,22 @@ from oc_workflow.spool import (
     verify_spool_unchanged_in_tx,
 )
 from oc_workflow.staging import (
+    REVOCATIONS_DIR_NAME,
     StagedPlanArtifacts,
     StagingCleanupReport,
     WorkflowStagingManager,
     assert_not_in_sandbox,
     assert_trusted_dir,
     degraded_marker_present_or_unsafe,
+    has_revocation_tombstone,
+    mark_store_degraded_best_effort,
     open_trusted_dir_nofollow,
     read_regular_nofollow,
+    scan_revocation_tombstones,
     unlink_nofollow,
+    unlink_revocation_tombstones,
     write_file_atomic_nofollow,
+    write_revocation_tombstone,
 )
 from oc_workflow.store import (
     WORKFLOW_STRICT_TABLES,
@@ -468,4 +487,21 @@ __all__ = [
     "resume_batch_card_to_wire",
     "validate_start_inputs_wire",
     "write_file_atomic_nofollow",
+    "ControllerWorkflowLeasePort",
+    "REVOCATIONS_DIR_NAME",
+    "REVOCATION_PERSIST_DEADLINE_MS",
+    "SettledDispatchReceipt",
+    "TrustedClock",
+    "WorkflowControllerFixtureAdapter",
+    "build_workflow_resume_batch_body",
+    "build_workflow_run_lease_body",
+    "has_revocation_tombstone",
+    "make_engine_admit_fn",
+    "mark_store_degraded_best_effort",
+    "persisted_lease_expiry_reason",
+    "read_clock_bracket",
+    "scan_revocation_tombstones",
+    "unlink_revocation_tombstones",
+    "validate_controller_principal_id",
+    "write_revocation_tombstone",
 ]
