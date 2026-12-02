@@ -71,7 +71,9 @@ class SandboxEdgeTests(unittest.TestCase):
         stack.enter_context(patch.object(sandbox, 'owner_directory', side_effect=lambda path, private: path.lstat()))
 
     def store(self):
-        return sandbox.Store(self.root, self.runtime)
+        store = sandbox.Store(self.root, self.runtime)
+        self.addCleanup(store.release)
+        return store
 
     def test_the_environment_points_podman_at_private_config_storage_and_auth(self):
         env = sandbox.podman_environment(self.root, self.runtime)
@@ -198,6 +200,25 @@ class SandboxEdgeTests(unittest.TestCase):
         for fd in held:
             with self.assertRaises(OSError):
                 os.fstat(fd)
+
+    def test_an_interrupted_release_closes_each_descriptor_once(self):
+        store = self.fresh()
+        held = list(store.pins.values())
+        closed = []
+        real_close = os.close
+
+        def close_then_interrupt(fd):
+            closed.append(fd)
+            real_close(fd)
+            raise KeyboardInterrupt()
+
+        with patch.object(sandbox.os, 'close', side_effect=close_then_interrupt), self.assertRaises(KeyboardInterrupt):
+            store.release()
+        self.assertEqual(store.pins, {})
+        with patch.object(sandbox.os, 'close', side_effect=closed.append):
+            store.release()
+        self.assertEqual(closed, held[:1])
+        real_close(held[1])
 
     def test_a_failed_construction_releases_the_pins_it_took(self):
         real_open = os.open

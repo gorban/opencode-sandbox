@@ -100,10 +100,11 @@ class Store:
             raise PublishError('Private Podman runtime identity changed')
 
     def release(self):
-        for fd in self.pins.values():
+        # Detach first: a release interrupted midway, then called again, never closes a number twice.
+        held, self.pins = list(self.pins.values()), {}
+        for fd in held:
             with suppress(OSError):
                 os.close(fd)
-        self.pins = {}
 
     def invoke(self, *args, **limits):
         return capture([*self.flags, *args], env=self.env, cwd=self.root, **limits)
