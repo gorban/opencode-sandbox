@@ -1,0 +1,735 @@
+"""Refusals and edge paths of oc_workflow modules that the flow suites do not reach."""
+
+from contextlib import contextmanager
+import copy
+import dataclasses
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import tomllib
+from types import SimpleNamespace
+import unittest
+import unittest.mock
+from unittest.mock import Mock
+
+from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, schema, store
+from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
+from oc_workflow.errors import (
+    LeaseCheckUnavailableError,
+    WorkflowAuthError,
+    WorkflowError,
+    WorkflowLeaseError,
+    WorkflowSchemaError,
+    WorkflowStoreError,
+)
+from oc_workflow.ports import Principal, Role
+
+
+class _Rows:
+    """A connection stand-in whose single query returns a fixed row."""
+
+    def __init__(self, row):
+        self._row = row
+
+    def execute(self, _sql, _params):
+        return self
+
+    def fetchone(self):
+        return self._row
+
+
+def _parameters(**changes):
+    value = {"instance_name": "default", "repo_id": "repo", "base_commit_sha": "a" * 40,
+             "task_title": "Title", "task_brief_md": "Brief"}
+    value.update(changes)
+    return value
+
+
+def _repin_row(**changes):
+    actions = json.dumps([{"action_id": "approve"}])
+    evidence = json.dumps({"total_pages": 1})
+    row = {"gate_kind": "code_review", "review_pin_v2_sha256": "p" * 64, "evidence_json": evidence,
+           "actions_json": actions, "expected_repo_id": "repo", "title": "T", "summary_md": "S",
+           "workflow_run_id": "run", "item_revision": 1}
+    row["content_digest"] = canonical.compute_content_digest("T", "S", evidence, actions)
+    row.update(changes)
+    return row
+
+
+class CanonicalTests(unittest.TestCase):
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowSchemaError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_scalar_validators_refuse_wrong_types_and_bounds(self):
+        self.refused("INVALID_TEXT_TYPE", canonical.check_no_control_or_bidi, b"text")
+        for created_at, code in ((True, "INVALID_TIMESTAMP"), ("1", "INVALID_TIMESTAMP"),
+                                 (float("inf"), "INVALID_TIMESTAMP")):
+            with self.subTest(created_at=created_at):
+                self.refused(code, canonical.compute_audit_hash, prev_hash="0", actor="a", action="b", target="c",
+                             outcome="d", detail_json="{}", created_at=created_at)
+        self.refused("INT_OUT_OF_RANGE", canonical.require_strict_int, 5, label="n", max_value=4)
+        self.assertEqual(canonical.require_strict_int(4, label="n", max_value=4), 4)
+        self.refused("INVALID_BOOL", canonical.require_strict_bool, 1, label="flag")
+        self.refused("INVALID_COMMIT_SHA", canonical.validate_git_sha40, "A" * 40)
+
+    def test_run_parameters_refuse_each_invalid_field(self):
+        self.refused("INVALID_RUN_PARAMETERS", canonical.validate_run_parameters_wave1, [("instance_name", "x")])
+        for changes in ({"instance_name": "Bad Name"}, {"task_title": " "}, {"task_title": "t" * 201},
+                        {"task_brief_md": ""}, {"task_brief_md": "b" * 8193}):
+            with self.subTest(changes=changes):
+                self.refused("INVALID_RUN_PARAMETERS", canonical.validate_run_parameters_wave1, _parameters(**changes))
+
+    def test_review_pins_need_a_mapping_with_exactly_the_pinned_keys(self):
+        self.refused("INVALID_REVIEW_PIN", canonical.compute_review_pin_v2_sha256, [])
+        self.refused("INVALID_REVIEW_PIN", canonical.compute_review_pin_v2_sha256, {"run_id": "r"})
+        self.assertFalse(canonical._const_str_equal("a", b"a"))
+
+    def test_strict_json_helpers_return_nothing_for_malformed_input(self):
+        for raw in (None, "{bad", "{}"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(canonical._extract_action_ids_strict(raw))
+        for raw in (None, "{bad", "[]"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(canonical._parse_json_dict_strict(raw))
+
+    def test_repinning_keeps_the_existing_pin_when_its_inputs_cannot_be_verified(self):
+        repin = canonical.compute_repinned_v2_if_valid_in_tx
+        self.assertEqual(repin(_Rows(None), _repin_row(workflow_run_id=7), new_item_revision=2), "p" * 64)
+        self.assertEqual(repin(_Rows(None), _repin_row(), new_item_revision=2), "p" * 64)
+        # A row whose pinned fields cannot be serialized cannot have produced the stored pin.
+        unserializable = _repin_row(diff_digest=object(), expected_artifact_digest="d",
+                                        expected_base_commit_sha="b", expected_commit_sha="c",
+                                        expected_lane_seq=1, expected_tree_oid="t", item_id="i", lane_key="l",
+                                        step_id="s", target_addr="a", target_incarnation_id="n")
+        run = {"spec_digest": "s" * 64, "workflow_plan_digest": "w" * 64}
+        self.assertEqual(repin(_Rows(run), unserializable, new_item_revision=2), "p" * 64)
+
+
+OPERATOR = Principal(identifier="op-1", role=Role.OPERATOR, channel="dashboard_http", session_id="s-1")
+PLAN = SimpleNamespace(workflow_id="builtin/delivery", workflow_plan_digest="d" * 64)
+
+
+class _Store:
+    """A store whose read connection answers the start checks with fixed rows."""
+
+    def __init__(self, count=0, duplicate=None):
+        self.rows = [{"cnt": count}, duplicate]
+
+    @contextmanager
+    def read_conn(self):
+        rows = iter(self.rows)
+        yield SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: next(rows)))
+
+
+class DashboardAdapterTests(unittest.TestCase):
+    def adapter(self, *, store=None, degraded=False, restart=None, inbox=None):
+        engine = Mock()
+        engine.is_store_degraded.return_value = degraded
+        return dashboard.DashboardWireAdapter(store=store or _Store(), engine=engine, inbox=inbox or Mock(),
+                                               restart=restart, plans={PLAN.workflow_id: PLAN})
+
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(dashboard.DashboardWireError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+        return raised.exception
+
+    def start(self, adapter, **changes):
+        values = {"workflow_id": PLAN.workflow_id, "expected_workflow_plan_digest": PLAN.workflow_plan_digest,
+                  "inputs": _parameters(), "op_id": "op-1"}
+        values.update(changes)
+        return adapter.workflow_start(OPERATOR, **values)
+
+    def test_wire_errors_carry_a_retry_hint(self):
+        error = dashboard.DashboardWireError("STORE_DEGRADED", retry_after_ms=500)
+        self.assertEqual(error.to_wire_dict(), {"code": "STORE_DEGRADED", "retry_after_ms": 500})
+
+    def test_start_inputs_must_be_the_closed_mapping_with_a_valid_commit(self):
+        self.refused("FRAME_INVALID", dashboard.validate_start_inputs_wire, [])
+        self.refused("FRAME_INVALID", dashboard.validate_start_inputs_wire, {"instance_name": "x"})
+        error = self.refused("START_INPUTS_INVALID", dashboard.validate_start_inputs_wire,
+                             _parameters(base_commit_sha="g" * 40))
+        self.assertEqual((error.field, error.reason), ("base_commit_sha", "pattern"))
+
+    def test_resolve_frames_need_a_known_gate_and_pin_state(self):
+        parse = dashboard._parse_resolve_pins_from_frame
+        decision = parse({"gate_kind": "decision", "displayed_item_revision": 1,
+                          "displayed_content_digest": "c", "expected_lane_seq": 2})
+        self.assertEqual(decision.expected_lane_seq, 2)
+        self.refused("FRAME_INVALID", parse, {"gate_kind": "other"})
+        self.refused("FRAME_INVALID", parse, {"gate_kind": "code_review", "pin_state": "unknown"})
+        self.refused("FRAME_INVALID", self.adapter().inbox_resolve, OPERATOR, None, [])
+
+    def test_inbox_queries_map_workflow_errors_to_wire_codes(self):
+        inbox = Mock()
+        inbox.list_items.return_value = SimpleNamespace(has_more=False, items=[], next_cursor=None, snapshot_seq=1,
+                                                        inbox_unprojectable=0)
+        adapter = self.adapter(inbox=inbox)
+        self.assertIs(adapter.inbox_list(OPERATOR, owner_scope="operator")["has_more"], False)
+        inbox.get_item.return_value = {"item": 1}
+        self.assertEqual(adapter.inbox_get(OPERATOR, owner_scope="operator", item_id="i"), {"item": 1})
+        failure = WorkflowError("UNAUTHORIZED", "no")
+        inbox.list_items.side_effect = failure
+        inbox.get_item.side_effect = failure
+        self.refused("UNAUTHORIZED", adapter.inbox_list, OPERATOR, owner_scope="operator")
+        self.refused("UNAUTHORIZED", adapter.inbox_get, OPERATOR, owner_scope="operator", item_id="i")
+
+    def test_start_refuses_before_any_effect(self):
+        orchestrator = Principal(identifier="o", role=Role.ORCHESTRATOR, channel="orchestrator_uds")
+        self.refused("UNAUTHORIZED", self.adapter().workflow_start, orchestrator, workflow_id=PLAN.workflow_id,
+                     expected_workflow_plan_digest="d" * 64, inputs=_parameters(), op_id="op-1")
+        self.refused("STORE_DEGRADED", self.start, self.adapter(degraded=True))
+        self.refused("UNAUTHORIZED", self.start, self.adapter(), workflow_id=7)
+        self.refused("UNAUTHORIZED", self.start, self.adapter(), workflow_id="builtin/other")
+        self.refused("DIGEST_MISMATCH", self.start, self.adapter(), expected_workflow_plan_digest="short")
+        self.refused("CAPACITY_EXCEEDED", self.start, self.adapter(store=_Store(count=16)))
+        self.refused("START_ALREADY_PENDING", self.start, self.adapter(store=_Store(duplicate={"run_id": "r"})))
+
+    def test_resume_cards_need_a_restart_controller_and_map_its_errors(self):
+        adapter = self.adapter()
+        self.refused("INTERNAL", adapter.build_resume_batch_card_wire)
+        self.refused("INTERNAL", adapter.approve_resume_batch_wire)
+        restart = Mock()
+        restart.build_resume_batch_card.side_effect = WorkflowError("UNAUTHORIZED", "no")
+        restart.approve_resume_batch.side_effect = WorkflowError("STATE_VERSION_CHANGED_AFTER_DISPLAY", "moved")
+        adapter = self.adapter(restart=restart)
+        self.refused("UNAUTHORIZED", adapter.build_resume_batch_card_wire)
+        self.refused("CARD_SUPERSEDED", adapter.approve_resume_batch_wire)
+        restart.approve_resume_batch.side_effect = WorkflowError("UNAUTHORIZED", "no")
+        self.refused("UNAUTHORIZED", adapter.approve_resume_batch_wire)
+        restart.approve_resume_batch.side_effect = None
+        restart.approve_resume_batch.return_value = [SimpleNamespace(
+            card_id="c", grant_generation=1, lease_expires_at_us=2, resumed_at_us=3, run_id="r", state_version=4)]
+        self.assertEqual(adapter.approve_resume_batch_wire()[0]["run_id"], "r")
+        restart.build_resume_batch_card.side_effect = None
+        restart.build_resume_batch_card.return_value = "card"
+        with unittest.mock.patch.object(dashboard, "resume_batch_card_to_wire", return_value={"card": 1}):
+            self.assertEqual(adapter.build_resume_batch_card_wire(), {"card": 1})
+
+    def test_plans_can_be_registered_after_construction(self):
+        adapter = self.adapter()
+        later = SimpleNamespace(workflow_id="builtin/later", workflow_plan_digest="e" * 64)
+        adapter.register_plan(later)
+        self.refused("DIGEST_MISMATCH", self.start, adapter, workflow_id="builtin/later")
+
+
+INCARNATION = "a" * 64
+DIGEST = "d" * 64
+CLI_OPERATOR = Principal(Role.OPERATOR, "op-1", channel="local_cli_attended")
+
+
+def _lease_request(**changes):
+    values = {"workflow_id": "builtin/delivery", "spec_digest": DIGEST, "workflow_plan_digest": DIGEST,
+              "semantics_version": "wave1", "route_kind": "synthetic", "instance_name": "default",
+              "owner_principal": "op-1", "owner_role": "operator", "autonomy": "observe_only",
+              "requested_target_scope": ports.EffectiveTargetScope(target_selector="launched_targets"),
+              "run_parameters_digest": DIGEST, "reachable_effects": ports.OBSERVE_ONLY_ALLOWED_EFFECTS,
+              "lane_caps": ports.LaneCaps(max_turns=0, max_review_rounds=0, max_spawns=0),
+              "max_decisions_spend_microusd": 0, "max_blind_check_spend_microusd": 0,
+              "requested_ttl_us": 1_000}
+    values.update(changes)
+    return ports.WorkflowRunLeaseRequest(**values)
+
+
+def _generation_txn():
+    txn = sqlite3.connect(":memory:")
+    _OPEN.append(txn)
+    txn.execute("CREATE TABLE workflow_generation_seq (id INTEGER PRIMARY KEY, next_generation INTEGER)")
+    return txn
+
+
+_OPEN = []
+
+
+class PortsTests(unittest.TestCase):
+    def tearDown(self):
+        while _OPEN:
+            _OPEN.pop().close()
+
+    def test_principal_types_check_their_own_invariants(self):
+        with self.assertRaises(WorkflowAuthError):
+            ports.OperatorSession(session_id="s", principal_id="p", role=Role.JOB).require_operator()
+        self.assertTrue(ports.EffectiveTargetScope(target_selector="launched_targets").is_non_vacuous())
+        bound = ports.EffectiveTargetScope(target_selector="bound_targets")
+        self.assertFalse(bound.is_non_vacuous())
+        self.assertTrue(ports.EffectiveTargetScope("bound_targets", bound_targets=("x",)).is_non_vacuous())
+
+    def test_system_clock_reads_the_host_clocks_and_refuses_a_bad_boot_id(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            missing = ports.SystemClock(boot_id_path=Path(scratch) / "absent")
+            self.assertGreater(missing.wall_us(), 0)
+            self.assertGreaterEqual(missing.boottime_us(), 0)
+            with self.assertRaises(LeaseCheckUnavailableError):
+                missing.boot_id()
+            for content in ("", "x" * 129, "\u00e9"):
+                path = Path(scratch) / "boot_id"
+                path.write_text(content, encoding="utf-8")
+                with self.subTest(content=content[:4]), self.assertRaises(LeaseCheckUnavailableError):
+                    ports.SystemClock(boot_id_path=path).boot_id()
+
+    def test_fake_clock_refuses_to_move_backwards(self):
+        clock = ports.FakeClock(start_us=5)
+        for call, value in ((clock.advance_us, -1), (clock.advance_boottime_us, -1),
+                            (clock.set_inter_read_pause_us, -1)):
+            with self.subTest(call=call.__name__), self.assertRaises(ValueError):
+                call(value)
+        self.assertEqual(clock.step_wall_us(-10), 0)
+        for boot_id, reset in (("", 0), ("\u00e9", 0), ("b", -1)):
+            with self.subTest(boot_id=boot_id, reset=reset), self.assertRaises(ValueError):
+                clock.simulate_reboot(new_boot_id=boot_id, reset_boottime_us=reset)
+        self.assertEqual(clock.set_us(42), 42)
+        self.assertEqual(clock.wall_us(), 42)
+
+    def test_clock_samples_must_be_ordered_and_carry_an_ascii_boot_id(self):
+        backwards = SimpleNamespace(read_bracket_us=lambda: (5, 1, 4), boot_id=lambda: "b")
+        with self.assertRaises(LeaseCheckUnavailableError) as raised:
+            ports.read_clock_bracket(backwards)
+        self.assertEqual(raised.exception.code, "CLOCK_SAMPLE_INVALID")
+        for boot_id in (None, "", "\u00e9"):
+            clock = SimpleNamespace(read_bracket_us=lambda: (1, 1, 2), boot_id=lambda value=boot_id: value)
+            with self.subTest(boot_id=boot_id), self.assertRaises(LeaseCheckUnavailableError):
+                ports.read_clock_bracket(clock)
+
+    def test_generation_allocation_refuses_a_missing_sequence_row(self):
+        txn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: None))
+        with self.assertRaises(WorkflowLeaseError) as raised:
+            ports._allocate_single_generation_in_tx(txn)
+        self.assertEqual(raised.exception.code, "GENERATION_SEQ_MISSING")
+
+    def test_proposals_repeat_the_same_start_and_release_their_instance(self):
+        port = ports.InMemoryWorkflowLeasePort(INCARNATION)
+        self.assertEqual(port.daemon_incarnation, INCARNATION)
+        req = _lease_request(run_id="run-1")
+        first = port.propose_run_lease(CLI_OPERATOR, req, expected_workflow_plan_digest=DIGEST)
+        again = port.propose_run_lease(CLI_OPERATOR, req, expected_workflow_plan_digest=DIGEST)
+        self.assertEqual(again.request_id, first.request_id)
+        self.assertTrue(port.has_pending_proposal_for_instance("default"))
+        port.settle_proposal("unknown")
+        # A pending entry that names a different proposal is left alone.
+        port._pending_instance_proposals["default"] = "other"
+        port.settle_proposal(first.request_id)
+        self.assertTrue(port.has_pending_proposal_for_instance("default"))
+        # An instance entry without its proposal does not block a new one.
+        second = port.propose_run_lease(CLI_OPERATOR, req, expected_workflow_plan_digest=DIGEST)
+        self.assertNotEqual(second.request_id, first.request_id)
+
+    def test_minting_settles_a_pending_proposal_for_the_instance(self):
+        port = ports.InMemoryWorkflowLeasePort(INCARNATION)
+        req = _lease_request()
+        port.propose_run_lease(CLI_OPERATOR, req, expected_workflow_plan_digest=DIGEST)
+        confirmation = ports.OperatorDisplayConfirmation(
+            workflow_plan_digest=DIGEST, spec_digest=DIGEST, reachable_effects=req.reachable_effects,
+            route_kind="synthetic", run_parameters_digest=DIGEST, limits_digest=DIGEST, confirmed_by="op-1",
+            confirmed_at_us=1)
+        port.mint_operator_lease(_generation_txn(), CLI_OPERATOR, req, display_confirmation=confirmation, now_us=1)
+        self.assertFalse(port.has_pending_proposal_for_instance("default"))
+        port.propose_run_lease(CLI_OPERATOR, req, expected_workflow_plan_digest=DIGEST)
+        port.mint_auto_observer_lease(_generation_txn(), CLI_OPERATOR, req, 1)
+        self.assertFalse(port.has_pending_proposal_for_instance("default"))
+
+    def test_auto_observer_leases_stay_observe_only_and_free(self):
+        port = ports.InMemoryWorkflowLeasePort(INCARNATION)
+        mint = port.mint_auto_observer_lease
+        with self.assertRaises(WorkflowAuthError):
+            mint(_generation_txn(), Principal(Role.JOB, "job-1"), _lease_request(), 1)
+        for changes, code in (({"autonomy": "supervised"}, "OBSERVE_ONLY_REQUIRED"),
+                              ({"reachable_effects": frozenset({"spawn_worker"})}, "OBSERVE_ONLY_EFFECT_FORBIDDEN"),
+                              ({"max_decisions_spend_microusd": 1}, "ZERO_SPEND_REQUIRED"),
+                              ({"max_blind_check_spend_microusd": 1}, "ZERO_SPEND_REQUIRED")):
+            with self.subTest(code=code), self.assertRaises(WorkflowLeaseError) as raised:
+                mint(_generation_txn(), CLI_OPERATOR, _lease_request(**changes), 1)
+            self.assertEqual(raised.exception.code, code)
+        with self.assertRaises(WorkflowSchemaError):
+            mint(_generation_txn(), CLI_OPERATOR, _lease_request(requested_ttl_us=0), 1)
+
+    def verify(self, port, run_id, generation, **clock):
+        return port.verify_active_lease(
+            None, run_id=run_id, grant_generation=generation, expected_plan_digest=DIGEST,
+            expected_spec_digest=DIGEST, expected_route_kind="synthetic", expected_semantics_version="wave1",
+            expected_instance_name="default", expected_run_parameters_digest=DIGEST, now_us=2, **clock)
+
+    def lease_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_dual_clock_leases_need_a_matching_boot_sample(self):
+        port = ports.InMemoryWorkflowLeasePort(INCARNATION)
+        mint = port.mint_auto_observer_lease
+        dual = mint(_generation_txn(), CLI_OPERATOR, _lease_request(), 1, boottime_us=10, boot_id="boot")
+        args = (port, dual.run_id, dual.grant_generation)
+        self.lease_error("BOOTTIME_SAMPLE_REQUIRED", self.verify, *args)
+        self.lease_error("BOOT_ID_MISMATCH", self.verify, *args, boottime_us=11, boot_id="other")
+        self.lease_error("LEASE_EXPIRED", self.verify, *args, boottime_us=2_000, boot_id="boot")
+        no_boot_id = mint(_generation_txn(), CLI_OPERATOR, _lease_request(), 1, boottime_us=10)
+        self.lease_error("BOOT_ID_MISMATCH", self.verify, port, no_boot_id.run_id, no_boot_id.grant_generation,
+                         boottime_us=11, boot_id="boot")
+        no_boottime = mint(_generation_txn(), CLI_OPERATOR, _lease_request(), 1, boot_id="boot")
+        self.lease_error("LEASE_EXPIRED", self.verify, port, no_boottime.run_id, no_boottime.grant_generation,
+                         boottime_us=11, boot_id="boot")
+
+    def test_revocation_is_limited_to_operators_and_the_owning_orchestrator(self):
+        port = ports.InMemoryWorkflowLeasePort(INCARNATION)
+        grant = port.mint_auto_observer_lease(_generation_txn(), CLI_OPERATOR, _lease_request(), 1)
+        self.lease_error("LEASE_NOT_FOUND", port.revoke_lease, CLI_OPERATOR, "unknown", "r")
+        self.lease_error("FORBIDDEN_REVOKE", port.revoke_lease, Principal(Role.ORCHESTRATOR, "orch-1"),
+                         grant.run_id, "r")
+        self.lease_error(ports.ERR_UNSUPPORTED_ROLE, port.revoke_lease, Principal(Role.JOB, "job-1"),
+                         grant.run_id, "r")
+        owned = port.mint_auto_observer_lease(
+            _generation_txn(), CLI_OPERATOR, _lease_request(owner_role="orchestrator", owner_principal="orch-1"), 1)
+        self.lease_error("FORBIDDEN_REVOKE", port.revoke_lease, Principal(Role.ORCHESTRATOR, "orch-2"),
+                         owned.run_id, "r")
+        self.assertEqual(port.revoke_lease(Principal(Role.ORCHESTRATOR, "orch-1"), owned.run_id, "r").run_id,
+                         owned.run_id)
+
+
+WORKFLOW_ID = "builtin/prd-delivery-pipeline"
+BUILTIN_SPEC = tomllib.loads(BUILTIN_PRD_DELIVERY_PIPELINE_TOML)
+GATE_REJECT = 9  # The gate's direct reject transition in the built-in pipeline.
+
+
+def _parse(raw):
+    with unittest.mock.patch.object(schema.tomllib, "loads", return_value=raw):
+        return schema.parse_and_validate_workflow_toml_wave1("", workflow_id=WORKFLOW_ID, is_builtin=True)
+
+
+def _changed(change):
+    raw = copy.deepcopy(BUILTIN_SPEC)
+    change(raw)
+    return raw
+
+
+def _state(**fields):
+    return SimpleNamespace(**{"name": "s", "initial": False, "terminal": False, "effects": (), **fields})
+
+
+def _edge(src, dst, max_iterations=None, on_exhausted_dst=None, when="w"):
+    return SimpleNamespace(src=src, dst=dst, when=when, max_iterations=max_iterations,
+                           on_exhausted_dst=on_exhausted_dst)
+
+
+class SchemaTests(unittest.TestCase):
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_text_must_be_a_string_of_valid_toml(self):
+        parse = schema.parse_and_validate_workflow_toml_wave1
+        self.refused("INVALID_TOML", parse, b"kind = 1", workflow_id=WORKFLOW_ID, is_builtin=True)
+        self.refused("INVALID_TOML", parse, "kind =", workflow_id=WORKFLOW_ID, is_builtin=True)
+
+    def test_top_level_fields_are_checked(self):
+        def setting(key, value):
+            return lambda raw: raw.__setitem__(key, value)
+
+        cases = (
+            (setting("id", 7), "INVALID_WORKFLOW_ID"),
+            (setting("id", "user/flow"), schema.ERR_WAVE1_USER_WORKFLOW_UNSUPPORTED),
+            (setting("id", "builtin/other"), "WORKFLOW_ID_MISMATCH"),
+            (setting("orchestrator_skill", 1), "INVALID_ORCHESTRATOR_SKILL"),
+            (setting("autonomy", "free"), "INVALID_AUTONOMY"),
+            (setting("description", "d" * 1025), "INVALID_DESCRIPTION"),
+            (setting("scope", "everything"), "INVALID_TABLE"),
+            (setting("scope", {"target_selector": "bound_targets", "bound_targets": "x"}),
+             "INVALID_BOUND_TARGETS"),
+            (setting("scope", {"target_selector": "bound_targets", "bound_targets": ["x", "x"]}),
+             "DUPLICATE_BOUND_TARGET"),
+            (setting("dashboard", {"default_surface": {"title": " "}}), "INVALID_SURFACE_TITLE"),
+            (setting("dashboard", {"default_surface": {"title": "T", "widgets": {}}}), "INVALID_WIDGETS"),
+            (setting("states", []), "MISSING_STATES"),
+            (setting("states", [{}] * 33), "TOO_MANY_STATES"),
+            (setting("transitions", {}), "MISSING_TRANSITIONS"),
+            (setting("transitions", [{}] * 65), "TOO_MANY_TRANSITIONS"),
+            (lambda raw: raw["transitions"][GATE_REJECT].update(max_iterations=1, on_exhausted_dst="failed"),
+             schema.ERR_GATE_MISSING_NON_APPROVING_ACTION),
+        )
+        for change, code in cases:
+            with self.subTest(code=code):
+                self.refused(code, _parse, _changed(change))
+
+    def test_optional_fields_may_be_left_out(self):
+        def without(raw):
+            del raw["id"]
+            del raw["limits"]["fleet_max_concurrent_checks"]
+            del raw["limits"]["max_decisions_spend_usd"]
+            raw["dashboard"] = {}
+
+        spec = _parse(_changed(without))
+        self.assertIsNone(spec.dashboard_default_surface)
+        self.assertEqual(spec.skill_id, spec.orchestrator_skill)
+        self.refused("MISSING_INITIAL_STATE", lambda: dataclasses.replace(spec, states=()).initial_state)
+
+    def test_field_helpers_refuse_wrong_shapes(self):
+        self.refused("INVALID_TABLE", schema._require_mapping, [], "t")
+        self.refused("INVALID_IDENTIFIER", schema._require_ident, 1, pattern=schema.FIELD_RE, label="x")
+        seen = {"taken"}
+        widget = schema._parse_widget
+        self.refused("DUPLICATE_WIDGET_ID", widget, {"id": "taken", "type": "kv_table"}, seen)
+        self.refused(schema.ERR_WAVE1_SURFACE_UNSUPPORTED, widget, {"id": "w1", "type": "chart"}, seen)
+        self.refused("INVALID_WIDGET_LIST", widget, {"id": "w2", "type": "kv_table", "columns": "lane_key"}, seen)
+        self.refused("DUPLICATE_WIDGET_ENTRY", widget,
+                     {"id": "w3", "type": "kv_table", "columns": ["lane_key", "lane_key"]}, seen)
+        effects = schema._validate_state_effects
+        self.refused("INVALID_EFFECTS", effects, "spawn_lane", allowed=frozenset({"spawn_lane"}), state_name="s")
+        self.refused("INVALID_STATE_EFFECT", effects, ["other"], allowed=frozenset({"spawn_lane"}), state_name="s")
+        self.refused("DUPLICATE_STATE_EFFECT", effects, ["spawn_lane"] * 2, allowed=frozenset({"spawn_lane"}),
+                     state_name="s")
+        for actions, code in (([], "INVALID_GATE_ACTIONS"), (["merge"], "INVALID_GATE_ACTIONS"),
+                              (["approve", "approve"], "DUPLICATE_GATE_ACTION")):
+            with self.subTest(actions=actions):
+                self.refused(code, schema._parse_gate_actions, actions, "gate")
+
+    def test_states_are_checked_by_shape(self):
+        builtin = {item["name"]: item for item in BUILTIN_SPEC["states"]}
+        lane, verify, gate = builtin["implement_and_review"], builtin["safe_run_verify"], builtin["prd_human_review"]
+        cases = (
+            ({"name": "taken", "shape": "deterministic"}, "DUPLICATE_STATE"),
+            ({**builtin["failed"], "action": "terminal_other"}, "INVALID_TERMINAL_ACTION"),
+            ({**builtin["failed"], "timeout_s": 10}, "TERMINAL_STATE_FORBIDDEN_KEYS"),
+            ({**verify, "action": "terminal_fail"}, "INVALID_DETERMINISTIC_ACTION"),
+            ({**verify, "verify_profile": "other"}, "INVALID_VERIFY_PROFILE"),
+            ({**lane, "initial": False, "terminal": True}, "INVALID_TERMINAL_SHAPE"),
+            ({**lane, "route_kind": "other"}, "INVALID_ROUTE_KIND"),
+            ({**gate, "terminal": True}, "INVALID_TERMINAL_SHAPE"),
+            ({**gate, "on_timeout": "ignore"}, "INVALID_GATE_TIMEOUT"),
+        )
+        for table, code in cases:
+            with self.subTest(code=code):
+                self.refused(code, schema._parse_single_state, table, {"taken"})
+
+    def test_transitions_must_name_known_states_and_allowed_events(self):
+        states = _parse(copy.deepcopy(BUILTIN_SPEC)).state_map
+        single = schema._parse_single_transition
+        for table, code in (({"src": "nowhere", "dst": "failed", "when": "x"}, "UNKNOWN_TRANSITION_SRC"),
+                            ({"src": "safe_run_verify", "dst": 1, "when": "x"}, "UNKNOWN_TRANSITION_DST"),
+                            ({"src": "safe_run_verify", "dst": "failed", "when": "x"}, "INVALID_TRANSITION_WHEN")):
+            with self.subTest(code=code):
+                self.refused(code, single, table, state_map=states, seen_pairs=set())
+        bounds = schema._parse_back_edge_bounds
+        self.refused("INCOMPLETE_BACK_EDGE", bounds, {"max_iterations": 1}, state_map=states, src="s", when="w")
+        self.refused("INVALID_ESCALATE_BOUNDS", bounds, {"max_iterations": 1, "on_exhausted_dst": "failed"},
+                     state_map=states, src="s", when="gate_timeout_escalate")
+        self.refused("UNKNOWN_ON_EXHAUSTED_DST", bounds, {"max_iterations": 1, "on_exhausted_dst": "nowhere"},
+                     state_map=states, src="s", when="w")
+
+    def test_graph_checks_handle_edges_the_parser_never_produces(self):
+        gate = _state(shape="human_gate_async", actions=(), on_timeout=None)
+        self.assertEqual(schema._required_when_for_state(gate), frozenset())
+        start, loop, end = _state(name="a", initial=True), _state(name="b"), _state(name="z", terminal=True)
+        self.refused("DEAD_END_STATES", schema._validate_reachability, (start, loop, end),
+                     (_edge("a", "b"), _edge("b", "b"), _edge("a", "z")))
+        unbounded = _edge("a", "b", max_iterations=1)
+        self.assertEqual(schema._build_dag_adjacency((start, loop), (unbounded,)), {"a": set(), "b": set()})
+        self.assertEqual(schema._count_reaching_back_edge_iterations("a", [unbounded], {"b": {"b"}}), 0)
+        effects = schema._compute_reachable_effects((_state(name="a", effects=("x",)), _state(name="b", effects=("y",))),
+                                                   {"a"})
+        self.assertEqual(effects, frozenset({"x"}))
+
+    def test_launched_targets_need_a_reachable_spawning_lane(self):
+        launched = ports.EffectiveTargetScope(target_selector="launched_targets")
+        check = schema._validate_policy_compatibility
+        self.refused(schema.ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN, check, autonomy="observe_only", scope=launched,
+                     reachable_effects=frozenset())
+        self.refused("LAUNCHED_TARGETS_WITHOUT_SPAWN_LANE", check, autonomy="nudge_bounded", scope=launched,
+                     reachable_effects=frozenset({"post_human_gate"}))
+
+
+class _Result:
+    def __init__(self, rows):
+        self.rows = rows
+        self.rowcount = len(rows)
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
+class _Conn:
+    """A connection stand-in: each statement gets the rows of the first key it contains."""
+
+    def __init__(self, answers=(), *, fail=None, fail_ends_transaction=False):
+        self.answers = answers
+        self.fail = fail
+        self.fail_ends_transaction = fail_ends_transaction
+        self.in_transaction = True
+        self.executed = []
+
+    def execute(self, sql, *_):
+        self.executed.append(sql)
+        if self.fail is not None and self.fail in sql:
+            # SQLite rolls a transaction back by itself after some failures, such as a full disk.
+            self.in_transaction = not self.fail_ends_transaction
+            raise sqlite3.OperationalError("refused")
+        return _Result(next((rows for key, rows in self.answers if key in sql), []))
+
+
+def _pragmas(journal="wal", synchronous=2, foreign_keys=1, trusted_schema=0):
+    return _Conn((("journal_mode", [{"v": journal}]), ("PRAGMA synchronous", [{"v": synchronous}]),
+                  ("PRAGMA foreign_keys", [{"v": foreign_keys}]), ("PRAGMA trusted_schema", [{"v": trusted_schema}])))
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def directory(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def open_store(self, **options):
+        opened = store.open_workflow_store(self.state, now_us=1, **options)
+        self.addCleanup(opened.close)
+        return opened
+
+    def test_database_files_must_be_private_regular_files_of_this_user(self):
+        self.assertIsNone(store._first_column_value(None))
+        self.assertIsNone(store._first_column_value({}))
+        self.refused("UNSAFE_DB_FILE", store._validate_regular_private_stat, os.stat(self.state), "state")
+        foreign = os.stat_result((0o100600, 1, 1, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+        self.refused("UNSAFE_DB_FILE", store._validate_regular_private_stat, foreign, "db")
+        self.refused("UNSAFE_DB_FILE", store._ensure_private_db_file, self.directory(self.state), "absent/db")
+
+    def test_the_connected_database_must_be_the_file_that_was_checked(self):
+        verify = store._verify_connected_db_identity
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        state_fd = self.directory(self.state)
+        self.refused("UNSAFE_DB_FILE", verify, _Conn(), self.state, self.directory(other), (0, 0))
+        listing = "database_list"
+        self.refused("UNSAFE_DB_FILE", verify, _Conn(((listing, [{"name": "temp", "file": ""}]),)),
+                     self.state, state_fd, (0, 0))
+        self.refused("UNSAFE_DB_FILE", verify, _Conn(((listing, [{"name": "main", "file": str(other / "x")}]),)),
+                     self.state, state_fd, (0, 0))
+        database = self.state / "db"
+        database.touch(mode=0o600)
+        self.refused("UNSAFE_DB_FILE", verify, _Conn(((listing, [{"name": "main", "file": str(database)}]),)),
+                     self.state, state_fd, (0, 0))
+
+    def test_each_connection_pragma_is_read_back(self):
+        for changes in ({"journal": "delete"}, {"synchronous": 1}, {"foreign_keys": 0}, {"trusted_schema": 1}):
+            with self.subTest(changes=changes):
+                self.refused("UNSAFE_SQLITE_PRAGMA", store._apply_connection_pragmas, _pragmas(**changes), 0)
+
+    def test_schema_hygiene_refuses_any_table_list_entry_that_is_not_a_table(self):
+        conn = _Conn((("table_list", [{"type": "view", "name": "v"}]),))
+        self.refused("UNSAFE_SQLITE_SCHEMA", store.verify_sqlite_schema_hygiene, conn)
+
+    def test_in_transaction_helpers_refuse_missing_singleton_rows(self):
+        self.refused("SUPERVISOR_META_MISSING", store.ensure_supervisor_meta_in_tx, _Conn(), now_us=1)
+        self.refused("GENERATION_SEQ_MISSING", store.allocate_generations_in_tx, _Conn())
+        self.refused("SUPERVISOR_META_MISSING", store.append_workflow_event_in_tx, _Conn(), run_id=None,
+                     event_type="x", payload={}, now_us=1)
+
+    def test_event_rows_must_continue_the_chain(self):
+        self.refused("EVENT_CHAIN_BROKEN", store._verify_event_row, {"seq": 2}, 1, "h")
+        self.refused("EVENT_CHAIN_BROKEN", store._verify_event_row, {"seq": 1, "prev_hash": "x"}, 1, "h")
+
+    def test_gate_events_with_unusable_payloads_are_ignored(self):
+        rows = [{"payload_json": "{bad"}, {"payload_json": "[]"},
+                {"payload_json": json.dumps({"awakeable_ref": 1, "item_id": "i"}), "run_id": "r",
+                 "lane_key": "l", "step_id": "s"}]
+        self.assertEqual(store._collect_verified_gate_posted_events(_Conn((("gate_posted", rows),))), {})
+
+    def test_schema_writes_roll_back_when_a_statement_fails(self):
+        for call, fail in ((store._ensure_supervisor_meta_tx, "INSERT OR IGNORE INTO supervisor_meta"),
+                           (store._ensure_wave1d_schema_additions, "ALTER TABLE"),
+                           (store._initialize_schema, "CREATE TABLE")):
+            conn = _Conn(fail=fail)
+            options = {} if call is store._ensure_wave1d_schema_additions else {"now_us": 1}
+            if call is store._initialize_schema:
+                options["init_supervisor_meta"] = False
+            with self.subTest(call=call.__name__), self.assertRaises(sqlite3.OperationalError):
+                call(conn, **options)
+            self.assertEqual(conn.executed[-1], "ROLLBACK")
+        added = _Conn()
+        store._ensure_wave1d_schema_additions(added)
+        self.assertEqual(added.executed[-1], "COMMIT")
+
+    def test_no_rollback_is_sent_after_sqlite_already_ended_the_transaction(self):
+        for call, options in ((store._ensure_supervisor_meta_tx, {"now_us": 1}),
+                              (store._ensure_wave1d_schema_additions, {}),
+                              (store._initialize_schema, {"now_us": 1, "init_supervisor_meta": True})):
+            conn = _Conn((("SELECT * FROM supervisor_meta", [{"id": 1}]),), fail="COMMIT",
+                         fail_ends_transaction=True)
+            with self.subTest(call=call.__name__), self.assertRaises(sqlite3.OperationalError):
+                call(conn, **options)
+            self.assertNotIn("ROLLBACK", conn.executed)
+        opened = self.open_store()
+        with self.assertRaises(ValueError), opened.write_tx() as conn:
+            conn.execute("ROLLBACK")
+            raise ValueError("after the body ended the transaction")
+        self.assertFalse(opened.conn.in_transaction)
+
+    def test_a_closed_store_refuses_its_connection(self):
+        opened = store.open_workflow_store(self.state, now_us=1, init_supervisor_meta=False)
+        opened.close()
+        opened.close()
+        self.refused("STORE_CLOSED", lambda: opened.conn)
+        self.refused("INVALID_SCHEMA_MODE", store.open_workflow_store, self.state, schema_mode="wave2")
+
+    def test_transactions_tolerate_a_body_that_ends_them(self):
+        opened = self.open_store()
+        with opened.write_tx() as conn:
+            with opened.read_conn() as nested:
+                self.assertIs(nested, conn)
+            conn.execute("COMMIT")
+        with opened.read_conn() as conn:
+            conn.execute("ROLLBACK")
+        self.assertFalse(opened.conn.in_transaction)
+
+    def test_an_item_that_changed_since_it_was_read_is_not_reported_closed(self):
+        row = _repin_row(workflow_run_id=7)
+        row.update(item_id="i", item_revision=1)
+        closed = store._close_open_inbox_rows_with_repin_in_tx(_Conn(), [row], new_status="resolved", now_us=1)
+        self.assertEqual(closed, [])
+
+
+class EngineHelperTests(unittest.TestCase):
+    def refused(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_small_checks_fail_closed(self):
+        self.assertFalse(engine._safe_str_equal(1, "1"))
+        self.assertFalse(engine._awakeable_lane_step_matches(None, None, {}, "t"))
+        self.refused("STATE_NOT_FOUND", engine._find_state_dict, {"states": [{"name": "a"}]}, "b")
+        self.refused(engine.ERR_SNAPSHOT_INTEGRITY_FAILED, engine._load_plan_body_in_tx, _Conn(),
+                     {"workflow_plan_digest": "d"})
+
+    def test_observe_only_plans_within_the_allowlist_are_admitted(self):
+        limits = SimpleNamespace(max_decisions_spend_microusd=0, max_blind_check_spend_microusd=0)
+        plan = SimpleNamespace(spec=SimpleNamespace(limits=limits), reachable_effects=frozenset({"read_metrics"}))
+        self.assertIsNone(engine._check_observe_only_allowlist(plan, autonomy="observe_only", actor=OPERATOR))
+
+    def test_targets_must_be_bound_whole_and_held_by_the_run(self):
+        check = engine._verify_target_ownership_in_tx
+        stale = engine.ERR_STALE_GRANT_GENERATION_OR_LEASE
+        self.refused(stale, check, _Conn(), {"run_id": "r", "autonomy": "nudge_bounded"},
+                     {"target_addr": "addr", "target_incarnation_id": None})
+        observer = {"run_id": "r", "autonomy": "observe_only"}
+        bound = {"target_addr": "addr", "target_incarnation_id": "inc"}
+        self.refused(stale, check, _Conn(), observer, bound)
+        self.assertIsNone(check(_Conn((("workflow_observer_subscriptions", [{"ok": 1}]),)), observer, bound))
+
+
+if __name__ == "__main__":
+    unittest.main()
