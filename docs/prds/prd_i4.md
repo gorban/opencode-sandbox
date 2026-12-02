@@ -54,7 +54,7 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       arrives. An API key is permitted and carries OpenCode's own loop and tools. It is the technical
       fallback and needs M1's pre-dispatch reservation rules. Stage 0 stays open and is unchanged.
 - [ ] (decision needed) **Primary Claude route** — host-held stock Claude Agent provider with a
-      sandbox shim and hardened holder (recommended, about 35–51 days excluding I3a: it also needs the
+      sandbox shim and hardened holder (recommended, about 37–54 days excluding I3a: it also needs the
       closed protocol, media re-encoder, usage bounds, credential non-disclosure gate and the open I4b
       holder items; uses the subscription; no live test
       before written confirmation; the first qualification is text-only with OpenCode's tools off, behind

@@ -298,8 +298,9 @@ function handle_llm_broker_request(conn, lease, route, req):
       body allowlisting (blocking server-executed network tools, cost multipliers, and client beta
       headers), scrub all `4xx`/`5xx` bodies, and ensure LiteLLM UDS preserves upstream rate-limit
       headers.
-      For Anthropic bodies, also allow only base64 `image` and PDF `document` sources with enumerated
-      media types and byte caps, and refuse every other `source.type` (`url`, `file`, `data:`), per the
+      For Anthropic bodies, also allow only `text`, `tool_use` and `tool_result` blocks at first, refuse
+      every `image` and `document` block until a page and dimension converter or a per-block worst-case
+      token ceiling exists, and refuse every other `source.type` (`url`, `file`, `data:`), per the
       [Stage 0 analysis](spikes/i4/claude-stage0/AUTHORIZATION.md#content-blocks-and-numeric-caps).
 - [ ] **Gap M1.2 — Schema & compiler `model` + `variant` support (`oc_schema.py`, `oc_plan.py`):**
       add `model`/`variant` to `bundle.persona`, `bundle.subagents[]`, and `sandbox-type@1`; emit
