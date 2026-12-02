@@ -71,7 +71,9 @@ class SandboxEdgeTests(unittest.TestCase):
         stack.enter_context(patch.object(sandbox, 'owner_directory', side_effect=lambda path, private: path.lstat()))
 
     def store(self):
-        return sandbox.Store(self.root, self.runtime)
+        store = sandbox.Store(self.root, self.runtime)
+        self.addCleanup(store.release)
+        return store
 
     def test_the_environment_points_podman_at_private_config_storage_and_auth(self):
         env = sandbox.podman_environment(self.root, self.runtime)
@@ -124,6 +126,141 @@ class SandboxEdgeTests(unittest.TestCase):
                 store = self.fresh(**{sub: (0, b'abc\n', b'')})
                 with self.assertRaisesRegex(PublishError, message):
                     store.cleanup()
+
+    def destructive_calls(self):
+        return [call[0] for call in self.podman.calls if call[0] in ('rm', 'rmi', 'unshare')]
+
+    def test_cleanup_refuses_a_stand_in_with_the_pinned_inode_number(self):
+        # samestat compares only (device, inode). A link or other non-directory that carries the
+        # pinned number must still be refused before Podman removes anything.
+        store = self.fresh()
+        graph = self.root / 'graph'
+        pinned = graph.stat()
+        stand_in = os.stat_result((0o120777, *tuple(pinned)[1:]))
+        real_lstat = Path.lstat
+        with patch.object(Path, 'lstat', autospec=True,
+                          side_effect=lambda path: stand_in if path == graph else real_lstat(path)), \
+                self.assertRaisesRegex(PublishError, 'store identity changed'):
+            store.cleanup()
+        self.assertEqual(self.destructive_calls(), [])
+        self.assertEqual(store.pins, {})
+
+    def test_cleanup_refuses_swapped_directories_before_any_podman_call(self):
+        for case in ('recreated graph', 'symlinked graph', 'recreated runtime'):
+            with self.subTest(case=case):
+                store = self.fresh()
+                graph = self.root / 'graph'
+                if case == 'recreated graph':
+                    shutil.rmtree(graph)
+                    graph.mkdir()
+                elif case == 'symlinked graph':
+                    os.rename(graph, self.root / 'old-graph')
+                    graph.symlink_to(self.root / 'old-graph')
+                else:
+                    shutil.rmtree(self.runtime)
+                    self.runtime.mkdir()
+                with self.assertRaisesRegex(PublishError, 'identity changed'):
+                    store.cleanup()
+                self.assertEqual(self.destructive_calls(), [])
+                self.assertEqual(store.pins, {})
+
+    def test_a_swap_during_a_removal_stops_the_next_one(self):
+        # Podman is given paths, so the pins are checked again before each destructive call.
+        for during, stopped in (('rm', ['rmi', 'unshare']), ('rmi', ['unshare'])):
+            with self.subTest(during=during):
+                store = self.fresh()
+                graph = self.root / 'graph'
+
+                def swap(command, graph=graph):
+                    os.rename(graph, self.root / 'old-graph')
+                    graph.mkdir()
+                    return 0, b'', b''
+
+                self.podman.answers[during] = swap
+                with self.assertRaisesRegex(PublishError, 'store identity changed'):
+                    store.cleanup()
+                called = self.destructive_calls()
+                self.assertEqual(called[-1], during)
+                for sub in stopped:
+                    self.assertNotIn(sub, called)
+                self.assertEqual(store.pins, {})
+
+    def test_a_missing_store_directory_is_a_publish_error(self):
+        store = self.fresh()
+        os.rename(self.root / 'graph', self.root / 'gone')
+        with self.assertRaisesRegex(PublishError, 'store identity changed'):
+            store.cleanup()
+        self.assertEqual(self.destructive_calls(), [])
+
+    def test_pins_are_released_after_cleanup(self):
+        store = self.fresh()
+        held = list(store.pins.values())
+        store.cleanup()
+        self.assertEqual(store.pins, {})
+        for fd in held:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_an_interrupted_release_closes_each_descriptor_once(self):
+        store = self.fresh()
+        held = list(store.pins.values())
+        closed = []
+        real_close = os.close
+
+        def close_then_interrupt(fd):
+            closed.append(fd)
+            real_close(fd)
+            raise KeyboardInterrupt()
+
+        with patch.object(sandbox.os, 'close', side_effect=close_then_interrupt), self.assertRaises(KeyboardInterrupt):
+            store.release()
+        self.assertEqual(store.pins, {})
+        with patch.object(sandbox.os, 'close', side_effect=closed.append):
+            store.release()
+        self.assertEqual(closed, held[:1])
+        real_close(held[1])
+
+    def test_a_failed_construction_releases_the_pins_it_took(self):
+        real_open = os.open
+        opened = []
+
+        def fail_on_runtime(path, flags, *args, **kwargs):
+            if Path(path) == self.runtime:
+                raise PermissionError('runtime refused')
+            opened.append(real_open(path, flags, *args, **kwargs))
+            return opened[-1]
+
+        with patch.object(sandbox.os, 'open', side_effect=fail_on_runtime), \
+                self.assertRaisesRegex(PermissionError, 'runtime refused'):
+            sandbox.Store(self.root, self.runtime)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_a_failed_verification_releases_the_pins(self):
+        released = []
+        root = self.base / 'verify-root'
+        self.podman.store_root = root
+        self.podman.answers['info'] = (0, b'/elsewhere|/run|overlay|false\n', b'')
+        real_owner = sandbox.owner_directory
+
+        def session_or_real(path, private):
+            # The measurement container has no /run/user session directory.
+            return None if path == Path(f'/run/user/{os.getuid()}') else real_owner(path, private=private)
+
+        real_release = sandbox.Store.release
+
+        def record(store):
+            released.append(store)
+            real_release(store)
+
+        with patch.object(sandbox, 'owner_directory', side_effect=session_or_real), \
+                patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
+                patch.object(sandbox.Store, 'release', autospec=True, side_effect=record), \
+                self.assertRaisesRegex(PublishError, 'expected private rootless store'):
+            with sandbox.private_store(root):
+                self.fail('unverified store admitted')
+        self.assertEqual(len(released), 1)
 
     def test_a_run_with_a_payload_is_interactive_and_must_leave_no_container(self):
         store = self.store()
@@ -547,12 +684,15 @@ class SupervisorEdgeTests(unittest.TestCase):
     def test_an_undrained_supervisor_keeps_its_latches_and_subreaper(self):
         handlers = {number: signal.getsignal(number) for number in
                     (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
+        previous = supervisor.ctypes.c_int()
+        supervisor.prctl(supervisor.PR_GET_CHILD_SUBREAPER, supervisor.ctypes.byref(previous))
         try:
             with supervisor.supervise() as owner:
                 owner.drained = False
             self.assertIs(signal.getsignal(signal.SIGTERM).__func__, supervisor.Supervisor.latch)
         finally:
-            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, 0)
+            # Restore what this process had, which a parent may have set.
+            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, previous.value)
             for number, handler in handlers.items():
                 signal.signal(number, handler)
 

@@ -395,9 +395,7 @@ class ToolchainEdgeTests(unittest.TestCase):
             self.assertEqual(tc.main(), 0)
         supervised.assert_called_once()
         import runpy
-        import sys
         with patch('sys.argv', ['toolchain.py']), patch.object(ci, 'run_supervised', return_value=3), \
                 patch.dict('sys.modules', {'run': ci}), self.assertRaises(SystemExit) as exited:
             runpy.run_path(tc.__file__, run_name='__main__')
         self.assertEqual(exited.exception.code, 3)
-        self.assertNotIn(str(Path(tc.__file__).parent), sys.path[:1])

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -61,15 +62,49 @@ def podman_environment(root, runtime):
             'CONTAINERS_STORAGE_CONF': str(storage), 'REGISTRY_AUTH_FILE': str(auth)}
 
 
+PIN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
 class Store:
     def __init__(self, root, runtime):
         self.root = root
         self.runtime = runtime
-        self.runtime_identity = owner_directory(runtime, private=True)
+        owner_directory(runtime, private=True)
         self.env = podman_environment(root, runtime)
-        self.identity = (root / 'graph').stat()
+        # Hold both directories open from now on. An open descriptor pins the inode, so the
+        # cleanup check cannot be satisfied by a different directory that reused its number.
+        self.pins = {}
+        try:
+            for path in (root / 'graph', runtime):
+                self.pins[path] = os.open(path, PIN_FLAGS)
+        except BaseException:
+            self.release()
+            raise
         self.flags = [PODMAN, '--root', str(root / 'graph'), '--runroot', str(runtime / 'run'),
                       '--tmpdir', str(runtime / 'tmp'), '--storage-driver=vfs', '--events-backend=file']
+
+    def pinned(self, path):
+        """True only while `path` is still the very directory held open since the store was made."""
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISDIR(info.st_mode) and os.path.samestat(os.fstat(self.pins[path]), info)
+
+    def check_pins(self):
+        # Podman is given the paths, not the descriptors, so this runs right before each
+        # destructive call. A swap then has only one engine start-up to land in.
+        if not self.pinned(self.root / 'graph'):
+            raise PublishError('Private Podman store identity changed')
+        if not self.pinned(self.runtime):
+            raise PublishError('Private Podman runtime identity changed')
+
+    def release(self):
+        # Detach first: a release interrupted midway, then called again, never closes a number twice.
+        held, self.pins = list(self.pins.values()), {}
+        for fd in held:
+            with suppress(OSError):
+                os.close(fd)
 
     def invoke(self, *args, **limits):
         return capture([*self.flags, *args], env=self.env, cwd=self.root, **limits)
@@ -87,19 +122,22 @@ class Store:
             raise PublishError('Podman did not select the expected private rootless store')
 
     def cleanup(self):
-        if not os.path.samestat(self.identity, (self.root / 'graph').lstat()):
-            raise PublishError('Private Podman store identity changed')
-        if not os.path.samestat(self.runtime_identity, self.runtime.lstat()):
-            raise PublishError('Private Podman runtime identity changed')
-        self.require('rm', '--force', '--all', timeout=45)
-        if self.require('ps', '--all', '--quiet').strip():
-            raise PublishError('A container remains in the private Podman store')
-        self.require('rmi', '--force', '--all', timeout=45)
-        if self.require('images', '--quiet').strip():
-            raise PublishError('An image remains in the private Podman store')
-        self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45)
-        shutil.rmtree(self.runtime)
-        shutil.rmtree(self.root)
+        try:
+            # --all below acts on whatever store these paths name, so each removal is checked.
+            self.check_pins()
+            self.require('rm', '--force', '--all', timeout=45)
+            if self.require('ps', '--all', '--quiet').strip():
+                raise PublishError('A container remains in the private Podman store')
+            self.check_pins()
+            self.require('rmi', '--force', '--all', timeout=45)
+            if self.require('images', '--quiet').strip():
+                raise PublishError('An image remains in the private Podman store')
+            self.check_pins()
+            self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45)
+            shutil.rmtree(self.runtime)
+            shutil.rmtree(self.root)
+        finally:
+            self.release()
 
     def run(self, image, args, entry, *, limit, timeout, payload=None, user='0'):
         try:
@@ -121,7 +159,7 @@ class Store:
 @contextmanager
 def private_store(root):
     root.mkdir(mode=0o700)
-    runtime = None
+    runtime = store = None
     try:
         session = Path(f'/run/user/{os.getuid()}')
         owner_directory(session, private=True)
@@ -131,6 +169,8 @@ def private_store(root):
         store.verify()
     except BaseException as failure:
         # No containers or images have been created. Never ask an unverified engine to clean up.
+        if store is not None:
+            store.release()
         for directory in (runtime, root):
             if directory is None:
                 continue
