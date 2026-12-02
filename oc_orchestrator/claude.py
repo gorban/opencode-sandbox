@@ -15,6 +15,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 from tempfile import mkdtemp
 from threading import Event, Lock, Thread
 import time
@@ -421,7 +422,8 @@ def run_stage(root, stage, lifeline, broker):
             try:
                 if thread.ident is not None:
                     thread.join(timeout=10)
-            except (OSError, RuntimeError):
+            except Exception:
+                # Any ordinary failure of this step leaves retirement unverified, whatever its type.
                 raise RetirementUnverified("Claude fixture broker retirement could not be verified") from None
             if thread.is_alive():
                 raise RetirementUnverified("Claude fixture broker is still running")
@@ -438,36 +440,64 @@ def remove_proof_scratch(root):
         raise Failure(f"Claude fixture scratch could not be removed: {root}") from None
 
 
+def prepare_proof(root):
+    for name in ("workspace", "state", "state/discovery", "state/discovery/tmp", "state/turn", "state/turn/tmp",
+                 "socket", "socket/discovery", "socket/turn", "profiles", "frontend", "frontend/discovery",
+                 "frontend/turn"):
+        (root / name).mkdir(mode=0o700)
+    private_write(root / "workspace" / "job.txt", b"synthetic job data")
+    seed(root)
+    instances, selected = fixture_instances(root)
+    profiles = {}
+    for slot in instances:
+        marker = secrets.token_bytes(48)
+        private_write(root / "profiles" / slot, marker)
+        profiles[slot] = hashlib.sha256(marker).hexdigest()
+    return instances, selected, profiles
+
+
+def run_stages(root, lifeline, broker, selected):
+    route = broker.offer(selected, "haiku")
+    approved = broker.identify(route)
+    private_write(root / "frontend" / "discovery" / "route.json", json.dumps(route).encode())
+    discovery = run_stage(root, "discovery", lifeline, broker)
+    with broker.lock:
+        closed_discovery = not broker.errors and not broker.sends
+    if discovery.returncode or discovery.stdout != STOCK_MODEL.encode() + b"\n" or not closed_discovery:
+        raise Failure("local Claude fixture could not verify closed discovery")
+    # A separate listener and proof are admitted only after discovery has closed cleanly.
+    turn_route = broker.activate(approved, STOCK_MODEL)
+    private_write(root / "frontend" / "turn" / "route.json", json.dumps(turn_route).encode())
+    return approved, run_stage(root, "turn", lifeline, broker)
+
+
+def release_scratch(root, error, *, retiring):
+    """Remove the scratch after a failure unless an interrupt may have cut retirement short.
+
+    Every ordinary failure of a retirement step is reported as unverified retirement, which keeps
+    the scratch before this is reached. So an ordinary Exception arrives only after retirement has
+    completed. An interrupt or exit (not an Exception) while the broker may still be retiring
+    keeps the scratch, and names it, because a native child may still be running in it.
+    """
+    if isinstance(error, Exception) or not retiring:
+        remove_proof_scratch(root)
+    else:
+        print(f"Claude fixture scratch kept after an interrupt: {root}", file=sys.stderr)
+
+
 def run_proof(lifeline):
     root = Path(mkdtemp(prefix="oc-claude-proof-", dir="/tmp"))
     removable = True
+    # True from just before the stages until broker.retire() has returned, while a broker thread
+    # or native child may be running. It also covers the route offer before the first stage,
+    # where nothing runs yet, so an interrupt there keeps the scratch too.
+    retiring = False
     try:
-        for name in ("workspace", "state", "state/discovery", "state/discovery/tmp", "state/turn", "state/turn/tmp",
-                     "socket", "socket/discovery", "socket/turn", "profiles", "frontend", "frontend/discovery",
-                     "frontend/turn"):
-            (root / name).mkdir(mode=0o700)
-        private_write(root / "workspace" / "job.txt", b"synthetic job data")
-        seed(root)
-        instances, selected = fixture_instances(root)
-        profiles = {}
-        for slot in instances:
-            marker = secrets.token_bytes(48)
-            private_write(root / "profiles" / slot, marker)
-            profiles[slot] = hashlib.sha256(marker).hexdigest()
+        instances, selected, profiles = prepare_proof(root)
         broker = Broker(root, lifeline, instances, profiles)
+        retiring = True
         try:
-            route = broker.offer(selected, "haiku")
-            approved = broker.identify(route)
-            private_write(root / "frontend" / "discovery" / "route.json", json.dumps(route).encode())
-            discovery = run_stage(root, "discovery", lifeline, broker)
-            with broker.lock:
-                closed_discovery = not broker.errors and not broker.sends
-            if discovery.returncode or discovery.stdout != STOCK_MODEL.encode() + b"\n" or not closed_discovery:
-                raise Failure("local Claude fixture could not verify closed discovery")
-            # A separate listener and proof are admitted only after discovery has closed cleanly.
-            turn_route = broker.activate(approved, STOCK_MODEL)
-            private_write(root / "frontend" / "turn" / "route.json", json.dumps(turn_route).encode())
-            result = run_stage(root, "turn", lifeline, broker)
+            approved, result = run_stages(root, lifeline, broker, selected)
         except (CaptureError, subprocess.TimeoutExpired):
             raise Failure("local Claude fixture did not complete within its bound") from None
         except ProtocolError:
@@ -478,20 +508,18 @@ def run_proof(lifeline):
         finally:
             try:
                 broker.retire()
-            except (OSError, RuntimeError):
+            except Exception:
                 removable = False
                 raise Failure(f"Claude fixture retirement could not be verified: {root}") from None
+        retiring = False
         lifeline.check()
         if result.returncode or broker.errors or broker.sends != 1 or broker.receipt != approved:
             raise Failure("local Claude fixture could not verify the isolated OpenCode turn")
         reply = verify_result(result.stdout, expected=REPLY)
     except BaseException as error:
-        # Keep the scratch for the operator whenever retirement may be unfinished: when it was
-        # reported unverified, or when an interrupt or exit (not an Exception) landed anywhere,
-        # including in run_stage's join and child check or in broker.retire(). An ordinary
-        # Exception reaches here only after those checks have completed.
-        if removable and isinstance(error, Exception):
-            remove_proof_scratch(root)
+        # Unverified retirement clears `removable` and names the scratch in its Failure.
+        if removable:
+            release_scratch(root, error, retiring=retiring)
         raise
     remove_proof_scratch(root)
     if root.exists():
