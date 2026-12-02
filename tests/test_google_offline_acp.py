@@ -103,6 +103,30 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 os.read(stdin_read, 1)
 
+    def test_send_drains_stderr_while_waiting_and_an_empty_pipe_read_is_not_an_error(self):
+        with ExitStack() as stack:
+            process, selector, stdin_read, _ = self.pipes(stack)
+            pipes = wire._FixturePipes(process, selector, time.monotonic() + 2, lambda: True)
+            pipes._read(process.stdout.fileno())
+            self.assertEqual((pipes._input, pipes._stdout_done), (bytearray(), False))
+            stderr = selector.get_key(process.stderr.fileno())
+            stdin = SimpleNamespace(fd=process.stdin.fileno())
+            with patch.object(pipes, "_poll", side_effect=[[(stderr, None)], [(stdin, None)]]), \
+                    patch.object(pipes, "_read") as read:
+                pipes.send(b"frame\n")
+            read.assert_called_once_with(process.stderr.fileno())
+            self.assertEqual(os.read(stdin_read, 6), b"frame\n")
+
+    def test_an_unusable_process_pipe_refuses_the_exchange(self):
+        def detached():
+            raise OSError("pipe detached")
+
+        pipe = SimpleNamespace(fileno=detached)
+        process = SimpleNamespace(stdin=pipe, stdout=pipe, stderr=pipe)
+        with self.assertRaisesRegex(wire.FixtureRefused, "did not settle"):
+            wire._offline_exchange(process, owner_current=lambda: True, claim=lambda: True,
+                                   retired=lambda: True, deadline=time.monotonic() + 2)
+
 
 def poll_only_prompt(pipes, process, session_id, claim, before_prompt_write):
     """Review control for the prior design, with only phase and session checks."""
