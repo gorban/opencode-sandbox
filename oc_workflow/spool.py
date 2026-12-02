@@ -244,9 +244,8 @@ def partition_utf8_pages(
     total = len(data)
     while pos < total:
         raw_cut = min(pos + page_bytes, total)
+        # Never at or before pos: the adjusted cut is raw_cut or a lead byte after pos.
         cut = _adjust_utf8_cut(data, pos, raw_cut)
-        if cut <= pos:
-            cut = raw_cut
         pages.append(data[pos:cut])
         pos = cut
     return tuple(pages)
@@ -714,10 +713,8 @@ def canonicalize_verify_evidence(
         )
     except WorkflowSchemaError as exc:
         raise WorkspaceProbeError(_VERIFY_INVALID_ERR, exc.detail) from exc
-    try:
-        excerpt_bytes = clean_excerpt.encode(_UTF8_ENCODING)
-    except UnicodeEncodeError as exc:
-        raise WorkspaceProbeError(_VERIFY_INVALID_ERR, "Invalid UTF-8 excerpt") from exc
+    # check_no_control_or_bidi has refused surrogates, the only str that cannot encode as UTF-8.
+    excerpt_bytes = clean_excerpt.encode(_UTF8_ENCODING)
     if len(excerpt_bytes) > MAX_VERIFY_OUTPUT_BYTES:
         raise WorkspaceProbeError(
             "VERIFY_EXCERPT_TOO_LARGE",

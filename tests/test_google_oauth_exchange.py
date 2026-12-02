@@ -157,11 +157,25 @@ class AuthorizationCodeExchangeTest(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(OAuthExchangeError):
                 self.check(body=body)
 
+    @staticmethod
+    def noncanonical(credentials):
+        """Base64 that decodes to the same bytes but sets a padding bit, so it is not canonical."""
+        while len(credentials) % 3 == 0:
+            credentials += b"x"
+        encoded = base64.b64encode(credentials)
+        alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        last = len(encoded.rstrip(b"=")) - 1
+        changed = alphabet[alphabet.index(encoded[last]) ^ 1]  # an unused low bit beside the padding
+        result = b"Basic " + encoded[:last] + bytes([changed]) + encoded[last + 1:]
+        assert base64.b64decode(result[6:], validate=True) == credentials and result != b"Basic " + encoded
+        return result
+
     def test_basic_requires_canonical_framing_with_the_pinned_public_client_id(self):
         invalid = (b"", b"Bearer " + SECRET, AUTHORIZATION.replace(b"Basic", b"basic"),
                    AUTHORIZATION + b"=", AUTHORIZATION + b"\r\n", b"Basic !!",
                    basic(b"fixture-other-client:" + SECRET), basic(CLIENT_ID.encode()),
-                   basic(CLIENT_ID.encode() + b":"), basic(CLIENT_ID.encode() + b":a\n"))
+                   basic(CLIENT_ID.encode() + b":"), basic(CLIENT_ID.encode() + b":a\n"),
+                   self.noncanonical(CLIENT_ID.encode() + b":" + SECRET))
         for authorization in invalid:
             with self.subTest(authorization=authorization), self.assertRaises(OAuthExchangeError):
                 self.check(authorization=authorization)
@@ -375,6 +389,20 @@ class RefreshFormTest(unittest.TestCase):
             with self.assertRaises(OAuthExchangeError) as denied:
                 validate_refresh_form(native, pinned_credential=credential)
             self.assertNotIn(REFRESH, str(denied.exception))
+
+    def test_credential_must_be_bytes_with_valid_fields(self):
+        for record in (cold_credential().decode(), cold_credential(project_id="bad\nproject"),
+                       cold_credential(client_secret=7), cold_credential(refresh_token="has space")):
+            with self.subTest(record=record), self.assertRaises(OAuthExchangeError):
+                validate_refresh_form(refresh_form(), pinned_credential=record)
+
+    def test_a_form_that_would_grow_past_the_limit_when_encoded_is_refused(self):
+        # Unencoded "!" in the native form becomes "%21" in the fixed form.
+        token = "!" * 2700
+        native = (f"client_id={CLIENT_ID}&client_secret={SECRET.decode()}&grant_type=refresh_token"
+                  f"&refresh_token={token}&scope={SCOPE.replace(' ', '+')}").encode("ascii")
+        with self.assertRaisesRegex(OAuthExchangeError, "size limit"):
+            validate_refresh_form(native, pinned_credential=cold_credential(refresh_token=token))
 
     def test_credential_cannot_select_a_different_endpoint_or_schema(self):
         for record in (

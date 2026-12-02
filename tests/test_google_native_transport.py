@@ -252,3 +252,87 @@ class NativeTransportTest(unittest.TestCase):
             native_transport._accept_owned(listener, deadline, lambda: next(owner))
         self.assertEqual(listener.accept.call_count, 2)
         self.assertTrue(all(call.args[0] <= .1 for call in listener.settimeout.call_args_list))
+
+
+    def directory(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory.chmod(0o700)
+        return directory
+
+    def test_listener_directory_must_be_private_and_its_socket_must_stay_in_place(self):
+        directory = self.directory()
+        directory.chmod(0o750)
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "private directory"), \
+                native_transport._private_listener(directory, "metadata.sock"):
+            pass
+        directory.chmod(0o700)
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "path changed"), \
+                native_transport._private_listener(directory, "metadata.sock") as (path, _listener):
+            path.unlink()
+            path.write_bytes(b"")
+        (directory / "metadata.sock").unlink()
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "disappeared"), \
+                native_transport._private_listener(directory, "metadata.sock") as (path, _listener):
+            path.unlink()
+        # A directory retired with its socket leaves nothing to clean up.
+        retired = directory / "retired"
+        retired.mkdir(mode=0o700)
+        with native_transport._private_listener(retired, "metadata.sock") as (path, _listener):
+            path.unlink()
+            retired.rmdir()
+
+    def test_a_connection_accepted_after_the_owner_retired_is_closed(self):
+        with native_transport._private_listener(self.directory(), "metadata.sock") as (path, listener):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connector:
+                connector.connect(str(path))
+                owner = iter((True, False, False))
+                with self.assertRaisesRegex(native_transport.NativeTransportError, "owner retired"):
+                    native_transport._accept_owned(listener, time.monotonic() + 1, lambda: next(owner))
+                connector.settimeout(1)
+                self.assertEqual(connector.recv(1), b"")
+
+    def test_a_route_without_a_certificate_is_refused(self):
+        with native_transport.open_native_metadata_listener(
+            self.directory(), contexts={}, expected_group=lambda: b"/fixture", read_cgroup=Mock(),
+            authorized=lambda: True,
+        ) as (_path, accept), self.assertRaisesRegex(native_transport.NativeTransportError, "No certificate"), \
+                accept(MetadataRoute.TOKEN, time.monotonic() + 1):
+            pass
+
+    def test_a_sign_in_link_must_be_one_bounded_line(self):
+        for chunks, message in (((b"x" * 8193,), "byte limit"), ((), "Incomplete"), ((b"a\nb",), "trailing")):
+            with self.subTest(message=message), self.assertRaisesRegex(native_transport.NativeTransportError, message):
+                native_transport._read_offer(Peer(*chunks), time.monotonic() + 1)
+
+    def test_browser_offer_needs_a_current_owner_before_and_after_admission(self):
+        for authorized, peer_active in ((lambda: False, True), (lambda: True, False)):
+            self.owner.active.return_value = peer_active
+            with self.subTest(peer_active=peer_active), native_transport.open_native_browser_listener(
+                self.directory(), expected_group=lambda: b"/fixture", read_cgroup=Mock(), authorized=authorized,
+            ) as (path, receive), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connector:
+                connector.connect(str(path))
+                with self.assertRaisesRegex(native_transport.NativeTransportError, "owner retired"), \
+                        receive(time.monotonic() + 1):
+                    pass
+
+    def test_server_context_answers_only_its_own_name_and_route(self):
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "route"):
+            native_transport.native_server_context(MetadataRoute.USERINFO, certificate="c.pem", key="k.pem")
+        context = Mock()
+        with patch.object(native_transport.ssl, "SSLContext", return_value=context):
+            self.assertIs(native_transport.native_server_context(MetadataRoute.TOKEN, certificate="c.pem",
+                                                                 key="k.pem"), context)
+        check = context.set_servername_callback.call_args.args[0]
+        self.assertIsNone(check(None, "oauth2.googleapis.com", None))
+        self.assertEqual(check(None, "other.invalid", None), native_transport.ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME)
+
+    def test_tunnel_refuses_an_early_close_a_retired_owner_and_another_protocol(self):
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "Incomplete"):
+            self.enterContext(self.open(Peer(_CONNECT[:10])))
+        self.owner.active.return_value = False
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "owner retired"):
+            self.enterContext(self.open(Peer(_CONNECT)))
+        self.owner.active.return_value = True
+        self.tls.selected_alpn_protocol.return_value = "h2"
+        with self.assertRaisesRegex(native_transport.NativeTransportError, "TLS channel"):
+            self.enterContext(self.open(Peer(_CONNECT)))

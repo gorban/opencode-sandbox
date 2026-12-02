@@ -725,13 +725,9 @@ def _project_relay_args(spec, normalized, job, root_path, slot_index, port, prov
         raise GoogleRelayConstructionError("job changed during projection")
     _validate_authority(job, slot_index, port, provider_label)
     _validate_builder_args(args, normalized, job, slot_index, port, provider_label)
+    # _validate_builder_args has fixed every element, so the entry is the only change.
     result = list(args)
-    entry_index = result.index(_SESSION_ENTRY)
-    result[entry_index] = ENTRY
-    comparison = list(result)
-    comparison[entry_index] = _SESSION_ENTRY
-    if comparison != args:
-        raise GoogleRelayConstructionError("relay argv delta widened")
+    result[result.index(_SESSION_ENTRY)] = ENTRY
     return result
 
 

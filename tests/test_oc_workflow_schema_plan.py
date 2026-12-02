@@ -36,6 +36,7 @@ from oc_workflow.errors import (
     WorkflowSchemaError,
     WorkflowStoreError,
 )
+from oc_workflow import plan as plan_module
 from oc_workflow.plan import (
     LOCK_BODY_SHARED_KEYS,
     ModelCatalogEntry,
@@ -1531,6 +1532,133 @@ class TestLeasePortSecurityAndResumedGrantSpec(unittest.TestCase):
                 now_us=1_760_000_000_000_000,
             )
         self.assertEqual(lease_ctx.exception.code, "LEASE_PIN_MISMATCH")
+
+
+class PlanRefusalTests(unittest.TestCase):
+    """Catalog, binding, compile and lock refusals that the pipeline tests do not reach."""
+
+    ENTRY = {
+        "route": "synthetic:local-crew-v1", "route_kind": "synthetic", "provider_id": "synthetic",
+        "model_id": "local-crew-v1", "capabilities": frozenset({"ship_lane_implementor", "ship_lane_reviewer"}),
+        "requires_credentials": False, "egress_allowed": False, "max_call_cost_microusd": 0,
+    }
+
+    def setUp(self) -> None:
+        self.spec = parse_and_validate_workflow_toml_wave1(
+            PRD_PIPELINE_TOML, workflow_id="builtin/prd-delivery-pipeline", is_builtin=True,
+        )
+        self.plan = compile_workflow_plan_wave1(
+            self.spec, skill_bytes=SKILL_BYTES, model_catalog=_make_catalog(), run_parameters=VALID_RUN_PARAMS,
+        )
+
+    def binding(self, **changes):
+        values = {"state_name": "implement_and_review", "role": "implementor", "route": "synthetic:local-crew-v1",
+                  "route_kind": "synthetic", "provider_id": "synthetic", "model_id": "local-crew-v1",
+                  "capabilities": ("ship_lane_implementor", "ship_lane_reviewer")}
+        values.update(changes)
+        return PinnedLaneRouteBinding(**values)
+
+    def test_catalog_entries_must_be_strictly_typed_synthetic_routes(self) -> None:
+        self.assertEqual(ModelCatalogEntry(**self.ENTRY).to_canonical_dict()["route"], "synthetic:local-crew-v1")
+        for changes, error in (
+            ({"requires_credentials": 0}, WorkflowPolicyError),
+            ({"max_call_cost_microusd": 0.0}, WorkflowPolicyError),
+            ({"model_id": "Bad Model"}, WorkflowSchemaError),
+            ({"provider_id": "openai"}, WorkflowSchemaError),
+            ({"capabilities": frozenset()}, WorkflowSchemaError),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(error):
+                SyntheticModelCatalog((ModelCatalogEntry(**{**self.ENTRY, **changes}),))
+        with self.assertRaises(WorkflowSchemaError):
+            SyntheticModelCatalog((ModelCatalogEntry(**self.ENTRY), ModelCatalogEntry(**self.ENTRY)))
+
+    def test_catalog_admits_only_declared_synthetic_known_routes(self) -> None:
+        catalog = _make_catalog()
+        with self.assertRaises(WorkflowPolicyError):
+            catalog.admit_lane_route(declared_route_kind="live", route="synthetic:local-crew-v1")
+        with self.assertRaises(WorkflowSchemaError):
+            catalog.admit_lane_route(declared_route_kind="synthetic", route="synthetic:unknown")
+        catalog._by_route["synthetic:local-crew-v1"] = ModelCatalogEntry(**{**self.ENTRY, "egress_allowed": True})
+        with self.assertRaises(WorkflowPolicyError):
+            catalog.admit_lane_route(declared_route_kind="synthetic", route="synthetic:local-crew-v1")
+        for lookup in (lambda: catalog.lookup_decisions("r", "m"), lambda: catalog.lookup_blind_profile("p")):
+            with self.assertRaises(WorkflowPolicyError):
+                lookup()
+
+    def test_pinned_bindings_must_match_their_state_route_and_capabilities(self) -> None:
+        validate = plan_module._validate_pinned_binding
+        expected = {"expected_state": "implement_and_review", "expected_role": "implementor",
+                    "expected_route": "synthetic:local-crew-v1", "required_capability": "ship_lane_implementor"}
+        self.assertEqual(validate(self.binding(), **expected), self.binding())
+        for changes, error in (
+            ({"route_kind": "live"}, WorkflowPolicyError),
+            ({"provider_id": "openai"}, WorkflowPolicyError),
+            ({"route": "synthetic:other-model"}, WorkflowSchemaError),
+            ({"state_name": "other_state"}, WorkflowSchemaError),
+            ({"capabilities": ("ship_lane_implementor", 7)}, WorkflowSchemaError),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(error):
+                validate(self.binding(**changes), **expected)
+
+    def test_route_resolution_needs_every_lane_route_and_binding(self) -> None:
+        state = next(state for state in self.spec.states if state.shape == "ship_lane")
+        without_route = replace(self.spec, states=tuple(
+            replace(item, implementor_route=None) if item is state else item for item in self.spec.states))
+        with self.assertRaises(WorkflowSchemaError):
+            plan_module._resolve_routes_from_catalog(without_route, _make_catalog())
+        with self.assertRaises(WorkflowSchemaError):
+            plan_module._resolve_state_routes_from_mapping(state, {})
+        bindings = {f"{state.name}:implementor": self.binding(), f"{state.name}:reviewer": self.binding(role="reviewer")}
+        with self.assertRaises(WorkflowSchemaError):
+            plan_module._resolve_state_routes_from_mapping(replace(state, implementor_route=None), bindings)
+
+    def test_compile_needs_skill_bytes_and_a_known_catalog_type(self) -> None:
+        for skill_bytes, catalog in ((b"", _make_catalog()), (SKILL_BYTES, ("not", "a", "catalog"))):
+            with self.subTest(catalog=type(catalog).__name__), self.assertRaises(WorkflowSchemaError):
+                compile_workflow_plan_wave1(self.spec, skill_bytes=skill_bytes, model_catalog=catalog)
+
+    def test_plan_integrity_refuses_each_tampered_field(self) -> None:
+        state = next(state for state in self.spec.states if state.shape == "ship_lane")
+        live_spec = replace(self.spec, states=tuple(
+            replace(item, route_kind="live") if item is state else item for item in self.spec.states))
+        route_id = next(iter(self.plan.resolved_routes))
+        moved = {**self.plan.resolved_routes, route_id: replace(self.plan.resolved_routes[route_id], route_kind="live")}
+        for name, changes, error in (
+            ("plan route kind", {"route_kind": "live"}, ERR_SNAPSHOT_INTEGRITY_FAILED),
+            ("spec lane route kind", {"spec": live_spec}, ERR_SNAPSHOT_INTEGRITY_FAILED),
+            ("resolved route kind", {"resolved_routes": moved}, ERR_SNAPSHOT_INTEGRITY_FAILED),
+            ("lane caps", {"lane_caps": LaneCaps(max_turns=1, max_review_rounds=1, max_spawns=1)},
+             ERR_SNAPSHOT_INTEGRITY_FAILED),
+            ("plan digest", {"workflow_plan_digest": "0" * 64}, "PLAN_DIGEST_MISMATCH"),
+            ("stored plan body", {"plan_body": {**self.plan.plan_body, "extra": 1}}, ERR_SNAPSHOT_INTEGRITY_FAILED),
+        ):
+            with self.subTest(name), self.assertRaises(WorkflowStoreError) as raised:
+                assert_plan_integrity(replace(self.plan, **changes))
+            self.assertEqual(raised.exception.code, error)
+
+    def test_lock_helpers_refuse_malformed_shapes(self) -> None:
+        self.assertIsNone(plan_module._parse_lock_dict(7))
+        self.assertIsNone(plan_module._parse_lock_dict('{"a": NaN}'))
+        lock = self.plan.to_lock_dict()
+        key = next(iter(LOCK_BODY_SHARED_KEYS))
+        self.assertFalse(plan_module._check_shared_key_parity({}, lock["plan_body"]))
+        self.assertFalse(plan_module._check_shared_key_parity({**lock, key: object()}, lock["plan_body"]))
+        for routes in ([], {7: {}}, {"a:implementor": {"route_id": "other", "route_kind": "synthetic"}}):
+            with self.subTest(routes=routes):
+                self.assertFalse(plan_module._check_resolved_routes_shape(routes, "synthetic"))
+
+    def test_snapshot_verification_refuses_bad_expectations_and_bodies(self) -> None:
+        lock = self.plan.to_lock_dict()
+        expected = {"expected_plan_digest": self.plan.workflow_plan_digest, "expected_spec_digest": self.plan.spec_digest,
+                    "expected_workflow_id": self.plan.workflow_id, "expected_route_kind": "synthetic",
+                    "expected_semantics_version": self.plan.semantics_version}
+        self.assertTrue(verify_snapshot_integrity(lock, **expected))
+        self.assertFalse(verify_snapshot_integrity(lock, **{**expected, "expected_skill_sha256": "short"}))
+        self.assertFalse(verify_snapshot_integrity({**lock, "skill_sha256": "short"}, **expected))
+        self.assertFalse(verify_snapshot_integrity({**lock, "plan_body": []}, **expected))
+        self.assertFalse(verify_snapshot_integrity({**lock, "plan_body": {"x": object()}}, **expected))
+        with self.assertRaises(WorkflowStoreError):
+            require_snapshot_integrity({**lock, "plan_body": []}, **expected)
 
 
 if __name__ == "__main__":
