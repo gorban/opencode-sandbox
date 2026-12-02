@@ -1,6 +1,8 @@
 """Private, owner-bound placement handoff for managed interactive launches."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
+from dataclasses import dataclass, field
 import fcntl
 import os
 from pathlib import Path
@@ -12,16 +14,27 @@ import termios
 import threading
 import time
 from types import SimpleNamespace
+from typing import Protocol
 
 from oc_providers.catalog import (
+    DiscoveryPlacement,
+    DiscoveryTarget,
     LaunchRefusedError,
+    _valid_discovery_digest,
+    _validate_discovery_placement,
+    _validate_discovery_target,
     plan_interactive_launch,
     preflight_admission_route,
     revalidate_interactive_launch,
     snapshot_launch_selections,
 )
 from oc_providers.config import load_managed_provider_config_with_digest
+from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, build_stock_discovery_config
+from oc_providers.ordinary_discovery_reader import DiscoveryReadAuthority, DiscoveryReadSession, OrdinaryDiscoveryReader
 from oc_providers.prepared_route import PreparedRouteGrant
+from oc_providers.standing_policy import StandingPolicyStore
+from oc_providers.standing_policy_fs import ProtectedConfig
+from oc_providers.standing_policy_records import ConfigEvidence, ConfigObservation, number
 
 from .cli import StreamTerminal
 from .connection_state import decode_json
@@ -39,6 +52,32 @@ _INTENT_KEYS = frozenset({
 })
 _WORKTREE_BRANCH = re.compile(r"[A-Za-z0-9._/@+-]+")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@dataclass(frozen=True)
+class OrdinaryAdmissionBinding:
+    """Read-only sources and placement established by the trusted foreground owner."""
+
+    intent: tuple[tuple[str, str], ...]
+    placement: DiscoveryPlacement
+    config_observation: ConfigObservation = field(repr=False)
+    config: ProtectedConfig = field(repr=False)
+    policy: StandingPolicyStore = field(repr=False)
+    authority: DiscoveryReadAuthority = field(repr=False)
+    saved_row: DiscoveryTarget | None = None
+
+
+class OrdinaryAdmissionOwner(Protocol):
+    def bind(self, intent: tuple[tuple[str, str], ...], deadline: float) -> OrdinaryAdmissionBinding: ...
+
+    def require_current(self, binding: OrdinaryAdmissionBinding, deadline: float) -> None: ...
+
+    def accept_discovery(
+        self, binding: OrdinaryAdmissionBinding, result: StockDiscoveryConfig,
+        deadline: float, window_check: Callable[[], None],
+    ) -> None:
+        """Check the reservation and window before publishing the inert result once."""
+        ...
 
 
 class AdmissionChannel:
@@ -391,15 +430,18 @@ def _rollback_disposition(channel, placement):
                 select.select([channel.reader], [], [], 5)
 
 
-def run_admission_session(channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None) -> int:
-    """Run the attended owner. The prepared route factory is host code, never a launch intent field."""
+def run_admission_session(
+    channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None,
+    ordinary_owner: OrdinaryAdmissionOwner | None = None,
+) -> int:
+    """Run admission with optional private host composition."""
     def cancel(_signal, _frame):
         channel.cancelled.set()
 
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     original_signals = [signal.signal(signum, cancel) for signum in signals]
     try:
-        return _run_admission_session(channel, terminal, prepare_route=prepare_route)
+        return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
     except (ValueError, OSError):
         terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
         return 1
@@ -442,10 +484,176 @@ def _require_open_admission_window(deadline):
         raise LaunchRefusedError("launch_admission_timeout", "Managed launch admission timed out.")
 
 
-def _run_admission_session(channel, terminal, *, prepare_route=None):
+def _ordinary_owner_refusal():
+    return LaunchRefusedError(
+        "ordinary_admission_owner_unavailable", "Managed launch could not verify its ordinary discovery owner.",
+    )
+
+
+def _call_ordinary_owner(owner, operation, *args):
+    try:
+        return getattr(owner, operation)(*args)
+    except Exception:
+        raise _ordinary_owner_refusal() from None
+
+
+def _valid_config_observation(value):
+    return (
+        type(value) is ConfigObservation
+        and number(value.epoch)
+        and type(value.evidence) is ConfigEvidence
+        and _valid_discovery_digest(value.evidence.digest)
+        and _valid_discovery_digest(value.evidence.ancestry)
+    )
+
+
+def _require_ordinary_binding(binding, intent, mode):
+    if (
+        type(binding) is not OrdinaryAdmissionBinding
+        or type(binding.intent) is not tuple
+        or len(binding.intent) != len(intent)
+        or any(type(pair) is not tuple or len(pair) != 2 or any(type(v) is not str for v in pair)
+               for pair in binding.intent)
+        or binding.intent != intent
+        or not _valid_config_observation(binding.config_observation)
+        or type(binding.config) is not ProtectedConfig
+        or type(binding.policy) is not StandingPolicyStore
+    ):
+        raise _ordinary_owner_refusal()
+    _validate_discovery_placement(binding.placement)
+    _validate_discovery_target(binding.saved_row)
+    if mode != "default" and binding.placement.ui_mode.value != mode:
+        raise _ordinary_owner_refusal()
+
+
+class _PinnedDiscoverySession:
+    """Expose only the protected read protocol and join each live config sample."""
+
+    def __init__(self, session: DiscoveryReadSession, config_observation: ConfigObservation):
+        self._session = session
+        self._config_observation = config_observation
+
+    @property
+    def policy_binding(self):
+        return self._session.policy_binding
+
+    @property
+    def observation_id(self):
+        return self._session.observation_id
+
+    def config_epoch(self):
+        live = self._session.config_epoch()
+        if not _valid_config_observation(live) or live != self._config_observation:
+            raise _ordinary_owner_refusal()
+        return live
+
+    def selection(self, kind):
+        return self._session.selection(kind)
+
+    def local_profile(self, target):
+        return self._session.local_profile(target)
+
+    def canonical_scopes(self, target):
+        return self._session.canonical_scopes(target)
+
+    def billing(self, scope):
+        return self._session.billing(scope)
+
+    def exposure(self, scope):
+        return self._session.exposure(scope)
+
+    def verify_unchanged(self):
+        return self._session.verify_unchanged()
+
+
+class _PinnedDiscoveryAuthority:
+    def __init__(self, binding: OrdinaryAdmissionBinding, deadline: float):
+        self._binding = binding
+        self._deadline = deadline
+        self._used = False
+
+    def open_read(self, placement: DiscoveryPlacement, deadline: float):
+        _validate_discovery_placement(placement)
+        if self._used or placement != self._binding.placement or type(deadline) is not float or deadline != self._deadline:
+            raise _ordinary_owner_refusal()
+        self._used = True
+        return self._open_session(placement, deadline)
+
+    @contextmanager
+    def _open_session(self, placement: DiscoveryPlacement, deadline: float):
+        with self._binding.authority.open_read(placement, deadline) as session:
+            yield _PinnedDiscoverySession(session, self._binding.config_observation)
+
+
+def _require_ordinary_window(channel, terminal, deadline):
+    channel.checkpoint()
+    if terminal.attended() is not True:
+        raise LaunchRefusedError(
+            "ordinary_admission_not_attended", "Managed discovery requires an attended foreground terminal.",
+        )
+    # A pipe can become readable while foreground attendance is being checked.
+    channel.checkpoint()
+    _require_open_admission_window(deadline)
+
+
+def _deliver_ordinary_discovery(owner, binding, result, channel, terminal, deadline):
+    admission_thread = threading.get_ident()
+    active = True
+    called = failed = False
+
+    def window_check():
+        nonlocal called, failed
+        passed = False
+        try:
+            if not active or threading.get_ident() != admission_thread or failed:
+                raise _ordinary_owner_refusal()
+            _require_ordinary_window(channel, terminal, deadline)
+            called = passed = True
+        finally:
+            if not passed:
+                failed = True
+
+    try:
+        outcome = _call_ordinary_owner(owner, "accept_discovery", binding, result, deadline, window_check)
+    finally:
+        active = False
+    if outcome is not None or not called or failed:
+        raise _ordinary_owner_refusal()
+
+
+def _require_current_ordinary_owner(owner, binding, deadline):
+    if _call_ordinary_owner(owner, "require_current", binding, deadline) is not None:
+        raise _ordinary_owner_refusal()
+
+
+def _run_ordinary_admission(intent, owner, channel, terminal, deadline):
+    _require_ordinary_window(channel, terminal, deadline)
+    frozen_intent = tuple(sorted(intent.items()))
+    binding = _call_ordinary_owner(owner, "bind", frozen_intent, deadline)
+    _require_ordinary_binding(binding, frozen_intent, intent["cli_ui_mode"])
+    _require_current_ordinary_owner(owner, binding, deadline)
+    reader = OrdinaryDiscoveryReader(
+        config=binding.config, policy=binding.policy, authority=_PinnedDiscoveryAuthority(binding, deadline),
+    )
+    result = build_stock_discovery_config(
+        reader, placement=binding.placement, deadline=deadline, provider_filter=intent["provider_filter"],
+        saved_row=binding.saved_row, cancelled=channel.cancelled,
+    )
+    _require_ordinary_window(channel, terminal, deadline)
+    _require_current_ordinary_owner(owner, binding, deadline)
+    _require_ordinary_window(channel, terminal, deadline)
+    _deliver_ordinary_discovery(owner, binding, result, channel, terminal, deadline)
+    return 0
+
+
+def _run_admission_session(channel, terminal, *, prepare_route=None, ordinary_owner=None):
+    if prepare_route is not None and ordinary_owner is not None:
+        raise _ordinary_owner_refusal()
     deadline = time.monotonic() + ADMISSION_SECONDS
     intent = _validate_intent(channel.read_frame(deadline))
     channel.watch_owner()
+    if ordinary_owner is not None:
+        return _run_ordinary_admission(intent, ordinary_owner, channel, terminal, deadline)
     sandbox = Path(intent["sandbox"]).resolve()
     expected = _expected_workspace(intent, sandbox)
     admission_terminal = AdmissionTerminal(terminal, channel, deadline)
