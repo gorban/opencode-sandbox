@@ -54,7 +54,7 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       arrives. An API key is permitted and carries OpenCode's own loop and tools. It is the technical
       fallback and needs M1's pre-dispatch reservation rules. Stage 0 stays open and is unchanged.
 - [ ] (decision needed) **Primary Claude route** — host-held stock Claude Agent provider with a
-      sandbox shim and hardened holder (recommended, about 33–48 days excluding I3a: it also needs the
+      sandbox shim and hardened holder (recommended, about 35–51 days excluding I3a: it also needs the
       closed protocol, media re-encoder, usage bounds, credential non-disclosure gate and the open I4b
       holder items; uses the subscription; no live test
       before written confirmation; the first qualification is text-only with OpenCode's tools off, behind
@@ -62,7 +62,7 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       land, about 13–21 days if M1.1 and M1.3 must also be built, excluding I3a; pay per token), or
       defer Claude.
 - [ ] (decision needed) **Ask Anthropic in writing** — the user sends the draft questions in the
-      analysis (no engineering, open-ended wait), or does not send them, in which case the
+      analysis, which name the text-only and tools-on profiles separately (no engineering, open-ended wait), or does not send them, in which case the
       subscription route stays disabled unless the next item is chosen.
 - [ ] (decision needed) **Amend Stage 0 for T2c** — allow a recorded operator acceptance to stand in for
       written confirmation, for the stock-provider topology only. The analysis specifies the record
