@@ -4158,6 +4158,58 @@ terminal_outcome = "complete"
                 delivered_ref_name="refs/oc-workflow/merges/all-noop",
                 container_runner=runner,
             )
+
+            # G-P3-6 & G-P3-7: verify raise_on_incomplete=not primary_failed in merge_parallel_branches_deterministic
+            # (a) when primary merge fails AND scratch cleanup is incomplete, the primary error MUST NOT be masked
+            class _FailRunner:
+                def run_merge_container(self, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    return subprocess.CompletedProcess(["podman"], 1, stdout="", stderr="primary container boom")
+
+            scratch_p = Path(tempfile.mkdtemp(prefix="oc-wf-gp36-"))
+            try:
+                with (
+                    patch.object(sv2, "_teardown_dir_tree_nofollow", side_effect=OSError("teardown failed")),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_prim,
+                ):
+                    merge_parallel_branches_deterministic(
+                        base_repo_dir=base_repo,
+                        base_commit_sha=base_sha,
+                        outcomes=[ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_sha, b1)],
+                        join_policy="all_succeeded",
+                        delivery_repo_dir=delivery_repo,
+                        delivered_ref_name="refs/oc-workflow/merges/gp36-fail",
+                        container_runner=_FailRunner(),
+                        scratch_parent=scratch_p,
+                    )
+                self.assertEqual(ctx_prim.exception.code, "PARALLEL_BRANCH_MERGE_CONFLICT")
+                self.assertIn("primary container boom", str(ctx_prim.exception))
+
+                # (b) when merge succeeds AND scratch cleanup is incomplete, raise distinct
+                # PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE (not PARALLEL_BRANCH_MERGE_CONFLICT)
+                with (
+                    patch.object(
+                        sv2, "_teardown_dir_tree_nofollow", side_effect=OSError("post-delivery teardown failed")
+                    ),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_post,
+                ):
+                    merge_parallel_branches_deterministic(
+                        base_repo_dir=base_repo,
+                        base_commit_sha=base_sha,
+                        outcomes=[ParallelBranchOutcome("b_noop_1", "ship_lane", "succeeded", base_sha, b2_noop)],
+                        join_policy="all_succeeded",
+                        delivery_repo_dir=delivery_repo,
+                        delivered_ref_name="refs/oc-workflow/merges/gp36-ok-retire-fail",
+                        container_runner=runner,
+                        scratch_parent=scratch_p,
+                    )
+                self.assertEqual(ctx_post.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertIn("post-delivery teardown failed", str(ctx_post.exception))
+            finally:
+                for leftover in scratch_p.iterdir():
+                    sv2._cleanup_scratch_tree(leftover)
+                scratch_p.rmdir()
             self.assertEqual(res_all_noop.merged_commit_sha, base_sha)
 
             # 3. Forged merge commit with right parents (base_sha, b1_sha) but tampered tree MUST be refused
@@ -4771,13 +4823,22 @@ terminal_outcome = "complete"
                 os.close(nested_fd)
 
             # Deep nesting (1100 levels including mode-0o000 dirs and external symlink) tears down iteratively
-            # with O(1) FDs under a lowered recursion limit (proving zero recursion on Python 3.11+).
+            # with O(N) os.open calls and O(1) FDs under a lowered recursion limit (proving linear work and
+            # zero recursion on Python 3.11+, closing S-P2-4).
             import sys
 
             deep_outside = root / "deep_outside_555"
             deep_outside.mkdir(mode=0o555)
             deep_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-deep-test-"))
             old_limit = sys.getrecursionlimit()
+            real_os_open = os.open
+            deep_open_calls = 0
+
+            def _counting_open(*args: object, **kwargs: object) -> int:
+                nonlocal deep_open_calls
+                deep_open_calls += 1
+                return real_os_open(*args, **kwargs)  # type: ignore[arg-type]
+
             try:
                 cur = deep_scratch / "out"
                 cur.mkdir(parents=True)
@@ -4791,13 +4852,61 @@ terminal_outcome = "complete"
                 for locked in reversed(deep_dirs[::50]):
                     os.chmod(locked, 0o000)
                 sys.setrecursionlimit(200)
-                sv2._cleanup_scratch_tree(deep_scratch)
+                with patch("os.open", side_effect=_counting_open):
+                    sv2._cleanup_scratch_tree(deep_scratch)
             finally:
                 sys.setrecursionlimit(old_limit)
                 if deep_scratch.exists():
                     sv2._cleanup_scratch_tree(deep_scratch)
             self.assertFalse(deep_scratch.exists())
             self.assertEqual(os.lstat(deep_outside).st_mode & 0o777, 0o555)
+            # Linear bound: O(N) opens (~2 * 1100), not O(D^2) (>1,200,000).
+            self.assertLessEqual(
+                deep_open_calls,
+                3 * 1100 + 20,
+                f"Expected linear O(N) os.open calls for 1100 levels, got {deep_open_calls}",
+            )
+
+            # G-P3-6: swapping a just-unlocked child dir for a symlink right before _teardown_dir_tree_nofollow
+            # opens it for scanning MUST be refused via O_NOFOLLOW and leave outside target untouched.
+            swap_outside = root / "swap_outside"
+            swap_outside.mkdir(mode=0o700)
+            swap_sentinel = swap_outside / "sentinel.txt"
+            swap_sentinel.write_text("keep-me", encoding="utf-8")
+            swap_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-swap-test-"))
+            try:
+                swap_out = swap_scratch / "out"
+                victim = swap_out / "victim_dir"
+                victim.mkdir(parents=True)
+                swapped = False
+
+                def _swap_before_scan_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+                    nonlocal swapped
+                    if (
+                        not swapped
+                        and path == "victim_dir"
+                        and (flags & os.O_PATH) == 0
+                        and "dir_fd" in kwargs
+                    ):
+                        swapped = True
+                        os.rmdir(victim)
+                        victim.symlink_to(swap_outside)
+                    return real_os_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    patch("os.open", side_effect=_swap_before_scan_open),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_sw,
+                ):
+                    sv2._cleanup_scratch_tree(swap_scratch)
+                self.assertTrue(swapped)
+                self.assertEqual(ctx_sw.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertTrue(swap_sentinel.exists())
+                self.assertEqual(swap_sentinel.read_text(encoding="utf-8"), "keep-me")
+            finally:
+                if swap_scratch.exists():
+                    sv2._cleanup_scratch_tree(swap_scratch)
+            self.assertFalse(swap_scratch.exists())
 
             # Bounded cleanup refusal & incomplete retirement reporting: exceeding max_entries refuses
             # and reports warning + WorkflowPolicyError (and returns reason without masking when raise_on_incomplete=False).
@@ -4810,6 +4919,7 @@ terminal_outcome = "complete"
                 with self.assertLogs("oc_workflow.statechart_v2", level="WARNING") as cm_log:
                     with self.assertRaises(WorkflowPolicyError) as ctx_b:
                         sv2._cleanup_scratch_tree(bound_scratch, max_entries=4)
+                self.assertEqual(ctx_b.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
                 self.assertIn("Incomplete scratch retirement", str(ctx_b.exception))
                 self.assertIn("entry limit exceeded", str(ctx_b.exception))
                 self.assertTrue(any("Incomplete scratch retirement" in m for m in cm_log.output))
@@ -4824,17 +4934,24 @@ terminal_outcome = "complete"
                     sv2._cleanup_scratch_tree(bound_scratch)
             self.assertFalse(bound_scratch.exists())
 
-            # _cleanup_scratch_tree reports rmtree failure when out/ is absent and shutil.rmtree raises OSError
+            # G-P3-6: _cleanup_scratch_tree passes ignore_errors=False to real shutil.rmtree so an
+            # unremovable host subdir (real 0o500 dir containing a file) surfaces PermissionError.
             no_out_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-noout-test-"))
+            ro_parent = no_out_scratch / "ro_parent"
             try:
+                ro_parent.mkdir(mode=0o700)
+                (ro_parent / "child.txt").write_text("locked", encoding="utf-8")
+                os.chmod(ro_parent, 0o500)
                 with (
-                    patch("shutil.rmtree", side_effect=OSError("device busy")),
                     self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
                     self.assertRaises(WorkflowPolicyError) as ctx_rm,
                 ):
                     sv2._cleanup_scratch_tree(no_out_scratch)
-                self.assertIn("device busy", str(ctx_rm.exception))
+                self.assertEqual(ctx_rm.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertIn("Incomplete scratch retirement", str(ctx_rm.exception))
             finally:
+                if ro_parent.exists():
+                    os.chmod(ro_parent, 0o700)
                 if no_out_scratch.exists():
                     sv2._cleanup_scratch_tree(no_out_scratch)
             self.assertFalse(no_out_scratch.exists())

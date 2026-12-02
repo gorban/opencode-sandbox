@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -208,6 +209,7 @@ _ERR_ROUTE_POOL_INVALID = "ROUTE_POOL_INVALID"
 _ERR_BINDING_VIOLATION = "BINDING_CONTRACT_VIOLATION"
 _ERR_MISSING_UPSTREAM = "MISSING_UPSTREAM_STAGE_OUTPUT"
 _ERR_MERGE_CONFLICT = "PARALLEL_BRANCH_MERGE_CONFLICT"
+_ERR_SCRATCH_RETIREMENT_INCOMPLETE = "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE"
 
 
 def validate_workflow_id(raw: object, *, label: str = "workflow_id") -> str:
@@ -3675,17 +3677,6 @@ def _chmod_dir_nofollow(name: str, *, dir_fd: int | None = None) -> None:
         os.close(path_fd)
 
 
-def _open_rel_dir_nofollow(root_fd: int, rel_parts: tuple[str, ...]) -> int:
-    cur_fd = os.dup(root_fd)
-    for seg in rel_parts:
-        try:
-            nxt_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-        finally:
-            os.close(cur_fd)
-        cur_fd = nxt_fd
-    return cur_fd
-
-
 def _scan_and_unlink_dir_entries(
     cur_fd: int, *, visited: int, max_entries: int
 ) -> tuple[list[str], int]:
@@ -3696,7 +3687,7 @@ def _scan_and_unlink_dir_entries(
             visited += 1
             if visited > max_entries:
                 raise WorkflowPolicyError(
-                    _ERR_MERGE_CONFLICT,
+                    _ERR_SCRATCH_RETIREMENT_INCOMPLETE,
                     f"Scratch output cleanup entry limit exceeded ({max_entries})",
                 )
             name = entry.name
@@ -3712,29 +3703,26 @@ def _scan_and_unlink_dir_entries(
 def _teardown_dir_tree_nofollow(
     root_fd: int, *, max_entries: int = MAX_GIT_PREFLIGHT_ENTRIES
 ) -> None:
-    """Iteratively unlock and remove up to max_entries entries under root_fd with O(1) open FDs."""
-    stack: list[tuple[tuple[str, ...], bool]] = [((), False)]
-    visited = 0
-    while stack:
-        rel_parts, post_order = stack.pop()
-        if post_order:
-            parent_fd = _open_rel_dir_nofollow(root_fd, rel_parts[:-1])
-            try:
-                os.rmdir(rel_parts[-1], dir_fd=parent_fd)
-            finally:
-                os.close(parent_fd)
-            continue
-        cur_fd = _open_rel_dir_nofollow(root_fd, rel_parts)
+    """Iteratively hoist and remove up to max_entries entries under root_fd in O(N) time and O(1) FDs."""
+    hoist_prefix = f".oc_rm_{secrets.token_hex(16)}_"
+    hoist_seq = 0
+    subdirs, visited = _scan_and_unlink_dir_entries(root_fd, visited=0, max_entries=max_entries)
+    pending: list[str] = list(subdirs)
+    while pending:
+        dir_name = pending.pop()
+        cur_fd = os.open(dir_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
-            subdirs, visited = _scan_and_unlink_dir_entries(
+            child_dirs, visited = _scan_and_unlink_dir_entries(
                 cur_fd, visited=visited, max_entries=max_entries
             )
+            for child in child_dirs:
+                hoist_name = f"{hoist_prefix}{hoist_seq}"
+                hoist_seq += 1
+                os.rename(child, hoist_name, src_dir_fd=cur_fd, dst_dir_fd=root_fd)
+                pending.append(hoist_name)
         finally:
             os.close(cur_fd)
-        if rel_parts:
-            stack.append((rel_parts, True))
-        for name in subdirs:
-            stack.append(((*rel_parts, name), False))
+        os.rmdir(dir_name, dir_fd=root_fd)
 
 
 def _cleanup_scratch_tree(
@@ -3766,7 +3754,7 @@ def _cleanup_scratch_tree(
         _LOG.warning("Incomplete scratch retirement for %s: %s", scratch_root, failure_reason)
         if raise_on_incomplete:
             raise WorkflowPolicyError(
-                _ERR_MERGE_CONFLICT, f"Incomplete scratch retirement: {failure_reason}"
+                _ERR_SCRATCH_RETIREMENT_INCOMPLETE, f"Incomplete scratch retirement: {failure_reason}"
             )
         return failure_reason
     return None
