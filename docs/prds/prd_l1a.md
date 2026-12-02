@@ -401,9 +401,9 @@ Today's pods use Podman's default rootless networking (`--network pasta:--host-l
 the [security notes](../security.md) describe the result: outbound is open, including the LAN, and
 host services bound to all addresses are reachable. The operator's policy narrows that. The agent
 keeps the internet. It loses the host and the intranet, except by permit. Every container in an
-instance pod (the agent, Chromium, Postgres, the provider relays, the docker-in-docker sidecar and
-its nested containers) shares the pod's network namespace, so one control at the pod covers all of
-them. The OpenAI shell live end-to-end proof creates its pods with the same flags and needs the same
+instance pod (the agent, Chromium, Postgres, the provider relays and the docker-in-docker sidecar)
+shares the pod's network namespace, so one control at the pod covers all of them. The sidecar's
+nested containers are covered only in host mode, until each other mode is proven (below). The OpenAI shell live end-to-end proof creates its pods with the same flags and needs the same
 change. The managed worker and the orchestrator already run with `--network none` and are not
 affected.
 
@@ -430,9 +430,16 @@ the gap sooner, with the agent's current tools unchanged.
   any member of that instance's pod is running (an agent from before the upgrade, a sidecar
   started by hand), the launcher first stops that pod's members, by exact container ID and only
   after checking the instance's owner labels. It then applies, verifies and starts again in the
-  order above. If it cannot show that every member stopped, it refuses, reports which ones are
-  still running, and starts nothing. Tests cover a running pre-filter pod, a stale label and a
-  member that will not stop.
+  order above. If it cannot show that every member stopped, it **fences** the namespace instead:
+  it stops the pod's own pasta process, found through the infra container's namespace path and
+  matched by exact process ID. That process is the namespace's only path out, so this cuts every
+  route off the pod without relying on the table. It then verifies that no pasta process serves
+  that namespace. The check stays failed until the members are gone or the fence is verified.
+  Until then every launch refuses and reports which containers are still running. If neither can
+  be established, it reports that the instance may still have unfiltered egress, and names the
+  containers for the operator to stop. Tests cover a running pre-filter pod, a stale label, a
+  member that will not stop (fenced), and a fence that cannot be verified (refused and
+  reported).
 - **Outbound policy, by destination, for every IP protocol** (not only TCP, UDP and ICMP):
   - accept loopback and replies to inbound connections;
   - accept Podman's DNS forward address, on TCP and UDP port 53 only;
@@ -461,11 +468,9 @@ the gap sooner, with the agent's current tools unchanged.
   Postgres, the provider relays and the docker-in-docker sidecar.
 - **Nested containers.** Nested `--network host` containers run in the pod's own namespace, so
   the table applies to them directly. Nested containers on the sidecar's default network and on
-  Compose bridge networks are expected to cross the same boundary, because their rootless
-  network helper opens its sockets in the pod's namespace. That is a claim to prove for each
-  nested mode the sidecar allows (host, default, bridge, and any other configured helper) before
-  the plan counts it as covered. Until then only host mode is claimed, and a mode without
-  evidence is refused in the sidecar's configuration.
+  Compose bridge networks, and any other nested network helper, are **not** counted as covered.
+  Each such mode is admitted only after evidence shows that its traffic crosses the pod's filter.
+  Until then the sidecar's configuration refuses it, and only host mode is allowed.
 - **No container in the pod can change the table.** None holds a network-administration right in
   the user namespace that owns the pod's namespace; the sidecar's nested containers get theirs only
   in a child namespace. The canary checks this from each container. Any later design that adds
@@ -845,8 +850,8 @@ and a rough time, including cons of the recommended one.
     and socket-family seccomp on every pod member (recommended).** Pros: refuses the host's
     addresses on every interface, private, link-local, unique-local, carrier-grade NAT, metadata,
     multicast and non-global NAT64 destinations for every IP protocol, and closes `AF_VSOCK`;
-    keeps `-P`, Postgres, Chromium, docker-in-docker and Compose working; tools unchanged; the
-    verify step reuses prd_d1's proven method. Cons: no names; routed public-space intranet, IPv6
+    keeps `-P`, Postgres, Chromium and docker-in-docker in host mode working; tools unchanged;
+    the verify step reuses prd_d1's proven method. Cons: no names; routed public-space intranet, IPv6
     LAN neighbours outside the launch-time prefix set, later host addresses and network-specific
     NAT64 prefixes stay open until the relay; DNS still reaches the host's resolver and reveals
     internal names; every start and attach path (setup only, relaunch, shell attach, managed
@@ -1020,13 +1025,17 @@ and a rough time, including cons of the recommended one.
       hand-off; the configuration-label bump that recreates older pods; the stop-or-refuse path
       for running members when the check fails; the complete host-address snapshot with refusal
       on a partial or unreadable one; per-mode evidence that nested traffic crosses the filter;
+      the pasta fence for a member that will not stop; its Gate 1 also spells out how a
+      stale-label recreation interacts with stopping members, whether a shell attach stops
+      members or only refuses, and the sidecar setting that refuses unproven nested modes;
       the same for the OpenAI
       shell proof's pods; stubbed `tests/security.sh` cases for apply, verify and refusal on each
       path, each failing on the previous commit; a
-      `tests/parallel.sh` case that runs the canary from the agent, Chromium, a nested
-      `--network host` container and a Compose bridge network (host and private targets refused,
-      a public target allowed, `-P` and Postgres still working, the table unchangeable from every
-      container). Update the network bullet in the [security notes](../security.md) in the same
+      `tests/parallel.sh` case that runs the canary from the agent, Chromium and a nested
+      `--network host` container (host and private targets refused, a public target allowed, `-P`
+      and Postgres still working, the table unchangeable from every container), plus the same
+      canary from each other nested mode as its evidence (a mode whose evidence fails stays
+      refused). Update the network bullet in the [security notes](../security.md) in the same
       PR.
 - [ ] Socket-family seccomp (`AF_VSOCK`, `AF_PACKET`, `io_uring_setup` denied) on every pod
       member (the agent, Chromium, Postgres, the provider relays and the docker-in-docker sidecar),
