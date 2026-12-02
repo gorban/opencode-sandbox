@@ -341,6 +341,23 @@ echo reused
         body = re.search(r"^running_agent_current\(\) \{.*?^\}$", LAUNCHER.read_text(), re.MULTILINE | re.DOTALL)
         self.assertNotIn("oc.provider", body.group(0))
 
+    def test_another_spelling_of_the_same_profile_is_reused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            real = Path(scratch) / "var-home" / "state"
+            real.mkdir(parents=True)
+            (real / "seccomp-p.json").write_text("{}")
+            (Path(scratch) / "home").symlink_to(real.parent)
+            profile = str(Path(scratch) / "home" / "state" / "seccomp-p.json")
+            for applied, accepted in ((str(real / "seccomp-p.json"), True), (profile, True),
+                                      (str(Path(scratch) / "other.json"), False)):
+                with self.subTest(applied=applied):
+                    output = "\n".join((self.CURRENT, json.dumps(["no-new-privileges", f"seccomp={applied}"]),
+                                         json.dumps(self.LIMITS)))
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", embedded("RUNNING_AGENT_PY"), *output.split("\n"),
+                         self.CURRENT, profile], capture_output=True, check=False)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
     def test_an_agent_from_the_current_profile_is_reused(self):
         for options in (self.OPTIONS, ["no-new-privileges", f"seccomp={self.PROFILE}"]):
             with self.subTest(options=options):

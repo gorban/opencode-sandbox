@@ -589,13 +589,16 @@ ensure_seccomp() {
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
-RUNNING_AGENT_PY='import json, sys
+RUNNING_AGENT_PY='import json, os, sys
 label, options, limits, hardening, seccomp = sys.argv[1:]
 options, limits = json.loads(options), json.loads(limits)
 levels = [o for o in options if isinstance(o, str) and o.startswith("label=level:")]
+profiles = [o for o in options if isinstance(o, str) and o.startswith("seccomp=")]
 cores = [x for x in limits if isinstance(x, dict) and x.get("Name") == "RLIMIT_CORE"]
-sys.exit(0 if label == hardening and len(levels) <= 1 and isinstance(options, list)
-         and sorted(options) == sorted(["no-new-privileges", "seccomp=" + seccomp, *levels])
+# The same stored profile may be named through /home or /var/home; compare the resolved files.
+same = len(profiles) == 1 and os.path.realpath(profiles[0][8:]) == os.path.realpath(seccomp)
+sys.exit(0 if label == hardening and len(levels) <= 1 and same and isinstance(options, list)
+         and sorted(options) == sorted(["no-new-privileges", *profiles, *levels])
          and cores == [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}] else 1)'
 running_agent_current() {  # dies unless the running agent runs under the current profile and core limit
   local -a applied
