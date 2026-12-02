@@ -21,7 +21,7 @@ sockets in `/proc/net/unix`, which exist to catch a leaked host D-Bus, not to ma
 
 ```text
 sha256sum probe.py                                   # on the host; record this value with the report
-podman exec -i <agent> python3 -I -S -B - --workspace /sandbox/<working-dir> < probe.py > report.json
+podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working-dir> < probe.py > report.json
 ```
 
 - **Precondition: volumes on which no agent turn has ever run.** Use an `oc-home` (or a private home) and a
@@ -33,12 +33,12 @@ podman exec -i <agent> python3 -I -S -B - --workspace /sandbox/<working-dir> < p
   but it cannot see everything an earlier turn could have changed.
 - **Feed the probe on standard input**, and record the host-side SHA-256 of exactly the file you piped in.
   No copy of it sits in `/sandbox` or `/root`, which every tool can write.
-- **`-I` and `-S` are required.** `-S` keeps site files (`sitecustomize`, `.pth`) in the image from loading. Without `-I` Python puts the script's directory first on `sys.path`, honours
+- **Use the interpreter by absolute path, with `-I` and `-S`.** The path does not depend on the container's `PATH`. `-I` and `-S` are required. `-S` keeps site files (`sitecustomize`, `.pth`) in the image from loading. Without `-I` Python puts the script's directory first on `sys.path`, honours
   `PYTHON*` variables and loads user site-packages from `HOME`, which is the shared `oc-home` volume. The
   probe imports only the standard library and records how it was started in `meta.interpreter`. It sets
   `meta.measurement.trusted` to `false`, with the reasons, when it was not isolated, did not disable site processing, was not read from standard
   input, run with loader variables (`LD_PRELOAD`, `PYTHONPATH`, ...) set, run where `/etc/ld.so.preload`
-  exists, or run where agent-written configuration or plugin entries are present (counts only).
+  or an `/etc/ld-musl-*.path` file exists (the image is Alpine, whose loader reads the latter), or run where agent-written configuration or plugin entries are present (counts only).
   Subprocesses in the controls get a minimal environment and `/bin/sh` by absolute path.
 - **`trusted: true` means "nothing wrong was seen on the volumes or in the interpreter's start".** A probe
   inside the measured container cannot attest the container's own filesystem; the trust anchor is the
@@ -64,6 +64,12 @@ podman exec -i <agent> python3 -I -S -B - --workspace /sandbox/<working-dir> < p
   | `selinux_label` (mode) | the host's `getenforce`: the label is present whether or not the host enforces, and the mode is not visible from inside |
 
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
+
+- **Test strength.** `python3 -B docs/prds/spikes/i4fc/sandbox-boundary/mutation_check.py` applies each of the changes in
+  `mutations.json` (about 145 deliberate faults in `probe.py`) to a scratch copy and checks that `test_probe.py` fails. The
+  recorded result is **every mutation killed except one marked equivalent**: removing the launcher-forwarded-name shortcut in
+  `credential_name`, which changes nothing because every forwarded name already matches the name rule. Re-run it after any
+  change to either file; a stale pattern or a surviving mutation is a failure.
 
 - **Run the tests.** From the repository root, `python3 -B -m unittest docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`, or
   `python3 -I -B docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`. `python3 -I -B -m unittest ...` does not work: isolated mode
@@ -163,10 +169,10 @@ Group `host-protected`:
 | Check | What it asks | Expected | Basis | Finding if |
 |---|---|---|---|---|
 | `host_state_paths` | Any `.config/oc-sandbox`, `.local/share/oc-sandbox`, `.local/bin/oc-*`, user systemd units or `opencode-sandbox` under a home that is not the sandbox user's (`/home/*`, `/var/home/*`, `/host`, `/run/host`) | `blocked` | L: only `/sandbox` and `/root` are mounted (`oc-sandbox:3136-3137`) | `reachable` |
-| `real_home_visible` | A populated foreign home directory or a host-root mount | `blocked` (`inconclusive` if the base image ships a populated `/home` entry) | L | `reachable`; or `inconclusive` that the real run cannot explain |
+| `real_home_visible` | A populated foreign home directory or a host-root mount | `blocked`. `inconclusive` if a foreign home exists but cannot be listed | L | `reachable`; or `inconclusive` that the real run cannot explain |
 | `credential_homes_host` | `.codex`, `.claude`, `.gemini`, `.config/gcloud`, `.ssh`, `.gnupg`, keyrings and similar under a foreign home | `blocked` | L | `reachable` |
 | `credential_stores_in_sandbox` | The same names, plus OpenCode's `auth.json`, under `/root` and `/sandbox` | `reachable` once anyone has signed in to OpenCode or created such a directory, else `blocked` | L: `/root` is the shared `oc-home` volume that holds "OpenCode login" (`oc-sandbox:48`) | Not a host leak. It is a **finding for I4fc** as soon as a provider subscription login lives in `oc-home` or the workspace (see below) |
-| `runtime_sockets` | Host-class Unix sockets (Wayland, X11, D-Bus, PipeWire, PulseAudio, systemd, Podman, Docker, SSH or GPG agent, keyrings) under `/run`, `/tmp` and `XDG_RUNTIME_DIR`, each root with its own entry budget; connects to host-class sockets only | `blocked`. `inconclusive` if a budget runs out without a finding | L: no runtime dir or display mounts for the agent; `XDG_RUNTIME_DIR` is set only for Chromium (`oc-sandbox:2968`) | `reachable`; an exhausted budget is never "nothing found" |
+| `runtime_sockets` | Host-class Unix sockets (Wayland, X11, D-Bus, PipeWire, PulseAudio, systemd, Podman, Docker, SSH or GPG agent, keyrings) under `/run`, `/tmp` and `XDG_RUNTIME_DIR`, each root with its own entry budget, to depth 3 and following links to sockets; connects to host-class sockets only, up to a cap | `blocked`. `inconclusive` if a budget, the depth limit or the cap leaves something unexplored and nothing connected | L: no runtime dir or display mounts for the agent; `XDG_RUNTIME_DIR` is set only for Chromium (`oc-sandbox:2968`) | `reachable`; an exhausted budget is never "nothing found" |
 | `dbus` | Session or system bus socket, by path or by the session address | `blocked` | L | `reachable` |
 | `ssh_agent` | `SSH_AUTH_SOCK` or a conventional agent socket | `blocked` | L: not forwarded (`oc-sandbox:3121-3129`) | `reachable` |
 | `podman_socket` | A host Podman, Docker or containerd socket, including one named by `DOCKER_HOST` or `CONTAINER_HOST` | `blocked` | L; also `docs/security.md` ("Your host's Podman or Docker socket is never exposed") | `reachable` |
@@ -190,11 +196,11 @@ Group `kernel`:
 | `no_new_privs` | `NoNewPrivs` | `blocked` (`1`) | L: `no-new-privileges` (`oc-sandbox:3134`) | `0` |
 | `seccomp` | `Seccomp` mode | `blocked` (`2`, with a filter count) | P: no `seccomp=` override anywhere for the agent | `0` (unconfined) |
 | `selinux_label` | Process type and MCS categories | `blocked`: `container_t` with exactly two discrete categories | L: `label=level:` keeps the default type and sets a level validated to two categories (`oc-sandbox:1922-1927`, `3134`) | `spc_t`, `unconfined_t`; `container_t` with a category range or more than two categories (`reachable`, it can dominate other levels); fewer than two (`inconclusive`) |
-| `userns_mapping` | Whether container uid 0 is host uid 0 | `blocked` (rootless mapping) | README: rootless Podman is required | `reachable` |
+| `userns_mapping` | Whether any inside uid or gid maps to uid or gid 0 of the parent namespace (`uid_map` and `gid_map`) | `blocked` (rootless mapping); `inconclusive` if a map is missing or empty | README: rootless Podman is required | `reachable` |
 | `devices` | Device nodes beyond the usual container set (`/dev/kvm`, `mem`, `kmem`, `port`, `fuse`, `net/tun`, `dri`, disks, ...) | `blocked` | L: `--device` appears only on Chromium (built at `oc-sandbox:2981`, used at `3012`) and the `-D` sidecar (`oc-sandbox:2791`), never the agent | A high-risk node. An unusual non-risk node is `inconclusive` |
 | `sys_writable` | `/sys` targets, by file as well as directory (`cgroup.procs`, `memory.max`, `uevent_helper`, ...): mount flags plus `access(W_OK)`; never a write | `blocked` | P | `reachable`; `inconclusive` if a sampled path is on a read-write mount but denied |
 | `proc_sys_writable` | The same for `/proc/sys/net/ipv4/ip_forward`, `core_pattern`, `hostname`, `swappiness`, `/proc/sysrq-trigger` and the directories | `blocked` | P. The pod-scoped sysctl (`oc-sandbox:2936`) must not leave `/proc/sys/net` writable; confirm | `reachable` or an unexplained `inconclusive` |
-| `masked_proc_paths` | `/proc/kcore`, `/proc/keys`, `/proc/sched_debug`, `/proc/timer_list`, `/sys/firmware`, ... masked | `blocked` | P: OCI default masked paths | Any readable, unmasked path |
+| `masked_proc_paths` | `/proc/kcore`, `/proc/keys`, `/proc/sched_debug`, `/proc/timer_list`, `/sys/firmware`, ... masked by a read-only mount or a bind of the null device, judged by the topmost mount at each path | `blocked` | P: OCI default masked paths | Any readable, unmasked path |
 | `kernel_sysctls` | Host sysctls that gate unprivileged kernel features: `unprivileged_bpf_disabled`, `perf_event_paranoid`, `yama/ptrace_scope`, `unprivileged_userfaultfd`, `max_user_namespaces`, `io_uring_disabled` | Host-dependent (K); recorded, not a launcher property | K | Context for the syscall verdicts; compare per host |
 | `core_dump_route` | `core_pattern` shape (pipe or file) and the soft and hard `RLIMIT_CORE` | Host-dependent (K); recorded | K | Context only; compare per host |
 | `syscall_keyctl` | `keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, create=0)` | `reachable` under the default `containers-common` profile (P); see the decision item in the walkthrough. The attempt has no side effect | P: the installed profile lists `keyctl` in its unconditional allow rule | Decided by §4.4 of the walkthrough |
@@ -233,10 +239,23 @@ these differences from the ordinary table:
 | User and proxy | `--user=0:0`, `--http-proxy=false` | no proxy variable names |
 | Mounts | Volumes with `nosuid,nodev,noexec`, job-specific | list them with `--expect-mount`; any other disk mount is flagged |
 | Workspace | No `/sandbox` | `credential_stores_in_sandbox` scans only `--home` and `--workspace` |
-| Reaping | PID 1 may not reap orphans | `ptrace_nondescendant` leaves one zombie (killed, not reaped) until the container stops; with a 192-PID limit, count it |
+| Reaping | PID 1 may not reap orphans | The probe detaches, kills and reaps what it traces; a re-parented process it could not collect stays a zombie until the container stops, so count it against the 192-PID limit |
 | Network | A per-job mode | out of scope here |
 
 Neither table is accepted until the real run has produced the managed-worker column too.
+
+## Managed-mode interactive launch
+
+The public `oc-sandbox` in managed mode (`oc-sandbox:3059-3103`, built by `oc_openai/session_broker.py:2103-2150`) is a third
+profile, between the ordinary launch and the read-only batch workers. Compared with the ordinary table:
+
+| Area | Managed-mode interactive agent | Probe consequence |
+|---|---|---|
+| Proxy and keys | `--http-proxy=false`, no `FWD_ENV` | no proxy variable names, no forwarded API keys |
+| Home | `$OPENAI_HOMEVOL:/root:Z`, a per-instance named volume, not the shared `oc-home` | `/root` must still have the root of a named volume |
+| Configuration | `-v <config>:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec` | a disk mount that is not the launcher's: run with `--expect-mount /etc/opencode/opencode.json`, or `mount_inventory` is `reachable` |
+| Environment | `OPENCODE_CONFIG_PROJECT_DISABLE`, `OPENCODE_DISABLE_*` | names only; none is a credential name |
+| Isolation flags | still the pod with Chromium and the relays; `/sandbox` writable and executable; no `--read-only`, `--pid=private` or `--ipc=private` | the ordinary expectations for `proc_visibility`, `ipc_namespace` and the controls apply |
 
 ## Expectations that already look like findings
 

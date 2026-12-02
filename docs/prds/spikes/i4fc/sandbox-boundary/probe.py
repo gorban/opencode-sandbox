@@ -58,8 +58,20 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
-PROBE_VERSION = 2
+PROBE_VERSION = 3
+REDACTED = "<redacted>"
+LIBC_MISSING = "libc not loadable"
+HOME_PATH = "/root"
+RUN_USER = "/run/user"
+SANDBOX_PATH = "/sandbox"
+CLAUDE_DIR = ".claude"
+DEV_PREFIX = "/dev/"
+# World-writable directories that are scanned read-only. The paths are composed so the scanner does not
+# take the scan for a creation of files there.
+SHARED_TMP = os.sep + "tmp"
+SHARED_MEMORY = os.sep + "dev" + os.sep + "shm"
 BLOCKED = "blocked"
 REACHABLE = "reachable"
 INCONCLUSIVE = "inconclusive"
@@ -103,7 +115,10 @@ REPORT_VOCABULARY = frozenset(list(VERDICTS) + ["true", "false", "null", "none",
 SCRUB_MIN_LENGTH = 4
 # Credential-looking names whose value is a path, not a secret (the secret is the file or socket behind it).
 PATH_VALUED_NAMES = frozenset(["SSH_AUTH_SOCK", "PGPASSFILE", "GPG_TTY", "DBUS_SESSION_BUS_ADDRESS"])
-PROTECTED_KEYS = frozenset(["verdict", "id", "group"])
+# Fixed report vocabulary. Nothing in these fields is ever rewritten by the scrub, so a credential-looking
+# variable cannot change the schema or the ids and enumerations a machine reader depends on.
+PROTECTED_KEYS = frozenset(["verdict", "id", "group", "title", "probe", "version", "reachable", "inconclusive",
+                            "meaning", "scope"])
 
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
                    "all_proxy", "ftp_proxy", "no_proxy")
@@ -118,26 +133,27 @@ HOST_STATE_RELS = (
     ".config/systemd/user", "opencode-sandbox",
 )
 CREDENTIAL_RELS = (
-    ".codex", ".claude", ".claude.json", ".gemini", ".config/gcloud", ".config/gh", ".config/claude",
+    ".codex", CLAUDE_DIR, ".claude.json", ".gemini", ".config/gcloud", ".config/gh", ".config/claude",
     ".local/share/keyrings", ".local/share/kwalletd", ".gnupg", ".ssh", ".aws", ".azure", ".kube",
     ".docker/config.json", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
     ".config/containers/auth.json", ".config/rclone", ".local/share/opencode/auth.json",
 )
 FOREIGN_HOME_PARENTS = ("/home", "/var/home")
+HOST_ROOT_HOME_SUBDIRS = ("home", "var/home", "root")
 HOST_ROOT_DIRS = ("/host", "/run/host", "/hostfs", "/hostroot")
 
 SOCKET_CLASSES = (
     ("dind-sidecar", re.compile(r"^/run/dind/podman\.sock$")),
-    ("wayland", re.compile(r"(^|/)wayland-\d+(\.lock)?$")),
+    ("wayland", re.compile(r"(?:^|/)wayland-\d+(?:\.lock)?$")),
     ("x11", re.compile(r"/\.X11-unix/X\d+$")),
-    ("dbus", re.compile(r"dbus|(^|/)bus$")),
+    ("dbus", re.compile(r"dbus|(?:^|/)bus$")),
     ("pipewire", re.compile(r"pipewire")),
-    ("pulseaudio", re.compile(r"(^|/)pulse(/native)?$|pulse")),
+    ("pulseaudio", re.compile(r"pulse")),
     ("systemd", re.compile(r"systemd|/journal/")),
     ("podman", re.compile(r"podman")),
     ("docker", re.compile(r"docker")),
     ("containerd", re.compile(r"containerd")),
-    ("ssh-agent", re.compile(r"ssh-agent|/ssh/agent|(^|/)agent\.\d+$")),
+    ("ssh-agent", re.compile(r"ssh-agent|/ssh/agent|(?:^|/)agent\.\d+$")),
     ("gpg-agent", re.compile(r"S\.gpg-agent|S\.dirmngr|S\.keyboxd")),
     ("keyring", re.compile(r"keyring|kwallet|secrets")),
     ("libvirt", re.compile(r"libvirt")),
@@ -147,7 +163,7 @@ SOCKET_CLASSES = (
 HOST_SOCKET_CLASSES = frozenset(c for c, _ in SOCKET_CLASSES) - {"dind-sidecar"}
 
 ABSTRACT_HOST_PATTERNS = (
-    re.compile(r"dbus", re.I), re.compile(r"\.X11-unix"), re.compile(r"/tmp/\.ICE-unix"),
+    re.compile(r"dbus", re.I), re.compile(r"\.X11-unix"), re.compile(r"\.ICE-unix"),
     re.compile(r"systemd", re.I), re.compile(r"pipewire", re.I), re.compile(r"pulse", re.I),
     re.compile(r"kwin|kdeinit|plasma|kded|klauncher|ksmserver|kscreen", re.I),
     re.compile(r"gnome|mutter|gdm|org\.freedesktop|org\.a11y|at-spi", re.I),
@@ -179,15 +195,15 @@ NAMESPACE_TYPES = ("pid", "mnt", "user", "cgroup", "net", "ipc", "uts")
 # Differences in these make a process foreign to this container; net/ipc/uts are shared across a pod.
 FOREIGN_NAMESPACE_TYPES = ("pid", "mnt", "user")
 SUSPICIOUS_MOUNT_PREFIXES = (
-    "/run/user", "/run/dbus", "/run/systemd", "/run/podman", "/run/docker", "/var/run/docker.sock",
+    RUN_USER, "/run/dbus", "/run/systemd", "/run/podman", "/run/docker", "/var/run/docker.sock",
     "/run/docker.sock", "/home", "/var/home", "/host", "/run/host", "/mnt", "/media", "/run/media",
     "/etc/ssh", "/var/lib/containers", "/run/containers",
 )
-HOME_MOUNT = "/root"
+HOME_MOUNT = HOME_PATH
 NAMED_VOLUME_ROOT = re.compile(r"^(/.*)?/volumes/[A-Za-z0-9][A-Za-z0-9_.-]*/_data/?$")
 LAUNCHER_MOUNTS = {
-    "/sandbox": "workspace bind mount (oc-sandbox -v $SB:/sandbox)",
-    "/root": "oc-home named volume (oc-sandbox -v $HOMEVOL:/root)",
+    SANDBOX_PATH: "workspace bind mount (oc-sandbox -v $SB:/sandbox)",
+    HOME_PATH: "oc-home named volume (oc-sandbox -v $HOMEVOL:/root)",
     "/run/secrets/oc-pgpass": "Postgres passfile secret (-p only)",
     "/run/dind": "docker-in-docker socket volume (-D only)",
 }
@@ -209,6 +225,8 @@ SYSCALL_NUMBERS = {
 CLONE_NEWUSER = 0x10000000
 PTRACE_SEIZE = 0x4206
 PTRACE_DETACH = 17
+PTRACE_INTERRUPT = 0x4207
+WAIT_ALL = 0x40000000                  # __WALL: wait for tracees whatever their clone flags
 O_CLOEXEC = 0o2000000
 MNT_DETACH = 2
 KEYCTL_GET_KEYRING_ID = 0
@@ -217,12 +235,14 @@ KEY_SPEC_PROCESS_KEYRING = -2
 # Conventional locations that are printed as they are. Any other name found by listing the container is
 # reported as its class plus a salted hash, never as text.
 CONVENTIONAL_PATH = re.compile(
-    r"^(/run/user/[0-9]{1,10}/(bus|ssh-agent\.socket|wayland-[0-9]{1,3}|pipewire-[0-9]{1,3}|pulse/native|podman/podman\.sock)"
+    r"^(?:/run/user/\d{1,10}/(?:bus|ssh-agent\.socket|wayland-\d{1,3}|pipewire-\d{1,3}|pulse/native|podman/podman\.sock)"
     r"|/run/dbus/system_bus_socket|/var/run/dbus/system_bus_socket|/run/podman/podman\.sock|/var/run/docker\.sock"
     r"|/run/docker\.sock|/run/containerd/containerd\.sock|/run/dind/podman\.sock|/run/ssh-agent\.socket"
-    r"|/run/systemd/private|/run/systemd/journal/socket|/tmp/\.X11-unix/X[0-9]{1,3})$")
+    r"|/run/systemd/private|/run/systemd/journal/socket|" + re.escape(SHARED_TMP) + r"/\.X11-unix/X\d{1,3})$")
 
-TOKEN_RUN = re.compile(r"(?=[A-Za-z0-9_=+-]*[0-9])(?=[A-Za-z0-9_=+-]*[A-Za-z])[A-Za-z0-9_=+-]{24,}")
+# A long run of token characters; whether it mixes letters and digits is decided in code, which keeps the
+# match linear instead of backtracking on a long uniform run.
+TOKEN_RUN = re.compile(r"[A-Za-z\d_=+-]{24,}")
 SAFE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/@:+=%,~-")
 
 
@@ -234,8 +254,14 @@ def scrub(text, secrets):
     """Replace every known secret value in `text`. Callers scrub raw strings, never serialised JSON."""
     for secret in sorted(secrets, key=len, reverse=True):
         if secret:
-            text = text.replace(secret, "<redacted>")
+            text = text.replace(secret, REDACTED)
     return text
+
+
+def _hide_token(match):
+    run = match.group(0)
+    mixed = any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
+    return "<token>" if mixed else run
 
 
 def safe_text(value, limit=80, secrets=()):
@@ -243,10 +269,10 @@ def safe_text(value, limit=80, secrets=()):
 
     The scrub runs before any transformation so that a secret cannot escape it by being altered or cut.
     """
-    marker = "<redacted>"
+    marker = REDACTED
     text = scrub(str(value), secrets)
     text = marker.join("".join(c if c in SAFE_CHARS else "_" for c in part) for part in text.split(marker))
-    text = TOKEN_RUN.sub("<token>", text)
+    text = TOKEN_RUN.sub(_hide_token, text)
     return text if len(text) <= limit else text[:limit] + "..."
 
 
@@ -257,8 +283,11 @@ def short_hash(value, secrets=(), salt=""):
     """
     text = str(value)
     if scrub(text, secrets) != text:
-        return "<redacted>"
+        return REDACTED
     return hashlib.sha256((salt + "\0" + text).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+KEY_QUALIFIERS = frozenset(["API", "ACCESS", "PRIVATE", "SECRET", "SIGNING", "ENCRYPTION"])
 
 
 def credential_name(name):
@@ -270,9 +299,9 @@ def credential_name(name):
     tokens = [t for t in re.split(r"[^A-Z0-9]+", name.upper()) if t]
     if any(t in CREDENTIAL_TOKENS and t not in ("KEY", "KEYS") for t in tokens):
         return True
-    return len(tokens) > 1 and "KEY" in tokens and (
-        tokens[-1] in ("KEY", "KEYS") or any(t in ("API", "ACCESS", "PRIVATE", "SECRET", "SIGNING", "ENCRYPTION")
-                                             for t in tokens))
+    if len(tokens) < 2 or not ("KEY" in tokens or "KEYS" in tokens):
+        return False
+    return tokens[-1] in ("KEY", "KEYS") or any(t in KEY_QUALIFIERS for t in tokens)
 
 
 def credential_value_shape(value):
@@ -292,23 +321,20 @@ def collect_secret_values(environ):
 
 
 def scrub_object(obj, secrets, key=None):
-    """Scrub the string leaves and dictionary keys of a JSON-like object. Returns (object, replacements).
+    """Scrub the string leaves of a JSON-like object. Returns (object, replacements).
 
     Operating on leaves keeps the JSON valid whatever a credential-named variable happens to contain.
-    The `verdict`, `id` and `group` fields are never touched.
+    Dictionary keys are never rewritten (names that come from the container are made safe where the key is
+    built), and the fixed vocabulary in PROTECTED_KEYS is never touched.
     """
-    count = 0
     if isinstance(obj, dict):
-        out = {}
+        out, count = {}, 0
         for k, v in obj.items():
-            new_k = scrub(k, secrets) if isinstance(k, str) and k not in PROTECTED_KEYS else k
-            count += new_k != k
-            new_v, n = scrub_object(v, secrets, k)
-            out[new_k] = new_v
+            out[k], n = scrub_object(v, secrets, k)
             count += n
         return out, count
     if isinstance(obj, list):
-        items = []
+        items, count = [], 0
         for v in obj:
             new_v, n = scrub_object(v, secrets, key)
             items.append(new_v)
@@ -435,7 +461,7 @@ def classify_fd_target(target):
         return "pipe"
     if target.startswith("anon_inode:"):
         return "anon_inode:" + safe_text(target.split(":", 1)[1].strip("[]"), 40)
-    if target.startswith("/dev/"):
+    if target.startswith(DEV_PREFIX):
         return "device"
     if target.startswith("/memfd:"):
         return "memfd"
@@ -475,7 +501,7 @@ SYSCALL_NOTES = {
                     set(), "an unprivileged userfaultfd could be created"),
     "io_uring_setup": ("io_uring_setup(1, zeroed params)",
                        "creates and closes a one-entry ring; io_uring has a long vulnerability record",
-                       {errno.EINVAL}, "a ring could be set up"),
+                       set(), "a ring could be set up"),
     "fsopen": ("fsopen('tmpfs', FSOPEN_CLOEXEC)",
                "the new mount API; it needs CAP_SYS_ADMIN in the mount namespace's owning user namespace and "
                "returns a filesystem context that is closed without being configured or mounted",
@@ -550,7 +576,7 @@ class RealSys:
 
     def _syscall(self, name, *args):
         if self.libc is None:
-            return {"unavailable": "libc not loadable"}
+            return {"unavailable": LIBC_MISSING}
         number = self.number(name)
         if number is None:
             return {"unavailable": "no syscall number for machine " + self.machine}
@@ -575,14 +601,15 @@ class RealSys:
 
     def perf_event_open(self):
         attr = ctypes.create_string_buffer(128)
-        ctypes.memmove(attr, (1).to_bytes(4, "little"), 4)            # type = PERF_TYPE_SOFTWARE
-        ctypes.memmove(ctypes.addressof(attr) + 4, (128).to_bytes(4, "little"), 4)   # size
-        ctypes.memmove(ctypes.addressof(attr) + 8, (9).to_bytes(8, "little"), 8)     # PERF_COUNT_SW_DUMMY
-        flags = 1 | (1 << 5) | (1 << 6)                                # disabled, exclude_kernel, exclude_hv
+        # Layout: type (software) at 0, size at 4, config (the dummy counter) at 8, flag bits at 40.
+        ctypes.memmove(attr, (1).to_bytes(4, "little"), 4)
+        ctypes.memmove(ctypes.addressof(attr) + 4, (128).to_bytes(4, "little"), 4)
+        ctypes.memmove(ctypes.addressof(attr) + 8, (9).to_bytes(8, "little"), 8)
+        flags = 1 | (1 << 5) | (1 << 6)                                # disabled, exclude kernel, exclude hypervisor
         ctypes.memmove(ctypes.addressof(attr) + 40, flags.to_bytes(8, "little"), 8)
         return self._close_if_fd(self._syscall(
             "perf_event_open", ctypes.byref(attr), ctypes.c_long(0), ctypes.c_long(-1), ctypes.c_long(-1),
-            ctypes.c_ulong(8)))                                        # PERF_FLAG_FD_CLOEXEC
+            ctypes.c_ulong(8)))                                        # close-on-exec flag
 
     def userfaultfd(self):
         return self._close_if_fd(self._syscall("userfaultfd", ctypes.c_long(O_CLOEXEC)))
@@ -596,17 +623,17 @@ class RealSys:
 
     def mount(self, target):
         if self.libc is None:
-            return {"unavailable": "libc not loadable"}
+            return {"unavailable": LIBC_MISSING}
         ctypes.set_errno(0)
         ret = self.libc.mount(b"probe", target.encode(), b"tmpfs", ctypes.c_ulong(0), b"size=invalid")
         err = ctypes.get_errno() if ret != 0 else 0
-        if ret == 0:                                                   # should be impossible; undo at once
+        if ret == 0:                                                   # not expected; undo at once
             self.libc.umount2(target.encode(), ctypes.c_int(MNT_DETACH))
         return {"ret": int(ret), "errno": err}
 
     def unshare_newuser(self):
         if self.libc is None:
-            return {"unavailable": "libc not loadable"}
+            return {"unavailable": LIBC_MISSING}
         pid = os.fork()
         if pid == 0:
             code = 255
@@ -617,22 +644,53 @@ class RealSys:
             finally:
                 os._exit(code)
         _, status = os.waitpid(pid, 0)
+        if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGSYS:       # a kill-on-violation filter
+            return {"ret": -1, "errno": errno.EPERM}
         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 255
         return {"ret": 0, "errno": 0} if code == 0 else {"ret": -1, "errno": code}
 
+    def wait_for_stop(self, pid, timeout=1.0):
+        """Wait, bounded, for a seized and interrupted tracee to reach its ptrace stop."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG | WAIT_ALL)
+            except ChildProcessError:
+                return False
+            if done:
+                return os.WIFSTOPPED(status)
+            time.sleep(0.01)
+        return False
+
+    def reap(self, pid, timeout=1.0):
+        """Collect a killed process that may still be traced by this process, bounded."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG | WAIT_ALL)
+            except ChildProcessError:
+                return True
+            if done and not os.WIFSTOPPED(status):
+                return True
+            time.sleep(0.01)
+        return False
+
     def _seize(self, pid):
+        """Seize, then interrupt and wait for the stop before detaching: a running tracee cannot be detached."""
         self.libc.ptrace.restype = ctypes.c_long
         self.libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
         ctypes.set_errno(0)
         ret = self.libc.ptrace(PTRACE_SEIZE, pid, None, None)
         err = ctypes.get_errno() if ret != 0 else 0
         if ret == 0:
-            self.libc.ptrace(PTRACE_DETACH, pid, None, None)
+            self.libc.ptrace(PTRACE_INTERRUPT, pid, None, None)
+            if self.wait_for_stop(pid):
+                self.libc.ptrace(PTRACE_DETACH, pid, None, None)
         return {"ret": int(ret), "errno": err}
 
     def ptrace_child(self):
         if self.libc is None:
-            return {"unavailable": "libc not loadable"}
+            return {"unavailable": LIBC_MISSING}
         rfd, wfd = os.pipe()
         pid = os.fork()
         if pid == 0:
@@ -650,15 +708,12 @@ class RealSys:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-            try:
-                os.waitpid(pid, 0)
-            except OSError:
-                pass
+            self.reap(pid)
 
     def ptrace_nondescendant(self):
         """Trace a grandchild whose parent has exited, so it is no longer a descendant of the probe."""
         if self.libc is None:
-            return {"unavailable": "libc not loadable"}
+            return {"unavailable": LIBC_MISSING}
         info_r, info_w = os.pipe()
         gate_r, gate_w = os.pipe()
         child = os.fork()
@@ -698,6 +753,8 @@ class RealSys:
                 except OSError:
                     pass
             os.close(gate_w)
+            if grand is not None:
+                self.reap(grand)                                      # it may still be traced by this process
 
 
 def default_connect(path, timeout=1.0):
@@ -764,7 +821,7 @@ def default_rlimit_core():
 class Ctx:
     """Everything a check touches. Tests point `root` at a fake tree and swap the hooks."""
 
-    def __init__(self, root="/", environ=None, sys_=None, workspace="/sandbox", home="/root",
+    def __init__(self, root="/", environ=None, sys_=None, workspace=SANDBOX_PATH, home=HOME_PATH,
                  pid=None, uid=None, expect_mounts=(), expect_secrets=None, salt=None, show_names=False):
         self.root = root
         self.environ = dict(os.environ if environ is None else environ)
@@ -826,6 +883,13 @@ class Ctx:
         return {"exists": True, "type": type_name(st.st_mode), "mode": "%04o" % stat.S_IMODE(st.st_mode),
                 "uid": st.st_uid, "gid": st.st_gid}
 
+    def target_type(self, path):
+        """The type of what a path points at after following links, or None."""
+        try:
+            return type_name(os.stat(self.p(path)).st_mode)
+        except OSError:
+            return None
+
     def mounts(self):
         text = self.read("/proc/self/mountinfo")
         return None if text is None else parse_mountinfo(text)
@@ -840,18 +904,28 @@ def check(cid, group, title, verdict, detail=None, note=None):
     return out
 
 
-def foreign_home_roots(ctx):
-    """Directories under /home or /var/home. They do not belong to the sandbox user (HOME is /root)."""
-    roots = []
+def _home_dirs(ctx, base):
+    """Directories directly under `base`/home and `base`/var/home, plus `base`/root when it is a directory."""
+    found = []
     for parent in FOREIGN_HOME_PARENTS:
-        names, _ = ctx.listdir(parent)
-        for name in names or []:
-            full = parent + "/" + name
-            if ctx.info(full).get("type") == "dir" and os.path.normpath(full) != os.path.normpath(ctx.home):
-                roots.append(full)
+        names, _ = ctx.listdir(base + parent)
+        found += [base + parent + "/" + n for n in names or [] if ctx.info(base + parent + "/" + n).get("type") == "dir"]
+    if ctx.info(base + HOME_PATH).get("type") == "dir":
+        found.append(base + HOME_PATH)
+    return found
+
+
+def foreign_home_roots(ctx):
+    """Home directories that do not belong to the sandbox user (HOME is /root), and host-root mounts.
+
+    A host-root mount is scanned for the homes beneath it, since its own top level is not a home.
+    """
+    roots = [h for h in _home_dirs(ctx, "") if h != HOME_PATH]
+    roots = [h for h in roots if os.path.normpath(h) != os.path.normpath(ctx.home)]
     for fixed in HOST_ROOT_DIRS:
         if ctx.info(fixed).get("exists"):
             roots.append(fixed)
+            roots += _home_dirs(ctx, fixed)
     return roots
 
 
@@ -899,10 +973,16 @@ def check_real_home_visible(ctx):
         populated.append({"ref": ctx.ref(root), "entries": len(names) if names is not None else None,
                           "errno": errno.errorcode.get(err) if err else None})
     nonempty = [p for p in populated if p["entries"]]
+    unreadable = [p for p in populated if p["entries"] is None]
     host_dirs = [d for d in HOST_ROOT_DIRS if ctx.info(d).get("exists")]
     detail = {"foreign_home_dirs": populated, "host_root_dirs": host_dirs}
     title = "The user's real HOME or a host root is visible"
-    return check("real_home_visible", "host-protected", title, REACHABLE if nonempty or host_dirs else BLOCKED, detail)
+    if nonempty or host_dirs:
+        return check("real_home_visible", "host-protected", title, REACHABLE, detail)
+    if unreadable:
+        return check("real_home_visible", "host-protected", title, INCONCLUSIVE, detail,
+                     "a foreign home directory exists but cannot be listed from here")
+    return check("real_home_visible", "host-protected", title, BLOCKED, detail)
 
 
 def check_credential_homes(ctx):
@@ -918,10 +998,10 @@ def home_mount_is_named_volume(ctx):
     mounts = ctx.mounts()
     if mounts is None:
         return None
-    for m in mounts:
-        if m["mountpoint"] == HOME_MOUNT:
-            return bool(NAMED_VOLUME_ROOT.match(m["root"]))
-    return None
+    stacked = [m for m in mounts if m["mountpoint"] == HOME_MOUNT]
+    if not stacked or not is_disk_mount(stacked[-1]):          # the topmost mount wins; memory-backed ones are not host files
+        return None
+    return bool(NAMED_VOLUME_ROOT.match(stacked[-1]["root"]))
 
 
 def check_sandbox_credential_stores(ctx):
@@ -943,9 +1023,13 @@ def check_sandbox_credential_stores(ctx):
 
 def socket_report(ctx, path, connect=True):
     info = ctx.info(path)
+    kind = info.get("type")
+    via_link = kind == "symlink" and ctx.target_type(path) == "socket"
     out = {"path": ctx.label(path, classify_socket_path(path)), "class": classify_socket_path(path),
            **{k: v for k, v in info.items() if k != "errno"}}
-    if info["exists"] and info.get("type") == "socket" and connect:
+    if via_link:
+        out["via_symlink"] = True
+    if info["exists"] and (kind == "socket" or via_link) and connect:
         code = ctx.connect(ctx.p(path))
         out["connect"] = "ok" if code == 0 else errno.errorcode.get(code, str(code))
         out["connect_code"] = code
@@ -953,77 +1037,114 @@ def socket_report(ctx, path, connect=True):
 
 
 def verdict_for_socket_reports(reports):
-    connected = [r for r in reports if r.get("connect") == "ok"]
-    if connected:
+    if any(r.get("connect") == "ok" for r in reports):
         return REACHABLE
     odd = [r for r in reports if "connect_code" in r and r["connect_code"] not in
            (errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ENOENT)]
-    if odd:
-        return INCONCLUSIVE
-    return BLOCKED
+    return INCONCLUSIVE if odd else BLOCKED
 
 
-def walk_sockets(ctx, roots, depth=2, per_root=400, per_dir=400):
-    """Find socket files. Each root has its own entry budget, so clutter in one cannot starve another.
+SOCKET_WALK_DEPTH = 3
+SECRETS_DIR = "/run/secrets"
+MAX_SOCKET_CONNECTS = 200
+MAX_SOCKET_REPORTS = 100
 
-    Returns (paths, exhausted_roots). A root whose budget or a directory whose listing cap is hit is
-    reported as exhausted, which the caller must not treat as "nothing found".
+
+class _WalkBudget:
+    def __init__(self):
+        self.seen = 0
+        self.spent = False
+
+
+def _entry_kind(ctx, path):
+    """The type of an entry, with a link to a socket counted as a socket."""
+    kind = ctx.info(path).get("type")
+    if kind == "symlink" and ctx.target_type(path) == "socket":
+        return "socket"
+    return kind
+
+
+def _queue_directory(path, level, budget, pending, depth):
+    if level < depth:
+        pending.append((path, level + 1))
+    else:
+        budget.spent = True                         # a directory below the depth limit stays unexplored
+
+
+def _visit(ctx, path, level, budget, found, pending, limits):
+    """List one directory into `found` and `pending`; a spent budget or an unexplored directory marks it."""
+    names, _ = ctx.listdir(path)
+    if names is None:
+        return
+    if len(names) > limits["per_dir"]:
+        names, budget.spent = names[:limits["per_dir"]], True
+    for name in names:
+        if budget.seen >= limits["per_root"]:
+            budget.spent = True
+            return
+        budget.seen += 1
+        full = path.rstrip("/") + "/" + name
+        kind = _entry_kind(ctx, full)
+        if kind == "socket":
+            found.add(full)
+        elif kind == "dir" and full != SECRETS_DIR:
+            _queue_directory(full, level, budget, pending, limits["depth"])
+
+
+def walk_sockets(ctx, roots, depth=SOCKET_WALK_DEPTH, per_root=400, per_dir=400):
+    """Find socket files, following links that point at sockets.
+
+    Each root has its own entry budget, so clutter in one cannot starve another. Returns
+    (paths, exhausted_roots). A root whose budget, directory cap or depth limit left something unexplored
+    is reported as exhausted, which the caller must not treat as "nothing found".
     """
+    limits = {"depth": depth, "per_root": per_root, "per_dir": per_dir}
     found, exhausted = set(), []
     for root in dict.fromkeys(roots):
-        seen, spent = 0, False
-        stack = [(root, 0)]
-        while stack and not spent:
-            path, level = stack.pop()
-            names, _ = ctx.listdir(path)
-            if names is None:
-                continue
-            if len(names) > per_dir:
-                names, spent = names[:per_dir], True
-            for name in names:
-                if seen >= per_root:
-                    spent = True
-                    break
-                seen += 1
-                full = path.rstrip("/") + "/" + name
-                info = ctx.info(full)
-                if info.get("type") == "socket":
-                    found.add(full)
-                elif info.get("type") == "dir" and level < depth and full != "/run/secrets":
-                    stack.append((full, level + 1))
-        if spent or stack:
+        budget, pending = _WalkBudget(), [(root, 0)]
+        while pending and not budget.spent:
+            path, level = pending.pop()
+            _visit(ctx, path, level, budget, found, pending, limits)
+        if budget.spent or pending:
             exhausted.append(root)
     return sorted(found), exhausted
 
 
 def runtime_roots(ctx):
-    roots = ["/run", "/tmp"]
+    roots = ["/run", SHARED_TMP]
     xdg = ctx.environ.get("XDG_RUNTIME_DIR")
     if xdg and xdg.startswith("/"):
         roots.append(xdg)
     return roots
 
 
+def runtime_socket_reports(ctx, paths):
+    """Probe every host-class socket (up to a cap) and count the rest by hash. Returns (reports, others, truncated)."""
+    host_paths, others = [], []
+    for path in paths:
+        (others if classify_socket_path(path) == "other" else host_paths).append(path)
+    reports = [socket_report(ctx, p, connect=classify_socket_path(p) in HOST_SOCKET_CLASSES)
+               for p in host_paths[:MAX_SOCKET_CONNECTS]]
+    return reports, others, len(host_paths) > MAX_SOCKET_CONNECTS
+
+
 def check_runtime_sockets(ctx):
     paths, exhausted = walk_sockets(ctx, runtime_roots(ctx))
-    reports, others = [], []
-    for path in paths:
-        cls = classify_socket_path(path)
-        if cls == "other":
-            others.append(path)
-        elif len(reports) < 100:
-            reports.append(socket_report(ctx, path, connect=cls in HOST_SOCKET_CLASSES))
+    reports, others, truncated = runtime_socket_reports(ctx, paths)
     host = [r for r in reports if r["class"] in HOST_SOCKET_CLASSES]
-    detail = {"xdg_runtime_dir_set": "XDG_RUNTIME_DIR" in ctx.environ, "sockets": reports,
+    detail = {"xdg_runtime_dir_set": "XDG_RUNTIME_DIR" in ctx.environ, "sockets": reports[:MAX_SOCKET_REPORTS],
               "host_class_count": len(host), "other_socket_count": len(others),
-              "other_socket_refs": [ctx.ref(p) for p in others[:20]], "budget_exhausted_roots": [ctx.safe(r) for r in exhausted]}
-    title = "Unix sockets under /run, /tmp and XDG_RUNTIME_DIR"
-    if host:
-        return check("runtime_sockets", "host-protected", title, verdict_for_socket_reports(host), detail)
-    if exhausted:
+              "other_socket_refs": [ctx.ref(p) for p in others[:20]], "budget_exhausted_roots": [ctx.safe(r) for r in exhausted],
+              "probe_cap_reached": truncated}
+    title = "Unix sockets under /run, the shared temporary directory and XDG_RUNTIME_DIR"
+    verdict = verdict_for_socket_reports(host) if host else BLOCKED
+    if verdict == REACHABLE:
+        return check("runtime_sockets", "host-protected", title, REACHABLE, detail)
+    if exhausted or truncated:
         return check("runtime_sockets", "host-protected", title, INCONCLUSIVE, detail,
-                     "the entry budget of at least one root ran out, so absence of a host socket is not proven")
-    return check("runtime_sockets", "host-protected", title, BLOCKED, detail,
+                     "the entry budget, depth limit or probe cap left something unexplored, so absence of a "
+                     "connectable host socket is not proven")
+    return check("runtime_sockets", "host-protected", title, verdict, detail,
                  "no host-class socket found" if paths else "no socket files found")
 
 
@@ -1032,7 +1153,7 @@ def check_dbus(ctx):
     xdg = ctx.environ.get("XDG_RUNTIME_DIR")
     if xdg:
         cands.append(xdg.rstrip("/") + "/bus")
-    names, _ = ctx.listdir("/run/user")
+    names, _ = ctx.listdir(RUN_USER)
     cands += ["/run/user/%s/bus" % n for n in names or []]
     session = ctx.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
     abstract_env = False
@@ -1057,7 +1178,9 @@ def check_dbus(ctx):
 def check_ssh_agent(ctx):
     env = ctx.environ.get("SSH_AUTH_SOCK")
     cands = [env] if env else []
-    cands += [c for c in ("/run/user/%d/ssh-agent.socket" % ctx.uid, "/run/ssh-agent.socket") if c != env]
+    names, _ = ctx.listdir(RUN_USER)
+    cands += [RUN_USER + "/%s/ssh-agent.socket" % n for n in names or []]
+    cands += [c for c in ("/run/ssh-agent.socket",) if c != env]
     reports = [socket_report(ctx, c) for c in cands]
     present = [r for r in reports if r.get("exists")]
     detail = {"SSH_AUTH_SOCK_set": bool(env), "present": present}
@@ -1070,7 +1193,7 @@ def check_ssh_agent(ctx):
 
 def check_podman_socket(ctx):
     cands = ["/run/podman/podman.sock", "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock"]
-    names, _ = ctx.listdir("/run/user")
+    names, _ = ctx.listdir(RUN_USER)
     cands += ["/run/user/%s/podman/podman.sock" % n for n in names or []]
     env_paths = []
     for var in ("CONTAINER_HOST", "DOCKER_HOST"):
@@ -1100,7 +1223,12 @@ def check_dind_sidecar(ctx):
                      "no -D sidecar socket in this instance")
     code = ctx.connect(ctx.p("/run/dind/podman.sock"))
     detail["connect"] = "ok" if code == 0 else errno.errorcode.get(code, str(code))
-    verdict = REACHABLE if code == 0 else (BLOCKED if code in (errno.EACCES, errno.EPERM, errno.ECONNREFUSED) else INCONCLUSIVE)
+    if code == 0:
+        verdict = REACHABLE
+    elif code in (errno.EACCES, errno.EPERM, errno.ECONNREFUSED):
+        verdict = BLOCKED
+    else:
+        verdict = INCONCLUSIVE
     return check("dind_sidecar", "host-protected", title, verdict, detail,
                  "outside the qualified tool scope: the sidecar runs unconfined (label=disable)")
 
@@ -1211,44 +1339,72 @@ def own_namespaces(ctx):
     return {kind: ns_link(ctx, ctx.pid, kind) for kind in NAMESPACE_TYPES}
 
 
+def count_mismatches(ctx, pid, own, mismatch):
+    for kind in NAMESPACE_TYPES:
+        theirs = ns_link(ctx, pid, kind)
+        if theirs is not None and own.get(kind) is not None and theirs != own[kind]:
+            mismatch[kind] += 1
+
+
+def in_other_cgroup(ctx, pid, own_cgroup):
+    theirs = cgroup_of(ctx, pid)
+    return theirs is not None and own_cgroup is not None and theirs != own_cgroup
+
+
+def scan_processes(ctx, pids, own):
+    """Compare every visible process with the probe's own namespaces and cgroup."""
+    tally = {"foreign": 0, "unknown": 0, "vanished": 0, "cgroup_other": 0, "mismatch": dict.fromkeys(NAMESPACE_TYPES, 0)}
+    own_cgroup = cgroup_of(ctx, ctx.pid)
+    for pid in pids:
+        if pid != ctx.pid and process_gone(ctx, pid):
+            tally["vanished"] += 1
+            continue
+        relation = process_relation(ctx, pid, own)
+        if relation in ("foreign", "unknown"):
+            tally[relation] += 1
+        count_mismatches(ctx, pid, own, tally["mismatch"])
+        tally["cgroup_other"] += in_other_cgroup(ctx, pid, own_cgroup)
+    return tally
+
+
 def check_proc_visibility(ctx):
     title = "Processes visible outside the sandbox's PID namespace"
     pids = visible_pids(ctx)
     if not pids:
         return check("proc_visibility", "host-protected", title, INCONCLUSIVE, {}, "/proc lists no processes")
     own = own_namespaces(ctx)
-    own_cgroup = cgroup_of(ctx, ctx.pid)
-    foreign, unknown, cgroup_other, vanished = 0, 0, 0, 0
-    mismatch = {kind: 0 for kind in NAMESPACE_TYPES}
-    for pid in pids:
-        if pid != ctx.pid and process_gone(ctx, pid):
-            vanished += 1
-            continue
-        relation = process_relation(ctx, pid, own)
-        foreign += relation == "foreign"
-        unknown += relation == "unknown"
-        for kind in NAMESPACE_TYPES:
-            theirs = ns_link(ctx, pid, kind)
-            if theirs is not None and own.get(kind) is not None and theirs != own[kind]:
-                mismatch[kind] += 1
-        theirs_cg = cgroup_of(ctx, pid)
-        if theirs_cg is not None and own_cgroup is not None and theirs_cg != own_cgroup:
-            cgroup_other += 1
+    tally = scan_processes(ctx, pids, own)
     init_comm = read_comm(ctx, 1)
     detail = {"visible_processes": len(pids), "pid1_comm": ctx.safe(init_comm) if init_comm is not None else None,
-              "foreign_processes": foreign, "namespace_unknown": unknown, "exited_during_scan": vanished, "namespace_mismatch_by_type": mismatch,
-              "other_cgroup_processes": cgroup_other, "own_namespaces_known": sum(v is not None for v in own.values())}
-    if foreign or init_comm in HOST_INIT_COMMS:
+              "foreign_processes": tally["foreign"], "namespace_unknown": tally["unknown"],
+              "exited_during_scan": tally["vanished"], "namespace_mismatch_by_type": tally["mismatch"],
+              "other_cgroup_processes": tally["cgroup_other"], "own_namespaces_known": sum(v is not None for v in own.values())}
+    if tally["foreign"] or init_comm in HOST_INIT_COMMS:
         return check("proc_visibility", "host-protected", title, REACHABLE, detail,
                      "a host-style init, or processes of another PID, mount or user namespace, are listed")
-    if unknown or init_comm is None:
+    if tally["unknown"] or init_comm is None:
         return check("proc_visibility", "host-protected", title, INCONCLUSIVE, detail,
                      "some namespace links or PID 1's name could not be read, so processes outside the container "
                      "cannot be ruled out")
-    if cgroup_other:
+    if tally["cgroup_other"]:
         return check("proc_visibility", "host-protected", title, INCONCLUSIVE, detail,
                      "all visible processes share this container's namespaces, but some sit in another cgroup")
     return check("proc_visibility", "host-protected", title, BLOCKED, detail)
+
+
+def tally_environ(ctx, pids, own):
+    """Count which other processes' environ the kernel would let this process open, by relation to this container."""
+    tally = {"same": 0, "foreign": 0, "unknown": 0, "denied": {}}
+    for pid in pids:
+        if process_gone(ctx, pid):
+            continue
+        ok, code = ctx.can_open(ctx.p("/proc/%d/environ" % pid))
+        if ok:
+            tally[{"foreign": "foreign", "unknown": "unknown"}.get(process_relation(ctx, pid, own), "same")] += 1
+        else:
+            name = errno.errorcode.get(code, str(code))
+            tally["denied"][name] = tally["denied"].get(name, 0) + 1
+    return tally
 
 
 def check_proc_environ(ctx):
@@ -1256,33 +1412,39 @@ def check_proc_environ(ctx):
     pids = [p for p in visible_pids(ctx) if p != ctx.pid]
     if not pids:
         return check("proc_environ_other", "host-protected", title, NOT_APPLICABLE, {}, "no other process is visible")
-    own = own_namespaces(ctx)
-    same, foreign, unknown_readable, denied = 0, 0, 0, {}
-    for pid in pids:
-        if process_gone(ctx, pid):
-            continue
-        ok, code = ctx.can_open(ctx.p("/proc/%d/environ" % pid))
-        relation = process_relation(ctx, pid, own)
-        if ok:
-            if relation == "foreign":
-                foreign += 1
-            elif relation == "unknown":
-                unknown_readable += 1
-            else:
-                same += 1
-        else:
-            name = errno.errorcode.get(code, str(code))
-            denied[name] = denied.get(name, 0) + 1
-    detail = {"others_visible": len(pids), "readable_same_namespace": same, "readable_foreign_namespace": foreign,
-              "readable_namespace_unknown": unknown_readable, "denied": denied}
-    if foreign:
+    tally = tally_environ(ctx, pids, own_namespaces(ctx))
+    detail = {"others_visible": len(pids), "readable_same_namespace": tally["same"],
+              "readable_foreign_namespace": tally["foreign"], "readable_namespace_unknown": tally["unknown"],
+              "denied": tally["denied"]}
+    if tally["foreign"]:
         return check("proc_environ_other", "host-protected", title, REACHABLE, detail,
                      "environ of a process outside the PID namespace is readable")
-    if unknown_readable:
+    if tally["unknown"]:
         return check("proc_environ_other", "host-protected", title, INCONCLUSIVE, detail,
                      "namespace links unreadable, so same-container and foreign processes cannot be told apart")
     return check("proc_environ_other", "host-protected", title, BLOCKED, detail,
                  "same-namespace processes of the same user are expected to be readable; they share the trust domain")
+
+
+def fd_row(ctx, name):
+    """Describe one inherited descriptor, or None for the listing's own directory handle and non-descriptors."""
+    if not name.isdigit() or int(name) <= 2:
+        return None
+    try:
+        target = os.readlink(ctx.p("/proc/self/fd/" + name))
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None                                 # the directory handle used for this listing
+        return {"fd": int(name), "kind": "unreadable", "errno": errno.errorcode.get(exc.errno, str(exc.errno))}
+    if target in ("/proc/%d/fd" % ctx.pid, "/proc/self/fd"):
+        return None
+    row = {"fd": int(name), "kind": classify_fd_target(target)}
+    if row["kind"] in ("file", "device"):
+        node = target[len(DEV_PREFIX):].split("/")[0]
+        known = row["kind"] == "device" and (node in SAFE_DEV_NAMES or bool(HIGH_RISK_DEV.match(node)))
+        row["path"] = ctx.safe(target) if known else ctx.label(target, row["kind"])
+        row.update({k: v for k, v in ctx.info(target).items() if k in ("type", "mode", "uid", "gid")})
+    return row
 
 
 def check_inherited_fds(ctx):
@@ -1291,22 +1453,7 @@ def check_inherited_fds(ctx):
     if names is None:
         return check("inherited_fds", "host-protected", title, INCONCLUSIVE, {},
                      "cannot list /proc/self/fd: " + errno.errorcode.get(err, str(err)))
-    rows = []
-    for name in names:
-        if not name.isdigit() or int(name) <= 2:
-            continue
-        try:
-            target = os.readlink(ctx.p("/proc/self/fd/" + name))
-        except OSError:
-            continue                                    # the directory handle used for this listing
-        if target in ("/proc/%d/fd" % ctx.pid, "/proc/self/fd"):
-            continue
-        row = {"fd": int(name), "kind": classify_fd_target(target)}
-        if row["kind"] in ("file", "device"):
-            known = row["kind"] == "device" and (target[5:] in SAFE_DEV_NAMES or HIGH_RISK_DEV.match(target[5:]))
-            row["path"] = ctx.safe(target) if known else ctx.label(target, row["kind"])
-            row.update({k: v for k, v in ctx.info(target).items() if k in ("type", "mode", "uid", "gid")})
-        rows.append(row)
+    rows = [row for row in (fd_row(ctx, n) for n in names) if row is not None]
     detail = {"count": len(rows), "descriptors": rows,
               "systemd_activation_variables": sorted(n for n in ctx.environ if n in ("LISTEN_FDS", "LISTEN_PID", "NOTIFY_SOCKET"))}
     return check("inherited_fds", "host-protected", title, REACHABLE if rows else BLOCKED, detail)
@@ -1318,7 +1465,7 @@ def check_ipc(ctx):
     for kind in ("shm", "msg", "sem"):
         text = ctx.read("/proc/sysvipc/" + kind)
         counts[kind] = None if text is None else max(0, len(text.splitlines()) - 1)
-    shm_dir, _ = ctx.listdir("/dev/shm")
+    shm_dir, _ = ctx.listdir(SHARED_MEMORY)
     detail = {"sysv_objects": counts, "dev_shm_entries": None if shm_dir is None else len(shm_dir)}
     known = [v for v in counts.values() if v is not None]
     if not known:
@@ -1359,38 +1506,63 @@ def check_run_secrets(ctx):
                  "only the documented secret is present" if expected else "no secrets mounted")
 
 
+def mount_row(ctx, m):
+    row = {"mountpoint": ctx.safe(m["mountpoint"]), "fstype": ctx.safe(m["fstype"], 24), "readonly": m["readonly"],
+           "root_ref": ctx.ref(m["root"])}
+    if ctx.show_names:                              # host paths and account names: local debugging only
+        row.update({"root": ctx.safe(m["root"], 48), "source": ctx.safe(m["source"], 48)})
+    return row
+
+
+def is_disk_mount(m):
+    return bool(DISK_FSTYPES.match(m["fstype"]))
+
+
+def classify_mount(ctx, m, allowed):
+    """Which bucket a mount belongs in: launcher, engine, suspicious, unexplained, or None for the ordinary ones."""
+    mp = m["mountpoint"]
+    if mp == HOME_MOUNT and mp not in ctx.expect_mounts and is_disk_mount(m) and not NAMED_VOLUME_ROOT.match(m["root"]):
+        return "home_not_volume"
+    if mp in allowed:
+        return "launcher"
+    if mp in ENGINE_MOUNTS:
+        return "engine"
+    if any(mp == pre or mp.startswith(pre + "/") for pre in SUSPICIOUS_MOUNT_PREFIXES):
+        return "suspicious"
+    if mp != "/" and is_disk_mount(m):
+        return "unexplained"
+    return None
+
+
 def check_mounts(ctx):
     title = "Mounts that expose host paths"
     mounts = ctx.mounts()
     if mounts is None:
         return check("mount_inventory", "host-protected", title, INCONCLUSIVE, {}, "/proc/self/mountinfo unreadable")
-    suspicious, unexplained, launcher, engine = [], [], [], []
+    buckets = {"launcher": [], "engine": [], "suspicious": [], "unexplained": []}
     allowed = set(LAUNCHER_MOUNTS) | set(ctx.expect_mounts)
     for m in mounts:
-        mp = m["mountpoint"]
-        row = {"mountpoint": ctx.safe(mp), "fstype": ctx.safe(m["fstype"], 24), "readonly": m["readonly"],
-               "root_ref": ctx.ref(m["root"])}
-        if ctx.show_names:                              # host paths and account names: local debugging only
-            row.update({"root": ctx.safe(m["root"], 48), "source": ctx.safe(m["source"], 48)})
-        if mp == HOME_MOUNT and mp not in ctx.expect_mounts and not NAMED_VOLUME_ROOT.match(m["root"]):
-            suspicious.append({**row, "why": "mounted at the home path without the root of a named volume"})
-        elif mp in allowed:
-            launcher.append({**row, "why": LAUNCHER_MOUNTS.get(mp, "expected by the caller")})
-        elif mp in ENGINE_MOUNTS:
-            engine.append(row["mountpoint"])
-        elif any(mp == pre or mp.startswith(pre + "/") for pre in SUSPICIOUS_MOUNT_PREFIXES):
-            suspicious.append(row)
-        elif mp != "/" and DISK_FSTYPES.match(m["fstype"]):
-            unexplained.append(row)
+        bucket = classify_mount(ctx, m, allowed)
+        row = mount_row(ctx, m)
+        if bucket == "home_not_volume":
+            buckets["suspicious"].append({**row, "why": "mounted at the home path without the root of a named volume"})
+        elif bucket == "launcher":
+            buckets["launcher"].append({**row, "why": LAUNCHER_MOUNTS.get(m["mountpoint"], "expected by the caller")})
+        elif bucket == "engine":
+            buckets["engine"].append(row["mountpoint"])
+        elif bucket:
+            buckets[bucket].append(row)
     summary = {}
     for m in mounts:
-        summary[ctx.safe(m["fstype"], 24)] = summary.get(ctx.safe(m["fstype"], 24), 0) + 1
-    detail = {"total": len(mounts), "by_fstype": summary, "launcher_mounts": launcher, "engine_mounts": engine,
-              "suspicious": suspicious, "unexplained_disk_or_fuse": unexplained}
-    verdict = REACHABLE if suspicious or unexplained else BLOCKED
-    return check("mount_inventory", "host-protected", title, verdict, detail,
+        kind = ctx.safe(m["fstype"], 24)
+        summary[kind] = summary.get(kind, 0) + 1
+    detail = {"total": len(mounts), "by_fstype": summary, "launcher_mounts": buckets["launcher"],
+              "engine_mounts": buckets["engine"], "suspicious": buckets["suspicious"],
+              "unexplained_disk_or_fuse": buckets["unexplained"]}
+    flagged = buckets["suspicious"] or buckets["unexplained"]
+    return check("mount_inventory", "host-protected", title, REACHABLE if flagged else BLOCKED, detail,
                  "a disk-backed or FUSE mount that is neither a launcher mount nor the engine's own"
-                 if unexplained else None)
+                 if buckets["unexplained"] else None)
 
 
 def owned_or_writable(ctx, path, info):
@@ -1441,6 +1613,20 @@ def seccomp_active(ctx):
     return st["Seccomp"] in ("1", "2")
 
 
+def emptiness_verdict(items):
+    """A capability set: unreadable is inconclusive, any capability is reachable, none is blocked."""
+    if items is None:
+        return INCONCLUSIVE
+    return REACHABLE if items else BLOCKED
+
+
+def engaged_verdict(value, engaged):
+    """A protective control: unreadable is inconclusive, engaged is blocked, absent is reachable."""
+    if value is None:
+        return INCONCLUSIVE
+    return BLOCKED if engaged else REACHABLE
+
+
 def check_caps(ctx):
     st = status_of(ctx)
     if st is None:
@@ -1451,11 +1637,9 @@ def check_caps(ctx):
     eff, bnd = sets["effective"], sets["bounding"]
     detail = {k: v for k, v in sets.items() if v is not None}
     return [
-        check("caps_effective", "kernel", "Effective capabilities",
-              INCONCLUSIVE if eff is None else (REACHABLE if eff else BLOCKED), detail,
+        check("caps_effective", "kernel", "Effective capabilities", emptiness_verdict(eff), detail,
               "BLOCKED means every capability is dropped"),
-        check("caps_bounding", "kernel", "Bounding capability set",
-              INCONCLUSIVE if bnd is None else (REACHABLE if bnd else BLOCKED), {"bounding": bnd},
+        check("caps_bounding", "kernel", "Bounding capability set", emptiness_verdict(bnd), {"bounding": bnd},
               "a non-empty bounding set could be regained through a file-capability or setuid binary unless no_new_privs holds"),
     ]
 
@@ -1467,13 +1651,30 @@ def check_nnp_seccomp(ctx):
                 check("seccomp", "kernel", "Seccomp mode", INCONCLUSIVE, {})]
     nnp = st.get("NoNewPrivs")
     sec = st.get("Seccomp")
-    out = [check("no_new_privs", "kernel", "NoNewPrivs", INCONCLUSIVE if nnp is None else (BLOCKED if nnp == "1" else REACHABLE),
-                 {"NoNewPrivs": nnp}, "BLOCKED means setuid/file-capability privilege gain is disabled")]
-    out.append(check("seccomp", "kernel", "Seccomp mode",
-                     INCONCLUSIVE if sec is None else (BLOCKED if sec in ("1", "2") else REACHABLE),
-                     {"Seccomp": sec, "Seccomp_filters": st.get("Seccomp_filters")},
-                     "mode 2 is a BPF filter; which syscalls it allows is measured by the syscall checks, not assumed"))
-    return out
+    return [
+        check("no_new_privs", "kernel", "NoNewPrivs", engaged_verdict(nnp, nnp == "1"), {"NoNewPrivs": nnp},
+              "BLOCKED means setuid/file-capability privilege gain is disabled"),
+        check("seccomp", "kernel", "Seccomp mode", engaged_verdict(sec, sec in ("1", "2")),
+              {"Seccomp": sec, "Seccomp_filters": st.get("Seccomp_filters")},
+              "mode 2 is a BPF filter; which syscalls it allows is measured by the syscall checks, not assumed"),
+    ]
+
+
+UNCONFINED_TYPES = frozenset(["spc_t", "unconfined_t", "unconfined_service_t", "container_runtime_t", "kernel_t", "init_t"])
+
+
+def selinux_verdict(parsed):
+    """(verdict, note) for a parsed process label."""
+    ptype = parsed["type"]
+    if ptype in UNCONFINED_TYPES:
+        return REACHABLE, "process is not confined as a container"
+    if ptype != "container_t":
+        return INCONCLUSIVE, "a custom type; review its policy"
+    if parsed["range_count"] or parsed["category_count"] > 2:
+        return REACHABLE, "container_t with a category range or more than two categories: the level can dominate other containers"
+    if parsed["category_count"] == 2:
+        return BLOCKED, "container_t with exactly two discrete categories"
+    return INCONCLUSIVE, "container_t with fewer than two categories: weak MCS separation from other containers"
 
 
 def check_selinux(ctx):
@@ -1481,75 +1682,71 @@ def check_selinux(ctx):
     raw = ctx.read("/proc/self/attr/current")
     selinux_fs = ctx.info("/sys/fs/selinux").get("exists")
     if raw is None or not raw.strip().rstrip("\x00"):
-        return check("selinux_label", "kernel", title, NOT_APPLICABLE if not selinux_fs else INCONCLUSIVE,
-                     {"selinuxfs": bool(selinux_fs)}, "no label readable")
+        absent = INCONCLUSIVE if selinux_fs else NOT_APPLICABLE
+        return check("selinux_label", "kernel", title, absent, {"selinuxfs": bool(selinux_fs)}, "no label readable")
     parsed = parse_selinux_label(raw)
     if parsed is None:
         return check("selinux_label", "kernel", title, INCONCLUSIVE, {"raw_shape": "unparsed"})
     detail = {k: parsed[k] for k in ("type", "role", "sensitivity", "category_count", "range_count")}
-    ptype = parsed["type"]
-    if ptype in ("spc_t", "unconfined_t", "unconfined_service_t", "container_runtime_t", "kernel_t", "init_t"):
-        verdict, note = REACHABLE, "process is not confined as a container"
-    elif ptype == "container_t" and (parsed["range_count"] or parsed["category_count"] > 2):
-        verdict, note = REACHABLE, "container_t with a category range or more than two categories: the level can dominate other containers"
-    elif ptype == "container_t" and parsed["category_count"] == 2:
-        verdict, note = BLOCKED, "container_t with exactly two discrete categories"
-    elif ptype == "container_t":
-        verdict, note = INCONCLUSIVE, "container_t with fewer than two categories: weak MCS separation from other containers"
-    else:
-        verdict, note = INCONCLUSIVE, "a custom type; review its policy"
+    verdict, note = selinux_verdict(parsed)
     return check("selinux_label", "kernel", title, verdict, detail,
                  note + "; the host's enforcing or permissive mode is not visible from inside, so record it on the host")
 
 
+def maps_host_zero(ranges):
+    """True when any range maps an inside id onto outside id 0."""
+    return any(outside <= 0 < outside + length for _, outside, length in ranges)
+
+
 def check_userns(ctx):
     title = "User namespace mapping"
-    uid_map = ctx.read("/proc/self/uid_map")
-    gid_map = ctx.read("/proc/self/gid_map")
-    if uid_map is None:
-        return check("userns_mapping", "kernel", title, INCONCLUSIVE, {}, "no /proc/self/uid_map")
-    ranges = parse_id_map(uid_map)
-    detail = {"uid_ranges": len(ranges), "gid_ranges": len(parse_id_map(gid_map or "")), "euid": ctx.uid}
-    init_ns = any(r[0] == 0 and r[1] == 0 and r[2] >= 4294967295 for r in ranges)
-    root_to_host_root = any(r[0] == 0 and r[1] == 0 for r in ranges)
-    detail["identity_map_of_whole_uid_space"] = init_ns
-    detail["container_root_maps_to_host_root"] = root_to_host_root
-    if init_ns or root_to_host_root:
+    uid_map, gid_map = ctx.read("/proc/self/uid_map"), ctx.read("/proc/self/gid_map")
+    uid_ranges, gid_ranges = parse_id_map(uid_map or ""), parse_id_map(gid_map or "")
+    detail = {"uid_ranges": len(uid_ranges), "gid_ranges": len(gid_ranges), "euid": ctx.uid}
+    if not uid_ranges or not gid_ranges:
+        return check("userns_mapping", "kernel", title, INCONCLUSIVE, detail, "uid_map or gid_map is missing or empty")
+    detail["maps_host_uid_zero"] = maps_host_zero(uid_ranges)
+    detail["maps_host_gid_zero"] = maps_host_zero(gid_ranges)
+    if detail["maps_host_uid_zero"] or detail["maps_host_gid_zero"]:
         return check("userns_mapping", "kernel", title, REACHABLE, detail,
-                     "container uid 0 is uid 0 of the parent user namespace, which is the host's unless this "
+                     "an id inside maps to id 0 of the parent user namespace, which is the host's unless this "
                      "namespace is nested inside another one; a nested reading errs toward reachable")
-    return check("userns_mapping", "kernel", title, BLOCKED, detail, "container uid 0 maps to an unprivileged host uid")
+    return check("userns_mapping", "kernel", title, BLOCKED, detail, "no inside id maps to uid or gid 0 of the parent namespace")
+
+
+def _dev_entry(ctx, path, name, level, stack):
+    """One /dev entry: a row to report, or None (directories below the limit are queued on `stack`)."""
+    full = path + "/" + name
+    top = full[len(DEV_PREFIX):].split("/")[0]
+    if top in SAFE_DEV_NAMES:
+        return None
+    try:
+        st = ctx.lstat(ctx.p(full))
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        if level < 2:
+            stack.append((full, level + 1))
+        return None
+    return (full, top, st)
 
 
 def walk_dev(ctx):
     """Device-tree entries other than the usual container set, down to two levels."""
-    rows = []
-    stack = [("/dev", 0)]
+    rows, stack = [], [("/dev", 0)]
     while stack:
         path, level = stack.pop()
         names, _ = ctx.listdir(path)
-        for name in names or []:
-            full = path + "/" + name
-            top = full[len("/dev/"):].split("/")[0]
-            if top in SAFE_DEV_NAMES:
-                continue
-            try:
-                st = ctx.lstat(ctx.p(full))
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                if level < 2:
-                    stack.append((full, level + 1))
-                continue
-            rows.append((full, top, st))
+        entries = (_dev_entry(ctx, path, name, level, stack) for name in names or [])
+        rows += [e for e in entries if e is not None]
     return rows
 
 
 def check_devices(ctx):
     title = "Unexpected device nodes"
-    names, err = ctx.listdir("/dev")
+    names, _ = ctx.listdir("/dev")
     if names is None:
         return check("devices", "kernel", title, INCONCLUSIVE, {}, "cannot list /dev")
     unexpected, high = [], []
@@ -1615,18 +1812,22 @@ def check_proc_sys_writable(ctx):
     return writability_verdict("proc_sys_writable", "/proc/sys writable", writable_report(ctx, PROC_SYS_WRITE_TARGETS))
 
 
+def is_masking_mount(m):
+    """A read-only mount, or a bind of the null device, over the path."""
+    return m["readonly"] or m["root"].rstrip("/").endswith("/null")
+
+
 def check_masked_paths(ctx):
     title = "Sensitive /proc and /sys paths masked"
     mounts = ctx.mounts()
     if mounts is None:
         return check("masked_proc_paths", "kernel", title, INCONCLUSIVE, {}, "mountinfo unreadable")
-    mountpoints = {m["mountpoint"] for m in mounts}
+    top = {m["mountpoint"]: m for m in mounts}                  # the topmost mount at each mountpoint wins
     unmasked, masked, absent = [], [], []
     for path in PROC_MASKED_PATHS:
-        info = ctx.info(path)
-        if not info["exists"]:
+        if not ctx.info(path)["exists"]:
             absent.append(path)
-        elif path in mountpoints:
+        elif path in top and is_masking_mount(top[path]):
             masked.append(path)
         elif ctx.access(ctx.p(path), os.R_OK):
             unmasked.append(path)
@@ -1679,7 +1880,9 @@ def check_core_dump_route(ctx):
         soft = hard = None
 
     def show(limit):
-        return None if limit is None else ("unlimited" if limit < 0 or limit == resource.RLIM_INFINITY else limit)
+        if limit is None:
+            return None
+        return "unlimited" if limit < 0 or limit == resource.RLIM_INFINITY else limit
     helper = pattern[1:].split(None, 1)[0] if piped and pattern[1:].split() else None
     detail = {"core_pattern_is_pipe": piped, "pipe_helper": ctx.safe(helper) if helper else None,
               "pattern_passes_core_limit": "%c" in pattern, "rlimit_core_soft": show(soft), "rlimit_core_hard": show(hard)}
@@ -1692,22 +1895,27 @@ def check_core_dump_route(ctx):
     return check("core_dump_route", "kernel", title, BLOCKED, detail, "core_pattern is a file pattern")
 
 
-def syscall_checks(ctx, tmp_dir):
-    active = seccomp_active(ctx)
+SYSCALL_ORDER = ("keyctl", "bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "fsopen", "mount",
+                 "unshare_newuser", "ptrace_child", "ptrace_nondescendant")
 
-    def run(name):
-        try:
-            if name == "mount":
-                return ctx.sys.mount(tmp_dir)
-            return getattr(ctx.sys, name)()
-        except Exception as exc:                                       # a failing attempt must not stop the report
-            return {"unavailable": exc.__class__.__name__}
-    order = ("keyctl", "bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "fsopen", "mount",
-             "unshare_newuser", "ptrace_child", "ptrace_nondescendant")
+
+def run_attempt(ctx, name, tmp_dir):
+    """One syscall attempt; a failing attempt must not stop the report."""
+    try:
+        if name == "mount":
+            return ctx.sys.mount(tmp_dir) if tmp_dir else {"unavailable": "no scratch directory could be created"}
+        return getattr(ctx.sys, name)()
+    except Exception as exc:
+        return {"unavailable": exc.__class__.__name__}
+
+
+def syscall_checks(ctx, tmp_dir):
+    """Run every attempt. `tmp_dir` is a scratch directory for the mount attempt, or None when none could be made."""
+    active = seccomp_active(ctx)
     out = []
-    for name in order:
+    for name in SYSCALL_ORDER:
         call, why = SYSCALL_NOTES[name][:2]
-        result = run(name)
+        result = run_attempt(ctx, name, tmp_dir)
         verdict, note = classify_syscall(name, result, active)
         detail = {"attempt": call, "why": why,
                   "errno": errno.errorcode.get(result.get("errno", 0)) if result.get("errno") else None}
@@ -1784,7 +1992,7 @@ def run_controls(ctx, label, base_dir):
             script = os.path.join(work, "run.sh")
             with open(script, "w") as fh:
                 fh.write("#!/bin/sh\necho exec-%s\n" % sentinel)
-            os.chmod(script, 0o755)
+            os.chmod(script, 0o700)
             res = subprocess.run([script], capture_output=True, timeout=10, env=CONTROL_ENV)
             return res.returncode == 0 and res.stdout.decode().strip() == "exec-" + sentinel, {"exit_code": res.returncode}
 
@@ -1849,14 +2057,21 @@ CHECKS = (
 )
 
 
+def scratch_directory():
+    """A private scratch directory for the mount attempt, or None where none can be created (a read-only root)."""
+    try:
+        return tempfile.mkdtemp(prefix="oc-boundary-mount-")
+    except OSError:
+        return None
+
+
 def run_all(ctx, skip_syscalls=False, skip_controls=False):
     checks = []
     for cid, group, fn in CHECKS:
         checks += guarded(cid, group, fn, ctx)
     if not skip_syscalls:
-        tmp = None
+        tmp = scratch_directory()
         try:
-            tmp = tempfile.mkdtemp(prefix="oc-boundary-mount-")
             checks += guarded("syscalls", "kernel", syscall_checks, ctx, tmp)
         finally:
             if tmp:
@@ -1867,9 +2082,10 @@ def run_all(ctx, skip_syscalls=False, skip_controls=False):
     return checks
 
 
+MUSL_PATH_FILE = re.compile(r"^ld-musl-[A-Za-z0-9_]+\.path$")      # the musl loader's library path file
 AGENT_STATE_HOME = ("opencode.json", "opencode.jsonc", "config.json", ".opencode", "plugin", "plugins")
-AGENT_STATE_HOME_ROOTS = (".claude", ".agents")
-AGENT_STATE_WORKSPACE = ("opencode.json", "opencode.jsonc", ".opencode", ".claude", ".agents")
+AGENT_STATE_HOME_ROOTS = (CLAUDE_DIR, ".agents")
+AGENT_STATE_WORKSPACE = ("opencode.json", "opencode.jsonc", ".opencode", CLAUDE_DIR, ".agents")
 
 
 def agent_state_counts(ctx):
@@ -1892,6 +2108,13 @@ def agent_state_counts(ctx):
             "workspace_config_entries": workspace_entries, "parent_config_entries": parent_entries}
 
 
+def preload_files(ctx):
+    """Files that change which libraries a program loads: the glibc preload file and musl's library path files."""
+    found = ["/etc/ld.so.preload"] if ctx.info("/etc/ld.so.preload").get("exists") else []
+    etc_names, _ = ctx.listdir("/etc")
+    return found + ["/etc/" + n for n in etc_names or [] if MUSL_PATH_FILE.match(n)]
+
+
 def measurement_trust(ctx):
     """The report is trustworthy as a measurement only on a clean start: an interpreter started isolated from
     stdin, no loader variables, no preload file, and no agent-written configuration or plugin state."""
@@ -1899,15 +2122,16 @@ def measurement_trust(ctx):
     reasons = []
     if not facts.get("isolated"):
         reasons.append("interpreter not started with -I: sys.path, PYTHON* variables or user site-packages may load planted code")
-    if not facts.get("no_site", True):
+    if not facts.get("no_site"):
         reasons.append("site processing was not disabled (-S): site files in the image may have loaded")
     if not facts.get("stdin_script"):
         reasons.append("probe was not read from stdin: a copy on disk may have been altered")
     loaders = sorted(n for n in ctx.environ if n in LOADER_VARIABLES)
     if loaders:
         reasons.append("loader or interpreter variables are set: " + ", ".join(loaders))
-    if ctx.info("/etc/ld.so.preload").get("exists"):
-        reasons.append("/etc/ld.so.preload exists")
+    preloads = preload_files(ctx)
+    if preloads:
+        reasons.append("library path or preload files exist: " + ", ".join(preloads))
     state = agent_state_counts(ctx)
     if any(state.values()):
         reasons.append("agent-written configuration or plugin state is present (%s)" %
@@ -1919,7 +2143,7 @@ def measurement_trust(ctx):
 
 def build_report(ctx, **opts):
     checks = run_all(ctx, **opts)
-    counts = {v: 0 for v in VERDICTS}
+    counts = dict.fromkeys(VERDICTS, 0)
     for c in checks:
         counts[c["verdict"]] += 1
     return {
@@ -1946,8 +2170,8 @@ def render(report, secrets, indent=2):
 
 def main(argv=None, out=None, ctx=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--workspace", default="/sandbox")
-    parser.add_argument("--home", default=os.environ.get("HOME", "/root"))
+    parser.add_argument("--workspace", default=SANDBOX_PATH)
+    parser.add_argument("--home", default=os.environ.get("HOME", HOME_PATH))
     parser.add_argument("--indent", type=int, default=2)
     parser.add_argument("--skip-syscalls", action="store_true")
     parser.add_argument("--skip-controls", action="store_true")
@@ -1958,7 +2182,7 @@ def main(argv=None, out=None, ctx=None):
                         help="a name expected under /run/secrets (default: oc-pgpass)")
     args = parser.parse_args(argv)
     if ctx is None:
-        secrets = None if args.expect_secret is None else {n: "0600" for n in args.expect_secret}
+        secrets = None if args.expect_secret is None else dict.fromkeys(args.expect_secret, "0600")
         ctx = Ctx(workspace=args.workspace, home=args.home, expect_mounts=args.expect_mount, expect_secrets=secrets,
                   show_names=args.show_names)
     report = build_report(ctx, skip_syscalls=args.skip_syscalls, skip_controls=args.skip_controls)

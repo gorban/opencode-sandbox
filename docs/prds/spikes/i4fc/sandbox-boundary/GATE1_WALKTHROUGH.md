@@ -33,6 +33,7 @@ agent never reaches the host's credentials or state.
 | **Off limits: the kernel attack surface** | No relaxation of the documented container hardening: all capabilities dropped (`oc-sandbox:3134`), `no-new-privileges`, SELinux `container_t` with the MCS level, Podman's default seccomp profile, default masked and read-only `/proc` and `/sys`, rootless user namespace, no `--device`, no `--privileged`, no `--pid=host`, no `--userns` loosening, no added mounts. A tool is not enabled by loosening any of these. §4.4 decides whether to tighten the seccomp profile beyond the default. The probe's kernel group is the measurement. |
 | **Outside the qualified scope** | Docker-in-docker (`-D`). The sidecar runs unconfined (`label=disable`), with default capabilities, `/dev/fuse` and `/dev/net/tun` (`oc-sandbox:2791`), and the agent drives it through a `0666` socket (`oc-sandbox:2797`). An instance started with `-D` gets no qualified-tool status, and the picker or launch output says so. |
 | **Host integrations** | Which host-side integrations a qualified profile or managed worker gets is listed in §3.4. The host bridge (the `.bridge` spool under `/sandbox` and the host's `oc-bridge` timer, described in `docs/security.md`) is one of them; whether qualified profiles and managed workers mount and drain it is decided in §4.6. |
+| **Managed-mode interactive launch** | The public `oc-sandbox` in managed mode is a third profile between the ordinary launch and the batch workers (no forwarded keys, no proxy variables, a per-instance home volume, a read-only configuration mount, still sharing the pod with Chromium and the relays). BASELINE lists its differences; the qualification must cover it separately. |
 | **Not covered here** | Network. See the note at the top. The chrome-devtools MCP server and any other MCP, plugin or LSP tool are not built-in tools and need their own inventory. In an ordinary launch the image configures chrome-devtools (`oc-sandbox:2038-2049`), so its tools exist there, and upstream's default for a registered tool is to join the code-mode catalog (§2). A qualified profile keeps MCP tools off until each is measured. |
 
 A tool can send what it reads to the chosen model. That is accepted and stated in I4fc; it is why the
@@ -49,8 +50,9 @@ binary SHA-256 recorded in the [tool coverage walkthrough](../../i4f/stock-tool-
 row only, and the [coverage walkthrough](../../i4f/stock-tool-coverage/WALKTHROUGH.md) says other model
 rows need independent inventories. This section therefore adds the upstream source at tag `v2.3.0` of
 `anomalyco/opencode` (commit `a6b15d33`), read with `gh api`: `packages/core/src/tool/plugin/*.ts`,
-`packages/core/src/codemode/*`, `packages/core/src/tool/AGENTS.md`, and `packages/core/src/plugin/`, from which
-only `mcp-codemode-defaults.ts` is used (it sets MCP defaults and registers no tools). The real run must still list the
+`packages/core/src/codemode/*`, `packages/core/src/tool/AGENTS.md`, `packages/plugin-browser/src/tools.ts`, and
+`packages/core/src/plugin/`, from which `mcp-codemode-defaults.ts` (MCP defaults, no tools) and `internal.ts` (the list of
+built-in plugins, which registers the browser plugin) are used. The real run must still list the
 declared tools of the actual image, per model row, and compare the set and each declaration digest before
 anything below is enabled. The source says what *can* be declared; the capture says what *is*.
 
@@ -72,7 +74,7 @@ applies.
 | `skill` | local file | all models | Disabled until measured |
 | `webfetch` | network | all models | Disabled until measured, after the relay plan |
 | `websearch` | network, possibly provider-hosted | all models | Disabled until measured, after the relay plan |
-| `experimental_image_generate` | provider-hosted model call | on by default in 2.3.0 per `plugin/image-generate.ts`; `codemode: false` | Disabled; confirm it is not declared on any qualified row |
+| `experimental_image_generate` | provider-hosted model call | on by default in 2.3.0 per `plugin/image-generate.ts`, registered while the model catalog has an image model; `codemode: false` | Disabled; confirm it is not declared on any qualified row |
 | `todo` | local state | behind a flag (`plugin/todo.ts`) | Disabled until measured |
 | `subagent` | **meta-tool** (starts a child session) | all models; `codemode: false` | Disabled until measured |
 | `execute` | **meta-tool** (code mode) | declared in the synthetic capture | Disabled until measured |
@@ -80,6 +82,7 @@ applies.
 | `artifact_create`, `_read`, `_update`, `_delete` | persistent artifacts | behind a flag (`plugin/artifact.ts`), `codemode: true` | Disabled; reachable only through `execute` |
 | `opencode` namespace: `session_rename`, `session_move`, `worktree_create`, `worktree_list`, `worktree_remove`, `models` | OpenCode session and worktree control | `plugin/opencode.ts`, `codemode: true` | Disabled; reachable only through `execute` |
 | `list_mcp_resources`, `read_mcp_resource`, `watch_mcp_event` | MCP resources and events | `plugin/mcp-resource.ts`, `mcp-events.ts` (the latter behind a flag), `codemode: true` | Disabled; reachable only through `execute` |
+| `browser` namespace (including file upload and drop operations) | browser automation | registered for every launch by the built-in `BrowserPlugin` (`packages/core/src/plugin/internal.ts`, `packages/plugin-browser/src/tools.ts`); `codemode: true`, `permission: "browser"` | Disabled; reachable only through `execute` |
 | MCP server tools (chrome-devtools in the image) | external tool servers | tools default to `codemode: true` (`tool/AGENTS.md`); `packages/core/src/plugin/mcp-codemode-defaults.ts` lists only the servers it turns code mode off for | Disabled in a qualified profile |
 
 Why each wave-1 tool is first, and what must be measured before it is enabled:
@@ -157,7 +160,7 @@ boundary.
 qualify_sandbox_tools(commit, image, route):
     # Once per launcher change; read-only measurement, no new privileges.
     launch an instance through public `oc-sandbox`; do not start an agent turn
-    report = `podman exec -i <agent> python3 -I -S -B - < probe.py`        # BASELINE.md
+    report = `podman exec -i <agent> /usr/bin/python3 -I -S -B - < probe.py` # BASELINE.md
     require report.meta.measurement.trusted       # nothing wrong seen on the volumes; not an attestation
     verdicts = compare(report, expected_table[commit])                       # machine-readable copy of BASELINE.md
     inspect = podman inspect <agent>; require inspect agrees with report     # caps, seccomp, mounts, userns
@@ -191,7 +194,7 @@ serve_tool_call(call):                                         # at the route/re
 |---|---|
 | Stock binary declares a tool outside the approved set for that model family, or a declaration's digest changed | Refuse the request before any provider write. Name the tool in the launch output. No retry. |
 | A meta-tool (`execute`, `subagent`) is declared on a qualified row | Refuse the request before any provider write; the same rule as an unlisted tool. |
-| Model calls a tool that was not projected | Return a typed refusal result once. A second violation in the same turn ends the turn and holds the route. |
+| A response contains a tool call that was not projected | Refuse it at the route before it reaches the worker: no tool part is delivered, no continuation request is sent and no tool runs, the same as a hosted or undeclared response in the admitted fixtures (zero stock tool parts, unchanged job bytes). The route is held. |
 | Tool call touches a path the container cannot see or write | The kernel or mount denies it; the tool returns its ordinary error. This is a normal outcome, not a boundary failure, and no host data is read. |
 | Tool exceeds time, output or PID limits | Terminate, return a bounded error. The container's limits remain the backstop. |
 | Cancel, owner loss, stale route, selection change, provider disconnect, partial tool result | No further provider write or tool execution after revoke. Retire the owned worker, relay, holder and scratch. Keep unsettled usage or custody as an explicit hold, never a silent retry. This is the I4fc cancellation item, applied to each tool. |
@@ -273,7 +276,7 @@ to the default action (BASELINE, "Seccomp profile facts"). Whether to keep that 
 
 | Option | Pros | Cons | Time |
 |---|---|---|---|
-| **A. A custom seccomp profile (`--security-opt seccomp=<file>`) for the agent and managed workers: the default profile plus explicit denial of `keyctl`, `add_key` and `request_key`, and denial of `unshare` and `clone` with a new user namespace for managed workers. The flags of `clone3` live in a struct that seccomp cannot inspect, so the profile also makes `clone3` return `ENOSYS`, which glibc answers by falling back to `clone` (recommended)** | Independent of host sysctls and of the installed profile's version. The profile file lives in host-trusted state and its digest is checked at launch and by the probe. | A profile to maintain per `containers-common` release. Tools that build with user namespaces (bubblewrap, nested rootless Podman) stop working in managed workers, which is what `-D` and the sidecar are for. Programs that call `clone3` directly and do not fall back would fail. | 2 to 3 days |
+| **A. A custom seccomp profile (`--security-opt seccomp=<file>`) for the agent and managed workers: the default profile plus explicit denial of `keyctl`, `add_key` and `request_key`, and denial of `unshare` and `clone` with a new user namespace for managed workers. The flags of `clone3` live in a struct that seccomp cannot inspect, so the profile also makes `clone3` return `ENOSYS`, which libc runtimes answer by falling back to `clone` (recommended)** | Independent of host sysctls and of the installed profile's version. The profile file lives in host-trusted state and its digest is checked at launch and by the probe. | A profile to maintain per `containers-common` release. Tools that build with user namespaces (bubblewrap, nested rootless Podman) stop working in managed workers, which is what `-D` and the sidecar are for. Programs that call `clone3` directly and do not fall back would fail. The profile's action for a denied call must be an error return (`SCMP_ACT_ERRNO`), not a kill: the probe makes most attempts in its own process, and a kill action would end the run instead of reporting `blocked`. | 2 to 3 days |
 | B. A `--userns` mode for managed workers, measured as a spike | Changes the identity mapping at the kernel instead of denying calls. | Rootless Podman supports a narrower set of `--userns` modes than rootful, so feasibility and the effect on file ownership of the shared workspace must be measured first. Touches storage and relabelling. | Measure first, then 4 to 6 days |
 | C. Keep the default profile and record the measured verdicts | No new maintenance. The documented baseline is the contract. | The probe's `syscall_keyctl` and `syscall_unshare_newuser` stay host- and profile-dependent. | 0 |
 
@@ -328,8 +331,9 @@ systemd use the stubs in `tests/security.sh`.
 3. **Probe correctness (offline, exists).** [test_probe.py](test_probe.py): classifier, redaction (leaf
    scrubbing, names scrubbed before they are shortened), fake `/proc` and filesystem trees, a fake libc
    driving every `RealSys` cleanup path, sentinel values never printed, and a hostile-environment case
-   (untrusted measurement when not isolated or fed from disk). Mutation testing of the probe is part of
-   its review; the survivors recorded with this spike are the equivalent ones.
+   (untrusted measurement when not isolated or fed from disk). `mutation_check.py` and `mutations.json` in this
+   directory apply about 145 deliberate faults to the probe and require the tests to fail on each; the recorded
+   result, and the one mutation marked equivalent, are in BASELINE.md under "Test strength".
 4. **Inventory (offline and real).** The declared tool set and per-tool digests equal the pinned set for
    the binary **and model family**. A changed set, an alias, a case variant, a hosted tool item, or a
    meta-tool on a qualified row is refused with zero provider writes.
