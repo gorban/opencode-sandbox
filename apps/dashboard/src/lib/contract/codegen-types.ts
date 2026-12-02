@@ -151,29 +151,66 @@ const PROPERTY = new RegExp(String.raw`^ +(?:[A-Za-z_]\w*|"")\??:(?: ${TYPE})?$`
 const UNION_ROW = new RegExp(String.raw`^ +\| ${TYPE}$`);
 const CLOSER = /^ *\}>*;?$/;
 
+/** What the line grammar cannot see by itself: the braces that are open, the unions still waiting for rows, and the names already declared. */
+interface Structure {
+  depth: number;
+  awaiting: boolean[]; // awaiting[d]: at brace depth d, a head or property ended in `=`, `:` or `Array<` and its union rows are still coming
+  declared: Set<string>;
+}
+
+const count = (text: string, ch: string): number => text.split(ch).length - 1;
+
+/** The rules of position: a head only at the top, a property only inside an open object, a union row only after a line that awaits one, a name once. */
+function positionProblems(kind: 'head' | 'property' | 'union' | 'closer', name: string | undefined, bare: string, state: Structure, at: string): string[] {
+  const out: string[] = [];
+  if (kind === 'head' && state.depth > 0) out.push(`${at}: a declaration inside an open type`);
+  if (kind === 'head' && name !== undefined && state.declared.has(name)) out.push(`${at}: ${name} is declared twice`);
+  if (kind === 'property' && state.depth === 0) out.push(`${at}: a property outside an open interface or object type`);
+  if (kind === 'union' && !state.awaiting[state.depth]) out.push(`${at}: a union row with no union open`);
+  if (kind === 'closer' && state.depth === 0) out.push(`${at}: a closing brace with nothing open`);
+  if (name !== undefined) state.declared.add(name);
+  const start = state.depth;
+  const opens = count(bare, '{');
+  const closes = count(bare, '}');
+  state.depth = Math.max(0, start + opens - closes);
+  if (opens > closes) state.awaiting[state.depth] = false; // a new object type: nothing is waiting inside it yet
+  if (opens === 0 && closes === 0 && /[=:<]$/.test(bare)) state.awaiting[start] = true; // `=`, `:` and `Array<` each wait for a type, and a union may follow
+  else if (bare.endsWith(';') && opens <= closes) state.awaiting[state.depth] = false;
+  return out;
+}
+
 /**
  * What is wrong with the rendered text as TypeScript that only declares types. The names are already grammar-checked, so this is the
- * second line: every line fits the grammar above, each declared name is a known one, and every word is a keyword of the output, a
- * declared name, or a property name.
+ * second line: every line fits the grammar above and sits where the grammar allows it (positionProblems), each declared name is a
+ * known one and is declared once, every comment is a plain `// ` comment (no `///` directive, no `@ts-` pragma), and every word is a
+ * keyword of the output, a declared name, or a property name.
  */
 export function typesProblems(text: string, names: ReadonlySet<string>): string[] {
   const out: string[] = [];
+  const state: Structure = { depth: 0, awaiting: [], declared: new Set<string>() };
   if (text.includes('\r')) out.push('types.ts: a CR byte');
   text.split('\n').forEach((line, i) => {
     const at = `types.ts line ${i + 1}`;
-    if (line.startsWith('//') || line === '') return;
+    if (line === '') return;
+    if (line.startsWith('//')) {
+      if (!line.startsWith('// ') || line.includes('@ts-')) out.push(`${at}: a comment that is not a plain \`// \` comment (a triple-slash directive or a @ts- pragma)`);
+      return;
+    }
     const bare = line.replace(STRING_LITERAL, '""');
     const head = HEAD_TYPE.exec(bare) ?? HEAD_INTERFACE.exec(bare);
     if (head !== null) {
       if (!names.has(head[1]!)) out.push(`${at}: not a declaration of a known name`);
-    } else if (!PROPERTY.test(bare) && !UNION_ROW.test(bare) && !CLOSER.test(bare)) {
-      out.push(`${at}: not a declaration, a property, a union row or a closing brace`);
-    }
+      out.push(...positionProblems('head', head[1], bare, state, at));
+    } else if (PROPERTY.test(bare)) out.push(...positionProblems('property', undefined, bare, state, at));
+    else if (UNION_ROW.test(bare)) out.push(...positionProblems('union', undefined, bare, state, at));
+    else if (CLOSER.test(bare)) out.push(...positionProblems('closer', undefined, bare, state, at));
+    else out.push(`${at}: not a declaration, a property, a union row or a closing brace`);
     for (const word of bare.matchAll(/[A-Za-z_]\w*/g)) {
       const w = word[0];
       if (!WORDS.has(w) && !names.has(w) && !/^\??:/.test(bare.slice(word.index + w.length))) out.push(`${at}: the word ${w} is not part of a type declaration`);
     }
   });
+  if (state.depth > 0) out.push('types.ts: a type is still open at the end');
   return out;
 }
 

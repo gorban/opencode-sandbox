@@ -65,6 +65,9 @@ directory, read-write in its place, so the container cannot replace any ancestor
     frame, events) and `manifest.json`. `write-types`: `contract/generated/types.ts` and `manifest.json`. The names
     are closed, and the manifest lists the generated files and the type names `types.ts` declares; both writers write the same bytes for it. The
     hand-written vendored `contract/ucs2length.ts` is outside `generated/`, in no list and never written.
+  - `write-broad-fixture`: the scratch schema of `contract/broad-fixture.ts` and what both generators render from it, under `harness/broad-fixture/`
+    (`schema/` and `generated/`; the generated `.ts` files carry `.txt`). The names are closed (fourteen), the output goes through the same host copy-back as the
+    other writers (target chain, `lstat`, `O_NOFOLLOW`, exclusive temporary names, the stage binding), and there is no other tool that writes the directory.
   - With `--check` each command runs read-only and fails when a committed file differs from what the generator
     gives, **and when `generated/` holds any file the generators did not write** (a hand-written file, a link, a
     directory, a leftover) or lacks one. `generated/` is outside the Sonar scan, so its contents are a closed set.
@@ -85,7 +88,17 @@ directory, read-write in its place, so the container cannot replace any ancestor
     (the loader refuses a schema property named `constructor`, `prototype` or `__proto__`, so generation can never write them). It does not
     prove there is no way to the function constructor: string concatenation is not a pattern it can see, and a browser CSP does not apply under Node
     (specs, a build, a prerender). Any other edit inside generated code, such as a validator body changed to `return true`, or tampering that slips
-    past the lexical rules, is caught only by `--check` at the exact head. The lexical check pins the forms Ajv emits (including the right-hand sides of
+    past the lexical rules, is caught only by `--check` at the exact head. It refuses an arrow function and a method shorthand, checks every declarator of a
+    `const`/`let`/`var`, and pins computed keys (the only bracket accesses are `data[iN]`, `dataN[iN]` and `schemaN.oneOf[N]`; the `for` heads and the loop
+    variables are pinned whole). `validateN` can only be a function declaration, none of the five assignable member targets is on a built-in, and every pinned
+    right-hand side is compared as the whole statement, not by prefix. `types.ts` is read as a structure: no `///` directive or `@ts-` pragma, a property only
+    inside an open type, a union row only after a union (one may open after `=`, `:` or `Array<`), each name once.
+    **A broad scratch schema stands behind these pins**: `broad-fixture/schema/` uses every shape of the portable subset (an inline `items` of every type,
+    nested arrays, a `oneOf` and a long `enum` inside an array, long unions as properties, nested closed objects, optional and required properties), and
+    `contract/broad.spec.ts` renders it with both generators on every run, checks the output against every rule, compares it with Ajv's interpreter, and
+    fails if `broad-fixture/` is stale; `test_generated.py` then checks those committed files with the Python rules. The generated files are stored with `.txt`
+    added (`validators-events.ts.txt`), so no scanner or compiler reads them as source, and nothing imports them. To refresh it after a generator change:
+    `./run.sh write-broad-fixture` (below). The lexical check pins the forms Ajv emits (including the right-hand sides of
     `propsN`, `evaluatedN` and `validateN.evaluated`, and every use of `funcN`) so a variable cannot be pointed at a built-in by the routes measured, but it
     cannot prove there is no aliasing route: `--check` at the exact head is the control. **Running `write-validators --check` and `write-types --check` at the
     exact head is a written merge condition.** Hosted CI runs this test: `tools/ci/run.py` has a `Suite` entry for it ('UI contract generated code').
@@ -133,6 +146,8 @@ docs/prds/spikes/m/ui-contract/harness/run.sh write-validators      # regenerate
 docs/prds/spikes/m/ui-contract/harness/run.sh write-types           # regenerate contract/generated/types.ts
 docs/prds/spikes/m/ui-contract/harness/run.sh write-validators --check
 docs/prds/spikes/m/ui-contract/harness/run.sh write-types --check
+docs/prds/spikes/m/ui-contract/harness/run.sh write-broad-fixture   # regenerate harness/broad-fixture/
+docs/prds/spikes/m/ui-contract/harness/run.sh write-broad-fixture --check
 ```
 
 After a schema change, run `write-schema-index` first: the generators refuse a schema directory whose

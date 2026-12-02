@@ -10,7 +10,7 @@ import { ALL_GENERATED, GENERATED, MANIFEST, MAX_GENERATED_BYTES, checkGenerated
 import { byCodeUnit, defOf, loadContract, parseRef, type Contract } from './codegen-model';
 import { TYPE_NAME, checkedTypes, declaredNames, literal, pascal, renderTypes, typeNames, typesProblems } from './codegen-types';
 import identifierList from './generated-identifiers.json';
-import { GROUPS, LOCAL_SHAPE, PINNED_LISTS, VALIDATOR_FILES, emittedProblems, identifierProblems, listProblems, exportName, reachablePatterns, renderValidatorGroup, renderValidators, vendorUcs2length } from './codegen-validators';
+import { GROUPS, LOCAL_SHAPE, PINNED_LISTS, VALIDATOR_FILES, emittedProblems, identifierProblems, importProblems, listProblems, exportName, reachablePatterns, renderValidatorGroup, renderValidators, vendorUcs2length } from './codegen-validators';
 import { SCHEMA_BASE, writeIndex } from './schema-index';
 import type { JsonObject, JsonValue } from './parse';
 
@@ -350,6 +350,47 @@ describe('the types generator', () => {
     expect(typesProblems('export type Obj = {\n  "a=b[]": string;\n};', all)).toEqual([]);
   });
 
+  it('reads types.ts as a structure: no triple-slash directive or pragma, a property only inside an open type, a union row only after a union, each name once', () => {
+    const names = new Set(['Tag', 'Obj', 'Holder', 'RequestFrames']);
+    const found = (text: string): string => typesProblems(text, names).join('\n');
+    const at = (n: number): string => `types.ts line ${n}`;
+    // comments
+    for (const comment of ['/// <reference path="x.d.ts" />', '/// <reference lib="dom" />', '// @ts-nocheck', '// @ts-ignore', '//@ts-ignore', '//x', '//', '// see @ts-expect-error here', '///']) {
+      expect(found(`${comment}\nexport type Tag = string;\n`), comment).toContain(`${at(1)}: a comment that is not a plain \`// \` comment (a triple-slash directive or a @ts- pragma)`);
+    }
+    expect(found('// a plain comment, with a // inside and a @ts word\nexport type Tag = string;\n')).toBe('');
+    // a property needs an open interface or object type
+    expect(found('  x: number;\n')).toContain(`${at(1)}: a property outside an open interface or object type`);
+    expect(found('export type Tag = string;\n  x: number;\n')).toContain(`${at(2)}: a property outside an open interface or object type`);
+    expect(found('export type Obj = {\n  x: number;\n};\n  y: number;\n')).toContain(`${at(4)}: a property outside an open interface or object type`);
+    expect(found('export type Obj = {\n  x: number;\n};\n')).toBe('');
+    expect(found('export interface RequestFrames {\n  "q": Tag;\n}\n')).toBe('');
+    // a union row needs a union that is waiting for rows
+    expect(found('  | "a"\n')).toContain(`${at(1)}: a union row with no union open`);
+    expect(found('export type Tag = string;\n  | "a";\n')).toContain(`${at(2)}: a union row with no union open`);
+    expect(found('export type Tag = "a" | "b";\n  | "c";\n')).toContain(`${at(2)}: a union row with no union open`);
+    expect(found('export type Tag =\n  | "a"\n  | "b";\n  | "c";\n')).toContain(`${at(4)}: a union row with no union open`);
+    expect(found('export type Tag =\n  | "a"\n  | "b";\n')).toBe('');
+    expect(found('export type Obj = {\n  v:\n    | "a"\n    | "b";\n  w: number;\n};\n')).toBe('');
+    expect(found('export type Obj = {\n  v:\n    | "a"\n    | "b";\n    | "c";\n};\n')).toContain(`${at(5)}: a union row with no union open`);
+    expect(found('export type Obj =\n  | {\n    x: number;\n  }\n  | null;\n')).toBe('');
+    expect(found('export type Obj =\n  | {\n    x: number;\n  }\n  | null;\n  | "z";\n')).toContain(`${at(6)}: a union row with no union open`);
+    expect(found('export type Obj = {\n  v: number;\n    | "a";\n};\n')).toContain(`${at(3)}: a union row with no union open`);
+    // a name is declared once, and not inside an open type
+    expect(found('export type Tag = string;\nexport type Tag = number;\n')).toContain(`${at(2)}: Tag is declared twice`);
+    expect(found('export type Obj = {\n  x: number;\n};\nexport interface Obj {\n}\n')).toContain(`${at(4)}: Obj is declared twice`);
+    expect(found('export type Obj = {\nexport type Tag = string;\n};\n')).toContain(`${at(2)}: a declaration inside an open type`);
+    // braces: a closer with nothing open, and a type left open
+    expect(found('}\n')).toContain(`${at(1)}: a closing brace with nothing open`);
+    expect(found('export type Tag = string;\n};\n')).toContain(`${at(2)}: a closing brace with nothing open`);
+    expect(found('export type Obj = {\n  x: number;\n')).toContain('types.ts: a type is still open at the end');
+    expect(found('export type Tag = Array<{\n  y: null;\n}>;\nexport type Obj = Tag;\n')).toBe('');
+    // a union opened right after `Array<` is read the way one after `=` or `:` is
+    expect(found('export type Tag = Array<\n  | "a"\n  | "b">;\nexport type Obj = {\n  v?: Array<\n    | "a"\n    | {\n      y: null;\n    }>;\n  w: number;\n};\n')).toBe('');
+    expect(found('export type Tag = Array<\n  | "a"\n  | "b">;\n  | "c";\n')).toContain(`${at(4)}: a union row with no union open`);
+    expect(found('export type Tag = Array<string>;\n  | "c";\n')).toContain(`${at(2)}: a union row with no union open`);
+  });
+
   it('refuses to return text that the check finds code in', () => {
     const names = new Set(['A']);
     expect(checkedTypes('export type A = string;\n', names)).toBe('export type A = string;\n');
@@ -489,10 +530,10 @@ describe('the validators generator', () => {
     for (const fine of [
       'for(let i0=0; i0<len0; i0++){ x = 1; }',
       'for(const key0 of Object.keys(data)){ if (key0 === 1) {} }',
-      'for(const key1 in data){ if (data[key1] == 2) {} }',
+      'for(const key1 of Object.keys(data1)){ if (key1 == 2) {} }',
       'const props1 = Object.assign(props0, props2); const f = Object.freeze(Object.assign(Object.create(null), {a: 1}));',
       'const pattern9 = new RegExp("^a$", "u"); const ok = Array.isArray(data) && Object.keys(data).length === 1;',
-      'if (data[key0] === 1 || data.a[0] >= 2 || data.b[0] == 3 || x => y) {}',
+      'if (data1[i0] === 1 || data.a >= 2 || data.b == 3) {}',
       'const func9 = Object.prototype.hasOwnProperty; const q = func9.call(data, "k");'
     ]) {
       expect(emittedProblems(fine, want).filter((p) => /a \] or \}|for loop|built-in member|an argument Ajv|RegExp used/.test(p)), fine).toEqual([]);
@@ -536,10 +577,224 @@ describe('the validators generator', () => {
       'let props0 = true; const props1 = validate63.evaluated.props; props2 = props2 || {}; props3 = true;',
       'const evaluated0 = validate63.evaluated; evaluated0.props = undefined; evaluated0.props = props0; evaluated0.items = undefined;',
       'validate63.evaluated = {"dynamicProps":false,"dynamicItems":false}; validate64.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};',
-      'const func9 = Object.prototype.hasOwnProperty; if (func9.call(data, key0)) {} const n = func10(data, 1);',
+      'const func9 = Object.prototype.hasOwnProperty; if (func9.call(data, key0)) {} const n = func10(data);',
       'Object.assign(props0, props1); Object.assign(props0, props1);'
     ]) {
       expect(emittedProblems(fine, want).filter((p) => p.includes(ALIAS) || p.includes(USED) || p.includes('an argument Ajv') || p.includes('read other than')), fine).toEqual([]);
+    }
+  });
+
+  it('refuses shadowing through a later declarator, a pattern in any position, an arrow function and a method shorthand', () => {
+    const derived = new Set<string>();
+    const NOT_LISTED = (names: string): string => `an identifier that is not on the list (generated-identifiers.json): ${names}`;
+    const decl = (name: string): string => `a declaration of ${name}, which is neither a generated local nor a declared export`;
+    const loopVar = (name: string): string => `a declaration of ${name}: a loop variable or a function name is not declared as a variable`;
+    const pattern = 'a const, let or var that does not declare a plain name (a destructuring pattern)';
+    expect(identifierProblems('const vErrors = null, Object = 1;', derived)).toEqual([decl('Object')]);
+    expect(identifierProblems('let i0 = 0, Object = 1, Array = 2, RegExp = 3, isFinite = 4, isNaN = 5;', derived)).toEqual([
+      loopVar('i0'), decl('Object'), decl('Array'), decl('RegExp'), decl('isFinite'), decl('isNaN')
+    ]);
+    expect(identifierProblems('const err0 = 0, {Object: data0} = {};', derived)).toEqual([pattern]);
+    expect(identifierProblems('const err0 = 0, [Array] = [1];', derived)).toEqual([pattern]);
+    expect(identifierProblems('let err0, err1 = 1, , err2;', derived)).toEqual([pattern]);
+    // commas inside brackets do not split a declarator, every declarator is a plain local or declared name, and the end of a statement is found
+    expect(identifierProblems('const err0 = f(a, b), err1 = [1, 2], err2 = {x: 1, y: 2};', derived)).toEqual([NOT_LISTED('a, b, f')]);
+    expect(identifierProblems('const err0 = data, err1 = data', derived)).toEqual([]);
+    expect(identifierProblems('if (x) { const err0 = data } const err1 = data;', derived)).toEqual([NOT_LISTED('x')]);
+    expect(identifierProblems('const err0 = (1), err9 = data', derived)).toEqual([]);
+    // the heads of for are pinned by their own rule and are not declarators; a loop variable or a function name is never declared outside a head
+    expect(identifierProblems('for(const key0 of Object.keys(data)){ const err1 = data; }', derived)).toEqual([]);
+    expect(identifierProblems('const key9 = data;', derived)).toEqual([loopVar('key9')]);
+    expect(identifierProblems('let validate9 = data;', derived)).toEqual([loopVar('validate9')]);
+    const want = new Set<string>();
+    const has = (code: string, ...found: string[]): void => {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.startsWith(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    };
+    const ARROW = 'an arrow function (=>)';
+    const METHOD = 'a method shorthand or a call right after { or ,';
+    has('const err0 = (Object, Array, RegExp) => 0;', ARROW, 'Object is not a built-in member');
+    has('const err0 = { data0(Object) { return Object; } };', METHOD);
+    has('const err0 = data => 0;', ARROW);
+    has('x = {a: 1, b(c) { return c; }};', METHOD);
+    has('x = f({a: 1}, g(2));', METHOD);
+    // what Ajv writes passes: a block that opens with if or for, an object of keys, and comparisons
+    expect(emittedProblems('if (a) { if (b) { x = 1; } for(let i0=0; i0<len0; i0++){ y = 2; } } z = {instancePath, schemaPath: 1, params: {limit: 1}};', want)).toEqual([]);
+  });
+
+  it('requires the one import of the length function exactly when a module calls it, under the name it calls', () => {
+    const line = 'import func63 from "../ucs2length";';
+    const header = '// a\n// b\n// @ts-nocheck\n';
+    const call = 'function validate99(data){\n  return func63(data) > 1;\n}\n';
+    const text = (imports: string[], body: string): string => `${header}${imports.map((i) => `${i}\n`).join('')}"use strict";\n${body}`;
+    expect(importProblems(text([line], call))).toEqual([]);
+    expect(importProblems(text([], 'function validate99(data){\n  return data;\n}\n'))).toEqual([]);
+    expect(importProblems(text([], 'const msg = "func63(x) is only text";\nconst func0 = Object.prototype.hasOwnProperty;\nx = func0.call(data, "a");\n'))).toEqual([]);
+    const refused = (name: string, imports: string[], body: string): void => {
+      expect(importProblems(text(imports, body)), name).toEqual([expect.stringContaining('want exactly one import funcN from "../ucs2length"')]);
+    };
+    refused('the import deleted while the module calls it', [], call);
+    refused('an import with no call', [line], 'x = 1;\n');
+    refused('another name than the one called', [line.replace('func63', 'func5')], call);
+    refused('a second import of the same form', [line, line], call);
+    refused('a second import of another module', [line, 'import evil from "node:child_process";'], call);
+    refused('another path', [line.replace('"../ucs2length"', '"./ucs2length"')], call);
+    refused('a package', [line.replace('"../ucs2length"', '"ajv/dist/runtime/ucs2length"')], call);
+    refused('an indented import', [`  ${line}`], call);
+    refused('two names called', [line], call + call.replace(/func63/g, 'func64').replace('validate99', 'validate98'));
+  });
+
+  it('refuses a computed key that can be built at run time, and pins bracket access to the two forms Ajv writes', () => {
+    const want = new Set<string>();
+    const BRACKET = 'a bracket access that is not one Ajv writes';
+    const LOOPVAR = 'a loop variable (keyN, iN) written outside its for head';
+    const has = (code: string, ...found: string[]): void => {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.startsWith(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    };
+    for (const code of [
+      'x = data[k];', 'x = data["constr"+"uctor"];', 'x = data[`constructor`];', 'x = data[key0];', 'x = data[i0 + 1];', 'x = data[0];', 'x = (data)[i0];', 'x = data.a[i0];',
+      'x = data[i0][i0];', 'x = data[ "a" ];', 'x = data1[key1];', 'x = schema12.oneOf[i0];', 'x = schema12.oneOf["a"];', 'x = schema12.properties[0];', 'x = f()[0];', 'x = y[0];',
+      'const k = "constr" + "uctor"; x = data[k][k]("return 1")();', 'data[i0 = "constructor"];'
+    ]) has(code, BRACKET);
+    has('const key9 = "constr" + "uctor"; x = data[key9][key9]("return 1")();', BRACKET);
+    // padding between the name and the bracket does not hide the name, and `?.[` is an access too
+    has(`isNaN${' '.repeat(250)}["constr"+"uctor"];`, BRACKET);
+    has(`isNaN${'\n'.repeat(250)}["constr"+"uctor"];`, BRACKET);
+    has(`data${' '.repeat(600)}[k];`, BRACKET);
+    has('isNaN?.["constr"+"uctor"];', BRACKET);
+    has('x = data?.[i0];', BRACKET);
+    has('x = data1?. [ i0 ];', BRACKET);
+    has('x = (isNaN)?.["constr"+"uctor"];', BRACKET);
+    // a branch of a oneOf below the root is read at schemaN, then property names, then .oneOf (nested arrays of oneOf leaves with a pattern and a length limit)
+    const accessProblems = (code: string): string[] => emittedProblems(code, want).filter((p) => p.startsWith(BRACKET));
+    for (const code of ['x = schema12.oneOf[0];', 'x = schema12.properties.rows.items.oneOf[3];', 'x = schema1.properties.a.items.items.items.oneOf[12];', `x = schema5.properties.${'a'.repeat(48)}.oneOf[0];`,
+      // a oneOf nested in a oneOf branch, at any depth
+      'x = schema12.properties.nested_obj.properties.pick.oneOf[1].properties.sub.oneOf[0];', 'x = schema12.oneOf[0].oneOf[1].oneOf[2].oneOf[3];',
+      'x = schema12.properties.a.oneOf[10].properties.b.oneOf[11].properties.c.oneOf[12];',
+      'x = schema12.oneOf[1].properties.sub.oneOf[1].properties.deep.oneOf[0].properties;'
+    ]) {
+      expect(accessProblems(code), code).toEqual([]);
+    }
+    for (const code of [
+      'x = schema12.properties.rows.items.oneOf[i0];', 'x = schema12.properties.rows.items.oneOf[0 + 0];', 'x = schema12.properties.rows.items[0];', 'x = schema12.properties["rows"].oneOf[0];',
+      'x = schema12.Properties.oneOf[0];', 'x = a.schema12.oneOf[0];', 'x = f().schema12.oneOf[0];', 'x = schema12.properties..oneOf[0];', 'x = schema12.properties.1a.oneOf[0];',
+      `x = schema12.properties.${'a'.repeat(49)}.oneOf[0];`, 'x = schema12.properties.rows.oneOf[0][0];', 'x = schema12.properties.rows.anyOf[0];', 'x = xschema12.oneOf[0];',
+      // nested oneOf: only a branch number directly after .oneOf joins the chain, and the last bracket is always the pinned one
+      'x = schema12.oneOf["x"];', 'x = schema12.oneOf[k];', 'x = schema12.oneOf[0+1];', 'x = schema12.oneOf[ 0 ];', 'x = schema12.oneOf[0]["constructor"];', 'x = schema12.oneOf[0][k];',
+      'x = schema12.oneOf[0].properties.a.oneOf[k];', 'x = schema12.oneOf[0].properties.a.oneOf["x"];', 'x = schema12.oneOf[0].properties.a.oneOf[0+1];',
+      'x = schema12.oneOf[0].properties.a.oneOf[0]["constructor"];', 'x = schema12.properties[0].oneOf[1];', 'x = schema12.items[1].oneOf[0];', 'x = schema12.properties.a[0].oneOf[0];',
+      'x = schema12.oneOf[0][1].oneOf[0];', 'x = f().oneOf[0].properties.a.oneOf[0];', 'x = a.schema12.oneOf[0].properties.b.oneOf[0];', 'x = schema12.oneOf[x].properties.a.oneOf[0];',
+      'x = schema12.oneOf[0].Properties.a.oneOf[0];', 'x = schema12.oneOf[0]..a.oneOf[0];'
+    ]) {
+      expect(accessProblems(code), code).not.toEqual([]);
+    }
+    has('x = schema12.properties.constructor.oneOf[0];', 'the text constructor');
+    expect(identifierProblems('const key9 = "constr" + "uctor";', new Set())).toContain('a declaration of key9: a loop variable or a function name is not declared as a variable');
+    // the loop variables are only ever the loop key and the counter
+    has('for(const key0 of ["constructor"]){ x = 1; }', 'a for loop whose head is not one Ajv writes');
+    has('for(const key0 of Object.keys(data), ["constructor"]){ x = 1; }', 'a for loop whose head is not one Ajv writes');
+    has('for(let i0=0; i0<len0; i0++, i0++){ x = 1; }', 'a for loop whose head is not one Ajv writes');
+    has('for(let i0=1; i0<len0; i0++){ x = 1; }', 'a for loop whose head is not one Ajv writes');
+    has('for(const key0 in data){ x = 1; }', 'a for loop whose head is not one Ajv writes');
+    has('for(const key0 of Object.keys(data)){ key0 = "constructor"; }', LOOPVAR);
+    has('for(let i0=0; i0<len0; i0++){ i0 = "constructor"; }', LOOPVAR);
+    has('for(let i0=0; i0<len0; i0++){ i0 += "x"; }', LOOPVAR);
+    has('for(let i0=0; i0<len0; i0++){ i0++; }', LOOPVAR);
+    has('for(let i0=0; i0<len0; i0++){ --i0; }', LOOPVAR);
+    has('key3 = "constructor";', LOOPVAR);
+    has('len0 = "x";', 'an assignment to len0 of a form Ajv does not write');
+    // the two forms, and an array literal, are not accesses
+    expect(emittedProblems('const len0 = data1.length; for(let i0=0; i0<len0; i0++){ const err0 = data1[i0]; } x = data[i1]; y = func9.call(schema12.oneOf[0].properties,  0 ); vErrors = [err0]; z = [{instancePath}];', want).filter((p) => p.startsWith(BRACKET))).toEqual([]);
+  });
+
+  it('pins the targets Ajv assigns to a built-in-free form, and a function name can only be a function declaration', () => {
+    const want = new Set<string>();
+    const ALIAS = 'of a form Ajv does not write';
+    const has = (code: string, ...found: string[]): void => {
+      const problems = emittedProblems(code, want);
+      for (const f of found) expect(problems.some((p) => p.includes(f)), `${code} -> ${f}: ${JSON.stringify(problems)}`).toBe(true);
+    };
+    has('validate9 = Object.keys;', ALIAS);
+    has('validate9 = func0;', ALIAS);
+    has('validate9 += 1;', ALIAS);
+    expect(identifierProblems('const validate9 = data;', new Set())).toContain('a declaration of validate9: a loop variable or a function name is not declared as a variable');
+    has('const validate9 = data;', ALIAS);
+    has('validate9.errors = Object;', ALIAS);
+    has('validate9.errors = func0;', ALIAS);
+    has('vErrors = Object;', ALIAS, 'Object is not a built-in member');
+    has('vErrors = func0;', ALIAS);
+    has('errors = Object;', ALIAS);
+    has('errors = func0;', ALIAS);
+    has('data = Object;', ALIAS);
+    has('data = func0;', ALIAS);
+    has('data9 = Object;', ALIAS);
+    has('data9 = func0;', ALIAS);
+    has('let data9 = validate1;', ALIAS);
+    has('len0 = data.constructor;', ALIAS);
+    // the forms Ajv writes
+    expect(
+      emittedProblems(
+        'let vErrors = null; vErrors = [err0]; vErrors = vErrors === null ? validate9.errors : vErrors.concat(validate9.errors); errors = vErrors.length; errors = 0; errors = _errs1;' +
+          ' validate9.errors = [{instancePath, schemaPath: 1}]; validate9.errors = vErrors; let data9 = data.kind; data9 = data8.items; const len0 = data9.length;',
+        want
+      ).filter((p) => p.includes(ALIAS))
+    ).toEqual([]);
+  });
+
+  it('compares the pinned right-hand sides as the whole statement, not by prefix: nothing may follow the value but the semicolon', () => {
+    const want = new Set<string>();
+    const ALIAS = 'of a form Ajv does not write';
+    const refused = (code: string): void => {
+      const problems = emittedProblems(code, want);
+      expect(problems.some((p) => p.includes(ALIAS) || p.includes('a for loop whose head') || p.includes('with an argument Ajv does not write') || p.includes('used other than')), `${code}: ${JSON.stringify(problems)}`).toBe(true);
+    };
+    for (const code of [
+      'props9 = true || Object.assign(Array, {isArray: isNaN});',
+      'props9 = validate1.evaluated.props, Object.defineProperty(Array, "isArray", {});',
+      'props9 = true\nObject.defineProperty(Array, "isArray", {})',
+      'props9 = (true);',
+      'props9 = true, props8 = func0;',
+      'props9 = true ? func0 : 1;',
+      'let data9 = data8[i0], func0;',
+      'let data9 = data8[i0] || func0;',
+      'let data9 = data8[key0];',
+      'let data9 = data8[i0].x;',
+      'data9 = data8[0];',
+      'props9 = props8 || {} || func0;',
+      'props9 = validate1.evaluated.props.x;',
+      'evaluated0.props = undefined || func0;',
+      'evaluated0.props = props0, func0;',
+      'evaluated0.items = undefined, Object.defineProperty(Array, "x", {});',
+      'const evaluated0 = validate1.evaluated, func0;',
+      'validate9.evaluated = {"props":true,"items":false}, Object.freeze(Array);',
+      'validate9.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false} || func0;',
+      'vErrors = null, Object.freeze(Array);',
+      'vErrors = [err0].concat(func0);',
+      'errors = 0 + func0;',
+      'validate9.errors = vErrors, Object.freeze(Array);',
+      'len0 = data1.length || func0;',
+      'let data9 = data.kind || func0;',
+      'for(const key0 of Object.keys(data), ["constructor"]){}',
+      'x = Object.keys(data, y);',
+      'x = Object.keys(data).concat(func0);',
+      'x = Array.isArray(data, y);',
+      'x = func9.call(data, key0, y);',
+      'x = func9.call(data, 0 , y);',
+      'x = func63(data, y);',
+      'x = func63(data) + func9;',
+      'const func9 = Object.prototype.hasOwnProperty, func8 = Object;',
+      'x = Object.assign(props0, props1, Array);',
+      'x = Object.create(null, y);'
+    ]) refused(code);
+    // and the same statements, cut to the forms Ajv writes, pass
+    for (const code of [
+      'let data9 = data8[i0];', 'data9 = data[i1];', 'let data9 = data.kind;', 'data9 = data8.items;',
+      'props9 = true;', 'props9 = validate1.evaluated.props;', 'props9 = props8 || {};', 'evaluated0.props = undefined;', 'evaluated0.props = props0;', 'evaluated0.items = undefined;',
+      'validate9.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false};', 'vErrors = null;', 'vErrors = [err0];', 'errors = vErrors.length;', 'len0 = data1.length;',
+      'for(const key0 of Object.keys(data1)){}', 'x = Object.keys(data);', 'x = Array.isArray(data1);', 'x = func9.call(data1, key0);', 'x = func63(data);', 'x = func9.call(schema12.properties.kind_body.properties, "a");'
+    ]) {
+      expect(emittedProblems(code, want).filter((p) => p.includes(ALIAS) || p.includes('a for loop whose head') || p.includes('with an argument Ajv does not write') || p.includes('used other than')), code).toEqual([]);
     }
   });
 
@@ -610,7 +865,7 @@ describe('the validators generator', () => {
     has('data5.y = 1;', member('data5'));
     has('Object.hasOwn++;', 'an increment or decrement of a member');
     has('--Object.hasOwn;', 'an increment or decrement of a member');
-    has('data[key0]--;', 'an increment or decrement of a member');
+    has('data1[i0]--;', 'an increment or decrement of a member');
     // the words inside string literals are data, and the one read Ajv writes is allowed
     expect(emittedProblems('const func9 = Object.prototype.hasOwnProperty; x = func9.call(data, "constructor"); y = "prototype __proto__";', want)).toEqual([]);
     // what Ajv does write: members of validate, evaluated and vErrors, and comparisons and arrows around members
@@ -618,7 +873,7 @@ describe('the validators generator', () => {
       emittedProblems(
         'validate63.errors = [{instancePath}]; validate63.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false}; const evaluated0 = validate63.evaluated;' +
           ' evaluated0.props = undefined; evaluated0.items = undefined; evaluated0.props = props3; vErrors.length = errors;' +
-          ' if (data.a == 1 && data.b === 2 && data.c !== 3 && data.d <= 4 && data.e >= 5) { errors++; i0--; } f = (x) => data.k; g = data.m ? data.n : data.o;',
+          ' if (data.a == 1 && data.b === 2 && data.c !== 3 && data.d <= 4 && data.e >= 5) { errors++; } g = data.m ? data.n : data.o;',
         want
       )
     ).toEqual([]);
@@ -637,7 +892,8 @@ describe('the validators generator', () => {
     expect(emittedProblems(`${site} setInterval(f, 1);`, want)).toEqual(['a timer call in the generated validators']);
     // the gadget rule reads the raw text, where a string literal still shows; the text rule reads outside string literals
     for (const gadget of ['x["constructor"]["constructor"]', '(()=>1)["constructor"]("return 1")()']) {
-      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual([GADGET]);
+      expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual(expect.arrayContaining([GADGET])); // the bracket accesses and the arrow are refused as well
+      expect(emittedProblems(`${site} ${gadget};`, want).filter((p) => p !== GADGET && !p.startsWith('a bracket access') && !p.startsWith('an arrow function')), gadget).toEqual([]);
     }
     for (const gadget of ['x.constructor.constructor("y")()', 'constructor.constructor', 'constructor("y")', 'x.constructor ("y")']) {
       expect(emittedProblems(`${site} ${gadget};`, want), gadget).toEqual([GADGET, CONSTRUCTOR_TEXT]);
@@ -724,9 +980,9 @@ describe('the validators generator', () => {
     it('lets through what Ajv writes: generated locals, fixed names, keywords, members after a dot, object keys, derived export names', () => {
       const code = [
         sig('12'),
-        'let vErrors = null; let errors = 0; const evaluated0 = validate12.evaluated; var valid3 = true; let data4 = data.window; let i0=0;',
-        'const key1 = {instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"m"};',
-        'for (const key2 of data) { if (Array.isArray(data) && typeof data == "object" && !isNaN(data) && isFinite(data)) { break; } else { return undefined; } }',
+        'let vErrors = null; let errors = 0; const evaluated0 = validate12.evaluated; var valid3 = true; let data4 = data.window;',
+        'const err1 = {instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"m"};',
+        'for(const key2 of Object.keys(data)){ if (Array.isArray(data) && typeof data == "object" && !isNaN(data) && isFinite(data)) { break; } else { return undefined; } }',
         'const func1 = Object.prototype.hasOwnProperty; const pattern0 = new RegExp("^a$", "u"); const schema3 = null; const len1 = 0; let passing0 = null; var _valid1 = false;',
         'export const validate_queries_res_one = validate12; const props0 = data.fetch; const err0 = data.globalThis; const _errs1 = errors;',
         'export const requestValidators = Object.freeze(Object.assign(Object.create(null), { "q": validate_queries_res_one })); export const SCHEMA_DIGEST = "x"; export const errorValidator = validate12;'
@@ -771,7 +1027,7 @@ describe('the validators generator', () => {
       for (const [code, found] of cases) expect(problemsOf(code), code).toEqual(expect.arrayContaining(found));
       for (const [code, found] of cases) expect(problemsOf(code).length, code).toBe(found.length);
       // a key after { or , and a member after a single dot stay free, including after ?. and across a line break
-      expect(problemsOf('const key1 = { message: data.window, type: 1,\n params: { missingProperty: missing0 } }; data?.fetch; data.a.b;')).toEqual([]);
+      expect(problemsOf('const err1 = { message: data.window, type: 1,\n params: { missingProperty: missing0 } }; data?.fetch; data.a.b;')).toEqual([]);
     });
 
     it('checks the list on every use: a broad locals pattern is refused, the five fixed groups are pinned, and widening the file widens nothing', () => {
@@ -832,10 +1088,10 @@ describe('the validators generator', () => {
     it('is the list of generated-identifiers.json, which every generated module is held to and every entry of which a real module uses', () => {
       expect(Object.keys(identifierList).sort()).toEqual(['comment', 'declared', 'globals', 'keywords', 'locals', 'members', 'names']);
       expect(identifierList.declared.every((n) => identifierList.names.includes(n))).toBe(true);
-      const own = { ...identifierList, locals: ['validate\\d+'], names: ['data'], globals: [], keywords: ['const'], declared: [] };
+      const own = { ...identifierList, locals: ['err\\d+'], names: ['data'], globals: [], keywords: ['const'], declared: [] };
       const names = (code: string): string[] => identifierProblems(code, new Set(), own).filter((p) => !p.includes('pinned contents')); // the name check alone
-      expect(names('const validate3 = data;')).toEqual([]);
-      expect(names('const validate3 = Object;')).toEqual([NOT_LISTED('Object')]);
+      expect(names('const err3 = data;')).toEqual([]);
+      expect(names('const err3 = Object;')).toEqual([NOT_LISTED('Object')]);
     });
 
     it('stops generation when top, open or this is added to globals, names or keywords: they would pass the name check, which is why the groups are pinned', () => {

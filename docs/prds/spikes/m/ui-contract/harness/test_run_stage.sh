@@ -183,6 +183,36 @@ for writer in write-validators write-types; do
     ok "$writer binds only generated/ read-write"; else bad "$writer binds only generated/ read-write ($(mounts))"; fi
 done
 
+# 11. The broad fixture writer (write-broad-fixture), built like the two above: extra arguments are refused before Podman, `--check` binds no read-write mount, and
+# writing binds exactly one, a copy of harness/broad-fixture/. A link inside or at that directory is a staging refusal like any other.
+bf=$rel/broad-fixture
+mkdir -p "$repo/$bf/schema" "$repo/$bf/generated"
+printf 'x\n' > "$repo/$bf/schema/DIGEST"
+printf 'export type T = string;\n' > "$repo/$bf/generated/types.ts.txt"
+g add -A && g commit -q -m "broad fixture"
+for args in "extra" "--check --x" "--check extra" "--bogus" "--check --check"; do
+  # shellcheck disable=SC2086 # the words of ARGS are the arguments under test
+  attempt write-broad-fixture $args
+  if ((status == 2)) && [[ ! -e $scratch/podman.calls ]] && grep -qF -- "run.sh: write-broad-fixture takes no arguments or exactly --check" "$scratch/err"; then
+    ok "write-broad-fixture $args exits 2 before podman"; else bad "write-broad-fixture $args exits 2 before podman (status $status)"; fi
+done
+attempt write-broad-fixture --check
+if [[ -e $scratch/podman.calls ]] && grep -qF -- "broad-fixture.cli.ts --check" "$scratch/podman.calls" && ! mounts | grep -qE -- ':rw|,rw'; then
+  ok "write-broad-fixture --check reaches podman with no read-write mount"; else bad "write-broad-fixture --check reaches podman with no read-write mount ($(mounts))"; fi
+attempt write-broad-fixture
+if [[ -e $scratch/podman.calls ]] && [[ $(mounts | grep -cE -- ':rw|,rw') == 1 ]] && ! grep -qF -- '--check' "$scratch/podman.calls" &&
+  mounts | grep -qF -- ":/work/repo/$bf:rw,Z" && grep -qF -- "broad-fixture.cli.ts" "$scratch/podman.calls"; then
+  ok "write-broad-fixture binds only broad-fixture/ read-write"; else bad "write-broad-fixture binds only broad-fixture/ read-write ($(mounts))"; fi
+rm -f "$repo/$bf/generated/types.ts.txt"; ln -s "$scratch/outside.json" "$repo/$bf/generated/types.ts.txt"
+expect_refused "a symlink at a broad fixture file is refused for write-broad-fixture" "refusing to stage a symlink" write-broad-fixture
+rm -f "$repo/$bf/generated/types.ts.txt" && g checkout -q -- "$bf/generated/types.ts.txt"
+mv "$repo/$bf/generated" "$scratch/real-generated"; ln -s "$scratch/real-generated" "$repo/$bf/generated"
+expect_refused "a symlinked directory inside broad-fixture/ is refused for write-broad-fixture" "refusing to stage through a symlinked directory" write-broad-fixture
+rm -f "$repo/$bf/generated"; mv "$scratch/real-generated" "$repo/$bf/generated"
+mv "$repo/$bf" "$scratch/real-bf"; ln -s "$scratch/real-bf" "$repo/$bf"
+expect_refused "a symlinked broad-fixture/ is refused for write-broad-fixture" "refusing to stage through a symlinked directory" write-broad-fixture
+rm -f "$repo/$bf"; mv "$scratch/real-bf" "$repo/$bf"
+
 # Control again: after removing everything, the tree is accepted.
 attempt
 if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "clean tree reaches podman again"; else bad "clean tree reaches podman again (status $status)"; fi

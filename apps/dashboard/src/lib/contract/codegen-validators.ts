@@ -33,7 +33,7 @@ import { createRequire } from 'node:module';
 import Ajv2020 from 'ajv/dist/2020.js';
 import standaloneCode from 'ajv/dist/standalone/index.js';
 import { SCHEMA_BASE, byCodeUnit, defOf, parseRef, type Contract, type DefAddr } from './codegen-model';
-import { childSchemas } from './subset';
+import { PROPERTY_NAME, childSchemas } from './subset';
 import identifierList from './generated-identifiers.json';
 import type { JsonObject } from './parse';
 
@@ -93,8 +93,11 @@ const MEMBER_STEP = new RegExp(String.raw`(?:\+\+|--)\s*${MEMBER_CHAIN}|${MEMBER
 /** `] =` and `} =` end a destructuring target (`[Array.isArray] = [isNaN]`, `({a: Array.isArray} = {a: isNaN})`); Ajv writes none outside its one signature. */
 const DESTRUCTURING_TARGET = /[\]}]\s*=(?![=>])/;
 
-/** Every `for` head Ajv writes: `for(const key0 of ...)`, `for(const key0 in ...)`, or the counted loop over an array. */
-const FOR_HEAD = /^for\s*\((?:const key\d+ (?:in|of) |let i\d+=\d+; i\d+<len\d+; i\d+\+\+\))/;
+/**
+ * Every `for` head Ajv writes, whole up to its `{`: the key loop over the input's own keys, or the counted loop over an array. The iterated expression is pinned too
+ * (`for (const key0 of ["constructor"])` would make a computed key a built string), and so is the counter, which starts at 0 and is `len` long.
+ */
+const FOR_HEAD = /^for\((?:const key\d+ of Object\.keys\(data\d*\)|let i\d+=0; i\d+<len\d+; i\d+\+\+)\)\{/;
 
 /** Assignment targets that are not followed by a plain `=`: a destructuring target, and a `for` head that assigns to anything. */
 function targetProblems(bare: string): string[] {
@@ -109,8 +112,8 @@ function targetProblems(bare: string): string[] {
 
 /** The pinned arguments of the built-in calls Ajv writes. `Object.assign(Array, ...)` and `Object.freeze(Array)` mutate a global. */
 const ARGUMENT_PINS: Readonly<Record<string, RegExp>> = {
-  'Object.keys': /^\(/,
-  'Array.isArray': /^\(/,
+  'Object.keys': /^\(data\d*\)/,
+  'Array.isArray': /^\(data\d*\)/,
   'Object.assign': /^\((?:props\d+, props\d+\)|Object\.create\(null\), \{)/,
   'Object.freeze': /^\(Object\.assign\(Object\.create\(null\), \{/,
   'Object.create': /^\(null\)/,
@@ -150,12 +153,22 @@ function builtinProblems(bare: string, members: readonly string[]): string[] {
  * two or three boolean members; and `funcN` appears only in its one declaration, as `funcN.call(` (hasOwnProperty) and as `funcN(` (the imported length function).
  */
 const PINNED_ASSIGNMENTS: readonly { target: string; value: RegExp }[] = [
+  { target: 'data', value: /(?!)/ },
+  { target: String.raw`data\d+`, value: /^\s*data\d*(?:\.\w+|\[i\d+\])\s*;/ },
+  { target: String.raw`len\d+`, value: /^\s*data\d*\.length\s*;/ },
+  { target: 'vErrors', value: /^\s*(?:null|\[err\d+\]|vErrors === null \? validate\d+\.errors : vErrors\.concat\(validate\d+\.errors\))\s*;/ },
+  { target: 'errors', value: /^\s*(?:vErrors\.length|\d+|_errs\d+)\s*;/ },
+  { target: String.raw`validate\d+\.errors`, value: /^\s*(?:vErrors\s*;|\[\{)/ },
+  { target: String.raw`validate\d+`, value: /(?!)/ },
   { target: String.raw`props\d+`, value: /^\s*(?:true|validate\d+\.evaluated\.props|props\d+ \|\| \{\})\s*;/ },
   { target: String.raw`evaluated\d+`, value: /^\s*validate\d+\.evaluated\s*;/ },
   { target: String.raw`evaluated\d+\.props`, value: /^\s*(?:undefined|props\d+)\s*;/ },
   { target: String.raw`evaluated\d+\.items`, value: /^\s*undefined\s*;/ },
   { target: String.raw`validate\d+\.evaluated`, value: /^\s*\{ 0 :(?:true|false)(?:, 0 :(?:true|false)){1,2}\}\s*;/ }
 ];
+
+/** The whole calls of `funcN`: `.call(` on the input or a schema's properties with a literal or a loop key, and the imported length function on the input. */
+const FUNC_CALL = /^(?:\.call\((?:data\d*|schema\d+(?:\.\w+|\[\d+\])*), (?: 0 |key\d+)\)|\(data\d*\))/;
 
 function aliasProblems(bare: string): string[] {
   const out: string[] = [];
@@ -168,8 +181,45 @@ function aliasProblems(bare: string): string[] {
   for (const match of bare.matchAll(/(?<![\w$.])func\d+\b/g)) {
     const rest = bare.slice(match.index + match[0].length);
     const declaration = /^ = Object\.prototype\.hasOwnProperty;/.test(rest) && /\bconst $/.test(bare.slice(0, match.index));
-    if (!declaration && !rest.startsWith('.call(') && !rest.startsWith('(')) out.push(`${match[0]} used other than as its declaration or as a call, ${match[0]}.call( or ${match[0]}( (an alias of a built-in or of the imported length function)`);
+    if (!declaration && !FUNC_CALL.test(rest)) out.push(`${match[0]} used other than as its declaration or as a call, ${match[0]}.call( or ${match[0]}( (an alias of a built-in or of the imported length function)`);
   }
+  return out;
+}
+
+/**
+ * The schema a `oneOf[N]` is read from: `schemaN`, then any chain of property-name segments (`.properties.rows.items.items`) and of the branches of an outer oneOf
+ * (`.oneOf[1]`, a number in brackets only directly after `.oneOf`), then `.oneOf`.
+ */
+const ONE_OF_ROOT = new RegExp(String.raw`(?<![\w$.])schema\d+(?:\.${PROPERTY_NAME.source.slice(1, -1)}|\.oneOf\[\d+\])*\.oneOf$`);
+
+/**
+ * Computed keys. A bracket access reads a built key: `data[k]` with `k = "constr" + "uctor"`, then `data[k][k]("...")`. Ajv writes exactly two,
+ * `data[iN]` / `dataN[iN]` (an array element at a counter) and `schemaN.<property names>.oneOf[N]` (a branch of a oneOf below the root); every other `[` that follows a name, `]`, `)` or `?.` is refused. The counter is only
+ * ever the one of the pinned counted `for` head, and the keys of the key loop are never used to index (the access is not one of the two forms), so a computed key
+ * cannot be a string the module built.
+ */
+function bracketProblems(bare: string): string[] {
+  const out: string[] = [];
+  for (const match of bare.matchAll(/\[/g)) {
+    const before = bare.slice(0, match.index).trimEnd();
+    if (!/[\w$\])]$|\?\.$/.test(before)) continue; // an array literal, not an access (`?.[` is one)
+    const content = /^[^\]\n]*/.exec(bare.slice(match.index + 1))![0];
+    const allowed = (/(?<![\w$.])data\d*$/.test(before) && /^i\d+$/.test(content)) || (ONE_OF_ROOT.test(before) && /^\d+$/.test(content));
+    if (!allowed) out.push(`a bracket access that is not one Ajv writes (${before.slice(-24).trim()}[${content}])`);
+  }
+  return out;
+}
+
+const LOOP_HEAD = /for\((?:const key\d+ of Object\.keys\(data\d*\)|let i\d+=0; i\d+<len\d+; i\d+\+\+)\)\{/g;
+const LOOP_VARIABLE_WRITE = new RegExp(String.raw`(?<![\w$.])(?:key|i)\d+\s*(?:\+\+|--|${ASSIGNMENT})|(?:\+\+|--)\s*(?:key|i)\d+\b`);
+
+/** What Ajv never writes: an arrow function, a method shorthand (both bind parameters), and a write to a loop variable outside its `for` head. */
+function shapeProblems(bare: string): string[] {
+  const out: string[] = [];
+  if (bare.includes('=>')) out.push('an arrow function (=>) in the generated validators (Ajv emits none)');
+  if (/[{,]\s*(?!(?:if|for)\b)[A-Za-z_$][\w$]*\s*\(/.test(bare)) out.push('a method shorthand or a call right after { or , (it can bind parameters; Ajv emits none)');
+  if (LOOP_VARIABLE_WRITE.test(bare.replace(LOOP_HEAD, 'for(){'))) out.push('a loop variable (keyN, iN) written outside its for head: it must stay the loop key or counter');
+  out.push(...bracketProblems(bare));
   return out;
 }
 
@@ -191,7 +241,8 @@ function tamperingProblems(bare: string): string[] {
  * `Object`, `Array` or `RegExp` other than the pinned `members` of the list (with the arguments of assign, freeze and create pinned), or a pattern
  * site that is not the expected one. A banned word is matched as a whole token, so a property `prototype_id` passes. The forms Ajv emits for the variables
  * built on a built-in (`propsN`, `evaluatedN`, `validateN.evaluated`, `funcN`) are pinned too. That pins what was measured; it cannot prove that no other form
- * reaches a built-in, and `--check` at the exact head is the control for that.
+ * reaches a built-in, and `--check` at the exact head is the control for that. Computed keys are pinned (bracketProblems), arrows and method shorthands refused
+ * (shapeProblems), every declarator is checked (declarationProblems), and the pinned right-hand sides, `for` heads and call arguments are whole statements.
  *
  * Limits: this is a lexical denylist. It refuses the text of the ways to a constructor or a prototype, but it cannot see
  * `x["constr"+"uctor"]` or `globalThis["Fun"+"ction"]`; the `/`, quote and backtick rule removes comments, regex literals and templates as a
@@ -234,7 +285,7 @@ function lexicalProblems(code: string, members: readonly string[]): string[] {
   if (/import/.test(bare)) out.push('the text import in the generated validators, even fused into a word (the one import is added after this check)');
   if (/export(?! const )/.test(bare)) out.push('an export that is not `export const` in the generated validators');
   // Assignment targets and built-in calls are checked on the text as it stands, before the one allowed read is taken out of it, so that read cannot hide a target.
-  out.push(...targetProblems(bare), ...builtinProblems(bare, members), ...aliasProblems(bare), ...tamperingProblems(bare));
+  out.push(...targetProblems(bare), ...builtinProblems(bare, members), ...aliasProblems(bare), ...shapeProblems(bare), ...tamperingProblems(bare));
   // Reaching a constructor, a prototype or the old accessor hooks needs no string trick: `Object.constructor?.("...")()`, `Object.getPrototypeOf(f).constructor`,
   // `Object.prototype.polluted = true`. Ajv writes none of these words outside a string literal, so each is refused as a whole token, member positions included
   // (`data.prototype_id` is a property of another name and passes).
@@ -307,8 +358,44 @@ export function listProblems(list: IdentifierList): string[] {
   return out;
 }
 
-const DECLARED = /\b(?:const|let|var|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
-const BARE_DECLARATION = /\b(?:const|let|var)\s+(?![A-Za-z_$])/;
+const FUNCTION_NAME = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+const DECLARATION = /\b(?:const|let|var)\s+/g;
+const FOR_OPEN = /\bfor\s*\($/;
+
+/** The declarators of every const, let and var statement, split at the commas outside brackets; the heads of `for` are pinned elsewhere and skipped. */
+function declarators(bare: string): string[] {
+  const out: string[] = [];
+  for (const match of bare.matchAll(DECLARATION)) {
+    if (FOR_OPEN.test(bare.slice(0, match.index))) continue;
+    let depth = 0;
+    let start = match.index + match[0].length;
+    for (let i = start; i <= bare.length; i++) {
+      const ch = bare[i] ?? ';'; // the end of the text ends the statement
+      if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch) && depth > 0) depth--;
+      else if (ch === ',' && depth === 0) {
+        out.push(bare.slice(start, i));
+        start = i + 1;
+      } else if (depth === 0 && (ch === ';' || ')]}'.includes(ch))) {
+        out.push(bare.slice(start, i));
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** Every declarator, not only the first: a plain name that is a generated local or a declared export, never a loop variable or a function name, and no pattern. */
+function declarationProblems(bare: string, locals: RegExp, declarable: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (const declarator of declarators(bare)) {
+    const name = /^\s*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(declarator)?.[1];
+    if (name === undefined) out.push('a const, let or var that does not declare a plain name (a destructuring pattern)');
+    else if (/^(?:key|i|validate)\d+$/.test(name)) out.push(`a declaration of ${name}: a loop variable or a function name is not declared as a variable`);
+    else if (!locals.test(name) && !declarable.has(name)) out.push(`a declaration of ${name}, which is neither a generated local nor a declared export`);
+  }
+  return out;
+}
 const SIGNATURE = /function validate\d+\(data, \{instancePath= 0 , parentData, parentDataProperty, rootData=data, dynamicAnchors=\{\}\}=\{\}\)\{/g;
 
 /** The lists of generated-identifiers.json. */
@@ -340,13 +427,31 @@ export function identifierProblems(code: string, derived: ReadonlySet<string>, l
   }
   if (bare.includes('...')) out.push('a spread or `...` in the generated validators (Ajv emits none)');
   if (unknown.size > 0) out.push(`an identifier that is not on the list (generated-identifiers.json): ${[...unknown].sort(byCodeUnit).join(', ')}`);
-  for (const [, name] of bare.matchAll(DECLARED)) {
+  for (const [, name] of bare.matchAll(FUNCTION_NAME)) {
     if (!locals.test(name!) && !declarable.has(name!)) out.push(`a declaration of ${name}, which is neither a generated local nor a declared export`);
   }
-  if (BARE_DECLARATION.test(bare)) out.push('a const, let or var that does not declare a plain name (a destructuring pattern)');
+  out.push(...declarationProblems(bare, locals, declarable));
   if ([...bare.matchAll(/\bfunction\b/g)].length !== [...bare.matchAll(SIGNATURE)].length) out.push('a function that does not have the one signature Ajv writes');
   out.push(...listProblems(list)); // last: a problem of the code comes before a problem of the list
   return out;
+}
+
+const IMPORT_LINE = /^import (func\d+) from "\.\.\/ucs2length";$/;
+
+/**
+ * The import rule for a whole validators module (the three header lines included): it imports the vendored length function exactly when it calls it. When the
+ * module calls `funcN(` (the length of the input), it has exactly one import, `import funcN from "../ucs2length";`, of the name it calls; when it calls none, it has
+ * no import. A module whose import was deleted would call a name that is not there, and an import with no call, a second import, another path or another name is
+ * not something Ajv writes. A line that starts an import in any other form is refused too.
+ */
+export function importProblems(text: string): string[] {
+  const lines = text.split('\n');
+  const importLines = lines.filter((line) => /^\s*import\b/.test(line));
+  const imported = importLines.flatMap((line) => IMPORT_LINE.exec(line)?.[1] ?? []);
+  const bare = lines.filter((line) => !IMPORT_LINE.test(line)).join('\n').replace(STRING_LITERAL, ' 0 ');
+  const called = new Set([...bare.matchAll(/(?<![\w$.])(func\d+)\(/g)].map((m) => m[1]!));
+  if (importLines.length === imported.length && called.size <= 1 && imported.length === called.size && imported.every((name) => called.has(name))) return [];
+  return ['want exactly one import funcN from "../ucs2length", of that form, when the module calls funcN( for a length, with the name it calls, and none when it does not'];
 }
 
 /** Replace Ajv's one `require` of its ucs2length helper with an import of the vendored copy (2.3). */

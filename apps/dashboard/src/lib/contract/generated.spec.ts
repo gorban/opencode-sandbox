@@ -10,7 +10,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 import { ALL_GENERATED, GENERATED, MAX_GENERATED_BYTES, checkGenerated } from './codegen';
 import identifierList from './generated-identifiers.json';
-import { GROUPS, VALIDATOR_FILES, emittedProblems, exportName, identifierProblems, reachablePatterns } from './codegen-validators';
+import { GROUPS, VALIDATOR_FILES, emittedProblems, exportName, identifierProblems, importProblems, reachablePatterns } from './codegen-validators';
 import { loadContract, parseRef } from './codegen-model';
 import { typesProblems } from './codegen-types';
 import { applyPatch, type PatchOp } from '../fixtures/patch';
@@ -106,10 +106,8 @@ describe('the committed validators modules', () => {
       expect(text.match(/new RegExp\(/g) ?? [], group).toHaveLength(patterns.size);
       sites += patterns.size;
       // the one vendored import, in the one form, in each module that has a length limit
-      const imports = text.match(/^import .*$/gm) ?? [];
-      expect(imports.length, group).toBeLessThanOrEqual(1);
-      for (const line of imports) expect(line).toMatch(/^import func\d+ from "\.\.\/ucs2length";$/);
-      importing += imports.length;
+      expect(importProblems(text), group).toEqual([]);
+      importing += text.match(/^import .*$/gm)?.length ?? 0;
       expect(text).not.toContain('ajv/dist');
       expect(text).not.toMatch(/\r|\u2028|\u2029/);
     }

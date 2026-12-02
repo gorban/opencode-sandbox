@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("copy_back.py")
@@ -398,6 +399,7 @@ class GeneratedModesTest(unittest.TestCase):
         self.assertEqual(copy_back.GENERATED_FILES, {
             "validators": ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "manifest.json"),
             "types": ("types.ts", "manifest.json"),
+            "broad": copy_back.GENERATED_FILES["broad"],
         })
 
     def test_each_mode_copies_only_its_own_names(self):
@@ -527,9 +529,209 @@ class GeneratedModesTest(unittest.TestCase):
                     [sys.executable, "-I", "-B", str(script), *args], cwd=stage / "out",
                     capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(result.returncode, 1)
-            self.assertIn("usage: copy_back.py fixtures|schema|validators|types", result.stderr)
+            self.assertIn("usage: copy_back.py fixtures|schema|validators|types|broad", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(snapshot(generated), before)
+
+
+class BroadFixtureModeTest(unittest.TestCase):
+    """The broad mode: the closed names of harness/broad-fixture/, in its schema/ and generated/ directories, under the same custody rules as every other mode."""
+
+    SCHEMA = ("DIGEST", "commands.schema.json", "common.schema.json", "envelope.schema.json", "events.schema.json", "index.json", "queries.schema.json", "surface.schema.json", "unicode-policy.json")
+    GENERATED = ("manifest.json", "types.ts.txt", "validators-events.ts.txt", "validators-requests.ts.txt", "validators-responses.ts.txt")
+    NAMES = tuple(f"schema/{n}" for n in SCHEMA) + tuple(f"generated/{n}" for n in GENERATED)
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        base = Path(self.scratch.name)
+        self.out, self.repo, self.outside = base / "out", base / "broad-fixture", base / "outside"
+        for directory in (self.out, self.repo, self.outside):
+            directory.mkdir()
+        for root, state in ((self.out, "new"), (self.repo, "old")):
+            for part in ("schema", "generated"):
+                (root / part).mkdir()
+            for name in self.NAMES:
+                (root / name).write_text(f"{state} {name}\n")
+        # the writer's output also holds names the mode does not list, and the repository holds a file of its own
+        for name in ("generated/types.ts", "generated/evil.ts.txt", "schema/evil.json", "evil.txt"):
+            (self.out / name).write_text(f"new {name}\n")
+        (self.repo / "generated" / "keep.txt").write_text("keep\n")
+        (self.outside / "x.txt").write_text("stolen\n")
+
+    def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.scratch.name):
+            for name in dirnames:
+                path = os.path.join(dirpath, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+        self.scratch.cleanup()
+
+    def copy(self, repo=None, root=None, names=None):
+        copy_back.copy_back(False, str(self.out), str(repo or self.repo), None if root is None else str(root), names or copy_back.GENERATED_FILES["broad"])
+
+    def assert_refused(self, message, run):
+        repo_before, outside_before = snapshot(self.repo), snapshot(self.outside)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as refusal:
+            run()
+        self.assertNotEqual(refusal.exception.code, 0, stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
+        self.assertEqual(snapshot(self.repo), repo_before)
+        self.assertEqual(snapshot(self.outside), outside_before)
+
+    def test_the_closed_names_are_the_nine_schema_files_and_the_five_generated_ones_with_txt_added(self):
+        self.assertEqual(copy_back.GENERATED_FILES["broad"], self.NAMES)
+        self.assertEqual(len(set(self.NAMES)), 14)
+        self.assertEqual(copy_back.TARGET_DIRS["broad"], copy_back.BROAD_DIR)
+        self.assertTrue(copy_back.BROAD_DIR.endswith("/docs/prds/spikes/m/ui-contract/harness/broad-fixture"))
+        # no generated source name is listed: every .ts file of the fixture carries .txt
+        self.assertEqual([n for n in self.NAMES if n.endswith(".ts")], [])
+
+    def test_it_copies_exactly_its_names_and_nothing_else(self):
+        self.copy()
+        for name in self.NAMES:
+            self.assertEqual((self.repo / name).read_text(), f"new {name}\n", name)
+        self.assertEqual((self.repo / "generated" / "keep.txt").read_text(), "keep\n")
+        for name in ("generated/types.ts", "generated/evil.ts.txt", "schema/evil.json", "evil.txt"):
+            self.assertFalse((self.repo / name).exists(), name)
+
+    def test_it_creates_a_missing_directory_of_its_own_only(self):
+        shutil.rmtree(self.repo / "generated")
+        self.copy()
+        self.assertEqual((self.repo / "generated" / "types.ts.txt").read_text(), "new generated/types.ts.txt\n")
+
+    def test_refuses_a_name_that_is_not_listed(self):
+        for names in (
+            ("schema/evil.json",), ("generated/types.ts",), ("generated/validators-events.ts",), ("evil.txt",), ("schema/../generated/types.ts.txt",), ("../schema/DIGEST",), ("schema/sub/DIGEST",),
+            ("schema/DIGEST/",), ("/schema/DIGEST",), ("SCHEMA/DIGEST",), ("DIGEST",), ("types.ts.txt",), ("schema/DIGEST", "generated/evil.ts.txt"), ("generated/manifest.json.txt",),
+        ):
+            with self.subTest(names=names):
+                self.assert_refused("refused generated name", lambda names=names: self.copy(names=names))
+
+    def test_refuses_a_missing_or_non_regular_or_oversize_output_file(self):
+        (self.out / "generated" / "types.ts.txt").unlink()
+        self.assert_refused("output file is missing", self.copy)
+        (self.out / "generated" / "types.ts.txt").symlink_to(self.outside / "x.txt")
+        self.assert_refused("non-regular entry", self.copy)
+        (self.out / "generated" / "types.ts.txt").unlink()
+        (self.out / "generated" / "types.ts.txt").write_text("new\n")
+        # a symlink at an unlisted name, or a directory where the schema directory belongs, is refused before anything is read
+        (self.out / "evil.txt").unlink()
+        (self.out / "evil.txt").symlink_to(self.outside / "x.txt")
+        self.assert_refused("non-regular entry", self.copy)
+        (self.out / "evil.txt").unlink()
+        shutil.rmtree(self.out / "schema")
+        (self.out / "schema").symlink_to(self.outside)
+        self.assert_refused("non-regular entry", self.copy)
+        (self.out / "schema").unlink()
+        (self.out / "schema").mkdir()
+        for name in self.SCHEMA:
+            (self.out / "schema" / name).write_text("x\n")
+        os.link(self.outside / "x.txt", self.out / "schema" / "extra")
+        self.assert_refused("more than one link", self.copy)
+        (self.out / "schema" / "extra").unlink()
+        with open(self.out / "schema" / "DIGEST", "wb") as big:
+            big.truncate(copy_back.MAX_FILE_BYTES + 1)
+        self.assert_refused("larger than", self.copy)
+
+    def test_refuses_a_target_that_is_a_link_or_not_a_regular_file(self):
+        target = self.repo / "generated" / "types.ts.txt"
+        target.unlink()
+        target.symlink_to(self.outside / "x.txt")
+        self.assert_refused("repository target is not a regular file", self.copy)
+        target.unlink()
+        target.mkdir()
+        self.assert_refused("repository target is not a regular file", self.copy)
+        self.assertEqual((self.outside / "x.txt").read_text(), "stolen\n")
+
+    def test_refuses_a_schema_or_generated_directory_that_is_a_link_or_a_file(self):
+        for part in ("schema", "generated"):
+            with self.subTest(part=part):
+                real = self.repo / f"{part}.real"
+                (self.repo / part).rename(real)
+                (self.repo / part).symlink_to(self.outside)
+                self.assert_refused("repository path component is not a directory", self.copy)
+                (self.repo / part).unlink()
+                (self.repo / part).write_text("a file where a directory belongs\n")
+                self.assert_refused("repository path component is not a directory", self.copy)
+                (self.repo / part).unlink()
+                real.rename(self.repo / part)
+
+    def test_refuses_a_fixture_directory_or_ancestor_that_is_a_link(self):
+        root = Path(self.scratch.name) / "root"
+        target = root / "docs" / "harness" / "broad-fixture"
+        shutil.copytree(self.repo, target)
+        self.copy(repo=target, root=root)
+        self.assertEqual((target / "schema" / "DIGEST").read_text(), "new schema/DIGEST\n")
+        for label, link in (("the fixture directory", target), ("its parent", target.parent)):
+            with self.subTest(link=label):
+                real = link.with_name(link.name + ".real")
+                link.rename(real)
+                link.symlink_to(real.name)
+                try:
+                    before, outside = snapshot(real), snapshot(self.outside)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        self.copy(repo=target, root=root)
+                    self.assertIn("link or not a directory", stderr.getvalue())
+                    self.assertEqual(snapshot(real), before)
+                    self.assertEqual(snapshot(self.outside), outside)
+                finally:
+                    link.unlink()
+                    real.rename(link)
+
+    def test_a_link_at_the_temporary_name_is_never_written_through(self):
+        # a writer that creates a fixed temporary name with write_text follows a link planted there; this one creates exclusively under a random name
+        with unittest.mock.patch.object(copy_back.secrets, "token_hex", return_value="0123456789abcdef"):
+            for name in self.NAMES:
+                (self.repo / f"{name}.0123456789abcdef.copy-back.tmp").symlink_to(self.outside / "x.txt")
+            repo_before, outside_before = snapshot(self.repo), snapshot(self.outside)
+            with self.assertRaises(FileExistsError):
+                self.copy()
+        self.assertEqual(snapshot(self.outside), outside_before)
+        self.assertEqual((self.outside / "x.txt").read_text(), "stolen\n")
+        self.assertEqual(snapshot(self.repo), repo_before)
+
+    def checkout(self):
+        """A scratch checkout holding a copy of copy_back.py, so that its derived target (harness/broad-fixture/) is scratch too, and a live stage holding the output."""
+        root = Path(self.scratch.name) / "checkout"
+        harness = root / "docs" / "prds" / "spikes" / "m" / "ui-contract" / "harness"
+        harness.mkdir(parents=True)
+        shutil.copy2(SCRIPT, harness / "copy_back.py")
+        shutil.copytree(self.repo, harness / "broad-fixture")
+        stage = Path(self.scratch.name) / "stage.test"
+        stage.mkdir()
+        shutil.copytree(self.out, stage / "out")
+        (stage / ".lock").touch()
+        return harness, stage
+
+    def run_broad(self, harness, stage, live=True):
+        with open(stage / ".lock", "rb") as lock:
+            if live:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            return subprocess.run([sys.executable, "-I", "-B", str(harness / "copy_back.py"), "broad"], cwd=stage / "out", capture_output=True, text=True, timeout=60, check=False)
+
+    def test_the_command_line_copies_the_broad_names_from_a_live_stage_into_its_own_directory(self):
+        harness, stage = self.checkout()
+        result = self.run_broad(harness, stage)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in self.NAMES:
+            self.assertEqual((harness / "broad-fixture" / name).read_text(), f"new {name}\n", name)
+        for name in ("generated/types.ts", "generated/evil.ts.txt", "schema/evil.json", "evil.txt"):
+            self.assertFalse((harness / "broad-fixture" / name).exists(), name)
+        # not from a stage that no run.sh holds, and not through a linked fixture directory
+        before = snapshot(harness / "broad-fixture")
+        stale = self.run_broad(harness, stage, live=False)
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("the stage is not held by a running run.sh", stale.stderr)
+        real = harness / "broad-fixture.real"
+        (harness / "broad-fixture").rename(real)
+        (harness / "broad-fixture").symlink_to(real.name)
+        linked = self.run_broad(harness, stage)
+        self.assertEqual(linked.returncode, 1)
+        self.assertIn("link or not a directory", linked.stderr)
+        self.assertNotIn("Traceback", linked.stderr)
+        self.assertEqual(snapshot(real), before)
 
 
 if __name__ == "__main__":

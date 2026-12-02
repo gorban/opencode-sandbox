@@ -15,19 +15,21 @@
 #     process count and memory are capped;
 #   - every run except `install` has no network, and a missing or stale
 #     dependency cache is an error, never an implicit install.
-# The two writers also mount the staged tree read-only. Only one host-made
-# output directory (a copy of the fixtures or schema directory) is bound
+# The writers also mount the staged tree read-only. Only one host-made
+# output directory (a copy of the fixtures, schema, generated or broad-fixture directory) is bound
 # read-write over its place in the tree, so the container cannot replace any
 # ancestor. After the container exits, copy_back.py (host Python, isolated
 # mode) normalises and checks that output without following links, refuses
 # any entry that is not a regular file or a directory, and copies back only
 # the expected outputs: manifest.json and the fixture files it lists,
-# schema/index.json and schema/DIGEST, or the closed names of generated/ (the
-# three validators-*.ts files, or types.ts).
+# schema/index.json and schema/DIGEST, the closed names of generated/ (the
+# three validators-*.ts files, or types.ts), or the closed names of the broad
+# fixture (harness/broad-fixture/: its schema/ and generated/ files, the
+# generated .ts files stored with .txt added so no scanner reads them as source).
 #
 # Usage: run.sh install | test | cover | typecheck | exec <cmd...>
 #        run.sh write-fixtures | write-schema-index [--check]
-#        run.sh write-validators [--check] | write-types [--check]
+#        run.sh write-validators [--check] | write-types [--check] | write-broad-fixture [--check]
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -221,5 +223,16 @@ case $cmd in
     else
       echo "run.sh: $cmd takes no arguments or exactly --check" >&2; exit 2
     fi ;;
-  *) echo "usage: run.sh install|test|cover|typecheck|exec <cmd...>|write-fixtures|write-schema-index [--check]|write-validators [--check]|write-types [--check]" >&2; exit 2 ;;
+  write-broad-fixture)
+    if (($# == 1)) && [[ $1 == --check ]]; then
+      run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/broad-fixture.cli.ts" --check
+    elif (($# == 0)); then
+      stage_out "$rel_harness/broad-fixture"
+      run none ro,Z O -v "$stage/out:/work/repo/$rel_harness/broad-fixture:rw,Z" -- \
+        "${tsx[@]}" "/work/repo/$rel_lib/contract/broad-fixture.cli.ts"
+      copy_back broad
+    else
+      echo "run.sh: write-broad-fixture takes no arguments or exactly --check" >&2; exit 2
+    fi ;;
+  *) echo "usage: run.sh install|test|cover|typecheck|exec <cmd...>|write-fixtures|write-schema-index [--check]|write-validators [--check]|write-types [--check]|write-broad-fixture [--check]" >&2; exit 2 ;;
 esac
