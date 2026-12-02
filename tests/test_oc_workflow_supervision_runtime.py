@@ -1688,14 +1688,25 @@ max_reasoning_effort = "low"
                     model_catalog=cat,
                 )
                 clock.advance_us(4000 * 1_000_000)
+                for lk in ("l1", "l2"):
+                    sup.throttler.ensure_lane_audit_schedule(
+                        lk,
+                        n_active=2,
+                        now_boottime_us=clock.boottime_us(),
+                        deterministic_phase_us=900_000_000,
+                    )
                 for _ in range(5):
                     clock.advance_us(10 * 1_000_000)
                     sup.run_tick()
                 with store.read_conn() as conn:
-                    drop_cnt = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM audit_log WHERE action = 'supervision_inbox_cap_dropped'"
-                    ).fetchone()["cnt"]
-                self.assertEqual(drop_cnt, 1)
+                    drop_rows = conn.execute(
+                        "SELECT target, detail_json FROM audit_log WHERE action = 'supervision_inbox_cap_dropped'"
+                    ).fetchall()
+                self.assertEqual(len(drop_rows), 1)
+                self.assertEqual(
+                    json.loads(str(drop_rows[0]["detail_json"]))["dedupe_key"],
+                    "tier0:tier0_busy_stall:l2:i2",
+                )
             finally:
                 store.close()
 
