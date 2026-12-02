@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, ports, probe, restart, schema, spool, staging, store
+from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, inbox, ports, probe, restart, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -1695,6 +1696,335 @@ class ProbeTreeAndSnapshotTests(unittest.TestCase):
                                            side_effect=spool.WorkspaceProbeError("CAT_FILE_FRAMING_ERROR")):
             self.probe_error("CAT_FILE_FRAMING_ERROR", probe.extract_tree_raw, self.root / "no-git", "a" * 40,
                              self.root / "out2")
+
+
+ESCAPE_CORPUS = ("\x1b\x01xok", "\x1b\x18ok", "\x1b\x9bmok", "\x1bPdata\x1b\\ok", "\x1b ok", "\x1bAok",
+                 "\x1b[\x01\x18ok", "\x1b[\x9bmok", "\x1b]t\x1b\x01\x1b\\ok", "\x1b]t\x1bxok", "\x1b]t\x07ok",
+                 "\x9dt\x9cok", "\x1b]t\x1b\x18ok", "\x1bX\x18ok")
+
+
+class InboxHelperTests(unittest.TestCase):
+    def resolve_error(self, code, call, *args, **kwargs):
+        with self.assertRaises(inbox.InboxResolveError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_notes_refuse_control_zero_width_and_oversize_text(self):
+        self.assertFalse(inbox._safe_str_equal(1, "1"))
+        self.assertTrue(inbox._is_forbidden_note_char("\x01"))
+        self.assertTrue(inbox._is_forbidden_note_char("\u200b"))
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, 1)
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "\u00e9" * 1500)
+
+    def test_both_escape_strippers_agree_in_every_state(self):
+        for text in ESCAPE_CORPUS:
+            with self.subTest(text=text):
+                stripped = inbox._strip_escape_sequences(text)
+                self.assertEqual(stripped, probe._strip_escape_sequences(text))
+                self.assertNotIn("\x1b", stripped)
+                self.assertTrue(stripped.endswith("k"))
+
+    def test_evidence_values_are_bounded_and_keys_cleaned(self):
+        sanitize = inbox._sanitize_evidence_value
+        self.assertEqual(sanitize("x", depth=inbox._MAX_EVIDENCE_SANITIZE_DEPTH), inbox.REDACTED_MARKER)
+        self.assertIsNone(sanitize(float("inf")))
+        self.assertEqual(sanitize([1, "a"]), [1, "a"])
+        self.assertEqual(sanitize(object()), inbox.REDACTED_MARKER)
+        self.assertEqual(sanitize({1: "x", "\x01 ": "y"}), {})
+
+    def test_redaction_tracks_bounds_at_both_ends(self):
+        text, lo, hi = inbox._apply_redact_rule_tracked("abXab", 0, 5, re.compile("ab"), lambda _m: "--")
+        self.assertEqual((text, lo, hi), ("--X--", 0, 5))
+
+    def test_ledgers_and_limiters_stay_bounded(self):
+        ledger = inbox.EvidenceCoverageLedger()
+        self.assertFalse(ledger.has_full_coverage(session_id="s", session_generation=1, item_id="i", item_revision=1,
+                                                  artifact_digest="d", total_pages=0))
+        limiter = inbox._RejectedAuditLimiter()
+        with unittest.mock.patch.object(inbox, "_REJECT_AUDIT_MAX_KEYS", 1):
+            self.assertTrue(limiter.allow(("s1", "i", "r"), 0))
+            self.assertFalse(limiter.allow(("s2", "i", "r"), 1))
+            # Once the only entry is outside the window it is pruned and the table has room again.
+            self.assertTrue(limiter.allow(("s3", "i", "r"), inbox._REJECT_AUDIT_WINDOW_US * 2))
+        self.resolve_error(inbox.ERR_UNAUTHORIZED, inbox._require_operator_actor, Principal(Role.JOB, "job-1"))
+
+    def test_row_parsers_fail_closed(self):
+        for parse in (inbox._safe_parse_json_object, inbox._safe_parse_json_list):
+            self.assertIsNone(parse(1))
+            self.assertIsNone(parse("{bad"))
+        self.assertEqual(inbox._extract_action_ids("{bad"), ())
+        self.assertEqual(inbox._extract_action_ids(json.dumps([1, {"action_id": "approve"}])), ("approve",))
+        self.assertIsNone(inbox._derive_row_gate_kind({"kind": "advisory"}, schema_mode="wave1b"))
+        self.assertIsNone(inbox._derive_row_gate_kind({"gate_kind": "other"}, schema_mode="wave1c"))
+        good = {"expected_repo_id": "repo", "expected_base_commit_sha": "a" * 40, "expected_commit_sha": "b" * 40,
+                "expected_tree_oid": "c" * 40, "diff_digest": "d" * 64, "expected_artifact_digest": "e" * 64,
+                "expected_lane_seq": 1}
+        self.assertTrue(inbox._validate_stored_pin_inputs(good))
+        for changes in ({"expected_commit_sha": 1}, {"expected_commit_sha": "x"}, {"diff_digest": 1},
+                        {"diff_digest": "x"}):
+            with self.subTest(changes=changes):
+                self.assertFalse(inbox._validate_stored_pin_inputs({**good, **changes}))
+
+
+AW_REF = "f" * 64
+
+
+class InboxClassificationTests(unittest.TestCase):
+    def item(self, **changes):
+        row = {"item_id": "gate_" + "1" * 24, "title": "T", "summary_md": "S", "evidence_json": "{}",
+               "workflow_run_id": "r", "review_pin_v2_sha256": "p" * 64}
+        row.update(changes)
+        return row
+
+    def test_pin_state_is_an_anomaly_whenever_inputs_are_unusable(self):
+        classify = inbox.classify_pin_state
+        actions = ("actions_json", [{"actions_json": "[]"}])
+        self.assertEqual(classify(_Conn(), self.item()).anomaly_reason, "malformed_item_metadata")
+        self.assertEqual(classify(_Conn((actions,)), self.item(evidence_json="{bad")).anomaly_reason,
+                         "malformed_item_metadata")
+        self.assertEqual(classify(_Conn((actions,)), self.item(evidence_json='{"pin_anomaly": true}')).anomaly_reason,
+                         "review_pin_mismatch")
+        content = canonical.compute_content_digest("T", "S", "{}", "[]")
+        row = self.item(content_digest=content, expected_repo_id="repo", expected_base_commit_sha="a" * 40,
+                        expected_commit_sha="b" * 40, expected_tree_oid="c" * 40, diff_digest="d" * 64,
+                        expected_artifact_digest="e" * 64, expected_lane_seq=1)
+        with unittest.mock.patch.object(inbox, "_compute_row_pin_v2", side_effect=KeyError("x")):
+            result = inbox._classify_pin_v2_against_run(row, actions_json="[]", recomputed_content=content,
+                                                        parsed_evidence={}, parsed_actions=[], spec_digest="s",
+                                                        plan_digest="p")
+        self.assertEqual(result.anomaly_reason, "malformed_pin_input")
+
+    def test_row_authority_depends_on_audience_and_origin(self):
+        allowed = inbox._row_is_authorized_for_actor
+        job = Principal(Role.JOB, "job-1")
+        self.assertFalse(allowed(_Conn(), {"kind": "human_gate_async", "audience_role": "operator_only"}, job,
+                                 schema_mode="wave1c"))
+        self.assertFalse(allowed(_Conn(), {"kind": "advisory"}, job, schema_mode="wave1c"))
+        self.assertFalse(allowed(_Conn(), {"awakeable_ref": 7}, OPERATOR, schema_mode="wave1b"))
+        self.assertFalse(allowed(_Conn(), {"awakeable_ref": AW_REF}, OPERATOR, schema_mode="wave1b"))
+        origin = inbox._load_origin_bound_anomaly_gate_step
+        self.assertIsNone(origin(_Conn(), {"awakeable_ref": 7, "item_id": "i"}, schema_mode="wave1c"))
+        aw = {"item_id": "i", "consumed_at_us": None, "invalidated_at_us": None, "allowed_resolver_role": "OPERATOR_ONLY",
+              "run_id": "r", "step_id": "Not A Step"}
+        self.assertIsNone(origin(_Conn((("workflow_awakeables", [aw]),)), {"awakeable_ref": AW_REF, "item_id": "i"},
+                                 schema_mode="wave1c"))
+
+    def test_anomaly_actions_need_a_sound_step_snapshot_and_plan(self):
+        derive = inbox.derive_anomaly_actions
+        row = {"awakeable_ref": AW_REF, "item_id": "i"}
+        run = {"workflow_id": "w", "spec_digest": "s", "workflow_plan_digest": "p", "route_kind": "synthetic",
+               "semantics_version": "v", "autonomy": "a"}
+        with unittest.mock.patch.object(inbox, "_load_origin_bound_anomaly_gate_step", return_value=("r", "main.s3")):
+            self.assertEqual(derive(_Conn((("workflow_runs", [run]),)), row), [])
+            steps = ("workflow_steps", [{"state_name": "gate"}])
+            self.assertEqual(derive(_Conn((("workflow_runs", [run]), steps)), row), [])
+            snap = ("workflow_spec_snapshots", [{"plan_json": "{}"}])
+            with unittest.mock.patch.object(inbox, "require_snapshot_integrity", return_value={"plan_body": []}):
+                self.assertEqual(derive(_Conn((("workflow_runs", [run]), steps, snap)), row), [])
+        body = {"states": [{"name": "gate", "shape": "human_gate_async", "actions": ["reject"]}],
+                "transitions": [{"src": "gate", "when": "gate_approve", "dst": "done"}, "not a mapping"]}
+        self.assertEqual(inbox._derive_reject_action_from_plan_body(body, "gate"), [])
+        rework = {"states": [{"name": "gate", "shape": "human_gate_async", "actions": ["reject"]},
+                             {"name": "lane", "shape": "ship_lane"}],
+                  "transitions": [{"src": "gate", "when": "gate_reject", "dst": "lane"}]}
+        self.assertEqual(inbox._derive_reject_action_from_plan_body(rework, "gate"), [])
+
+
+INBOX_ITEM = "gate_" + "2" * 24
+
+
+def _gate_request(**changes):
+    values = {"run_id": "r", "lane_key": "main", "step_id": "main.s3", "expected_lane_seq": 1, "item_id": INBOX_ITEM,
+              "title": "Review", "summary_md": "Summary", "evidence": {}, "actions": ("approve", "reject"),
+              "spool": None, "gate_ttl_us": 1, "gate_kind": "decision"}
+    values.update(changes)
+    return inbox.GatePostRequest(**values)
+
+
+def _spool_record(**changes):
+    values = {"spool_relpath": f"gates/{INBOX_ITEM}", "repo_id": "repo", "base_commit_sha": "a" * 40,
+              "commit_sha": "b" * 40, "tree_oid": "c" * 40, "diff_digest": "d" * 64, "diff_size_bytes": 10,
+              "total_pages": 1, "artifact_digest": "e" * 64, "verify_evidence_digest": "f" * 64,
+              "diff_too_large_for_dashboard": False}
+    values.update(changes)
+    return spool.SpoolPinRecord(**values)
+
+
+class InboxGatePostTests(unittest.TestCase):
+    def post_error(self, code, req):
+        with self.assertRaises(inbox.GatePostError) as raised:
+            inbox._validate_gate_post_request(req, 1)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_gate_requests_are_validated_before_any_write(self):
+        large = {"blob": "x" * (inbox.MAX_EVIDENCE_BYTES + 1)}
+        for changes, code in (({"title": "t" * 201}, "GATE_TEXT_EXCEEDS_BOUND"),
+                              ({"replacement_seq": 1}, "INVALID_REPLACEMENT_CHAIN"),
+                              ({"gate_kind": "vote"}, "INVALID_GATE_KIND"),
+                              ({"allowed_resolver_role": "ANYONE"}, "INVALID_RESOLVER_ROLE"),
+                              ({"on_timeout": "ignore"}, "INVALID_ON_TIMEOUT"),
+                              ({"severity": "urgent"}, "INVALID_SEVERITY"),
+                              ({"spool": _spool_record()}, "DECISION_GATE_FORBIDS_SPOOL"),
+                              ({"evidence": large}, "GATE_EVIDENCE_EXCEEDS_BOUND"),
+                              ({"gate_kind": "code_review"}, "CODE_REVIEW_REQUIRES_SPOOL"),
+                              ({"gate_kind": "code_review", "spool": _spool_record(), "evidence": large},
+                               "GATE_EVIDENCE_EXCEEDS_BOUND"),
+                              ({"gate_kind": "code_review", "spool": _spool_record(total_pages=0)},
+                               spool.ERR_EMPTY_DIFF_NO_CHANGES)):
+            with self.subTest(code=code, changes=sorted(changes)):
+                self.post_error(code, _gate_request(**changes))
+        self.assertIsNone(inbox._close_spool_precheck(None))
+        inbox._close_fds(1 << 20)
+
+    def test_rows_project_by_kind_and_status(self):
+        project = inbox.project_inbox_row_in_conn
+        self.assertIsNone(project(_Conn(), {"status": "lost"}))
+        self.assertIsNone(project(_Conn(), {"status": "open", "kind": "human_gate_async"}))
+        advisory = {"item_id": "adv-1", "item_revision": 1, "status": "open", "kind": "advisory", "title": "T",
+                    "summary_md": "S", "evidence_json": "{bad", "severity": "low", "priority_rank": 50,
+                    "owner_scope": "operator", "source_kind": "orchestrator_advisory", "source_label": "built-in",
+                    "source_id": "o", "lane_paused": 0, "snooze_until_us": None,
+                    "created_at_us": 1, "updated_at_us": 1, "workflow_run_id": None, "lane_key": None,
+                    "step_id": None, "content_digest": "c", "review_pin_v2_sha256": "p", "expected_lane_seq": None}
+        projected = project(_Conn((("actions_json", [{"actions_json": '[{"action_id": "dismiss"}]'}]),)), advisory)
+        self.assertEqual(projected["item_id"], "adv-1")
+
+
+class InboxResolveValidationTests(unittest.TestCase):
+    def resolve_error(self, code, cmd):
+        with self.assertRaises(inbox.InboxResolveError) as raised:
+            inbox._validate_resolve_command(cmd)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_resolve_commands_are_validated_by_pin_kind(self):
+        command = inbox.InboxResolveCommand
+        code_review = inbox.CodeReviewPinAssertion(
+            displayed_item_revision=1, displayed_content_digest="c", expected_lane_seq=1, expected_repo_id=1,
+            expected_base_commit_sha="a", expected_commit_sha="b", expected_tree_oid="t", expected_artifact_digest="d",
+            review_pin_v2_sha256="p")
+        decision = inbox.DecisionPinAssertion(displayed_item_revision=1, displayed_content_digest=7, expected_lane_seq=1)
+        anomaly = inbox.AnomalyPinAssertion(displayed_item_revision=1, displayed_content_digest="c", pin_state="normal")
+        for cmd, code in (("not a command", "INVALID_RESOLVE_COMMAND"),
+                          (command("i", " ", "approve", decision), inbox.ERR_UNAUTHORIZED),
+                          (command("i", "run:r", "", decision), inbox.ERR_INVALID_ACTION_FOR_REVISION),
+                          (command("i", "run:r", "approve", code_review), inbox.ERR_TARGET_CHANGED),
+                          (command("i", "run:r", "approve", decision), inbox.ERR_TARGET_CHANGED),
+                          (command("i", "run:r", "reject", anomaly), inbox.ERR_TARGET_CHANGED),
+                          (command("i", "run:r", "reject", object()), inbox.ERR_TARGET_CHANGED)):
+            with self.subTest(code=code, cmd=type(getattr(cmd, "pins", cmd)).__name__):
+                self.resolve_error(code, cmd)
+
+    def test_actors_without_the_operator_audience_list_nothing(self):
+        job = Principal(Role.JOB, "job-1")
+        for mode in ("wave1c", "wave1b"):
+            sql, _ = inbox._build_list_items_query("run:r", None, None, 10, actor=job, schema_mode=mode)
+            self.assertIn("1 = 0", sql)
+        self.assertFalse(inbox._row_is_authorized_for_actor(_Conn(), {}, job, schema_mode="wave1b"))
+
+    def test_advisory_actions_are_read_only_while_open_and_parseable(self):
+        project = inbox._project_decision_or_advisory_row
+        row = {"item_id": "adv-1", "item_revision": 1, "status": "resolved", "kind": "advisory", "title": "T",
+               "summary_md": "S", "evidence_json": "{}", "severity": "low", "priority_rank": 50, "owner_scope": "o",
+               "source_kind": "orchestrator_advisory", "source_id": "o", "source_label": "built-in", "lane_paused": 0,
+               "workflow_run_id": None, "lane_key": None, "step_id": None, "expected_lane_seq": None,
+               "content_digest": "c", "snooze_until_us": None, "created_at_us": 1, "updated_at_us": 1}
+        self.assertEqual(project(_Conn(), row, wire_status="resolved", gate_kind=None)["actions"], [])
+        open_row = {**row, "status": "open"}
+        self.assertEqual(project(_Conn(), open_row, wire_status="open", gate_kind=None)["actions"], [])
+        bad = _Conn((("actions_json", [{"actions_json": "{bad"}]),))
+        self.assertEqual(project(bad, open_row, wire_status="open", gate_kind=None)["actions"], [])
+        text, _, _ = inbox._scrub_multiline_tracked("\x1b]t\x1bxok", 0, 5)
+        self.assertEqual(text, "ok")
+
+
+def _decision_pins(**changes):
+    values = {"displayed_item_revision": 1, "displayed_content_digest": "c", "expected_lane_seq": 1}
+    values.update(changes)
+    return inbox.DecisionPinAssertion(**values)
+
+
+def _review_pins(**changes):
+    values = {"displayed_item_revision": 1, "displayed_content_digest": "c", "expected_lane_seq": 1,
+              "expected_repo_id": "repo", "expected_base_commit_sha": "a" * 40, "expected_commit_sha": "b" * 40,
+              "expected_tree_oid": "c" * 40, "expected_artifact_digest": "d" * 64, "review_pin_v2_sha256": "e" * 64}
+    values.update(changes)
+    return inbox.CodeReviewPinAssertion(**values)
+
+
+def _resolve(pins, action="approve"):
+    return inbox.InboxResolveCommand(item_id=INBOX_ITEM, owner_scope="run:r", action_id=action, pins=pins)
+
+
+class InboxResolveGuardTests(unittest.TestCase):
+    def rejected(self, detail, call, *args, **kwargs):
+        with self.assertRaises(inbox._ResolveReject) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.detail_code, detail)
+
+    def test_awakeable_run_and_kind_preconditions(self):
+        rows = inbox._check_awakeable_rows_1_to_3_in_tx
+        self.rejected("awakeable_ref_missing", rows, _Conn(), actor=OPERATOR, item={}, schema_mode="wave1c",
+                      is_anomaly=False, decision_now_us=1)
+        aw = {"allowed_resolver_role": "OPERATOR_ONLY", "item_id": INBOX_ITEM, "run_id": "other", "lane_key": "main",
+              "step_id": "main.s3"}
+        item = {"awakeable_ref": AW_REF, "item_id": INBOX_ITEM, "workflow_run_id": "r", "lane_key": "main",
+                "step_id": "main.s3"}
+        self.rejected("awakeable_item_coordinate_mismatch", rows, _Conn((("workflow_awakeables", [aw]),)),
+                      actor=OPERATOR, item=item, schema_mode="wave1c", is_anomaly=False, decision_now_us=1)
+        self.rejected("run_missing", inbox._check_rows_4_to_5_in_tx, _Conn(), {"run_id": "r"})
+        self.rejected("not_resolvable_gate", inbox._check_resolve_gate_kind_shape, {"gate_kind": None},
+                      _resolve(_decision_pins()), schema_mode="wave1c")
+        classify = inbox._classify_and_authorize_in_tx
+        for mode, actor, detail in (("invalid", OPERATOR, "invalid_inbox_schema"),
+                                    ("wave1b", Principal(Role.JOB, "job-1"), "interim_operator_required")):
+            with self.subTest(mode=mode), unittest.mock.patch.object(inbox, "detect_inbox_schema_mode",
+                                                                     return_value=mode):
+                self.rejected(detail, classify, _Conn(), actor=actor, cmd=_resolve(_decision_pins()))
+
+    def test_click_bindings_must_echo_the_live_item(self):
+        target = SimpleNamespace(classification=None, item={}, schema_mode="wave1c")
+        self.rejected("invalid_anomaly_binding", inbox._check_anomaly_click_binding_in_tx, _Conn(), target,
+                      _resolve(_decision_pins()), live_rev=1)
+        decision = inbox._check_decision_click_binding_in_tx
+        item = {"item_id": INBOX_ITEM, "title": "T", "summary_md": "S", "evidence_json": "{}", "expected_lane_seq": 2}
+        self.rejected("invalid_decision_binding", decision, _Conn(), item, _resolve(_review_pins()), live_rev=1)
+        self.rejected("actions_json_missing", decision, _Conn(), item, _resolve(_decision_pins()), live_rev=1)
+        actions = _Conn((("actions_json", [{"actions_json": "[]"}]),))
+        content = canonical.compute_content_digest("T", "S", "{}", "[]")
+        self.rejected("decision_revision_or_digest_mismatch", decision, actions, {**item, "content_digest": content},
+                      _resolve(_decision_pins()), live_rev=1)
+        self.rejected("decision_lane_seq_mismatch", decision, actions, {**item, "content_digest": content},
+                      _resolve(_decision_pins(displayed_content_digest=content)), live_rev=1)
+        review = inbox._check_code_review_click_binding_in_tx
+        self.rejected("invalid_code_review_binding", review, target, _resolve(_review_pins()), live_rev=1)
+        classified = SimpleNamespace(classification=SimpleNamespace(recomputed_content_digest="c", recomputed_pin_v2=None),
+                                     item={"expected_lane_seq": 9})
+        self.rejected("lane_seq_mismatch", review, classified, _resolve(_review_pins()), live_rev=1)
+
+    def test_lane_spool_and_pin_tuples_must_agree(self):
+        lane = {"target_addr": "a", "target_incarnation_id": "i"}
+        self.assertIsNone(inbox._check_lane_pins_in_tx(lane, dict(lane), anomaly_non_approving=True))
+        relpath = f"gates/{INBOX_ITEM}"
+        item = {"item_id": INBOX_ITEM, "spool_relpath": relpath}
+        self.rejected("evidence_spool_relpath_mismatch", inbox._verify_spool_relpath_in_tx, item,
+                      {"spool_relpath": relpath}, {})
+        self.rejected("lane_spool_relpath_mismatch", inbox._verify_spool_relpath_in_tx, item,
+                      {"spool_relpath": "x"}, {"spool_relpath": relpath})
+        stamp = SimpleNamespace(manifest={}, artifact_digest="x", total_pages=1)
+        self.rejected("spool_manifest_mismatch", inbox._verify_spool_manifest_in_tx,
+                      {"workflow_run_id": "r", "item_id": INBOX_ITEM, "diff_digest": "d"}, _review_pins(), {}, stamp)
+        verify = inbox._verify_pins_and_spool_in_tx
+        pinned = {"review_pin_v2_sha256": "e" * 64, "item_id": INBOX_ITEM, "spool_relpath": relpath,
+                  "expected_repo_id": "other", "expected_base_commit_sha": "a" * 40, "expected_commit_sha": "b" * 40,
+                  "expected_tree_oid": "c" * 40, "expected_artifact_digest": "d" * 64}
+        args = {"lane": {"spool_relpath": relpath}, "awk": pinned, "evidence_obj": {"spool_relpath": relpath},
+                "precheck": None, "expected_uid": os.geteuid()}
+        self.rejected("pin_format_invalid", verify, item=pinned, cmd=_resolve(_review_pins(review_pin_v2_sha256="x")),
+                      recomputed_pin_v2="e" * 64, **args)
+        self.rejected("review_pin_v2_mismatch", verify, item=pinned, cmd=_resolve(_review_pins()),
+                      recomputed_pin_v2="f" * 64, **args)
+        self.rejected("pin_tuple_mismatch", verify, item=pinned, cmd=_resolve(_review_pins()),
+                      recomputed_pin_v2="e" * 64, **args)
 
 
 if __name__ == "__main__":

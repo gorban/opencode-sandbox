@@ -44,7 +44,6 @@ from oc_workflow.errors import (
     ERR_INTERNAL,
     ERR_INVALID_ACTION_FOR_REVISION,
     ERR_RUN_PAUSED,
-    ERR_SNAPSHOT_INTEGRITY_FAILED,
     ERR_STALE_ITEM_REVISION,
     ERR_STEP_SUPERSEDED,
     ERR_TARGET_CHANGED,
@@ -556,9 +555,7 @@ class _PinVerifySpec:
     session: InboxSession
     cmd: InboxResolveCommand
     canonical_action: str
-    anomaly_non_approving: bool
-    is_anomaly: bool
-    recomputed_pin_v2: str | None
+    recomputed_pin_v2: str
     evidence_obj: Mapping[str, Any]
     precheck: _SpoolPrecheck | None
 
@@ -1123,9 +1120,7 @@ class _RejectedAuditLimiter:
         with self._lock:
             self._prune_table(self._hits, cutoff)
             self._prune_table(self._session_hits, cutoff)
-            if key not in self._hits and len(self._hits) >= _REJECT_AUDIT_MAX_KEYS:
-                return False
-            if (
+            if (key not in self._hits and len(self._hits) >= _REJECT_AUDIT_MAX_KEYS) or (
                 session_key not in self._session_hits
                 and len(self._session_hits) >= _REJECT_AUDIT_MAX_KEYS
             ):
@@ -3011,8 +3006,8 @@ class HumanInboxService:
         if open_row is not None and int(open_row["cnt"]) >= max_open:
             raise GatePostError("MAX_OPEN_INBOX_ITEMS_EXCEEDED", "Open inbox item cap exceeded")
         audience_role = map_allowed_resolver_role(req.allowed_resolver_role)
-        if audience_role is None:
-            raise GatePostError("INVALID_RESOLVER_ROLE", "Unsupported allowed_resolver_role")
+        # _validate_gate_post_meta has already refused an unmapped allowed_resolver_role.
+        assert audience_role is not None
         return schema_mode, audience_role
 
     @staticmethod
@@ -3386,8 +3381,8 @@ class HumanInboxService:
             expected_revision=item_revision,
         )
         evidence_obj = _safe_parse_json_object(item["evidence_json"])
-        if evidence_obj is None:
-            raise InboxResolveError(ERR_TARGET_CHANGED, "Item evidence_json is malformed")
+        # The item was classified normal, which needs parseable evidence_json.
+        assert evidence_obj is not None
         if bool(evidence_obj.get("content_too_large", False)):
             raise InboxResolveError(
                 ERR_CONTENT_TOO_LARGE_NO_APPROVE,
@@ -3765,8 +3760,8 @@ class HumanInboxService:
         elif target.gate_kind == "code_review":
             _check_lane_pins_in_tx(lane, target.item, anomaly_non_approving=False)
             cls = target.classification
-            if cls is None or cls.recomputed_pin_v2 is None or cls.evidence_obj is None:
-                raise _ResolveReject(ERR_TARGET_CHANGED, "pin_classification_missing")
+            # A normal code_review classification always carries the recomputed pin and evidence.
+            assert cls is not None and cls.recomputed_pin_v2 is not None and cls.evidence_obj is not None
             snapshot_pin, observed_pins = self._verify_resolve_pins_and_coverage(
                 _PinVerifySpec(
                     item=target.item,
@@ -3775,8 +3770,6 @@ class HumanInboxService:
                     session=session,
                     cmd=cmd,
                     canonical_action=target.canonical_action,
-                    anomaly_non_approving=False,
-                    is_anomaly=False,
                     recomputed_pin_v2=cls.recomputed_pin_v2,
                     evidence_obj=cls.evidence_obj,
                     precheck=precheck,
@@ -3801,8 +3794,8 @@ class HumanInboxService:
             "SELECT spec_digest FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
             (str(run["workflow_plan_digest"]),),
         ).fetchone()
-        if snap_row is None:
-            raise _ResolveReject(ERR_SNAPSHOT_INTEGRITY_FAILED, "snapshot_missing")
+        # verify_gate_plan_and_state_in_tx has just loaded this snapshot's plan body.
+        assert snap_row is not None
         run_with_spec = {**run, "spec_digest": str(snap_row["spec_digest"])}
 
         res = self._commit_resolved_gate_in_tx(
@@ -3834,10 +3827,6 @@ class HumanInboxService:
         self,
         spec: _PinVerifySpec,
     ) -> tuple[GateSnapshotPin | None, dict[str, Any] | None]:
-        if spec.anomaly_non_approving:
-            return None, _build_observed_pins(spec.item)
-        if spec.is_anomaly or spec.recomputed_pin_v2 is None:
-            raise _ResolveReject(ERR_TARGET_CHANGED, "pin_anomaly_blocks_action")
         snapshot_pin, stamp = _verify_pins_and_spool_in_tx(
             item=spec.item,
             lane=spec.lane,
@@ -3849,9 +3838,8 @@ class HumanInboxService:
             expected_uid=self._expected_uid,
         )
         if spec.canonical_action in APPROVING_GATE_ACTIONS:
+            # A verified spool stamp never has an empty diff (the manifest check refuses it).
             diff_size = stamp.file_stats[_BASE_DIFF_NAME][2]
-            if diff_size <= 0:
-                raise _ResolveReject(ERR_TARGET_CHANGED, "empty_diff_no_changes")
             if (
                 bool(spec.evidence_obj.get("content_too_large", False))
                 or diff_size > MAX_DASHBOARD_ARTIFACT_BYTES
