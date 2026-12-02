@@ -279,39 +279,74 @@ class RunningAgentReuseTests(unittest.TestCase):
 
     CURRENT = "seccomp-0123456789abcdef0123456789abcdef-core0"
 
-    def run_check(self, label):
+    PROFILE = "/state/seccomp-0123456789abcdef0123456789abcdef.json"
+    OPTIONS = ["no-new-privileges", "label=level:s0:c1,c2", f"seccomp={PROFILE}"]
+    LIMITS = [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_NOFILE", "Soft": 1, "Hard": 2}]
+
+    def run_check(self, label, options=None, limits=None, raw=None):
         source = LAUNCHER.read_text()
         match = re.search(r"^running_agent_current\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
+        output = raw if raw is not None else "\n".join(
+            (label, json.dumps(self.OPTIONS if options is None else options),
+             json.dumps(self.LIMITS if limits is None else limits)))
         script = f"""set -euo pipefail
-pm() {{ printf '%s\\n' "$FAKE_LABEL"; }}
-ensure_seccomp() {{ SECCOMP=/stub.json HARDENING={self.CURRENT}; }}
+pm() {{ printf '%s\\n' "$FAKE_OUTPUT"; }}
+ensure_seccomp() {{ SECCOMP={self.PROFILE} HARDENING={self.CURRENT}; }}
 die() {{ echo "$*" >&2; exit 2; }}
 ILABEL=default AGENT=oc-agent INST=
+RUNNING_AGENT_PY='{embedded("RUNNING_AGENT_PY")}'
 {match.group(0)}
 running_agent_current
 echo reused
 """
         return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
-                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label})
+                              env={"PATH": os.environ["PATH"], "FAKE_OUTPUT": output})
+
+    def assert_refused(self, result, message="another seccomp profile or core limit; exit it"):
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("reused", result.stdout)
 
     def test_an_agent_from_another_profile_or_before_the_label_is_refused(self):
-        # A managed provider agent is no exception: the broker now creates it with the label.
-        for label in ("", "<no value>", "seccomp-ffffffffffffffffffffffffffffffff-core0",
-                      f"{self.CURRENT}\n{self.CURRENT}", f"{self.CURRENT}|openai"):
+        # A managed provider agent is no exception: the broker creates it with the label.
+        for label in ("", "<no value>", "seccomp-ffffffffffffffffffffffffffffffff-core0", f"{self.CURRENT}|openai"):
             with self.subTest(label=label):
-                result = self.run_check(label)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("another seccomp profile or core limit; exit it", result.stderr)
-                self.assertNotIn("reused", result.stdout)
+                self.assert_refused(self.run_check(label))
+
+    def test_the_applied_options_and_core_limit_must_match(self):
+        profile = f"seccomp={self.PROFILE}"
+        for options in (
+            ["no-new-privileges", "label=level:s0:c1,c2"],
+            ["no-new-privileges", "label=level:s0:c1,c2", "seccomp=/elsewhere/seccomp.json"],
+            ["no-new-privileges", "label=level:s0:c1,c2", profile, "seccomp=unconfined"],
+            ["no-new-privileges", "label=disable", profile],
+            ["no-new-privileges", "label=level:s0:c1,c2", "label=level:s0:c3,c4", profile],
+            ["label=level:s0:c1,c2", profile],
+            None,
+        ):
+            with self.subTest(options=options):
+                self.assert_refused(self.run_check(self.CURRENT, options=options if options is not None else None,
+                                                   raw=None if options is not None else f"{self.CURRENT}\nnull\n[]"))
+        for limits in ([], [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}],
+                       [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_CORE", "Soft": 4, "Hard": 4}]):
+            with self.subTest(limits=limits):
+                self.assert_refused(self.run_check(self.CURRENT, limits=limits))
+
+    def test_unreadable_inspect_output_is_refused(self):
+        for raw in ("", self.CURRENT, f"{self.CURRENT}\n[]"):
+            with self.subTest(raw=raw):
+                self.assert_refused(self.run_check(self.CURRENT, raw=raw), "could not inspect the running agent")
 
     def test_no_label_other_than_the_hardening_label_is_read(self):
         body = re.search(r"^running_agent_current\(\) \{.*?^\}$", LAUNCHER.read_text(), re.MULTILINE | re.DOTALL)
         self.assertNotIn("oc.provider", body.group(0))
 
     def test_an_agent_from_the_current_profile_is_reused(self):
-        result = self.run_check(self.CURRENT)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "reused")
+        for options in (self.OPTIONS, ["no-new-privileges", f"seccomp={self.PROFILE}"]):
+            with self.subTest(options=options):
+                result = self.run_check(self.CURRENT, options=options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "reused")
 
     def test_the_agent_carries_the_label_and_both_reuse_paths_check_it(self):
         source = LAUNCHER.read_text()
@@ -460,7 +495,8 @@ class ManagedSessionHardeningTests(unittest.TestCase):
                     self.assertEqual(len(os.listdir("/proc/self/fd")), before, "descriptor leaked")
 
     def test_the_created_agent_must_report_the_applied_hardening(self):
-        good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"seccomp={self.spec['seccomp']}"],
+        good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{self.spec['level']}",
+                                               f"seccomp={self.spec['seccomp']}"],
                                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
                 "Config": {"Labels": {"oc.hardening": self.spec["hardening"]}}}
         from unittest.mock import patch
@@ -469,6 +505,14 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         bad = (
             {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": ["no-new-privileges"]}},
             {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": ["no-new-privileges", "seccomp=unconfined"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                *good["HostConfig"]["SecurityOpt"], "seccomp=unconfined"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                "label=disable", f"seccomp={self.spec['seccomp']}", "no-new-privileges"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                f"label=level:{self.spec['level']}", f"seccomp={self.spec['seccomp']}"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                *good["HostConfig"]["SecurityOpt"], "no-new-privileges"]}},
             {**good, "HostConfig": {**good["HostConfig"], "Ulimits": []}},
             {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}]}},
             {**good, "Config": {"Labels": {}}},

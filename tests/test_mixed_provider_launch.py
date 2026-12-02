@@ -35,8 +35,6 @@ import threading
 import time
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_openai import session_broker
@@ -96,6 +94,19 @@ _OWNER_PROBE_HEADER = "x-oc-owner-challenge"
 
 def _spec_obj(kind: ProviderId, label: str, *, enabled: bool = True, auth_mode: str = "subscription") -> ProviderInstanceSpec:
     return ProviderInstanceSpec(kind=kind, label=label, enabled=enabled, auth_mode=auth_mode)  # type: ignore[arg-type]
+
+
+def hardening_spec() -> dict:
+    """The stored-profile fixture, loaded on use: this module is also projected without tests/fixtures."""
+    module = sys.modules.get("oc_test_seccomp_profile")
+    if module is None:
+        from importlib.util import module_from_spec, spec_from_file_location
+        location = spec_from_file_location(
+            "oc_test_seccomp_profile", Path(__file__).resolve().parent / "fixtures" / "seccomp_profile.py")
+        module = module_from_spec(location)
+        location.loader.exec_module(module)
+        sys.modules["oc_test_seccomp_profile"] = module
+    return module.hardening_spec()
 
 
 def _make_launch_spec(

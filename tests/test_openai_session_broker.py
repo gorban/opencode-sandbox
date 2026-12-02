@@ -468,7 +468,8 @@ class SessionBrokerTests(unittest.TestCase):
                 }
             if args[:2] == ("container", "inspect") and args[2] == agent_id:
                 return {
-                    "HostConfig": {"SecurityOpt": ["no-new-privileges", f"seccomp={spec['seccomp']}"],
+                    "HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}",
+                                                   f"seccomp={spec['seccomp']}"],
                                    "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
                     "Config": {"Labels": {"oc.hardening": spec["hardening"]}},
                 }

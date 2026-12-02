@@ -31,7 +31,7 @@ import time
 from oc_openai.cli import StreamTerminal
 from oc_openai.exposure import ExposureLedger
 from oc_openai.live import make_backend
-from oc_openai.managed.runtime import HOST_SPAWN, account_home, check_devbox, check_host
+from oc_openai.managed.runtime import HOST_SPAWN, account_home, check_devbox, check_host, host_command
 from oc_openai.proof_gate import (
     EXPECTED_REPLY,
     PROOF_PROMPT,
@@ -1492,8 +1492,12 @@ def derive_driver_hardening(snapshot_root: Path, state_dir: Path) -> dict[str, s
     source = res.stdout.decode("utf-8", errors="replace").strip()
     if match is None or res.returncode != 0 or not source.startswith("/") or "\n" in source:
         raise RuntimeError("could not find the default seccomp profile")
-    derived = subprocess.run([sys.executable, "-I", "-c", match.group(1), source],
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    # The profile path names a host file, so the host's Python reads it, as `host_python` does.
+    if _is_devbox():
+        derived = host_command("python3", "-I", "-c", match.group(1), source, timeout=30)
+    else:
+        derived = subprocess.run(["/usr/bin/python3", "-I", "-c", match.group(1), source],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
     if derived.returncode != 0 or not derived.stdout:
         raise RuntimeError("could not derive the sandbox seccomp profile")
     digest = sha256(derived.stdout).hexdigest()

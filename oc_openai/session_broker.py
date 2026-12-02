@@ -3454,7 +3454,8 @@ def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
     config = details.get("Config") if type(details.get("Config")) is dict else {}
     options = host.get("SecurityOpt")
     labels = config.get("Labels")
-    if (type(options) is not list or f"seccomp={spec['seccomp']}" not in options
+    expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
+    if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
             or not _valid_core_limit(host.get("Ulimits"))
             or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]):
         raise RuntimeError("Agent container failed hardening verification")

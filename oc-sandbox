@@ -589,12 +589,21 @@ ensure_seccomp() {
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
-running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
-  local label
+RUNNING_AGENT_PY='import json, sys
+label, options, limits, hardening, seccomp = sys.argv[1:]
+options, limits = json.loads(options), json.loads(limits)
+levels = [o for o in options if isinstance(o, str) and o.startswith("label=level:")]
+cores = [x for x in limits if isinstance(x, dict) and x.get("Name") == "RLIMIT_CORE"]
+sys.exit(0 if label == hardening and len(levels) <= 1 and isinstance(options, list)
+         and sorted(options) == sorted(["no-new-privileges", "seccomp=" + seccomp, *levels])
+         and cores == [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}] else 1)'
+running_agent_current() {  # dies unless the running agent runs under the current profile and core limit
+  local -a applied
   ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
-  label=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}' "$AGENT" 2>/dev/null) \
-    || die "could not inspect the running agent in instance '$ILABEL'"
-  [[ $label == "$HARDENING" ]] \
+  # The label names the settings the agent was created with; the options are what Podman applied.
+  mapfile -t applied < <(pm container inspect --format $'{{index .Config.Labels "oc.hardening"}}\n{{json .HostConfig.SecurityOpt}}\n{{json .HostConfig.Ulimits}}' "$AGENT" 2>/dev/null) \
+    && (( ${#applied[@]} == 3 )) || die "could not inspect the running agent in instance '$ILABEL'"
+  /usr/bin/python3 -I -c "$RUNNING_AGENT_PY" "${applied[@]}" "$HARDENING" "$SECCOMP" 2>/dev/null \
     || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
 }
 
