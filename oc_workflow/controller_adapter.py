@@ -1735,6 +1735,51 @@ def _assert_wave2_statechart_admit_matches_request(
         )
 
 
+def _check_wave2_statechart_admit_preconditions_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    state_dir: Path,
+    daemon_incarnation: str,
+    actor: Principal,
+    req: WorkflowRunLeaseRequest,
+    autonomy: str,
+    worker_target: str,
+    reserved_lanes: int,
+) -> None:
+    from oc_workflow.queue import assert_instance_not_blocked_in_tx, assert_worker_capacity_in_tx
+
+    if degraded_marker_present_or_unsafe(state_dir, _DEGRADED_MARKER):
+        raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+    _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
+    _assert_run_not_revoked_in_tx(conn, req.run_id)
+    assert_instance_not_blocked_in_tx(
+        conn,
+        req.instance_name,
+        starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+    )
+    if autonomy != "observe_only":
+        dup_row = conn.execute(
+            """
+            SELECT run_id FROM workflow_runs
+            WHERE instance_name = ?
+              AND is_exclusive = 1
+              AND status IN ('admitted_staging', 'running', 'paused')
+            LIMIT 1
+            """,
+            (req.instance_name,),
+        ).fetchone()
+        if dup_row is not None:
+            raise WorkflowPolicyError(
+                "ACTIVE_INSTANCE_CONFLICT",
+                f"Active exclusive workflow run ({dup_row['run_id']}) already exists for {req.instance_name!r}",
+            )
+    assert_worker_capacity_in_tx(
+        conn,
+        worker_target=worker_target,
+        incoming_reserved_lanes=reserved_lanes,
+    )
+
+
 def make_wave2_statechart_admit_fn(
     store: WorkflowStore,
     *,
@@ -1749,16 +1794,13 @@ def make_wave2_statechart_admit_fn(
     daemon_incarnation: str,
 ) -> Callable[..., WorkflowRunLeaseGrant]:
     """Create the single-tx Flow A SQLite admission callback for wave2-statechart-v1 runs."""
-    from oc_workflow.queue import (
-        assert_instance_not_blocked_in_tx,
-        assert_worker_capacity_in_tx,
-        reserve_worker_capacity_in_tx,
-    )
+    from oc_workflow.queue import reserve_worker_capacity_in_tx
 
     params = validate_run_parameters_wave1(inputs)
     params_digest = compute_run_parameters_digest(params)
     effective_scope = target_scope or plan.scope
     effective_survives = plan.survives_restart if survives_restart is None else bool(survives_restart)
+    reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
     lock_json_str = canonical_json_str(
         {
             "plan_body": dict(plan.plan_body),
@@ -1799,36 +1841,15 @@ def make_wave2_statechart_admit_fn(
         )
         summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
         with store.write_tx() as conn:
-            if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
-                raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
-            _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
-            _assert_run_not_revoked_in_tx(conn, req.run_id)
-            assert_instance_not_blocked_in_tx(
+            _check_wave2_statechart_admit_preconditions_in_tx(
                 conn,
-                req.instance_name,
-                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
-            )
-            if autonomy != "observe_only":
-                dup_row = conn.execute(
-                    """
-                    SELECT run_id FROM workflow_runs
-                    WHERE instance_name = ?
-                      AND is_exclusive = 1
-                      AND status IN ('admitted_staging', 'running', 'paused')
-                    LIMIT 1
-                    """,
-                    (req.instance_name,),
-                ).fetchone()
-                if dup_row is not None:
-                    raise WorkflowPolicyError(
-                        "ACTIVE_INSTANCE_CONFLICT",
-                        f"Active exclusive workflow run ({dup_row['run_id']}) already exists for {req.instance_name!r}",
-                    )
-            reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
-            assert_worker_capacity_in_tx(
-                conn,
+                state_dir=store.state_dir,
+                daemon_incarnation=daemon_incarnation,
+                actor=actor,
+                req=req,
+                autonomy=autonomy,
                 worker_target=worker_target,
-                incoming_reserved_lanes=reserved_lanes,
+                reserved_lanes=reserved_lanes,
             )
             grant_generation = allocate_generations_in_tx(conn, count=1)[0]
             grant = WorkflowRunLeaseGrant(
