@@ -4,6 +4,7 @@
 // the bound-view annotations (L10), the size budget (L9) and index.json against the files.
 import { readFileSync } from 'node:fs';
 import { listJsonFiles, readFixture } from '../fixtures/load';
+import { boundViews, lintSet, priceDef, projectedPaths, type SchemaSet } from './lint';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 
@@ -63,13 +64,6 @@ describe('registry', () => {
   });
 });
 
-// ---- portable subset (2.2) over the five files ----------------------------------------------------
-const ALLOWED = new Set(['$schema', '$id', '$ref', '$defs', '$comment', 'title', 'description', 'type', 'enum', 'const',
-  'properties', 'required', 'additionalProperties', 'items', 'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern',
-  'minimum', 'maximum', 'oneOf', ...ANNOTATIONS]);
-const PATTERN = /^\^\[((?:A-Z|a-z|0-9|a-f|[_.:/@+])+)(-?)\]\{(\d+)(?:,(\d+))?\}\$$/;
-const PROP = /^[a-z][a-z0-9_]{0,47}$/;
-const TOKEN = /^[a-z][a-z0-9_]{1,39}$/;
 
 function eachNode(node: Json, fn: (n: Json, path: string) => void, path = '$'): void {
   if (Array.isArray(node)) node.forEach((v, i) => eachNode(v, fn, `${path}/${i}`));
@@ -109,22 +103,10 @@ describe('portable subset', () => {
   for (const f of MINE) {
     describe(f, () => {
       const defs = files[f].$defs as Record<string, Json>;
-      it('uses only the allowlist, closed objects, bounded arrays and integers', () => {
+      it('bounds every array and integer, and gives every pattern a byte cap', () => {
+        // The allowlist, closed objects and names, bare strings, HostCode enums, floats and $ref forms are the lint's (lint.ts: S1, L1, L3, L5, L8).
         eachNode(files[f], (n, path) => {
-          const isSchema = 'type' in n || '$ref' in n || 'oneOf' in n || 'enum' in n || 'const' in n;
-          if (!isSchema) return;
-          for (const k of Object.keys(n)) expect(ALLOWED.has(k), `${f} ${path}: keyword ${k}`).toBe(true);
-          if ('$ref' in n) {
-            expect(Object.keys(n), `${f} ${path}: sibling of $ref`).toEqual(['$ref']);
-            expect(n.$ref, `${f} ${path}: $ref needs a $defs fragment`).toMatch(/^([a-z]+\.schema\.json)?#\/\$defs\/[A-Za-z0-9_]+$/);
-          }
           const types = Array.isArray(n.type) ? n.type : [n.type];
-          if (types.includes('object') && 'properties' in n) {
-            expect(n.additionalProperties, `${f} ${path}: open object`).toBe(false);
-            expect(Array.isArray(n.required), `${f} ${path}: required list`).toBe(true);
-            for (const k of Object.keys(n.properties)) expect(k, `${f} ${path}`).toMatch(PROP);
-            for (const r of n.required) expect(n.properties[r], `${f} ${path}: required ${r}`).toBeDefined();
-          }
           if (types.includes('array')) {
             expect(n.items, `${f} ${path}: items`).toBeDefined();
             expect(Number.isInteger(n.maxItems), `${f} ${path}: maxItems`).toBe(true);
@@ -133,119 +115,21 @@ describe('portable subset', () => {
             expect(n.minimum).toBeGreaterThanOrEqual(-SAFE);
             expect(n.maximum).toBeLessThanOrEqual(SAFE);
           }
-          if (types.includes('number')) throw new Error(`${f} ${path}: float type`);
-          if (n.type === 'string' && f !== 'common.schema.json')
-            expect('enum' in n || 'const' in n || 'pattern' in n, `${f} ${path}: bare string`).toBe(true);
-          if (n.type === 'string' && 'enum' in n) {
-            expect(typeof n['x-oc-authority'], `${f} ${path}: x-oc-authority`).toBe('boolean');
-            const exempt = path.endsWith('/error_code') || path.endsWith('/enabled_op');
-            if (!exempt && !('const' in n)) for (const v of n.enum) expect(v).toMatch(TOKEN);
-          }
-          if ('pattern' in n) {
-            const m = PATTERN.exec(n.pattern);
-            expect(m, `${f} ${path}: pattern ${n.pattern}`).not.toBeNull();
-            expect(Number(m![3]), `${f} ${path}: pattern bound`).toBeLessThanOrEqual(n.maxLength);
-            expect(n.maxLength, `${f} ${path}`).toBe(Number(m![4] ?? m![3]));
-            expect(n.pattern).not.toMatch(/--/);
-            expect(Number.isInteger(n.maxLength) && Number.isInteger(n['x-oc-max-bytes'])).toBe(true);
-          }
+          // the pattern grammar and bounds are the lint's (lint.ts S1); the byte cap is checked here
+          if ('pattern' in n) expect(Number.isInteger(n.maxLength) && Number.isInteger(n['x-oc-max-bytes'])).toBe(true);
         });
       });
-      it('has no remote or dangling $ref and no floats', () => {
+      it('has LF line endings, no byte order mark, safe integer bounds and sorted defs', () => {
         const text = readFileSync(new URL(`./schema/${f}`, import.meta.url), 'utf8');
         expect(text.endsWith('\n') && !text.includes('\r') && !text.startsWith('\ufeff')).toBe(true);
-        expect(text).not.toMatch(/https?:\/\/(?!oc-sandbox\.invalid|json-schema\.org\/draft\/2020-12\/schema)/);
-        // Floats: any number token with a fraction or an exponent in the raw text, in any keyword, counts (16.0 and 1e2 included).
-        expect(text.replace(/"(?:[^"\\]|\\.)*"/g, '""').match(/-?\d+(?:\.\d+|[eE][+-]?\d+)/g), `${f}: float token`).toBeNull();
         eachNode(files[f], (n) => {
           for (const k of ['minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems', 'x-oc-max-bytes'])
             if (k in n) expect(Number.isSafeInteger(n[k]), `${f}: ${k}`).toBe(true);
-        });
-        eachNode(files[f], (n) => {
-          if ('$ref' in n) expect(resolveRef(n.$ref, f), n.$ref).toBeDefined();
         });
         expect(Object.keys(defs)).toEqual(Object.keys(defs).slice().sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
       });
     });
   }
-
-  it('uses oneOf only as a tagged union with required const discriminators', () => {
-    const leaves = (n: Json, from: string): Json[] => {
-      if ('$ref' in n) {
-        const tgt = resolveRef(n.$ref, from);
-        const file = n.$ref.includes('#') && n.$ref.split('#')[0] !== '' ? n.$ref.split('#')[0] : from;
-        return leaves(tgt, file);
-      }
-      if ('oneOf' in n) return n.oneOf.flatMap((b: Json) => leaves(b, from));
-      return [n];
-    };
-    const tags = (leaf: Json): Record<string, unknown> => {
-      const t: Record<string, unknown> = {};
-      for (const r of leaf.required ?? []) if ('const' in (leaf.properties[r] ?? {})) t[r] = leaf.properties[r].const;
-      return t;
-    };
-    let unions = 0;
-    let exempt = 0;
-    for (const f of MINE) {
-      for (const [name, d] of Object.entries(files[f].$defs as Record<string, Json>)) {
-        if (!('oneOf' in d)) continue;
-        unions++;
-        const ls = leaves(d, f);
-        if (name.endsWith('_w')) {
-          // Authored | Withheld: the one documented exception (Authored has no const discriminator).
-          exempt++;
-          expect(d.oneOf).toHaveLength(2);
-          expect(d.oneOf[1].$ref).toBe('#/$defs/Withheld');
-          continue;
-        }
-        for (const l of ls) expect(Object.keys(tags(l)).length, `${f} ${name}: leaf has no tag`).toBeGreaterThan(0);
-        for (let i = 0; i < ls.length; i++)
-          for (let j = i + 1; j < ls.length; j++) {
-            const a = tags(ls[i]);
-            const b = tags(ls[j]);
-            const split = Object.keys(a).some((k) => k in b && a[k] !== b[k]);
-            expect(split, `${f} ${name}: leaves ${i} and ${j} share every tag`).toBe(true);
-          }
-      }
-    }
-    expect(unions).toBeGreaterThan(30);
-    expect(exempt).toBeGreaterThan(8);
-  });
-
-  it('keeps every Authored position in a class of common (L2) and every _md position inert', () => {
-    for (const [name, d] of Object.entries(files['common.schema.json'].$defs as Record<string, Json>)) {
-      if (!/^authored_|^Authored$/.test(name) || name.endsWith('_w')) continue;
-      const t = d.properties.text;
-      expect(t.maxLength, name).toBeGreaterThan(0);
-      expect(t['x-oc-max-bytes'], name).toBeGreaterThanOrEqual(t.maxLength);
-      expect(t['x-oc-format'] === 'md_inert', name).toBe(/_md/.test(name));
-      expect(d.properties.source.enum.length).toBeGreaterThan(0);
-      expect(d.required).toEqual(['text', 'source', 'truncated']);
-    }
-  });
-
-  it('names no property that the lint reserves on a command or labels free text', () => {
-    // L4 (label, title, name, ... must be Authored or Withheld) and L6 (no actor, role, principal, owner, channel, source on a command)
-    // are checked here for the read side: a free-text property is Authored or Withheld, never a bare string.
-    const FREE = new Set(['label', 'title', 'name', 'description', 'text', 'summary', 'detail', 'note', 'reason', 'message', 'body']);
-    const EXEMPT = new Set(['text']); // Authored.text itself
-    for (const f of MINE) {
-      eachNode(files[f], (n, path) => {
-        if (!n.properties) return;
-        for (const [k, v] of Object.entries(n.properties as Record<string, Json>)) {
-          if (!FREE.has(k) || EXEMPT.has(k)) continue;
-          const ref = v.$ref ?? '';
-          // grant.name is a HostId (merge-map keeps {kind, name}); L4 needs a documented exception for it.
-          if (k === 'name' && ref === 'common.schema.json#/$defs/HostId') continue;
-          const isAuthored = /authored_|Authored/.test(ref) || (v.type === 'array' && /authored_/.test(v.items.$ref ?? ''));
-          // reason is an enum code on stream.reset, session.retired, held reasons and withheld: allowed.
-          const isCode = '$ref' in v && !isAuthored;
-          expect(isAuthored || isCode || 'enum' in v || 'const' in v, `${f} ${path}/${k}`).toBe(true);
-          if (isCode) expect(ref, `${f} ${path}/${k}`).toMatch(/#\/\$defs\/(\w*reason\w*|authored_\w+|Authored|surface_\w+)$/);
-        }
-      });
-    }
-  });
 });
 
 // ---- common defs ----------------------------------------------------------------------------
@@ -943,34 +827,42 @@ describe('oc-ui@1 surfaces (prd_n3 section 2)', () => {
 });
 
 // ---- bound-view annotations (L10 shape) ---------------------------------------------------------
-// Element notation (index.json path_notation): '*' stands for any array index; an array of objects is expanded into one path per
-// element property, an array of scalars or of Authored values is named by the array path alone.
+// The shape rule itself (every projected path displayed or omitted with a closed reason, the indirection target displayed, a format
+// path a const, the element notation) is the lint's: lint.ts L10 and its negatives in lint.spec.ts. What stays here is which fields
+// each digest covers and which projected fields no digest covers (DP-30).
 const qdefs = files['queries.schema.json'].$defs as Record<string, Json>;
-const isLeafDef = (name: string): boolean => /^(authored_|Authored$|Withheld$)/.test(name) || /^authored_/.test(name);
-function expand(node: Json, prefix: string): string[] {
-  if (node.$ref) {
-    const name = (node.$ref as string).replace(/^.*#\/\$defs\//, '');
-    if (isLeafDef(name) || (node.$ref as string).startsWith('common.schema.json')) return [prefix];
-    return expand(qdefs[name], prefix);
-  }
-  if (node.oneOf) {
-    const out = new Set<string>();
-    for (const b of node.oneOf) for (const p of expand(b, prefix)) out.add(p);
-    return [...out];
-  }
-  if (node.type === 'object' && node.properties) return Object.entries(node.properties).flatMap(([k, v]) => expand(v as Json, `${prefix}/${k}`));
-  if (node.type === 'array') {
-    const it = node.items.$ref ? (isLeafDef((node.items.$ref as string).replace(/^.*#\/\$defs\//, '')) || (node.items.$ref as string).startsWith('common.schema.json') ? null : qdefs[(node.items.$ref as string).replace(/^.*#\/\$defs\//, '')]) : node.items;
-    const objectish = it && (it.properties || it.oneOf || (it.type === 'object'));
-    return objectish ? expand(node.items, `${prefix}/*`) : [prefix];
-  }
-  return [prefix];
-}
-const projected = (d: Json): string[] => Object.entries(d.properties).flatMap(([k, v]) => expand(v as Json, `/${k}`));
+const SET: SchemaSet = { files, index };
 
-describe('bound-view annotations (L10 shape)', () => {
-  const bound = Object.entries(qdefs).filter(([, d]) => 'x-oc-must-display' in d);
-  const REASONS = ['format', 'fence', 'viewer', 'indirection'];
+// The exact census of the live schema. It lives here, outside the guard set, because lint.spec.ts is a guard file (DP-48): a PR that
+// touches a guard file may not also touch the schema, so a guard spec that pinned these numbers would deadlock every schema change
+// (the schema PR would fail the spec, and the guard PR could not update the numbers first). A schema PR updates this spec with the schema.
+describe('census of the schema as the lint reads it', () => {
+  it('counts what each rule saw', () => {
+    expect(lintSet(SET).stats).toEqual({
+      defs: 372, boundViews: 13, unions: 58, authoredDefs: 32, hostCodes: 101, actionLists: 5, commandProperties: 104, pricedFrames: 60, exceptionsUsed: 6
+    });
+    expect(lintSet(SET, { exceptions: [] }).findings.filter((f) => f.rule === 'L12' && f.check === 'authored-withheld')).toHaveLength(28);
+  });
+  it('keeps the recorded margins of the two largest bound views and the action bounds', () => {
+    expect(index.limits.bound_view_bytes - priceDef(SET, 'queries.schema.json', 'inbox_get_code_review_normal')).toBe(6556);
+    expect(index.limits.bound_view_bytes - priceDef(SET, 'queries.schema.json', 'inbox_get_decision')).toBe(2297);
+    expect(priceDef(SET, 'commands.schema.json', 'command_workflow_start_request')).toBe(17655);
+    const bounds = ['inbox_get_decision', 'inbox_get_advisory', 'inbox_get_code_review_normal', 'inbox_get_code_review_anomaly', 'inbox_get_code_review_closed'];
+    expect(bounds.map((n) => qdefs[n]!.properties.actions.maxItems)).toEqual([8, 4, 3, 1, 0]);
+  });
+  it('prices the shared strings at the recorded rates', () => {
+    const c = (name: string): number => priceDef(SET, 'common.schema.json', name);
+    expect(c('start_instance_name')).toBe(2 + 63);
+    expect(c('start_task_brief')).toBe(2 + 2 * 8192);
+    expect(c('HostId')).toBe(2 + 128);
+    expect(c('Addr')).toBe(2 + 64 * 6);
+    expect(c('HostUrl')).toBe(2 + 2048 * 6);
+    expect(c('Authored')).toBeGreaterThanOrEqual(2 + 4000 * 6);
+  });
+});
+
+describe('bound-view annotations (digest coverage)', () => {
+  const bound = boundViews(SET).map((v): [string, Json] => [v.name, v.node]);
   // Projected fields that are in no digest input. They are covered only through the item_revision bump (2.4) or the controller's
   // state (status): the self-check cannot prove them (open question, DP-30).
   const TIER_A_UNCOVERED = ['/requester_role', '/status'];
@@ -980,43 +872,15 @@ describe('bound-view annotations (L10 shape)', () => {
     inbox_get_code_review_normal: ['/anomaly_reason', '/gate_kind', '/kind', '/lane_paused', '/owner_role', '/pin_anomaly', '/pin_state', '/pin_verified', '/review_ready', '/source_kind', '/status'],
     inbox_get_code_review_anomaly: ['/gate_kind', '/pin_anomaly', '/pin_verified', '/review_ready', '/source_kind']
   };
-  it('finds the bound views: seven kinds, v1 head, Tier B leaves and the advisory leaf', () => {
-    expect(bound.map(([n]) => n).sort()).toEqual([
-      'approval_calibration_replay_grant', 'approval_config_propose_revision', 'approval_head_v1', 'approval_input_lease', 'approval_paid_fallback_grant',
-      'approval_sandbox_launch_plan', 'approval_workflow_resume_batch', 'approval_workflow_run_lease', 'inbox_get_advisory', 'inbox_get_code_review_anomaly',
-      'inbox_get_code_review_closed', 'inbox_get_code_review_normal', 'inbox_get_decision'
-    ]);
-  });
   for (const [name, d] of bound) {
-    it(`${name}: every projected path, per array element, is displayed or omitted with a closed reason`, () => {
+    it(`${name}: names its digests and the projected fields that no digest covers`, () => {
       const digestPaths = Object.keys(d['x-oc-digest-covers']);
       const digestFields = [...(name.startsWith('approval_') ? ['/digest'] : []), ...(/inbox_get_(decision|code_review_normal|code_review_anomaly)/.test(name) ? ['/content_digest'] : []),
         ...(name === 'inbox_get_code_review_normal' ? ['/review_pin_v2_sha256'] : [])];
       expect(digestPaths.sort()).toEqual(digestFields.sort());
-      const must: string[] = d['x-oc-must-display'];
-      const cns: Json[] = d['x-oc-covered-not-shown'];
-      const all = projected(d);
-      const omitted = cns.map((e) => e.path as string);
-      expect([...all].sort(), name).toEqual([...new Set([...digestFields, ...must, ...omitted])].sort());
-      for (const p of must) expect(omitted, `${name}: ${p}`).not.toContain(p);
-      for (const e of cns) {
-        expect(Object.keys(e).sort()).toEqual(e.reason === 'indirection' ? ['path', 'reason', 'resolves_to'] : ['path', 'reason']);
-        expect(REASONS).toContain(e.reason);
-        if (e.reason === 'indirection') expect(must).toContain(e.resolves_to);
-        if (e.reason === 'format') {
-          const segs = (e.path as string).split('/').slice(1);
-          let o: Json = d;
-          for (const s of segs.slice(0, -1)) o = o.properties[s];
-          expect('const' in o.properties[segs[segs.length - 1]!], `${name}: format path ${e.path} must be a const`).toBe(true);
-        }
-      }
-      for (const p of all) expect(p === '*' || /^(\/[a-z][a-z0-9_]*|\/\*)+$/.test(p), p).toBe(true);
-      const covered = new Set<string>();
-      for (const [dp, list] of Object.entries(d['x-oc-digest-covers'] as Record<string, string[]>)) {
-        expect(dp.startsWith('/')).toBe(true);
-        for (const p of list) { expect(all, `${name}: ${dp} covers ${p}`).toContain(p); covered.add(p); }
-      }
+      const all = [...projectedPaths(SET, 'queries.schema.json', d).keys()];
       if (digestPaths.length > 0) {
+        const covered = new Set<string>(Object.values(d['x-oc-digest-covers'] as Record<string, string[]>).flat());
         const uncovered = all.filter((p) => !digestPaths.includes(p) && !covered.has(p)).sort();
         expect(uncovered, `${name}: projected fields in no digest`).toEqual(name.startsWith('approval_') ? (name === 'approval_head_v1' ? UNCOVERED.approval_head_v1 : TIER_A_UNCOVERED) : UNCOVERED[name]);
       }
@@ -1115,23 +979,6 @@ describe('nested oneOf unions', () => {
     for (const f of ALL) for (const [name, d] of Object.entries(files[f]!.$defs as Record<string, Json>)) if (d.oneOf && !name.endsWith('_w')) out.push({ file: f, name, node: d });
     return out;
   };
-  it('gives the direct branches of every oneOf one shared required const property with distinct values, and every leaf under a branch the same value', () => {
-    const all = unions();
-    expect(all.length).toBeGreaterThan(20);
-    for (const { file, name, node } of all) {
-      const branches = (node.oneOf as Json[]).map((b) => leavesOf(b, file).map(({ leaf }) => constTags(leaf)));
-      const first = branches[0]![0]!;
-      const shared = Object.keys(first).filter((p) => branches.every((leaves) => leaves.every((t) => p in t)));
-      // one property that is a required const in every leaf, constant within a branch and distinct across branches
-      const good = shared.filter((p) => {
-        const vals = branches.map((leaves) => new Set(leaves.map((t) => JSON.stringify(t[p]))));
-        if (vals.some((v) => v.size !== 1)) return false;
-        const flat = vals.map((v) => [...v][0]);
-        return new Set(flat).size === flat.length;
-      });
-      expect(good.length, `${file} ${name}: no shared required const property that splits the direct branches`).toBeGreaterThan(0);
-    }
-  });
   it('nests the multi-tag unions: approval_view, inbox_view, inbox_row and thread_entry select by their outer tag first', () => {
     const outer = (name: string, tag: string, values: unknown[]) => {
       const node = qdefs[name]!;
@@ -1474,105 +1321,13 @@ describe('authority flags and source subsets (4.1)', () => {
       expect(d.properties.source.enum, n).toEqual([...m[1]!].map((c) => names[c]));
     }
   });
-  it('names no secret or value, and no actor, role, principal, owner, channel or source, on a command (L6)', () => {
-    const FORBIDDEN = new Set(['actor', 'role', 'principal', 'owner', 'channel', 'source', 'secret', 'value']);
-    let seen = 0;
-    eachNode(files['commands.schema.json'], (n) => {
-      for (const k of Object.keys(n.properties ?? {})) { seen++; expect(FORBIDDEN.has(k), `commands property ${k}`).toBe(false); }
-    });
-    expect(seen).toBeGreaterThan(40);
-    // the guard bites: a read-side file does use some of these names, so it is the commands file that is held to it
-    const readSide = JSON.stringify(files['queries.schema.json']);
-    expect(readSide).toContain('"role"');
-  });
 });
 
 // ---- size budget (L9) -----------------------------------------------------------------------------
-// One rule (2.2 lines 2503-2515 and 147, as the design's own 17,655-byte figure applies it):
-//  - a string whose def is a single-class `pattern` costs 1 byte per character, because the schema itself admits only the class
-//    members, and every member is written unescaped by json.dumps(ensure_ascii=False), JSON.stringify and serde_json;
-//  - an OperatorInput text def (start_task_title, start_task_brief) costs 2 bytes per byte of its x-oc-max-bytes; the three
-//    identifier defs (start_instance_name, start_repo_id, start_commit_sha) cost 1 byte per character, by name;
-//  - every other string (Authored text, Addr, HostUrl) costs 6 bytes per code point.
-const START_ID = new Set(['start_instance_name', 'start_repo_id', 'start_commit_sha']);
-const START_TEXT = new Set(['start_task_title', 'start_task_brief']);
-function worst(node: Json, from: string, name = ''): number {
-  if (node.$ref) {
-    const [file, frag] = (node.$ref as string).split('#') as [string, string];
-    const f = file === '' ? from : file;
-    const n = frag.replace('/$defs/', '');
-    return worst(files[f]!.$defs[n], f, n);
-  }
-  if (node.oneOf) return Math.max(...node.oneOf.map((b: Json) => worst(b, from)));
-  if ('const' in node) return JSON.stringify(node.const).length;
-  if (node.enum) return Math.max(...node.enum.map((v: string) => JSON.stringify(v).length));
-  const types = Array.isArray(node.type) ? node.type : [node.type];
-  let n = types.includes('null') ? 4 : 0;
-  if (types.includes('string')) {
-    let bytes = 2 + node.maxLength * 6;
-    if ('pattern' in node || START_ID.has(name)) bytes = 2 + node.maxLength;
-    else if (START_TEXT.has(name)) bytes = 2 + 2 * node['x-oc-max-bytes'];
-    n = Math.max(n, bytes);
-  }
-  if (types.includes('integer')) n = Math.max(n, String(node.maximum).length, String(node.minimum).length);
-  if (types.includes('boolean')) n = Math.max(n, 5);
-  // Compact separators: one comma between members, one colon per key.
-  if (types.includes('array')) n = Math.max(n, node.maxItems === 0 ? 2 : 2 + node.maxItems * worst(node.items, from) + (node.maxItems - 1));
-  if (types.includes('object')) {
-    const props = Object.entries(node.properties ?? {});
-    let o = 2 + Math.max(props.length - 1, 0);
-    for (const [k, v] of props) o += k.length + 3 + worst(v as Json, from);
-    n = Math.max(n, o);
-  }
-  return n;
-}
-const wire = (ref: string): number => worst({ $ref: ref }, '');
-describe('size budget (L9, 1.1 limits)', () => {
-  const CAP = index.limits;
-  const refs = (m: 'requests' | 'responses' | 'events'): [string, string][] => Object.entries(index.dispatch[m] as Record<string, string>);
-  it('keeps every request, response and event frame under its cap at the L9 rate', () => {
-    for (const [op, ref] of refs('requests')) expect(wire(ref), op).toBeLessThanOrEqual(CAP.request_bytes);
-    for (const [op, ref] of refs('responses')) expect(wire(ref), op).toBeLessThanOrEqual(CAP.response_bytes);
-    for (const [ev, ref] of refs('events')) expect(wire(ref), ev).toBeLessThanOrEqual(CAP.event_bytes);
-    expect(wire(index.dispatch.errors)).toBeLessThanOrEqual(CAP.response_bytes);
-  });
-  it('makes the command.workflow.start worst case exactly the 17,655 bytes of 1.1, with at least 2 KiB spare', () => {
-    const w = wire(index.dispatch.requests['command.workflow.start']);
-    expect(w).toBe(17655);
-    expect(CAP.request_bytes - w).toBe(2825);
-    expect(CAP.request_bytes - w).toBeGreaterThanOrEqual(2048);
-  });
-  it('keeps every bound view under 128 KiB unpaged', () => {
-    let seen = 0;
-    for (const [name, d] of Object.entries(qdefs)) {
-      if (!('x-oc-must-display' in d)) continue;
-      seen++;
-      expect(worst({ $ref: `#/$defs/${name}` }, 'queries.schema.json', name), name).toBeLessThanOrEqual(CAP.bound_view_bytes);
-    }
-    expect(seen).toBe(13);
-    // The margin of the two largest assumes compact JSON separators: a request to the host owners (json.dumps separators=(",", ":")).
-    expect(CAP.bound_view_bytes - worst({ $ref: '#/$defs/inbox_get_code_review_normal' }, 'queries.schema.json')).toBe(6556);
-    expect(CAP.bound_view_bytes - worst({ $ref: '#/$defs/inbox_get_decision' }, 'queries.schema.json')).toBe(2297);
-  });
-  it('prices only single-class pattern strings, and the named defs, below 6 bytes per code point', () => {
-    expect(wire('common.schema.json#/$defs/start_instance_name')).toBe(2 + 63);
-    expect(wire('common.schema.json#/$defs/start_task_title')).toBe(2 + 2 * 200);
-    expect(wire('common.schema.json#/$defs/start_task_brief')).toBe(2 + 2 * 8192);
-    expect(wire('common.schema.json#/$defs/HostId')).toBe(2 + 128);
-    expect(wire('common.schema.json#/$defs/Addr')).toBe(2 + 64 * 6);
-    expect(wire('common.schema.json#/$defs/HostUrl')).toBe(2 + 2048 * 6);
-    expect(wire('common.schema.json#/$defs/Authored')).toBeGreaterThanOrEqual(2 + 4000 * 6);
-    for (const f of ALL)
-      eachNode(files[f], (n, path) => {
-        if (n.type === 'string' && !('pattern' in n) && !('enum' in n) && !('const' in n) && f === 'common.schema.json') {
-          const name = path.split('/').pop()!;
-          const named = START_ID.has(name) || START_TEXT.has(name);
-          const isText = path.endsWith('/text');
-          const unclassed = ['inbox_resolve_note', 'Addr', 'HostUrl', 'start_instance_name', 'start_repo_id', 'start_commit_sha', 'start_task_title', 'start_task_brief'].includes(name);
-          expect(named || isText || unclassed, `${path} is a bare string priced at 6 bytes per code point`).toBe(true);
-        }
-      });
-  });
+// The budget itself (every request, response, event and bound view under its cap; the 17,655 byte workflow.start request with its
+// 2 KiB margin; the 6 bytes per code point rate and its named exceptions) is the lint's, with its negatives (lint.ts L9, lint.spec.ts).
+// What stays here is the pattern class that makes 1 byte per character sound, and the self-chosen list bounds.
+describe('size budget inputs (L9, 1.1 limits)', () => {
   it('has no `"`, `\\` or control character in any single-class pattern (what makes 1 byte per character sound)', () => {
     let seen = 0;
     for (const f of ALL)
