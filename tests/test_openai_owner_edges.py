@@ -876,15 +876,19 @@ class OwnerControlTests(unittest.TestCase):
         replies = []
 
         def drive():
-            with peer:
-                peer.settimeout(5)
-                for message in messages:
-                    peer.sendall(json.dumps(message).encode() + b'\n')
-                    replies.append(json.loads(peer.recv(65536).split(b'\n')[0]))
+            try:
+                with peer:
+                    peer.settimeout(5)
+                    for message in messages:
+                        peer.sendall(json.dumps(message).encode() + b'\n')
+                        replies.append(json.loads(peer.recv(65536).split(b'\n')[0]))
+            finally:
+                # Closing the lifeline ends the owner loop even if the driver fails.
                 os.close(life_w)
 
         driver = threading.Thread(target=drive, daemon=True)
         driver.start()
+        self.addCleanup(driver.join, 5)
         previous = signal.getsignal(signal.SIGINT)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
         self.assertEqual(owner._owner_loop(sock.detach(), life_r), 0)
@@ -925,6 +929,8 @@ class _Peer:
         self.thread = threading.Thread(target=serve, daemon=True)
         self.thread.start()
         test.addCleanup(self.thread.join, 5)
+        # Cleanups run last-in first-out: closing the client first ends a server still waiting to read.
+        test.addCleanup(self.client.close)
 
 
 class DetachedClientTests(unittest.TestCase):
