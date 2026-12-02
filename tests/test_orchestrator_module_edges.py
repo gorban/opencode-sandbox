@@ -683,7 +683,10 @@ class FakeHost:
             return _done("\n".join(rows).encode())
         if sub == "rm":
             self.containers.pop(args[-1], None)
-        return _done()
+            return _done()
+        if sub == "start":
+            return _done()
+        raise AssertionError(f"unexpected Podman subcommand: {args}")
 
     def create(self, args):
         options, rest = {}, []
@@ -729,7 +732,6 @@ class FakeHost:
         if args[0] == "--workdir":
             return _done(self.wire)
         identifier, command = args[0], args[1:]
-        worker = self.containers[identifier]["Name"].endswith("open-code")
         if command[0] == "/usr/bin/readlink":
             return _done(f"{command[1].rsplit('/', 1)[1]}:[worker]\n".encode())
         if command[0] == "opencode":
@@ -880,7 +882,7 @@ class RuntimeEdgeTests(unittest.TestCase):
         self.assertEqual(self.host.containers, {})
 
     def test_cleanup_finds_containers_by_label_and_ignores_strangers(self):
-        placement, source = self.placement()
+        placement, _source = self.placement()
         placement.attempted = True
         self.host.containers["f" * 64] = {"Name": "/" + placement.names["relay"]}
         self.host.overrides[("podman", "ps")] = lambda args: _done(
