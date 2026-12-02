@@ -606,6 +606,17 @@ class ClaudeProofEdgeTests(unittest.TestCase):
         self.assertEqual(self.proof(stages=self.turn_result), claude_protocol.REPLY)
         self.assertFalse((self.root / "scratch").exists())
 
+    def test_an_interrupt_before_retirement_is_verified_keeps_the_scratch(self):
+        # An interrupt can land in run_stage's join or child check, or in broker.retire(), and cut
+        # retirement short. A native child may still be running in the scratch, so it stays.
+        with self.assertRaises(KeyboardInterrupt):
+            self.proof(stages=KeyboardInterrupt())
+        self.assertTrue((self.root / "scratch").is_dir())
+        shutil.rmtree(self.root / "scratch")
+        with patch.object(Broker, "retire", side_effect=KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+            self.proof(stages=self.turn_result)
+        self.assertTrue((self.root / "scratch").is_dir())
+
     def test_proof_failures_are_reported_without_leaking_scratch(self):
         with self.assertRaisesRegex(Failure, "could not bind the approved route"):
             self.proof(stages=claude_protocol.ProtocolError("bad route"))

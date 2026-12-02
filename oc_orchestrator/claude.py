@@ -485,9 +485,12 @@ def run_proof(lifeline):
         if result.returncode or broker.errors or broker.sends != 1 or broker.receipt != approved:
             raise Failure("local Claude fixture could not verify the isolated OpenCode turn")
         reply = verify_result(result.stdout, expected=REPLY)
-    except BaseException:
-        # Unverified retirement keeps the scratch for the operator; anything else still removes it.
-        if removable:
+    except BaseException as error:
+        # Keep the scratch for the operator whenever retirement may be unfinished: when it was
+        # reported unverified, or when an interrupt or exit (not an Exception) landed anywhere,
+        # including in run_stage's join and child check or in broker.retire(). An ordinary
+        # Exception reaches here only after those checks have completed.
+        if removable and isinstance(error, Exception):
             remove_proof_scratch(root)
         raise
     remove_proof_scratch(root)
