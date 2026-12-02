@@ -1650,9 +1650,8 @@ _WAVE2C_POST_CREATE_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
-    """Idempotently add Wave 1D, Wave 2A, and Wave 2C columns and STRICT tables to existing stores."""
-    missing_stmts: list[str] = []
+def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
+    missing: list[str] = []
     cols_cache: dict[str, set[str]] = {}
     for table, col, alter_sql in _WAVE1D_MIGRATION_COLUMNS:
         if table not in cols_cache:
@@ -1660,28 +1659,37 @@ def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
                 str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
         if col not in cols_cache[table]:
-            missing_stmts.append(alter_sql)
+            missing.append(alter_sql)
+    return missing
+
+
+def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
     existing_tables = {
         str(row["name"])
         for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     }
+    missing: list[str] = []
     wave2c_added = False
-    for tbl_name, create_sql in zip(
-        (
-            "workflow_lease_revocations",
-            "workflow_daemon_sessions",
-            *_WAVE2A_TABLE_NAMES,
-            *_WAVE2C_TABLE_NAMES,
-        ),
-        (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES),
-        strict=True,
-    ):
+    all_names = (
+        "workflow_lease_revocations",
+        "workflow_daemon_sessions",
+        *_WAVE2A_TABLE_NAMES,
+        *_WAVE2C_TABLE_NAMES,
+    )
+    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES)
+    for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
         if tbl_name not in existing_tables:
-            missing_stmts.append(create_sql)
+            missing.append(create_sql)
             if tbl_name in _WAVE2C_TABLE_NAMES:
                 wave2c_added = True
     if wave2c_added:
-        missing_stmts.extend(_WAVE2C_POST_CREATE_STATEMENTS)
+        missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
+    return missing
+
+
+def _ensure_wave1d_schema_additions(conn: sqlite3.Connection) -> None:
+    """Idempotently add Wave 1D, Wave 2A, and Wave 2C columns and STRICT tables to existing stores."""
+    missing_stmts = _collect_missing_wave1d_columns(conn) + _collect_missing_wave1d_tables(conn)
     if not missing_stmts:
         return
     conn.execute(_SQL_BEGIN_IMMEDIATE)

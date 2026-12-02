@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import sqlite3
+import time
 from typing import Any, Literal
 import uuid
 
@@ -31,6 +32,7 @@ from oc_workflow.statechart_v2 import (
     TaskInputsProvenance,
     parse_bound_target_worker,
     validate_worker_target_name,
+    validate_workflow_id,
 )
 from oc_workflow.store import WorkflowStore, append_workflow_event_in_tx
 
@@ -236,17 +238,42 @@ def _validate_worker_against_scope(
                 )
 
 
-def assert_instance_not_blocked_in_tx(conn: sqlite3.Connection, instance_name: str) -> None:
-    """Fail closed if an active blocked queue entry exists for instance_name."""
+def _is_protected_blocker_for_orchestrator(blocker: WorkflowBlocker, actor_id: str) -> bool:
+    return (
+        not blocker.resolved
+        and (
+            blocker.created_by_role != "orchestrator"
+            or blocker.created_by != actor_id
+            or blocker.source == "external_ref"
+        )
+    )
+
+
+def assert_instance_not_blocked_in_tx(
+    conn: sqlite3.Connection,
+    instance_name: str,
+    *,
+    starting_role: OwnerRoleLiteral | None = None,
+) -> None:
+    """Fail closed if an active blocked queue entry fences this start for instance_name."""
     row = conn.execute(
-        "SELECT queue_id FROM workflow_run_queue WHERE instance_name = ? AND status = 'blocked'",
+        "SELECT queue_id, blockers_json FROM workflow_run_queue WHERE instance_name = ? AND status = 'blocked'",
         (instance_name,),
     ).fetchone()
-    if row is not None:
-        raise WorkflowPolicyError(
-            _ERR_QUEUE_BLOCKED,
-            f"Instance {instance_name!r} has an active blocked queue entry ({row['queue_id']})",
+    if row is None:
+        return
+    if starting_role == "operator":
+        blockers = tuple(WorkflowBlocker.from_dict(item) for item in json.loads(row["blockers_json"]))
+        fences_operator = any(
+            not b.resolved and (b.created_by_role == "operator" or b.source == "external_ref")
+            for b in blockers
         )
+        if not fences_operator:
+            return
+    raise WorkflowPolicyError(
+        _ERR_QUEUE_BLOCKED,
+        f"Instance {instance_name!r} has an active blocked queue entry ({row['queue_id']})",
+    )
 
 
 def assert_worker_capacity_in_tx(
@@ -254,6 +281,7 @@ def assert_worker_capacity_in_tx(
     *,
     worker_target: str,
     incoming_reserved_lanes: int,
+    exclude_run_id: str | None = None,
 ) -> WorkerConcurrencyLimit:
     """Enforce closed worker registry and single-formula non-double-counting concurrency caps."""
     validate_worker_target_name(worker_target)
@@ -279,9 +307,16 @@ def assert_worker_capacity_in_tx(
         updated_by=str(limit_row["updated_by"]),
         updated_at_us=int(limit_row["updated_at_us"]),
     )
-    global_row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('admitted_staging', 'running', 'paused')"
-    ).fetchone()
+    if exclude_run_id is not None:
+        global_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_runs "
+            "WHERE status IN ('admitted_staging', 'running', 'paused') AND run_id != ?",
+            (exclude_run_id,),
+        ).fetchone()
+    else:
+        global_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('admitted_staging', 'running', 'paused')"
+        ).fetchone()
     if int(global_row["cnt"]) >= MAX_ACTIVE_WORKFLOW_RUNS:
         raise WorkflowPolicyError(
             _ERR_CONCURRENCY,
@@ -296,8 +331,9 @@ def assert_worker_capacity_in_tx(
             WHERE r.worker_target = ?
               AND r.reserved_lanes = 0
               AND w.status IN ('admitted_staging', 'running', 'paused')
+              AND (? IS NULL OR r.run_id != ?)
             """,
-            (worker_target,),
+            (worker_target, exclude_run_id, exclude_run_id),
         ).fetchone()
         if int(sup_row["cnt"]) + 1 > limit.max_supervision_runs:
             raise WorkflowPolicyError(
@@ -314,8 +350,9 @@ def assert_worker_capacity_in_tx(
         WHERE r.worker_target = ?
           AND r.reserved_lanes > 0
           AND w.status IN ('admitted_staging', 'running', 'paused')
+          AND (? IS NULL OR r.run_id != ?)
         """,
-        (worker_target,),
+        (worker_target, exclude_run_id, exclude_run_id),
     ).fetchone()
     active_runs = int(cap_row["active_runs"])
     active_lanes = int(cap_row["active_lanes"])
@@ -338,11 +375,15 @@ def reserve_worker_capacity_in_tx(
     worker_target: str,
     reserved_lanes: int,
     created_at_us: int,
+    exclude_run_id: str | None = None,
 ) -> WorkerConcurrencyLimit:
     """Atomically verify worker capacity and insert a workflow_worker_reservations row."""
     validate_opaque_id(run_id, label="run_id")
     limit = assert_worker_capacity_in_tx(
-        conn, worker_target=worker_target, incoming_reserved_lanes=reserved_lanes
+        conn,
+        worker_target=worker_target,
+        incoming_reserved_lanes=reserved_lanes,
+        exclude_run_id=exclude_run_id,
     )
     conn.execute(
         """
@@ -367,8 +408,19 @@ def release_worker_reservation_in_tx(conn: sqlite3.Connection, *, run_id: str) -
 class WorkflowQueueService:
     """SQLite-backed workflow queue with closed worker registry and fail-closed blockers."""
 
-    def __init__(self, store: WorkflowStore) -> None:
+    def __init__(
+        self,
+        store: WorkflowStore,
+        *,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
         self._store = store
+        self._clock: Callable[[], int] = clock if clock is not None else (lambda: time.time_ns() // 1000)
+
+    def _now_us(self, explicit_now_us: int | None = None) -> int:
+        if explicit_now_us is None:
+            return require_strict_int(self._clock(), label="now_us", min_value=0)
+        return require_strict_int(explicit_now_us, label="now_us", min_value=0)
 
     def _require_not_degraded(self) -> None:
         if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):
@@ -385,10 +437,11 @@ class WorkflowQueueService:
         max_concurrent_runs: int,
         max_concurrent_lanes: int,
         max_supervision_runs: int = 4,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> WorkerConcurrencyLimit:
         _require_operator_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         wt = validate_worker_target_name(worker_target)
         runs = require_strict_int(
             max_concurrent_runs, label="max_concurrent_runs", min_value=1, max_value=16
@@ -413,7 +466,7 @@ class WorkflowQueueService:
                     updated_by = excluded.updated_by,
                     updated_at_us = excluded.updated_at_us
                 """,
-                (wt, runs, lanes, sup_runs, actor.identifier, now_us),
+                (wt, runs, lanes, sup_runs, actor.identifier, ts),
             )
             append_workflow_event_in_tx(
                 conn,
@@ -426,7 +479,7 @@ class WorkflowQueueService:
                     "updated_by": actor.identifier,
                     "worker_target": wt,
                 },
-                now_us=now_us,
+                now_us=ts,
             )
         return WorkerConcurrencyLimit(
             worker_target=wt,
@@ -434,7 +487,7 @@ class WorkflowQueueService:
             max_concurrent_lanes=lanes,
             max_supervision_runs=sup_runs,
             updated_by=actor.identifier,
-            updated_at_us=now_us,
+            updated_at_us=ts,
         )
 
     def get_worker_concurrency_limit(self, worker_target: str) -> WorkerConcurrencyLimit | None:
@@ -472,10 +525,12 @@ class WorkflowQueueService:
         priority: int = DEFAULT_QUEUE_PRIORITY,
         blockers: Sequence[WorkflowBlocker] = (),
         queue_id: str | None = None,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView:
         role_str = _require_queue_actor(actor)
         self._require_not_degraded()
+        wf_id = validate_workflow_id(workflow_id)
+        ts = self._now_us(None if role_str == "orchestrator" else now_us)
         wt = validate_worker_target_name(worker_target)
         _validate_worker_against_scope(wt, target_scope)
         plan_digest = validate_hex_sha256(workflow_plan_digest, label="workflow_plan_digest")
@@ -499,6 +554,9 @@ class WorkflowQueueService:
         params_json = json.dumps(clean_params, separators=(",", ":"), sort_keys=True)
 
         with self._store.write_tx() as conn:
+            self._check_known_plan_snapshot_in_tx(
+                conn, workflow_id=wf_id, plan_digest=plan_digest, spec_digest=sp_digest
+            )
             self._check_worker_and_queue_capacity_in_tx(conn, worker_target=wt, role_str=role_str)
             try:
                 conn.execute(
@@ -513,7 +571,7 @@ class WorkflowQueueService:
                     """,
                     (
                         qid,
-                        workflow_id,
+                        wf_id,
                         plan_digest,
                         sp_digest,
                         clean_params["instance_name"],
@@ -525,8 +583,8 @@ class WorkflowQueueService:
                         params_json,
                         params_digest,
                         blockers_json,
-                        now_us,
-                        now_us,
+                        ts,
+                        ts,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -547,15 +605,42 @@ class WorkflowQueueService:
                     "requested_by_role": role_str,
                     "status": status,
                     "worker_target": wt,
-                    "workflow_id": workflow_id,
+                    "workflow_id": wf_id,
                     "workflow_plan_digest": plan_digest,
                 },
-                now_us=now_us,
+                now_us=ts,
             )
             row = conn.execute(
                 _SQL_SELECT_QUEUE_ENTRY, (qid,)
             ).fetchone()
         return _row_to_entry_view(row)
+
+    def _check_known_plan_snapshot_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        workflow_id: str,
+        plan_digest: str,
+        spec_digest: str,
+    ) -> None:
+        any_snap = conn.execute(
+            "SELECT 1 FROM workflow_spec_snapshots WHERE workflow_id = ? LIMIT 1",
+            (workflow_id,),
+        ).fetchone()
+        if any_snap is None:
+            return
+        match = conn.execute(
+            """
+            SELECT 1 FROM workflow_spec_snapshots
+            WHERE workflow_id = ? AND workflow_plan_digest = ? AND spec_digest = ?
+            """,
+            (workflow_id, plan_digest, spec_digest),
+        ).fetchone()
+        if match is None:
+            raise WorkflowPolicyError(
+                _ERR_STALE_DIGEST,
+                f"Unknown plan/spec digest for registered workflow {workflow_id!r}",
+            )
 
     def _validate_initial_blockers(
         self,
@@ -685,10 +770,11 @@ class WorkflowQueueService:
         summary: str,
         external_system: ExternalSystem = "none",
         external_key: str = "",
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView:
         role_str = _require_queue_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         blocker = validate_blocker(
             WorkflowBlocker(
                 blocker_id=blocker_id,
@@ -721,7 +807,7 @@ class WorkflowQueueService:
                 SET status = 'blocked', blockers_json = ?, updated_at_us = ?
                 WHERE queue_id = ?
                 """,
-                (blockers_json, now_us, queue_id),
+                (blockers_json, ts, queue_id),
             )
             append_workflow_event_in_tx(
                 conn,
@@ -736,7 +822,7 @@ class WorkflowQueueService:
                     "queue_id": queue_id,
                     "source": blocker.source,
                 },
-                now_us=now_us,
+                now_us=ts,
             )
             row = conn.execute(
                 _SQL_SELECT_QUEUE_ENTRY, (queue_id,)
@@ -749,10 +835,11 @@ class WorkflowQueueService:
         *,
         queue_id: str,
         blocker_id: str,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView:
         role_str = _require_queue_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         with self._store.write_tx() as conn:
             entry = self._load_mutable_entry_in_tx(
                 conn, queue_id=queue_id, actor=actor, role_str=role_str
@@ -764,10 +851,8 @@ class WorkflowQueueService:
                     updated.append(b)
                     continue
                 found = True
-                if role_str == "orchestrator" and (
-                    b.created_by_role != "orchestrator"
-                    or b.created_by != actor.identifier
-                    or b.source == "external_ref"
+                if role_str == "orchestrator" and _is_protected_blocker_for_orchestrator(
+                    b, actor.identifier
                 ):
                     raise WorkflowAuthError(
                         _ERR_FORBIDDEN_RESOLVER,
@@ -784,7 +869,7 @@ class WorkflowQueueService:
                         external_key=b.external_key,
                         resolved=True,
                         resolved_by=actor.identifier,
-                        resolved_at_us=now_us,
+                        resolved_at_us=ts,
                     )
                 )
             if not found:
@@ -803,7 +888,7 @@ class WorkflowQueueService:
                 SET status = ?, blockers_json = ?, updated_at_us = ?
                 WHERE queue_id = ?
                 """,
-                (new_status, blockers_json, now_us, queue_id),
+                (new_status, blockers_json, ts, queue_id),
             )
             append_workflow_event_in_tx(
                 conn,
@@ -815,7 +900,7 @@ class WorkflowQueueService:
                     "queue_id": queue_id,
                     "resolved_by": actor.identifier,
                 },
-                now_us=now_us,
+                now_us=ts,
             )
             row = conn.execute(
                 _SQL_SELECT_QUEUE_ENTRY, (queue_id,)
@@ -827,29 +912,105 @@ class WorkflowQueueService:
         actor: Principal,
         *,
         queue_id: str,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView:
         role_str = _require_queue_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         with self._store.write_tx() as conn:
-            self._load_mutable_entry_in_tx(
+            entry = self._load_mutable_entry_in_tx(
                 conn, queue_id=queue_id, actor=actor, role_str=role_str
             )
+            if role_str == "orchestrator" and any(
+                _is_protected_blocker_for_orchestrator(b, actor.identifier) for b in entry.blockers
+            ):
+                raise WorkflowAuthError(
+                    _ERR_FORBIDDEN_RESOLVER,
+                    f"Orchestrator cannot cancel queue entry {queue_id!r} holding an operator or external_ref blocker",
+                )
             conn.execute(
                 "UPDATE workflow_run_queue SET status = 'cancelled', updated_at_us = ? WHERE queue_id = ?",
-                (now_us, queue_id),
+                (ts, queue_id),
             )
             append_workflow_event_in_tx(
                 conn,
                 event_type="workflow.queue_cancelled",
                 run_id=None,
                 payload={"cancelled_by": actor.identifier, "queue_id": queue_id},
-                now_us=now_us,
+                now_us=ts,
             )
             row = conn.execute(
                 _SQL_SELECT_QUEUE_ENTRY, (queue_id,)
             ).fetchone()
         return _row_to_entry_view(row)
+
+    def _promote_entry_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        actor: Principal,
+        queue_id: str,
+        expected_digest: str,
+        run_id: str,
+        incoming_reserved_lanes: int,
+        ts: int,
+    ) -> QueueEntryView:
+        row = conn.execute(_SQL_SELECT_QUEUE_ENTRY, (queue_id,)).fetchone()
+        if row is None:
+            raise WorkflowPolicyError(_ERR_NOT_FOUND, f"Queue entry {queue_id!r} not found")
+        entry = _row_to_entry_view(row)
+        if not entry.can_approve_and_start:
+            raise WorkflowPolicyError(
+                _ERR_QUEUE_BLOCKED,
+                f"Queue entry {queue_id!r} cannot be promoted (status={entry.status!r}, "
+                f"unresolved_blockers={len(entry.unresolved_blockers)})",
+            )
+        if entry.workflow_plan_digest != expected_digest:
+            raise WorkflowPolicyError(
+                _ERR_STALE_DIGEST,
+                f"Queue entry {queue_id!r} plan digest is stale",
+            )
+        run_row = conn.execute(
+            "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if run_row is not None and str(run_row["status"]) in ("admitted_staging", "running", "paused"):
+            reserve_worker_capacity_in_tx(
+                conn,
+                run_id=run_id,
+                worker_target=entry.worker_target,
+                reserved_lanes=incoming_reserved_lanes,
+                created_at_us=ts,
+                exclude_run_id=run_id,
+            )
+        else:
+            assert_worker_capacity_in_tx(
+                conn,
+                worker_target=entry.worker_target,
+                incoming_reserved_lanes=incoming_reserved_lanes,
+            )
+        conn.execute(
+            """
+            UPDATE workflow_run_queue
+            SET status = 'dispatched', dispatched_run_id = ?, updated_at_us = ?
+            WHERE queue_id = ?
+            """,
+            (run_id, ts, queue_id),
+        )
+        append_workflow_event_in_tx(
+            conn,
+            event_type="workflow.queue_dispatched",
+            run_id=None,
+            payload={
+                "dispatched_by": actor.identifier,
+                "dispatched_run_id": run_id,
+                "queue_id": queue_id,
+                "task_inputs_provenance": entry.task_inputs_provenance,
+                "worker_target": entry.worker_target,
+            },
+            now_us=ts,
+        )
+        updated_row = conn.execute(_SQL_SELECT_QUEUE_ENTRY, (queue_id,)).fetchone()
+        return _row_to_entry_view(updated_row)
 
     def promote_entry_for_run(
         self,
@@ -859,62 +1020,80 @@ class WorkflowQueueService:
         approved_workflow_plan_digest: str,
         run_id: str,
         incoming_reserved_lanes: int,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView:
         """Promote one queued entry for Tier-A lease dispatch after blocker, digest, and capacity checks."""
         _require_operator_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         expected_digest = validate_hex_sha256(
             approved_workflow_plan_digest, label="approved_workflow_plan_digest"
         )
         validate_opaque_id(run_id, label="run_id")
         with self._store.write_tx() as conn:
-            row = conn.execute(
-                _SQL_SELECT_QUEUE_ENTRY, (queue_id,)
-            ).fetchone()
+            return self._promote_entry_in_tx(
+                conn,
+                actor=actor,
+                queue_id=queue_id,
+                expected_digest=expected_digest,
+                run_id=run_id,
+                incoming_reserved_lanes=incoming_reserved_lanes,
+                ts=ts,
+            )
+
+    def requeue_dispatched_entry(
+        self,
+        actor: Principal,
+        *,
+        queue_id: str,
+        run_id: str,
+        now_us: int | None = None,
+    ) -> QueueEntryView:
+        """Return a dispatched queue entry back to queued/blocked if its run never started."""
+        _require_operator_actor(actor)
+        self._require_not_degraded()
+        ts = self._now_us(now_us)
+        validate_opaque_id(run_id, label="run_id")
+        with self._store.write_tx() as conn:
+            row = conn.execute(_SQL_SELECT_QUEUE_ENTRY, (queue_id,)).fetchone()
             if row is None:
                 raise WorkflowPolicyError(_ERR_NOT_FOUND, f"Queue entry {queue_id!r} not found")
             entry = _row_to_entry_view(row)
-            if not entry.can_approve_and_start:
+            if entry.status != "dispatched" or entry.dispatched_run_id != run_id:
                 raise WorkflowPolicyError(
-                    _ERR_QUEUE_BLOCKED,
-                    f"Queue entry {queue_id!r} cannot be promoted (status={entry.status!r}, "
-                    f"unresolved_blockers={len(entry.unresolved_blockers)})",
+                    "QUEUE_ENTRY_NOT_DISPATCHED",
+                    f"Queue entry {queue_id!r} is not dispatched for run {run_id!r}",
                 )
-            if entry.workflow_plan_digest != expected_digest:
+            existing_run = conn.execute(
+                "SELECT 1 FROM workflow_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if existing_run is not None:
                 raise WorkflowPolicyError(
-                    _ERR_STALE_DIGEST,
-                    f"Queue entry {queue_id!r} plan digest is stale",
+                    "DISPATCHED_RUN_ALREADY_STARTED",
+                    f"Run {run_id!r} already exists in workflow_runs; cannot requeue {queue_id!r}",
                 )
-            assert_worker_capacity_in_tx(
-                conn,
-                worker_target=entry.worker_target,
-                incoming_reserved_lanes=incoming_reserved_lanes,
-            )
+            next_status: QueueStatus = "blocked" if entry.unresolved_blockers else "queued"
             conn.execute(
                 """
                 UPDATE workflow_run_queue
-                SET status = 'dispatched', dispatched_run_id = ?, updated_at_us = ?
+                SET status = ?, dispatched_run_id = NULL, updated_at_us = ?
                 WHERE queue_id = ?
                 """,
-                (run_id, now_us, queue_id),
+                (next_status, ts, queue_id),
             )
             append_workflow_event_in_tx(
                 conn,
-                event_type="workflow.queue_dispatched",
+                event_type="workflow.queue_requeued",
                 run_id=None,
                 payload={
-                    "dispatched_by": actor.identifier,
-                    "dispatched_run_id": run_id,
+                    "new_status": next_status,
                     "queue_id": queue_id,
-                    "task_inputs_provenance": entry.task_inputs_provenance,
-                    "worker_target": entry.worker_target,
+                    "requeued_by": actor.identifier,
+                    "unstarted_run_id": run_id,
                 },
-                now_us=now_us,
+                now_us=ts,
             )
-            updated_row = conn.execute(
-                _SQL_SELECT_QUEUE_ENTRY, (queue_id,)
-            ).fetchone()
+            updated_row = conn.execute(_SQL_SELECT_QUEUE_ENTRY, (queue_id,)).fetchone()
         return _row_to_entry_view(updated_row)
 
     def claim_next_dispatchable(
@@ -925,28 +1104,35 @@ class WorkflowQueueService:
         approved_workflow_plan_digest: str,
         run_id: str,
         incoming_reserved_lanes: int,
-        now_us: int = 0,
+        now_us: int | None = None,
     ) -> QueueEntryView | None:
-        """Select highest-priority unblocked queued entry on worker_target and promote it."""
+        """Atomically select and promote highest-priority unblocked approved entry on worker_target."""
         _require_operator_actor(actor)
         self._require_not_degraded()
+        ts = self._now_us(now_us)
         wt = validate_worker_target_name(worker_target)
-        row = self._store.conn.execute(
-            """
-            SELECT queue_id FROM workflow_run_queue
-            WHERE worker_target = ? AND status = 'queued'
-            ORDER BY priority DESC, created_at_us ASC, queue_id ASC
-            LIMIT 1
-            """,
-            (wt,),
-        ).fetchone()
-        if row is None:
-            return None
-        return self.promote_entry_for_run(
-            actor,
-            queue_id=str(row["queue_id"]),
-            approved_workflow_plan_digest=approved_workflow_plan_digest,
-            run_id=run_id,
-            incoming_reserved_lanes=incoming_reserved_lanes,
-            now_us=now_us,
+        expected_digest = validate_hex_sha256(
+            approved_workflow_plan_digest, label="approved_workflow_plan_digest"
         )
+        validate_opaque_id(run_id, label="run_id")
+        with self._store.write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT queue_id FROM workflow_run_queue
+                WHERE worker_target = ? AND status = 'queued' AND workflow_plan_digest = ?
+                ORDER BY priority DESC, created_at_us ASC, queue_id ASC
+                LIMIT 1
+                """,
+                (wt, expected_digest),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._promote_entry_in_tx(
+                conn,
+                actor=actor,
+                queue_id=str(row["queue_id"]),
+                expected_digest=expected_digest,
+                run_id=run_id,
+                incoming_reserved_lanes=incoming_reserved_lanes,
+                ts=ts,
+            )

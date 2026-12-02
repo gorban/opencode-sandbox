@@ -1020,7 +1020,11 @@ class WorkflowEngine:
             self.assert_store_not_degraded()
             from oc_workflow.queue import assert_instance_not_blocked_in_tx
 
-            assert_instance_not_blocked_in_tx(conn, params["instance_name"])
+            assert_instance_not_blocked_in_tx(
+                conn,
+                params["instance_name"],
+                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+            )
             boot_before_us, decision_now_us, _, current_boot_id = read_clock_bracket(self.clock)
             active_row = conn.execute(
                 """

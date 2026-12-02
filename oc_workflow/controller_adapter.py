@@ -838,6 +838,10 @@ def _flush_tombstones_in_tx(
             (now_us, run_id),
         )
         conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
+            (run_id,),
+        )
+        conn.execute(
             """
             INSERT INTO workflow_lease_revocations (
                 run_id, revoked_by, reason, revoked_at_us
@@ -917,6 +921,10 @@ def _best_effort_sqlite_revocation_sync(
                AND status IN ('admitted_staging', 'running', 'paused')
             """,
             (revoked_at_us, run_id),
+        )
+        conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
+            (run_id,),
         )
         conn.execute(
             """
@@ -1210,10 +1218,14 @@ def _wave2_statechart_reconcile_meta_matches(
     req: WorkflowRunLeaseRequest,
     state_meta: Any,
     persisted_worker: str | None,
+    *,
+    is_terminal: bool = False,
 ) -> bool:
     if req.semantics_version != SEMANTICS_VERSION_WAVE2_STATECHART:
         return True
-    if not isinstance(state_meta, Mapping) or persisted_worker != req.worker_target:
+    if not isinstance(state_meta, Mapping) or (
+        not is_terminal and persisted_worker != req.worker_target
+    ):
         return False
     expected_summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
     return (
@@ -1731,7 +1743,7 @@ def make_wave2_statechart_admit_fn(
     inputs: Mapping[str, Any],
     autonomy: str,
     worker_target: str = "workstation",
-    task_inputs_provenance: str = "operator_input",
+    task_inputs_provenance: str = "worker_derived",
     target_scope: EffectiveTargetScope | None = None,
     survives_restart: bool | None = None,
     daemon_incarnation: str,
@@ -1739,6 +1751,7 @@ def make_wave2_statechart_admit_fn(
     """Create the single-tx Flow A SQLite admission callback for wave2-statechart-v1 runs."""
     from oc_workflow.queue import (
         assert_instance_not_blocked_in_tx,
+        assert_worker_capacity_in_tx,
         reserve_worker_capacity_in_tx,
     )
 
@@ -1790,7 +1803,33 @@ def make_wave2_statechart_admit_fn(
                 raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
             _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
             _assert_run_not_revoked_in_tx(conn, req.run_id)
-            assert_instance_not_blocked_in_tx(conn, req.instance_name)
+            assert_instance_not_blocked_in_tx(
+                conn,
+                req.instance_name,
+                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+            )
+            if autonomy != "observe_only":
+                dup_row = conn.execute(
+                    """
+                    SELECT run_id FROM workflow_runs
+                    WHERE instance_name = ?
+                      AND is_exclusive = 1
+                      AND status IN ('admitted_staging', 'running', 'paused')
+                    LIMIT 1
+                    """,
+                    (req.instance_name,),
+                ).fetchone()
+                if dup_row is not None:
+                    raise WorkflowPolicyError(
+                        "ACTIVE_INSTANCE_CONFLICT",
+                        f"Active exclusive workflow run ({dup_row['run_id']}) already exists for {req.instance_name!r}",
+                    )
+            reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
+            assert_worker_capacity_in_tx(
+                conn,
+                worker_target=worker_target,
+                incoming_reserved_lanes=reserved_lanes,
+            )
             grant_generation = allocate_generations_in_tx(conn, count=1)[0]
             grant = WorkflowRunLeaseGrant(
                 run_id=req.run_id,
@@ -1902,13 +1941,13 @@ def make_wave2_statechart_admit_fn(
                     issued_at_us,
                 ),
             )
-            reserved_lanes = 0 if grant.autonomy == "observe_only" else max(1, plan.parallel_max_branches)
             reserve_worker_capacity_in_tx(
                 conn,
                 run_id=grant.run_id,
                 worker_target=worker_target,
                 reserved_lanes=reserved_lanes,
                 created_at_us=issued_at_us,
+                exclude_run_id=grant.run_id,
             )
             append_workflow_event_in_tx(
                 conn,
@@ -2957,7 +2996,9 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                         error_message="No workflow_runs row found for lease_request_id",
                     )
                 run_id = str(row["run_id"])
-                is_revoked = self._is_run_revoked_in_store_or_fs(conn, run_id, str(row["status"]))
+                run_status = str(row["status"])
+                is_terminal = run_status in ("completed", "failed", "cancelled", "revoked")
+                is_revoked = self._is_run_revoked_in_store_or_fs(conn, run_id, run_status)
                 grant = _grant_from_sql_row(
                     row,
                     daemon_incarnation=self.daemon_incarnation,
@@ -2979,7 +3020,10 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             and (
                 not _reconciled_grant_matches_pending_request(grant, pending_lease)
                 or not _wave2_statechart_reconcile_meta_matches(
-                    pending_lease.req, state_meta, persisted_worker
+                    pending_lease.req,
+                    state_meta,
+                    persisted_worker,
+                    is_terminal=is_terminal,
                 )
             )
         )

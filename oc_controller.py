@@ -320,6 +320,7 @@ _VALID_TARGET_SELECTORS = frozenset({"launched_targets", "bound_targets"})
 _VALID_EXCERPT_DISCLOSURE_MODES = frozenset({"none", "error_excerpt"})
 _VALID_TASK_INPUTS_PROVENANCE = frozenset({"operator_input", "worker_derived"})
 _RESERVED_WORKER_TARGETS = frozenset({"local", "peer"})
+_RESERVED_REMOTE_WORKER_TARGETS = frozenset({"local", "peer", "workstation"})
 _WORKER_TARGET = re.compile(r"[a-z\d](?:[a-z\d-]{0,30}[a-z\d])?", re.ASCII)
 _BOUND_LOCAL_TARGET = re.compile(r"[a-z\d](?:[a-z\d-]{0,22}[a-z\d])?", re.ASCII)
 _BOUND_REMOTE_TARGET = re.compile(
@@ -371,37 +372,48 @@ _DISPLAY_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
     (0xFFA0, 0xFFA0),
     (0xE0001, 0xE007F),
 )
+_UINT16 = r"(?:0|[1-9]\d{0,15})"
 _DISPLAY_LIMITS_RE = re.compile(
-    r"limits: decisions_calls_per_hour=(\d+) decisions_spend_microusd=(\d+) "
-    r"fleet_checks_per_hour=\d+ audit_checks_per_hour=\d+ blind_spend_microusd=(\d+)",
+    rf"limits: decisions_calls_per_hour=({_UINT16}) decisions_spend_microusd=({_UINT16}) "
+    rf"fleet_checks_per_hour={_UINT16} audit_checks_per_hour={_UINT16} blind_spend_microusd=({_UINT16})",
     re.ASCII,
 )
 _DISPLAY_DISCLOSURE_RE = re.compile(
-    r"excerpt_disclosure: mode=(none|error_excerpt) routes=\[[^\]\n]*\] sources=\[[^\]\n]*\] uses=\[[^\]\n]*\] max_bytes=\d+",
+    rf"excerpt_disclosure: mode=(none|error_excerpt) routes=\[[^\]\n]*\] sources=\[[^\]\n]*\] uses=\[[^\]\n]*\] max_bytes={_UINT16}",
     re.ASCII,
 )
 _STATECHART_CAPS_RE = re.compile(
-    r"caps: max_turns=(\d+) max_review_rounds=(\d+) max_spawns=(\d+) "
-    r"parallel_max_branches=(\d+) max_subagent_spawns=(\d+)",
+    rf"caps: max_turns=({_UINT16}) max_review_rounds=({_UINT16}) max_spawns=({_UINT16}) "
+    rf"parallel_max_branches=({_UINT16}) max_subagent_spawns=({_UINT16})",
     re.ASCII,
 )
 _STATECHART_SCOPE_RE = re.compile(
-    r"scope: selector=(launched_targets|bound_targets) allow_remote_workers=(true|false) "
-    r"bound_count=(\d+) lease_ttl_s=(\d+)",
+    rf"scope: selector=(launched_targets|bound_targets) allow_remote_workers=(true|false) "
+    rf"bound_count=({_UINT16}) lease_ttl_s=({_UINT16})",
     re.ASCII,
 )
 _STATECHART_SPEND_RE = re.compile(
-    r"spend: worst_case_microusd=(\d+) max_decisions_microusd=(\d+) max_blind_check_microusd=(\d+)",
+    rf"spend: worst_case_microusd=({_UINT16}) max_decisions_microusd=({_UINT16}) max_blind_check_microusd=({_UINT16})",
     re.ASCII,
+)
+_STATECHART_POOL_ENTRY_TOK = r"[a-z0-9][a-z0-9._:/-]{0,127}@(?:none|low|medium|high|max)"
+_STATECHART_SLOT_TOK = (
+    rf"[a-z0-9][a-z0-9_.:-]{{0,127}}\({_STATECHART_POOL_ENTRY_TOK}(?:,{_STATECHART_POOL_ENTRY_TOK})*\)"
 )
 _STATECHART_POOLS_RE = re.compile(
-    r"route_pools: policy=host_auto_fallback slots=\[[^\]\n]*\]",
+    rf"route_pools: policy=host_auto_fallback slots=\[(?:{_STATECHART_SLOT_TOK}(?:; {_STATECHART_SLOT_TOK})*)?\]",
     re.ASCII,
+)
+_STATECHART_BINDING_TOK = (
+    r"[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,63})?\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}<-"
+    r"(?:run_inputs\.[a-z_]+|stages\.[a-z][a-z0-9_]{0,63}\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    r"|parallel\.[a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63}\.[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
 )
 _STATECHART_BINDINGS_RE = re.compile(
-    r"worker_derived_prompt_bindings: \[[^\]\n]*\]",
+    rf"worker_derived_prompt_bindings: \[(?:{_STATECHART_BINDING_TOK}(?:, {_STATECHART_BINDING_TOK})*)?\]",
     re.ASCII,
 )
+_STATECHART_TTL_TOLERANCE_MS = 60_000
 _RUN_LEASE_KEYS = frozenset({
     "semantics_version", "is_resume_batch", "resume_from_run_id",
     "requested_by", "owner_role", "inputs", "run_id", "workflow_id",
@@ -828,7 +840,10 @@ def _parse_statechart_bound_target_worker(target: str) -> str:
     if _BOUND_LOCAL_TARGET.fullmatch(target) is not None:
         return "workstation"
     remote_match = _BOUND_REMOTE_TARGET.fullmatch(target)
-    if remote_match is not None and remote_match.group(1) not in _RESERVED_WORKER_TARGETS:
+    if (
+        remote_match is not None
+        and remote_match.group(1) not in _RESERVED_REMOTE_WORKER_TARGETS
+    ):
         return remote_match.group(1)
     raise InvalidRequest()
 
@@ -840,12 +855,16 @@ def _validate_statechart_target_scope(scope: Any, *, worker_target: str | None =
         raise InvalidRequest()
     if (scope["target_selector"] == "launched_targets") == bool(bound):
         raise InvalidRequest()
+    seen_workers: set[str] = set()
     for target in bound:
         resolved = _parse_statechart_bound_target_worker(target)
         if not scope["allow_remote_workers"] and resolved != "workstation":
             raise InvalidRequest()
         if worker_target is not None and resolved != worker_target:
             raise InvalidRequest()
+        seen_workers.add(resolved)
+    if len(seen_workers) > 1:
+        raise InvalidRequest()
 
 
 def _validate_worker_target(worker_target: Any, scope: Any) -> None:
@@ -859,8 +878,18 @@ def _validate_worker_target(worker_target: Any, scope: Any) -> None:
         raise InvalidRequest()
 
 
+def _is_printable_ascii_lines(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if ch != "\n" and not (0x20 <= cp <= 0x7E):
+            return False
+    return True
+
+
 def _validate_statechart_display_summary(body: dict[str, Any]) -> None:
     summary = _extract_verified_display_summary(body)
+    if not _is_printable_ascii_lines(summary):
+        raise InvalidRequest()
     lines = summary.split("\n")
     if len(lines) != 8:
         raise InvalidRequest()
@@ -884,24 +913,28 @@ def _validate_statechart_display_lines(lines: list[str], body: dict[str, Any]) -
     spend_match = _STATECHART_SPEND_RE.fullmatch(lines[4])
     lane_caps = body["lane_caps"]
     scope = body["target_scope"]
+    if caps_match is None or scope_match is None or spend_match is None:
+        raise InvalidRequest()
+    p_max = int(caps_match.group(4))
+    sub_max = int(caps_match.group(5))
     if (
-        caps_match is None
-        or int(caps_match.group(1)) != lane_caps["max_turns"]
+        int(caps_match.group(1)) != lane_caps["max_turns"]
         or int(caps_match.group(2)) != lane_caps["max_review_rounds"]
         or int(caps_match.group(3)) != lane_caps["max_spawns"]
-        or int(caps_match.group(4)) > 4
-        or int(caps_match.group(5)) > lane_caps["max_spawns"]
-        or scope_match is None
+        or (p_max != 0 and not 2 <= p_max <= 4)
+        or sub_max > lane_caps["max_spawns"]
         or scope_match.group(1) != scope["target_selector"]
         or scope_match.group(2) != ("true" if scope["allow_remote_workers"] else "false")
         or int(scope_match.group(3)) != len(scope["bound_targets"])
         or int(scope_match.group(4)) < 1
     ):
         raise InvalidRequest()
+    dec_cap = body["decisions_caps"]["max_spend_microusd"]
+    blind_cap = body["blind_check_caps"]["max_spend_microusd"]
     if (
-        spend_match is None
-        or int(spend_match.group(2)) != body["decisions_caps"]["max_spend_microusd"]
-        or int(spend_match.group(3)) != body["blind_check_caps"]["max_spend_microusd"]
+        int(spend_match.group(1)) < dec_cap + blind_cap
+        or int(spend_match.group(2)) != dec_cap
+        or int(spend_match.group(3)) != blind_cap
         or _STATECHART_POOLS_RE.fullmatch(lines[5]) is None
         or _STATECHART_BINDINGS_RE.fullmatch(lines[6]) is None
         or not lines[7].startswith("authored_description_json=")
@@ -912,6 +945,14 @@ def _validate_statechart_display_lines(lines: list[str], body: dict[str, Any]) -
     except ValueError as exc:
         raise InvalidRequest() from exc
     if type(desc_val) is not str:
+        raise InvalidRequest()
+
+
+def _validate_statechart_ttl_against_clock(body: dict[str, Any], wall_ms: int) -> None:
+    scope_line = body["display_summary"].split("\n")[3]
+    displayed_ttl_s = int(scope_line.rsplit("lease_ttl_s=", 1)[1])
+    remaining_ms = body["expires_at_ms"] - wall_ms
+    if remaining_ms <= 0 or abs(remaining_ms - displayed_ttl_s * 1000) > _STATECHART_TTL_TOLERANCE_MS:
         raise InvalidRequest()
 
 
@@ -1482,6 +1523,11 @@ class Controller:
             boot_before_ms, wall_ms, _ = self._now_sample()
             if wall_ms is None:
                 raise Unavailable()
+            if (
+                kind == TYPED_KIND_RUN_LEASE
+                and canonical_body.get("semantics_version") == _SEMANTICS_VERSION_WAVE2_STATECHART
+            ):
+                _validate_statechart_ttl_against_clock(canonical_body, wall_ms)
             expires_at = boot_before_ms + ttl_ms
             expires_at_ms = wall_ms + ttl_ms
             if expires_at > _MAX_TICKS or expires_at_ms > _MAX_TICKS:

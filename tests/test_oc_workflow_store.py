@@ -1302,5 +1302,827 @@ class TestWorkflowStorePrimitives(unittest.TestCase):
                 self.assertEqual(ctx_ev.exception.code, "EVENT_CHAIN_BROKEN")
 
 
+# --- Wave 2C workflow queue, worker concurrency limits & blockers ---
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from oc_workflow.canonical import canonical_json_str, compute_run_parameters_digest
+from oc_workflow.errors import (
+    WorkflowAuthError,
+    WorkflowDegradedError,
+    WorkflowPolicyError,
+    WorkflowSchemaError,
+)
+from oc_workflow.ports import EffectiveTargetScope, Principal, Role
+from oc_workflow.queue import (
+    DEFAULT_QUEUE_PRIORITY,
+    MAX_ACTIVE_WORKFLOW_RUNS,
+    MAX_BLOCKERS_PER_ENTRY,
+    MAX_ORCHESTRATOR_QUEUED_RUNS,
+    MAX_QUEUED_WORKFLOW_RUNS,
+    WorkflowBlocker,
+    WorkflowQueueService,
+    assert_instance_not_blocked_in_tx,
+    assert_worker_capacity_in_tx,
+    release_worker_reservation_in_tx,
+    reserve_worker_capacity_in_tx,
+    validate_blocker,
+)
+from oc_workflow.store import open_workflow_store, revoke_run_in_tx
+
+
+def _q_op(pid: str = "op-1") -> Principal:
+    return Principal(
+        role=Role.OPERATOR,
+        identifier=pid,
+        session_id="sess_1",
+        channel="local_cli_attended",
+    )
+
+
+def _q_orch(pid: str = "orch-1") -> Principal:
+    return Principal(
+        role=Role.ORCHESTRATOR,
+        identifier=pid,
+        session_id="sess_o",
+        channel="orchestrator_mcp",
+    )
+
+
+def _q_params(instance: str = "inst-1") -> dict[str, str]:
+    return {
+        "base_commit_sha": "1" * 40,
+        "instance_name": instance,
+        "repo_id": "demo-repo",
+        "task_brief_md": "Deliver feature",
+        "task_title": "Feature",
+    }
+
+
+def _insert_dummy_run_in_tx(
+    conn,
+    *,
+    run_id: str,
+    instance_name: str,
+    status: str = "running",
+    autonomy: str = "nudge_bounded",
+) -> None:
+    plan_digest = "a" * 64
+    spec_digest = "b" * 64
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO workflow_spec_snapshots (
+            workflow_plan_digest, spec_digest, workflow_id,
+            workflow_rev, semantics_version, route_kind,
+            source_provenance, plan_json, created_at_us
+        ) VALUES (?, ?, 'builtin/prd-delivery-pipeline-v2', 1, 'wave2-statechart-v1',
+                  'synthetic', 'built-in', '{}', 1)
+        """,
+        (plan_digest, spec_digest),
+    )
+    params = _q_params(instance_name)
+    conn.execute(
+        """
+        INSERT INTO workflow_runs (
+            run_id, workflow_id, spec_digest, workflow_plan_digest,
+            instance_name, mode, route_kind, semantics_version,
+            status, pause_reasons_json, autonomy, is_exclusive,
+            state_version, state_json, run_parameters_json, run_parameters_digest,
+            lease_request_id, grant_generation, lease_expires_at_us,
+            lease_boot_id, lease_boottime_expires_at_us,
+            effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+            owner_principal, owner_role, started_by, started_by_role,
+            survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
+            created_at_us, updated_at_us
+        ) VALUES (?, 'builtin/prd-delivery-pipeline-v2', ?, ?, ?, 'statechart', 'synthetic',
+                  'wave2-statechart-v1', ?, ?, ?, ?, 1, '{}', ?, ?, NULL, 1, 9999999,
+                  'boot1', 9999999, '{}', '{}', '{}', 'op-1', 'operator', 'op-1', 'operator',
+                  1, 0, NULL, NULL, 1, 1)
+        """,
+        (
+            run_id,
+            spec_digest,
+            plan_digest,
+            instance_name,
+            status,
+            '["operator_paused"]' if status == "paused" else "[]",
+            autonomy,
+            0 if autonomy == "observe_only" else 1,
+            canonical_json_str(params),
+            compute_run_parameters_digest(params),
+        ),
+    )
+
+
+class TestWorkflowQueue(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="oc-wf-queue-")
+        self.state_dir = Path(self._td.name) / "state"
+        self.state_dir.mkdir(mode=0o700)
+        self.store = open_workflow_store(self.state_dir, now_us=100)
+        self.queue = WorkflowQueueService(self.store)
+        self.plan_digest = "a" * 64
+        self.spec_digest = "b" * 64
+        self.local_scope = EffectiveTargetScope(
+            target_selector="launched_targets", bound_targets=(), allow_remote_workers=False
+        )
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._td.cleanup()
+
+    def test_default_workstation_limit_and_operator_only_worker_registration(self) -> None:
+        ws = self.queue.get_worker_concurrency_limit("workstation")
+        self.assertIsNotNone(ws)
+        assert ws is not None
+        self.assertEqual((ws.max_concurrent_runs, ws.max_concurrent_lanes, ws.max_supervision_runs), (2, 4, 4))
+        self.assertIsNone(self.queue.get_worker_concurrency_limit("gpu-box-1"))
+
+        with self.assertRaises(WorkflowAuthError):
+            self.queue.set_worker_concurrency_limit(
+                _q_orch(), worker_target="gpu-box-1", max_concurrent_runs=2, max_concurrent_lanes=4
+            )
+        lim = self.queue.set_worker_concurrency_limit(
+            _q_op(),
+            worker_target="gpu-box-1",
+            max_concurrent_runs=3,
+            max_concurrent_lanes=6,
+            max_supervision_runs=2,
+            now_us=200,
+        )
+        self.assertEqual(lim.worker_target, "gpu-box-1")
+        self.assertEqual(self.queue.get_worker_concurrency_limit("gpu-box-1"), lim)
+
+        # Updating existing row hits ON CONFLICT path
+        lim2 = self.queue.set_worker_concurrency_limit(
+            _q_op(), worker_target="gpu-box-1", max_concurrent_runs=1, max_concurrent_lanes=2, now_us=250
+        )
+        self.assertEqual(lim2.max_concurrent_runs, 1)
+
+    def test_enqueue_sybil_scope_priority_duplicate_and_degraded_guards(self) -> None:
+        # Unregistered worker_target fails closed (Sybil prevention)
+        remote_scope = EffectiveTargetScope(
+            target_selector="launched_targets", bound_targets=(), allow_remote_workers=True
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx:
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-sybil"),
+                target_scope=remote_scope,
+                worker_target="unregistered-w1",
+            )
+        self.assertEqual(ctx.exception.code, "UNKNOWN_WORKER_TARGET")
+
+        # Remote worker with allow_remote_workers=False fails closed
+        self.queue.set_worker_concurrency_limit(
+            _q_op(), worker_target="gpu-box-1", max_concurrent_runs=2, max_concurrent_lanes=4
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx2:
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-rem"),
+                target_scope=self.local_scope,
+                worker_target="gpu-box-1",
+            )
+        self.assertEqual(ctx2.exception.code, "REMOTE_WORKER_FORBIDDEN")
+
+        # bound_targets worker mismatch fails closed
+        bad_bound_scope = EffectiveTargetScope(
+            target_selector="bound_targets",
+            bound_targets=("gpu-box-1 / lane-a",),
+            allow_remote_workers=True,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx3:
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-bm"),
+                target_scope=bad_bound_scope,
+                worker_target="workstation",
+            )
+        self.assertEqual(ctx3.exception.code, "WORKER_SCOPE_MISMATCH")
+
+        # Matching bound_targets succeeds
+        good_bound = self.queue.enqueue(
+            _q_op(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-bound-ok"),
+            target_scope=bad_bound_scope,
+            worker_target="gpu-box-1",
+            priority=500,
+        )
+        self.assertTrue(good_bound.can_approve_and_start)
+        self.assertEqual(good_bound.task_inputs_provenance, "operator_input")
+
+        # Orchestrator priority > 100 rejected
+        with self.assertRaises(WorkflowPolicyError) as ctx4:
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-o-prio"),
+                target_scope=self.local_scope,
+                priority=DEFAULT_QUEUE_PRIORITY + 1,
+            )
+        self.assertEqual(ctx4.exception.code, "ORCHESTRATOR_PRIORITY_FORBIDDEN")
+
+        # Unsupported role rejected
+        job_actor = Principal(
+            role=Role.JOB, identifier="job-1", session_id="s", channel="host_internal"
+        )
+        with self.assertRaises(WorkflowAuthError):
+            self.queue.enqueue(
+                job_actor,
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-host"),
+                target_scope=self.local_scope,
+            )
+
+        # Duplicate active instance fails closed
+        with self.assertRaises(WorkflowPolicyError) as ctx5:
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-bound-ok"),
+                target_scope=self.local_scope,
+            )
+        self.assertEqual(ctx5.exception.code, "QUEUE_INSTANCE_DUPLICATE")
+
+        # .coord_degraded halts queue mutations
+        (self.state_dir / ".coord_degraded").write_text("degraded", encoding="utf-8")
+        with self.assertRaises(WorkflowDegradedError):
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-deg"),
+                target_scope=self.local_scope,
+            )
+
+    def test_blocker_lifecycle_ownership_external_ref_and_direct_start_fence(self) -> None:
+        # Blocker validation error branches
+        for bad_blocker in (
+            WorkflowBlocker("b1", "manual", "ok", "op-1", "invalid"),  # type: ignore[arg-type]
+            WorkflowBlocker("b1", "bad", "ok", "op-1", "operator"),  # type: ignore[arg-type]
+            WorkflowBlocker("b1", "manual", "ok", "op-1", "operator", external_system="bad"),  # type: ignore[arg-type]
+            WorkflowBlocker("b1", "external_ref", "ok", "op-1", "operator", external_system="none"),
+            WorkflowBlocker("b1", "manual", "ok", "op-1", "operator", external_system="jira"),
+            WorkflowBlocker("b1", "manual", "ok", "op-1", "operator", external_key=123),  # type: ignore[arg-type]
+            WorkflowBlocker("b1", "manual", "ok", "op-1", "operator", external_key="x" * 129),
+            WorkflowBlocker("b1", "manual", "   ", "op-1", "operator"),
+            WorkflowBlocker("b1", "manual", "x" * 257, "op-1", "operator"),
+        ):
+            with self.assertRaises(WorkflowSchemaError):
+                validate_blocker(bad_blocker)
+
+        # Initial blockers duplicate and max limit
+        dup = [
+            WorkflowBlocker("b1", "manual", "a", "orch-1", "orchestrator"),
+            WorkflowBlocker("b1", "manual", "b", "orch-1", "orchestrator"),
+        ]
+        with self.assertRaises(WorkflowSchemaError):
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-dup-b"),
+                target_scope=self.local_scope,
+                blockers=dup,
+            )
+        too_many = [
+            WorkflowBlocker(f"b{i}", "manual", "x", "orch-1", "orchestrator")
+            for i in range(MAX_BLOCKERS_PER_ENTRY + 1)
+        ]
+        with self.assertRaises(WorkflowSchemaError):
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-many-b"),
+                target_scope=self.local_scope,
+                blockers=too_many,
+            )
+
+        # Enqueue by orchestrator with external_ref Jira blocker
+        entry = self.queue.enqueue(
+            _q_orch("orch-1"),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-blocked"),
+            target_scope=self.local_scope,
+            blockers=(
+                WorkflowBlocker(
+                    blocker_id="jira_1",
+                    source="external_ref",
+                    external_system="jira",
+                    external_key="PROJ-123",
+                    summary="Waiting on upstream API ticket",
+                    created_by="orch-1",
+                    created_by_role="orchestrator",
+                ),
+            ),
+            queue_id="q_blocked_1",
+            now_us=10,
+        )
+        self.assertEqual(entry.status, "blocked")
+        self.assertFalse(entry.can_approve_and_start)
+        self.assertEqual(entry.task_inputs_provenance, "worker_derived")
+        self.assertEqual(self.queue.get_entry("q_blocked_1"), entry)
+        self.assertIsNone(self.queue.get_entry("q_nonexistent"))
+        self.assertEqual(len(self.queue.list_entries()), 1)
+        self.assertEqual(len(self.queue.list_entries(worker_target="workstation")), 1)
+
+        # Direct start fence fails closed while blocked
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowPolicyError) as fctx:
+                assert_instance_not_blocked_in_tx(conn, "inst-blocked")
+            self.assertEqual(fctx.exception.code, "WORKFLOW_QUEUE_ENTRY_BLOCKED")
+
+        # Promotion fails closed while blocked
+        with self.assertRaises(WorkflowPolicyError) as pctx:
+            self.queue.promote_entry_for_run(
+                _q_op(),
+                queue_id="q_blocked_1",
+                approved_workflow_plan_digest=self.plan_digest,
+                run_id="run_b1",
+                incoming_reserved_lanes=2,
+            )
+        self.assertEqual(pctx.exception.code, "WORKFLOW_QUEUE_ENTRY_BLOCKED")
+
+        # Orchestrator cannot resolve external_ref blocker
+        with self.assertRaises(WorkflowAuthError) as rctx:
+            self.queue.resolve_blocker(_q_orch("orch-1"), queue_id="q_blocked_1", blocker_id="jira_1")
+        self.assertEqual(rctx.exception.code, "FORBIDDEN_BLOCKER_RESOLVER")
+
+        # Different orchestrator cannot mutate entry
+        with self.assertRaises(WorkflowAuthError) as octx:
+            self.queue.add_blocker(
+                _q_orch("orch-2"),
+                queue_id="q_blocked_1",
+                blocker_id="b_other",
+                source="manual",
+                summary="Nope",
+            )
+        self.assertEqual(octx.exception.code, "FORBIDDEN_NOT_OWNER")
+
+        # Operator adds an operator blocker; orchestrator cannot resolve it either
+        entry2 = self.queue.add_blocker(
+            _q_op(),
+            queue_id="q_blocked_1",
+            blocker_id="op_hold",
+            source="manual",
+            summary="Human freeze",
+            now_us=20,
+        )
+        self.assertEqual(len(entry2.unresolved_blockers), 2)
+        with self.assertRaises(WorkflowAuthError) as rctx2:
+            self.queue.resolve_blocker(_q_orch("orch-1"), queue_id="q_blocked_1", blocker_id="op_hold")
+        self.assertEqual(rctx2.exception.code, "FORBIDDEN_BLOCKER_RESOLVER")
+
+        # Duplicate blocker_id and missing blocker_id errors
+        with self.assertRaises(WorkflowSchemaError):
+            self.queue.add_blocker(
+                _q_op(), queue_id="q_blocked_1", blocker_id="op_hold", source="manual", summary="dup"
+            )
+        with self.assertRaises(WorkflowPolicyError):
+            self.queue.resolve_blocker(_q_op(), queue_id="q_blocked_1", blocker_id="missing_b")
+        with self.assertRaises(WorkflowPolicyError):
+            self.queue.resolve_blocker(_q_op(), queue_id="missing_q", blocker_id="op_hold")
+
+        # Orchestrator adds and resolves its own manual blocker -> still blocked by operator + jira
+        self.queue.add_blocker(
+            _q_orch("orch-1"),
+            queue_id="q_blocked_1",
+            blocker_id="orch_self",
+            source="manual",
+            summary="Waiting on local check",
+            now_us=25,
+        )
+        mid = self.queue.resolve_blocker(
+            _q_orch("orch-1"), queue_id="q_blocked_1", blocker_id="orch_self", now_us=30
+        )
+        self.assertEqual(mid.status, "blocked")
+        self.assertFalse(mid.can_approve_and_start)
+
+        # Operator resolves remaining two -> transitions blocked -> queued (never auto-starts)
+        mid2 = self.queue.resolve_blocker(_q_op(), queue_id="q_blocked_1", blocker_id="op_hold", now_us=35)
+        self.assertEqual(mid2.status, "blocked")
+        ready = self.queue.resolve_blocker(_q_op(), queue_id="q_blocked_1", blocker_id="jira_1", now_us=40)
+        self.assertEqual(ready.status, "queued")
+        self.assertTrue(ready.can_approve_and_start)
+
+        # Direct start fence now passes
+        with self.store.write_tx() as conn:
+            assert_instance_not_blocked_in_tx(conn, "inst-blocked")
+
+        # Stale plan digest refuses promotion
+        with self.assertRaises(WorkflowPolicyError) as sctx:
+            self.queue.promote_entry_for_run(
+                _q_op(),
+                queue_id="q_blocked_1",
+                approved_workflow_plan_digest="f" * 64,
+                run_id="run_b1",
+                incoming_reserved_lanes=2,
+            )
+        self.assertEqual(sctx.exception.code, "STALE_QUEUE_PLAN_DIGEST")
+
+        # Valid promotion dispatches and preserves worker_derived task_inputs_provenance
+        dispatched = self.queue.promote_entry_for_run(
+            _q_op(),
+            queue_id="q_blocked_1",
+            approved_workflow_plan_digest=self.plan_digest,
+            run_id="run_b1",
+            incoming_reserved_lanes=2,
+            now_us=50,
+        )
+        self.assertEqual(dispatched.status, "dispatched")
+        self.assertEqual(dispatched.dispatched_run_id, "run_b1")
+        self.assertEqual(dispatched.task_inputs_provenance, "worker_derived")
+        self.assertFalse(dispatched.can_approve_and_start)
+
+        # Terminal entry is no longer mutable
+        with self.assertRaises(WorkflowPolicyError) as mctx:
+            self.queue.cancel(_q_op(), queue_id="q_blocked_1")
+        self.assertEqual(mctx.exception.code, "QUEUE_ENTRY_NOT_MUTABLE")
+        with self.assertRaises(WorkflowPolicyError):
+            self.queue.promote_entry_for_run(
+                _q_op(),
+                queue_id="missing_q",
+                approved_workflow_plan_digest=self.plan_digest,
+                run_id="run_x",
+                incoming_reserved_lanes=1,
+            )
+
+    def test_max_blockers_via_add_blocker_and_cancel_and_claim_priority(self) -> None:
+        e1 = self.queue.enqueue(
+            _q_op(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-low"),
+            target_scope=self.local_scope,
+            priority=50,
+            queue_id="q_low",
+            now_us=1,
+        )
+        e2 = self.queue.enqueue(
+            _q_op(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-high"),
+            target_scope=self.local_scope,
+            priority=200,
+            queue_id="q_high",
+            now_us=2,
+        )
+        self.assertTrue(e1.can_approve_and_start and e2.can_approve_and_start)
+
+        # Claim picks highest priority first
+        claimed = self.queue.claim_next_dispatchable(
+            _q_op(),
+            worker_target="workstation",
+            approved_workflow_plan_digest=self.plan_digest,
+            run_id="run_high",
+            incoming_reserved_lanes=1,
+            now_us=10,
+        )
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertEqual(claimed.queue_id, "q_high")
+
+        # Fill blockers up to MAX_BLOCKERS_PER_ENTRY then overflow
+        for i in range(MAX_BLOCKERS_PER_ENTRY):
+            self.queue.add_blocker(
+                _q_op(), queue_id="q_low", blocker_id=f"blk_{i}", source="manual", summary="hold"
+            )
+        with self.assertRaises(WorkflowSchemaError):
+            self.queue.add_blocker(
+                _q_op(), queue_id="q_low", blocker_id="blk_over", source="manual", summary="overflow"
+            )
+        cancelled = self.queue.cancel(_q_op(), queue_id="q_low", now_us=20)
+        self.assertEqual(cancelled.status, "cancelled")
+
+        # Empty queue returns None
+        self.assertIsNone(
+            self.queue.claim_next_dispatchable(
+                _q_op(),
+                worker_target="workstation",
+                approved_workflow_plan_digest=self.plan_digest,
+                run_id="run_none",
+                incoming_reserved_lanes=1,
+            )
+        )
+
+    def test_concurrency_single_formula_supervision_separation_and_terminal_cleanup(self) -> None:
+        # Fill workstation delivery capacity (default 2 runs / 4 lanes)
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowPolicyError) as uctx:
+                assert_worker_capacity_in_tx(
+                    conn, worker_target="unknown-worker", incoming_reserved_lanes=1
+                )
+            self.assertEqual(uctx.exception.code, "UNKNOWN_WORKER_TARGET")
+
+            _insert_dummy_run_in_tx(conn, run_id="r_del_1", instance_name="d1", status="running")
+            reserve_worker_capacity_in_tx(
+                conn, run_id="r_del_1", worker_target="workstation", reserved_lanes=2, created_at_us=1
+            )
+            _insert_dummy_run_in_tx(conn, run_id="r_del_2", instance_name="d2", status="paused")
+            reserve_worker_capacity_in_tx(
+                conn, run_id="r_del_2", worker_target="workstation", reserved_lanes=2, created_at_us=2
+            )
+
+            # 3rd delivery run blocked by max_concurrent_runs & max_concurrent_lanes
+            with self.assertRaises(WorkflowPolicyError) as cctx:
+                assert_worker_capacity_in_tx(
+                    conn, worker_target="workstation", incoming_reserved_lanes=1
+                )
+            self.assertEqual(cctx.exception.code, "WORKER_CONCURRENCY_LIMIT_REACHED")
+
+            # Observe-only supervision run (reserved_lanes=0) STILL fits (never starved by delivery runs!)
+            for idx in range(4):
+                sid = f"r_sup_{idx}"
+                _insert_dummy_run_in_tx(
+                    conn, run_id=sid, instance_name=f"sup-{idx}", status="running", autonomy="observe_only"
+                )
+                reserve_worker_capacity_in_tx(
+                    conn, run_id=sid, worker_target="workstation", reserved_lanes=0, created_at_us=10 + idx
+                )
+            # 5th supervision run hits max_supervision_runs (4)
+            with self.assertRaises(WorkflowPolicyError) as sctx:
+                assert_worker_capacity_in_tx(
+                    conn, worker_target="workstation", incoming_reserved_lanes=0
+                )
+            self.assertEqual(sctx.exception.code, "WORKER_CONCURRENCY_LIMIT_REACHED")
+
+            # Revoking r_del_1 releases its worker reservation atomically via store.revoke_run_in_tx
+            revoke_run_in_tx(
+                conn, run_id="r_del_1", actor_id="op-1", reason="test_revoke", now_us=50
+            )
+            # Explicit release on r_del_2 (e.g., cancelled/completed/failed)
+            self.assertEqual(release_worker_reservation_in_tx(conn, run_id="r_del_2"), 1)
+            assert_worker_capacity_in_tx(conn, worker_target="workstation", incoming_reserved_lanes=4)
+
+    def test_global_active_run_cap_and_queue_capacity_caps(self) -> None:
+        # Orchestrator capped at MAX_ORCHESTRATOR_QUEUED_RUNS (64) while operator still has 64 slots
+        for i in range(MAX_ORCHESTRATOR_QUEUED_RUNS):
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params(f"o-{i}"),
+                target_scope=self.local_scope,
+                queue_id=f"qo_{i}",
+            )
+        with self.assertRaises(WorkflowPolicyError) as octx:
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("o-overflow"),
+                target_scope=self.local_scope,
+            )
+        self.assertEqual(octx.exception.code, "QUEUE_CAPACITY_EXCEEDED")
+
+        # Operator fills remaining 64 slots up to MAX_QUEUED_WORKFLOW_RUNS (128)
+        for i in range(MAX_QUEUED_WORKFLOW_RUNS - MAX_ORCHESTRATOR_QUEUED_RUNS):
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params(f"p-{i}"),
+                target_scope=self.local_scope,
+                queue_id=f"qp_{i}",
+            )
+        with self.assertRaises(WorkflowPolicyError) as tctx:
+            self.queue.enqueue(
+                _q_op(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("p-overflow"),
+                target_scope=self.local_scope,
+            )
+        self.assertEqual(tctx.exception.code, "QUEUE_CAPACITY_EXCEEDED")
+
+        # Global MAX_ACTIVE_WORKFLOW_RUNS (16) ceiling
+        with self.store.write_tx() as conn:
+            for i in range(MAX_ACTIVE_WORKFLOW_RUNS):
+                _insert_dummy_run_in_tx(conn, run_id=f"g_{i}", instance_name=f"g-{i}")
+            with self.assertRaises(WorkflowPolicyError) as gctx:
+                assert_worker_capacity_in_tx(
+                    conn, worker_target="workstation", incoming_reserved_lanes=1
+                )
+            self.assertEqual(gctx.exception.code, "WORKER_CONCURRENCY_LIMIT_REACHED")
+
+    def test_gate2_cancel_blocker_bypass_hol_clock_fencing_and_requeue(self) -> None:
+        # S-P2-2: Orchestrator cannot cancel an entry holding an operator or external_ref blocker
+        q_orch = self.queue.enqueue(
+            _q_orch(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-hold"),
+            target_scope=self.local_scope,
+            queue_id="q_hold",
+        )
+        self.queue.add_blocker(
+            _q_op(), queue_id=q_orch.queue_id, blocker_id="b_op", source="manual", summary="Operator hold"
+        )
+        with self.assertRaises(WorkflowAuthError) as cctx:
+            self.queue.cancel(_q_orch(), queue_id=q_orch.queue_id)
+        self.assertEqual(cctx.exception.code, "FORBIDDEN_BLOCKER_RESOLVER")
+
+        q_ext = self.queue.enqueue(
+            _q_orch(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-ext"),
+            target_scope=self.local_scope,
+            blockers=[
+                WorkflowBlocker(
+                    blocker_id="b_jira",
+                    source="external_ref",
+                    summary="Blocked by Jira",
+                    created_by="orch-1",
+                    created_by_role="orchestrator",
+                    external_system="jira",
+                    external_key="PROJ-42",
+                )
+            ],
+            queue_id="q_ext",
+        )
+        with self.assertRaises(WorkflowAuthError) as ectx:
+            self.queue.cancel(_q_orch(), queue_id=q_ext.queue_id)
+        self.assertEqual(ectx.exception.code, "FORBIDDEN_BLOCKER_RESOLVER")
+
+        # S-P3-7(b): Orchestrator-only manual blocker fences orchestrator start, NOT operator start
+        q_ob = self.queue.enqueue(
+            _q_orch(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-ob"),
+            target_scope=self.local_scope,
+            blockers=[
+                WorkflowBlocker(
+                    blocker_id="b_self",
+                    source="manual",
+                    summary="Orchestrator self hold",
+                    created_by="orch-1",
+                    created_by_role="orchestrator",
+                )
+            ],
+            queue_id="q_ob",
+        )
+        with self.store.read_conn() as conn:
+            assert_instance_not_blocked_in_tx(conn, "inst-ob", starting_role="operator")
+            with self.assertRaises(WorkflowPolicyError):
+                assert_instance_not_blocked_in_tx(conn, "inst-ob", starting_role="orchestrator")
+            # Operator & external_ref blockers fence operator direct starts too!
+            with self.assertRaises(WorkflowPolicyError):
+                assert_instance_not_blocked_in_tx(conn, "inst-hold", starting_role="operator")
+            with self.assertRaises(WorkflowPolicyError):
+                assert_instance_not_blocked_in_tx(conn, "inst-ext", starting_role="operator")
+        self.assertEqual(q_ob.status, "blocked")
+
+        # S-P3-7(a): invalid workflow_id refused; orchestrator cannot backdate now_us=0;
+        # stale-digest orchestrator head does NOT head-of-line block valid operator entry!
+        import itertools
+        ticks = itertools.count(5_000, 1_000)
+        clocked_q = WorkflowQueueService(self.store, clock=lambda: next(ticks))
+        with self.assertRaises(WorkflowSchemaError):
+            clocked_q.enqueue(
+                _q_orch(),
+                workflow_id="free text workflow id!",
+                workflow_plan_digest=self.plan_digest,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-badwf"),
+                target_scope=self.local_scope,
+            )
+        stale_digest = "f" * 64
+        q_stale = clocked_q.enqueue(
+            _q_orch(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=stale_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-stale"),
+            target_scope=self.local_scope,
+            priority=100,
+            now_us=0,  # ignored for orchestrator; host clock (5_000) wins!
+            queue_id="q_stale",
+        )
+        self.assertEqual(q_stale.created_at_us, 5_000)
+        q_good = clocked_q.enqueue(
+            _q_op(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-good"),
+            target_scope=self.local_scope,
+            priority=100,
+            queue_id="q_good",
+        )
+        claimed = clocked_q.claim_next_dispatchable(
+            _q_op(),
+            worker_target="workstation",
+            approved_workflow_plan_digest=self.plan_digest,
+            run_id="r_good_1",
+            incoming_reserved_lanes=1,
+        )
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertEqual(claimed.queue_id, q_good.queue_id)
+
+        # G-P3-2: requeue_dispatched_entry restores entry when run never started, refuses if run exists
+        requeued = clocked_q.requeue_dispatched_entry(_q_op(), queue_id=q_good.queue_id, run_id="r_good_1")
+        self.assertEqual(requeued.status, "queued")
+        self.assertIsNone(requeued.dispatched_run_id)
+        with self.assertRaises(WorkflowPolicyError):
+            clocked_q.requeue_dispatched_entry(_q_op(), queue_id="missing_q", run_id="r_good_1")
+        with self.assertRaises(WorkflowPolicyError):
+            clocked_q.requeue_dispatched_entry(_q_op(), queue_id=q_good.queue_id, run_id="r_good_1")
+
+        # Promote with an already-existing workflow_runs row reserves atomically in same tx, and requeue refuses!
+        with self.store.write_tx() as conn:
+            _insert_dummy_run_in_tx(conn, run_id="r_atomic_1", instance_name="inst-good")
+        promoted = self.queue.promote_entry_for_run(
+            _q_op(),
+            queue_id=q_good.queue_id,
+            approved_workflow_plan_digest=self.plan_digest,
+            run_id="r_atomic_1",
+            incoming_reserved_lanes=1,
+            now_us=10_000,
+        )
+        self.assertEqual(promoted.status, "dispatched")
+        with self.store.read_conn() as conn:
+            res_row = conn.execute(
+                "SELECT worker_target, reserved_lanes FROM workflow_worker_reservations WHERE run_id = 'r_atomic_1'"
+            ).fetchone()
+        self.assertIsNotNone(res_row)
+        self.assertEqual(int(res_row["reserved_lanes"]), 1)
+        with self.assertRaises(WorkflowPolicyError) as rq_ctx:
+            self.queue.requeue_dispatched_entry(_q_op(), queue_id=q_good.queue_id, run_id="r_atomic_1", now_us=10_001)
+        self.assertEqual(rq_ctx.exception.code, "DISPATCHED_RUN_ALREADY_STARTED")
+
+        # Registered workflow_spec_snapshots rejects unknown plan digest at enqueue!
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id,
+                    workflow_rev, semantics_version, route_kind,
+                    source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'builtin/prd-delivery-pipeline-v2', 1, 'wave2-statechart-v1',
+                          'synthetic', 'built-in', '{}', 1)
+                """,
+                (self.plan_digest, self.spec_digest),
+            )
+        with self.assertRaises(WorkflowPolicyError) as snap_ctx:
+            self.queue.enqueue(
+                _q_orch(),
+                workflow_id="builtin/prd-delivery-pipeline-v2",
+                workflow_plan_digest="e" * 64,
+                spec_digest=self.spec_digest,
+                run_parameters=_q_params("inst-unk-snap"),
+                target_scope=self.local_scope,
+            )
+        self.assertEqual(snap_ctx.exception.code, "STALE_QUEUE_PLAN_DIGEST")
+        # Matching snapshot digest succeeds cleanly
+        ok_snap = self.queue.enqueue(
+            _q_orch(),
+            workflow_id="builtin/prd-delivery-pipeline-v2",
+            workflow_plan_digest=self.plan_digest,
+            spec_digest=self.spec_digest,
+            run_parameters=_q_params("inst-ok-snap"),
+            target_scope=self.local_scope,
+        )
+        self.assertEqual(ok_snap.status, "queued")
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import signal
+import stat
+import string
 import subprocess
 import tempfile
 import tomllib
 from typing import Any, Literal, Protocol
+import uuid
 
 from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
@@ -118,7 +125,9 @@ _REMOTE_TARGET_RE = re.compile(
     re.ASCII,
 )
 _RESERVED_WORKERS = frozenset({"local", "peer"})
-_TEMPLATE_REF_RE = re.compile(r"\{([A-Za-z0-9_.-]+)\}")
+_RESERVED_REMOTE_WORKERS = frozenset({"local", "peer", "workstation"})
+_TEMPLATE_FIELD_RE = re.compile(r"^[A-Za-z0-9_.-]+$", re.ASCII)
+_RUN_INPUTS_PREFIX = "run_inputs."
 
 _TOP_KEYS = frozenset(
     {
@@ -197,6 +206,16 @@ _ERR_MISSING_UPSTREAM = "MISSING_UPSTREAM_STAGE_OUTPUT"
 _ERR_MERGE_CONFLICT = "PARALLEL_BRANCH_MERGE_CONFLICT"
 
 
+def validate_workflow_id(raw: object, *, label: str = "workflow_id") -> str:
+    """Validate a workflow_id against the closed builtin/<slug> or user/<slug> grammar."""
+    if type(raw) is not str:
+        raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"{label} must be a string")
+    check_no_control_or_bidi(raw, label=label)
+    if _WORKFLOW_ID_RE.fullmatch(raw) is None:
+        raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"Invalid {label} {raw!r}")
+    return raw
+
+
 def validate_worker_target_name(raw: object, *, label: str = "worker_target") -> str:
     """Validate a worker_target against the prd_m2 1..32-char RFC-1123 Remote grammar."""
     if type(raw) is not str:
@@ -215,7 +234,7 @@ def parse_bound_target_worker(target: object) -> str:
     if _LOCAL_TARGET_RE.fullmatch(target) is not None:
         return "workstation"
     remote_match = _REMOTE_TARGET_RE.fullmatch(target)
-    if remote_match is not None and remote_match.group(1) not in _RESERVED_WORKERS:
+    if remote_match is not None and remote_match.group(1) not in _RESERVED_REMOTE_WORKERS:
         return remote_match.group(1)
     raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"Invalid bound_target address: {target!r}")
 
@@ -234,37 +253,46 @@ class StageRouteCatalogPort(Protocol):
     def get_route(self, route_id: str) -> StageRouteCatalogEntry | None: ...
 
 
+def _validate_catalog_entry(entry: StageRouteCatalogEntry) -> None:
+    validate_route_id(entry.route_id)
+    if entry.capability not in VALID_STAGE_CAPABILITIES:
+        raise WorkflowSchemaError(
+            _ERR_ROUTE_POOL_INVALID, f"Invalid stage capability: {entry.capability!r}"
+        )
+    if entry.egress_kind not in ("local_offline", "live_upstream"):
+        raise WorkflowSchemaError(
+            _ERR_ROUTE_POOL_INVALID, f"Invalid egress_kind: {entry.egress_kind!r}"
+        )
+    if not entry.supported_reasoning_efforts or not entry.supported_reasoning_efforts.issubset(
+        _REASONING_INDEX
+    ):
+        raise WorkflowSchemaError(
+            _ERR_ROUTE_POOL_INVALID, f"Invalid efforts for {entry.route_id!r}"
+        )
+    require_strict_int(
+        entry.estimated_unit_cost_microusd,
+        label="estimated_unit_cost_microusd",
+        min_value=0,
+    )
+    if entry.egress_kind == "local_offline" and entry.estimated_unit_cost_microusd != 0:
+        raise WorkflowSchemaError(
+            _ERR_ROUTE_POOL_INVALID,
+            f"local_offline route {entry.route_id!r} must have 0 unit cost",
+        )
+    if entry.egress_kind == "live_upstream" and entry.estimated_unit_cost_microusd <= 0:
+        raise WorkflowSchemaError(
+            _ERR_ROUTE_POOL_INVALID,
+            f"live_upstream route {entry.route_id!r} must have positive unit cost",
+        )
+
+
 class InMemoryStageRouteCatalog:
     """Immutable host ModelCatalog for Wave 2C stage and subagent routes."""
 
     def __init__(self, entries: Sequence[StageRouteCatalogEntry]) -> None:
         by_id: dict[str, StageRouteCatalogEntry] = {}
         for entry in entries:
-            validate_route_id(entry.route_id)
-            if entry.capability not in VALID_STAGE_CAPABILITIES:
-                raise WorkflowSchemaError(
-                    _ERR_ROUTE_POOL_INVALID, f"Invalid stage capability: {entry.capability!r}"
-                )
-            if entry.egress_kind not in ("local_offline", "live_upstream"):
-                raise WorkflowSchemaError(
-                    _ERR_ROUTE_POOL_INVALID, f"Invalid egress_kind: {entry.egress_kind!r}"
-                )
-            if not entry.supported_reasoning_efforts or not entry.supported_reasoning_efforts.issubset(
-                _REASONING_INDEX
-            ):
-                raise WorkflowSchemaError(
-                    _ERR_ROUTE_POOL_INVALID, f"Invalid efforts for {entry.route_id!r}"
-                )
-            require_strict_int(
-                entry.estimated_unit_cost_microusd,
-                label="estimated_unit_cost_microusd",
-                min_value=0,
-            )
-            if entry.egress_kind == "local_offline" and entry.estimated_unit_cost_microusd != 0:
-                raise WorkflowSchemaError(
-                    _ERR_ROUTE_POOL_INVALID,
-                    f"local_offline route {entry.route_id!r} must have 0 unit cost",
-                )
+            _validate_catalog_entry(entry)
             if entry.route_id in by_id:
                 raise WorkflowSchemaError(
                     _ERR_ROUTE_POOL_INVALID, f"Duplicate route_id {entry.route_id!r}"
@@ -426,7 +454,7 @@ class StageSpecV2:
     verify_profile: str | None = None
     max_turns: int = 0
     route_pool: StageRoutePool | None = None
-    subagent_pools: Mapping[str, StageRoutePool] = ()  # type: ignore[assignment]
+    subagent_pools: Mapping[str, StageRoutePool] = field(default_factory=dict)
     max_subagent_spawns: int = 0
     branches: tuple[ParallelBranchSpec, ...] = ()
     join_policy: JoinPolicy = "all_succeeded"
@@ -489,6 +517,7 @@ class CompiledWave2StatechartPlan:
     resolved_bindings: Mapping[str, tuple[StageBindingSpec, ...]]
     route_pools: Mapping[str, StageRoutePool]
     output_provenances: Mapping[str, Provenance]
+    output_fields: Mapping[str, StageFieldSpec]
     parallel_max_branches: int
     max_subagent_spawns_total: int
     worst_case_spend_microusd: int
@@ -499,7 +528,7 @@ class CompiledWave2StatechartPlan:
         self,
         *,
         worker_target: str = "workstation",
-        task_inputs_provenance: TaskInputsProvenance = "operator_input",
+        task_inputs_provenance: TaskInputsProvenance = "worker_derived",
         target_scope: EffectiveTargetScope | None = None,
         lease_ttl_s: int = 3600,
     ) -> str:
@@ -521,7 +550,7 @@ class CompiledWave2StatechartPlan:
         inputs: Mapping[str, str],
         run_parameters_digest: str,
         worker_target: str = "workstation",
-        task_inputs_provenance: TaskInputsProvenance = "operator_input",
+        task_inputs_provenance: TaskInputsProvenance = "worker_derived",
         requested_ttl_us: int = 3_600_000_000,
         target_scope: EffectiveTargetScope | None = None,
         allowed_orchestrator_signals: frozenset[str] = frozenset(),
@@ -578,7 +607,7 @@ def _parse_field_spec(name: str, raw: object) -> StageFieldSpec:
     vtype = raw.get("value_type")
     if type(vtype) is not str or vtype not in VALID_VALUE_TYPES:
         raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"Invalid value_type for {name!r}")
-    ws_read = require_strict_bool(raw.get("workspace_read", False), label=f"{name}.workspace_read")
+    ws_read = require_strict_bool(raw.get("workspace_read", True), label=f"{name}.workspace_read")
     max_bytes = _parse_field_max_bytes(name, vtype, raw.get("max_bytes"))
     min_val, max_val = _parse_field_int_bounds(name, vtype, raw)
     enum_vals = _parse_field_enum_values(name, vtype, raw.get("enum_values"))
@@ -923,6 +952,11 @@ def _build_stage_by_kind(
             branch_id=None,
         )
     elif kind == "parallel_lanes":
+        if outputs:
+            raise WorkflowSchemaError(
+                _ERR_INVALID_SCHEMA,
+                f"parallel_lanes stage {stage_id!r} cannot declare custom outputs",
+            )
         branches, join_policy = _parse_parallel_stage_fields(stage_id, raw)
     elif kind == "terminal":
         to = raw.get("terminal_outcome")
@@ -1058,9 +1092,7 @@ def parse_and_validate_wave2_statechart_toml(toml_text: str) -> ParsedWave2State
     _check_keys(raw, _TOP_KEYS, label="workflow")
     if raw.get("schema") != "workflow@1" or raw.get("mode") != "statechart":
         raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, "Expected schema='workflow@1', mode='statechart'")
-    wf_id = raw.get("workflow_id")
-    if type(wf_id) is not str or _WORKFLOW_ID_RE.fullmatch(wf_id) is None:
-        raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"Invalid workflow_id {wf_id!r}")
+    wf_id = validate_workflow_id(raw.get("workflow_id"))
     wf_rev = require_strict_int(raw.get("workflow_rev"), label="workflow_rev", min_value=1)
     desc = (
         _require_str(raw.get("description"), label="description", max_bytes=MAX_DESCRIPTION_BYTES)
@@ -1144,17 +1176,13 @@ def _output_provenance_for_stage(kind: StageKindV2, fspec: StageFieldSpec) -> Pr
     if kind in ("ship_lane", "scout_lane"):
         return "worker_derived"
     if kind == "deterministic":
-        if fspec.value_type == "str" or (fspec.value_type == "ref_id" and fspec.workspace_read):
+        if fspec.value_type == "str" or fspec.workspace_read:
             return "worker_derived"
         return "host_verified"
     if kind == "human_gate_async":
         if fspec.value_type == "str":
             return "operator_input"
         return "host_verified"
-    if kind == "parallel_lanes":
-        if fspec.value_type in ("git_oid", "sha256", "int", "bool", "enum"):
-            return "host_verified"
-        return "worker_derived"
     return "authored_inert"
 
 
@@ -1184,8 +1212,8 @@ def _resolve_source_field(
     reachable_from: Mapping[str, set[str]],
     output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
 ) -> tuple[StageFieldSpec, Provenance]:
-    if source_ref.startswith("run_inputs."):
-        key = source_ref[len("run_inputs.") :]
+    if source_ref.startswith(_RUN_INPUTS_PREFIX):
+        key = source_ref[len(_RUN_INPUTS_PREFIX) :]
         if key not in ALL_RUN_INPUTS:
             raise WorkflowSchemaError(_ERR_INVALID_BINDING, f"Unknown run_input {source_ref!r}")
         if key == "base_commit_sha":
@@ -1198,12 +1226,8 @@ def _resolve_source_field(
             StageFieldSpec(name=key, value_type="str", max_bytes=MAX_STR_BINDING_BYTES),
             "worker_derived",
         )
-    parts = source_ref.split(".")
-    if len(parts) == 3 and parts[0] == "stages":
-        producer_id = parts[1]
-    elif len(parts) == 4 and parts[0] == "parallel":
-        producer_id = parts[1]
-    else:
+    producer_id = _producer_stage_id_for_output_ref(source_ref)
+    if producer_id is None:
         raise WorkflowSchemaError(_ERR_INVALID_BINDING, f"Invalid binding source {source_ref!r}")
     if source_ref not in output_registry:
         raise WorkflowSchemaError(_ERR_INVALID_BINDING, f"Undeclared output {source_ref!r}")
@@ -1297,11 +1321,19 @@ def _validate_stage_bindings_and_guards(
     reachable_from: Mapping[str, set[str]],
     output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
 ) -> tuple[dict[str, tuple[StageBindingSpec, ...]], tuple[str, ...]]:
+    for tpl_id, tpl_text in sorted(spec.templates.items()):
+        _validate_template_placeholders(
+            tpl_id,
+            tpl_text,
+            consumer_stage_id=None,
+            reachable_from=reachable_from,
+            output_registry=output_registry,
+        )
     resolved: dict[str, tuple[StageBindingSpec, ...]] = {}
     worker_prompt_bindings: list[str] = []
     for sid, stage in sorted(spec.states.items()):
-        _validate_stage_guards(stage, output_registry)
-        _validate_stage_template(stage, spec, output_registry)
+        _validate_stage_guards(stage, reachable_from, output_registry)
+        _validate_stage_template(stage, spec, reachable_from, output_registry)
         stage_bindings = _resolve_binding_set(
             stage_id=sid,
             recipient_kind=stage.kind,
@@ -1328,13 +1360,40 @@ def _validate_stage_bindings_and_guards(
     return resolved, tuple(sorted(worker_prompt_bindings))
 
 
+def _producer_stage_id_for_output_ref(source_ref: str) -> str | None:
+    parts = source_ref.split(".")
+    if len(parts) == 3 and parts[0] == "stages":
+        return parts[1]
+    if len(parts) == 4 and parts[0] == "parallel":
+        return parts[1]
+    return None
+
+
+def _assert_upstream_reachable(
+    source_ref: str,
+    consumer_stage_id: str,
+    reachable_from: Mapping[str, set[str]],
+) -> None:
+    producer_id = _producer_stage_id_for_output_ref(source_ref)
+    if (
+        producer_id is None
+        or producer_id == consumer_stage_id
+        or consumer_stage_id not in reachable_from.get(producer_id, set())
+    ):
+        raise WorkflowSchemaError(
+            _ERR_INVALID_BINDING,
+            f"Reference {source_ref!r} is not upstream-reachable from {consumer_stage_id!r}",
+        )
+
+
 def _validate_stage_guards(
     stage: StageSpecV2,
+    reachable_from: Mapping[str, set[str]],
     output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
 ) -> None:
     for guard_ref in stage.when_guards:
-        if guard_ref.startswith("run_inputs."):
-            key = guard_ref[len("run_inputs.") :]
+        if guard_ref.startswith(_RUN_INPUTS_PREFIX):
+            key = guard_ref[len(_RUN_INPUTS_PREFIX) :]
             if key not in HOST_VERIFIED_RUN_INPUTS:
                 raise WorkflowPolicyError(
                     _ERR_DISALLOWED_GUARD,
@@ -1347,15 +1406,79 @@ def _validate_stage_guards(
                     _ERR_DISALLOWED_GUARD,
                     f"Transition guard forbids {prov} output {guard_ref!r}",
                 )
+            _assert_upstream_reachable(guard_ref, stage.stage_id, reachable_from)
         else:
             raise WorkflowSchemaError(
                 _ERR_INVALID_BINDING, f"Unknown transition guard reference {guard_ref!r}"
             )
 
 
+def _validate_one_template_field(
+    tpl_id: str,
+    field_name: str,
+    format_spec: str | None,
+    conversion: str | None,
+    *,
+    consumer_stage_id: str | None,
+    reachable_from: Mapping[str, set[str]],
+    output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
+) -> None:
+    if (
+        conversion is not None
+        or format_spec != ""
+        or _TEMPLATE_FIELD_RE.fullmatch(field_name) is None
+    ):
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_RECIPIENT,
+            f"Template {tpl_id!r} forbids conversion, format spec, or complex placeholder {field_name!r}",
+        )
+    if field_name in HOST_VERIFIED_RUN_INPUTS or (
+        field_name.startswith(_RUN_INPUTS_PREFIX)
+        and field_name[len(_RUN_INPUTS_PREFIX) :] in HOST_VERIFIED_RUN_INPUTS
+    ):
+        return
+    if field_name in output_registry and output_registry[field_name][1] == "host_verified":
+        if consumer_stage_id is not None:
+            _assert_upstream_reachable(field_name, consumer_stage_id, reachable_from)
+        return
+    raise WorkflowPolicyError(
+        _ERR_DISALLOWED_RECIPIENT,
+        f"Template {tpl_id!r} forbids non-host_verified placeholder {field_name!r}",
+    )
+
+
+def _validate_template_placeholders(
+    tpl_id: str,
+    tpl_text: str,
+    *,
+    consumer_stage_id: str | None,
+    reachable_from: Mapping[str, set[str]],
+    output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
+) -> None:
+    try:
+        parsed = list(string.Formatter().parse(tpl_text))
+    except ValueError as exc:
+        raise WorkflowSchemaError(
+            _ERR_INVALID_SCHEMA, f"Malformed format syntax in template {tpl_id!r}"
+        ) from exc
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        _validate_one_template_field(
+            tpl_id,
+            field_name,
+            format_spec,
+            conversion,
+            consumer_stage_id=consumer_stage_id,
+            reachable_from=reachable_from,
+            output_registry=output_registry,
+        )
+
+
 def _validate_stage_template(
     stage: StageSpecV2,
     spec: ParsedWave2StatechartSpec,
+    reachable_from: Mapping[str, set[str]],
     output_registry: Mapping[str, tuple[StageFieldSpec, Provenance]],
 ) -> None:
     if stage.template_ref is None:
@@ -1364,17 +1487,13 @@ def _validate_stage_template(
         raise WorkflowSchemaError(
             _ERR_INVALID_SCHEMA, f"Unknown template_ref {stage.template_ref!r}"
         )
-    tpl = spec.templates[stage.template_ref]
-    for match in _TEMPLATE_REF_RE.finditer(tpl):
-        ref = match.group(1)
-        if ref in HOST_VERIFIED_RUN_INPUTS:
-            continue
-        if ref in output_registry and output_registry[ref][1] == "host_verified":
-            continue
-        raise WorkflowPolicyError(
-            _ERR_DISALLOWED_RECIPIENT,
-            f"Template {stage.template_ref!r} forbids non-host_verified placeholder {ref!r}",
-        )
+    _validate_template_placeholders(
+        stage.template_ref,
+        spec.templates[stage.template_ref],
+        consumer_stage_id=stage.stage_id,
+        reachable_from=reachable_from,
+        output_registry=output_registry,
+    )
 
 
 def _resolve_binding_set(
@@ -1460,7 +1579,7 @@ def _collect_effects_pools_and_caps(
     effects: set[str] = {"read_metrics", "update_health_projection"}
     pools: dict[str, StageRoutePool] = {}
     has_live = False
-    parallel_max = 1
+    parallel_max = 0
     max_subagents = 0
     max_unit_cost = 0
     for stage in spec.states.values():
@@ -1476,7 +1595,11 @@ def _collect_effects_pools_and_caps(
             "OBSERVE_ONLY_EFFECT_FORBIDDEN",
             "observe_only statechart may only declare OBSERVE_ONLY_ALLOWED_EFFECTS",
         )
-    worst_case_spend = max_unit_cost * spec.limits.max_turns_per_run
+    worst_case_spend = (
+        max_unit_cost * spec.limits.max_turns_per_run
+        + spec.limits.max_decisions_spend_microusd
+        + spec.limits.max_blind_check_spend_microusd
+    )
     route_kind: RouteKindLiteral = "live" if has_live else "synthetic"
     return (
         frozenset(effects),
@@ -1497,7 +1620,7 @@ def _inspect_stage_effects_and_pools(
 ) -> tuple[bool, int, int, int]:
     has_live = False
     max_cost = 0
-    parallel_max = 1
+    parallel_max = 0
     sub_total = 0
     if stage.kind == "deterministic":
         effects.add("run_safe_verify")
@@ -1652,6 +1775,7 @@ def compile_wave2_statechart_plan(
     }
     workflow_plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     output_provs = {k: v[1] for k, v in sorted(output_registry.items())}
+    output_fields = {k: v[0] for k, v in sorted(output_registry.items())}
     return CompiledWave2StatechartPlan(
         workflow_id=spec.workflow_id,
         workflow_rev=spec.workflow_rev,
@@ -1672,6 +1796,7 @@ def compile_wave2_statechart_plan(
         resolved_bindings=resolved_bindings,
         route_pools=pools,
         output_provenances=output_provs,
+        output_fields=output_fields,
         parallel_max_branches=parallel_max,
         max_subagent_spawns_total=max_subagents,
         worst_case_spend_microusd=worst_case_spend,
@@ -1878,13 +2003,28 @@ def validate_bound_runtime_value(value: object, spec: StageFieldSpec) -> Any:
     return _validate_id_runtime_value(value, spec)
 
 
+def _verify_live_binding_provenance(binding: StageBindingSpec, live_prov: Provenance) -> None:
+    if binding.source_ref.startswith(_RUN_INPUTS_PREFIX):
+        if binding.provenance == "host_verified" and live_prov != "host_verified":
+            raise WorkflowPolicyError(
+                _ERR_BINDING_VIOLATION,
+                f"Attempted provenance mismatch on {binding.source_ref!r}",
+            )
+        return
+    if live_prov != binding.provenance:
+        raise WorkflowPolicyError(
+            _ERR_BINDING_VIOLATION,
+            f"Runtime provenance {live_prov!r} does not match compiled provenance {binding.provenance!r} for {binding.source_ref!r}",
+        )
+
+
 def resolve_stage_bindings(
     plan: CompiledWave2StatechartPlan,
     *,
     binding_owner_key: str,
     run_inputs: Mapping[str, Any],
     stage_outputs: Mapping[str, tuple[Any, Provenance]],
-    task_inputs_provenance: TaskInputsProvenance = "operator_input",
+    task_inputs_provenance: TaskInputsProvenance = "worker_derived",
 ) -> dict[str, tuple[Any, Provenance]]:
     """Resolve and validate every pinned input binding for a stage or parallel branch."""
     bindings = plan.resolved_bindings.get(binding_owner_key, ())
@@ -1912,11 +2052,7 @@ def resolve_stage_bindings(
             stage_outputs=stage_outputs,
             task_inputs_provenance=task_inputs_provenance,
         )
-        if binding.provenance == "host_verified" and live_prov != "host_verified":
-            raise WorkflowPolicyError(
-                _ERR_BINDING_VIOLATION,
-                f"Attempted provenance upgrade on {binding.source_ref!r}",
-            )
+        _verify_live_binding_provenance(binding, live_prov)
         checked = validate_bound_runtime_value(raw_val, fspec)
         needs_frame = _enforce_recipient_matrix(
             recipient_kind=recipient_kind,
@@ -1941,8 +2077,8 @@ def _lookup_runtime_source(
     stage_outputs: Mapping[str, tuple[Any, Provenance]],
     task_inputs_provenance: TaskInputsProvenance,
 ) -> tuple[Any, Provenance]:
-    if source_ref.startswith("run_inputs."):
-        key = source_ref[len("run_inputs.") :]
+    if source_ref.startswith(_RUN_INPUTS_PREFIX):
+        key = source_ref[len(_RUN_INPUTS_PREFIX) :]
         if key not in run_inputs:
             raise WorkflowPolicyError(_ERR_MISSING_UPSTREAM, f"Missing run_input {key!r}")
         prov: Provenance = (
@@ -1969,24 +2105,34 @@ def gate_resolver_note_provenance(resolver_role: Literal["OPERATOR_ONLY", "HOST_
 def record_stage_output_in_tx(
     conn: Any,
     *,
+    plan: CompiledWave2StatechartPlan,
     run_id: str,
     lane_key: str,
     stage_id: str,
     output_key: str,
     attempt_epoch: int,
     value: Any,
-    provenance: Provenance,
     recorded_at_us: int,
-) -> None:
-    """Persist one typed stage output scoped to attempt_epoch."""
+) -> bool:
+    """Persist one typed stage output scoped to attempt_epoch, deriving provenance from plan."""
     validate_opaque_id(run_id, label="run_id")
     validate_opaque_id(lane_key, label="lane_key")
     validate_opaque_id(stage_id, label="stage_id")
     validate_opaque_id(output_key, label="output_key")
     require_strict_int(attempt_epoch, label="attempt_epoch", min_value=1)
-    if provenance not in VALID_PROVENANCES:
-        raise WorkflowPolicyError(_ERR_BINDING_VIOLATION, f"Invalid provenance {provenance!r}")
-    conn.execute(
+    require_strict_int(recorded_at_us, label="recorded_at_us", min_value=0)
+    registry_key = (
+        f"parallel.{stage_id}.{output_key}" if "." in stage_id else f"stages.{stage_id}.{output_key}"
+    )
+    fspec = plan.output_fields.get(registry_key)
+    provenance = plan.output_provenances.get(registry_key)
+    if fspec is None or provenance is None:
+        raise WorkflowPolicyError(
+            _ERR_BINDING_VIOLATION,
+            f"Undeclared stage output {registry_key!r} for plan {plan.workflow_id!r}",
+        )
+    checked_value = validate_bound_runtime_value(value, fspec)
+    cur = conn.execute(
         """
         INSERT INTO workflow_stage_outputs (
             run_id, lane_key, stage_id, output_key, attempt_epoch,
@@ -1997,6 +2143,7 @@ def record_stage_output_in_tx(
             value_json = excluded.value_json,
             provenance = excluded.provenance,
             recorded_at_us = excluded.recorded_at_us
+        WHERE excluded.attempt_epoch >= workflow_stage_outputs.attempt_epoch
         """,
         (
             run_id,
@@ -2004,11 +2151,12 @@ def record_stage_output_in_tx(
             stage_id,
             output_key,
             attempt_epoch,
-            json.dumps(value, separators=(",", ":"), sort_keys=True),
+            json.dumps(checked_value, separators=(",", ":"), sort_keys=True),
             provenance,
             recorded_at_us,
         ),
     )
+    return int(cur.rowcount) > 0
 
 
 def invalidate_downstream_stage_outputs_in_tx(
@@ -2018,16 +2166,22 @@ def invalidate_downstream_stage_outputs_in_tx(
     lane_key: str,
     stage_ids: Sequence[str],
 ) -> int:
-    """Atomically delete superseded downstream stage outputs on loop re-entry or retry."""
+    """Atomically delete superseded downstream stage outputs (including parallel branch outputs)."""
     if not stage_ids:
         return 0
-    placeholders = ",".join("?" for _ in stage_ids)
-    cur = conn.execute(
-        f"DELETE FROM workflow_stage_outputs WHERE run_id = ? AND lane_key = ? "
-        f"AND stage_id IN ({placeholders})",
-        (run_id, lane_key, *stage_ids),
-    )
-    return int(cur.rowcount)
+    total_deleted = 0
+    for sid in stage_ids:
+        prefix = f"{sid}."
+        cur = conn.execute(
+            """
+            DELETE FROM workflow_stage_outputs
+            WHERE run_id = ? AND lane_key = ?
+              AND (stage_id = ? OR substr(stage_id, 1, ?) = ?)
+            """,
+            (run_id, lane_key, sid, len(prefix), prefix),
+        )
+        total_deleted += int(cur.rowcount)
+    return total_deleted
 
 
 def read_stage_outputs_in_tx(
@@ -2135,13 +2289,22 @@ class StageRouteSelector:
                 _ERR_UNSUPPORTED_POLICY,
                 f"Stored plan slot {slot_id!r} uses unsupported policy {pool.selection_policy!r}",
             )
-        if subagent_id is not None:
-            self._consume_subagent_spawn_cap(stage_id=stage_id, branch_id=branch_id)
+        expected_cap = self._expected_capability_for_pool(pool)
+        subagent_cap_key = (
+            self._check_subagent_spawn_cap(stage_id=stage_id, branch_id=branch_id)
+            if subagent_id is not None
+            else None
+        )
         selected = self._reserve_first_available_entry(
             pool=pool,
+            expected_capability=expected_cap,
             reserve_units=reserve_units,
             idempotency_key=idempotency_key,
         )
+        if subagent_cap_key is not None:
+            self._subagent_spawns_used[subagent_cap_key] = (
+                self._subagent_spawns_used.get(subagent_cap_key, 0) + 1
+            )
         self._append_route_selected_event(run_id=run_id, selected=selected, now_us=now_us)
         return selected
 
@@ -2155,7 +2318,7 @@ class StageRouteSelector:
     ) -> bool:
         """Settle quota reservation and audit any spend overage."""
         require_strict_int(actual_cost_microusd, label="actual_cost_microusd", min_value=0)
-        if self._quota_ledger is not None and reservation.reserved_microusd > 0:
+        if self._quota_ledger is not None and not reservation.reservation_id.startswith("offline:"):
             self._quota_ledger.settle(
                 reservation.reservation_id, actual_cost_microusd=actual_cost_microusd
             )
@@ -2178,6 +2341,15 @@ class StageRouteSelector:
                     now_us=now_us,
                 )
         return overage
+
+    def _expected_capability_for_pool(self, pool: StageRoutePool) -> StageCapability:
+        if pool.subagent_id is not None:
+            return "subagent"
+        stage = self._plan.stages[pool.stage_id]
+        if pool.branch_id is not None:
+            br = next(b for b in stage.branches if b.branch_id == pool.branch_id)
+            return "scout_lane" if br.kind == "scout_lane" else "code_lane"
+        return "scout_lane" if stage.kind == "scout_lane" else "code_lane"
 
     def _lookup_bound_pool(
         self,
@@ -2203,7 +2375,7 @@ class StageRouteSelector:
             )
         return pool
 
-    def _consume_subagent_spawn_cap(self, *, stage_id: str, branch_id: str | None) -> None:
+    def _check_subagent_spawn_cap(self, *, stage_id: str, branch_id: str | None) -> str:
         stage = self._plan.stages[stage_id]
         if branch_id is not None:
             br = next(b for b in stage.branches if b.branch_id == branch_id)
@@ -2218,21 +2390,25 @@ class StageRouteSelector:
                 "SUBAGENT_SPAWN_CAP_EXCEEDED",
                 f"Subagent spawn cap ({cap}) exceeded on {key!r}",
             )
-        self._subagent_spawns_used[key] = used + 1
+        return key
 
     def _reserve_first_available_entry(
         self,
         *,
         pool: StageRoutePool,
+        expected_capability: StageCapability,
         reserve_units: int,
         idempotency_key: str,
     ) -> SelectedRouteReservation:
         for entry in pool.entries:
             cat = self._catalog.get_route(entry.route_id)
-            if cat is None or entry.reasoning_effort not in cat.supported_reasoning_efforts:
+            if (
+                cat is None
+                or cat.capability != expected_capability
+                or entry.reasoning_effort not in cat.supported_reasoning_efforts
+            ):
                 continue
-            needed = cat.estimated_unit_cost_microusd * reserve_units
-            if needed == 0:
+            if cat.egress_kind == "local_offline":
                 return SelectedRouteReservation(
                     slot_id=pool.slot_id,
                     stage_id=pool.stage_id,
@@ -2248,6 +2424,7 @@ class StageRouteSelector:
                 raise WorkflowPolicyError(
                     "MISSING_QUOTA_LEDGER", "Live route requires QuotaLedgerPort"
                 )
+            needed = cat.estimated_unit_cost_microusd * reserve_units
             res = self._quota_ledger.reserve(
                 idempotency_key=f"{idempotency_key}:{entry.route_id}",
                 route_id=entry.route_id,
@@ -2299,8 +2476,25 @@ class StageRouteSelector:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic host-isolated parallel_lanes merge (never reads branch .git/config)
+# Container-isolated deterministic parallel_lanes merge & persistent host delivery
 # ---------------------------------------------------------------------------
+
+DEFAULT_MERGE_CONTAINER_IMAGE = "localhost/oc-agent:latest"
+DEFAULT_MERGE_TIMEOUT_S = 60
+DEFAULT_MAX_MERGE_BUNDLE_BYTES = 32 * 1024 * 1024
+MAX_GIT_PREFLIGHT_ENTRIES = 20_000
+_DELIVERED_REF_RE = re.compile(r"^refs/oc-workflow/merges/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$", re.ASCII)
+_GIT_END_OF_OPTIONS = "--end-of-options"
+
+_HARDENED_GIT_CONFIG_ARGS: tuple[str, ...] = (
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.symlinks=false",
+    "-c", "core.autocrlf=false",
+    "-c", "gc.auto=0",
+    "-c", "transfer.fsckObjects=true",
+    "-c", "fetch.fsckObjects=true",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2318,6 +2512,8 @@ class ParallelMergeResult:
     merged_tree_oid: str
     merged_branch_ids: tuple[str, ...]
     cancelled_branch_ids: tuple[str, ...]
+    delivered_ref: str
+    delivery_repo_dir: Path
 
 
 _DETERMINISTIC_GIT_ENV: dict[str, str] = {
@@ -2334,16 +2530,437 @@ _DETERMINISTIC_GIT_ENV: dict[str, str] = {
     "PATH": "/usr/bin:/bin",
 }
 
+_CONTAINER_MERGE_HELPER_PY = """import json, os, pathlib, signal, subprocess, sys
 
-def _run_clean_git(cwd: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", *args],
+ENV = {
+    "GIT_AUTHOR_NAME": "oc-workflow",
+    "GIT_AUTHOR_EMAIL": "host@local",
+    "GIT_AUTHOR_DATE": "1970-01-01T00:00:00Z",
+    "GIT_COMMITTER_NAME": "oc-workflow",
+    "GIT_COMMITTER_EMAIL": "host@local",
+    "GIT_COMMITTER_DATE": "1970-01-01T00:00:00Z",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_TERMINAL_PROMPT": "0",
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin",
+}
+GIT_CFG = [
+    "git",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.symlinks=false",
+    "-c", "core.autocrlf=false",
+    "-c", "gc.auto=0",
+    "-c", "transfer.fsckObjects=true",
+    "-c", "fetch.fsckObjects=true",
+]
+
+def run_git(cwd, args, timeout_s):
+    proc = subprocess.Popen(
+        GIT_CFG + list(args),
         cwd=str(cwd),
-        env=_DETERMINISTIC_GIT_ENV,
-        capture_output=True,
+        env=ENV,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
+        start_new_session=True,
     )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        sys.stderr.write("git command timed out\\n")
+        sys.exit(124)
+    return proc.returncode, out, err
+
+def fail(msg):
+    sys.stderr.write(msg + "\\n")
+    sys.exit(2)
+
+def fetch_verified(scratch, source_dir, expected_sha, label, timeout_s):
+    rc, _, _ = run_git(
+        scratch,
+        ["fetch", "--no-tags", "--no-recurse-submodules", "--end-of-options", source_dir, "HEAD"],
+        timeout_s,
+    )
+    if rc != 0:
+        fail("Failed to fetch " + label)
+    rc, fh_out, _ = run_git(scratch, ["rev-parse", "--verify", "--end-of-options", "FETCH_HEAD"], timeout_s)
+    if rc != 0 or fh_out.strip() != expected_sha:
+        fail("FETCH_HEAD mismatch for " + label)
+    rc, _, _ = run_git(scratch, ["cat-file", "-e", "--end-of-options", expected_sha + "^{commit}"], timeout_s)
+    if rc != 0:
+        fail("Pinned commit missing for " + label)
+
+def main():
+    manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+    timeout_s = int(manifest["timeout_s"])
+    scratch = pathlib.Path(manifest["work_dir"]) / "scratch"
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rc, _, _ = run_git(scratch, ["init", "-q"], timeout_s)
+    if rc != 0:
+        fail("Failed to init scratch repo")
+    base_sha = manifest["base_sha"]
+    fetch_verified(scratch, manifest["base_dir"], base_sha, "base", timeout_s)
+    rc, _, _ = run_git(scratch, ["checkout", "-q", "--detach", "--end-of-options", base_sha], timeout_s)
+    if rc != 0:
+        fail("Failed to checkout base commit")
+    merged_ids = []
+    for br in manifest["branches"]:
+        bid = br["branch_id"]
+        bsha = br["commit_sha"]
+        fetch_verified(scratch, br["repo_dir"], bsha, bid, timeout_s)
+        rc, _, _ = run_git(
+            scratch, ["merge-base", "--is-ancestor", "--end-of-options", base_sha, bsha], timeout_s
+        )
+        if rc != 0:
+            fail("Branch does not descend from base: " + bid)
+        rc, _, _ = run_git(
+            scratch, ["merge", "--no-ff", "--no-edit", "-m", "merge:" + bid, "--end-of-options", bsha], timeout_s
+        )
+        if rc != 0:
+            fail("Deterministic merge conflict on branch " + bid)
+        merged_ids.append(bid)
+    rc, head_out, _ = run_git(scratch, ["rev-parse", "--verify", "--end-of-options", "HEAD"], timeout_s)
+    if rc != 0:
+        fail("Failed to resolve merged HEAD")
+    rc, tree_out, _ = run_git(scratch, ["rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"], timeout_s)
+    if rc != 0:
+        fail("Failed to resolve merged tree")
+    rc, _, _ = run_git(scratch, ["update-ref", "refs/heads/merged", head_out.strip()], timeout_s)
+    if rc != 0:
+        fail("Failed to pin merged ref")
+    out_dir = pathlib.Path(manifest["out_dir"])
+    bundle_path = out_dir / "merged.bundle"
+    rc, _, _ = run_git(
+        scratch, ["bundle", "create", "--end-of-options", str(bundle_path), "refs/heads/merged"], timeout_s
+    )
+    if rc != 0:
+        fail("Failed to create merged bundle")
+    (out_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "merged_branch_ids": merged_ids,
+                "merged_commit_sha": head_out.strip(),
+                "merged_tree_oid": tree_out.strip(),
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+class MergeContainerRunner(Protocol):
+    """Port for running parallel branch merges inside an isolated network-none container."""
+
+    def run_merge_container(
+        self,
+        *,
+        base_repo_dir: Path,
+        branch_repo_dirs: Sequence[Path],
+        cfg_dir: Path,
+        out_dir: Path,
+        helper_script: str,
+        timeout_s: int,
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+def _run_subprocess_bounded_pg(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout_s: int,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"Merge subprocess timed out after {timeout_s}s"
+        ) from exc
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout, stderr)
+
+
+class PodmanMergeContainerRunner:
+    """Production runner executing untrusted repo merges in a throwaway --network=none Podman container."""
+
+    def __init__(
+        self,
+        *,
+        image: str = DEFAULT_MERGE_CONTAINER_IMAGE,
+        memory_mb: int = 512,
+        tmpfs_mb: int = 256,
+        pids_limit: int = 64,
+        exec_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self._image = image
+        self._memory_mb = require_strict_int(memory_mb, label="memory_mb", min_value=64, max_value=4096)
+        self._tmpfs_mb = require_strict_int(tmpfs_mb, label="tmpfs_mb", min_value=16, max_value=1024)
+        self._pids_limit = require_strict_int(pids_limit, label="pids_limit", min_value=16, max_value=256)
+        self._exec_fn = exec_fn or _run_subprocess_bounded_pg
+
+    def build_podman_prefix(self) -> list[str]:
+        if os.environ.get("CONTAINER_ID"):
+            return ["distrobox-host-exec", "podman"]
+        return ["podman"]
+
+    @staticmethod
+    def _bind_mount_args(src: Path, dst: str, *, rw: bool = False) -> list[str]:
+        mode = "rw" if rw else "readonly"
+        return ["--mount", f"type=bind,src={src},dst={dst},{mode},nosuid,nodev,noexec"]
+
+    def build_run_command(
+        self,
+        *,
+        container_name: str,
+        base_repo_dir: Path,
+        branch_repo_dirs: Sequence[Path],
+        cfg_dir: Path,
+        out_dir: Path,
+        timeout_s: int,
+    ) -> list[str]:
+        cmd = [
+            *self.build_podman_prefix(),
+            "run", "--rm", "-i", "--pull=never", "--network=none",
+            "--http-proxy=false", "--name", container_name,
+            "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--security-opt=label=disable",
+            "--read-only", "--read-only-tmpfs=false", "--image-volume=ignore",
+            "--restart=no", f"--pids-limit={self._pids_limit}",
+            "--ipc=private", "--pid=private", "--cgroupns=private",
+            "--memory", f"{self._memory_mb}m", "--memory-swap", f"{self._memory_mb}m",
+            f"--timeout={timeout_s}",
+            "--tmpfs", f"/work:rw,nosuid,nodev,noexec,mode=0700,size={self._tmpfs_mb}m",
+            *self._bind_mount_args(base_repo_dir, "/in/base"),
+        ]
+        for idx, bdir in enumerate(branch_repo_dirs):
+            cmd.extend(self._bind_mount_args(bdir, f"/in/lane-{idx}"))
+        cmd.extend(
+            [
+                *self._bind_mount_args(cfg_dir, "/in/cfg"),
+                *self._bind_mount_args(out_dir, "/out", rw=True),
+                "--entrypoint", "python3",
+                self._image, "-I", "-", "/in/cfg/manifest.json",
+            ]
+        )
+        return cmd
+
+    def run_merge_container(
+        self,
+        *,
+        base_repo_dir: Path,
+        branch_repo_dirs: Sequence[Path],
+        cfg_dir: Path,
+        out_dir: Path,
+        helper_script: str,
+        timeout_s: int,
+    ) -> subprocess.CompletedProcess[str]:
+        container_name = f"oc-wf-merge-{uuid.uuid4().hex[:16]}"
+        cmd = self.build_run_command(
+            container_name=container_name,
+            base_repo_dir=base_repo_dir,
+            branch_repo_dirs=branch_repo_dirs,
+            cfg_dir=cfg_dir,
+            out_dir=out_dir,
+            timeout_s=timeout_s,
+        )
+        try:
+            return self._exec_fn(cmd, stdin_text=helper_script, timeout_s=timeout_s + 10)
+        except WorkflowPolicyError:
+            try:
+                self._exec_fn([*self.build_podman_prefix(), "rm", "-f", container_name], timeout_s=10)
+            except (OSError, WorkflowPolicyError):
+                pass
+            raise
+
+
+def _validate_safe_host_mount_path(repo_dir: object, label: str) -> Path:
+    if not isinstance(repo_dir, Path):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be a Path")
+    raw_str = str(repo_dir)
+    if (
+        not repo_dir.is_absolute()
+        or raw_str.startswith("-")
+        or any(ch in raw_str for ch in ("\x00", "\n", "\r", ",", ":"))
+    ):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Unsafe repository path for {label}")
+    try:
+        st = os.lstat(repo_dir)
+    except OSError as exc:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Missing repository directory for {label}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} must be a real directory")
+    return repo_dir
+
+
+def _inspect_git_metadata_dir(git_dir: Path, label: str) -> None:
+    forbidden_relpaths = (
+        ("commondir",),
+        ("objects", "info", "alternates"),
+        ("objects", "info", "http-alternates"),
+    )
+    for rel in forbidden_relpaths:
+        if os.path.lexists(git_dir.joinpath(*rel)):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Forbidden git indirection under {label}: {'/'.join(rel)}"
+            )
+    seen = 0
+    for root, dirs, files in os.walk(git_dir, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            seen += 1
+            if seen > MAX_GIT_PREFLIGHT_ENTRIES:
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Git metadata entry limit exceeded for {label}"
+                )
+            mode = os.lstat(root_path / name).st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise WorkflowPolicyError(
+                    _ERR_MERGE_CONFLICT, f"Forbidden symlink or special file under {label} .git"
+                )
+
+
+def _validate_untrusted_git_repo_dir(
+    repo_dir: object, label: str, *, allow_bare: bool = False
+) -> Path:
+    validated = _validate_safe_host_mount_path(repo_dir, label)
+    dot_git = validated / ".git"
+    if os.path.lexists(dot_git):
+        st = os.lstat(dot_git)
+        if not stat.S_ISDIR(st.st_mode):
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"{label} .git must be a real directory (not gitfile/symlink)"
+            )
+        _inspect_git_metadata_dir(dot_git, label)
+        return validated
+    if allow_bare and os.path.lexists(validated / "HEAD") and os.path.lexists(validated / "objects"):
+        _inspect_git_metadata_dir(validated, label)
+        return validated
+    raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"{label} is not a valid git repository directory")
+
+
+def _validate_host_delivery_repo(delivery_repo_dir: object) -> Path:
+    validated = _validate_safe_host_mount_path(delivery_repo_dir, "delivery_repo_dir")
+    if os.lstat(validated).st_uid != os.getuid():
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "delivery_repo_dir must be owned by the host user"
+        )
+    dot_git = validated / ".git"
+    if os.path.lexists(dot_git) and stat.S_ISDIR(os.lstat(dot_git).st_mode):
+        return validated
+    head_p = validated / "HEAD"
+    objs_p = validated / "objects"
+    if (
+        os.path.lexists(head_p)
+        and stat.S_ISREG(os.lstat(head_p).st_mode)
+        and os.path.lexists(objs_p)
+        and stat.S_ISDIR(os.lstat(objs_p).st_mode)
+    ):
+        return validated
+    raise WorkflowPolicyError(
+        _ERR_MERGE_CONFLICT, "delivery_repo_dir must be a valid host-owned bare or non-bare git repo"
+    )
+
+
+def _run_host_delivery_git(
+    delivery_repo_dir: Path, args: Sequence[str], *, timeout_s: int
+) -> subprocess.CompletedProcess[str]:
+    return _run_subprocess_bounded_pg(
+        ["git", *_HARDENED_GIT_CONFIG_ARGS, *args],
+        cwd=delivery_repo_dir,
+        env=_DETERMINISTIC_GIT_ENV,
+        timeout_s=timeout_s,
+    )
+
+
+def _read_regular_output_file(out_dir: Path, name: str, *, max_bytes: int) -> Path:
+    candidate = out_dir / name
+    try:
+        st = os.lstat(candidate)
+    except OSError as exc:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Missing container merge output {name}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Container merge output {name} is not a regular file")
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, f"Container merge output {name} exceeds size limit ({max_bytes} bytes)"
+        )
+    return candidate
+
+
+def _deliver_verified_bundle_to_host_repo(
+    *,
+    delivery_repo_dir: Path,
+    out_dir: Path,
+    delivered_ref_name: str | None,
+    max_bundle_bytes: int,
+    timeout_s: int,
+) -> tuple[str, str, tuple[str, ...], str]:
+    result_path = _read_regular_output_file(out_dir, "result.json", max_bytes=65_536)
+    bundle_path = _read_regular_output_file(out_dir, "merged.bundle", max_bytes=max_bundle_bytes)
+    try:
+        doc = json.loads(result_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Invalid container merge result.json") from exc
+    if not isinstance(doc, Mapping):
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Malformed container merge result.json")
+    head_sha = validate_git_sha40(doc.get("merged_commit_sha"), label="merged_commit_sha")
+    tree_oid = validate_git_sha40(doc.get("merged_tree_oid"), label="merged_tree_oid")
+    merged_ids = tuple(str(x) for x in doc.get("merged_branch_ids", ()))
+    ref = delivered_ref_name or f"refs/oc-workflow/merges/{head_sha}"
+    if _DELIVERED_REF_RE.fullmatch(ref) is None or ".." in ref:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Invalid delivered_ref_name {ref!r}")
+    fetch_res = _run_host_delivery_git(
+        delivery_repo_dir,
+        [
+            "fetch", "--no-tags", "--no-recurse-submodules", _GIT_END_OF_OPTIONS,
+            str(bundle_path), f"refs/heads/merged:{ref}",
+        ],
+        timeout_s=timeout_s,
+    )
+    if fetch_res.returncode != 0:
+        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to import verified bundle into delivery repo")
+    verify_commit = _run_host_delivery_git(
+        delivery_repo_dir, ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, ref], timeout_s=timeout_s
+    )
+    verify_tree = _run_host_delivery_git(
+        delivery_repo_dir,
+        ["rev-parse", "--verify", _GIT_END_OF_OPTIONS, f"{head_sha}^{{tree}}"],
+        timeout_s=timeout_s,
+    )
+    if (
+        verify_commit.returncode != 0
+        or verify_commit.stdout.strip() != head_sha
+        or verify_tree.returncode != 0
+        or verify_tree.stdout.strip() != tree_oid
+    ):
+        raise WorkflowPolicyError(
+            _ERR_MERGE_CONFLICT, "Delivered merge commit/tree verification failed in delivery repo"
+        )
+    return head_sha, tree_oid, merged_ids, ref
 
 
 def merge_parallel_branches_deterministic(
@@ -2352,13 +2969,25 @@ def merge_parallel_branches_deterministic(
     base_commit_sha: str,
     outcomes: Sequence[ParallelBranchOutcome],
     join_policy: JoinPolicy,
+    delivery_repo_dir: Path,
+    delivered_ref_name: str | None = None,
+    container_runner: MergeContainerRunner | None = None,
+    scratch_parent: Path | None = None,
+    timeout_s: int = DEFAULT_MERGE_TIMEOUT_S,
+    max_bundle_bytes: int = DEFAULT_MAX_MERGE_BUNDLE_BYTES,
 ) -> ParallelMergeResult:
-    """Deterministically merge succeeded ship_lane branches in a fresh host-owned repo.
+    """Deterministically merge succeeded ship_lane branches inside a --network=none container
+    and deliver the verified commit bundle into a persistent host-owned repository.
 
-    Fetches ONLY commit objects from branch repositories into a host-initialized scratch
-    repository so branch `.git/config`, hooks, and custom merge drivers are never executed.
+    Untrusted source repositories are preflight-checked (rejecting `.git` gitfiles, `commondir`,
+    `objects/info/alternates`, symlinks, and FIFOs), mounted read-only into a throwaway container,
+    fetched with `transfer.fsckObjects=true` and `--end-of-options` (never running host `git` on
+    worker repositories or setting `cwd` inside a source repository), and verified in
+    `delivery_repo_dir` before returning.
     """
     base_sha = validate_git_sha40(base_commit_sha, label="base_commit_sha")
+    require_strict_int(timeout_s, label="timeout_s", min_value=5, max_value=600)
+    require_strict_int(max_bundle_bytes, label="max_bundle_bytes", min_value=1024, max_value=256 * 1024 * 1024)
     sorted_outcomes = sorted(outcomes, key=lambda o: o.branch_id)
     failed = [o.branch_id for o in sorted_outcomes if o.status == "failed"]
     cancelled = tuple(o.branch_id for o in sorted_outcomes if o.status == "cancelled")
@@ -2372,87 +3001,76 @@ def merge_parallel_branches_deterministic(
             "PARALLEL_BRANCH_CANCELLED",
             f"Cancelled branches cannot be merged: {list(cancelled)}",
         )
+    validated_delivery = _validate_host_delivery_repo(delivery_repo_dir)
+    validated_base = _validate_untrusted_git_repo_dir(base_repo_dir, "base_repo_dir", allow_bare=True)
     ship_branches = [o for o in sorted_outcomes if o.kind == "ship_lane"]
-    if not ship_branches:
-        tree_res = _run_clean_git(base_repo_dir, ["rev-parse", f"{base_sha}^{{tree}}"])
-        if tree_res.returncode != 0:
-            raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to resolve base tree oid")
-        return ParallelMergeResult(
-            merged_commit_sha=base_sha,
-            merged_tree_oid=validate_git_sha40(tree_res.stdout.strip(), label="merged_tree_oid"),
-            merged_branch_ids=(),
-            cancelled_branch_ids=(),
-        )
-    return _execute_isolated_host_merge(
-        base_repo_dir=base_repo_dir,
-        base_sha=base_sha,
-        ship_branches=ship_branches,
-    )
-
-
-def _fetch_verified_commit_into_host_repo(
-    merge_repo: Path, *, source_repo: Path, expected_sha: str, label: str
-) -> None:
-    fetch_res = _run_clean_git(
-        merge_repo,
-        ["fetch", "--no-tags", "--no-recurse-submodules", str(source_repo), "HEAD"],
-    )
-    if fetch_res.returncode != 0:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Failed to fetch {label}")
-    verify_res = _run_clean_git(merge_repo, ["cat-file", "-e", f"{expected_sha}^{{commit}}"])
-    if verify_res.returncode != 0:
-        raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, f"Pinned commit missing for {label}")
-
-
-def _execute_isolated_host_merge(
-    *,
-    base_repo_dir: Path,
-    base_sha: str,
-    ship_branches: Sequence[ParallelBranchOutcome],
-) -> ParallelMergeResult:
-    with tempfile.TemporaryDirectory(prefix="oc-wf-merge-") as tmp_dir:
-        merge_repo = Path(tmp_dir) / "host-merge"
-        merge_repo.mkdir(mode=0o700)
-        init_res = _run_clean_git(merge_repo, ["init", "-q"])
-        if init_res.returncode != 0:
-            raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to init host merge repo")
-        _fetch_verified_commit_into_host_repo(
-            merge_repo, source_repo=base_repo_dir, expected_sha=base_sha, label="base"
-        )
-        checkout = _run_clean_git(merge_repo, ["checkout", "-q", "--detach", base_sha])
-        if checkout.returncode != 0:
-            raise WorkflowPolicyError(_ERR_MERGE_CONFLICT, "Failed to checkout base commit")
-        merged_ids: list[str] = []
-        for br in ship_branches:
-            if br.repo_dir is None or br.commit_sha is None:
-                raise WorkflowPolicyError(
-                    _ERR_MERGE_CONFLICT, f"Branch {br.branch_id!r} missing commit_sha/repo_dir"
-                )
-            br_sha = validate_git_sha40(br.commit_sha, label=f"{br.branch_id}.commit_sha")
-            _fetch_verified_commit_into_host_repo(
-                merge_repo, source_repo=br.repo_dir, expected_sha=br_sha, label=br.branch_id
+    branch_entries: list[dict[str, str]] = []
+    branch_repo_dirs: list[Path] = []
+    for idx, br in enumerate(ship_branches):
+        if br.repo_dir is None or br.commit_sha is None:
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, f"Branch {br.branch_id!r} missing commit_sha/repo_dir"
             )
-            merge_res = _run_clean_git(
-                merge_repo,
-                ["merge", "--no-ff", "--no-edit", "-m", f"merge:{br.branch_id}", br_sha],
-            )
-            if merge_res.returncode != 0:
-                raise WorkflowPolicyError(
-                    _ERR_MERGE_CONFLICT,
-                    f"Deterministic merge conflict on branch {br.branch_id!r}",
-                )
-            merged_ids.append(br.branch_id)
-        head_sha = validate_git_sha40(
-            _run_clean_git(merge_repo, ["rev-parse", "HEAD"]).stdout.strip(),
-            label="merged_commit_sha",
+        bsha = validate_git_sha40(br.commit_sha, label=f"{br.branch_id}.commit_sha")
+        bdir = _validate_untrusted_git_repo_dir(br.repo_dir, f"branch.{br.branch_id}")
+        branch_repo_dirs.append(bdir)
+        branch_entries.append(
+            {"branch_id": br.branch_id, "commit_sha": bsha, "repo_dir": f"/in/lane-{idx}"}
         )
-        tree_oid = validate_git_sha40(
-            _run_clean_git(merge_repo, ["rev-parse", "HEAD^{tree}"]).stdout.strip(),
-            label="merged_tree_oid",
+
+    scratch_base = (
+        _validate_safe_host_mount_path(scratch_parent, "scratch_parent")
+        if scratch_parent is not None
+        else validated_delivery.parent
+    )
+    scratch_root = Path(tempfile.mkdtemp(prefix=".oc-wf-merge-", dir=str(scratch_base)))
+    os.chmod(scratch_root, 0o700)
+    try:
+        cfg_dir = scratch_root / "cfg"
+        out_dir = scratch_root / "out"
+        cfg_dir.mkdir(mode=0o700)
+        out_dir.mkdir(mode=0o700)
+        manifest = {
+            "base_dir": "/in/base",
+            "base_sha": base_sha,
+            "branches": branch_entries,
+            "out_dir": "/out",
+            "timeout_s": timeout_s,
+            "work_dir": "/work",
+        }
+        (cfg_dir / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True), encoding="utf-8"
+        )
+        runner: MergeContainerRunner = (
+            container_runner if container_runner is not None else PodmanMergeContainerRunner()
+        )
+        run_res = runner.run_merge_container(
+            base_repo_dir=validated_base,
+            branch_repo_dirs=branch_repo_dirs,
+            cfg_dir=cfg_dir,
+            out_dir=out_dir,
+            helper_script=_CONTAINER_MERGE_HELPER_PY,
+            timeout_s=timeout_s,
+        )
+        if run_res.returncode != 0:
+            detail = (run_res.stderr or run_res.stdout or "container merge failed").strip().splitlines()
+            raise WorkflowPolicyError(
+                _ERR_MERGE_CONFLICT, detail[-1][:200] if detail else "container merge failed"
+            )
+        head_sha, tree_oid, merged_ids, delivered_ref = _deliver_verified_bundle_to_host_repo(
+            delivery_repo_dir=validated_delivery,
+            out_dir=out_dir,
+            delivered_ref_name=delivered_ref_name,
+            max_bundle_bytes=max_bundle_bytes,
+            timeout_s=timeout_s,
         )
         return ParallelMergeResult(
             merged_commit_sha=head_sha,
             merged_tree_oid=tree_oid,
-            merged_branch_ids=tuple(merged_ids),
+            merged_branch_ids=merged_ids,
             cancelled_branch_ids=(),
+            delivered_ref=delivered_ref,
+            delivery_repo_dir=validated_delivery,
         )
+    finally:
+        shutil.rmtree(scratch_root, ignore_errors=True)

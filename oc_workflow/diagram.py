@@ -20,11 +20,11 @@ _HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9._,:=/ -]+$", re.ASCII)
 
 _GRAMMAR_HEADER = "flowchart TD"
 _GRAMMAR_NODE_RE = re.compile(
-    r'^  (s\d+(?:_b\d+)?)\["([A-Za-z0-9._,= -]+(?: / authored_inert: [A-Za-z0-9 ._/+,-]*)?)"\]$',
+    r'^ {2}(s\d+(?:_b\d+)?)\["([A-Za-z0-9._,= -]+(?: / authored_inert: [A-Za-z0-9 ._/+,-]*)?)"\]$',
     re.ASCII,
 )
 _GRAMMAR_EDGE_RE = re.compile(
-    r"^  (s\d+(?:_b\d+)?) -->\|([a-z0-9_]+)\| (s\d+(?:_b\d+)?)$",
+    r"^ {2}(s\d+(?:_b\d+)?) -->\|([a-z0-9_]+)\| (s\d+(?:_b\d+)?)$",
     re.ASCII,
 )
 
@@ -113,20 +113,31 @@ def _format_node_line(node_id: str, host_part: str, authored_text: str) -> str:
 
 
 def _stage_effects_v2(stage: StageSpecV2) -> tuple[str, ...]:
+    effs: list[str]
     if stage.kind == "deterministic":
-        return ("run_safe_verify",)
-    if stage.kind == "scout_lane":
-        return ("acquire_lane_lease", "spawn_scout_lane")
-    if stage.kind == "ship_lane":
-        return ("acquire_lane_lease", "spawn_lane")
-    if stage.kind == "parallel_lanes":
-        effs = {"acquire_lane_lease"}
+        effs = ["run_safe_verify"]
+    elif stage.kind == "scout_lane":
+        effs = ["acquire_lane_lease", "spawn_scout_lane"]
+    elif stage.kind == "ship_lane":
+        effs = ["acquire_lane_lease", "spawn_lane"]
+    elif stage.kind == "parallel_lanes":
+        eff_set = {"acquire_lane_lease"}
         for br in stage.branches:
-            effs.add("spawn_scout_lane" if br.kind == "scout_lane" else "spawn_lane")
-        return tuple(sorted(effs))
-    if stage.kind == "human_gate_async":
-        return ("post_human_gate",)
-    return (f"terminal_{stage.terminal_outcome}",)
+            eff_set.add("spawn_scout_lane" if br.kind == "scout_lane" else "spawn_lane")
+        effs = sorted(eff_set)
+    elif stage.kind == "human_gate_async":
+        effs = ["post_human_gate"]
+    else:
+        effs = [f"terminal_{stage.terminal_outcome}"]
+    return tuple(effs)
+
+
+def _pool_summary_for_stage(stage: StageSpecV2) -> str:
+    if stage.route_pool is not None:
+        return stage.route_pool.slot_id
+    if stage.branches:
+        return ",".join(br.route_pool.slot_id for br in stage.branches)
+    return "none"
 
 
 def _finalize_mermaid(mermaid_lines: list[str]) -> str:
@@ -150,15 +161,7 @@ def _render_wave2_plan(plan: CompiledWave2StatechartPlan) -> WorkflowRenderedVie
     for sid in ordered_ids:
         stage = plan.stages[sid]
         effs = _stage_effects_v2(stage)
-        pool_summary = (
-            stage.route_pool.slot_id
-            if stage.route_pool is not None
-            else (
-                ",".join(br.route_pool.slot_id for br in stage.branches)
-                if stage.branches
-                else "none"
-            )
-        )
+        pool_summary = _pool_summary_for_stage(stage)
         stages_rows.append(
             StageViewRow(
                 stage_id=sid,

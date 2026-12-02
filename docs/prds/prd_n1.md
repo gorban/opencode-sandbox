@@ -608,12 +608,17 @@ for the crew pipeline.
 ### Wave 2C open items
 
 Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
-(`semantics_version = "wave2-statechart-v1"`):
+(`semantics_version = "wave2-statechart-v1"`). Note: the checked items below deliver the
+compiler, runtime libraries, SQLite schema/queue, containerized merge/delivery, diagram
+renderer, and `oc_controller.py` / `ControllerWorkflowLeasePort` wiring on branch `prd-n-wave2c`;
+live `WorkflowEngine` statechart-v2 dispatch-loop integration is tracked as a separate follow-on
+step.
 
-- [x] **Coupled model/reasoning route pools:** workflows may configure pinned coupled
-      `(route_id, reasoning_effort, max_reasoning_effort)` pools per non-deterministic stage
-      selected quota-aware by the host (`host_auto_fallback`) with mandatory `QuotaLedger`
-      reservation/settlement. Worker-direct subagent route selection remains forbidden in Wave 2C.
+- [x] **Coupled model/reasoning route pools (library & controller wiring):** workflows may
+      configure pinned coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools per
+      non-deterministic stage selected quota-aware by the host (`host_auto_fallback`) with
+      mandatory `QuotaLedger` reservation/settlement. Worker-direct subagent route selection
+      remains forbidden in Wave 2C (engine dispatch-loop wiring follows separately).
 - [ ] (decision needed) **Who selects from a pinned stage/subagent route pool at runtime:**
   - **Option A (Default until decided — Recommended for initial rollout):** Host-only
     quota-aware selection (`host_auto_fallback`). The host walks the operator-approved coupled
@@ -633,36 +638,41 @@ Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROU
     - *Cons:* Widens `-o`'s runtime choice surface (can always pick the most expensive entry in
       the approved pool if compromised or prompt-injected); requires a Gate 1 return when enabled.
     - *Effort:* ~1–1.5 days including Gate 1 return once decided.
-- [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py`):**
-      closed value types (`str`, `int`, `bool`, `enum`, `sha256`, `git_oid`, `ref_id`),
-      origin-and-chooser provenance tags (`host_verified`, `operator_input`, `authored_inert`,
-      `worker_derived`), loop/retry epoch invalidation (`workflow_stage_outputs`), 4-column
-      default-deny recipient matrix (forbidding `worker_derived` in `verify` profiles,
+- [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py` —
+      library & controller wiring):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
+      `git_oid`, `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
+      `authored_inert`, `worker_derived`), loop/retry epoch invalidation (`workflow_stage_outputs`),
+      4-column default-deny recipient matrix (forbidding `worker_derived` in `verify` profiles,
       `[templates]`, gate pins, and transition guards), `stage_contracts_digest`, and
       `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers
-      (branch `prd-n-wave2c`).
-- [x] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py`):**
-      pure `render_workflow_view(plan)` from compiled TOML plan with strict printable-ASCII label
-      allowlist, closed 3-production line grammar, `[authored_inert]` trailing labels, zero `%%`
-      or HTML, and fail-closed size ceiling (branch `prd-n-wave2c`).
-- [x] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with deterministic merge,
+      (branch `prd-n-wave2c`; engine dispatch-loop integration follows separately).
+- [x] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py` —
+      library):** pure `render_workflow_view(plan)` from compiled TOML plan with strict
+      printable-ASCII label allowlist, closed 3-production line grammar, `[authored_inert]`
+      trailing labels, zero `%%` or HTML, and fail-closed size ceiling (branch `prd-n-wave2c`;
+      dashboard/engine view wiring follows separately).
+- [x] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with containerized merge,
       coupled stage/subagent route pools & `builtin/prd-delivery-pipeline-v2`
-      (`oc_workflow/statechart_v2.py`, `builtin_pipeline.py`):** `scout_lane` (`:ro` mount, no
-      push credentials, `network_egress = "none"`), `parallel_lanes` (`2..4` isolated worktrees,
-      host-initialized deterministic fail-closed merge producing `host_verified`
+      (`oc_workflow/statechart_v2.py`, `builtin_pipeline.py` — library & controller wiring):**
+      `scout_lane` (`:ro` mount, no push credentials, `network_egress = "none"`), `parallel_lanes`
+      (`2..4` isolated worktrees, `--network=none` container-isolated deterministic fail-closed
+      merge delivering verified bundles to a host-owned repo and producing `host_verified`
       `(merged_commit_sha, merged_tree_oid)`, `all_succeeded` / `fail_fast`, run-wide cumulative
       cap enforcement), coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools with
       mandatory `QuotaLedger` reservation/settlement, stage-bound slot verification, and full v2
-      delivery pipeline asset (branch `prd-n-wave2c`).
+      delivery pipeline asset (branch `prd-n-wave2c`; engine dispatch-loop integration follows
+      separately).
 - [x] **Workflow queue, closed worker registry, per-worker concurrency limits & fail-closed
-      blocker annotations (`oc_workflow/store.py`, `queue.py`):** additive STRICT tables
-      (`workflow_worker_concurrency_limits`, `workflow_run_queue`, `workflow_worker_reservations`),
-      closed operator-registered `prd_m2` RFC-1123 worker targets (with `"workstation"` safe
-      defaults and separate supervision run ceiling), single-formula active-run/reserved-lane
-      ceilings, terminal cleanup across `completed | failed | cancelled | revoked`, orchestrator
-      priority/share caps, and structured `WorkflowBlocker` (with `created_by` / `created_by_role`
-      and Jira/GitHub/Linear `external_system`/`external_key` placeholders) enforcing
-      `can_approve_and_start = False` and `WORKFLOW_QUEUE_ENTRY_BLOCKED` (branch `prd-n-wave2c`).
+      blocker annotations (`oc_workflow/store.py`, `queue.py` — store, queue & admission wiring):**
+      additive STRICT tables (`workflow_worker_concurrency_limits`, `workflow_run_queue`,
+      `workflow_worker_reservations`), closed operator-registered `prd_m2` RFC-1123 worker targets
+      (with `"workstation"` safe defaults and separate supervision run ceiling), single-formula
+      active-run/reserved-lane ceilings, terminal cleanup across
+      `completed | failed | cancelled | revoked`, orchestrator priority/share caps, and structured
+      `WorkflowBlocker` (with `created_by` / `created_by_role` and Jira/GitHub/Linear
+      `external_system`/`external_key` placeholders) enforcing `can_approve_and_start = False` and
+      `WORKFLOW_QUEUE_ENTRY_BLOCKED` (branch `prd-n-wave2c`; engine dispatch-loop integration
+      follows separately).
 - [x] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
       `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 26-key run-lease covered body (binding
       `route_pools_digest`, `stage_contracts_digest`, `worker_target`, `task_inputs_provenance`,
@@ -672,3 +682,7 @@ Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROU
       `make_wave2_statechart_admit_fn`, and reconciliation, and 100% statement + branch coverage
       across all `oc_workflow/` files and all new/modified lines in `oc_controller.py` (branch
       `prd-n-wave2c`).
+- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration:** wire `StageRouteSelector`,
+      `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
+      `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
+      tick/dispatch execution (deferred from library/controller PR #269).

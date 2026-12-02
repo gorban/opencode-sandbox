@@ -2999,10 +2999,12 @@ merged_tree_oid = "stages.parallel_build.merged_tree_oid"
 
 [states.verify.outputs.verify_digest]
 value_type = "sha256"
+workspace_read = false
 
 [states.verify.outputs.verdict]
 value_type = "enum"
 enum_values = ["passed", "failed"]
+workspace_read = false
 
 [states.verify.transitions]
 passed = "review_gate"

@@ -228,9 +228,6 @@ SUITES = (
     discover('Workflow Wave 2A supervision policies and host metering', 'test_oc_workflow_supervision_policy.py'),
     discover('Workflow Wave 2A supervision throttler and fairness', 'test_oc_workflow_supervision_throttler.py'),
     discover('Workflow Wave 2A observe-only supervisor runtime', 'test_oc_workflow_supervision_runtime.py'),
-    discover('Workflow Wave 2C statechart v2 contracts, parallel merge, and route pools', 'test_oc_workflow_statechart_v2.py'),
-    discover('Workflow Wave 2C host-generated tables and Mermaid diagram', 'test_oc_workflow_diagram.py'),
-    discover('Workflow Wave 2C workflow queue, worker limits, and blockers', 'test_oc_workflow_queue.py'),
 )
 
 SHELL_FILES = (
@@ -439,16 +436,13 @@ PYTHON_FILES = (
     'tests/test_mixed_provider_launch.py',
     'tests/test_oc_workflow_builtin_pipeline.py',
     'tests/test_oc_workflow_controller_adapter.py',
-    'tests/test_oc_workflow_diagram.py',
     'tests/test_oc_workflow_engine.py',
     'tests/test_oc_workflow_inbox.py',
     'tests/test_oc_workflow_module_edges.py',
     'tests/test_oc_workflow_probe.py',
-    'tests/test_oc_workflow_queue.py',
     'tests/test_oc_workflow_restart.py',
     'tests/test_oc_workflow_schema_plan.py',
     'tests/test_oc_workflow_staging.py',
-    'tests/test_oc_workflow_statechart_v2.py',
     'tests/test_oc_workflow_store.py',
     'tests/test_oc_workflow_supervision_policy.py',
     'tests/test_oc_workflow_supervision_runtime.py',

@@ -852,6 +852,7 @@ def _fail_incomplete_staging_run_in_tx(
         now_us=now_us,
     )
     conn.execute(_SQL_DELETE_LANE_LEASES, (run_id,))
+    conn.execute("DELETE FROM workflow_worker_reservations WHERE run_id = ?", (run_id,))
     conn.execute("DELETE FROM workflow_observer_subscriptions WHERE run_id = ?", (run_id,))
     conn.execute(
         """

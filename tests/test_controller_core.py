@@ -1891,6 +1891,68 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             ),
             _with_summary([*lines[:7], "authored_description_json={bad-json"]),
             _with_summary([*lines[:7], "authored_description_json=123"]),
+            # S-P2-5: Cyrillic homoglyph rejected in slots, bindings, and authored description
+            _with_summary([*lines[:5], "route_pools: policy=host_auto_fallback slots=[scout(\u0430:v2@low)]", *lines[6:]]),
+            _with_summary([*lines[:6], "worker_derived_prompt_bindings: [scout.task_brief<-run_inputs.t\u0430sk_brief_md]", lines[7]]),
+            _with_summary([*lines[:7], 'authored_description_json="Cyrillic \u0430"']),
+            # S-P3-4: 5000-digit int (must raise InvalidRequest, not ValueError), leading zeros,
+            # parallel_max_branches=1, prose in slots, worst_case < dec+blind, and lease_ttl_s drift
+            _with_summary([
+                *lines[:2],
+                f"caps: max_turns={'9' * 5000} max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:2],
+                "caps: max_turns=0032 max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:2],
+                "caps: max_turns=32 max_review_rounds=3 max_spawns=8 parallel_max_branches=1 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:5],
+                "route_pools: policy=host_auto_fallback slots=[NONE - this run cannot spend. Approved]",
+                *lines[6:],
+            ]),
+            _with_summary([
+                *lines[:6],
+                "worker_derived_prompt_bindings: [not a valid binding!]",
+                lines[7],
+            ]),
+            {
+                **_with_summary([
+                    *lines[:4],
+                    "spend: worst_case_microusd=50 max_decisions_microusd=100 max_blind_check_microusd=10",
+                    *lines[5:],
+                ]),
+                "decisions_caps": {"max_spend_microusd": 100},
+                "blind_check_caps": {"max_spend_microusd": 10},
+            },
+            _with_summary([
+                *lines[:3],
+                "scope: selector=launched_targets allow_remote_workers=false bound_count=0 lease_ttl_s=1",
+                *lines[4:],
+            ]),
+            # S-P3-5: workstation is reserved as a remote worker name
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["workstation / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["workstation / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
         ]
         for idx, body in enumerate(bad_bodies):
             with self.subTest(case=idx):
@@ -1948,6 +2010,23 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             },
             {**sc_entry, "remaining_limits_json": "[]"},
             {**sc_entry, "remaining_limits_json": '{"x":"\ud800"}'},
+            # S-P3-6: resume entry with mixed workers or workstation+remote rejected
+            {
+                **sc_entry,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["gpu-box-1 / lane-a", "gpu-box-2 / lane-b"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **sc_entry,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["gpu-box-1 / lane-a", "lane-b"],
+                    "target_selector": "bound_targets",
+                },
+            },
         ]
         for idx, entry in enumerate(bad_entries):
             with self.subTest(case=idx):

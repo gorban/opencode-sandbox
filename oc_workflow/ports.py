@@ -231,7 +231,7 @@ class WorkflowRunLeaseRequest:
     display_summary: str = ""
     stage_contracts_digest: str | None = None
     worker_target: str = "workstation"
-    task_inputs_provenance: Literal["operator_input", "worker_derived"] = "operator_input"
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] = "worker_derived"
 
 
 @dataclass(frozen=True, slots=True)
