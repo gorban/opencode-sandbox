@@ -131,10 +131,10 @@ def _seed_lane_step_gate(
         """
         INSERT INTO workflow_awakeables
             (token_hash, run_id, lane_key, step_id, expected_lane_seq,
-             allowed_resolver_role, on_timeout, created_at_us, expires_at_us)
-        VALUES (?, ?, ?, ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?)
+             allowed_resolver_role, on_timeout, created_at_us, expires_at_us, item_id)
+        VALUES (?, ?, ?, ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
         """,
-        (token_hash, run_id, lane_key, step_id, now_us, now_us + 300_000_000),
+        (token_hash, run_id, lane_key, step_id, now_us, now_us + 300_000_000, item_id),
     )
     conn.execute(
         """
@@ -151,12 +151,14 @@ def _seed_lane_step_gate(
              kind, severity, priority_rank, owner_scope, source_kind, source_id,
              source_label, lane_paused, awakeable_ref, status, workflow_run_id,
              lane_key, step_id, title, summary_md, evidence_json, actions_json,
-             expected_lane_seq, spool_relpath, snooze_until_us, created_at_us, updated_at_us)
+             expected_lane_seq, spool_relpath, snooze_until_us, created_at_us, updated_at_us,
+             gate_kind, audience_role)
         VALUES (?, 1, ?, ?,
                 'human_gate_async', 'high', 80, ?, 'host_workflow_engine', ?,
                 'built-in', 1, ?, 'open', ?,
                 ?, ?, 'Review gate', 'Summary', '{}', '[]',
-                1, ?, ?, ?, ?)
+                1, ?, ?, ?, ?,
+                'code_review', 'operator_only')
         """,
         (
             item_id,
@@ -196,7 +198,9 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(REQUIRED_STORE_TABLES.issubset(tables))
-                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 16)
+                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 18)
+                self.assertIn("workflow_lease_revocations", WORKFLOW_STRICT_TABLES)
+                self.assertIn("workflow_daemon_sessions", WORKFLOW_STRICT_TABLES)
 
                 strict_rows = {
                     row["name"]: int(row["strict"])

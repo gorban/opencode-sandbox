@@ -18,6 +18,11 @@ and reuse from the intended workstation placement remain open.
   Claude.ai method, rejecting alternate billing or identity routes. Project only readiness and
   any supported expiry indicator. Test missing binary, signed-out profile, cancel, unusable
   status and absent or expired expiry. Verify there are zero model prompts.
+- [x] Validate the negative status schema candidate using bounded synthetic output and
+  independent receipt fields in `codex/claude-stock-status-schema`. The
+  [offline probe](spikes/i4f/claude-live-route/stock_status_schema.py) reports only
+  a redacted schema verdict. Observing the exact native status in an isolated profile
+  remains part of the open fresh-process check above.
 - [ ] Record native sign-in evidence and keep subscription routing subject to
   [I4 Stage 0](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing).
   Keep fresh sign-in and credential isolation qualification separate from worker acceptance.

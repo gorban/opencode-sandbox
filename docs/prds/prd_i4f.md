@@ -3,6 +3,10 @@
 Parent: [I4](prd_i4.md) · related: [I3a worker credential isolation](prd_i3a.md),
 [I4d provider settings](prd_i4d.md), [M1 provider-side tools and fallback](prd_m1.md)
 
+Acceptance children: [I4fc multi-profile inference and tools](prd_i4fc.md)
+is the primary user outcome, with [I4fa ordinary launch](prd_i4fa.md) and
+[I4fb physical proxy evidence](prd_i4fb.md) as its qualification lanes.
+
 The first outcome is a maintainer selecting a model from a connected subscription and getting a
 real text response, first in the orchestrator and then in a managed OpenCode sandbox. Keep the
 provider login on the workstation. Apply the same boundary when OpenCode has full file and shell
@@ -142,6 +146,17 @@ routing, exposure or revocation goes through both reviews before use by another 
   role and mount census, complete supplied observation accounting, per-probe timing, and a
   separate otherwise-valid loss case. Physical collector coverage, exact package approval,
   guest readback, independently verified guest stop, and sealed stock capture remain open.
+- [x] Reconcile the [offline LOSS evidence](spikes/i4f/stock-text-envelope/LOSS_EVIDENCE.md)
+  (`codex/held-loss-evidence`). The source-only spike validates bounded packet, clock, actor,
+  refusal-counter, and retirement evidence against synthetic fixtures without capture or process
+  actions. Physical record provenance, executable custody, guest execution, sealed stock capture,
+  and product qualification remain open.
+- [x] Exercise the [offline held-child `/proc` evidence parser](spikes/i4f/stock-text-envelope/PROC_EVIDENCE.md)
+  (`codex/held-proc-evidence`). Strict literal C tests parse independently supplied pidfd-info,
+  stat, status and label byte spans into bounded identity and stopped-child snapshots without
+  performing file, process, socket or guest operations. Physical guest acquisition, procfs and
+  pidfd provenance, exact-kernel formatting, SELinux enforcement evidence, and sealed stock
+  qualification remain open.
 
 ## Offline Google delivery core
 
@@ -208,6 +223,11 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the consistency of pretrusted synthetic two-hop tool receipts
   (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
   joins the observed prefix, call, durable handoff, continuation, and request counts.
+- [x] Check the initial patch pilot's full per-hop worker declaration inventories
+  (`codex/stock-tool-pilot-ingress`). The versioned offline checker binds each
+  synthetic observation to a pinned manifest and keeps the model-facing projection
+  to one patch followed by a tool-free continuation. Stock capture and effect
+  observation remain open.
 - [x] Check pretrusted synthetic workspace and visibility receipts for one in-process Add File call
   with the [workspace receipt checker](spikes/i4f/stock-tool-coverage/check_workspace_receipts.py).
   The 58 focused tests cover both transfer windows, exact workspace readback, and matched role and
@@ -298,6 +318,17 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Ordinary GPT and Gemini launch
 
+- [ ] Review the [shared Google relay startup contract](spikes/i4f/google-local-relay/STARTUP_GATE1.md)
+  before implementing held start, identity binding, strict readiness, and one-turn activation.
+  This design covers synthetic prepared turns only; physical custody, public launch and live
+  subscription inference remain open.
+- [ ] Review the inert Google provider-local relay construction staged by
+  PR #210 under its
+  [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
+  [R8D amendment](spikes/i4f/google-local-relay/CONSTRUCTION_AMENDMENT_GATE1.md).
+  This slice pins and closes the three-file source manifest,
+  writes host-only one-shot state, and projects only an unprepared inert argv. It remains unwired
+  from the adapter and does not qualify runtime execution, credentials, text, or public launch.
 - [ ] Obtain Gate 1 security and general review of the
   [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
   One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
@@ -321,6 +352,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   evidence. It binds the ordered stock TCP request bytes and the three local control records on a
   preconnected owner/relay pair to the same transferred descriptor. Physical producer qualification,
   relay accepted-FD census or reap, stock execution, and Human review remain open.
+- [x] Reconcile the fixture's dynamic local control connection in the versioned offline
+  attempt closure (`codex/full-dynamic-control-closure`). Its synthetic receipt retains both
+  stock TCP attempts and the one relay UNIX connect, validates the original descriptor transfer,
+  and leaves only the two TCP flows in the stock ledger. The independent physical observer
+  and stock-free calibration remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.

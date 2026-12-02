@@ -55,6 +55,16 @@ def discovery_config(case="ordinary"):
         default = f"openai--offline/{MODEL}"
     elif case == "stale-selection":
         routes = routes[:2]
+    elif case == "three-provider":
+        model = "shared-fixture"
+        routes = tuple(
+            Route(f"{kind}--{instance}", model,
+                  f"{model} - {kind}/{instance} [synthetic subscription]", f"{kind}/{instance}")
+            for kind, instance in (
+                ("openai", "personal"), ("google", "personal"), ("google", "work"), ("claude", "personal"),
+            )
+        )
+        default = routes[0].scoped_model
     elif case != "ordinary":
         raise ValueError("Unknown synthetic discovery case")
     return _config(routes, default, prepared=False), routes

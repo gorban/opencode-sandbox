@@ -275,6 +275,7 @@ class MetadataWorkflowTest(unittest.TestCase):
 
                 def settle(*args, **kwargs):
                     replica.remove.assert_called_once_with()
+                    self.assertIs(kwargs.get("observed"), outcome)
                     self.assertIs(kwargs["completion"], outcome.completion)
                     self.assertTrue(kwargs["authorized"]())
                     if case == "commit-failed":

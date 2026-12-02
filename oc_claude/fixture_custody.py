@@ -245,17 +245,18 @@ class PinnedProfile:
     def verify_directory(self):
         # The only filesystem check on the final fence. Both lookups are confined
         # to the known owner-controlled tmpfs, without reading any file contents.
-        parent = None
         try:
             parent, root_info = _open_private_dir(self._root, self._anchor)
+        except OSError:
+            raise FixtureError("integrity_error") from None
+        try:
             require(root_info == self._root_identity)
             leaf = os.stat(self._pin.profile_id, dir_fd=parent, follow_symlinks=False)
             require(_directory_identity(leaf, uid=os.geteuid()) == self._pin.directory_identity)
         except OSError:
             raise FixtureError("integrity_error") from None
         finally:
-            if parent is not None:
-                os.close(parent)
+            os.close(parent)
 
     def revoke(self, cancel):
         cancel.set()

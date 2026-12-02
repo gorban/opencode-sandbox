@@ -191,3 +191,10 @@ and carries no admission for a vendor executable. A vendor signed-out capsule,
 synthetic credential and fake upstream, protected provider account and subscription
 verification, and controlled orchestrator then managed Full live canaries are
 subsequent I4c/I4f gates. Human review stays open.
+
+## Offline Proposal A verity tree component
+
+`verify_verity_tree.py` verifies the complete bounded, headerless dm-verity v1
+tree against caller-supplied geometry, salt and root. The synthetic vectors
+exercise minimal, two-level and maximum data extents. Root provenance, EROFS
+inventory, combined verifier review, and guest attachment remain separate gates.

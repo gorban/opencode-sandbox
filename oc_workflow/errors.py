@@ -31,6 +31,10 @@ class WorkflowStoreError(WorkflowError):
     """Raised when the host SQLite store or staging directory violates integrity invariants."""
 
 
+class WorkflowPostCommitError(WorkflowError):
+    """Raised when a post-commit side effect fails after the SQLite transaction committed."""
+
+
 class WorkflowStaleError(WorkflowError):
     """Raised when an incarnation, generation, state version, or digest is stale."""
 
@@ -121,3 +125,6 @@ ERR_TARGET_CHANGED = "TARGET_CHANGED"
 ERR_STALE_ITEM_REVISION = "STALE_ITEM_REVISION"
 ERR_STEP_SUPERSEDED = "STEP_SUPERSEDED"
 ERR_UNAUTHORIZED = "UNAUTHORIZED"
+ERR_INVALID_ACTION_FOR_REVISION = "INVALID_ACTION_FOR_REVISION"
+ERR_CARD_SUPERSEDED = "CARD_SUPERSEDED"
+ERR_INTERNAL = "INTERNAL"

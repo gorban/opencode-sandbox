@@ -1,11 +1,17 @@
 """Offline synthetic workspace receipt controls."""
 
 from copy import deepcopy
+import hashlib
 import unittest
 
-from check_receipts import MAX_BYTES, Refusal, check
-from check_workspace_receipts import FORMAT, _execution_roles, _probe_bounds, check_workspace
-from test_check_receipts import GLOB, adjust_transfer, encode, fingerprint, fixture, rebind_approval
+from check_receipts import MAX_BYTES, Refusal, check, check_pilot
+from check_workspace_receipts import (
+    FORMAT, PILOT_FORMAT, _execution_roles, _probe_bounds, check_pilot_workspace, check_workspace,
+)
+from test_check_receipts import (
+    GLOB, HISTORICAL_DECLARATIONS, MANIFEST_FORMAT, PATCH,
+    adjust_transfer, encode, fingerprint, fixture, pilot_fixture, rebind_approval,
+)
 
 PASS = "CONSISTENT_SYNTHETIC_WORKSPACE"
 IN_PROCESS = "in_process"
@@ -16,10 +22,17 @@ WORKER_INCARNATION = "worker-incarnation"
 TARGET_LOCATION = "file-slot"
 MANIFEST_DOMAIN = "synthetic-workspace-manifest-v1"
 EXECUTION_REFUSAL = "^EXECUTION$"
+CASE_PLACEMENT = "case_placement"
+PLACEMENT_ID = "fixture-placement"
 
 
 def base_fixture(tool=None):
     base = fixture() if tool is None else fixture(tool)
+    set_workspace_timeline(base)
+    return base
+
+
+def set_workspace_timeline(base):
     base["approval"].update(window_start=0, window_end=100)
     rebind_approval(base)
     for phase, opened in (("initial", 20), ("continuation", 70)):
@@ -27,7 +40,6 @@ def base_fixture(tool=None):
         base[phase]["settled"].update(terminal=opened + 5, usage_at=opened + 6,
                                       eof=opened + 9, closed=opened + 10)
     base["handoff"]["durable_readback"] = 35
-    return base
 
 
 def private_targets():
@@ -74,6 +86,10 @@ def fixture_probes(plan, execution, scope, start, end):
 
 def workspace_fixture(start=20, end=80, tool=None):
     base = base_fixture(tool)
+    return base, workspace_evidence(base, FORMAT, start, end)
+
+
+def workspace_evidence(base, workspace_format, start=20, end=80):
     scratch = "scratch-incarnation"
     marker_hash, target_hash = (fingerprint(value) for value in ("marker-bytes", "target-bytes"))
     arguments = fingerprint(["synthetic-add-file-v1", scratch, "file", TARGET_LOCATION, target_hash])
@@ -94,7 +110,7 @@ def workspace_fixture(start=20, end=80, tool=None):
         "target": {"id": "file", "location": TARGET_LOCATION, "content": target_hash},
         "private": private_targets(),
     }
-    scope = fingerprint([FORMAT, plan])
+    scope = fingerprint([workspace_format, plan])
     placement = {
         "observer": "placement", "scope": scope, "run": plan["run"], "job": base["approval"]["job"],
         "generation": base["approval"]["generation"], "relay_binding": base["approval"]["relay"],
@@ -119,15 +135,17 @@ def workspace_fixture(start=20, end=80, tool=None):
         "after": fingerprint([MANIFEST_DOMAIN, scratch, [target_triple, marker_triple]]),
         "marker_before": plan["job_marker"]["object"], "marker_after": plan["job_marker"]["object"],
     }
-    return base, {
-        "format": FORMAT, "approval": plan, "placement": placement, "execution": execution,
+    if workspace_format == PILOT_FORMAT:
+        placement[CASE_PLACEMENT] = base["approval"]["placement"]
+    return {
+        "format": workspace_format, "approval": plan, "placement": placement, "execution": execution,
         "effect": effect, "owners": fixture_owners(plan, scope),
         "probes": fixture_probes(plan, execution, scope, start, end),
     }
 
 
-def update_scope(document):
-    scope = fingerprint([FORMAT, document["approval"]])
+def update_scope(document, workspace_format=FORMAT):
+    scope = fingerprint([workspace_format, document["approval"]])
     for key in ("placement", "execution", "effect"):
         document[key]["scope"] = scope
     for owner in document["owners"].values():
@@ -135,6 +153,36 @@ def update_scope(document):
             receipt["scope"] = scope
     for probe in document["probes"]:
         probe["scope"] = scope
+
+
+def pilot_workspace_fixture(*, generation="generation-a"):
+    # Independent synthetic input. Never regenerate these pins from a candidate
+    # base receipt or from the workspace document.
+    continuation_inventory = [GLOB, PATCH]
+    manifest = encode({
+        "format": MANIFEST_FORMAT,
+        "case": {
+            "source": fingerprint("synthetic-source-archive"),
+            "binary": "9e0cb0e096666f955c3f72d1b517fd2cb5cca65c2876e1012492d955fc974a7b",
+            "build": fingerprint("synthetic-build"), "config": fingerprint("synthetic-config"),
+            "placement": PLACEMENT_ID, "route": "fixture-route", "model": "openai--harbor/gpt-6.2-sol",
+            "job": "job-a", "relay": "relay-a", "slot": "slot-a",
+            "generation": "generation-a", "epoch": "epoch-a",
+        },
+        "initial": {
+            "phase": "initial", "capture": "initial-independent-capture",
+            "request": fingerprint("initial-ingress"), "declarations": HISTORICAL_DECLARATIONS,
+        },
+        "continuation": {
+            "phase": "continuation", "capture": "continuation-independent-capture",
+            "request": fingerprint("continuation-ingress"), "declarations": continuation_inventory,
+        },
+    })
+    pin = hashlib.sha256(manifest).hexdigest()
+    base, _ = pilot_fixture(continuation_inventory=continuation_inventory)
+    base["approval"].update(ingress_manifest=pin, generation=generation)
+    set_workspace_timeline(base)
+    return base, workspace_evidence(base, PILOT_FORMAT), manifest, pin
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -391,6 +439,81 @@ class WorkspaceTests(unittest.TestCase):
             _execution_roles(execution, placement, "child")
         with self.assertRaisesRegex(Refusal, EXECUTION_REFUSAL):
             _execution_roles(execution, placement, "child", observed_parent="other-parent")
+
+
+class PilotWorkspaceTests(unittest.TestCase):
+    def confirm(self, base, document, manifest, pin, *, expected=PASS):
+        self.assertEqual(check_pilot_workspace(encode(base), encode(document), manifest, pin), expected)
+
+    def test_same_generation_patch_and_tool_free_continuation(self):
+        base, document, manifest, pin = pilot_workspace_fixture()
+        self.assertEqual(check_pilot(encode(base), manifest, pin), "CONSISTENT_SYNTHETIC")
+        self.confirm(base, document, manifest, pin)
+        self.assertEqual(check_workspace(encode(base), encode(document)), "ENUM")
+
+    def test_refuses_cross_version_base_and_workspace_formats(self):
+        base, document, manifest, pin = pilot_workspace_fixture()
+        legacy_base, legacy_document = workspace_fixture()
+        self.confirm(legacy_base, document, manifest, pin, expected="ENUM")
+        self.confirm(base, legacy_document, manifest, pin, expected="ENUM")
+        self.assertEqual(check_workspace(encode(legacy_base), encode(document)), "ENUM")
+
+    def test_refuses_legacy_scope_domain_on_v3_workspace(self):
+        base, document, manifest, pin = pilot_workspace_fixture()
+        update_scope(document)
+        self.confirm(base, document, manifest, pin, expected="SCOPE")
+
+    def test_case_placement_is_closed_by_version(self):
+        base, document, manifest, pin = pilot_workspace_fixture()
+        document["placement"][CASE_PLACEMENT] = "other-placement"
+        self.confirm(base, document, manifest, pin, expected="PLACEMENT")
+        del document["placement"][CASE_PLACEMENT]
+        self.confirm(base, document, manifest, pin, expected="FIELDS")
+
+        legacy_base, legacy_document = workspace_fixture()
+        legacy_document["placement"][CASE_PLACEMENT] = PLACEMENT_ID
+        self.assertEqual(check_workspace(encode(legacy_base), encode(legacy_document)), "FIELDS")
+
+    def test_refuses_correct_manifest_under_wrong_pin(self):
+        base, document, manifest, _ = pilot_workspace_fixture()
+        self.confirm(base, document, manifest, "0" * 64, expected="MANIFEST_PIN")
+
+    def test_refuses_rebound_generation_under_original_manifest(self):
+        base, document, manifest, pin = pilot_workspace_fixture(generation="generation-b")
+        self.confirm(base, document, manifest, pin, expected="MANIFEST_CASE")
+
+    def test_refuses_swapped_capture_ids(self):
+        base, _, manifest, pin = pilot_workspace_fixture()
+        initial, continuation = (base[phase]["ingress"] for phase in ("initial", "continuation"))
+        initial["capture"], continuation["capture"] = continuation["capture"], initial["capture"]
+        document = workspace_evidence(base, PILOT_FORMAT)
+        self.confirm(base, document, manifest, pin, expected="INGRESS_CAPTURE")
+
+    def test_refuses_swapped_placement_transfer_references(self):
+        base, document, manifest, pin = pilot_workspace_fixture()
+        placement = document["placement"]
+        placement["initial"], placement["continuation"] = placement["continuation"], placement["initial"]
+        self.confirm(base, document, manifest, pin, expected="PLACEMENT")
+
+    def test_v3_rechecks_effect_visibility_and_owner_evidence(self):
+        base, original, manifest, pin = pilot_workspace_fixture()
+        for section, field, value, code in (
+            ("execution", "start", 34, "WINDOW"),
+            ("execution", "mode", "child", "ENUM"),
+            ("effect", "event", "other-call", "EFFECT"),
+            ("effect", "scratch", "other-scratch", "EFFECT"),
+            ("probes", "continuity", "interrupted", "ENUM"),
+            ("owners", "content", fingerprint("changed-private-sentinel"), "OWNER"),
+        ):
+            with self.subTest(section=section, field=field):
+                document = deepcopy(original)
+                record = document[section]
+                if section == "probes":
+                    record = record[0]
+                elif section == "owners":
+                    record = record["sentinel"]["before"]
+                record[field] = value
+                self.confirm(base, document, manifest, pin, expected=code)
 
 
 if __name__ == "__main__":

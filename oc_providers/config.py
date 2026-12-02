@@ -561,6 +561,18 @@ def load_provider_config_with_digest(
     return _parse_provider_config_bytes(raw, sandbox=sandbox), hash_providers_config_bytes(raw)
 
 
+def _parse_managed_provider_config_bytes(
+    raw: bytes, *, sandbox: Path,
+) -> tuple[ProviderConfig, ProfileSetConfig]:
+    parsed = _decode_provider_config_bytes(raw)
+    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
+    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
+    config, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
+    _require_enabled_set_default(sets)
+    return config, sets
+
+
 def load_managed_provider_config_with_digest(
     *,
     config_dir: Path | None = None,
@@ -570,12 +582,7 @@ def load_managed_provider_config_with_digest(
     raw, sandbox = _read_provider_config_snapshot(config_dir, sandbox_dir)
     if raw is None:
         return None, None
-    parsed = _decode_provider_config_bytes(raw)
-    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
-        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
-    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
-    config, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
-    _require_enabled_set_default(sets)
+    config, sets = _parse_managed_provider_config_bytes(raw, sandbox=sandbox)
     if sets.selected is not None:
         raise ProviderConfigError("named_profile_set_unavailable", _ERR_NAMED_SET)
 
