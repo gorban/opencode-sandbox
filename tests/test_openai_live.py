@@ -18,7 +18,7 @@ from oc_openai.connection import Binding, ConnectionError
 from oc_openai.exposure import ExposureLedger, Phase, RecoveryMode, Slot, binding_digest
 from oc_openai.managed.protocol import body_for, validate
 from oc_openai.profiles import ProfileError
-from oc_openai.responses import response_error
+from oc_openai.responses import _StreamEvidence, response_error
 from oc_openai.worker import WorkerEvidence, run_worker
 from test_openai_worker import fixture_events
 
@@ -460,6 +460,180 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(len(self.connection.calls), 3)
         self.assertNotIn("host_reasoning_ciphertext", "\n".join(terminal.output))
         self.assertNotIn("host_reasoning_ciphertext", (self.state / "exposure.json").read_text())
+
+
+class LiveEdgeTests(unittest.TestCase):
+    """Refusals of the workstation backend that the scenario tests above do not reach."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.state = Path(scratch.name)
+        self.connection = FakeConnection(self.state)
+        self.ledger = ExposureLedger(self.state)
+        self.binding = cli.ConnectionBinding(REGISTRATION, GENERATION, MODEL, "personal", SELECTION_EPOCH)
+
+    def backend(self, **options):
+        options.setdefault("worker", fake_worker)
+        options.setdefault("placement_qualified", True)
+        return live.WorkstationBackend(self.connection, self.ledger, label="personal",
+                                       selection_epoch=SELECTION_EPOCH, **options)
+
+    def approval(self, stage=cli.Stage.ORCHESTRATOR, run="1" * 32):
+        return cli.Approval(run, self.binding, stage)
+
+    def assertReason(self, reason, operation, *args, **kwargs):
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            operation(*args, **kwargs)
+        self.assertIs(caught.exception.reason, reason)
+        return caught.exception
+
+    def test_terminal_usage_and_proposal_output_must_have_their_exact_shape(self):
+        response = {"status": "completed", "model": MODEL}
+        for usage in (None, [], "3"):
+            with self.subTest(usage=usage):
+                self.assertReason(cli.Reason.PROVIDER_USAGE, live._usage, {**response, "usage": usage})
+        message = {"type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": cli.PROPOSAL_MARKER}]}
+        self.assertEqual(live._proposal_marker({"output": [message]}), cli.PROPOSAL_MARKER)
+        for output in (None, [message, "text"], [message, message], [], [{**message, "status": "incomplete"}],
+                       [{**message, "role": "user"}]):
+            with self.subTest(output=output):
+                self.assertEqual(live._proposal_marker({"output": output}), "")
+
+    def test_a_cancelled_or_late_dispatch_and_a_mismatched_ticket_are_refused(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        self.assertReason(cli.Reason.PROOF_FAILED, live._running, None, cancelled)
+        self.assertReason(cli.Reason.PROOF_FAILED, live._running, time.monotonic() - 1, None)
+        live._running(time.monotonic() + 60, threading.Event())
+        slot = Slot("1" * 32, "b" * 64, Phase.ORCHESTRATOR)
+        with self.assertRaisesRegex(live.ExposureError, "diagnostic_unavailable"):
+            live._proposal_reserve(self.ledger, slot, object())
+
+    def test_a_worker_dispatch_admits_one_known_phase_at_a_time(self):
+        dispatch = live._WorkerDispatch(self.backend(), self.approval(cli.Stage.WORKER), None)
+        self.assertReason(cli.Reason.PROOF_FAILED, dispatch.reserve, "orchestrator")
+        self.assertReason(cli.Reason.PROOF_FAILED, next, dispatch.events({}, deadline=None, cancelled=None))
+        dispatch.reserve("initial")
+        self.assertReason(cli.Reason.PROOF_FAILED, dispatch.reserve, "continuation")
+        self.assertEqual(dispatch.pending.phase, Phase.INITIAL)
+
+    def test_an_unqualified_placement_refuses_every_billed_entry_point(self):
+        backend = self.backend(placement_qualified=False)
+        for operation in (lambda: backend.recovery_proof(self.approval(), "a" * 64),
+                          lambda: backend.require_acceptance(self.approval()),
+                          lambda: backend.propose(self.approval()),
+                          lambda: backend.prove(self.approval(cli.Stage.WORKER))):
+            with self.subTest(operation=operation):
+                self.assertReason(cli.Reason.PLACEMENT, operation)
+        self.assertReason(cli.Reason.DIAGNOSTIC_UNAVAILABLE, backend.require_acceptance, self.approval(),
+                          recovery="first")
+        self.assertEqual(self.connection.calls, [])
+
+    def test_connection_failures_are_mapped_and_never_reach_the_provider(self):
+        backend = self.backend()
+        retired = ConnectionError("connection_retired")
+        with patch.object(self.connection, "require_active", side_effect=retired):
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.recovery_proof, self.approval(), "a" * 64)
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.require_acceptance, self.approval())
+        with patch.object(self.connection, "binding", side_effect=ConnectionError("managed_retirement_incomplete")):
+            self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.connection)
+        with patch.object(self.connection, "require_prerequisites", side_effect=ConnectionError("pyjwt_missing")):
+            self.assertReason(cli.Reason.PROOF_FAILED, backend.require_acceptance, self.approval())
+        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.require_acceptance, self.approval(cli.Stage.WORKER))
+        self.assertEqual(self.connection.calls, [])
+
+    def test_missing_worker_prerequisites_refuse_placement(self):
+        from oc_openai import worker
+
+        backend = self.backend(worker=None)
+        with patch.object(worker, "require_worker_prerequisites", side_effect=worker.WorkerError("no image")):
+            self.assertReason(cli.Reason.PLACEMENT, backend.require_acceptance, self.approval())
+        with patch.object(worker, "require_worker_prerequisites") as check:
+            self.assertIsNone(backend.require_acceptance(self.approval()))
+        check.assert_called_once_with()
+
+    def test_an_empty_model_catalog_is_unavailable(self):
+        self.connection.models = lambda binding, **options: ()
+        self.assertReason(cli.Reason.MODEL_UNAVAILABLE, self.backend().verify)
+
+    def test_a_proposal_stream_that_ends_without_a_completion_is_refused(self):
+        backend = self.backend()
+        with patch.object(backend, "events", return_value=iter([{"type": "response.created"}])):
+            self.assertReason(cli.Reason.PROOF_FAILED, backend.propose, self.approval())
+
+    def test_worker_failures_outside_recovery_are_a_plain_proof_failure(self):
+        from oc_openai.managed import protocol
+        from oc_openai.worker import WorkerError, WorkerProofError
+
+        for error in (WorkerError("failed"), WorkerProofError("initial", protocol.Fault.NATIVE)):
+            with self.subTest(error=type(error).__name__):
+                def worker(*args, **kwargs):
+                    raise error
+
+                # The ledger admits the worker phase; only the worker's failure is under test.
+                with patch.object(self.ledger, "require_next"):
+                    exception = self.assertReason(
+                        cli.Reason.PROOF_FAILED, self.backend(worker=worker).prove, self.approval(cli.Stage.WORKER),
+                    )
+                self.assertIs(type(exception), cli.RouteUnavailable)
+
+    def test_a_recovery_worker_reports_the_stream_failure_it_saw(self):
+        from oc_openai.worker import WorkerError
+
+        failure = live.StreamFailure("provider_network_error", _StreamEvidence())
+
+        def worker(events, *, model, before_dispatch, lease_guard, **options):
+            before_dispatch("initial")
+            with patch.object(backend, "events", side_effect=failure):
+                with self.assertRaises(live.StreamFailure):
+                    next(events({}, deadline=None, cancelled=None))
+            raise WorkerError("stopped")
+
+        backend = self.backend(recovery=True, worker=worker)
+        with patch.object(self.ledger, "require_next"):
+            exception = self.assertReason(cli.Reason.PROVIDER_TRANSPORT, backend.prove, self.approval(cli.Stage.WORKER))
+        self.assertIs(exception.failure, failure)
+
+    def test_metadata_permission_reaches_the_worker_only_when_granted(self):
+        seen = []
+
+        def worker(events, *, model, before_dispatch, lease_guard, **options):
+            seen.append(options)
+            return None
+
+        for granted in (False, True):
+            with self.subTest(granted=granted), patch.object(self.ledger, "require_next"):
+                self.assertReason(cli.Reason.PROOF_FAILED,
+                                  self.backend(worker=worker, allow_metadata=granted).prove,
+                                  self.approval(cli.Stage.WORKER))
+        self.assertEqual(seen, [{}, {"allow_metadata": True}])
+
+    def test_trace_initial_is_only_for_trace_backends_and_maps_its_failures(self):
+        self.assertReason(cli.Reason.DIAGNOSTIC_UNAVAILABLE, next, self.backend().trace_initial(self.approval()))
+        backend = self.backend(trace_only=True)
+        approval = self.approval(cli.Stage.WORKER)
+        failure = live.StreamFailure("provider_network_error", _StreamEvidence())
+        cases = ((failure, cli.Reason.PROVIDER_TRANSPORT), (ConnectionError("connection_retired"),
+                                                            cli.Reason.CONNECTION_CHANGED))
+        for error, reason in cases:
+            with self.subTest(error=type(error).__name__), patch.object(backend, "events", side_effect=error), \
+                    patch.object(self.ledger, "require_next"):
+                exception = self.assertReason(reason, next, backend.trace_initial(approval))
+                self.assertEqual(type(exception) is live.StreamRouteUnavailable, error is failure)
+
+    def test_the_production_backend_needs_the_account_home(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        account = type("Account", (), {"pw_dir": str(home)})
+        with patch.object(live.pwd, "getpwuid", return_value=account), patch.dict(os.environ, {"HOME": str(home)}):
+            backend = live.make_backend()
+        self.assertEqual(backend._state, home / ".config" / "oc-sandbox" / "openai")
+        self.assertFalse((home / ".config").exists())
+        for value in ("", str(home / "elsewhere"), "relative"):
+            with self.subTest(home=value), patch.object(live.pwd, "getpwuid", return_value=account), \
+                    patch.dict(os.environ, {"HOME": value}):
+                self.assertReason(cli.Reason.PROOF_FAILED, live.make_backend)
 
 
 if __name__ == "__main__":

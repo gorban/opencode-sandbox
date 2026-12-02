@@ -1,12 +1,15 @@
 """Isolated tests for the local saved OpenAI registration registry."""
 
+import json
 import os
 from pathlib import Path
 import pwd
 from tempfile import TemporaryDirectory
 import unittest
+import unittest.mock
 from uuid import UUID
 
+from oc_openai import profiles as profiles_module
 from oc_openai.profiles import ProfileError, Profiles, RegistryView
 
 
@@ -213,6 +216,116 @@ class ProfilesTests(unittest.TestCase):
         state.chmod(0o644)
         with self.assertRaisesRegex(ProfileError, "^profile_storage_unavailable$"):
             self.profiles.snapshot()
+
+
+    def test_registry_state_outside_its_exact_shape_is_refused(self):
+        entry = {"key": "a" * 32, "client_id": "issued-one", "pending": None, "retiring": False}
+        state = {
+            "version": 1, "host_id": "urn:uuid:12345678-1234-4123-8123-123456789abc", "epoch": "e" * 43,
+            "active": "personal", "registrations": {"personal": entry},
+        }
+        profiles_module._validate(state)
+        second = {**entry, "key": "b" * 32, "client_id": "issued-two"}
+        cases = (
+            {**state, "extra": 1}, {**state, "version": True}, {**state, "version": 2},
+            {**state, "host_id": "urn:uuid:12345678-1234-1123-8123-123456789abc"}, {**state, "epoch": "short"},
+            {**state, "registrations": []},
+            {**state, "registrations": {f"label-{index}": {**entry, "key": f"{index:032x}", "client_id": None}
+                                        for index in range(17)}, "active": None},
+            {**state, "registrations": {"Bad Label": entry}, "active": None},
+            {**state, "registrations": {"personal": [entry]}},
+            {**state, "registrations": {"personal": {**entry, "extra": 1}}},
+            {**state, "registrations": {"personal": {**entry, "key": "A" * 32}}},
+            {**state, "registrations": {"personal": entry, "work": {**second, "key": entry["key"]}}},
+            {**state, "registrations": {"personal": {**entry, "pending": "short"}}},
+            {**state, "registrations": {"personal": {**entry, "retiring": 0}}},
+            {**state, "registrations": {"personal": {**entry, "client_id": "with space"}}},
+            {**state, "registrations": {"personal": entry, "work": {**second, "client_id": entry["client_id"]}}},
+            {**state, "registrations": {"personal": entry, "work": {**second, "client_id": None, "retiring": True}}},
+            {**state, "active": "work"},
+            {**state, "active": "Bad Label"},
+            {**state, "registrations": {"personal": {**entry, "client_id": None}}},
+        )
+        for index, candidate in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaisesRegex(ProfileError, "^profile_storage_unavailable$"):
+                    profiles_module._validate(candidate)
+
+    def test_an_untrusted_foreground_lock_is_refused(self):
+        self.save("personal", "issued-one")
+        lock = self.root / "profiles" / "foreground.lock"
+        lock.chmod(0o640)
+        with self.assertRaisesRegex(ProfileError, "^profile_storage_unavailable$"):
+            self._enter(self.profiles.foreground())
+        lock.chmod(0o600)
+        self._enter(self.profiles.foreground())
+
+    def test_publish_select_and_disconnect_refuse_invalid_or_unknown_targets(self):
+        personal = self.save("personal", "issued-one")
+        candidate = self.profiles.begin("work")
+        for client in ("", "with space", "x" * 513, None):
+            with self.subTest(client=client):
+                with self.assertRaisesRegex(ProfileError, "^profile_client_conflict$"):
+                    self._enter(self.profiles.publish(candidate, client))
+        callback = unittest.mock.Mock()
+        for label, code in (("Bad Label", "profile_invalid_label"), ("missing", "profile_unknown"),
+                            ("work", "profile_unknown")):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ProfileError, f"^{code}$"):
+                    self.profiles.select(label, callback)
+                if label != "work":
+                    with self.assertRaisesRegex(ProfileError, f"^{code}$"):
+                        self.profiles.begin_disconnect(callback, label=label)
+        callback.assert_not_called()
+        self.assertEqual(self.profiles.selected(), personal)
+        self.profiles.begin_disconnect(lambda profile: True, label="personal")
+        with self.assertRaisesRegex(ProfileError, "^profile_retiring$"):
+            self.profiles.select("personal", callback)
+        callback.assert_not_called()
+
+    def test_profile_and_selected_fences_refuse_every_stale_view(self):
+        personal = self.save("personal", "issued-one")
+        work_candidate = self.profiles.begin("work")
+        cases = (
+            (dict(label="personal", epoch="stale"), "profile_stale"),
+            (dict(label="work", epoch=personal.epoch), "profile_retiring"),
+            (dict(label="missing", epoch=personal.epoch), "profile_retiring"),
+            (dict(label="personal", epoch=personal.epoch, directory=personal.directory.parent), "profile_stale"),
+            (dict(label="personal", epoch=personal.epoch, client_id="issued-two"), "profile_stale"),
+        )
+        for options, code in cases:
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ProfileError, f"^{code}$"):
+                    self._enter(self.profiles.profile_fence(**options))
+        with self.profiles.profile_fence("personal", personal.epoch, directory=personal.directory,
+                                         client_id="issued-one", require_settled=True) as fenced:
+            self.assertEqual(fenced, personal)
+        # A pending reconnection of a published registration is not settled.
+        self.profiles.begin("personal")
+        current = self.profiles.selected()
+        for fence in (lambda: self.profiles.profile_fence("personal", current.epoch, require_settled=True),
+                      lambda: self.profiles.selected_fence("personal", current.epoch, require_settled=True)):
+            with self.assertRaisesRegex(ProfileError, "^profile_stale$"):
+                self._enter(fence())
+        self._enter(self.profiles.selected_fence("personal", current.epoch))
+        self.profiles.begin_disconnect(lambda profile: True, label="personal")
+        with self.assertRaisesRegex(ProfileError, "^profile_stale$"):
+            self._enter(self.profiles.selected_fence("personal", current.epoch))
+        del work_candidate
+
+    def test_a_retiring_selection_and_an_empty_registry_are_refused(self):
+        callback = unittest.mock.Mock()
+        self.assertIsNone(self.profiles.begin_disconnect(callback))
+        with self.assertRaisesRegex(ProfileError, "^profile_unknown$"):
+            self.profiles.begin_disconnect(callback, label="personal")
+        callback.assert_not_called()
+        self.assertFalse(self.root.exists())
+        self.save("personal", "issued-one")
+        # A bare disconnect keeps the selection but marks it retiring under a new epoch.
+        self.profiles.begin_disconnect(lambda profile: True)
+        epoch = json.loads((self.root / "profiles" / "state.json").read_text())["epoch"]
+        with self.assertRaisesRegex(ProfileError, "^profile_retiring$"):
+            self._enter(self.profiles.selected_fence("personal", epoch))
 
 
 if __name__ == "__main__":

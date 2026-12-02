@@ -654,7 +654,12 @@ class AdmissionTests(unittest.TestCase):
     def test_prepared_digest_mismatch_stops_before_broker_effects(self):
         self._assert_prepared_route_config_binding("a" * 64, expect_refused=True)
 
-    def _assert_prepared_route_config_binding(self, grant_digest, *, expect_refused=False):
+    def test_a_wrong_grant_a_late_creation_or_a_moved_workspace_stops_before_the_worker(self):
+        for fault in ("grant", "timeout", "workspace"):
+            with self.subTest(fault=fault):
+                self._assert_prepared_route_config_binding("8" * 64, fault=fault)
+
+    def _assert_prepared_route_config_binding(self, grant_digest, *, expect_refused=False, fault=None):
         active = ProviderInstanceSpec("google", "personal", True, "subscription")
         sibling = ProviderInstanceSpec("google", "work", True, "subscription")
         plan = ResolvedLaunchPlan(
@@ -677,7 +682,7 @@ class AdmissionTests(unittest.TestCase):
                 current_binding=lambda: binding, deadline=time.monotonic() + 10,
             )
             grants.append((grant, binding))
-            return grant
+            return object() if fault == "grant" else grant
 
         def provider_config_entry(item, *, port, worker_token, display_label):
             return {
@@ -756,9 +761,17 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(broker, "_start_session_agent", side_effect=start_worker) as worker,
                 patch.object(broker, "_attach_session_worker", side_effect=attach),
                 patch.object(broker._SessionSlotCoordinator, "remove_created_container"),
+                patch.object(admission, "CREATION_SECONDS", -1 if fault == "timeout" else admission.CREATION_SECONDS),
+                patch.object(admission, "_verify_workspace", side_effect=self._moving_workspace(fault)),
             ):
                 result = admission.run_admission_session(channel, self.terminal, prepare_route=prepare_route)
             owner_thread.join(timeout=3)
+        if fault is not None:
+            self.assertEqual(result, 1)
+            relay.assert_not_called()
+            worker.assert_not_called()
+            self.assertEqual(opened, [])
+            return
         if expect_refused:
             self.assertEqual((result, replies, opened), (1, [b"ADMITTED\n"], []))
             verify_pod.assert_not_called()
@@ -772,6 +785,19 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
             grant.require_prepared(grant.reference, binding)
         self.assertEqual(list(self.state.glob("oc-chat-*")), [])
+
+    @staticmethod
+    def _moving_workspace(fault):
+        real = admission._verify_workspace
+        calls = []
+
+        def verify(*args):
+            selected = real(*args)
+            calls.append(selected)
+            # Each later check sees a different directory for the same workspace.
+            return (*selected[:3], selected[3] + len(calls) - 1) if fault == "workspace" else selected
+
+        return verify
 
     def test_hold_drift_closes_guarded_launch_at_each_lease_and_before_ack(self):
         providers = [ProviderInstanceSpec("openai", label, True, "subscription") for label in ("personal", "work")]
@@ -2155,6 +2181,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         revoked.set()
 
     def test_concrete_owner_releases_fence_after_interrupted_claim_or_collection(self):
+        _require_untraced(self)
         for operation in ("claim", "collect"):
             for moment in ("after-acquire", "before-release"):
                 with self.subTest(operation=operation, moment=moment):
@@ -2281,6 +2308,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         return opname not in ("NOP", "NOT_TAKEN")
 
     def test_concrete_owner_single_interrupt_in_any_frame_under_the_mutex_strands_nothing(self):
+        _require_untraced(self)
         # Sweep every frame, including helper and context-manager frames, while
         # this thread holds the reservation mutex. One interruption must leave
         # the mutex free and the fence closed while the error is still alive.
@@ -2355,6 +2383,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         return seen[0]
 
     def test_concrete_owner_single_interrupt_anywhere_in_the_owner_module_stays_revocable(self):
+        _require_untraced(self)
         # Sweep every frame entry and real instruction in the owner module during
         # run(), whether or not the mutex is held, on a clean admission and on one
         # that fails after acceptance. While the interruption is still alive the
@@ -2482,6 +2511,119 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
         reservation._run_fenced(nested, blocking=False)
         self.assertTrue(self._mutex_available_on_other_thread(reservation))
+
+    def test_a_binding_whose_intent_is_not_a_tuple_of_pairs_is_refused(self):
+        binding = self._binding()
+
+        class Pairs(tuple):
+            pass
+
+        for intent in (list(binding.intent), Pairs(binding.intent), (("cli_ui_mode",),), ((1, "tui"),)):
+            with self.subTest(intent=intent):
+                with self.assertRaises(LaunchRefusedError) as caught:
+                    self._concrete_owner(replace(binding, intent=intent))
+                self.assertEqual(caught.exception.code, "ordinary_admission_owner_unavailable")
+        with self.assertRaises(LaunchRefusedError):
+            foreground.HeldOrdinaryReservation(object(), expires_at=time.monotonic() + 60)
+
+    def test_a_revoked_reservation_refuses_to_run_without_admitting(self):
+        reservation, owner = self._concrete_owner()
+        reservation.revoke()
+        with make_channel() as (channel, _send, _receive):
+            with patch.object(foreground, "run_admission_session") as admit:
+                self.assertEqual(owner.run(channel, self.terminal), (1, None))
+        admit.assert_not_called()
+        self.assertIsNone(owner._active)
+        self.assertTrue(self._mutex_available_on_other_thread(reservation))
+
+    def test_an_interruption_during_admission_discards_the_claim_and_propagates(self):
+        # Direct injection for the coverage run, where the trace-driven sweeps above are skipped.
+        for error in (KeyboardInterrupt(), RuntimeError("admission failed")):
+            with self.subTest(error=type(error).__name__):
+                reservation, owner = self._concrete_owner()
+                with make_channel() as (channel, _send, _receive):
+                    with patch.object(foreground, "run_admission_session", side_effect=error):
+                        with self.assertRaises(type(error)):
+                            owner.run(channel, self.terminal)
+                self.assertIsNone(owner._active)
+                self.assertIs(reservation._state, foreground._FINISHED)
+                self.assertTrue(self._mutex_available_on_other_thread(reservation))
+                with make_channel() as (channel, _send, _receive):
+                    self.assertEqual(owner.run(channel, self.terminal), (1, None))
+
+
+    def test_the_pinned_discovery_authority_opens_one_read_for_its_own_placement_and_deadline(self):
+        binding = self._binding()
+        deadline = time.monotonic() + 30
+        authority = admission._PinnedDiscoveryAuthority(binding, deadline)
+        with self.assertRaises(LaunchRefusedError):
+            authority.open_read(binding.placement, deadline + 1)
+        with self.assertRaises(LaunchRefusedError):
+            authority.open_read(binding.placement, int(deadline))
+        with patch.object(authority, "_open_session", return_value="session") as opened:
+            self.assertEqual(authority.open_read(binding.placement, deadline), "session")
+            with self.assertRaises(LaunchRefusedError):
+                authority.open_read(binding.placement, deadline)
+        opened.assert_called_once_with(binding.placement, deadline)
+
+    def test_a_foreign_channel_or_a_channel_without_its_cancel_event_is_refused(self):
+        reservation, owner = self._concrete_owner()
+        with patch.object(foreground, "run_admission_session") as admit:
+            self.assertEqual(owner.run(object(), self.terminal), (1, None))
+            with make_channel() as (channel, _send, _receive):
+                with patch.object(channel, "cancelled", None):
+                    self.assertEqual(owner.run(channel, self.terminal), (1, None))
+        admit.assert_not_called()
+        self.assertIs(reservation._state, foreground._AVAILABLE)
+
+    def test_an_interrupted_release_still_frees_the_fence(self):
+        # Direct injection of an interruption while release() is still running, for the coverage
+        # run where the trace-driven sweeps are skipped.
+        reservation, _owner = self._concrete_owner()
+        real = reservation._mutex
+
+        class InterruptedRelease:
+            interrupted = False
+
+            def acquire(self, blocking=True):
+                return real.acquire(blocking)
+
+            def _is_owned(self):
+                return real._is_owned()
+
+            def release(self):
+                if not InterruptedRelease.interrupted:
+                    InterruptedRelease.interrupted = True
+                    raise KeyboardInterrupt
+                real.release()
+
+        reservation._mutex = InterruptedRelease()
+        with self.assertRaises(KeyboardInterrupt):
+            reservation._run_fenced(lambda: None, blocking=True)
+        reservation._mutex = real
+        self.assertTrue(self._mutex_available_on_other_thread(reservation))
+
+    def test_a_failed_admission_after_revocation_leaves_the_revocation_in_place(self):
+        reservation, owner = self._concrete_owner()
+
+        def revoked_then_failed(_channel, _terminal, *, ordinary_owner):
+            reservation.revoke()
+            raise RuntimeError("admission failed")
+
+        with make_channel() as (channel, _send, _receive):
+            with patch.object(foreground, "run_admission_session", side_effect=revoked_then_failed):
+                with self.assertRaises(RuntimeError):
+                    owner.run(channel, self.terminal)
+        self.assertIs(reservation._state, foreground._FINISHED)
+        self.assertTrue(self._mutex_available_on_other_thread(reservation))
+
+def _require_untraced(test):
+    # These tests raise an interruption from their own sys.settrace hook. A trace hook that raises is
+    # removed, so a coverage tracer installed before it loses its frame stack and can fail the whole
+    # run. They run in the untraced test job; the coverage run reaches the same recovery paths
+    # through direct injection.
+    if sys.gettrace() is not None:
+        test.skipTest("needs the trace hook to itself")
 
 
 def _interrupt_handler(_signum, _frame):
@@ -2702,3 +2844,271 @@ class AdmissionSignalRestorationTests(unittest.TestCase):
         admit.assert_not_called()
         channel.finish.assert_not_called()
         self.assert_caller_handlers()
+
+
+class AdmissionHelperTests(unittest.TestCase):
+    """The admission channel, prompt reader and state checks, driven directly."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(root)
+        self.sandbox = self.root / "sandbox"
+        (self.sandbox / "construct").mkdir(parents=True)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.intent = {
+            "instance": "default", "cwd": "construct", "provider_filter": "openai/personal",
+            "cli_ui_mode": "mini", "workspace_mode": "automatic", "caller_cwd": "/home/example",
+            "lifecycle_dir": str(self.state), "sandbox": str(self.sandbox),
+            "worktree_repo": "", "worktree_branch": "",
+        }
+
+    def pipe(self):
+        read, write = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (read, write) if _is_open(fd)])
+        return read, write
+
+    def test_the_owner_channel_stops_when_its_owner_or_stream_ends(self):
+        request, send = self.pipe()
+        _receive, reply = self.pipe()
+        orphaned = admission.AdmissionChannel(request, reply, os.getppid() + 1)
+        with self.assertRaises(LaunchRefusedError) as caught:
+            orphaned.read_frame(time.monotonic() + 1)
+        self.assertEqual(caught.exception.code, "launch_interrupted")
+        self.assertTrue(orphaned.cancelled.is_set())
+        channel = admission.AdmissionChannel(request, reply, os.getppid())
+        os.write(send, b'{"partial": ')
+        with self.assertRaises(LaunchRefusedError):
+            channel.read_frame(time.monotonic() + 0.3)
+        self.assertFalse(channel.cancelled.is_set())
+        os.close(send)
+        with self.assertRaises(LaunchRefusedError):
+            channel.read_frame(time.monotonic() + 1)
+        self.assertTrue(channel.cancelled.is_set())
+
+    def test_an_acknowledgment_needs_room_for_the_whole_message(self):
+        request, _send = self.pipe()
+        _receive, reply = self.pipe()
+        channel = admission.AdmissionChannel(request, reply, os.getppid())
+        with patch.object(admission.os, "write", return_value=1):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                channel.acknowledge(b"ADMITTED\n")
+        os.set_blocking(reply, False)
+        with suppress(BlockingIOError):
+            while True:
+                os.write(reply, b"x" * 65536)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            channel.acknowledge(b"ADMITTED\n")
+
+    def test_the_admission_prompt_reader_is_bounded_and_interruptible(self):
+        request, _send = self.pipe()
+        _receive, reply = self.pipe()
+        channel = admission.AdmissionChannel(request, reply, os.getppid())
+        base = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        keys, typed = self.pipe()
+
+        def reader(seconds):
+            return admission.AdmissionTerminal(base, channel, time.monotonic() + seconds)
+
+        os.write(typed, b"y\n")
+        self.assertEqual(reader(1)._read_bounded_line(keys, 4), b"y\n")
+        os.write(typed, b"yesyes")
+        with patch.object(admission.termios, "tcflush") as flush:
+            self.assertIsNone(reader(1)._read_bounded_line(keys, 4))
+        flush.assert_called_once_with(keys, admission.termios.TCIFLUSH)
+        os.read(keys, 16)
+        with self.assertRaises(LaunchRefusedError) as caught:
+            reader(0.2)._read_bounded_line(keys, 4)
+        self.assertEqual(caught.exception.code, "launch_admission_timeout")
+        os.close(typed)
+        self.assertIsNone(reader(1)._read_bounded_line(keys, 4))
+
+    def test_an_intent_outside_the_approved_workspace_grammar_is_refused(self):
+        cases = (
+            ({"workspace_mode": "other"}, "workspace selector"),
+            ({"cwd": "elsewhere"}, "automatic workspace"),
+            ({"caller_cwd": "relative"}, "launch path"),
+            ({"lifecycle_dir": "/state/../escape"}, "launch path"),
+            ({"worktree_repo": "repo", "worktree_branch": "bad branch"}, "worktree request"),
+            ({"worktree_repo": "../repo", "worktree_branch": "main"}, "worktree request"),
+        )
+        for change, message in cases:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                admission._validate_intent({**self.intent, **change})
+        admission._validate_intent({**self.intent, "workspace_mode": "explicit", "cwd": "elsewhere"})
+
+    def test_an_automatic_workspace_uses_its_saved_record_unless_a_repository_is_named(self):
+        self.assertEqual(admission._expected_workspace(self.intent, self.sandbox), ("construct", None))
+        records = self.state / "worktrees"
+        records.mkdir(mode=0o700)
+        (records / "default").write_bytes(b"wt/repo/main\nrepo\nmain\n")
+        (records / "default").chmod(0o600)
+        self.assertEqual(admission._expected_workspace(self.intent, self.sandbox),
+                         ("wt/repo/main", ("wt/repo/main", "repo", "main")))
+        named = {**self.intent, "worktree_repo": "other", "worktree_branch": "topic"}
+        self.assertEqual(admission._expected_workspace(named, self.sandbox),
+                         ("wt/repo/main", ("wt/repo/main", "other", "topic")))
+
+    def test_lifecycle_state_must_be_private_and_apart_from_the_sandbox(self):
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            with admission._owned_state_dir(self.sandbox / "state", sandbox=self.sandbox):
+                pass
+        loose = self.root / "loose"
+        loose.mkdir(mode=0o700)
+        loose.chmod(0o775)
+        (loose / "state").mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "Untrusted lifecycle state path"):
+            with admission._owned_state_dir(loose / "state", sandbox=self.sandbox):
+                pass
+        with patch.object(admission.os.path, "samestat", return_value=False):
+            with self.assertRaisesRegex(ValueError, "Untrusted lifecycle state directory"):
+                with admission._owned_state_dir(self.state, sandbox=self.sandbox):
+                    pass
+
+    def test_a_worktree_record_must_be_private_bounded_and_well_formed(self):
+        records = self.state / "worktrees"
+        records.mkdir(mode=0o755)
+        record = records / "default"
+        record.write_bytes(b"construct\nrepo\nmain\n")
+        record.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "Untrusted worktree record directory"):
+            admission._read_worktree(self.intent, self.sandbox)
+        records.chmod(0o700)
+        self.assertEqual(admission._read_worktree(self.intent, self.sandbox), ("construct", "repo", "main"))
+        for data, message in ((b"x" * 4097, "record changed"), (b"construct\nrepo\nbad branch\n", "Malformed"),
+                              (b"construct\nrepo\nmain\nextra", "Malformed")):
+            with self.subTest(data=data[:24]):
+                record.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    admission._read_worktree(self.intent, self.sandbox)
+        record.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "Untrusted managed launch state file"):
+            admission._read_worktree(self.intent, self.sandbox)
+
+    def test_a_workspace_that_differs_from_its_approval_is_refused(self):
+        spec = valid_spec(self.sandbox)
+        expected = admission._expected_workspace(self.intent, self.sandbox)
+        admission._verify_workspace(spec, self.intent, self.sandbox, expected)
+        records = self.state / "worktrees"
+        records.mkdir(mode=0o700)
+        (records / "default").write_bytes(b"construct\nrepo\nmain\n")
+        (records / "default").chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "differs from the approved selector"):
+            admission._verify_workspace(spec, self.intent, self.sandbox, expected)
+        named = {**self.intent, "workspace_mode": "explicit", "worktree_repo": "repo", "worktree_branch": "main"}
+        with self.assertRaisesRegex(ValueError, "worktree record changed"):
+            admission._verify_workspace(spec, named, self.sandbox, ("construct", ("construct", "repo", "other")))
+        # An explicit selection reads no record, so only the workspace directory itself is compared.
+        explicit = {**self.intent, "workspace_mode": "explicit"}
+        selected = admission._expected_workspace(explicit, self.sandbox)
+        with patch.object(admission.os.path, "samestat", return_value=False):
+            with self.assertRaisesRegex(ValueError, "workspace changed"):
+                admission._verify_workspace(spec, explicit, self.sandbox, selected)
+
+    def test_the_parent_guard_check_fails_closed(self):
+        info = os.fstat(0) if _is_open(0) else os.stat("/")
+        with patch.object(admission.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assertFalse(admission._parent_holds_guard(os.getpid(), os.getppid(), info))
+        self.assertFalse(admission._parent_holds_guard(os.getpid(), os.getppid() + 1, info))
+        self.assertFalse(admission._parent_holds_guard(os.getpid(), os.getppid(), os.stat(self.state)))
+        self.assertFalse(admission._parent_holds_guard(2 ** 31 + 7, 1, info))
+        # An open but unlocked file matches by identity and still is not a held guard.
+        unlocked = self.state / "lifecycle.lock"
+        unlocked.touch(mode=0o600)
+        fd = os.open(unlocked, os.O_RDONLY | os.O_CLOEXEC)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(admission._parent_holds_guard(os.getpid(), os.getppid(), os.fstat(fd)))
+        real = Path.iterdir
+
+        def vanishing(path):
+            for entry in real(path):
+                yield entry
+                break
+            yield Path(path) / "999999"
+
+        with patch.object(Path, "iterdir", vanishing):
+            self.assertFalse(admission._parent_holds_guard(os.getpid(), os.getppid(), os.stat(self.state)))
+
+    def test_the_lifecycle_guard_waits_for_the_lock_and_needs_the_parent_to_hold_it(self):
+        lock = self.state / "lifecycle.lock"
+        lock.touch(mode=0o600)
+        holder = os.open(lock, os.O_RDWR | os.O_CLOEXEC)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        checks = []
+        with patch.object(admission.time, "sleep", lambda seconds: fcntl.flock(holder, fcntl.LOCK_UN)), \
+                patch.object(admission, "_parent_holds_guard", return_value=False):
+            with self.assertRaisesRegex(ValueError, "did not retain"):
+                with admission._lifecycle_guard(self.intent, self.sandbox, os.getppid(), os.getpid(),
+                                                lambda: checks.append(1)):
+                    self.fail("the guard was entered")
+        self.assertGreaterEqual(len(checks), 2)
+
+    def test_a_placement_outside_its_exact_shape_is_refused(self):
+        spec = valid_spec(self.sandbox)
+        self.assertEqual(admission._validate_placement({"spec": spec, "pod_id": POD_ID, "lifecycle_pid": "1234"})[2],
+                         1234)
+        for placement in (None, {"spec": spec, "pod_id": POD_ID}, {"spec": spec, "pod_id": POD_ID,
+                                                                  "lifecycle_pid": 2, "fresh_pod": 1},
+                          {"spec": spec, "pod_id": "pod", "lifecycle_pid": 2},
+                          {"spec": spec, "pod_id": POD_ID, "lifecycle_pid": 1},
+                          {"spec": spec, "pod_id": POD_ID, "lifecycle_pid": "01"}):
+            with self.subTest(placement=placement), self.assertRaises(ValueError):
+                admission._validate_placement(placement)
+
+    def test_the_prepared_workspace_report_waits_for_a_writable_terminal(self):
+        tty, output = self.pipe()
+        real_open = os.open
+        attempts = []
+        real_write = os.write
+
+        opened = []
+
+        def open_tty(path, flags):
+            if path != "/dev/tty":
+                return real_open(path, flags)
+            opened.append(os.dup(output))
+            return opened[-1]
+
+        def write(fd, data):
+            if opened and fd == opened[0] and not attempts:
+                attempts.append(1)
+                raise BlockingIOError
+            return real_write(fd, data)
+
+        real_select = select.select
+        waits = []
+
+        def select_writable(readers, writers, errors, timeout):
+            if writers and not waits:
+                waits.append(1)
+                return [], [], []
+            return real_select(readers, writers, errors, timeout)
+
+        with patch.object(admission.os, "open", open_tty), patch.object(admission.os, "write", write), \
+                patch.object(admission.select, "select", select_writable):
+            admission._report_prepared_workspace("construct", lambda: None)
+        self.assertEqual((waits, attempts), ([1], [1]))
+        self.assertEqual(os.read(tty, 128), b"Prepared workspace: /sandbox/construct\n")
+
+    def test_a_signal_during_admission_cancels_the_owner_channel(self):
+        request, _send = self.pipe()
+        _receive, reply = self.pipe()
+        channel = admission.AdmissionChannel(request, reply, os.getppid())
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+
+        def interrupted(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 1
+
+        with patch.object(admission, "_run_admission_session", side_effect=interrupted):
+            self.assertEqual(admission.run_admission_session(channel, terminal), 1)
+        self.assertTrue(channel.cancelled.is_set())
+
+
+def _is_open(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
