@@ -21,7 +21,6 @@ from oc_workflow.canonical import (
 )
 from oc_workflow.errors import (
     ERR_METERED_AUTO_ADMIT_FORBIDDEN,
-    ERR_SUPERVISION_DISPATCH_RECONCILE,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
@@ -644,14 +643,10 @@ class ObserveOnlySupervisor:
             run = conn.execute(
                 "SELECT * FROM workflow_runs WHERE run_id = ?", (self._run_id,)
             ).fetchone()
+            # A running row's pause_reasons_json is exactly '[]' (workflow_runs CHECK uses equality
+            # for non-paused rows), so a supervision_dispatch_reconcile pause always stops here.
             if run is None or str(run["status"]) != "running":
                 raise WorkflowLeaseError("RUN_NOT_RUNNING", f"Supervision run {self._run_id!r} is not running")
-            reasons = json.loads(str(run["pause_reasons_json"]))
-            if _REASON_SUPERVISION_DISPATCH_RECONCILE in reasons:
-                raise WorkflowPolicyError(
-                    ERR_SUPERVISION_DISPATCH_RECONCILE,
-                    f"Run {self._run_id!r} requires supervision_dispatch_reconcile",
-                )
             self._lease_port.verify_active_lease(
                 conn,
                 run_id=self._run_id,

@@ -10,8 +10,10 @@ import sqlite3
 import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 import oc_workflow.inbox as inbox_mod
+import oc_workflow.store as store_mod
 from oc_workflow.builtin_pipeline import (
     build_wave1_synthetic_catalog,
     compile_builtin_prd_delivery_pipeline,
@@ -92,6 +94,7 @@ from oc_workflow.spool import (
     publish_gate_spool,
 )
 from oc_workflow.staging import WorkflowStagingManager
+from oc_workflow.errors import WorkflowStoreError as _StoreError
 from oc_workflow.store import (
     detect_inbox_schema_mode,
     migrate_wave1b_to_wave1c,
@@ -2557,6 +2560,131 @@ class TestWave1CReviewRegressions(unittest.TestCase):
         finally:
             self.h.store.conn.set_authorizer(None)
         self.assertFalse(any(col == "actions_json" for _, col in reads))
+
+
+class _ForeignKeysStayOff:
+    """A connection whose foreign_keys pragma reads back as off, as if the restore failed."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        if sql == "PRAGMA foreign_keys":
+            return self._conn.execute("SELECT 0 AS foreign_keys")
+        return self._conn.execute(sql, *args)
+
+
+class _CommitEndsInRollback(_ForeignKeysStayOff):
+    """A connection whose COMMIT fails after SQLite has already rolled the transaction back."""
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        if sql == "COMMIT":
+            self._conn.execute("ROLLBACK")
+            raise sqlite3.OperationalError("database or disk is full")
+        return self._conn.execute(sql, *args)
+
+
+class TestWave1BMigrationEdges(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.harness = _Wave1CHarness(self.tmp.name, schema_mode="wave1b")
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.harness.close)
+
+    def refused(self, code: str, call: Any, *args: Any) -> None:
+        with self.assertRaises(_StoreError) as raised:
+            call(*args)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_an_untampered_gate_keeps_its_verified_origin_and_audience(self) -> None:
+        _, _, _, _, posted = self.harness.start_run_at_gate(instance_name="inst-mig-ok")
+        conn = self.harness.store.conn
+        now_us = self.harness.clock.wall_us()
+        with self.harness.store.write_tx() as tx:
+            tx.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity, owner_scope,
+                    source_kind, source_id, source_label, status, title, summary_md, actions_json,
+                    created_at_us, updated_at_us
+                ) VALUES ('advisory-1', ?, ?, 'advisory', 'low', 'operator', 'orchestrator_advisory',
+                          'o', 'built-in', 'open', 'Advice', 'Text', '[]', ?, ?)
+                """,
+                ("c" * 64, "d" * 64, now_us, now_us),
+            )
+        result = migrate_wave1b_to_wave1c(conn)
+        self.assertEqual(result.inbox_items_migrated, 2)
+        advisory = conn.execute("SELECT audience_role FROM human_inbox_items WHERE item_id = 'advisory-1'").fetchone()
+        self.assertIsNone(advisory["audience_role"])
+        self.assertEqual((result.awakeables_verified_origin, result.awakeables_unverified_terminal), (1, 0))
+        awakeable = conn.execute("SELECT item_id FROM workflow_awakeables WHERE token_hash = ?",
+                                 (posted.awakeable_ref,)).fetchone()
+        self.assertEqual(awakeable["item_id"], posted.item_id)
+        item = conn.execute("SELECT audience_role FROM human_inbox_items WHERE item_id = ?",
+                            (posted.item_id,)).fetchone()
+        self.assertEqual(item["audience_role"], map_allowed_resolver_role("OPERATOR_ONLY"))
+        self.assertFalse(migrate_wave1b_to_wave1c(conn).migrated)
+
+    def test_an_unknown_resolver_role_stops_the_migration_without_changes(self) -> None:
+        self.harness.start_run_at_gate(instance_name="inst-mig-role")
+        conn = self.harness.store.conn
+        with mock.patch.object(store_mod, "map_allowed_resolver_role", return_value=None):
+            self.refused("MIGRATION_UNKNOWN_RESOLVER_ROLE", migrate_wave1b_to_wave1c, conn)
+        self.assertEqual(detect_inbox_schema_mode(conn), "wave1b")
+
+    def test_an_orphaned_awakeable_fails_the_foreign_key_check(self) -> None:
+        run_id, _, _, _, _ = self.harness.start_run_at_gate(instance_name="inst-mig-fk")
+        conn = self.harness.store.conn
+        now_us = self.harness.clock.wall_us()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            """
+            INSERT INTO workflow_awakeables (
+                token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                allowed_resolver_role, on_timeout, created_at_us, expires_at_us, consumed_at_us
+            ) VALUES (?, ?, 'ghost', 'ghost.s1', 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+            """,
+            ("9" * 64, run_id, now_us, now_us + 1, now_us),
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+        self.refused("MIGRATION_FOREIGN_KEY_CHECK_FAILED", migrate_wave1b_to_wave1c, conn)
+        self.assertEqual(detect_inbox_schema_mode(conn), "wave1b")
+
+    def test_a_failed_commit_leaves_the_store_as_it_was(self) -> None:
+        self.harness.start_run_at_gate(instance_name="inst-mig-commit")
+        conn = self.harness.store.conn
+        with self.assertRaises(sqlite3.OperationalError):
+            store_mod._execute_wave1b_to_wave1c_rebuild(_CommitEndsInRollback(conn))
+        self.assertEqual(detect_inbox_schema_mode(conn), "wave1b")
+        self.assertEqual(next(iter(conn.execute("PRAGMA foreign_keys").fetchone().values())), 1)
+
+    def test_foreign_keys_that_stay_off_after_the_rebuild_are_refused(self) -> None:
+        conn = self.harness.store.conn
+        self.refused("UNSAFE_SQLITE_PRAGMA", store_mod._execute_wave1b_to_wave1c_rebuild, _ForeignKeysStayOff(conn))
+
+    def test_migration_refuses_an_open_transaction_or_an_unknown_schema(self) -> None:
+        conn = self.harness.store.conn
+        conn.execute("BEGIN")
+        try:
+            self.refused("MIGRATION_IN_TRANSACTION", migrate_wave1b_to_wave1c, conn)
+            self.refused("MIGRATION_IN_TRANSACTION", store_mod._execute_wave1b_to_wave1c_rebuild, conn)
+        finally:
+            conn.execute("ROLLBACK")
+        with mock.patch.object(store_mod, "detect_inbox_schema_mode", return_value="invalid"):
+            self.refused("UNSAFE_SQLITE_SCHEMA", migrate_wave1b_to_wave1c, conn)
+
+    def test_reopening_with_auto_migrate_upgrades_the_store(self) -> None:
+        self.harness.store.close()
+        reopened = open_workflow_store(self.harness.state_dir, auto_migrate=True, init_supervisor_meta=False,
+                                       now_us=self.harness.clock.wall_us())
+        try:
+            self.assertEqual(detect_inbox_schema_mode(reopened.conn), "wave1c")
+        finally:
+            reopened.close()
 
 
 if __name__ == "__main__":
