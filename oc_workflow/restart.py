@@ -2325,9 +2325,9 @@ class WorkflowRestartController:
             excl.add(_REASON_NEEDS_RECONCILE)
         if _has_uncertain_supervision_dispatches_in_tx(conn, str(run["run_id"])):
             excl.add(_REASON_SUPERVISION_DISPATCH_RECONCILE)
-        # A paused row always carries a reason (workflow_runs CHECK), so a run without
-        # lease_reconfirm_required always has another reason here and is held apart.
         excl.update(reasons - {_REASON_LEASE_RECONFIRM})
+        if _REASON_LEASE_RECONFIRM not in reasons and not excl:
+            excl.add("not_reconfirm_paused")
         return tuple(sorted(excl))
 
     def _compute_card_fingerprint(

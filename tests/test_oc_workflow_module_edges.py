@@ -1107,7 +1107,7 @@ class RestartHelperTests(unittest.TestCase):
     def test_observe_only_auto_resume_needs_every_zero_dollar_condition(self):
         check = restart._satisfies_zero_dollar_observe_only_in_tx
         run = {"autonomy": "observe_only", "is_exclusive": 0, "run_id": "r",
-               "lease_caps_json": json.dumps(ZERO_LIMITS)}
+               "lease_caps_json": json.dumps(ZERO_LIMITS), "semantics_version": "wave1-statechart-v1"}
         self.assertTrue(check(_Conn(), run, _observe_only()))
         for conn, lock, changed_run in (
                 (_Conn((("workflow_lane_leases", [{"x": 1}]),)), _observe_only(), run),

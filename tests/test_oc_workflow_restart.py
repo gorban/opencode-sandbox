@@ -2538,6 +2538,23 @@ class TestRestartRefusalEdges(unittest.TestCase):
         self.clock.advance_us(card.card_expires_at_us)
         self.assertEqual(self.code(WorkflowStaleError, self.approve, ctrl, card), ERR_BATCH_CARD_EXPIRED)
 
+    def test_a_paused_run_whose_reasons_parse_empty_is_held_apart(self) -> None:
+        # The table CHECK compares text, so a damaged store can hold an empty array in another spelling.
+        for spelling in ("[ ]", "[\n]", " []"):
+            with self.subTest(spelling=spelling):
+                self.tearDown()
+                self.setUp()
+                self._seed_run(run_id="run_r1", instance_name="inst-r1")
+                ctrl = self._new_controller()
+                ctrl.boot_workflow_engine()
+                with self.store.write_tx() as conn:
+                    conn.execute("UPDATE workflow_runs SET pause_reasons_json = ? WHERE run_id = 'run_r1'",
+                                 (spelling,))
+                card = ctrl.build_resume_batch_card(self.op_session)
+                self.assertEqual([(x.run_id, x.exclusion_reasons) for x in card.excluded_runs_with_reasons],
+                                 [("run_r1", ("not_reconfirm_paused",))])
+                self.assertEqual(card.eligible_entries, ())
+
     def test_held_apart_runs_must_keep_their_reasons(self) -> None:
         self._seed_run(run_id="run_keep", instance_name="run-keep")
         self._seed_run(run_id="run_apart", instance_name="run-apart")
